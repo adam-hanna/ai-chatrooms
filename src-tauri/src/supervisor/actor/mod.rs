@@ -783,10 +783,11 @@ struct Actor {
     command_replies: VecDeque<Reply<()>>,
     /// The revisions of the card of the current process (section 8.5).
     card_revs: ContextRevs,
-    /// `MarkReady` found no open row: the `OpenSession` of the session
+    /// `MarkReady` found no open row: the `OpenSession` of this session
     /// failed and waits for its retry. The actor marks the row ready when
-    /// that `OpenSession` succeeds (review of PR #289, P2-6).
-    ready_owed: bool,
+    /// that `OpenSession` succeeds (review of PR #289, P2-6). The end of the
+    /// row of this session clears it (issue #306).
+    ready_owed: Option<SessionId>,
     /// The state of each hook file of the actor (section 6.3). The issue of
     /// a hook file adds its fields to its own struct.
     approval_hooks: approval::ApprovalHooks,
@@ -928,7 +929,7 @@ pub(crate) async fn run_actor(
         stopping: false,
         command_replies: VecDeque::new(),
         card_revs: ContextRevs::default(),
-        ready_owed: false,
+        ready_owed: None,
         approval_hooks: approval::ApprovalHooks::default(),
         context_hooks: context::ContextHooks::default(),
         session_hooks: session::SessionHooks::default(),
@@ -1074,7 +1075,7 @@ impl Actor {
         let needed = |effect: &Effect| {
             matches!(
                 effect,
-                Effect::FinishInputs { .. } | Effect::SetStatus(_) | Effect::EndSession
+                Effect::FinishInputs { .. } | Effect::SetStatus(_) | Effect::EndSession { .. }
             )
         };
         !self.delayed.iter().any(|(_, effect)| needed(effect))
@@ -1351,10 +1352,11 @@ impl Actor {
             } => match self.open_session(&vendor, route, origin).await {
                 Ok(row) => {
                     tracing::info!(member = %self.id(), origin = origin.as_str(), "the session is durable");
+                    let owed = self.ready_owed.as_ref() == Some(&vendor);
                     self.session_row = Some((row, vendor));
                     self.effect_ok("OpenSession");
-                    if std::mem::take(&mut self.ready_owed) {
-                        self.mark_ready().await;
+                    if owed && let Some(vendor) = self.ready_owed.take() {
+                        self.mark_ready(vendor).await;
                     }
                 }
                 Err(error) => {
@@ -1366,14 +1368,17 @@ impl Actor {
                     self.effect_failed(effect, &error);
                 }
             },
-            Effect::EndSession => {
-                // The owed mark belongs to the row that ends here, also when
+            Effect::EndSession { vendor, keep_note } => {
+                // The owed mark of this session ends with its row, also when
                 // the end fails and waits for its retry (review of PR #289,
-                // round 2, P3-B).
-                self.ready_owed = false;
-                match self.end_session().await {
+                // round 2, P3-B). A late end of an older session keeps the
+                // owed mark of the current one (issue #306).
+                self.forget_owed_mark(&vendor);
+                match self.end_session(&vendor, keep_note).await {
                     Ok(()) => self.effect_ok("EndSession"),
-                    Err(error) => self.effect_failed(Effect::EndSession, &error),
+                    Err(error) => {
+                        self.effect_failed(Effect::EndSession { vendor, keep_note }, &error);
+                    }
                 }
             }
             Effect::BeginTurn { turn, input } => self.begin_turn(turn, input).await,
@@ -1421,7 +1426,7 @@ impl Actor {
                 self.stopping = true;
             }
             // M3 (`docs/design-m3.md`, section 6.4).
-            Effect::MarkReady => self.mark_ready().await,
+            Effect::MarkReady { vendor } => self.mark_ready(vendor).await,
             Effect::OpenApproval(new) => approval::open(self, new).await,
             Effect::AnswerPermission {
                 id,
@@ -1448,7 +1453,7 @@ impl Actor {
             Effect::MeasureCompaction(after) => context::measure(self, after).await,
             Effect::ResetSeen => context::reset_seen(self).await,
             Effect::EndSessionWithNote { vendor, note } => {
-                self.ready_owed = false;
+                self.forget_owed_mark(&vendor);
                 let result = self.end_session_with_note(&vendor, &note).await;
                 self.ready.push_back(Input::HandoffEnded(result));
             }
@@ -1474,17 +1479,21 @@ impl Actor {
         }
     }
 
-    /// `MarkReady`: `ready_at` of the open row. With no open row the
-    /// `OpenSession` of the session waits for its retry: the actor marks the
-    /// row at its success (`ready_owed`).
-    async fn mark_ready(&mut self) {
-        match self.supervisor_store.mark_session_ready(self.id()).await {
+    /// `MarkReady`: `ready_at` of the open row of `vendor`. With no such
+    /// row the `OpenSession` of the session waits for its retry: the actor
+    /// marks the row at its success (`ready_owed`).
+    async fn mark_ready(&mut self, vendor: SessionId) {
+        match self
+            .supervisor_store
+            .mark_session_ready(self.id(), &vendor)
+            .await
+        {
             Ok(()) => self.effect_ok("MarkReady"),
             Err(StoreError::NotFound(_)) => {
                 tracing::debug!(member = %self.id(), "MarkReady waits for the open session row");
-                self.ready_owed = true;
+                self.ready_owed = Some(vendor);
             }
-            Err(error) => self.effect_failed(Effect::MarkReady, &error),
+            Err(error) => self.effect_failed(Effect::MarkReady { vendor }, &error),
         }
     }
 
@@ -1969,29 +1978,34 @@ impl Actor {
 
     // ---- sessions ----
 
-    /// `EndSession`: ends the open row of the member. With no open row it
-    /// succeeds (design 4.2).
-    async fn end_session(&mut self) -> Result<(), StoreError> {
-        // At most one row is open (`one_open_session`): end that one.
-        let open = self
-            .supervisor_store
-            .open_session_of(&self.member.id)
+    /// `EndSession`: ends the open row of the vendor session `vendor`, in
+    /// one store statement (`SupervisorStore::end_open_session`). With no
+    /// open row of `vendor` it succeeds and writes nothing (design 4.2,
+    /// issue #306): a late end never ends a newer row.
+    async fn end_session(&mut self, vendor: &SessionId, keep_note: bool) -> Result<(), StoreError> {
+        self.supervisor_store
+            .end_open_session(&self.member.id, vendor, keep_note)
             .await?;
-        if let Some(row) = open {
-            match self.supervisor_store.end_session(&row.id).await {
-                // A row that is gone has no end to write.
-                Ok(()) | Err(StoreError::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
+        if self
+            .session_row
+            .as_ref()
+            .is_some_and(|(_, open)| open == vendor)
+        {
+            self.session_row = None;
         }
-        self.session_row = None;
         Ok(())
+    }
+
+    /// The row of `vendor` ends: a mark that it owes ends with it.
+    fn forget_owed_mark(&mut self, vendor: &SessionId) {
+        if self.ready_owed.as_ref() == Some(vendor) {
+            self.ready_owed = None;
+        }
     }
 
     /// `OpenSession`: writes the row of the session. An open row of the same
     /// vendor session is a success: the effect can come again after a
-    /// failure, and again after a late `EndSession` (the reopen rule of the
-    /// machine, issue #72 note of #130).
+    /// failure.
     async fn open_session(
         &mut self,
         vendor: &SessionId,
@@ -2556,12 +2570,12 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::Transcript(_) => "Transcript",
         Effect::MemberWarning(_) => "MemberWarning",
         Effect::DropDriver => "DropDriver",
-        Effect::EndSession => "EndSession",
+        Effect::EndSession { .. } => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",
         Effect::Log(_) => "Log",
         Effect::WakeAt { .. } => "WakeAt",
         Effect::StopDriver => "StopDriver",
-        Effect::MarkReady => "MarkReady",
+        Effect::MarkReady { .. } => "MarkReady",
         Effect::OpenApproval(_) => "OpenApproval",
         Effect::AnswerPermission { .. } => "AnswerPermission",
         Effect::CloseApprovals(_) => "CloseApprovals",
@@ -2750,7 +2764,7 @@ pub(crate) mod tests {
             stopping: false,
             command_replies: VecDeque::new(),
             card_revs: ContextRevs::default(),
-            ready_owed: false,
+            ready_owed: None,
             approval_hooks: approval::ApprovalHooks::default(),
             context_hooks: context::ContextHooks::default(),
             session_hooks: session::SessionHooks::default(),
@@ -2773,9 +2787,21 @@ pub(crate) mod tests {
             .create_room(&actor.room, std::slice::from_ref(&actor.member))
             .await
             .unwrap();
-        actor.perform(Effect::MarkReady).await;
-        assert!(actor.ready_owed);
+        actor
+            .perform(Effect::MarkReady {
+                vendor: SessionId::from("v1"),
+            })
+            .await;
+        assert_eq!(actor.ready_owed, Some(SessionId::from("v1")));
         assert!(actor.ready.is_empty(), "no EffectFailed");
+        // Issue #306: a late end of an older session keeps the owed mark.
+        actor
+            .perform(Effect::EndSession {
+                vendor: SessionId::from("v0"),
+                keep_note: false,
+            })
+            .await;
+        assert_eq!(actor.ready_owed, Some(SessionId::from("v1")));
         actor
             .perform(Effect::OpenSession {
                 vendor: SessionId::from("v1"),
@@ -2783,7 +2809,7 @@ pub(crate) mod tests {
                 origin: SessionOrigin::Adopted,
             })
             .await;
-        assert!(!actor.ready_owed);
+        assert_eq!(actor.ready_owed, None);
         let facts = actor
             .supervisor_store
             .start_facts(&actor.member.id)
@@ -2850,6 +2876,51 @@ pub(crate) mod tests {
             actor.ready.pop_front(),
             Some(Input::HandoffEnded(Err(StoreError::NotFound(_))))
         ));
+    }
+
+    /// Issue #306: `EndSession` ends only the open row of its vendor ID. A
+    /// late end of an older session is a success that writes nothing.
+    #[tokio::test]
+    async fn end_session_ends_only_the_row_of_its_session() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&actor.member))
+            .await
+            .unwrap();
+        actor
+            .perform(Effect::OpenSession {
+                vendor: SessionId::from("v1"),
+                route: Route::Subscription,
+                origin: SessionOrigin::Started,
+            })
+            .await;
+        let end = |vendor: &str| Effect::EndSession {
+            vendor: SessionId::from(vendor),
+            keep_note: false,
+        };
+        let open_vendor = |actor: &Actor| {
+            let store = actor.supervisor_store.clone();
+            let member = actor.member.id.clone();
+            async move {
+                store
+                    .open_session_of(&member)
+                    .await
+                    .unwrap()
+                    .map(|row| row.vendor)
+            }
+        };
+        actor.perform(end("v0")).await;
+        assert!(actor.ready.is_empty(), "no EffectFailed");
+        assert_eq!(open_vendor(&actor).await, Some(SessionId::from("v1")));
+        assert!(actor.session_row.is_some());
+        actor.perform(end("v1")).await;
+        assert!(actor.ready.is_empty(), "no EffectFailed");
+        assert_eq!(open_vendor(&actor).await, None);
+        assert!(actor.session_row.is_none());
+        // A repeat is a success.
+        actor.perform(end("v1")).await;
+        assert!(actor.ready.is_empty(), "no EffectFailed");
     }
 
     #[tokio::test]

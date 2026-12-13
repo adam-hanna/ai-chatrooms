@@ -1666,7 +1666,9 @@ mod tests {
             &mut m,
             completed("f1", StopReason::Completed, vec![first]),
         ));
-        assert!(effects.contains(&Effect::MarkReady));
+        assert!(effects.contains(&Effect::MarkReady {
+            vendor: SessionId::from("s1"),
+        }));
         assert_eq!(m.state(), MemberState::Idle);
     }
 
@@ -1706,11 +1708,10 @@ mod tests {
                 }],
                 "case {case}"
             );
-            assert!(
-                !effects
-                    .iter()
-                    .any(|e| matches!(e, Effect::Start | Effect::DropDriver | Effect::EndSession))
-            );
+            assert!(!effects.iter().any(|e| matches!(
+                e,
+                Effect::Start | Effect::DropDriver | Effect::EndSession { .. }
+            )));
             assert!(
                 !effects
                     .iter()

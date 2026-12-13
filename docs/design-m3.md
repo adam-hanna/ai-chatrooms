@@ -334,10 +334,20 @@ impl SupervisorStore {
     /// PRD 8.5 step 2 (section 8.6): writes the note into the session row `id` and ends
     /// that row, in one statement. A row that ended with a note keeps its first `ended_at`
     /// (a repeat is harmless). `NotFound` with no such row, or for a row that ended with no
-    /// note. No other method writes a note: an open row never has one.
+    /// note. Only this method and `end_open_session` with `keep_note` write a note, each
+    /// into a row as it ends: an open row never has one.
     pub async fn end_session_with_note(&self, id: &SessionRowId, note: &str) -> StoreResult<()>;
-    /// The first turn of the open session completed: `ready_at` (section 6.5).
-    pub async fn mark_session_ready(&self, member: &MemberId) -> StoreResult<()>;
+    /// `Effect::EndSession` (#306): ends the open row of the vendor session `vendor`, in one
+    /// statement. `keep_note`: the row takes the note of the newest ended row of the member
+    /// as it ends (the lost session of a handoff, 6.5). `Ok(false)` and no write when the
+    /// member has no open row of `vendor` (it ended before, it never opened, another row is
+    /// open): a late or repeated end never ends a newer row.
+    pub async fn end_open_session(&self, member: &MemberId, vendor: &SessionId, keep_note: bool)
+        -> StoreResult<bool>;
+    /// The first turn of the session `vendor` completed: `ready_at` of its open row (section
+    /// 6.5). `NotFound` when the member has no open row of `vendor` (#306: never an older row).
+    pub async fn mark_session_ready(&self, member: &MemberId, vendor: &SessionId)
+        -> StoreResult<()>;
     /// What the actor needs at its start to choose the first step (section 6.5).
     pub async fn start_facts(&self, member: &MemberId) -> StoreResult<StartFacts>;
 }
@@ -394,7 +404,7 @@ impl Store {
 - Query plans: `open_approvals` and `close_approvals` use `approvals_open`, `approval_rules` uses `approval_rules`, `session_owner` uses `sessions_by_vendor` and `one_adopter`. A test checks each plan, as design 3.3 does.
 - `add_member` gives `Conflict` when `one_adopter` refuses the row: the store is the last guard of the adopt check (9.2).
 - `RoomSummary.needsApproval` is the count of active agents whose `status_json` has the state `needs_approval`. `RoomSummary::from_room` counts it from the member rows. The hub emits `RoomChanged` from `set_member_status` when that count changes (wave 0 builds this in `hub/actor.rs`, as it emits the quiet flag).
-- Wave 0 writes `end_session_with_note`, `mark_session_ready` and `start_facts` for real: the M1 start path calls `start_facts` at once.
+- Wave 0 writes `end_session_with_note`, `mark_session_ready` and `start_facts` for real: the M1 start path calls `start_facts` at once. Issue #306 adds `end_open_session`; the actor uses it for `EndSession`. `end_session(id)` of design 3.3 stays for the manager (the row of a removed member with no actor).
 
 ## 5. Drivers
 
@@ -593,7 +603,9 @@ pub enum Effect {  // M1, M2 values; changed:
     PromptFirstTurn(InputId, FirstTurnKind),  // the actor renders the text of the kind (11.5)
     OpenSession { vendor: SessionId, route: Route, origin: SessionOrigin },
     // new:
-    MarkReady,                                // the first turn of the open session completed
+    MarkReady { vendor: SessionId },          // the first turn of the session `vendor` completed (#306)
+    EndSession { vendor: SessionId, keep_note: bool },   // changed (#306): the M1 end names its row;
+                                              // `keep_note` for the lost session of a handoff (6.5)
     OpenApproval(NewApproval),
     /// The actor first writes `record` (the store refuses an answer to a closed request
     /// with `Conflict`), then answers the driver. A `Conflict` sends no driver answer.
@@ -620,7 +632,8 @@ M3 adds no effect that starts or resumes a driver. Each restart is a sequence of
 | Step | Effects, in order | First turn |
 | --- | --- | --- |
 | Restart with handoff (8.6) | `EndSessionWithNote { vendor, note }` alone; at `HandoffEnded(Ok)`: `DropDriver`, `Start`. At `HandoffEnded(Err)` nothing ends and nothing starts | `Handoff` |
-| Start fresh (9.4) | `EndSession`, `DropDriver`, `Start` | `StartFresh` |
+| Start fresh (9.4) | `EndSession { open session, keep_note: false }` (only with an open session), `DropDriver`, `Start` | `StartFresh` |
+| Resume gives `UnknownSession` (M1 row, 6.5) | `EndSession { open session, keep_note }` with `keep_note` only for the kind `Handoff`, `DropDriver`, `Start` | the kind of the lost row (`Handoff`, `StartFresh`), else `Plain` |
 | Reload (10.1) | `DropDriver`, `Resume(open session)` | none (an M1 resume) |
 | Adopt (9.3) | `Resume(adopt vendor ID)`; at `Resumed(Ok)`: `OpenSession { origin: Adopted }` | `Adopted` |
 
@@ -639,9 +652,10 @@ The actor reads `Store::start_facts` at its start and gives it to `Machine::with
 | No open session, `handoff_note` set | `Start` | `Handoff` (a crash between the end of the old session and the first turn of the new one) |
 | No open session | M1 `Start` | `Plain` (M2: `first_turn.txt` or the catch-up) |
 
-- A session that the machine starts in the same actor with a pending kind (`Handoff`, `StartFresh`) keeps that kind for its `PromptFirstTurn`. A crash before the new row opens loses only the kind `StartFresh`: the next start is `Plain`, which also has the catch-up of `members.catch_up`.
+- A session that the machine starts in the same actor with a pending kind (`Handoff`, `StartFresh`) keeps that kind for its `PromptFirstTurn`. A crash before the new row opens loses only the kind `StartFresh`: when the Start fresh ended an open row, the next start is `Plain`, which also has the catch-up of `members.catch_up`. A gap (issue #311): a Start fresh with no open row ends no row (for example after `HandoffEnded(Ok)` in `error`). When the newest ended row has a handoff note, a stop of the core before the first turn of the new session completes gives a `Handoff` start with that old note, not `Plain` or `StartFresh`.
+- A resume of a session that is not ready can give `UnknownSession` (the CLI lost the session before its first turn completed; a crash of the core is not necessary). The M1 row applies: the row ends and a new session starts, with the kind of the lost row (not for an adoption, 9.3). For the kind `Handoff` the row ends with `EndSession { keep_note: true }`: the store copies the note of the newest ended row into the row that ends, in one statement. `start_facts` does not change: the newest ended row has the note, so the first turn of the new session finds it, also after a crash (the row "No open session, `handoff_note` set"). The row of a Start fresh ends with no note, so no old note comes back (9.4). Before #306 the row ended with no note, and the member went to `error` with a lost note.
 - The new session row of `Start` opens at the first `TurnStarted` (M1). The origin is `restarted` for `Handoff` and `StartFresh`, else `started`.
-- At the completion of a first turn of the kind `Adopted`, `Handoff` or `StartFresh` with the stop reason `Completed` the machine sends `MarkReady`. A failed or interrupted first turn sends none: the agent possibly did not read the first turn, so the next start runs it again. A `MarkReady` that finds no open row (its `OpenSession` failed and waits for the retry) marks the row when that `OpenSession` succeeds. A `Plain` first turn sends none, because a row with the origin `started` needs no ready mark. Thus the M1 and M2 effect sequences do not change.
+- At the completion of a first turn of the kind `Adopted`, `Handoff` or `StartFresh` with the stop reason `Completed` the machine sends `MarkReady { vendor }` of its open session. A failed or interrupted first turn sends none: the agent possibly did not read the first turn, so the next start runs it again. A `MarkReady` that finds no open row of `vendor` (its `OpenSession` failed and waits for the retry, also while an older row waits for its `EndSession`) marks the row when the `OpenSession` of `vendor` succeeds. An end of the row of `vendor` cancels that mark. A `Plain` first turn sends none, because a row with the origin `started` needs no ready mark. Thus the M1 and M2 effect sequences do not change.
 - `PromptFirstTurn(id, kind)`: the actor renders `Plain` as in M2, and calls the hook of the kind (`actor::context::handoff_first_turn`, `actor::session::adopt_first_turn`, `actor::session::start_fresh_first_turn`) for the others.
 
 ## 7. Permission presets and approvals (PRD 6.4, F6, 11.7)
@@ -752,7 +766,7 @@ For an adopted session the card is in the instruction channel from the first com
 
 1. State `compacting`. `Effect::PromptHandoff(input)`: a turn with the trigger `handoff` and the text of `templates/handoff_request.txt`.
 2. The machine joins the `TextDelta` text of that turn (at most 32 KB; more text is cut). The handoff turn has no deliveries, takes no turn slot and adds nothing to the turn budget. It counts in the hourly turn rate, as each turn does (design-m2, decision 9).
-3. `TurnCompleted { Completed }` with a text that has a visible character: the effect `EndSessionWithNote { vendor, note }` (section 6.4), alone. The actor writes the note into the row of the old session and ends that row in one store statement (`end_session_with_note`), and gives `HandoffEnded(result)`. At `Ok` the machine calls the hook `on_handoff_done` of `context.rs` (it sends `RoomEvent(Restarted { Handoff, trigger })` and clears its step), then sends `DropDriver`, `Start` (in `error`: it keeps the kind `Handoff` for `Retry`). At `Err` the old session stays open with no note, no new session starts, and step 4 applies. The crash points: before the write, the old session resumes at the next start (M1); after the write, the start facts give the note to the next start (6.5, no open row and a note); after the new row opened, the row is `restarted` and not ready, and its first turn runs again with the note. The note is only in a row that ended in a handoff, so a later Start fresh or a later end of a row never finds an old note. The first turn of the new session is `templates/handoff_first_turn.txt` with the note and `since_seq` = `Store::last_done_seq` (section 11.5). At its first `TurnStarted` the session row opens with `origin = restarted`; at the end of that turn it is ready.
+3. `TurnCompleted { Completed }` with a text that has a visible character: the effect `EndSessionWithNote { vendor, note }` (section 6.4), alone. The actor writes the note into the row of the old session and ends that row in one store statement (`end_session_with_note`), and gives `HandoffEnded(result)`. At `Ok` the machine calls the hook `on_handoff_done` of `context.rs` (it sends `RoomEvent(Restarted { Handoff, trigger })` and clears its step), then sends `DropDriver`, `Start` (in `error`: it keeps the kind `Handoff` for `Retry`). At `Err` the old session stays open with no note, no new session starts, and step 4 applies. The crash points: before the write, the old session resumes at the next start (M1); after the write, the start facts give the note to the next start (6.5, no open row and a note); after the new row opened, the row is `restarted` and not ready, and its first turn runs again with the note. The note is in a row that ended in a handoff, or in the row of its new session when the CLI lost that session before its first turn completed (6.5, `EndSession { keep_note: true }`). Each other end writes no note: a Start fresh, a remove, or the loss of a session that owes no handoff. Thus `start_facts` gives the note while a new session of the handoff did not complete its first turn. A later Start fresh that ends an open row never finds an old note. A Start fresh with no open row ends no row, so a stop of the core before the first turn of its new session completes gives a `Handoff` start with the old note (issue #311, a gap). The first turn of the new session is `templates/handoff_first_turn.txt` with the note and `since_seq` = `Store::last_done_seq` (section 11.5). At its first `TurnStarted` the session row opens with `origin = restarted`; at the end of that turn it is ready.
 4. Any other end (failed, interrupted, empty text, exit, or a failed `EndSessionWithNote`): `RoomEvent(RestartFailed)`, `idle` on the old session. No session ends. `mod.rs` calls `on_handoff_turn_aborted` when an exit, a stop or a shutdown ends the handoff turn, and `on_handoff_end_failed` when the write failed.
 
 The new session gets the full launch settings and a new card, so the hub learns no new `seen`: the next update can come one time more (design-m2 7.1).
@@ -796,7 +810,7 @@ After the adoption turn completed, each later start is an M1 resume. `members.ad
 
 ### 9.4 Start fresh (PRD 8.6)
 
-For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFresh`: the effects `EndSession`, `DropDriver`, `Start` (6.4), and a new session whose first turn (`StartFresh`) is `templates/start_fresh.txt` with the catch-up of the last 20 messages before now (design-m2 7.4 form). `RoomEvent(Restarted { StartFresh })`. The context of the old session is lost; the UI says so in the confirmation. The catch-up can hold messages whose deliveries to the member are still `pending`. They come again in the next delivery turn, so no delivery is lost. While the call of the failed step is still pending, Start fresh waits for its result, as Retry does (#280). As for Retry, the command then answers `Ok(())` at once and does not wait for the new session.
+For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFresh`: the effects `EndSession` (with no note, `keep_note: false`), `DropDriver`, `Start` (6.4), and a new session whose first turn (`StartFresh`) is `templates/start_fresh.txt` with the catch-up of the last 20 messages before now (design-m2 7.4 form). `RoomEvent(Restarted { StartFresh })`. The context of the old session is lost; the UI says so in the confirmation. The catch-up can hold messages whose deliveries to the member are still `pending`. They come again in the next delivery turn, so no delivery is lost. While the call of the failed step is still pending, Start fresh waits for its result, as Retry does (#280). As for Retry, the command then answers `Ok(())` at once and does not wait for the new session.
 
 ## 10. Edit and Stop turn
 
@@ -1133,6 +1147,7 @@ About 11 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
 | design 3.1 `sessions` | `ready_at` (section 4.1) |
 | design 3.2 writers | `approvals` is a supervisor table |
 | design 4.2 `Effect::PromptFirstTurn`, `Effect::OpenSession`, `Machine::new` | The first turn kind, the origin, the start facts (sections 6.4, 6.5) |
+| design 4.2 `Effect::EndSession` and its result row | Names its row (`vendor`) and has `keep_note`. A late end never ends a newer row, so the reopen rule of #127 ends (#306; sections 4.2, 6.4, 6.5) |
 | design 4.2 `TurnNote` | `TurnExtras` (section 11.5) |
 | design 4.2 the M1 row "resume gives `UnknownSession`: start a new session" | Not for the first resume of an adopted session (9.3) |
 | design 4.2 "A definite error wins", design 7 `MemberErrorKind` | `SessionBusy` from `start` or `resume` is a definite error with its own kind (9.3, #308) |
@@ -1153,7 +1168,7 @@ About 11 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
 - **The handoff text.** The machine joins the `TextDelta` of the handoff request turn, at most `MAX_HANDOFF_NOTE_BYTES` (32 KB), cut at a char boundary. The input of this turn never gets `FinishInputs`.
 - **`ResetSeen`** has no payload: the actor keeps the revisions of its card (`card_revs`, from `render_instructions`, which now returns them with the text).
 - **Interrupt and the answer to a request** go to the driver while a turn runs. The actor calls them with `side_call`: it takes the driver with `try_lock`, else the result is `TurnRunning`.
-- **Start facts.** An open row with the origin `restarted` that is not ready and has no note gives `StartFresh` again. A failed resume with `UnknownSession` (not of an adoption) starts a new session with the first turn kind of the old row. An open row never has a note: only `end_session_with_note` writes one, into a row as it ends.
+- **Start facts.** An open row with the origin `restarted` that is not ready and has no note gives `StartFresh` again. A failed resume with `UnknownSession` (not of an adoption) starts a new session with the first turn kind of the old row. An open row never has a note: only `end_session_with_note` writes one, into a row as it ends (#306 adds `end_open_session` with `keep_note`).
 - **The manager.** A full inbox of a member gives a forward task, so that the manager never waits. `AnswerApproval` reads the approval row in a task to find the member, then sends `Answer` to its actor. `close_stale` runs before the scan of the rooms.
 - **`DriverEvent::PermissionRequest`** has its fields in a box (`PermissionRequest(Box<PermissionRequest>)`). The two new fields made each `DriverEvent` 48 bytes larger, and the memory bound of one Claude line (`tests/claude_line_memory.rs`, "minimal tool results") failed. With the box the size of `DriverEvent` does not change. The Codex queue counts the box in the memory of the event.
 - **`request_compact`** is in the tool list of the moderator and calls the hub (`HubHandle::request_compact`); the result is `{"member", "action"}`, with the name of the member row. #276 builds the hub side (`hub/members.rs`). The bus tests that list the moderator tools have the seventh tool.
