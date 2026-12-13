@@ -1,0 +1,74 @@
+/*
+ * The settings page (issue #283). It uses the tokens on :root and the classes
+ * hint, field-error and primary of src/styles.css. Each class here starts
+ * with "settings-".
+ */
+
+.settings-page {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: var(--space-4);
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.settings-header h1 {
+  margin: 0;
+  font-size: 1.4rem;
+}
+
+.settings-group {
+  min-width: 0;
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+}
+
+.settings-group legend {
+  padding: 0 var(--space-1);
+  font-weight: 600;
+}
+
+.settings-field {
+  margin-top: var(--space-3);
+}
+
+.settings-field > label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: var(--space-1);
+}
+
+.settings-field > label.settings-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.settings-preset {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.settings-warning {
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text);
+  background: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+}
+
+.settings-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}

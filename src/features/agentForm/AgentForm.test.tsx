@@ -412,11 +412,11 @@ describe("the worktree toggle", () => {
 });
 
 describe("the permission preset", () => {
-  test("it shows Full auto, locked, with the badge", async () => {
+  test("an agent on Full auto shows the preset with the badge", async () => {
     renderForm();
     await settle();
     const preset = select("Permission preset");
-    expect(preset.disabled).toBe(true);
+    expect(preset.disabled).toBe(false);
     expect(preset.value).toBe("full_auto");
     expect(screen.getByText("Full auto: this agent runs commands without asking")).toBeTruthy();
   });
