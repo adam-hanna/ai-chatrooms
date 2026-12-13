@@ -194,6 +194,7 @@ function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
             showErrors={showErrors}
             defaults={props.defaults}
             rules={props.rules}
+            memberId={member.id}
           />
           {offer !== null && (
             <p className="hint members-edit-offer">
