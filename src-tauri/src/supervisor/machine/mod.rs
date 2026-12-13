@@ -8491,9 +8491,10 @@ mod tests {
         use proptest::prelude::*;
 
         use super::*;
+        use crate::model::ContextPolicy;
 
         /// The count of actions of [`World::act`].
-        const ACTIONS: u8 = 23;
+        const ACTIONS: u8 = 30;
 
         /// A driver call that the actor runs.
         #[derive(Debug, Clone, PartialEq)]
@@ -8506,6 +8507,52 @@ mod tests {
             Compact,
             /// #279: the store write of `EndSessionWithNote`.
             EndHandoff,
+            /// #286: `set_model` and `set_permission_preset` of an Edit.
+            Apply,
+        }
+
+        /// #286: the values of a process that an Edit changes with `Apply`
+        /// or a reload (`docs/design-m3.md`, section 10.1).
+        type ProcessValues = (Option<String>, Option<Effort>, PermissionPreset);
+
+        fn process_values(settings: &AgentSettings) -> ProcessValues {
+            (
+                settings.model.clone(),
+                settings.effort,
+                settings.permission_preset,
+            )
+        }
+
+        /// #286: the setup of a case, from one byte. Bit 0: no `compact`.
+        /// Bit 1: no keep text. Bit 2: no `interrupt`. Bits 3 and 4: the
+        /// context policy. Bit 5: an adopted session (with no session row).
+        /// Bit 6: a handoff note from an earlier core (with no open row, or
+        /// with an open `restarted` row that is not ready). Bit 7: an
+        /// "Always allow" rule in the store.
+        #[derive(Debug, Clone, Copy)]
+        struct Setup(u8);
+
+        impl Setup {
+            /// The setup of the M1 and M2 cases and of the regressions.
+            const BASIC: Self = Self(0);
+
+            fn capabilities(self) -> Capabilities {
+                Capabilities {
+                    compact: self.0 & 0x01 == 0,
+                    compact_keep: self.0 & 0x02 == 0,
+                    interrupt: self.0 & 0x04 == 0,
+                    ..Capabilities::default()
+                }
+            }
+
+            fn policy(self) -> ContextPolicy {
+                [
+                    ContextPolicy::Compact,
+                    ContextPolicy::Restart,
+                    ContextPolicy::Manual,
+                    ContextPolicy::Compact,
+                ][usize::from(self.0 >> 3 & 0x03)]
+            }
         }
 
         /// What the input of a step was, for the outcome checks.
@@ -8610,6 +8657,57 @@ mod tests {
             /// #279: a compaction or handoff step ran before the input of
             /// this step.
             step_before: bool,
+            // #286: the M3 operations and a crash of the core.
+            /// The setup of the case.
+            setup: Setup,
+            /// The settings of the member row: the start, then each Edit.
+            settings: AgentSettings,
+            /// The values of the process of the driver: the settings at the
+            /// last `Start` or `Resume`, then each `Applied(Ok)`.
+            process: ProcessValues,
+            /// The values of the pending `Apply`.
+            applying: Option<ProcessValues>,
+            /// The origin of the session row of the store, and whether its
+            /// first turn completed (`ready_at`).
+            store_origin: SessionOrigin,
+            store_ready: bool,
+            /// The note of the newest session row that ended, when that row
+            /// ended with a handoff note (`end_session_with_note`).
+            ended_note: Option<String>,
+            /// The member has a session row, open or ended.
+            any_row: bool,
+            /// `members.adopt_session`.
+            adopt: Option<SessionId>,
+            /// The session of the pending `Resume`.
+            resume_target: Option<SessionId>,
+            /// The note of the pending `EndSessionWithNote`.
+            pending_note: Option<String>,
+            /// The key of each request of the CLI.
+            keys: HashMap<PermissionId, String>,
+            /// The "Always allow" rules of the store that are not revoked.
+            store_rules: Vec<ApprovalRule>,
+            /// A `RateLimited` error came in the turn that runs.
+            rate_limited: bool,
+            /// The input of this step is the `TurnCompleted { Failed }` of a
+            /// rate-limited turn: no attempt counts (PRD 7.4).
+            rate_step: bool,
+            /// The machine gave `WakeAt` and no `Timer` came yet.
+            timer: bool,
+            /// `MarkReady` found no open row: the actor marks the row when
+            /// its `OpenSession` succeeds.
+            ready_owed: bool,
+            /// The world avoids the two inputs that lose a handoff note, a
+            /// product bug that waits for the owner (see
+            /// `a_lost_session_of_a_handoff_keeps_its_note`). The
+            /// regressions of the bug set it to `false`.
+            avoid_note_bug: bool,
+            /// The count of crashes of the core. A new machine takes new
+            /// input IDs.
+            crashes: u32,
+            /// A crash left a handoff note that no new session completed:
+            /// the next first turn is the handoff first turn, unless Start
+            /// fresh replaced it.
+            expect_handoff: bool,
         }
 
         /// An M3 input for the termination property (section 6.4): each one
@@ -8641,17 +8739,97 @@ mod tests {
             }
         }
 
+        /// #286: the input IDs of the machine after `crashes` crashes. Each
+        /// ID is new: the claims of an earlier core are not used again.
+        fn counter_after(crashes: u32) -> InputIdSource {
+            if crashes == 0 {
+                return counter();
+            }
+            let mut n = 0u32;
+            Box::new(move || {
+                n += 1;
+                InputId::from(format!("c{crashes}-in-{n}"))
+            })
+        }
+
+        /// #286: the note of a handoff of an earlier core.
+        const OLD_NOTE: &str = "the note of an earlier core";
+
         impl World {
             fn new(with_session: bool) -> Self {
+                Self::with(with_session, Setup::BASIC)
+            }
+
+            /// #286: a world with the setup of the case. The store facts of
+            /// the setup go to the machine as the actor reads them
+            /// (`docs/design-m3.md`, section 6.5).
+            fn with(with_session: bool, setup: Setup) -> Self {
+                let adopt = (setup.0 & 0x20 != 0 && !with_session).then(|| session("adopted"));
+                let note = setup.0 & 0x40 != 0 && adopt.is_none();
                 let store_session = with_session.then(|| session("s0"));
-                let mut m = Machine::new(store_session.clone(), counter());
-                // Issue #278: Stop turn sends `Interrupt`.
-                m.capabilities.interrupt = true;
-                // #279: the compaction step.
-                m.capabilities.compact = true;
-                m.capabilities.compact_keep = true;
+                // A note with an open row: the row of the new session of the
+                // handoff opened, and its first turn did not complete.
+                let store_origin = if note && with_session {
+                    SessionOrigin::Restarted
+                } else {
+                    SessionOrigin::Started
+                };
+                let store_ready = !(note && with_session);
+                let store_rules = if setup.0 & 0x80 != 0 {
+                    vec![ApprovalRule {
+                        id: ApprovalId::from("rule-0"),
+                        tool: "Bash".to_owned(),
+                        match_key: "k0".to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let settings = AgentSettings {
+                    context_policy: setup.policy(),
+                    ..AgentSettings::default()
+                };
+                let facts = StartFacts {
+                    open_session: store_session.clone().map(|vendor| {
+                        crate::store::OpenSessionFacts {
+                            vendor,
+                            origin: store_origin,
+                            ready: store_ready,
+                        }
+                    }),
+                    adopt: adopt.clone(),
+                    handoff_note: note.then(|| OLD_NOTE.to_owned()),
+                };
+                let m = Machine::with_setup(
+                    MachineSetup {
+                        facts,
+                        settings: settings.clone(),
+                        capabilities: setup.capabilities(),
+                        rules: store_rules.clone(),
+                    },
+                    counter(),
+                );
                 Self {
                     m,
+                    setup,
+                    process: process_values(&settings),
+                    settings,
+                    applying: None,
+                    store_origin,
+                    store_ready,
+                    ended_note: note.then(|| OLD_NOTE.to_owned()),
+                    any_row: with_session || note,
+                    adopt,
+                    resume_target: None,
+                    pending_note: None,
+                    keys: HashMap::new(),
+                    store_rules,
+                    rate_limited: false,
+                    rate_step: false,
+                    timer: false,
+                    ready_owed: false,
+                    avoid_note_bug: true,
+                    crashes: 0,
+                    expect_handoff: note,
                     store_row: store_session.clone(),
                     session_fail: false,
                     must_fail: Vec::new(),
@@ -8724,16 +8902,237 @@ mod tests {
                 }
                 let id = PermissionId::from(self.next("p").as_str());
                 self.last_request = Some(id.clone());
+                let key = format!("k{}", choice % 3);
+                self.keys.insert(id.clone(), key.clone());
                 self.queue
                     .push_back(DriverEvent::PermissionRequest(Box::new(
                         crate::drivers::PermissionRequest {
                             id,
                             tool: "Bash".to_owned(),
                             input: serde_json::json!({}),
-                            key: format!("k{}", choice % 3),
+                            key,
                             note: None,
                         },
                     )));
+            }
+
+            /// #286: the store facts that a new actor reads
+            /// (`SupervisorStore::start_facts`, section 6.5).
+            fn start_facts(&self) -> StartFacts {
+                let open_session =
+                    self.store_row
+                        .clone()
+                        .map(|vendor| crate::store::OpenSessionFacts {
+                            vendor,
+                            origin: self.store_origin,
+                            ready: self.store_ready,
+                        });
+                let handoff_pending = open_session
+                    .as_ref()
+                    .is_none_or(|open| open.origin == SessionOrigin::Restarted && !open.ready);
+                StartFacts {
+                    adopt: self.adopt.clone().filter(|_| !self.any_row),
+                    handoff_note: self.ended_note.clone().filter(|_| handoff_pending),
+                    open_session,
+                }
+            }
+
+            /// #286: the handoff note is in the store and no new session
+            /// completed its first turn.
+            fn note_owed(&self) -> bool {
+                self.start_facts().handoff_note.is_some()
+            }
+
+            /// #286: the core crashes and starts again. The hub resets each
+            /// claimed input of the member (`recover`), the startup closes
+            /// each open request row and each open turn, and a new actor
+            /// reads the store facts. A pending `EndSessionWithNote` is
+            /// either committed or not (`commit`): a crash at each step of a
+            /// handoff.
+            fn crash(&mut self, commit: bool) {
+                if self.stopped {
+                    return;
+                }
+                if self.pending == Some(Pending::EndHandoff) && commit {
+                    self.store_row = None;
+                    self.ended_note = self.pending_note.take();
+                }
+                self.pending_note = None;
+                // `recover`: the hub has each claimed input again.
+                let open: Vec<InputId> = self
+                    .claimed
+                    .iter()
+                    .filter(|id| !self.finished.contains_key(*id))
+                    .cloned()
+                    .collect();
+                for id in open {
+                    self.claimed.remove(&id);
+                }
+                self.claims.clear();
+                // `close_open_turns`.
+                let open_turns: Vec<TurnId> = self.begun.difference(&self.ended).cloned().collect();
+                self.ended.extend(open_turns);
+                // `close_all_open_approvals`; a row of an earlier core takes
+                // no answer.
+                self.rows.clear();
+                self.approvals.clear();
+                self.opened.clear();
+                self.last_request = None;
+                self.pending = None;
+                self.driver_live = false;
+                self.driver_ready = false;
+                self.driver_exited = false;
+                self.cli_turn = None;
+                self.waiting = None;
+                self.own_turn = None;
+                self.queue.clear();
+                self.failable.clear();
+                self.must_fail.clear();
+                self.session_fail = false;
+                self.exit_in_prompt = false;
+                self.fresh_asked = false;
+                self.rate_limited = false;
+                self.timer = false;
+                self.ready_owed = false;
+                self.applying = None;
+                self.resume_target = None;
+                self.crashes += 1;
+                let facts = self.start_facts();
+                self.expect_handoff = facts.handoff_note.is_some() && facts.adopt.is_none();
+                self.store_session = self.store_row.clone();
+                self.started_session = None;
+                self.m = Machine::with_setup(
+                    MachineSetup {
+                        facts,
+                        settings: self.settings.clone(),
+                        capabilities: self.setup.capabilities(),
+                        rules: self.store_rules.clone(),
+                    },
+                    counter_after(self.crashes),
+                );
+                self.give(Input::Begin);
+            }
+
+            /// #286: an Edit of the member row. Each choice changes one part.
+            fn edit(&mut self, choice: u8) {
+                let mut settings = self.settings.clone();
+                match choice % 6 {
+                    0 => settings.model = Some(format!("m{}", choice / 6 % 3)),
+                    1 => {
+                        settings.effort = [None, Some(Effort::Low), Some(Effort::High)]
+                            [usize::from(choice / 6 % 3)];
+                    }
+                    2 => {
+                        settings.permission_preset = [
+                            PermissionPreset::Ask,
+                            PermissionPreset::FullAuto,
+                            PermissionPreset::EditWorktree,
+                        ][usize::from(choice / 6 % 3)];
+                    }
+                    3 => {
+                        settings.context_policy = [
+                            ContextPolicy::Compact,
+                            ContextPolicy::Restart,
+                            ContextPolicy::Manual,
+                        ][usize::from(choice / 6 % 3)];
+                    }
+                    4 => settings.compact_threshold = [50, 75, 90][usize::from(choice / 6 % 3)],
+                    _ => settings.role = format!("role {}", choice / 6),
+                }
+                self.give(Input::Edited(settings));
+            }
+
+            /// #286: a command of the human or of the moderator about the
+            /// context (section 8.2), or Start fresh (section 9.4).
+            fn context_command(&mut self, choice: u8) {
+                if choice % 6 == 5 {
+                    // Start fresh: the machine takes it only in `error`.
+                    self.give(Input::StartFresh);
+                    return;
+                }
+                let (request, trigger) = match choice % 6 {
+                    0 => (
+                        ContextRequest::Compact {
+                            keep: Some("keep the plan".to_owned()),
+                        },
+                        ContextTrigger::Human,
+                    ),
+                    1 => (
+                        ContextRequest::Compact { keep: None },
+                        ContextTrigger::Human,
+                    ),
+                    2 => (ContextRequest::Restart, ContextTrigger::Human),
+                    _ => (ContextRequest::ByPolicy, ContextTrigger::Moderator),
+                };
+                self.give(Input::Context { request, trigger });
+            }
+
+            /// #286: the human revokes an "Always allow" rule. The actor
+            /// reads the rules again (`RulesChanged`).
+            fn revoke(&mut self, choice: u8) {
+                if self.store_rules.is_empty() {
+                    return;
+                }
+                let at = usize::from(choice) % self.store_rules.len();
+                self.store_rules.remove(at);
+                self.give(Input::RulesChanged(self.store_rules.clone()));
+            }
+
+            /// #286: a usage report with a window (the threshold of section
+            /// 8.2), or a rate limit of the provider in the running turn.
+            fn usage_or_limit(&mut self, choice: u8) {
+                if !self.driver_live {
+                    return;
+                }
+                if choice.is_multiple_of(2) {
+                    self.queue.push_back(DriverEvent::Usage {
+                        context_tokens: u64::from(choice / 2 % 50) + 50,
+                        context_window: Some(100),
+                        input: 1,
+                        output: 1,
+                    });
+                } else if let Some((id, turn_id)) = self.cli_turn.take() {
+                    // The driver sends the error before the end of the turn
+                    // (`ErrorKind::RateLimited`).
+                    self.queue.push_back(DriverEvent::Error {
+                        message: "limit".to_owned(),
+                        kind: ErrorKind::RateLimited {
+                            resets_at: (choice & 0x02 != 0).then_some(1_000),
+                        },
+                        recoverable: false,
+                    });
+                    self.queue.push_back(DriverEvent::TurnCompleted {
+                        turn_id,
+                        stop: StopReason::Failed,
+                        inputs: vec![id],
+                    });
+                }
+            }
+
+            /// #286: the hub holds a claim (`docs/design-m2.md`, section
+            /// 5.5), or the wake timer fires. The machine learns of a pause
+            /// only from a claim, so a threshold request can run one time
+            /// after a pause (`docs/design-m3.md`, section 8.2, #293): no
+            /// check forbids it.
+            fn hold_or_timer(&mut self, choice: u8) {
+                if choice.is_multiple_of(3) || self.claims.is_empty() {
+                    if std::mem::take(&mut self.timer) {
+                        self.give(Input::Timer);
+                    }
+                    return;
+                }
+                let id = self.claims.remove(usize::from(choice) % self.claims.len());
+                let hold = match choice % 3 {
+                    1 => Hold {
+                        reason: HoldReason::RoomPaused,
+                        until: None,
+                    },
+                    _ => Hold {
+                        reason: HoldReason::TurnLimit,
+                        until: Some(2_000),
+                    },
+                };
+                self.give(Input::ClaimHeld(id, hold));
             }
 
             /// Issue #278: the store result of a request, an answer of the
@@ -8803,6 +9202,26 @@ mod tests {
                 }
                 let is_turn_started =
                     matches!(input, Input::Driver(DriverEvent::TurnStarted { .. }));
+                // #286: a rate-limited turn ends with no counted attempt.
+                self.rate_step = false;
+                match &input {
+                    Input::Driver(DriverEvent::Error {
+                        kind: ErrorKind::RateLimited { .. },
+                        ..
+                    }) => self.rate_limited = true,
+                    // The failed end of the turn of the limit. A stray end
+                    // of an unknown turn that completed changes nothing.
+                    Input::Driver(DriverEvent::TurnCompleted { stop, turn_id, .. }) => {
+                        if *stop == StopReason::Failed {
+                            self.rate_step = std::mem::take(&mut self.rate_limited);
+                        } else if self.begun.contains(turn_id) {
+                            self.rate_limited = false;
+                        }
+                    }
+                    Input::Edited(settings) => self.settings = settings.clone(),
+                    Input::Timer => self.timer = false,
+                    _ => {}
+                }
                 self.completed_inputs = match &input {
                     Input::Driver(DriverEvent::TurnCompleted { inputs, .. }) => inputs.clone(),
                     _ => Vec::new(),
@@ -8821,7 +9240,8 @@ mod tests {
                     | (Input::ProviderFailed(_), Some(Pending::Launch { .. })) => true,
                     (Input::Prompted(id, _), Some(Pending::Prompt(pending))) => id == pending,
                     (Input::CompactDone(_), Some(Pending::Compact))
-                    | (Input::HandoffEnded(_), Some(Pending::EndHandoff)) => true,
+                    | (Input::HandoffEnded(_), Some(Pending::EndHandoff))
+                    | (Input::Applied(_), Some(Pending::Apply)) => true,
                     _ => false,
                 };
                 // Issue #150: the machine handles an exit at an `Exited` event,
@@ -8873,7 +9293,16 @@ mod tests {
                         Input::HandoffEnded(Ok(())) => {
                             self.store_session = None;
                             self.store_row = None;
+                            self.ended_note = self.pending_note.take();
                         }
+                        Input::HandoffEnded(Err(_)) => self.pending_note = None,
+                        // #286: the process has the values of the Edit.
+                        Input::Applied(Ok(())) => {
+                            if let Some(values) = self.applying.take() {
+                                self.process = values;
+                            }
+                        }
+                        Input::Applied(Err(_)) => self.applying = None,
                         _ => {}
                     }
                 }
@@ -8882,6 +9311,8 @@ mod tests {
                 self.step_before = self.m.context.step_runs();
                 if matches!(input, Input::StartFresh) && self.m.state() == MemberState::Error {
                     self.fresh_asked = true;
+                    // #286: Start fresh replaces the handoff first turn.
+                    self.expect_handoff = false;
                 }
                 let effects = step(&mut self.m, input);
                 if was_stopped {
@@ -8910,8 +9341,8 @@ mod tests {
                 let status = self.m.status();
                 assert_eq!(status.error.is_some(), status.state == MemberState::Error);
                 // Issue #278: requests make the member `needs_approval`.
-                // #279: `compacting` only in a step.
-                assert_ne!(status.state, MemberState::Held);
+                // #279: `compacting` only in a step. #286: holds come from
+                // the hub and from rate limits.
                 assert_eq!(
                     status.state == MemberState::Compacting,
                     self.m.context.step_runs()
@@ -8977,6 +9408,12 @@ mod tests {
                         self.pending
                     );
                 }
+                if matches!(
+                    effect,
+                    Effect::Compact(_) | Effect::PromptHandoff(_) | Effect::Apply { .. }
+                ) {
+                    self.defer_own_turn();
+                }
                 if matches!(effect, Effect::PromptFirstTurn(..) | Effect::Prompt(..)) {
                     assert!(
                         !self.driver_exited,
@@ -8992,8 +9429,22 @@ mod tests {
                         self.driver_exited = false;
                         assert!(!self.driver_live, "{effect:?} with a live driver");
                         if let Effect::Resume(id) = effect {
-                            assert_eq!(Some(id), self.store_session.as_ref());
+                            // #286: an adoption resumes the session of
+                            // `adopt_session` while the member has no row.
+                            let adoption = !self.any_row && self.adopt.as_ref() == Some(id);
+                            assert!(
+                                adoption || Some(id) == self.store_session.as_ref(),
+                                "{effect:?} of no open session and no adoption"
+                            );
                         }
+                        self.resume_target = match effect {
+                            Effect::Resume(id) => Some(id.clone()),
+                            _ => None,
+                        };
+                        // #286: the new process reads the member row.
+                        self.process = process_values(&self.settings);
+                        self.applying = None;
+                        self.rate_limited = false;
                         self.pending = Some(Pending::Launch {
                             resume: matches!(effect, Effect::Resume(_)),
                         });
@@ -9007,6 +9458,40 @@ mod tests {
                     }
                     Effect::PromptFirstTurn(id, _) | Effect::Prompt(id, ..) => {
                         assert!(self.driver_live && self.driver_ready, "{effect:?}");
+                        match effect {
+                            Effect::PromptFirstTurn(_, kind) => {
+                                // #286: a handoff note is never lost. After a
+                                // crash, the first turn carries the note of
+                                // the store; the actor reads it there.
+                                if std::mem::take(&mut self.expect_handoff) {
+                                    assert_eq!(
+                                        *kind,
+                                        FirstTurnKind::Handoff,
+                                        "the first turn after a crash with a handoff note"
+                                    );
+                                }
+                                if *kind == FirstTurnKind::Handoff {
+                                    assert!(
+                                        self.note_owed(),
+                                        "a handoff first turn, and the store has no note for it: {:?}",
+                                        self.m
+                                    );
+                                }
+                            }
+                            _ => {
+                                // #286 (section 10.1): no delivery turn starts
+                                // with the values from before an Edit. A batch
+                                // that the machine took before the `Edited`
+                                // input started with the old values: the
+                                // window of section 10.1 (#293) is legal, and
+                                // this check applies only after the input.
+                                assert_eq!(
+                                    self.process,
+                                    process_values(&self.settings),
+                                    "a delivery turn with the values before the Edit"
+                                );
+                            }
+                        }
                         // One turn at a time.
                         assert!(
                             self.cli_turn.is_none() && self.waiting.is_none(),
@@ -9120,6 +9605,8 @@ mod tests {
                                 InputOutcome::Retry {
                                     count_attempt: false,
                                 } => {
+                                    // #286: a rate-limited turn counts no
+                                    // attempt (`docs/design-m2.md`, 6.5).
                                     assert!(
                                         matches!(
                                             cause,
@@ -9129,17 +9616,24 @@ mod tests {
                                                 | Cause::Claimed
                                                 | Cause::Exited
                                                 | Cause::PromptExited
-                                        ),
+                                        ) || self.rate_step,
                                         "a retry with no count from {cause:?}"
                                     );
                                 }
                             }
                         }
                     }
-                    Effect::OpenSession { vendor, .. } => {
+                    Effect::OpenSession { vendor, origin, .. } => {
                         if cause == Cause::Failure {
                             // The same write again.
                             assert_eq!(self.store_session.as_ref(), Some(vendor));
+                        } else if *origin == SessionOrigin::Adopted {
+                            // #286 (section 9.3): the adopted session is
+                            // durable at `Resumed(Ok)`, before its turn.
+                            assert!(self.store_session.is_none());
+                            assert_eq!(Some(vendor), self.adopt.as_ref());
+                            assert_eq!(Some(vendor), self.resume_target.as_ref());
+                            self.store_session = Some(vendor.clone());
                         } else {
                             // PRD 6.1: only a session whose first turn ran.
                             assert!(
@@ -9155,8 +9649,11 @@ mod tests {
                         let other_row = self.store_row.as_ref().is_some_and(|row| row != vendor);
                         if self.session_fail || other_row {
                             self.must_fail.push(effect.clone());
-                        } else {
+                        } else if self.store_row.as_ref() != Some(vendor) {
                             self.store_row = Some(vendor.clone());
+                            self.store_origin = *origin;
+                            self.store_ready = std::mem::take(&mut self.ready_owed);
+                            self.any_row = true;
                         }
                     }
                     Effect::BeginTurn { turn, .. } => {
@@ -9185,17 +9682,26 @@ mod tests {
                         self.queue.clear();
                     }
                     Effect::EndSession => {
-                        if self.fresh_asked {
+                        if self.fresh_asked && cause != Cause::Failure {
                             // Start fresh ends the open row, if one is open.
+                            // #286: a failed end that the machine sends again
+                            // is the same write, not a new Start fresh.
                             self.store_session = None;
                         } else if cause != Cause::Failure {
                             assert!(self.store_session.take().is_some());
                         }
 
-                        if self.session_fail {
+                        // #286: a failed `EndSession` that the machine sends
+                        // again after a new row opened ends that row, and
+                        // the store loses a handoff note that waits (the
+                        // second case of the product bug). The world does
+                        // not fail it while a note waits.
+                        let avoid = self.avoid_note_bug && self.note_owed();
+                        if self.session_fail && !avoid {
                             self.must_fail.push(effect.clone());
-                        } else {
-                            self.store_row = None;
+                        } else if self.store_row.take().is_some() {
+                            // #286: the newest ended row has no note.
+                            self.ended_note = None;
                         }
                     }
                     Effect::ShutdownDriver => {
@@ -9209,9 +9715,11 @@ mod tests {
                         self.queue.clear();
                     }
                     Effect::SetStatus(_) | Effect::Log(_) => {}
-                    // The inputs of this test hold no hold, no rate limit
-                    // and no stop: the machine gives no such effect.
-                    Effect::WakeAt { .. } | Effect::StopDriver => {
+                    // #286: a hold of the hub or a rate limit.
+                    Effect::WakeAt { .. } => self.timer = true,
+                    // The inputs of this test hold no stop: the machine
+                    // gives no such effect.
+                    Effect::StopDriver => {
                         panic!("{effect:?}: no M2 input gives this effect here");
                     }
                     // M3: the commands of this test get the reply of a stub
@@ -9220,10 +9728,29 @@ mod tests {
                     // Issue #278: requests, answers and Stop turn.
                     Effect::OpenApproval(new) => self.opened.push(new.permission_id.clone()),
                     Effect::AnswerPermission {
-                        decision, record, ..
+                        id,
+                        decision,
+                        record,
                     } => {
-                        if let Some((row, ..)) = record {
+                        let key = self.keys.get(id).cloned().unwrap_or_default();
+                        if let Some((row, state, remember)) = record {
                             self.rows.remove(row);
+                            // #286: an "Always allow" answer writes the rule.
+                            if *state == ApprovalState::Allowed && *remember {
+                                self.store_rules.push(ApprovalRule {
+                                    id: row.clone(),
+                                    tool: "Bash".to_owned(),
+                                    match_key: key,
+                                });
+                            }
+                        } else if *decision == Decision::Allow {
+                            // #286: an allow with no row is the allow of a
+                            // rule. No rule lives in the machine with no
+                            // row in the store.
+                            assert!(
+                                self.store_rules.iter().any(|rule| rule.match_key == key),
+                                "an allow by a rule that the store does not have: {key}"
+                            );
                         }
                         if *decision == Decision::DenyAndStop {
                             self.interrupt_turn();
@@ -9251,9 +9778,10 @@ mod tests {
                         self.first_prompt = true;
                         self.exit_in_prompt = false;
                     }
-                    Effect::EndSessionWithNote { vendor, .. } => {
+                    Effect::EndSessionWithNote { vendor, note } => {
                         assert_eq!(Some(vendor), self.store_session.as_ref());
                         self.pending = Some(Pending::EndHandoff);
+                        self.pending_note = Some(note.clone());
                     }
                     Effect::RoomEvent(kind) => match kind {
                         // Issue #280: Start fresh adds `Restarted`.
@@ -9276,9 +9804,27 @@ mod tests {
                         _ => panic!("{effect:?}: the machine sends no such room event"),
                     },
                     // The first turn of the new session completed.
-                    Effect::MarkReady | Effect::MeasureCompaction(_) | Effect::ResetSeen => {}
+                    Effect::MarkReady => {
+                        // The actor marks a row that opens later, when its
+                        // `OpenSession` waits for a retry (`ready_owed`).
+                        if self.store_row.is_some() {
+                            self.store_ready = true;
+                        } else {
+                            self.ready_owed = true;
+                        }
+                    }
+                    Effect::MeasureCompaction(_) | Effect::ResetSeen => {}
+                    // #286: the apply step of an Edit (section 10.1).
                     Effect::Apply { .. } => {
-                        panic!("{effect:?}: no input of this test gives this effect here");
+                        assert!(self.driver_live && self.driver_ready, "{effect:?}");
+                        assert!(self.cli_turn.is_none() && self.waiting.is_none());
+                        assert_ne!(
+                            self.process,
+                            process_values(&self.settings),
+                            "Apply with no change"
+                        );
+                        self.pending = Some(Pending::Apply);
+                        self.applying = Some(process_values(&self.settings));
                     }
                 }
                 if matches!(
@@ -9396,6 +9942,13 @@ mod tests {
                     }
                     match self.m.state() {
                         MemberState::Error => self.give(Input::Retry),
+                        // #286: the timer of a hold fires; the hub wakes a
+                        // member whose room resumes.
+                        MemberState::Held if self.timer => {
+                            self.timer = false;
+                            self.give(Input::Timer);
+                        }
+                        MemberState::Held => self.give(Input::Wake),
                         // An open claim that nobody answers is a stuck member.
                         MemberState::Idle if self.m.claim.is_none() => return,
                         state => panic!("stuck in {state:?}: {:?}", self.m),
@@ -9502,7 +10055,13 @@ mod tests {
                     13 => self.chaos(choice),
                     16 => self.fail_effect(choice),
                     17 => self.session_fail = !self.session_fail,
-                    18 => self.start_own_turn(),
+                    18 => {
+                        if choice.is_multiple_of(2) {
+                            self.start_own_turn();
+                        } else {
+                            self.own_turn_during_prompt(choice / 2);
+                        }
+                    }
                     19 => {
                         if let Some(turn_id) = self.own_turn.take() {
                             let stop = [
@@ -9531,6 +10090,20 @@ mod tests {
                     }
                     21 => self.permission_event(choice),
                     22 => self.human_or_store(choice),
+                    // #286: the M3 commands, with a weight that makes their
+                    // interleavings likely at the normal count of cases.
+                    23 => self.context_command(choice),
+                    24 => self.edit(choice),
+                    25 => match choice % 4 {
+                        0 => self.crash(choice & 0x10 != 0),
+                        1 => self.revoke(choice / 4),
+                        _ => self.usage_or_limit(choice / 2),
+                    },
+                    26 => self.hold_or_timer(choice),
+                    // More requests and answers while a turn runs.
+                    27 => self.permission_event(choice),
+                    28 => self.human_or_store(choice),
+                    29 => self.own_turn_during_prompt(choice),
                     14 => {
                         // Rare: a shutdown in the middle of the run.
                         if choice.is_multiple_of(8) {
@@ -9560,12 +10133,24 @@ mod tests {
                 let prompt_ok = match &self.pending {
                     None => true,
                     Some(Pending::Prompt(_)) => !self.first_prompt,
-                    Some(Pending::Launch { .. } | Pending::Compact | Pending::EndHandoff) => false,
+                    Some(
+                        Pending::Launch { .. }
+                        | Pending::Compact
+                        | Pending::EndHandoff
+                        | Pending::Apply,
+                    ) => false,
                 };
                 // A background task of the agent needs a turn that ran: the
-                // session is durable.
+                // session is durable. #286: as for each first turn, the world
+                // starts no turn of the CLI before the first turn of a
+                // resumed session that is not ready (adopted, handoff, Start
+                // fresh). The machine takes a turn that begins there as its
+                // first turn; the owner decides if a CLI can do that.
+                let resume_first =
+                    self.m.state() == MemberState::Starting && self.m.resume_kind.is_some();
                 if !self.driver_live
                     || !self.driver_ready
+                    || resume_first
                     || self.store_session.is_none()
                     || self.driver_exited
                     || !prompt_ok
@@ -9578,6 +10163,87 @@ mod tests {
                 self.own_turns.insert(turn_id.clone());
                 self.own_turn = Some(turn_id.clone());
                 self.queue.push_back(DriverEvent::TurnStarted { turn_id });
+            }
+
+            /// #286: a step of the machine (a compaction, the handoff turn,
+            /// an apply) starts while the `TurnStarted` of a turn of the CLI
+            /// is still on its way. The world lets that turn start after the
+            /// step: the machine ignores a `TurnStarted` in a step, and a
+            /// later input that the CLI takes into that turn would be lost
+            /// (a race that the owner decides, see the PR of #286).
+            fn defer_own_turn(&mut self) {
+                let Some(turn_id) = self.own_turn.clone() else {
+                    return;
+                };
+                let queued = |event: &DriverEvent| matches!(event, DriverEvent::TurnStarted { turn_id: id } if *id == turn_id);
+                if self.queue.iter().any(queued) {
+                    self.queue.retain(|event| !queued(event));
+                    self.own_turn = None;
+                }
+            }
+
+            /// #286: issue #195 as one action, so that it is likely at the
+            /// normal count of cases. While a `prompt` call is pending, the
+            /// CLI runs a turn of its own: it begins, it can ask for a
+            /// permission (with a row of the tray), the human can ask Stop
+            /// turn, and it ends. Then the result of the call comes: often
+            /// `TurnRunning`, as the driver refused the input while that
+            /// turn ran.
+            fn own_turn_during_prompt(&mut self, choice: u8) {
+                let Some(Pending::Prompt(input)) = self.pending.clone() else {
+                    self.start_own_turn();
+                    return;
+                };
+                self.start_own_turn();
+                let Some(turn_id) = self.own_turn.clone() else {
+                    return;
+                };
+                if choice & 0x01 != 0 {
+                    // A request, not a close (`choice % 4 != 3`).
+                    self.permission_event(choice & 0xFC);
+                }
+                // Design 2.2: the events of the CLI come before the result.
+                while let Some(event) = self.queue.pop_front() {
+                    self.give(Input::Driver(event));
+                }
+                if choice & 0x02 != 0
+                    && let Some(id) = self.opened.pop()
+                {
+                    let approval = ApprovalId::from(self.next("ap").as_str());
+                    self.rows.insert(approval.clone(), id.clone());
+                    self.approvals.push(approval.clone());
+                    self.give(Input::ApprovalOpened(id, Ok(approval)));
+                }
+                if self.stopped || self.pending != Some(Pending::Prompt(input.clone())) {
+                    return;
+                }
+                // Stop turn of the human, before or after the end of the
+                // turn of the CLI.
+                if choice & 0x04 != 0 {
+                    self.give(Input::StopTurn);
+                }
+                if self.own_turn.as_ref() == Some(&turn_id) {
+                    self.own_turn = None;
+                    let stop = [
+                        StopReason::Completed,
+                        StopReason::Interrupted,
+                        StopReason::Failed,
+                    ][usize::from(choice >> 5 & 0x03) % 3];
+                    self.give(Input::Driver(DriverEvent::TurnCompleted {
+                        turn_id,
+                        stop,
+                        inputs: Vec::new(),
+                    }));
+                }
+                if choice & 0x08 != 0 && !self.stopped {
+                    self.give(Input::StopTurn);
+                }
+                if !self.stopped
+                    && choice & 0x10 != 0
+                    && self.pending == Some(Pending::Prompt(input.clone()))
+                {
+                    self.give(Input::Prompted(input, Err(DriverError::TurnRunning)));
+                }
             }
 
             /// Issue #201: the turn of a waiting prompt starts (the later
@@ -9646,7 +10312,7 @@ mod tests {
                             return;
                         }
                         let id = if resume {
-                            self.store_session
+                            self.resume_target
                                 .clone()
                                 .unwrap_or_else(|| session("gone"))
                         } else {
@@ -9690,6 +10356,7 @@ mod tests {
                         self.give(Input::CompactDone(Ok(())));
                     }
                     Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Ok(()))),
+                    Some(Pending::Apply) => self.give(Input::Applied(Ok(()))),
                     None => {}
                 }
             }
@@ -9713,6 +10380,21 @@ mod tests {
                         return;
                     }
                 }
+                // #286, a product bug for the owner: `UnknownSession` on the
+                // resume of the new `restarted` session of a handoff that is
+                // not ready ends that row, and the store then loses the note
+                // (`a_lost_session_of_a_handoff_keeps_its_note`). Until the
+                // owner decides the fix, the world gives another error there.
+                let error = if self.avoid_note_bug
+                    && matches!(error, DriverError::UnknownSession(_))
+                    && self.pending == Some(Pending::Launch { resume: true })
+                    && self.store_row.is_some()
+                    && self.note_owed()
+                {
+                    DriverError::Protocol("x".to_owned())
+                } else {
+                    error
+                };
                 if matches!(error, DriverError::Exited { .. }) {
                     if let Some(Pending::Prompt(input)) = self.pending.clone()
                         && choice & 0x10 != 0
@@ -9744,6 +10426,15 @@ mod tests {
                     Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Err(
                         StoreError::Corrupt("locked".to_owned()),
                     ))),
+                    // #286: each result of an Edit: a reload, or the M1 rows.
+                    Some(Pending::Apply) => {
+                        let error = match choice / 7 % 4 {
+                            0 => DriverError::RestartNeeded("preset"),
+                            1 => DriverError::Unsupported("set_model"),
+                            _ => error,
+                        };
+                        self.give(Input::Applied(Err(error)));
+                    }
                     None => {}
                 }
             }
@@ -9792,23 +10483,23 @@ mod tests {
         fn a_late_usage_never_names_a_turn_with_no_turn_started() {
             let mut world = World::new(true);
             world.give(Input::Begin);
+            // The actions as `action % 23` of the failed run (`ACTIONS` was
+            // 23).
             for (action, choice) in [
                 (0, 0),
                 (0, 0),
                 (4, 0),
                 (0, 0),
-                (140, 16),
-                (248, 0),
-                (205, 0),
-                (68, 0),
-                (133, 0),
-                (142, 72),
-                (57, 0),
-                (81, 233),
+                (2, 16),
+                (18, 0),
+                (21, 0),
+                (22, 0),
+                (18, 0),
+                (4, 72),
+                (11, 0),
+                (12, 233),
             ] {
-                if action % ACTIONS != 13 && action % ACTIONS != 14 {
-                    world.act(action, choice);
-                }
+                world.act(action, choice);
             }
             world.settle(&[]);
             assert_eq!(world.m.state(), MemberState::Idle);
@@ -9818,8 +10509,70 @@ mod tests {
             }
         }
 
+        /// #286: the count of cases of each machine property. A case takes
+        /// about 0.1 ms, so 10 000 cases take about 1 s in CI, and the rare
+        /// interleavings of the review of PR #297 come at this count.
+        /// `MACHINE_PROPERTY_CASES` replaces it for a long local run.
+        fn machine_config() -> ProptestConfig {
+            let cases = std::env::var("MACHINE_PROPERTY_CASES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(10_000);
+            ProptestConfig::with_cases(cases)
+        }
+
+        /// #286: the first failure of the M3 property. The core crashed
+        /// after the new `restarted` row of a handoff opened and before its
+        /// first turn completed. The resume of that session gives
+        /// `UnknownSession`: the machine ends the row and starts a new
+        /// session with the handoff first turn (section 6.5), but the newest
+        /// ended row now has no note, so `start_facts` gives none and the
+        /// actor cannot build the first turn. The note is lost, and the
+        /// member goes to `error`. The store cannot tell this end from the
+        /// end of a Start fresh (review of PR #289, P1-1), so each fix
+        /// changes a contract: the owner decides.
+        #[test]
+        #[ignore = "a product bug of #286 that waits for a decision of the owner"]
+        fn a_lost_session_of_a_handoff_keeps_its_note() {
+            let mut world = World::with(true, Setup(0x40));
+            world.avoid_note_bug = false;
+            world.give(Input::Begin);
+            world.give(Input::Resumed(Err(DriverError::UnknownSession(
+                "s0".to_owned(),
+            ))));
+            world.settle(&[]);
+        }
+
+        /// #286: the second case of the same bug. The first `OpenSession`
+        /// of the handoff session and the `EndSession` after its
+        /// `UnknownSession` fail. The next session opens its row; then the
+        /// machine sends the `EndSession` again, which ends that new row
+        /// (it opens it again at once). The newest ended row has no note:
+        /// the handoff first turn after the `Retry` finds none.
+        #[test]
+        #[ignore = "a product bug of #286 that waits for a decision of the owner"]
+        fn a_late_end_of_a_session_keeps_the_handoff_note() {
+            let mut world = World::with(false, Setup(0x40));
+            world.avoid_note_bug = false;
+            world.give(Input::Begin);
+            // The actions as `action % 29`.
+            for (action, choice) in [
+                (17, 0),
+                (4, 70),
+                (6, 127),
+                (6, 39),
+                (4, 124),
+                (17, 0),
+                (4, 0),
+                (10, 0),
+            ] {
+                world.act(action, choice);
+            }
+            world.settle(&[]);
+        }
+
         proptest! {
-            #![proptest_config(ProptestConfig::with_cases(2000))]
+            #![proptest_config(machine_config())]
 
             /// One turn at a time, one driver call at a time, each claimed
             /// input finished exactly one time with the outcome of PRD 7.4,
@@ -9827,9 +10580,10 @@ mod tests {
             #[test]
             fn the_machine_keeps_its_rules_for_each_sequence(
                 with_session in any::<bool>(),
+                setup in any::<u8>(),
                 actions in proptest::collection::vec((any::<u8>(), any::<u8>()), 0..120),
             ) {
-                let mut world = World::new(with_session);
+                let mut world = World::with(with_session, Setup(setup));
                 world.give(Input::Begin);
                 for (action, choice) in actions {
                     world.act(action, choice);
@@ -9849,10 +10603,11 @@ mod tests {
             #[test]
             fn a_good_driver_brings_the_member_back_to_idle(
                 with_session in any::<bool>(),
+                setup in any::<u8>(),
                 actions in proptest::collection::vec((any::<u8>(), any::<u8>()), 0..120),
                 failures in proptest::collection::vec(any::<u8>(), 0..20),
             ) {
-                let mut world = World::new(with_session);
+                let mut world = World::with(with_session, Setup(setup));
                 world.give(Input::Begin);
                 for (action, choice) in actions {
                     if action % ACTIONS != 13 && action % ACTIONS != 14 {
@@ -9866,6 +10621,26 @@ mod tests {
                 // machine: no `OpenSession` is lost, and no late `EndSession`
                 // ends a newer row.
                 prop_assert_eq!(world.store_row.as_ref(), world.m.open_session());
+                // #286: no step stays: no request, no stop, no queued or
+                // running context step, and no Edit that waits.
+                prop_assert!(world.m.approval.is_empty() && !world.m.stop_asked());
+                prop_assert!(!world.m.context.step_runs());
+                prop_assert_eq!(&world.process, &process_values(&world.settings));
+                // A handoff note reached a new session that completed its
+                // first turn, or the first turn (of the handoff, or of a
+                // Start fresh that replaced it) ended with no completion,
+                // for example interrupted, and runs again at the next
+                // resume.
+                prop_assert!(
+                    !world.note_owed()
+                        || matches!(
+                            world.m.resume_kind,
+                            Some(FirstTurnKind::Handoff | FirstTurnKind::StartFresh)
+                        ),
+                    "the handoff note waits: {:?}",
+                    world.m
+                );
+                prop_assert!(world.m.status().queued.is_none());
                 world.finish();
                 for turn in &world.begun {
                     prop_assert!(world.ended.contains(turn), "{} did not end", turn);

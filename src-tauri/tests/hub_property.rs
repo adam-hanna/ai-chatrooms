@@ -28,6 +28,13 @@
 //! lifecycle, the guardrails and the routing timeout on a manual clock. Its
 //! header gives its checks.
 //!
+//! The M3 test (`docs/design-m3.md`, section 14; issue #286) uses the M2
+//! model and adds the operations of the actor that M3 adds: requests and
+//! their answers, Stop turn, the compaction step, the Edit, the handoff, the
+//! adoption and Start fresh, with crashes between their steps. The header
+//! of "M3 (#286)" gives its checks. The machine properties in
+//! `supervisor/machine/mod.rs` cover the same operations in the machine.
+//!
 //! No assertion depends on time, and no test sleeps. Each case is
 //! deterministic for its list of operations: the M2 test gives the hub and
 //! the store one manual clock. No wait of the test
@@ -35,8 +42,8 @@
 //! command answers, and a case that hangs anyway fails after `CASE_LIMIT`
 //! with its operations. Set `HUB_PROPERTY_CASES` for a long run, for example
 //! `HUB_PROPERTY_CASES=5000 pnpm --dir <worktree> test:rust --test hub_property`:
-//! the sequential M1 test runs that count, and the concurrent test and the
-//! M2 test each run a quarter of it. `PROPTEST_CASES` also works, but proptest
+//! the sequential M1 test runs that count, and the concurrent test, the M2
+//! test and the M3 test each run a quarter of it. `PROPTEST_CASES` also works, but proptest
 //! applies it after this file, so each test then runs exactly that count.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -56,11 +63,13 @@ use ai_chatrooms::hub::{
     spawn_hub_with,
 };
 use ai_chatrooms::model::{
-    ALL_MEMBERS, DecisionAction, DecisionDraft, Delivery, DeliveryState, HUMAN_MEMBER_NAME, Hold,
-    HoldReason, InputId, MemberId, MemberKind, Message, MessageDraft, MessageKind, NewAgent,
-    NewRoom, PauseReason, PostReceipt, ProviderId, RoomAction, RoomId, RoomPatch, RoomSettings,
-    RoomState, Route, RoutingState, Seq, SessionId, SessionOrigin, SessionRowId, TurnId,
-    TurnTrigger, UnixMillis,
+    ALL_MEMBERS, AdoptSession, ApprovalId, ApprovalState, CatchUp, CatchUpKind, CompactionCause,
+    ContextPolicy, ContextRevs, ContextTrigger, DecisionAction, DecisionDraft, Delivery,
+    DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, MemberId, MemberKind, Message,
+    MessageDraft, MessageKind, NewAgent, NewApproval, NewMember, NewRoom, PauseReason,
+    PermissionId, PostReceipt, ProviderId, RestartReason, RoomAction, RoomEventKind, RoomId,
+    RoomPatch, RoomSettings, RoomState, Route, RoutingState, Seq, SessionId, SessionOrigin,
+    SessionRowId, TurnId, TurnTrigger, UnixMillis,
 };
 use ai_chatrooms::store::{
     DATABASE_FILE, InputOutcome, NewTurn, RecoveryReport, Store, StoreError,
@@ -232,6 +241,9 @@ struct Recorder {
     /// (`docs/design-m2.md`, sections 5.5 and 5.6). The M2 test checks the
     /// values of [`Seen::Wake`] instead.
     any_wake: AtomicBool,
+    /// Each `stop_member` call: the member and `end_session` (#286). The
+    /// test plays the actor that stops.
+    stops: Mutex<Vec<(MemberId, bool)>>,
 }
 
 impl Recorder {
@@ -291,7 +303,9 @@ impl Recorder {
 impl SupervisorLink for Recorder {
     fn member_added(&self, _member: MemberId) {}
 
-    fn stop_member(&self, _member: MemberId, _end_session: bool) {}
+    fn stop_member(&self, member: MemberId, end_session: bool) {
+        lock(&self.stops).push((member, end_session));
+    }
 
     fn wake(&self, member: MemberId) {
         // Commit before delivery (PRD 5): a woken member finds a committed
@@ -3224,6 +3238,81 @@ enum Op2 {
     /// The second write of a command fails, then the hub crashes: about the
     /// state of a crash between the two commits (issue #262).
     Split(Split),
+    // M3 (#286). The test plays the actor: it makes the supervisor writes
+    // of each step, in the order of the machine.
+    /// A running turn asks for a permission: a row of the tray
+    /// (`docs/design-m3.md`, section 7.3). `agent` names one of the agents
+    /// whose turn runs.
+    Ask {
+        agent: usize,
+        key: u8,
+    },
+    /// One whole turn with requests: a send of the human to the agent, a
+    /// claim, a request for each entry of `answers` with that answer (4 and
+    /// more: no answer), then the end: 0 done, 1 a counted retry, 2 Stop
+    /// turn, 3 no end (the turn runs on), 4 a crash of the core while the
+    /// requests are open.
+    AskTurn {
+        agent: usize,
+        answers: Vec<u8>,
+        end: u8,
+    },
+    /// The human answers a request: 0 allow once, 1 always allow, 2 deny,
+    /// 3 deny and stop the turn. `pick` names a row.
+    Answer {
+        pick: u8,
+        answer: u8,
+    },
+    /// The CLI closes a request with no answer.
+    CloseRequest {
+        pick: u8,
+    },
+    /// The human revokes an "Always allow" rule (`pick` names a row).
+    Revoke {
+        pick: u8,
+    },
+    /// Stop turn (section 10.2): the deliveries of the turn are `done`.
+    StopTurn {
+        agent: usize,
+    },
+    /// A compaction step (section 8.3): the event, `ResetSeen` with the
+    /// revisions of the card (`lag` makes them older), then the measure.
+    /// `crash`: the core crashes after step 0 or 1. `fail`: the step fails.
+    Compact {
+        agent: usize,
+        lag: u8,
+        crash: Option<u8>,
+        fail: bool,
+    },
+    /// An Edit (section 10.1). `change` names the part that changes.
+    Edit {
+        agent: usize,
+        change: u8,
+    },
+    /// A restart with handoff (section 8.6) up to step `steps % 4`: the
+    /// handoff turn, the note, the new row, its first turn. `crash`: the
+    /// core crashes after the last step.
+    Handoff {
+        agent: usize,
+        steps: u8,
+        crash: bool,
+    },
+    /// The next start of the actor of the agent (section 6.5): it completes
+    /// an adoption, a handoff or a Start fresh that waits.
+    Resume {
+        agent: usize,
+    },
+    /// Start fresh (section 9.4). `crash`: after the end of the old row.
+    StartFresh {
+        agent: usize,
+        crash: bool,
+    },
+    /// The human adds an agent that adopts a session (section 9.2).
+    /// `known`: the ID of a session that the app knows.
+    Adopt {
+        pick: u8,
+        known: bool,
+    },
 }
 
 /// A command with two writes, for `Op2::Split`.
@@ -3362,6 +3451,51 @@ fn op2() -> impl Strategy<Value = Op2> {
     ]
 }
 
+/// #286: the M3 operations of the test.
+fn m3_op() -> impl Strategy<Value = Op2> {
+    let agent = || 0..M2_MAX_AGENTS;
+    prop_oneof![
+        3 => (agent(), any::<u8>()).prop_map(|(agent, key)| Op2::Ask { agent, key }),
+        5 => (agent(), vec(0..6u8, 1..=3), 0..5u8)
+            .prop_map(|(agent, answers, end)| Op2::AskTurn { agent, answers, end }),
+        4 => (any::<u8>(), 0..4u8).prop_map(|(pick, answer)| Op2::Answer { pick, answer }),
+        1 => any::<u8>().prop_map(|pick| Op2::CloseRequest { pick }),
+        1 => any::<u8>().prop_map(|pick| Op2::Revoke { pick }),
+        2 => agent().prop_map(|agent| Op2::StopTurn { agent }),
+        3 => (
+            agent(),
+            any::<u8>(),
+            proptest::option::weighted(0.3, 0..2u8),
+            proptest::bool::weighted(0.2),
+        )
+            .prop_map(|(agent, lag, crash, fail)| Op2::Compact { agent, lag, crash, fail }),
+        3 => (agent(), any::<u8>()).prop_map(|(agent, change)| Op2::Edit { agent, change }),
+        3 => (agent(), any::<u8>(), proptest::bool::weighted(0.4))
+            .prop_map(|(agent, steps, crash)| Op2::Handoff { agent, steps, crash }),
+        2 => agent().prop_map(|agent| Op2::Resume { agent }),
+        1 => (agent(), proptest::bool::weighted(0.3))
+            .prop_map(|(agent, crash)| Op2::StartFresh { agent, crash }),
+        1 => (any::<u8>(), proptest::bool::weighted(0.5))
+            .prop_map(|(pick, known)| Op2::Adopt { pick, known }),
+    ]
+}
+
+/// #286: the M2 operations and the M3 operations, interleaved.
+fn case3() -> impl Strategy<Value = Case2> {
+    (
+        2..=M2_MAX_AGENTS,
+        proptest::option::weighted(0.5, 0..M2_MAX_AGENTS),
+        settings_pick(),
+        vec(prop_oneof![3 => op2(), 2 => m3_op()], 1..=40),
+    )
+        .prop_map(|(agents, moderator, settings, ops)| Case2 {
+            agents,
+            moderator: moderator.map(|index| index % agents),
+            settings,
+            ops,
+        })
+}
+
 fn case2() -> impl Strategy<Value = Case2> {
     (
         2..=M2_MAX_AGENTS,
@@ -3450,6 +3584,9 @@ struct RoomEv {
 struct Open2 {
     id: String,
     turn: Option<String>,
+    /// #286: the revisions of the parts that the batch carried (roster,
+    /// brief, prompt). `finish_revs` raises `seen` to them at `Done`.
+    carried: [Option<u32>; 3],
 }
 
 /// What the claim gate gives (`docs/design-m2.md`, section 5.5).
@@ -3484,6 +3621,7 @@ fn error_name(error: &HubError) -> String {
         HubError::CloseProposalOpen(seq) => format!("CloseProposalOpen({seq})"),
         HubError::InvalidRoomState { state } => format!("InvalidRoomState({state})"),
         HubError::TurnBudgetReached { budget } => format!("TurnBudgetReached({budget})"),
+        HubError::SessionInUse => "SessionInUse".to_owned(),
         other => format!("another error: {other:?}"),
     }
 }
@@ -3772,6 +3910,102 @@ impl Model2 {
     }
 }
 
+// ----- The M3 model (#286) -----
+
+/// One row of `approvals`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Appr3 {
+    id: String,
+    agent: usize,
+    permission: String,
+    state: ApprovalState,
+    remember: bool,
+    revoked: bool,
+}
+
+/// One row of `sessions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sess3 {
+    id: String,
+    vendor: String,
+    origin: SessionOrigin,
+    ended: bool,
+    note: Option<String>,
+    ready: bool,
+}
+
+/// What `start_facts` gives: the open row (vendor, origin, ready), the
+/// session to adopt and the handoff note.
+type Facts3 = (
+    Option<(String, SessionOrigin, bool)>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The supervisor tables of the M3 operations, and the room events of the
+/// supervisor.
+#[derive(Debug, Default)]
+struct Model3 {
+    approvals: Vec<Appr3>,
+    /// The session rows of each agent, oldest first. A row ends before the
+    /// next one opens, so the last ended row is the newest one.
+    sessions: Vec<Vec<Sess3>>,
+    /// `members.adopt_session` of each agent.
+    adopt: Vec<Option<String>>,
+    /// The room events of the M3 kinds, in order.
+    events: Vec<RoomEventKind>,
+    /// Makes each permission ID, vendor ID, turn ID and note new.
+    counter: u64,
+}
+
+impl Model3 {
+    fn next(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}-{}", self.counter)
+    }
+
+    fn open_row(&self, agent: usize) -> Option<&Sess3> {
+        self.sessions[agent].iter().find(|row| !row.ended)
+    }
+
+    fn open_row_mut(&mut self, agent: usize) -> Option<&mut Sess3> {
+        self.sessions[agent].iter_mut().find(|row| !row.ended)
+    }
+
+    /// `start_facts` as `docs/design-m3.md`, section 4.2 states it.
+    fn facts(&self, agent: usize) -> Facts3 {
+        let rows = &self.sessions[agent];
+        let open = self
+            .open_row(agent)
+            .map(|row| (row.vendor.clone(), row.origin, row.ready));
+        let pending = open
+            .as_ref()
+            .is_none_or(|(_, origin, ready)| *origin == SessionOrigin::Restarted && !ready);
+        let note = rows
+            .iter()
+            .rev()
+            .find(|row| row.ended)
+            .and_then(|row| row.note.clone())
+            .filter(|_| pending);
+        let adopt = self.adopt[agent].clone().filter(|_| rows.is_empty());
+        (open, adopt, note)
+    }
+
+    /// The app knows the session: a row of any member has it, or an active
+    /// member adopts it (`Store::session_owner`).
+    fn knows(&self, vendor: &str, removed: &[bool]) -> bool {
+        self.sessions
+            .iter()
+            .flatten()
+            .any(|row| row.vendor == vendor)
+            || self
+                .adopt
+                .iter()
+                .enumerate()
+                .any(|(agent, adopt)| !removed[agent] && adopt.as_deref() == Some(vendor))
+    }
+}
+
 // ----- The rows of the room, read with a connection of the test -----
 
 /// One delivery row, with names for the members.
@@ -3822,7 +4056,9 @@ struct Runner2 {
     human: MemberId,
     agents: Vec<MemberId>,
     names: Vec<String>,
-    sessions: Vec<SessionRowId>,
+    /// The newest session row of each agent: the row of its turns. An
+    /// adopted agent has none before its first start.
+    sessions: Vec<Option<SessionRowId>>,
     model: Model2,
     bodies: u64,
     /// The last committed send of each sender: its names and its body.
@@ -3830,6 +4066,8 @@ struct Runner2 {
     step: String,
     /// `Op2::Split` runs: the second write of the command fails.
     split: bool,
+    /// #286: the approvals, the sessions and the room events of M3.
+    m3: Model3,
 }
 
 impl Runner2 {
@@ -3856,7 +4094,7 @@ impl Runner2 {
                 )
                 .await
                 .unwrap();
-            sessions.push(session);
+            sessions.push(Some(session));
         }
         let raw = {
             use sqlx::Connection;
@@ -3866,6 +4104,24 @@ impl Runner2 {
                 .unwrap()
         };
         let n = case.agents;
+        let m3 = Model3 {
+            sessions: sessions
+                .iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    vec![Sess3 {
+                        id: id.as_ref().unwrap().as_str().to_owned(),
+                        vendor: format!("session-{index}"),
+                        origin: SessionOrigin::Started,
+                        ended: false,
+                        note: None,
+                        ready: false,
+                    }]
+                })
+                .collect(),
+            adopt: vec![None; n],
+            ..Model3::default()
+        };
         let model = Model2 {
             n,
             moderator: case.moderator,
@@ -3904,6 +4160,7 @@ impl Runner2 {
             last_sent: BTreeMap::new(),
             step: "start".to_owned(),
             split: false,
+            m3,
         };
         // The state of each agent row after the creation of the room.
         let rows = runner.read_rows().await;
@@ -4412,8 +4669,11 @@ impl Runner2 {
             .unwrap_or_else(|error| panic!("{}: the barrier failed: {error:?}", self.step));
         self.model.fire_due();
         self.check_effects(wakes.to_vec());
+        // #286: the actors that the hub stopped.
+        self.stop_actors().await;
         self.check_rows().await;
         self.check_liveness();
+        self.check_m3().await;
     }
 
     /// A refused command: the error, then no change.
@@ -4548,6 +4808,41 @@ impl Runner2 {
             }
             Op2::Crash => self.crash().await,
             Op2::Split(split) => self.split(split).await,
+            Op2::Ask { agent, key } => {
+                if let Some(agent) = self.running(*agent) {
+                    self.ask(agent, *key).await;
+                }
+            }
+            Op2::AskTurn {
+                agent,
+                answers,
+                end,
+            } => self.ask_turn(agent % self.n(), answers, *end).await,
+            Op2::Answer { pick, answer } => self.answer(*pick, *answer).await,
+            Op2::CloseRequest { pick } => self.close_request(*pick).await,
+            Op2::Revoke { pick } => self.revoke(*pick).await,
+            Op2::StopTurn { agent } => {
+                if let Some(agent) = self.running(*agent) {
+                    self.stop_turn(agent).await;
+                }
+            }
+            Op2::Compact {
+                agent,
+                lag,
+                crash,
+                fail,
+            } => {
+                self.compact(agent % self.n(), *lag, *crash, *fail).await;
+            }
+            Op2::Edit { agent, change } => self.edit(agent % self.n(), *change).await,
+            Op2::Handoff {
+                agent,
+                steps,
+                crash,
+            } => self.handoff(agent % self.n(), *steps, *crash).await,
+            Op2::Resume { agent } => self.resume(agent % self.n()).await,
+            Op2::StartFresh { agent, crash } => self.start_fresh(agent % self.n(), *crash).await,
+            Op2::Adopt { pick, known } => self.adopt(*pick, *known).await,
         }
     }
 
@@ -4848,6 +5143,9 @@ impl Runner2 {
 
     async fn claim(&mut self, agent: usize, start: bool) {
         let input = self.new_input();
+        // #286: the revisions and `seen` before the claim, for the parts of
+        // the batch.
+        let revs = self.revs(agent).await;
         let answer = self
             .h
             .hub
@@ -4896,7 +5194,7 @@ impl Runner2 {
         };
         match (&answer, gate) {
             (Claim::Batch(batch), Gate::Open) => {
-                self.take_batch(agent, &input, batch, start).await;
+                self.take_batch(agent, &input, batch, start, revs).await;
             }
             (Claim::Nothing, Gate::Nothing) => {}
             (Claim::Held(hold), _) if Some(*hold) == expected => {}
@@ -4910,7 +5208,14 @@ impl Runner2 {
 
     /// A batch: each `pending` delivery of the agent, also the re-flagged
     /// ones, in `seq` order, with the routing labels of section 7.2.
-    async fn take_batch(&mut self, agent: usize, input: &str, batch: &TurnBatch, start: bool) {
+    async fn take_batch(
+        &mut self,
+        agent: usize,
+        input: &str,
+        batch: &TurnBatch,
+        start: bool,
+        revs: Revs,
+    ) {
         let claimed: Vec<Seq> = self
             .model
             .deliveries
@@ -4965,19 +5270,48 @@ impl Runner2 {
             "{}: needs_routing of the batch",
             self.step
         );
+        // #286 (design-m2 7.1, design-m3 8.5 and 11.4): a batch carries each
+        // part whose revision is newer than `seen`. After a `ResetSeen` the
+        // parts come again: a repeat, never a loss.
+        let carried = [
+            (
+                batch.roster.is_some(),
+                revs.current[0],
+                revs.seen[0],
+                "roster",
+            ),
+            (
+                batch.brief.is_some(),
+                revs.current[1],
+                revs.seen[1],
+                "brief",
+            ),
+            (batch.you.is_some(), revs.current[2], revs.seen[2], "[you]"),
+        ]
+        .map(|(has, current, seen, part)| {
+            assert_eq!(
+                has,
+                current > seen,
+                "{}: the batch of {} and the part {part} (revision {current}, seen {seen})",
+                self.step,
+                self.names[agent]
+            );
+            has.then_some(current)
+        });
         for seq in &claimed {
             let del = self.model.deliveries.get_mut(&(*seq, agent)).unwrap();
             del.state = DeliveryState::InTurn;
             del.input = Some(input.to_owned());
         }
-        let turn = if start {
+        // #286: an adopted agent with no session row yet runs no turn row.
+        let turn = if let (true, Some(session)) = (start, self.sessions[agent].clone()) {
             let id = format!("turn-{input}");
             let supervisor = self.h.store().supervisor();
             supervisor
                 .begin_turn(&NewTurn {
                     id: TurnId::from(id.as_str()),
                     member: self.agents[agent].clone(),
-                    session: self.sessions[agent].clone(),
+                    session,
                     trigger: TurnTrigger::Delivery,
                     input: String::new(),
                 })
@@ -5007,6 +5341,7 @@ impl Runner2 {
         self.model.open[agent].push_back(Open2 {
             id: input.to_owned(),
             turn,
+            carried,
         });
     }
 
@@ -5017,6 +5352,11 @@ impl Runner2 {
             .iter()
             .find(|open| open.id == inputs[0])
             .and_then(|open| open.turn.clone());
+        let carried: Vec<[Option<u32>; 3]> = self.model.open[agent]
+            .iter()
+            .filter(|open| inputs.contains(&open.id))
+            .map(|open| open.carried)
+            .collect();
         let answer = self
             .h
             .hub
@@ -5031,6 +5371,23 @@ impl Runner2 {
             )
             .await;
         self.accepted(answer);
+        // #286: `finish_revs` raises `seen` to each part that a done turn
+        // carried (design-m3 8.5).
+        if outcome == Outcome::Done && !self.model.removed[agent] {
+            let seen = self.revs(agent).await.seen;
+            for parts in &carried {
+                for (part, rev) in parts.iter().enumerate() {
+                    if let Some(rev) = rev {
+                        assert!(
+                            seen[part] >= *rev,
+                            "{}: seen {seen:?} of {} after a done turn that carried part {part} at revision {rev}",
+                            self.step,
+                            self.names[agent]
+                        );
+                    }
+                }
+            }
+        }
 
         let model = &mut self.model;
         let named: Vec<Seq> = model
@@ -5134,6 +5491,10 @@ impl Runner2 {
         // The supervisor claims after each turn.
         if had_open && model.open[agent].is_empty() {
             model.armed[agent] = true;
+        }
+        // #286: the end of the turn closes its open requests (section 7.3).
+        if self.model.open[agent].is_empty() {
+            self.close_requests(agent, None).await;
         }
         self.check(&wakes).await;
     }
@@ -5690,6 +6051,30 @@ impl Runner2 {
         } else {
             model.rearm();
         }
+        // #286 (design-m3 4.2): the startup closes each open request row. No
+        // process of the earlier core lives.
+        let closed_rows = self
+            .h
+            .store()
+            .supervisor()
+            .close_all_open_approvals()
+            .await
+            .unwrap();
+        let mut expected: Vec<String> = Vec::new();
+        for row in &mut self.m3.approvals {
+            if row.state == ApprovalState::Open {
+                row.state = ApprovalState::Closed;
+                expected.push(row.id.clone());
+            }
+        }
+        let mut got: Vec<String> = closed_rows.iter().map(|row| row.id.to_string()).collect();
+        got.sort();
+        expected.sort();
+        assert_eq!(
+            got, expected,
+            "{}: the rows that the startup closed",
+            self.step
+        );
         self.check(&[]).await;
     }
 
@@ -5774,6 +6159,970 @@ impl Runner2 {
     }
 }
 
+/// #286: the revisions of the room and the member (roster, brief, prompt),
+/// and `seen` of the member, in the same order.
+#[derive(Debug, Clone, Copy)]
+struct Revs {
+    current: [u32; 3],
+    seen: [u32; 3],
+}
+
+/// The deny reason of a request that Stop turn denied
+/// (`docs/design-m3.md`, section 10.2).
+const STOP_REASON: &str = "stopped by the human";
+
+// ----- M3 (#286): the operations of the actor, the human and the startup -----
+//
+// The test plays the actor of each agent as the machine of
+// `docs/design-m3.md` does it: it makes the supervisor writes of each step
+// in the order of section 6.4 (`Effect` of each step), and the hub commands
+// of the steps. A crash can come between two steps. After each step the
+// checks of `check_m3` compare the supervisor tables with the model:
+//
+// - each `approvals` row, and an open row only in a running turn of an
+//   active agent (`close_all_open_approvals` at each startup);
+// - each `sessions` row, at most one open row for each member, no open row
+//   for a removed member, `start_facts` of each agent (the handoff note is
+//   never lost once the old row ended, section 8.6), and `one_adopter`;
+// - the room events of the supervisor (section 11.2) and `after_tokens`;
+// - the parts of each batch against the revisions and `seen` (sections 8.5
+//   and 11.4), and `seen` after `ResetSeen` and after a done turn.
+impl Runner2 {
+    async fn revs(&mut self, agent: usize) -> Revs {
+        let (roster, brief, prompt, seen): (i64, i64, i64, String) = sqlx::query_as(
+            "SELECT r.roster_rev, r.brief_rev, m.prompt_rev, m.seen_json \
+             FROM members m JOIN rooms r ON r.id = m.room_id WHERE m.id = ?",
+        )
+        .bind(self.agents[agent].as_str())
+        .fetch_one(&mut self.raw)
+        .await
+        .unwrap();
+        let seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
+        let part = |name: &str| u32::try_from(seen[name].as_u64().unwrap_or(0)).unwrap();
+        Revs {
+            current: [roster, brief, prompt].map(|rev| u32::try_from(rev).unwrap()),
+            seen: [part("roster"), part("brief"), part("prompt")],
+        }
+    }
+
+    /// The agent has an actor that runs: it is active, and its room is not
+    /// closed.
+    fn actor_runs(&self, agent: usize) -> bool {
+        !self.model.removed[agent] && self.model.state != RoomState::Closed
+    }
+
+    /// `close_approvals` of the actor: each open request of the agent, or
+    /// the one request of `permission`.
+    async fn close_requests(&mut self, agent: usize, permission: Option<&str>) {
+        let closed = self
+            .h
+            .store()
+            .supervisor()
+            .close_approvals(
+                &self.agents[agent],
+                permission.map(PermissionId::from).as_ref(),
+            )
+            .await
+            .unwrap();
+        let mut got: Vec<String> = closed.iter().map(|row| row.id.to_string()).collect();
+        let mut expected = Vec::new();
+        for row in &mut self.m3.approvals {
+            if row.agent == agent
+                && row.state == ApprovalState::Open
+                && permission.is_none_or(|permission| row.permission == permission)
+            {
+                row.state = ApprovalState::Closed;
+                expected.push(row.id.clone());
+            }
+        }
+        got.sort();
+        expected.sort();
+        assert_eq!(
+            got, expected,
+            "{}: the rows that close_approvals closed for {}",
+            self.step, self.names[agent]
+        );
+    }
+
+    /// The actors that the hub stopped (`stop_member`): each one closes its
+    /// requests, and a removed agent ends its session row.
+    async fn stop_actors(&mut self) {
+        let stops = std::mem::take(&mut *lock(&self.h.rec.stops));
+        for (member, end_session) in stops {
+            let Who::Agent(agent) = self.who(&member.0) else {
+                panic!("{}: stop_member of the human", self.step);
+            };
+            self.close_requests(agent, None).await;
+            if end_session && let Some(row) = self.m3.open_row(agent).cloned() {
+                self.h
+                    .store()
+                    .supervisor()
+                    .end_session(&SessionRowId::from(row.id.as_str()))
+                    .await
+                    .unwrap();
+                self.m3.open_row_mut(agent).unwrap().ended = true;
+            }
+        }
+    }
+
+    async fn check_m3(&mut self) {
+        let room = self.room.0.clone();
+        // The approvals.
+        let rows: Vec<(String, String, String, bool, bool)> = sqlx::query_as(
+            "SELECT id, member_id, state, remember, revoked_at IS NOT NULL \
+             FROM approvals WHERE room_id = ? ORDER BY id",
+        )
+        .bind(&room)
+        .fetch_all(&mut self.raw)
+        .await
+        .unwrap();
+        let got: Vec<(String, String, String, bool, bool)> = rows
+            .into_iter()
+            .map(|(id, member, state, remember, revoked)| {
+                (id, self.name_of_id(&member), state, remember, revoked)
+            })
+            .collect();
+        let mut expected: Vec<(String, String, String, bool, bool)> = self
+            .m3
+            .approvals
+            .iter()
+            .map(|row| {
+                (
+                    row.id.clone(),
+                    self.names[row.agent].clone(),
+                    row.state.as_str().to_owned(),
+                    row.remember,
+                    row.revoked,
+                )
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(got, expected, "{}: the approvals", self.step);
+        // An open row always has a live request: a turn of an active agent
+        // runs (section 7.3).
+        for row in &self.m3.approvals {
+            if row.state == ApprovalState::Open {
+                let runs = self.model.open[row.agent]
+                    .iter()
+                    .any(|open| open.turn.is_some());
+                assert!(
+                    runs && !self.model.removed[row.agent],
+                    "{}: the open request {} of {} has no running turn",
+                    self.step,
+                    row.id,
+                    self.names[row.agent]
+                );
+            }
+        }
+
+        // The sessions.
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(String, String, String, String, bool, Option<String>, bool)> =
+            sqlx::query_as(
+                "SELECT s.id, s.member_id, s.vendor_session_id, s.origin, \
+                   s.ended_at IS NOT NULL, s.handoff_note, s.ready_at IS NOT NULL \
+                 FROM sessions s JOIN members m ON m.id = s.member_id \
+                 WHERE m.room_id = ? ORDER BY s.id",
+            )
+            .bind(&room)
+            .fetch_all(&mut self.raw)
+            .await
+            .unwrap();
+        let got: Vec<_> = rows
+            .into_iter()
+            .map(|(id, member, vendor, origin, ended, note, ready)| {
+                (
+                    id,
+                    self.name_of_id(&member),
+                    vendor,
+                    origin,
+                    ended,
+                    note,
+                    ready,
+                )
+            })
+            .collect();
+        let names = &self.names;
+        let mut expected: Vec<_> = self
+            .m3
+            .sessions
+            .iter()
+            .enumerate()
+            .flat_map(|(agent, rows)| {
+                rows.iter().map(move |row| {
+                    (
+                        row.id.clone(),
+                        names[agent].clone(),
+                        row.vendor.clone(),
+                        row.origin.as_str().to_owned(),
+                        row.ended,
+                        row.note.clone(),
+                        row.ready,
+                    )
+                })
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(got, expected, "{}: the session rows", self.step);
+        for agent in 0..self.n() {
+            let open = self.m3.sessions[agent]
+                .iter()
+                .filter(|row| !row.ended)
+                .count();
+            assert!(
+                open <= usize::from(!self.model.removed[agent]),
+                "{}: {} has {open} open session rows",
+                self.step,
+                self.names[agent]
+            );
+            // What the next actor reads (section 6.5).
+            let facts = self
+                .h
+                .store()
+                .supervisor()
+                .start_facts(&self.agents[agent])
+                .await
+                .unwrap();
+            let got: Facts3 = (
+                facts
+                    .open_session
+                    .map(|open| (open.vendor.as_str().to_owned(), open.origin, open.ready)),
+                facts.adopt.map(|id| id.as_str().to_owned()),
+                facts.handoff_note,
+            );
+            assert_eq!(
+                got,
+                self.m3.facts(agent),
+                "{}: the start facts of {}",
+                self.step,
+                self.names[agent]
+            );
+        }
+        // `one_adopter`: one active member for each adopted session.
+        let twice: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT adopt_session, COUNT(*) FROM members \
+             WHERE adopt_session IS NOT NULL AND removed_at IS NULL \
+             GROUP BY adopt_session HAVING COUNT(*) > 1",
+        )
+        .fetch_all(&mut self.raw)
+        .await
+        .unwrap();
+        assert!(twice.is_empty(), "{}: two adopters: {twice:?}", self.step);
+
+        // The room events of the supervisor and of the Edit.
+        let events: Vec<RoomEventKind> = self
+            .h
+            .store()
+            .room_events(&self.room, Some(0), 100_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    RoomEventKind::Compacted { .. }
+                        | RoomEventKind::CompactionFailed { .. }
+                        | RoomEventKind::Restarted { .. }
+                        | RoomEventKind::RestartFailed { .. }
+                        | RoomEventKind::MemberEdited { .. }
+                )
+            })
+            .collect();
+        assert_eq!(events, self.m3.events, "{}: the M3 room events", self.step);
+    }
+
+    /// An approval row that an operation names: an open row when `pick`
+    /// prefers one and one exists.
+    fn pick_approval(&self, pick: u8) -> Option<usize> {
+        let all = self.m3.approvals.len();
+        if all == 0 {
+            return None;
+        }
+        let open: Vec<usize> = (0..all)
+            .filter(|index| self.m3.approvals[*index].state == ApprovalState::Open)
+            .collect();
+        Some(if !open.is_empty() && !pick.is_multiple_of(4) {
+            open[usize::from(pick) % open.len()]
+        } else {
+            usize::from(pick) % all
+        })
+    }
+
+    /// The agent `pick` of the agents whose turn runs.
+    fn running(&self, pick: usize) -> Option<usize> {
+        let running: Vec<usize> = (0..self.n())
+            .filter(|agent| {
+                self.actor_runs(*agent)
+                    && self.model.open[*agent]
+                        .iter()
+                        .any(|open| open.turn.is_some())
+            })
+            .collect();
+        (!running.is_empty()).then(|| running[pick % running.len()])
+    }
+
+    /// `Op2::AskTurn`: the requests of one turn, their answers and the end
+    /// of the turn, in one operation, so that they are likely at the normal
+    /// count of cases.
+    async fn ask_turn(&mut self, agent: usize, answers: &[u8], end: u8) {
+        self.send(Who::Human, &[To::Agent(agent)], false, None, false)
+            .await;
+        self.step.push_str(": the claim");
+        let before = self.model.open[agent].len();
+        self.claim(agent, true).await;
+        if self.model.open[agent].len() == before || !self.actor_runs(agent) {
+            return;
+        }
+        for (index, answer) in answers.iter().enumerate() {
+            self.step.push_str(": a request");
+            self.ask(agent, u8::try_from(index).unwrap()).await;
+            if *answer < 4 {
+                self.step.push_str(": its answer");
+                // The newest row: the request of this step.
+                let index = self.m3.approvals.len() - 1;
+                self.answer_row(index, *answer).await;
+                if *answer == 3 {
+                    return;
+                }
+            }
+        }
+        let inputs: Vec<String> = self.model.open[agent]
+            .iter()
+            .map(|open| open.id.clone())
+            .collect();
+        match end {
+            0 => self.finish(agent, inputs, Outcome::Done).await,
+            1 => self.finish(agent, inputs, Outcome::CountedRetry).await,
+            2 => self.stop_turn(agent).await,
+            3 => {}
+            _ => {
+                self.step.push_str(": a crash with open requests");
+                self.crash().await;
+            }
+        }
+    }
+
+    async fn ask(&mut self, agent: usize, key: u8) {
+        if !self.actor_runs(agent) {
+            return;
+        }
+        let Some(turn) = self.model.open[agent]
+            .iter()
+            .rev()
+            .find_map(|open| open.turn.clone())
+        else {
+            return;
+        };
+        let permission = self.m3.next("p");
+        let new = NewApproval {
+            member_id: self.agents[agent].clone(),
+            room_id: self.room.clone(),
+            turn_id: Some(TurnId::from(turn.as_str())),
+            permission_id: PermissionId::from(permission.as_str()),
+            tool: "Bash".to_owned(),
+            input_json: "{}".to_owned(),
+            match_key: format!("k{}", key % 3),
+            note: None,
+        };
+        let row = self
+            .h
+            .store()
+            .supervisor()
+            .open_approval(&new)
+            .await
+            .unwrap();
+        assert_eq!(row.state, ApprovalState::Open, "{}", self.step);
+        self.m3.approvals.push(Appr3 {
+            id: row.id.to_string(),
+            agent,
+            permission,
+            state: ApprovalState::Open,
+            remember: false,
+            revoked: false,
+        });
+        self.check(&[]).await;
+    }
+
+    /// One answer of the human. The store refuses an answer to a row that
+    /// is not open (`Conflict`): the tray shows it, but its request ended.
+    async fn answer(&mut self, pick: u8, answer: u8) {
+        let Some(index) = self.pick_approval(pick) else {
+            return;
+        };
+        self.answer_row(index, answer).await;
+    }
+
+    async fn answer_row(&mut self, index: usize, answer: u8) {
+        let row = self.m3.approvals[index].clone();
+        let (state, remember, reason) = match answer % 4 {
+            0 => (ApprovalState::Allowed, false, None),
+            1 => (ApprovalState::Allowed, true, None),
+            2 => (ApprovalState::Denied, false, Some("no")),
+            _ => (ApprovalState::Denied, false, Some(STOP_REASON)),
+        };
+        let result = self
+            .h
+            .store()
+            .supervisor()
+            .answer_approval(&ApprovalId::from(row.id.as_str()), state, remember, reason)
+            .await;
+        if row.state != ApprovalState::Open {
+            assert!(
+                matches!(result, Err(StoreError::Conflict(_))),
+                "{}: an answer to the {} row {}: {result:?}",
+                self.step,
+                row.state.as_str(),
+                row.id
+            );
+            self.check(&[]).await;
+            return;
+        }
+        let answered = result.unwrap();
+        assert_eq!(
+            (answered.state, answered.remember),
+            (state, remember),
+            "{}",
+            self.step
+        );
+        let model = &mut self.m3.approvals[index];
+        model.state = state;
+        model.remember = remember;
+        if answer % 4 == 3 {
+            // Deny and stop: the stop of the turn (section 10.2).
+            self.stop_turn(row.agent).await;
+        } else {
+            self.check(&[]).await;
+        }
+    }
+
+    async fn close_request(&mut self, pick: u8) {
+        let Some(index) = self.pick_approval(pick) else {
+            return;
+        };
+        let row = self.m3.approvals[index].clone();
+        self.close_requests(row.agent, Some(&row.permission)).await;
+        self.check(&[]).await;
+    }
+
+    async fn revoke(&mut self, pick: u8) {
+        let rules: Vec<usize> = (0..self.m3.approvals.len())
+            .filter(|index| self.m3.approvals[*index].remember)
+            .collect();
+        let index = if rules.is_empty() || pick.is_multiple_of(3) {
+            match self.pick_approval(pick) {
+                Some(index) => index,
+                None => return,
+            }
+        } else {
+            rules[usize::from(pick) % rules.len()]
+        };
+        let row = self.m3.approvals[index].clone();
+        let result = self
+            .h
+            .store()
+            .revoke_rule(&ApprovalId::from(row.id.as_str()))
+            .await;
+        if row.remember && !row.revoked {
+            result.unwrap();
+            self.m3.approvals[index].revoked = true;
+        } else {
+            assert!(
+                matches!(result, Err(StoreError::NotFound(_))),
+                "{}: a revoke of a row that is not a rule: {result:?}",
+                self.step
+            );
+        }
+        self.check(&[]).await;
+    }
+
+    /// Stop turn (section 10.2): each open request gets a deny and stop
+    /// answer, the turn ends `Interrupted`, and its deliveries are `done`.
+    async fn stop_turn(&mut self, agent: usize) {
+        let inputs: Vec<String> = self.model.open[agent]
+            .iter()
+            .map(|open| open.id.clone())
+            .collect();
+        if inputs.is_empty() || !self.actor_runs(agent) {
+            self.check(&[]).await;
+            return;
+        }
+        for index in 0..self.m3.approvals.len() {
+            let row = self.m3.approvals[index].clone();
+            if row.agent != agent || row.state != ApprovalState::Open {
+                continue;
+            }
+            self.h
+                .store()
+                .supervisor()
+                .answer_approval(
+                    &ApprovalId::from(row.id.as_str()),
+                    ApprovalState::Denied,
+                    false,
+                    Some(STOP_REASON),
+                )
+                .await
+                .unwrap();
+            self.m3.approvals[index].state = ApprovalState::Denied;
+        }
+        self.step.push_str(": the end of the stopped turn");
+        self.finish(agent, inputs, Outcome::Done).await;
+    }
+
+    /// A room event of the actor (section 11.2).
+    async fn member_event(&mut self, agent: usize, kind: RoomEventKind) {
+        let answer = self
+            .h
+            .hub
+            .member_event(self.agents[agent].clone(), kind.clone())
+            .await;
+        self.accepted(answer);
+        self.m3.events.push(kind);
+    }
+
+    /// A turn with no delivery of the actor: the handoff request turn or a
+    /// first turn. It counts in the turn rate (design-m2, decision 9).
+    async fn side_turn(&mut self, agent: usize, session: &str, trigger: TurnTrigger) {
+        let id = self.m3.next(&format!("{}-turn", trigger.as_str()));
+        self.h
+            .store()
+            .supervisor()
+            .begin_turn(&NewTurn {
+                id: TurnId::from(id.as_str()),
+                member: self.agents[agent].clone(),
+                session: SessionRowId::from(session),
+                trigger,
+                input: String::new(),
+            })
+            .await
+            .unwrap();
+        self.model.turns.push(Turn2 {
+            id,
+            member: agent,
+            started_at: self.model.now,
+            counted: true,
+        });
+    }
+
+    /// A new session row of the agent (`OpenSession`).
+    async fn open_row(&mut self, agent: usize, vendor: String, origin: SessionOrigin) -> String {
+        let id = self
+            .h
+            .store()
+            .supervisor()
+            .open_session(
+                &self.agents[agent],
+                &SessionId::from(vendor.as_str()),
+                origin,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        self.sessions[agent] = Some(id.clone());
+        self.m3.sessions[agent].push(Sess3 {
+            id: id.as_str().to_owned(),
+            vendor,
+            origin,
+            ended: false,
+            note: None,
+            ready: false,
+        });
+        id.as_str().to_owned()
+    }
+
+    /// The first turn of the open row completes: `MarkReady`.
+    async fn first_turn(&mut self, agent: usize, row: &str) {
+        self.side_turn(agent, row, TurnTrigger::Start).await;
+        self.check(&[]).await;
+        self.h
+            .store()
+            .supervisor()
+            .mark_session_ready(&self.agents[agent])
+            .await
+            .unwrap();
+        self.m3.open_row_mut(agent).unwrap().ready = true;
+    }
+
+    /// A compaction step (section 8.3), or a provider compaction in a turn.
+    async fn compact(&mut self, agent: usize, lag: u8, crash: Option<u8>, fail: bool) {
+        if !self.actor_runs(agent) {
+            return;
+        }
+        let member = self.agents[agent].clone();
+        if fail {
+            self.member_event(
+                agent,
+                RoomEventKind::CompactionFailed {
+                    member,
+                    trigger: ContextTrigger::Human,
+                },
+            )
+            .await;
+            self.check(&[]).await;
+            return;
+        }
+        self.member_event(
+            agent,
+            RoomEventKind::Compacted {
+                member: member.clone(),
+                cause: CompactionCause::Requested,
+                trigger: Some(ContextTrigger::Human),
+                before_tokens: Some(1000),
+                after_tokens: None,
+            },
+        )
+        .await;
+        self.check(&[]).await;
+        if crash == Some(0) {
+            self.crash().await;
+            return;
+        }
+        // `ResetSeen` with the revisions of the card of the process. The
+        // card is older than the room when an update came in a turn.
+        let before = self.revs(agent).await;
+        let older = |part: usize| u32::from(lag >> part & 1);
+        let card = ContextRevs {
+            roster: before.current[0].saturating_sub(older(0)),
+            brief: before.current[1].saturating_sub(older(1)),
+            prompt: before.current[2].saturating_sub(older(2)),
+        };
+        let answer = self.h.hub.reset_seen(member.clone(), card).await;
+        self.accepted(answer);
+        let after = self.revs(agent).await;
+        let card = [card.roster, card.brief, card.prompt];
+        let lower: [u32; 3] = std::array::from_fn(|part| before.seen[part].min(card[part]));
+        assert_eq!(
+            after.seen, lower,
+            "{}: seen after ResetSeen is the smaller value of seen and the card",
+            self.step
+        );
+        self.check(&[]).await;
+        if crash == Some(1) {
+            self.crash().await;
+            return;
+        }
+        let answer = self.h.hub.measure_compaction(member.clone(), 400).await;
+        self.accepted(answer);
+        // The last compaction of the member with no measure gets it.
+        if let Some(RoomEventKind::Compacted { after_tokens, .. }) =
+            self.m3.events.iter_mut().rev().find(|kind| {
+                matches!(kind, RoomEventKind::Compacted { member: m, after_tokens: None, .. } if *m == member)
+            })
+        {
+            *after_tokens = Some(400);
+        }
+        self.check(&[]).await;
+    }
+
+    /// An Edit (section 10.1): a new role adds `roster_rev + 1` and
+    /// `prompt_rev + 1`, a new prompt adds `prompt_rev + 1`.
+    async fn edit(&mut self, agent: usize, change: u8) {
+        let members = self.h.store().members(&self.room).await.unwrap();
+        let old = members
+            .iter()
+            .find(|member| member.id == self.agents[agent])
+            .unwrap()
+            .agent_settings();
+        let mut new = old.clone();
+        let tag = self.m3.next("edit");
+        match change % 5 {
+            0 => new.role = format!("role {tag}"),
+            1 => new.prompt = format!("prompt {tag}"),
+            2 => new.model = old.model.is_none().then(|| "m-1".to_owned()),
+            3 => {
+                new.context_policy = match old.context_policy {
+                    ContextPolicy::Compact => ContextPolicy::Restart,
+                    ContextPolicy::Restart => ContextPolicy::Manual,
+                    ContextPolicy::Manual => ContextPolicy::Compact,
+                };
+            }
+            _ => new.compact_threshold = if old.compact_threshold == 60 { 80 } else { 60 },
+        }
+        let before = self.revs(agent).await;
+        let answer = self
+            .h
+            .hub
+            .edit_member(self.agents[agent].clone(), new.clone())
+            .await;
+        if self.model.removed[agent] {
+            self.refused(answer, "MemberNotFound").await;
+            return;
+        }
+        if self.model.state == RoomState::Closed {
+            self.refused(answer, "InvalidRoomState(closed)").await;
+            return;
+        }
+        self.accepted(answer);
+        let after = self.revs(agent).await;
+        let role = new.role != old.role;
+        let prompt = new.prompt != old.prompt;
+        assert_eq!(
+            [
+                after.current[0] - before.current[0],
+                after.current[2] - before.current[2]
+            ],
+            [u32::from(role), u32::from(role || prompt)],
+            "{}: the roster and prompt revisions after the Edit",
+            self.step
+        );
+        self.m3.events.push(RoomEventKind::MemberEdited {
+            member: self.agents[agent].clone(),
+        });
+        self.check(&[]).await;
+    }
+
+    /// A restart with handoff (section 8.6), step by step, with a crash
+    /// after the last step when `crash`. Each crash point of 8.6: before
+    /// the note, after the note, after the new row opened.
+    async fn handoff(&mut self, agent: usize, steps: u8, crash: bool) {
+        if !self.actor_runs(agent) || !self.model.open[agent].is_empty() {
+            return;
+        }
+        let Some(old) = self.m3.open_row(agent).cloned() else {
+            return;
+        };
+        let steps = steps % 4 + 1;
+        self.step.push_str(": the handoff turn");
+        self.side_turn(agent, &old.id, TurnTrigger::Handoff).await;
+        self.check(&[]).await;
+        if steps >= 2 {
+            self.step.push_str(": EndSessionWithNote");
+            let note = self.m3.next("note");
+            self.h
+                .store()
+                .supervisor()
+                .end_session_with_note(&SessionRowId::from(old.id.as_str()), &note)
+                .await
+                .unwrap();
+            let row = self.m3.open_row_mut(agent).unwrap();
+            row.ended = true;
+            row.note = Some(note);
+            self.check(&[]).await;
+        }
+        if steps >= 3 {
+            self.step.push_str(": the new row");
+            let vendor = self.m3.next("vendor");
+            self.open_row(agent, vendor, SessionOrigin::Restarted).await;
+            self.check(&[]).await;
+        }
+        if steps >= 4 {
+            self.step.push_str(": the first turn");
+            let row = self.m3.open_row(agent).unwrap().id.clone();
+            self.first_turn(agent, &row).await;
+            self.member_event(
+                agent,
+                RoomEventKind::Restarted {
+                    member: self.agents[agent].clone(),
+                    reason: RestartReason::Handoff,
+                    trigger: Some(ContextTrigger::Human),
+                },
+            )
+            .await;
+            self.check(&[]).await;
+        }
+        if crash {
+            self.step.push_str(": the crash");
+            self.crash().await;
+        }
+    }
+
+    /// The start of a new actor (section 6.5): it reads the start facts
+    /// and completes what waits.
+    async fn resume(&mut self, agent: usize) {
+        if !self.actor_runs(agent) || !self.model.open[agent].is_empty() {
+            return;
+        }
+        let (open, adopt, note) = self.m3.facts(agent);
+        match (open, adopt) {
+            (None, Some(vendor)) => {
+                // Section 9.3: the adopted session is durable at the resume.
+                let row = self.open_row(agent, vendor, SessionOrigin::Adopted).await;
+                self.check(&[]).await;
+                self.first_turn(agent, &row).await;
+            }
+            (Some((_, origin, false)), _) if origin != SessionOrigin::Started => {
+                // The first turn runs again (an adoption, a handoff with the
+                // note, a Start fresh).
+                let row = self.m3.open_row(agent).unwrap().id.clone();
+                self.first_turn(agent, &row).await;
+            }
+            (None, None) => {
+                // A new session; with a note, the handoff first turn.
+                let origin = if note.is_some() {
+                    SessionOrigin::Restarted
+                } else {
+                    SessionOrigin::Started
+                };
+                let vendor = self.m3.next("vendor");
+                let row = self.open_row(agent, vendor, origin).await;
+                self.check(&[]).await;
+                self.first_turn(agent, &row).await;
+            }
+            _ => {}
+        }
+        self.check(&[]).await;
+    }
+
+    /// Start fresh (section 9.4): the end of the open row, then a new
+    /// session with its first turn and the room event.
+    async fn start_fresh(&mut self, agent: usize, crash: bool) {
+        if !self.actor_runs(agent) || !self.model.open[agent].is_empty() {
+            return;
+        }
+        if let Some(row) = self.m3.open_row(agent).cloned() {
+            self.h
+                .store()
+                .supervisor()
+                .end_session(&SessionRowId::from(row.id.as_str()))
+                .await
+                .unwrap();
+            self.m3.open_row_mut(agent).unwrap().ended = true;
+            self.check(&[]).await;
+        }
+        if crash {
+            self.crash().await;
+            return;
+        }
+        let vendor = self.m3.next("vendor");
+        let row = self.open_row(agent, vendor, SessionOrigin::Restarted).await;
+        self.check(&[]).await;
+        self.first_turn(agent, &row).await;
+        self.member_event(
+            agent,
+            RoomEventKind::Restarted {
+                member: self.agents[agent].clone(),
+                reason: RestartReason::StartFresh,
+                trigger: None,
+            },
+        )
+        .await;
+        self.check(&[]).await;
+    }
+
+    /// The human adds an agent that adopts a session (section 9.2). A
+    /// session that the app knows gives `SessionInUse`, also before the
+    /// first resume of its adopter wrote a row.
+    async fn adopt(&mut self, pick: u8, known: bool) {
+        if self.model.active_agents().len() >= 6 {
+            return;
+        }
+        let mut known_ids: Vec<String> = self
+            .m3
+            .sessions
+            .iter()
+            .flatten()
+            .map(|row| row.vendor.clone())
+            .chain(self.m3.adopt.iter().flatten().cloned())
+            .collect();
+        known_ids.sort();
+        known_ids.dedup();
+        let vendor = if known && !known_ids.is_empty() {
+            known_ids[usize::from(pick) % known_ids.len()].clone()
+        } else {
+            self.m3.next("adopt")
+        };
+        let index = self.n();
+        let name = format!("a{index}");
+        let member = NewMember {
+            agent: NewAgent {
+                name: name.clone(),
+                role: "worker".to_owned(),
+                provider: ProviderId::from("test-provider"),
+                model: None,
+                effort: None,
+                prompt: String::new(),
+                is_moderator: false,
+                worktree: false,
+                permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+                context_policy: None,
+                compact_threshold: None,
+            },
+            catch_up: CatchUp {
+                kind: CatchUpKind::None,
+                count: 0,
+            },
+            adopt: Some(AdoptSession {
+                session_id: SessionId::from(vendor.as_str()),
+                cwd: self.h.dir.path().to_str().unwrap().to_owned(),
+                terminal_closed: true,
+            }),
+        };
+        let answer = self.h.hub.add_member(self.room.clone(), member).await;
+        if self.model.state == RoomState::Closed {
+            self.refused(answer, "InvalidRoomState(closed)").await;
+            return;
+        }
+        if self.m3.knows(&vendor, &self.model.removed) {
+            self.refused(answer, "SessionInUse").await;
+            return;
+        }
+        let view = self.accepted(answer);
+        // The model grows by one agent. The supervisor starts its actor,
+        // and the actor claims.
+        lock(&self.h.rec.rooms).insert(view.id.clone(), self.room.clone());
+        self.agents.push(view.id);
+        self.names.push(name);
+        self.sessions.push(None);
+        let model = &mut self.model;
+        model.n += 1;
+        model.removed.push(false);
+        model.open.push(VecDeque::new());
+        model.last_turn_depth.push(None);
+        model.agent_state.push("starting".to_owned());
+        model.armed.push(true);
+        model.timer.push(None);
+        self.m3.sessions.push(Vec::new());
+        self.m3.adopt.push(Some(vendor));
+        self.check(&[]).await;
+    }
+
+    /// The end of an M3 case: each actor that runs starts again (a resume
+    /// completes an adoption, a handoff or a Start fresh), and no request
+    /// stays open.
+    async fn end_m3(&mut self) {
+        for agent in 0..self.n() {
+            self.step = format!("the end: the start of {}", self.names[agent]);
+            self.resume(agent).await;
+            if self.actor_runs(agent) {
+                let (open, adopt, note) = self.m3.facts(agent);
+                // A `started` row needs no first turn (M1): its `ready_at`
+                // does not matter.
+                let started = open
+                    .is_some_and(|(_, origin, ready)| ready || origin == SessionOrigin::Started);
+                assert!(
+                    note.is_none() && adopt.is_none() && started,
+                    "{}: a handoff note or an adoption waits after the start",
+                    self.step
+                );
+            }
+        }
+        assert!(
+            self.m3
+                .approvals
+                .iter()
+                .all(|row| row.state != ApprovalState::Open),
+            "the end: an approval row stays open"
+        );
+    }
+}
+
+/// #286: the M3 case: the M2 case, then the start of each actor.
+async fn run_case3(case: Case2) {
+    let mut runner = Runner2::start(&case).await;
+    for (index, op) in case.ops.iter().enumerate() {
+        runner.run(index, op).await;
+    }
+    runner.drain().await;
+    runner.check_end().await;
+    runner.end_m3().await;
+    {
+        use sqlx::Connection;
+        let Runner2 { h, raw, .. } = runner;
+        raw.close().await.unwrap();
+        h.close().await;
+    }
+}
+
 async fn run_case2(case: Case2) {
     let mut runner = Runner2::start(&case).await;
     for (index, op) in case.ops.iter().enumerate() {
@@ -5804,6 +7153,34 @@ proptest! {
     #[test]
     fn m2_operations_keep_seq_the_deliveries_and_the_decisions_correct(case in case2()) {
         run_with_limit(&case.clone(), run_case2(case));
+    }
+}
+
+/// The count of cases of the M3 test when `HUB_PROPERTY_CASES` is not set.
+const M3_DEFAULT_CASES: u32 = 128;
+
+fn m3_config() -> ProptestConfig {
+    let base = config(M3_DEFAULT_CASES * M2_DIVISOR);
+    ProptestConfig {
+        cases: (base.cases / M2_DIVISOR).max(1),
+        ..base
+    }
+}
+
+proptest! {
+    #![proptest_config(m3_config())]
+
+    /// PRD 13 for M3 (issue #286): the M2 operations interleaved with the
+    /// requests and their answers, closes and revokes, Stop turn, the
+    /// compaction step, the Edit, the handoff, the adoption and Start
+    /// fresh, each with crashes between the steps. `seq` has no gaps, each
+    /// delivery ends `done` or `failed`, and the supervisor tables follow
+    /// the model (`check_m3`).
+    #[test]
+    fn m3_operations_keep_the_approvals_the_sessions_and_the_deliveries_correct(
+        case in case3()
+    ) {
+        run_with_limit(&case.clone(), run_case3(case));
     }
 }
 
