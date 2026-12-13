@@ -20,11 +20,14 @@
 
 #![allow(dead_code, reason = "Each test binary uses a part of the helpers.")]
 
+pub mod filter;
+pub mod groups;
+pub mod guard;
 pub mod record;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -191,9 +194,36 @@ pub fn work_dir() -> tempfile::TempDir {
 /// reports whether they changed, and does not fail on a change.
 pub const STATE_FILES: &[&str] = &[".claude.json"];
 
-/// The size and the modification time of each settings file of the CLIs.
+/// The facts of one file that tell a change with no read of its content: the
+/// size, the modification time, the change time of the inode (a write or a
+/// change of the metadata) and the inode (a new file in its place, for
+/// example after an atomic rename).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: SystemTime,
+    pub changed: (i64, i64),
+    pub inode: u64,
+}
+
+impl FileStamp {
+    /// The stamp of a file from its metadata. It never opens the file.
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            inode: meta.ino(),
+        })
+    }
+}
+
+/// The [`FileStamp`] of each settings file of the CLIs. The test code never
+/// reads their content (the coder rules forbid it), so a hash of the content
+/// is not possible; the stamp tells each write.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SettingsFiles(Vec<(&'static str, Option<(u64, SystemTime)>)>);
+pub struct SettingsFiles(Vec<(&'static str, Option<FileStamp>)>);
 
 impl SettingsFiles {
     /// Reads the metadata of each settings file. It never opens a file.
@@ -224,11 +254,10 @@ impl SettingsFiles {
             files
                 .iter()
                 .map(|file| {
-                    let meta = home
+                    let stamp = home
                         .as_ref()
-                        .and_then(|home| std::fs::metadata(home.join(file)).ok())
-                        .map(|meta| (meta.len(), meta.modified().unwrap()));
-                    (*file, meta)
+                        .and_then(|home| FileStamp::of(&home.join(file)));
+                    (*file, stamp)
                 })
                 .collect(),
         )
@@ -241,7 +270,8 @@ impl SettingsFiles {
         for ((file, before), (_, after)) in self.0.iter().zip(&now.0) {
             assert_eq!(
                 before, after,
-                "~/{file} changed in the live test (size or modification time)"
+                "~/{file} changed in the live test (size, modification time, change time or \
+                 inode)"
             );
         }
         let present = self.0.iter().filter(|(_, meta)| meta.is_some()).count();

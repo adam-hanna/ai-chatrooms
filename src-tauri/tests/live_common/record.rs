@@ -294,6 +294,18 @@ pub fn one_at_a_time(test: &str) -> OneAtATime {
 // The scrub
 // ---------------------------------------------------------------------------
 
+/// The variables that hold the vendor IDs of the sessions that the owner made
+/// for the adoption check of the M3 live test (#285). The scrub replaces
+/// each ID with `ADOPTED-SESSION`, so that no output file and no fixture
+/// holds them.
+pub const SECRET_VARS: &[&str] = &[
+    "AICHATROOMS_LIVE_ADOPT_CLAUDE_SESSION",
+    "AICHATROOMS_LIVE_ADOPT_CODEX_SESSION",
+];
+
+/// The text that replaces a value of [`SECRET_VARS`].
+pub const SECRET_MARK: &str = "ADOPTED-SESSION";
+
 /// The keys whose values the scrub removes: account facts (`account`,
 /// `organization`) and the personal setup of the user in the `initialize`
 /// reply and in `system/init` of Claude Code (the committed fixtures removed
@@ -333,6 +345,8 @@ pub struct Scrubber {
     ids: Regex,
     server_name: Regex,
     cf_ray: Regex,
+    /// The values of [`SECRET_VARS`] (at least 8 characters each).
+    secrets: Vec<String>,
 }
 
 impl Scrubber {
@@ -369,7 +383,11 @@ impl Scrubber {
                 }
                 host.push(name);
             }
-            Self::with(home, host, users)
+            let secrets = SECRET_VARS
+                .iter()
+                .filter_map(|var| std::env::var(var).ok())
+                .collect();
+            Self::with(home, host, users).with_secrets(secrets)
         })
     }
 
@@ -417,7 +435,19 @@ impl Scrubber {
             .unwrap(),
             server_name: Regex::new(r#""serverName"\s*:\s*"([^"]*)""#).unwrap(),
             cf_ray: Regex::new(r"(cf-ray|request[-_ ]id|x-request-id)(: |=)[^,\x22\s]+").unwrap(),
+            secrets: Vec::new(),
         }
+    }
+
+    /// The scrubber, which also replaces each text of `secrets` with
+    /// [`SECRET_MARK`]. A text shorter than 8 characters is not kept: it can
+    /// be a part of a common word.
+    pub fn with_secrets(mut self, mut secrets: Vec<String>) -> Self {
+        secrets.retain(|secret| secret.trim().len() >= 8);
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.dedup();
+        self.secrets = secrets;
+        self
     }
 
     /// The text with each token and each piece of personal data replaced,
@@ -433,7 +463,10 @@ impl Scrubber {
     }
 
     fn scrub_line(&self, line: &str) -> String {
-        let line = personal_reply(line).unwrap_or_else(|| line.to_owned());
+        let mut line = personal_reply(line).unwrap_or_else(|| line.to_owned());
+        for secret in &self.secrets {
+            line = line.replace(secret.as_str(), SECRET_MARK);
+        }
         let mut out = remove_values(&line, REMOVED_KEYS);
         out = self
             .url_token
@@ -518,6 +551,13 @@ impl Scrubber {
         let mut found = Vec::new();
         if personal_reply(text).is_some() {
             found.push("the configuration or the setup of the user");
+        }
+        if self
+            .secrets
+            .iter()
+            .any(|secret| text.contains(secret.as_str()))
+        {
+            found.push("an adopted session ID");
         }
         if self.has_token(text) {
             found.push("a bus token");
@@ -707,17 +747,40 @@ fn quote(path: &Path) -> String {
 /// in `dir`, which must be in the temporary directory of the test.
 /// [`save_recordings`] writes scrubbed copies to the output folder.
 pub fn recording_cli(dir: &Path, provider: &str, real: &Path) -> PathBuf {
+    wrapper(dir, provider, real, false)
+}
+
+/// [`recording_cli`] that also copies the stdin of a long-lived agent
+/// process to `<dir>/<provider>-<pid>.stdin.jsonl` (issue #285: the launch
+/// settings and the control requests that the driver sent, for example the
+/// model of `set_model` and the parameters of a Codex `turn/start`). The
+/// copy runs in a `tee` in the process group of the CLI, as the stdout
+/// copy does. The raw stdin holds the bus URL of a Codex thread: it stays
+/// in `dir`.
+pub fn recording_cli_with_stdin(dir: &Path, provider: &str, real: &Path) -> PathBuf {
+    wrapper(dir, provider, real, true)
+}
+
+fn wrapper(dir: &Path, provider: &str, real: &Path, stdin: bool) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let script = dir.join(format!("record-{provider}"));
     let prefix = dir.join(provider);
+    let stdin_copy = if stdin {
+        format!(
+            "exec < <(exec /usr/bin/tee -a {}-\"$$\".stdin.jsonl)\n    ",
+            quote(&prefix)
+        )
+    } else {
+        String::new()
+    };
     let text = format!(
         "#!/bin/bash\n\
          case \" $* \" in\n  \
            *\" stream-json \"*|*\" app-server \"*)\n    \
              printf '%s\\0' \"$@\" > {prefix}-\"$$\".argv\n    \
              exec > >(exec /usr/bin/tee -a {prefix}-\"$$\".stdout.jsonl)\n    \
-             ;;\n\
+             {stdin_copy};;\n\
          esac\n\
          exec {real} \"$@\"\n",
         prefix = quote(&prefix),
@@ -735,6 +798,8 @@ pub struct Recording {
     pub pid: u32,
     pub argv: Vec<String>,
     pub lines: Vec<String>,
+    /// The stdin lines, for a wrapper of [`recording_cli_with_stdin`].
+    pub stdin: Vec<String>,
 }
 
 /// Each recording of [`recording_cli`] in `dir`, in the order of the pid.
@@ -763,16 +828,19 @@ pub fn recordings(dir: &Path) -> Vec<Recording> {
                     .collect()
             })
             .unwrap_or_default();
-        let lines = std::fs::read_to_string(dir.join(format!("{stem}.stdout.jsonl")))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        let read_lines = |suffix: &str| -> Vec<String> {
+            std::fs::read_to_string(dir.join(format!("{stem}.{suffix}")))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
         out.push(Recording {
             provider: provider.to_owned(),
             pid,
             argv,
-            lines,
+            lines: read_lines("stdout.jsonl"),
+            stdin: read_lines("stdin.jsonl"),
         });
     }
     out.sort_by_key(|recording| recording.pid);
@@ -1091,10 +1159,19 @@ pub fn save_recordings(
             text.push_str(&scrubber.scrub(line));
             text.push('\n');
         }
-        for (name, body) in [
+        let mut copies = vec![
             (format!("{base}.stdout.jsonl"), text),
             (format!("{base}.argv.txt"), argv_text),
-        ] {
+        ];
+        if !recording.stdin.is_empty() {
+            let stdin_text: String = recording
+                .stdin
+                .iter()
+                .map(|line| format!("{}\n", scrubber.scrub(line)))
+                .collect();
+            copies.push((format!("{base}.stdin.jsonl"), stdin_text));
+        }
+        for (name, body) in copies {
             let leaks = scrubber.leaks(&body);
             if !leaks.is_empty() {
                 // Keep no file that the scrub could not clean.
