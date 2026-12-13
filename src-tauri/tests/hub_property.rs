@@ -6476,12 +6476,14 @@ impl Runner2 {
         }
         for (index, answer) in answers.iter().enumerate() {
             self.step.push_str(": a request");
+            let rows = self.m3.approvals.len();
             self.ask(agent, u8::try_from(index).unwrap()).await;
-            if *answer < 4 {
+            // An adopted agent with no session row yet runs no turn row, so
+            // its turn writes no request.
+            if *answer < 4 && self.m3.approvals.len() > rows {
                 self.step.push_str(": its answer");
                 // The newest row: the request of this step.
-                let index = self.m3.approvals.len() - 1;
-                self.answer_row(index, *answer).await;
+                self.answer_row(rows, *answer).await;
                 if *answer == 3 {
                     return;
                 }
