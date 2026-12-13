@@ -137,6 +137,9 @@ pub enum FakeResume {
     UnknownSession,
     /// Returns `DriverError::Protocol`.
     Fail,
+    /// Returns `DriverError::SessionBusy`: another process of the CLI holds
+    /// the session (#308). Sends no event.
+    SessionBusy,
     /// The process exits during the resume: sends `Exited` and returns
     /// `DriverError::Exited`.
     Exited(Option<i32>),
@@ -1554,6 +1557,9 @@ impl FakeDriver {
             }
             FakeResume::UnknownSession => Err(DriverError::UnknownSession(id.to_string())),
             FakeResume::Fail => Err(DriverError::Protocol("the fake resume failed".to_owned())),
+            FakeResume::SessionBusy => Err(DriverError::SessionBusy(
+                "another process of the fake CLI has the session open".to_owned(),
+            )),
             FakeResume::Exited(code) => {
                 self.live.exit_now(code, None).await;
                 self.saw_exited = true;

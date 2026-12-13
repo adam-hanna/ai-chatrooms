@@ -914,6 +914,7 @@ pub fn driver_error_name(error: &DriverError) -> &'static str {
         DriverError::Exited { .. } => "Exited",
         DriverError::Process(_) => "Process",
         DriverError::RestartNeeded(_) => "RestartNeeded",
+        DriverError::SessionBusy(_) => "SessionBusy",
     }
 }
 
@@ -940,7 +941,8 @@ impl fmt::Debug for RedactedDriverError<'_> {
             | DriverError::UnknownSession(_)
             | DriverError::Protocol(_)
             | DriverError::Process(_)
-            | DriverError::RestartNeeded(_) => write!(f, "{name}(..)"),
+            | DriverError::RestartNeeded(_)
+            | DriverError::SessionBusy(_) => write!(f, "{name}(..)"),
         }
     }
 }
@@ -1363,6 +1365,10 @@ fn definite_launch_error(error: &DriverError) -> Option<MemberErrorKind> {
         DriverError::LoginNeeded(_) => Some(MemberErrorKind::LoginNeeded),
         DriverError::StartCheck { .. } => Some(MemberErrorKind::StartCheckFailed),
         DriverError::Unsupported(_) | DriverError::InvalidConfig(_) => Some(MemberErrorKind::Other),
+        // #308: another process of the CLI holds the session. It is not a
+        // crash, so no automatic restart uses an attempt on it. Retry
+        // resumes the same session again (`docs/design-m3.md`, section 9.3).
+        DriverError::SessionBusy(_) => Some(MemberErrorKind::SessionBusy),
         DriverError::NoSession
         | DriverError::UnknownSession(_)
         | DriverError::TurnRunning

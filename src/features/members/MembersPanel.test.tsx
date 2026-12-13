@@ -100,6 +100,8 @@ const ERROR_KINDS = {
   rate_limited: "Wait until the limit of the provider resets, then click Retry.",
   session_not_found:
     "The CLI did not find the session. Remove the agent, or click Retry to try again.",
+  session_busy:
+    "The CLI still has this session open. Close it there, wait some minutes, then click Retry.",
   other: "Click Retry to try again.",
 } satisfies Record<MemberErrorKind, string>;
 

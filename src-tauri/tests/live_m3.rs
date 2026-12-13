@@ -108,10 +108,10 @@ use ai_chatrooms::drivers::{CredentialState, DriverFactory, claude, codex};
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
     AdoptSession, AgentSettings, ApprovalAnswer, ApprovalId, ApprovalState, ApprovalView, CatchUp,
-    CatchUpKind, ContextTrigger, DeliveryState, Effort, MemberId, MemberState, MemberView,
-    MessageDraft, NewAgent, NewMember, NewRoom, PermissionPreset, ProviderId, ProviderInstall,
-    RestartReason, RoomAction, RoomEventKind, RoomId, RoomSettings, RoomState, SessionId,
-    SessionOrigin, TurnEventKind, TurnId, TurnState, TurnTrigger,
+    CatchUpKind, ContextTrigger, DeliveryState, Effort, MemberErrorKind, MemberId, MemberState,
+    MemberView, MessageDraft, NewAgent, NewMember, NewRoom, PermissionPreset, ProviderId,
+    ProviderInstall, RestartReason, RoomAction, RoomEventKind, RoomId, RoomSettings, RoomState,
+    SessionId, SessionOrigin, TurnEventKind, TurnId, TurnState, TurnTrigger,
 };
 use ai_chatrooms::process::platform::{self, IdentityCheck};
 use ai_chatrooms::process::{ProcessIdentity, ProcessManager, Signal};
@@ -582,10 +582,6 @@ const EDITED: &str = "Reply to the human with the word edited. Use no tool.";
 
 /// The reason of a Stop turn (`docs/design-m3.md`, section 10.2).
 const STOP_REASON: &str = "stopped by the human";
-
-/// The text of the `thread/resume` error while the managed service of Codex
-/// 0.177 still holds the thread (#308).
-const ACTIVE_WRITER: &str = "already has an active writer";
 
 /// The label of a planned request that the test allowed one time.
 const ALLOWED_PLANNED: &str = "allow once (planned)";
@@ -1342,15 +1338,16 @@ impl Run<'_> {
     /// with "not answered". Only this group and these two members: an
     /// `error` in each other place stops the run.
     async fn adoption_error(&mut self, member: MemberView) -> ! {
-        let message = member
+        // #308: the driver maps the "active writer" error of `thread/resume`
+        // to the kind `SessionBusy`.
+        let busy = member
             .error
             .as_ref()
-            .map(|error| error.message.clone())
-            .unwrap_or_default();
-        let cause = if message.contains(ACTIVE_WRITER) {
+            .is_some_and(|error| error.kind == MemberErrorKind::SessionBusy);
+        let cause = if busy {
             format!(
-                "Codex still holds the session (#308): {} is in error, thread/resume said the \
-                 thread already has an active writer",
+                "Codex still holds the session (#308): {} is in error (SessionBusy), \
+                 thread/resume said the thread already has an active writer",
                 member.name
             )
         } else {

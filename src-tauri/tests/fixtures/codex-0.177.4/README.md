@@ -4,7 +4,7 @@ The M3 live test (issue #285, `src-tauri/tests/live_m3.rs`) recorded this run on
 
 The version 0.177.4 is in `TESTED_VERSIONS` of `src/drivers/codex/parser.rs`. The parser tests replay this run (each turn ends one time, no parse error), and the test `the_fixtures_hold_no_personal_data` checks it. The other fixture kinds are recorded on 0.158.0 only.
 
-Codex 0.177 starts a managed background service with its TUI. The service can hold a thread of the user after the TUI exits, and then `thread/resume` of that thread fails (#308). This run has no adopted thread.
+Codex 0.177 starts a managed background service with its TUI. The service can hold a thread of the user after the TUI exits, and then `thread/resume` of that thread fails (#308). The run `app-server-m3-live/` has no adopted thread.
 
 ## Changes to the copies
 
@@ -18,6 +18,7 @@ Before you add or change a file here, read it. The repository is public.
 
 | Directory | What the tests use it for |
 | --- | --- |
+| `app-server-active-writer/` | **Written by hand, not recorded** (#308): the error -32600 "thread <id> already has an active writer" of `thread/resume`, from the error text of run 1 of the M3 live test of 12 December 2026. The thread ID is all zeros. The request has only `threadId`. |
 | `app-server-m3-live/` | Edit in worktree (`on-request` + `workspaceWrite`) in a git worktree: a `fileChange` with no request and `turn/diff/updated`, a `git commit` with `item/commandExecution/requestApproval` (`proposedExecpolicyAmendment`, `availableDecisions`) and `accept`, a bus `send`, a `turn/interrupt` after the first tool call (`status: "interrupted"`), and a turn with the edited effort and preset. New kinds: `skills/changed`, `turn/diff/updated`, `remoteControl/status/changed`, `account/updated`. |
 
 Each directory holds `stdout.jsonl`, `stdin.txt` and `meta.json` (the arguments, the counts of lines, and the changes).
