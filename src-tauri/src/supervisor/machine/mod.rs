@@ -345,9 +345,6 @@ pub struct Machine {
     /// A new session that is not durable yet: the row is written at its first
     /// `TurnStarted` (PRD 6.1).
     new_session: Option<(SessionId, Route)>,
-    /// The route of the open session when this machine gave its
-    /// `OpenSession`, for a write that must be sent again.
-    open_route: Option<Route>,
     /// An automatic restart runs: from its `Start` or `Resume` until the
     /// member is `idle`.
     restarting: bool,
@@ -404,9 +401,6 @@ pub struct Machine {
     /// start.
     settings: AgentSettings,
     capabilities: Capabilities,
-    /// The origin of the open session row, for an `OpenSession` that is
-    /// sent again.
-    open_origin: SessionOrigin,
     /// The kind of the first turn of the next `Start`. `Plain` unless a
     /// restart with handoff or Start fresh set it. It goes to the new session
     /// when its row opens.
@@ -469,7 +463,6 @@ impl fmt::Debug for Machine {
             .field("rate_limits", &self.rate_limits)
             .field("kept_rate_hold", &self.kept_rate_hold)
             .field("stopped_by_stop", &self.stopped_by_stop)
-            .field("open_origin", &self.open_origin)
             .field("start_kind", &self.start_kind)
             .field("resume_kind", &self.resume_kind)
             .field("adopt", &self.adopt.is_some())
@@ -510,8 +503,8 @@ impl Machine {
             adopt,
             handoff_note,
         } = facts;
-        let (open_session, open_origin, resume_kind) = match open_session {
-            None => (None, SessionOrigin::Started, None),
+        let (open_session, resume_kind) = match open_session {
+            None => (None, None),
             Some(open) => {
                 // Section 6.5: a session that is not ready runs its first
                 // turn again. A started session needs none (M1).
@@ -524,7 +517,7 @@ impl Machine {
                     // A restarted row with no note is a Start fresh.
                     (SessionOrigin::Restarted, false) => Some(FirstTurnKind::StartFresh),
                 };
-                (Some(open.vendor), open.origin, kind)
+                (Some(open.vendor), kind)
             }
         };
         let adopt = adopt.filter(|_| open_session.is_none());
@@ -545,7 +538,6 @@ impl Machine {
             call: None,
             launch: None,
             new_session: None,
-            open_route: None,
             restarting: false,
             restarts: 0,
             exit_seen: None,
@@ -565,7 +557,6 @@ impl Machine {
             session_ended: false,
             settings,
             capabilities,
-            open_origin,
             start_kind,
             resume_kind,
             adopt,
@@ -745,9 +736,17 @@ pub enum Effect {
     /// `shutdown` of the driver with its limit, revoke its bus URL, drop it.
     /// With no driver (a failed `create`) it does nothing.
     DropDriver,
-    /// End the open session row of the member (`resume` returned
-    /// `UnknownSession`, design 7). With no open row it does nothing.
-    EndSession,
+    /// End the open session row of the vendor session `vendor` (`resume`
+    /// returned `UnknownSession`, design 7; Start fresh; a removed member).
+    /// The effect names its row, so a late or repeated end never ends a
+    /// newer row (issue #306). With no open row of `vendor` it does nothing.
+    /// `keep_note`: the row takes the handoff note of the newest ended row as
+    /// it ends, in the same store statement: the lost session of a handoff
+    /// that was not ready (`docs/design-m3.md`, section 6.5).
+    EndSession {
+        vendor: SessionId,
+        keep_note: bool,
+    },
     /// Drop a pending driver call, call `shutdown` of the driver with its
     /// limit (with no driver, nothing), then answer the `Shutdown` command.
     ShutdownDriver,
@@ -767,8 +766,12 @@ pub enum Effect {
     /// and `EndSession` of the stop succeeded.
     StopDriver,
     // M3 (`docs/design-m3.md`, section 6.4).
-    /// The first turn of the open session completed: `ready_at`.
-    MarkReady,
+    /// The first turn of the session `vendor` completed: `ready_at` of its
+    /// open row. The effect names its row, so it never marks an older row
+    /// that is still open while its end waits for a retry (issue #306).
+    MarkReady {
+        vendor: SessionId,
+    },
     /// Write a new request. The result is [`Input::ApprovalOpened`].
     OpenApproval(NewApproval),
     /// The actor first writes `record` (the store refuses an answer to a
@@ -1175,7 +1178,11 @@ impl fmt::Debug for Effect {
             Effect::Transcript(item) => f.debug_tuple("Transcript").field(item).finish(),
             Effect::MemberWarning(text) => write!(f, "MemberWarning(<{} bytes>)", text.len()),
             Effect::DropDriver => f.write_str("DropDriver"),
-            Effect::EndSession => f.write_str("EndSession"),
+            Effect::EndSession { vendor, keep_note } => f
+                .debug_struct("EndSession")
+                .field("vendor", &SafeId(vendor.as_str()))
+                .field("keep_note", keep_note)
+                .finish(),
             Effect::ShutdownDriver => f.write_str("ShutdownDriver"),
             // A `Log` text holds no driver text and no body (the rule of
             // this module, and a test).
@@ -1186,7 +1193,10 @@ impl fmt::Debug for Effect {
                 .field("after", after)
                 .finish(),
             Effect::StopDriver => f.write_str("StopDriver"),
-            Effect::MarkReady => f.write_str("MarkReady"),
+            Effect::MarkReady { vendor } => f
+                .debug_struct("MarkReady")
+                .field("vendor", &SafeId(vendor.as_str()))
+                .finish(),
             // The permission ID comes from the driver: only a safe ID shows
             // (issue #278). The input, the key and the note never show.
             Effect::OpenApproval(approval) => f
@@ -1409,12 +1419,12 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::Transcript(_) => "Transcript",
         Effect::MemberWarning(_) => "MemberWarning",
         Effect::DropDriver => "DropDriver",
-        Effect::EndSession => "EndSession",
+        Effect::EndSession { .. } => "EndSession",
         Effect::ShutdownDriver => "ShutdownDriver",
         Effect::Log(_) => "Log",
         Effect::WakeAt { .. } => "WakeAt",
         Effect::StopDriver => "StopDriver",
-        Effect::MarkReady => "MarkReady",
+        Effect::MarkReady { .. } => "MarkReady",
         Effect::OpenApproval(_) => "OpenApproval",
         Effect::AnswerPermission { .. } => "AnswerPermission",
         Effect::CloseApprovals(_) => "CloseApprovals",
@@ -1478,7 +1488,7 @@ impl Machine {
                     if self.stopped_by_stop && !self.session_ended =>
                 {
                     self.session_ended = true;
-                    out.push(Effect::EndSession);
+                    self.end_session(false, out);
                 }
                 // The next startup recovers what a stopped actor left.
                 other => {
@@ -1809,17 +1819,14 @@ impl Machine {
         self.launch = None;
         match result {
             // A resumed session needs no first turn (design 10, item 9). Its
-            // row is open; keep its route for a reopen after a late
-            // `EndSession`. M3 (`docs/design-m3.md`, sections 6.5 and 9.3): a
+            // row is open. M3 (`docs/design-m3.md`, sections 6.5 and 9.3): a
             // session that is not ready runs its first turn again, and an
             // adopted session opens its row at once (it is durable).
             None => {
-                self.open_route = Some(route);
                 if std::mem::take(&mut self.adopting)
                     && let Some(vendor) = self.adopt.take()
                 {
                     self.open_session = Some(vendor.clone());
-                    self.open_origin = SessionOrigin::Adopted;
                     out.push(Effect::OpenSession {
                         vendor,
                         route,
@@ -1913,15 +1920,24 @@ impl Machine {
     fn start_fresh_session(&mut self, out: &mut Vec<Effect>) {
         self.adopt = None;
         self.restarts = 0;
-        out.push(Effect::EndSession);
+        // Section 9.4: the row ends with no note, so a crash never brings an
+        // old handoff note back.
+        self.end_session(false, out);
         self.start_new_session(FirstTurnKind::StartFresh, out);
+    }
+
+    /// `EndSession` of the open session, if one is open, and forgets it.
+    /// `keep_note`: see [`Effect::EndSession`].
+    fn end_session(&mut self, keep_note: bool, out: &mut Vec<Effect>) {
+        if let Some(vendor) = self.open_session.take() {
+            out.push(Effect::EndSession { vendor, keep_note });
+        }
     }
 
     /// Forgets the open session; the next start is a `Start` with the first
     /// turn `kind`.
     fn clear_session(&mut self, kind: FirstTurnKind) {
         self.open_session = None;
-        self.open_route = None;
         self.resume_kind = None;
         self.start_kind = kind;
         // #279: the context state of the old session ends with it.
@@ -2021,16 +2037,20 @@ impl Machine {
             DriverError::UnknownSession(_) if resume => {
                 // Design 7: end the session row and start a new session. An
                 // automatic restart stays automatic.
-                out.push(Effect::EndSession);
-                self.open_session = None;
-                self.open_route = None;
+                //
+                // A handoff or a Start fresh that was not ready runs in the
+                // new session (`docs/design-m3.md`, section 6.5). The row of
+                // a handoff ends with the note of the old row (issue #306),
+                // so that `start_facts` gives the note to the first turn of
+                // the new session, also after a crash.
+                let kind = self
+                    .resume_kind
+                    .take()
+                    .filter(|kind| *kind != FirstTurnKind::Adopted);
+                self.end_session(kind == Some(FirstTurnKind::Handoff), out);
                 // #279: the context state of the old session ends with it.
                 self.clear_context();
-                // A handoff or a Start fresh that was not ready runs in the
-                // new session (`docs/design-m3.md`, section 6.5).
-                if let Some(kind) = self.resume_kind.take()
-                    && kind != FirstTurnKind::Adopted
-                {
+                if let Some(kind) = kind {
                     self.start_kind = kind;
                 }
                 let restarting = self.restarting;
@@ -2434,8 +2454,6 @@ impl Machine {
                 self.resume_kind = Some(kind);
             }
             self.open_session = Some(vendor.clone());
-            self.open_route = Some(route);
-            self.open_origin = origin;
             out.push(Effect::OpenSession {
                 vendor,
                 route,
@@ -2875,7 +2893,10 @@ impl Machine {
             // before the agent read its first turn: it runs again.
             if stop == StopReason::Completed && turn.kind != FirstTurnKind::Plain {
                 self.resume_kind = None;
-                out.push(Effect::MarkReady);
+                // The first turn ran, so its session is open (PRD 6.1).
+                if let Some(vendor) = self.open_session.clone() {
+                    out.push(Effect::MarkReady { vendor });
+                }
             }
             // Section 10.2: a stopped first turn sets no hold.
             if Self::stopped_finish(stopped, stop) == StopReason::Failed {
@@ -2973,24 +2994,14 @@ impl Machine {
                     Self::log(out, "a failure of an old OpenSession is ignored");
                 }
             }
-            Effect::EndSession => {
-                // The old row must end. When the machine opened a newer
-                // session since, its row can be the open row now, so the late
-                // `EndSession` can end it: open the current session again
-                // after it. The actor treats `OpenSession` of the session of
-                // the open row as a success (design 4.2).
+            Effect::EndSession { .. } => {
+                // The old row must end. The effect names its row, so a late
+                // end never ends a newer row (issue #306): no other step.
                 Self::log(out, "EndSession failed; send it again");
                 out.push(effect);
-                if let (Some(vendor), Some(route)) = (&self.open_session, self.open_route) {
-                    out.push(Effect::OpenSession {
-                        vendor: vendor.clone(),
-                        route,
-                        origin: self.open_origin,
-                    });
-                }
             }
             // M3: `ready_at` is written at most one time; send it again.
-            Effect::MarkReady => {
+            Effect::MarkReady { .. } => {
                 Self::log(out, "MarkReady failed; send it again");
                 out.push(effect);
             }
@@ -3378,9 +3389,7 @@ impl Machine {
         out.push(Effect::StopDriver);
         if end_session {
             self.session_ended = true;
-            self.open_session = None;
-            self.open_route = None;
-            out.push(Effect::EndSession);
+            self.end_session(false, out);
         }
     }
 
@@ -3388,7 +3397,7 @@ impl Machine {
     /// only when it succeeded.
     fn on_stop_effect_failed(&mut self, effect: Effect, out: &mut Vec<Effect>) {
         match effect {
-            Effect::FinishInputs { .. } | Effect::EndSession => {
+            Effect::FinishInputs { .. } | Effect::EndSession { .. } => {
                 Self::log(
                     out,
                     format!("{} failed after Stop; send it again", effect_name(&effect)),
@@ -3560,6 +3569,14 @@ mod tests {
 
     fn retry(count_attempt: bool) -> InputOutcome {
         InputOutcome::Retry { count_attempt }
+    }
+
+    /// The plain `EndSession` of the session `vendor` (issue #306).
+    fn end_session(vendor: &str) -> Effect {
+        Effect::EndSession {
+            vendor: session(vendor),
+            keep_note: false,
+        }
     }
 
     /// The effects of one step with no `Log` effect.
@@ -3756,7 +3773,7 @@ mod tests {
             &mut m,
             Input::Resumed(Err(DriverError::UnknownSession("s0".to_owned()))),
         );
-        assert!(effects.contains(&Effect::EndSession), "{effects:?}");
+        assert!(effects.contains(&end_session("s0")), "{effects:?}");
         assert_eq!(effects.last(), Some(&Effect::Start));
         run(&mut m, Input::Started(Ok(session("s1"))));
         let effects = run(&mut m, ready("s1"));
@@ -4491,15 +4508,16 @@ mod tests {
             route,
             ..status(MemberState::Stopped)
         };
-        for end_session in [false, true] {
-            let tail = |route| {
+        for end in [false, true] {
+            // Issue #306: the end names the open session; with none, no end.
+            let tail = |route: Option<Route>| {
                 let mut tail = vec![Effect::SetStatus(stopped_with(route)), Effect::StopDriver];
-                if end_session {
-                    tail.push(Effect::EndSession);
+                if end && route.is_some() {
+                    tail.push(end_session("s0"));
                 }
                 tail
             };
-            let stop = || Input::Stop { end_session };
+            let stop = || Input::Stop { end_session: end };
 
             // Starting, with `start` pending: the actor drops the call.
             let mut m = Machine::new(None, counter());
@@ -4572,13 +4590,13 @@ mod tests {
             vec![Effect::SetStatus(status(MemberState::Stopped))]
         );
         assert_eq!(
-            run(&mut m, Input::EffectFailed(Effect::EndSession)),
-            vec![Effect::EndSession]
+            run(&mut m, Input::EffectFailed(end_session("s0"))),
+            vec![end_session("s0")]
         );
         // A remove after the close ends the session once.
         assert_eq!(
             run(&mut m, Input::Stop { end_session: true }),
-            vec![Effect::EndSession]
+            vec![end_session("s0")]
         );
         // Each other input only logs.
         for other in [
@@ -5228,7 +5246,7 @@ mod tests {
                 &mut m,
                 Input::Resumed(Err(DriverError::UnknownSession("s0".to_owned())))
             ),
-            vec![Effect::EndSession, Effect::DropDriver, Effect::Start]
+            vec![end_session("s0"), Effect::DropDriver, Effect::Start]
         );
         assert_eq!(m.state(), MemberState::Starting);
         assert_eq!(m.open_session(), None);
@@ -5452,7 +5470,7 @@ mod tests {
                 &mut m,
                 Input::Resumed(Err(DriverError::UnknownSession("s0".to_owned())))
             ),
-            vec![Effect::EndSession, Effect::DropDriver, Effect::Start]
+            vec![end_session("s0"), Effect::DropDriver, Effect::Start]
         );
         run(&mut m, Input::Started(Ok(session("s1"))));
         run(&mut m, ready("s1"));
@@ -5635,7 +5653,9 @@ mod tests {
     #[test]
     fn a_late_end_session_cannot_end_the_row_of_a_newer_session() {
         // Found by the stricter liveness property (issue #127): `EndSession`
-        // fails, a new session opens, then the `EndSession` comes back.
+        // fails, a new session opens, then the `EndSession` comes back. Issue
+        // #306: the end names the row of `s0`, so the machine only sends it
+        // again; the row of `s1` stays open.
         let mut m = Machine::new(Some(session("s0")), counter());
         run(&mut m, Input::Begin);
         assert_eq!(
@@ -5643,7 +5663,7 @@ mod tests {
                 &mut m,
                 Input::Resumed(Err(DriverError::UnknownSession("s0".to_owned())))
             ),
-            vec![Effect::EndSession, Effect::DropDriver, Effect::Start]
+            vec![end_session("s0"), Effect::DropDriver, Effect::Start]
         );
         run(&mut m, Input::Started(Ok(session("s1"))));
         run(&mut m, ready("s1"));
@@ -5658,16 +5678,10 @@ mod tests {
             }
         );
         assert_eq!(
-            run(&mut m, Input::EffectFailed(Effect::EndSession)),
-            vec![
-                Effect::EndSession,
-                Effect::OpenSession {
-                    vendor: session("s1"),
-                    route: ROUTE,
-                    origin: crate::model::SessionOrigin::Started,
-                }
-            ]
+            run(&mut m, Input::EffectFailed(end_session("s0"))),
+            vec![end_session("s0")]
         );
+        assert_eq!(m.open_session(), Some(&session("s1")));
     }
 
     #[test]
@@ -6298,39 +6312,18 @@ mod tests {
             origin: crate::model::SessionOrigin::Started,
         };
         assert_eq!(run(&mut m, Input::EffectFailed(old)), vec![]);
-        // The machine opened `s1`: after the late `EndSession` it opens the
-        // current session again.
+        // A failed `EndSession` is sent again as it is. It names its row, so
+        // it never ends the row of the current session, and no reopen is
+        // needed (issue #306).
         assert_eq!(
-            run(&mut m, Input::EffectFailed(Effect::EndSession)),
-            vec![
-                Effect::EndSession,
-                Effect::OpenSession {
-                    vendor: session("s1"),
-                    route: ROUTE,
-                    origin: crate::model::SessionOrigin::Started,
-                }
-            ]
+            run(&mut m, Input::EffectFailed(end_session("s0"))),
+            vec![end_session("s0")]
         );
-        // A resumed session from the store also opens again (P3-4 of the
-        // review of #130): the resume gave its route.
-        let mut m = idle_resumed();
-        assert_eq!(
-            run(&mut m, Input::EffectFailed(Effect::EndSession)),
-            vec![
-                Effect::EndSession,
-                Effect::OpenSession {
-                    vendor: session("s0"),
-                    route: ROUTE,
-                    origin: crate::model::SessionOrigin::Started,
-                }
-            ]
-        );
-        // With no open session, only `EndSession`.
         let mut m = Machine::new(None, counter());
         run(&mut m, Input::Begin);
         assert_eq!(
-            run(&mut m, Input::EffectFailed(Effect::EndSession)),
-            vec![Effect::EndSession]
+            run(&mut m, Input::EffectFailed(end_session("s0"))),
+            vec![end_session("s0")]
         );
     }
 
@@ -8693,18 +8686,14 @@ mod tests {
             rate_step: bool,
             /// The machine gave `WakeAt` and no `Timer` came yet.
             timer: bool,
-            /// `MarkReady` found no open row: the actor marks the row when
-            /// its `OpenSession` succeeds.
-            ready_owed: bool,
-            /// The world avoids the two inputs that lose a handoff note: the
-            /// product bug of issue #306 (see
-            /// `a_lost_session_of_a_handoff_keeps_its_note`). The
-            /// regressions of the bug set it to `false`. The avoidance also
-            /// hides a rule of design-m3 6.5 from this property: a handoff
-            /// that was not ready runs in the new session after
-            /// `UnknownSession`. Remove this field, and the `#[ignore]` of
-            /// the two regressions, with the fix of #306.
-            avoid_note_bug: bool,
+            /// `MarkReady` found no open row: the actor marks the row of
+            /// this session when its `OpenSession` succeeds. The end of the
+            /// row of this session clears it (issue #306).
+            ready_owed: Option<SessionId>,
+            /// #306: the `EndSession` of this step keeps the handoff note:
+            /// `UnknownSession` on the resume of a handoff session that was
+            /// not ready (design-m3 6.5).
+            keep_note_step: bool,
             /// The count of crashes of the core. A new machine takes new
             /// input IDs.
             crashes: u32,
@@ -8856,8 +8845,8 @@ mod tests {
                     rate_limited: false,
                     rate_step: false,
                     timer: false,
-                    ready_owed: false,
-                    avoid_note_bug: true,
+                    ready_owed: None,
+                    keep_note_step: false,
                     crashes: 0,
                     expect_first,
                     store_row: store_session.clone(),
@@ -9030,7 +9019,7 @@ mod tests {
                 self.fresh_asked = false;
                 self.rate_limited = false;
                 self.timer = false;
-                self.ready_owed = false;
+                self.ready_owed = None;
                 self.applying = None;
                 self.resume_target = None;
                 self.crashes += 1;
@@ -9354,12 +9343,16 @@ mod tests {
                 // #286 (design-m3 6.5): a resume of a session that is not
                 // ready runs its first turn again. `UnknownSession` carries a
                 // handoff or a Start fresh to the new session.
+                // A launch result in `error` is ignored: a Start fresh that
+                // waited for the call runs instead (#306).
                 let unknown = ends_call
+                    && self.m.state() != MemberState::Error
                     && matches!(input, Input::Resumed(Err(DriverError::UnknownSession(_))));
                 let carry = self
                     .m
                     .resume_kind
                     .filter(|kind| *kind != FirstTurnKind::Adopted);
+                self.keep_note_step = unknown && carry == Some(FirstTurnKind::Handoff);
                 let effects = step(&mut self.m, input);
                 if was_stopped {
                     for effect in &effects {
@@ -9734,7 +9727,10 @@ mod tests {
                         } else if self.store_row.as_ref() != Some(vendor) {
                             self.store_row = Some(vendor.clone());
                             self.store_origin = *origin;
-                            self.store_ready = std::mem::take(&mut self.ready_owed);
+                            self.store_ready = self.ready_owed.as_ref() == Some(vendor);
+                            if self.store_ready {
+                                self.ready_owed = None;
+                            }
                             self.any_row = true;
                         }
                     }
@@ -9763,27 +9759,34 @@ mod tests {
                         self.own_turn = None;
                         self.queue.clear();
                     }
-                    Effect::EndSession => {
-                        if self.fresh_asked && cause != Cause::Failure {
-                            // Start fresh ends the open row, if one is open.
-                            // #286: a failed end that the machine sends again
-                            // is the same write, not a new Start fresh.
-                            self.store_session = None;
-                        } else if cause != Cause::Failure {
-                            assert!(self.store_session.take().is_some());
+                    Effect::EndSession { vendor, keep_note } => {
+                        // #286: a failed end that the machine sends again is
+                        // the same write, not a new end.
+                        if cause != Cause::Failure {
+                            // #306: the machine ends the session that it has
+                            // open (Start fresh, `UnknownSession`), and only
+                            // the lost session of a handoff keeps the note.
+                            assert_eq!(self.store_session.take().as_ref(), Some(vendor));
+                            assert_eq!(*keep_note, self.keep_note_step, "{effect:?}");
                         }
-
-                        // #286: a failed `EndSession` that the machine sends
-                        // again after a new row opened ends that row, and
-                        // the store loses a handoff note that waits (the
-                        // second case of the product bug of #306). The world
-                        // does not fail it while a note waits.
-                        let avoid = self.avoid_note_bug && self.note_owed();
-                        if self.session_fail && !avoid {
+                        // The actor: the owed mark of the session ends with
+                        // its row.
+                        if self.ready_owed.as_ref() == Some(vendor) {
+                            self.ready_owed = None;
+                        }
+                        // The store (`end_open_session`): only the open row
+                        // of `vendor` ends, so a late end never ends a newer
+                        // row (the second case of #306).
+                        if self.session_fail {
                             self.must_fail.push(effect.clone());
-                        } else if self.store_row.take().is_some() {
-                            // #286: the newest ended row has no note.
-                            self.ended_note = None;
+                        } else if self.store_row.as_ref() == Some(vendor) {
+                            self.store_row = None;
+                            if !keep_note {
+                                // The newest ended row has no note.
+                                self.ended_note = None;
+                            }
+                            // With `keep_note` it has the note of the row
+                            // that ended before it: `ended_note` stays.
                         }
                     }
                     Effect::ShutdownDriver => {
@@ -9862,6 +9865,9 @@ mod tests {
                     }
                     Effect::EndSessionWithNote { vendor, note } => {
                         assert_eq!(Some(vendor), self.store_session.as_ref());
+                        if self.ready_owed.as_ref() == Some(vendor) {
+                            self.ready_owed = None;
+                        }
                         self.pending = Some(Pending::EndHandoff);
                         self.pending_note = Some(note.clone());
                     }
@@ -9886,13 +9892,17 @@ mod tests {
                         _ => panic!("{effect:?}: the machine sends no such room event"),
                     },
                     // The first turn of the new session completed.
-                    Effect::MarkReady => {
+                    Effect::MarkReady { vendor } => {
+                        if cause != Cause::Failure {
+                            assert_eq!(Some(vendor), self.m.open_session(), "{effect:?}");
+                        }
                         // The actor marks a row that opens later, when its
-                        // `OpenSession` waits for a retry (`ready_owed`).
-                        if self.store_row.is_some() {
+                        // `OpenSession` waits for a retry (`ready_owed`). It
+                        // marks only the row of `vendor` (#306).
+                        if self.store_row.as_ref() == Some(vendor) {
                             self.store_ready = true;
                         } else {
-                            self.ready_owed = true;
+                            self.ready_owed = Some(vendor.clone());
                         }
                     }
                     Effect::MeasureCompaction(_) | Effect::ResetSeen => {}
@@ -10463,24 +10473,6 @@ mod tests {
                         return;
                     }
                 }
-                // #286, the product bug of #306: `UnknownSession` on the
-                // resume of the new `restarted` session of a handoff that is
-                // not ready ends that row, and the store then loses the note
-                // (`a_lost_session_of_a_handoff_keeps_its_note`). Until the
-                // fix of #306, the world gives another error there. This also
-                // hides the 6.5 rule "a handoff that was not ready runs in
-                // the new session"; a Start fresh that was not ready keeps
-                // its check (`expect_first`).
-                let error = if self.avoid_note_bug
-                    && matches!(error, DriverError::UnknownSession(_))
-                    && self.pending == Some(Pending::Launch { resume: true })
-                    && self.store_row.is_some()
-                    && self.note_owed()
-                {
-                    DriverError::Protocol("x".to_owned())
-                } else {
-                    error
-                };
                 if matches!(error, DriverError::Exited { .. }) {
                     if let Some(Pending::Prompt(input)) = self.pending.clone()
                         && choice & 0x10 != 0
@@ -10607,21 +10599,16 @@ mod tests {
             ProptestConfig::with_cases(cases)
         }
 
-        /// #286: the first failure of the M3 property. The core crashed
-        /// after the new `restarted` row of a handoff opened and before its
-        /// first turn completed. The resume of that session gives
-        /// `UnknownSession`: the machine ends the row and starts a new
-        /// session with the handoff first turn (section 6.5), but the newest
-        /// ended row now has no note, so `start_facts` gives none and the
-        /// actor cannot build the first turn. The note is lost, and the
-        /// member goes to `error`. The store cannot tell this end from the
-        /// end of a Start fresh (review of PR #289, P1-1), so each fix
-        /// changes a contract. Issue #306 tracks the fix.
+        /// #286: the first failure of the M3 property (case 1 of #306). The
+        /// core crashed after the new `restarted` row of a handoff opened
+        /// and before its first turn completed. The resume of that session
+        /// gives `UnknownSession`: the machine ends the row and starts a new
+        /// session with the handoff first turn (section 6.5). Before the fix
+        /// the row ended with no note, so `start_facts` gave none and the
+        /// member went to `error`. Now the end keeps the note.
         #[test]
-        #[ignore = "the product bug of #306: remove this ignore with its fix"]
         fn a_lost_session_of_a_handoff_keeps_its_note() {
             let mut world = World::with(true, Setup(0x40));
-            world.avoid_note_bug = false;
             world.give(Input::Begin);
             world.give(Input::Resumed(Err(DriverError::UnknownSession(
                 "s0".to_owned(),
@@ -10629,17 +10616,15 @@ mod tests {
             world.settle(&[]);
         }
 
-        /// #286: the second case of the same bug. The first `OpenSession`
-        /// of the handoff session and the `EndSession` after its
-        /// `UnknownSession` fail. The next session opens its row; then the
-        /// machine sends the `EndSession` again, which ends that new row
-        /// (it opens it again at once). The newest ended row has no note:
-        /// the handoff first turn after the `Retry` finds none.
+        /// #286: case 2 of #306. The first `OpenSession` of the handoff
+        /// session and the `EndSession` after its `UnknownSession` fail. The
+        /// next session opens its row; then the machine sends the
+        /// `EndSession` again. Before the fix that end ended the new row, and
+        /// the handoff first turn after the `Retry` found no note. Now the
+        /// end names its row and ends nothing.
         #[test]
-        #[ignore = "the product bug of #306: remove this ignore with its fix"]
         fn a_late_end_of_a_session_keeps_the_handoff_note() {
             let mut world = World::with(false, Setup(0x40));
-            world.avoid_note_bug = false;
             world.give(Input::Begin);
             // The actions as `action % 29`.
             for (action, choice) in [

@@ -3298,9 +3298,13 @@ enum Op2 {
         crash: bool,
     },
     /// The next start of the actor of the agent (section 6.5): it completes
-    /// an adoption, a handoff or a Start fresh that waits.
+    /// an adoption, a handoff or a Start fresh that waits. `lost` (#306):
+    /// the CLI does not know a `restarted` session that is not ready; the
+    /// actor ends its row and starts a new session. `Some(true)`: a crash
+    /// after the end of the row.
     Resume {
         agent: usize,
+        lost: Option<bool>,
     },
     /// Start fresh (section 9.4). `crash`: after the end of the old row.
     StartFresh {
@@ -3472,7 +3476,8 @@ fn m3_op() -> impl Strategy<Value = Op2> {
         3 => (agent(), any::<u8>()).prop_map(|(agent, change)| Op2::Edit { agent, change }),
         3 => (agent(), any::<u8>(), proptest::bool::weighted(0.4))
             .prop_map(|(agent, steps, crash)| Op2::Handoff { agent, steps, crash }),
-        2 => agent().prop_map(|agent| Op2::Resume { agent }),
+        2 => (agent(), proptest::option::weighted(0.4, proptest::bool::weighted(0.3)))
+            .prop_map(|(agent, lost)| Op2::Resume { agent, lost }),
         1 => (agent(), proptest::bool::weighted(0.3))
             .prop_map(|(agent, crash)| Op2::StartFresh { agent, crash }),
         1 => (any::<u8>(), proptest::bool::weighted(0.5))
@@ -4840,7 +4845,7 @@ impl Runner2 {
                 steps,
                 crash,
             } => self.handoff(agent % self.n(), *steps, *crash).await,
-            Op2::Resume { agent } => self.resume(agent % self.n()).await,
+            Op2::Resume { agent, lost } => self.resume(agent % self.n(), *lost).await,
             Op2::StartFresh { agent, crash } => self.start_fresh(agent % self.n(), *crash).await,
             Op2::Adopt { pick, known } => self.adopt(*pick, *known).await,
         }
@@ -6195,9 +6200,10 @@ const STOP_REASON: &str = "stopped by the human";
 //   sent to the driver before its record, an end with a note in two
 //   statements) or a startup that does not close the open rows is not in
 //   its reach. The actor tests and the scenario test own these.
-// - `UnknownSession`. The model has no such path: a session row that is not
-//   ready ends only by Start fresh or a remove. The machine properties
-//   cover it (with the avoidance of issue #306).
+// - The decisions of the machine at `UnknownSession`. The model ends a lost
+//   `restarted` row that is not ready as the machine asks (#306: the row of
+//   a handoff keeps the note, a row of a Start fresh does not), and checks
+//   the store and `start_facts`. The machine properties check the choice.
 // - The decision of the machine for a stopped turn: the test itself
 //   finishes it `Done`. The machine properties check that decision.
 impl Runner2 {
@@ -6270,7 +6276,7 @@ impl Runner2 {
                 self.h
                     .store()
                     .supervisor()
-                    .end_session(&SessionRowId::from(row.id.as_str()))
+                    .end_open_session(&member, &SessionId::from(row.vendor.as_str()), false)
                     .await
                     .unwrap();
                 self.m3.open_row_mut(agent).unwrap().ended = true;
@@ -6754,10 +6760,11 @@ impl Runner2 {
     async fn first_turn(&mut self, agent: usize, row: &str) {
         self.side_turn(agent, row, TurnTrigger::Start).await;
         self.check(&[]).await;
+        let vendor = SessionId::from(self.m3.open_row_mut(agent).unwrap().vendor.as_str());
         self.h
             .store()
             .supervisor()
-            .mark_session_ready(&self.agents[agent])
+            .mark_session_ready(&self.agents[agent], &vendor)
             .await
             .unwrap();
         self.m3.open_row_mut(agent).unwrap().ready = true;
@@ -6947,13 +6954,42 @@ impl Runner2 {
     }
 
     /// The start of a new actor (section 6.5): it reads the start facts
-    /// and completes what waits.
-    async fn resume(&mut self, agent: usize) {
+    /// and completes what waits. `lost`: see `Op2::Resume`.
+    async fn resume(&mut self, agent: usize, lost: Option<bool>) {
         if !self.actor_runs(agent) || !self.model.open[agent].is_empty() {
             return;
         }
         let (open, adopt, note) = self.m3.facts(agent);
         match (open, adopt) {
+            (Some((vendor, SessionOrigin::Restarted, false)), _) if lost.is_some() => {
+                let crash = lost == Some(true);
+                // #306: `UnknownSession` at the resume. The row of a handoff
+                // keeps the note as it ends (`keep_note`), in one statement;
+                // the row of a Start fresh ends with no note.
+                let keep = note.is_some();
+                self.step.push_str(": the lost session");
+                let ended = self
+                    .h
+                    .store()
+                    .supervisor()
+                    .end_open_session(&self.agents[agent], &SessionId::from(vendor.as_str()), keep)
+                    .await
+                    .unwrap();
+                assert!(ended, "{}: the open row did not end", self.step);
+                let row = self.m3.open_row_mut(agent).unwrap();
+                row.ended = true;
+                row.note = if keep { note.clone() } else { None };
+                self.check(&[]).await;
+                if crash {
+                    self.crash().await;
+                    return;
+                }
+                // The new session runs the same first turn.
+                let vendor = self.m3.next("vendor");
+                let row = self.open_row(agent, vendor, SessionOrigin::Restarted).await;
+                self.check(&[]).await;
+                self.first_turn(agent, &row).await;
+            }
             (None, Some(vendor)) => {
                 // Section 9.3: the adopted session is durable at the resume.
                 let row = self.open_row(agent, vendor, SessionOrigin::Adopted).await;
@@ -6993,7 +7029,11 @@ impl Runner2 {
             self.h
                 .store()
                 .supervisor()
-                .end_session(&SessionRowId::from(row.id.as_str()))
+                .end_open_session(
+                    &self.agents[agent],
+                    &SessionId::from(row.vendor.as_str()),
+                    false,
+                )
                 .await
                 .unwrap();
             self.m3.open_row_mut(agent).unwrap().ended = true;
@@ -7099,7 +7139,7 @@ impl Runner2 {
         // the normal count of cases.
         if pick & 0x40 != 0 {
             self.step.push_str(": its resume");
-            self.resume(index).await;
+            self.resume(index, None).await;
             if pick & 0x80 != 0 {
                 self.step.push_str(": Start fresh");
                 self.start_fresh(index, pick & 0x20 != 0).await;
@@ -7113,7 +7153,7 @@ impl Runner2 {
     async fn end_m3(&mut self) {
         for agent in 0..self.n() {
             self.step = format!("the end: the start of {}", self.names[agent]);
-            self.resume(agent).await;
+            self.resume(agent, None).await;
             if self.actor_runs(agent) {
                 let (open, adopt, note) = self.m3.facts(agent);
                 // A `started` row needs no first turn (M1): its `ready_at`

@@ -23,7 +23,7 @@ use ai_chatrooms::commands::{
     post_message_with, restart_member_with, set_room_state_with,
 };
 use ai_chatrooms::drivers::fake::{
-    FakeCall, FakeControl, FakeProvider, FakeScript, FakeStart, FakeStep, FakeTurn,
+    FakeCall, FakeControl, FakeProvider, FakeResume, FakeScript, FakeStart, FakeStep, FakeTurn,
 };
 use ai_chatrooms::drivers::{Capabilities, CompactionCause, Decision, DriverFactory};
 use ai_chatrooms::events::{EventSink, UiEvent};
@@ -653,6 +653,81 @@ async fn restart_with_handoff_writes_the_note_and_starts_a_new_session() {
     .await;
     wait_state(&h.sink, &core, &room, "a", MemberState::Idle).await;
     assert_eq!(facts(&core, a).await.handoff_note, None);
+    h.shut_down(&core).await;
+}
+
+/// Issue #306: the process exits in the first turn of the new session, and
+/// the CLI does not know that session at the automatic resume. The row of
+/// the lost session ends with the note, so the next new session gets the
+/// handoff first turn with the note, and the member becomes `idle` (section
+/// 6.5). Before the fix the member went to `error`, and the note was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_handoff_session_gives_its_note_to_the_next_session() {
+    let h = Harness::new();
+    h.script(
+        "a",
+        FakeScript {
+            // The first turn of each session waits at the gate.
+            first_turn: turn(vec![FakeStep::Wait("first".to_owned())]),
+            // The handoff request turn.
+            turns: vec![turn(vec![FakeStep::Text("note B".to_owned())])],
+            // The resume after the exit: the CLI does not know the session.
+            resumes: vec![FakeResume::UnknownSession],
+            ..FakeScript::default()
+        },
+    );
+    h.fake.release("first");
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["a"]).await;
+    let a = &ids["a"];
+    let old = facts(&core, a).await.open_session.unwrap().vendor;
+
+    restart_member_with(&core, a.clone()).await.unwrap();
+    eventually(&h.sink, "the row of the handoff session", async || {
+        facts(&core, a)
+            .await
+            .open_session
+            .is_some_and(|open| open.vendor != old && !open.ready)
+    })
+    .await;
+    let lost = facts(&core, a).await.open_session.unwrap().vendor;
+    // The process exits in the first turn of the new session.
+    assert!(h.fake.exit(a, Some(1)));
+    eventually(&h.sink, "the resume of the lost session", async || {
+        h.fake.calls(a).contains(&FakeCall::Resume(lost.clone()))
+    })
+    .await;
+    // A new session starts. Its row is open and not ready, and the store
+    // still gives the note.
+    eventually(&h.sink, "the row of the next session", async || {
+        facts(&core, a)
+            .await
+            .open_session
+            .is_some_and(|open| open.vendor != old && open.vendor != lost && !open.ready)
+    })
+    .await;
+    let now = facts(&core, a).await;
+    assert_eq!(now.open_session.unwrap().origin, SessionOrigin::Restarted);
+    assert_eq!(now.handoff_note.as_deref(), Some("note B"));
+    let handoffs: Vec<String> = prompts(&h.fake, a)
+        .into_iter()
+        .filter(|text| text.contains("Your context was restarted"))
+        .collect();
+    assert_eq!(handoffs.len(), 2, "{handoffs:?}");
+    assert!(handoffs.iter().all(|text| text.contains("note B")));
+
+    h.fake.release("first");
+    eventually(&h.sink, "the next session is ready", async || {
+        facts(&core, a)
+            .await
+            .open_session
+            .is_some_and(|open| open.ready)
+    })
+    .await;
+    wait_state(&h.sink, &core, &room, "a", MemberState::Idle).await;
+    assert_eq!(facts(&core, a).await.handoff_note, None);
+    let seq = post(&core, &room, "a", "Go on.").await;
+    wait_done(&h.sink, &core, &room, seq, a).await;
     h.shut_down(&core).await;
 }
 

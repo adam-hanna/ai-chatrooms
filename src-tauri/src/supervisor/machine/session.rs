@@ -816,7 +816,10 @@ mod tests {
             effects,
             vec![
                 Effect::DropDriver,
-                Effect::EndSession,
+                Effect::EndSession {
+                    vendor: SessionId::from("s0"),
+                    keep_note: false,
+                },
                 Effect::Start,
                 Effect::RoomEvent(RoomEventKind::Restarted {
                     member: MemberId::from(""),
@@ -922,7 +925,10 @@ mod tests {
         assert_eq!(
             effects,
             vec![
-                Effect::EndSession,
+                Effect::EndSession {
+                    vendor: SessionId::from("s0"),
+                    keep_note: false,
+                },
                 Effect::Start,
                 Effect::RoomEvent(RoomEventKind::Restarted {
                     member: MemberId::from(""),

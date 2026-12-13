@@ -121,7 +121,9 @@ fn batch() -> crate::hub::TurnBatch {
 }
 
 fn has_mark_ready(effects: &[Effect]) -> bool {
-    effects.contains(&Effect::MarkReady)
+    effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::MarkReady { .. }))
 }
 
 // ---- section 6.5 ----
@@ -349,7 +351,7 @@ fn an_unknown_session_to_adopt_gives_session_not_found_and_no_new_session() {
     assert!(
         !effects
             .iter()
-            .any(|effect| matches!(effect, Effect::Start | Effect::EndSession)),
+            .any(|effect| matches!(effect, Effect::Start | Effect::EndSession { .. })),
         "{effects:?}"
     );
     // Retry tries the same session again.
@@ -371,14 +373,59 @@ fn an_unknown_restarted_session_starts_a_new_session_with_its_first_turn_kind() 
         &mut m,
         Input::Resumed(Err(DriverError::UnknownSession("v8".to_owned()))),
     ));
+    // Issue #306: the row of the handoff session ends with the note of the
+    // old row, so the first turn of the new session finds it.
     assert_eq!(
         effects,
-        vec![Effect::EndSession, Effect::DropDriver, Effect::Start]
+        vec![
+            Effect::EndSession {
+                vendor: session("v8"),
+                keep_note: true,
+            },
+            Effect::DropDriver,
+            Effect::Start
+        ]
     );
     assert_eq!(
         start_ok(&mut m, "v9"),
         vec![Effect::PromptFirstTurn(input(1), FirstTurnKind::Handoff)]
     );
+}
+
+/// Issue #306: only the lost session of a handoff keeps the note. A lost
+/// Start fresh session that was not ready, and a lost session that was
+/// ready, end with no note (section 9.4: no old note comes back).
+#[test]
+fn only_an_unknown_handoff_session_keeps_the_note() {
+    for (ready, note, kind) in [
+        (false, None, FirstTurnKind::StartFresh),
+        (true, None, FirstTurnKind::Plain),
+        (true, Some("note"), FirstTurnKind::Plain),
+    ] {
+        let mut m = machine(StartFacts {
+            open_session: open("v8", SessionOrigin::Restarted, ready),
+            handoff_note: note.map(str::to_owned),
+            ..StartFacts::default()
+        });
+        step(&mut m, Input::Begin);
+        let effects = main_effects(step(
+            &mut m,
+            Input::Resumed(Err(DriverError::UnknownSession("v8".to_owned()))),
+        ));
+        assert_eq!(
+            effects[0],
+            Effect::EndSession {
+                vendor: session("v8"),
+                keep_note: false,
+            },
+            "ready {ready}"
+        );
+        assert_eq!(
+            start_ok(&mut m, "v9"),
+            vec![Effect::PromptFirstTurn(input(1), kind)],
+            "ready {ready}"
+        );
+    }
 }
 
 // ---- section 6.4 ----
@@ -452,7 +499,7 @@ fn a_failed_handoff_write_keeps_the_old_session() {
     assert!(
         !effects.iter().any(|effect| matches!(
             effect,
-            Effect::EndSession | Effect::DropDriver | Effect::Start | Effect::Resume(_)
+            Effect::EndSession { .. } | Effect::DropDriver | Effect::Start | Effect::Resume(_)
         )),
         "{effects:?}"
     );
@@ -630,7 +677,14 @@ fn start_fresh_ends_the_session_and_starts_with_the_start_fresh_turn() {
     m.start_fresh_session(&mut out);
     assert_eq!(
         main_effects(out),
-        vec![Effect::EndSession, Effect::DropDriver, Effect::Start]
+        vec![
+            Effect::EndSession {
+                vendor: session("s0"),
+                keep_note: false,
+            },
+            Effect::DropDriver,
+            Effect::Start
+        ]
     );
     assert_eq!(
         start_ok(&mut m, "n2"),

@@ -253,12 +253,57 @@ impl SupervisorStore {
         Ok(())
     }
 
+    /// `Effect::EndSession` (`docs/design-m3.md`, sections 4.2 and 6.5):
+    /// ends the open session row of `member` whose vendor session is
+    /// `vendor`, in one statement. A late or repeated end thus never ends a
+    /// newer row (issue #306). With `keep_note` the row takes the note of the
+    /// newest ended row of the member as it ends, so that `start_facts` still
+    /// gives that note: the row of a handoff session that the CLI lost before
+    /// its first turn completed (section 6.5). Without `keep_note` the row
+    /// ends with no note (Start fresh, a removed member, a lost session that
+    /// owes no handoff).
+    ///
+    /// Returns `true` when a row ended. No open row of `vendor` (the row
+    /// ended before, it never opened, or another row is open) is `false`,
+    /// with no write.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`] when the write fails.
+    pub async fn end_open_session(
+        &self,
+        member: &MemberId,
+        vendor: &SessionId,
+        keep_note: bool,
+    ) -> StoreResult<bool> {
+        // The subquery reads the rows before the update, so the row that
+        // ends here is not the newest ended row of the subquery. Its order
+        // is the order of `start_facts`.
+        let result = sqlx::query(
+            "UPDATE sessions SET ended_at = ?, handoff_note = CASE WHEN ? THEN \
+             (SELECT older.handoff_note FROM sessions AS older \
+              WHERE older.member_id = sessions.member_id AND older.ended_at IS NOT NULL \
+              ORDER BY older.ended_at DESC, older.started_at DESC, older.rowid DESC LIMIT 1) \
+             ELSE handoff_note END \
+             WHERE member_id = ? AND vendor_session_id = ? AND ended_at IS NULL",
+        )
+        .bind(self.clock.now())
+        .bind(keep_note)
+        .bind(member.as_str())
+        .bind(vendor.as_str())
+        .execute(&self.writer)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// PRD 8.5 step 2 (`docs/design-m3.md`, section 8.6): writes the handoff
     /// note into the session row `id` and ends that row, in one statement.
     /// The note is thus in the store exactly when the old session has
     /// ended. A row that ended with a note keeps its first `ended_at`; the
     /// note is written again, so a repeat is harmless. A row that ended with
-    /// no note gets none: a note is only in a row that ended in a handoff.
+    /// no note gets none: a note is only in a row that ended in a handoff,
+    /// or in the row of its new session that ended before it was ready
+    /// ([`Self::end_open_session`]).
     ///
     /// # Errors
     ///
@@ -280,24 +325,32 @@ impl SupervisorStore {
         Ok(())
     }
 
-    /// The first turn of the open session of the member completed: writes
-    /// `ready_at` (section 6.5). A row that is ready keeps its first time.
+    /// The first turn of the vendor session `vendor` completed: writes
+    /// `ready_at` of its open row (section 6.5). A row that is ready keeps
+    /// its first time. The write names its row, so it never marks an older
+    /// row that is still open (issue #306).
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] when the member has no open row.
-    pub async fn mark_session_ready(&self, member: &MemberId) -> StoreResult<()> {
+    /// Returns [`StoreError::NotFound`] when the member has no open row of
+    /// `vendor`.
+    pub async fn mark_session_ready(
+        &self,
+        member: &MemberId,
+        vendor: &SessionId,
+    ) -> StoreResult<()> {
         let result = sqlx::query(
             "UPDATE sessions SET ready_at = COALESCE(ready_at, ?) \
-             WHERE member_id = ? AND ended_at IS NULL",
+             WHERE member_id = ? AND vendor_session_id = ? AND ended_at IS NULL",
         )
         .bind(self.clock.now())
         .bind(member.as_str())
+        .bind(vendor.as_str())
         .execute(&self.writer)
         .await?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!(
-                "member {member} has no open session"
+                "member {member} has no open row of that session"
             )));
         }
         Ok(())
@@ -337,8 +390,9 @@ impl SupervisorStore {
             })
             .transpose()?;
         // The newest ended row. Only the open row can be later than it. Only
-        // `end_session_with_note` writes a note, and only into a row as it
-        // ends, so an open row never has a note.
+        // `end_session_with_note` and `end_open_session` with `keep_note`
+        // write a note, and only into a row as it ends, so an open row never
+        // has a note.
         let last_ended: Option<Option<String>> = sqlx::query_scalar(
             "SELECT handoff_note FROM sessions \
              WHERE member_id = ? AND ended_at IS NOT NULL \
@@ -689,8 +743,30 @@ mod tests {
             (open.vendor, open.origin, open.ready),
             (SessionId::from("v-adopt"), SessionOrigin::Adopted, false)
         );
-        supervisor.mark_session_ready(&b.id).await.unwrap();
-        supervisor.mark_session_ready(&b.id).await.unwrap();
+        let adopted = SessionId::from("v-adopt");
+        // Another vendor session: `NotFound`, no write.
+        let error = supervisor
+            .mark_session_ready(&b.id, &SessionId::from("v-other"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+        assert!(
+            !supervisor
+                .start_facts(&b.id)
+                .await
+                .unwrap()
+                .open_session
+                .unwrap()
+                .ready
+        );
+        supervisor
+            .mark_session_ready(&b.id, &adopted)
+            .await
+            .unwrap();
+        supervisor
+            .mark_session_ready(&b.id, &adopted)
+            .await
+            .unwrap();
         assert!(
             supervisor
                 .start_facts(&b.id)
@@ -708,7 +784,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
-        let error = supervisor.mark_session_ready(&a.id).await.unwrap_err();
+        let error = supervisor
+            .mark_session_ready(&a.id, &SessionId::from("v1"))
+            .await
+            .unwrap_err();
         assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
         let first = supervisor
             .open_session(
@@ -747,7 +826,10 @@ mod tests {
         let facts = supervisor.start_facts(&a.id).await.unwrap();
         assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
         // A ready row needs no note.
-        supervisor.mark_session_ready(&a.id).await.unwrap();
+        supervisor
+            .mark_session_ready(&a.id, &SessionId::from("v2"))
+            .await
+            .unwrap();
         let facts = supervisor.start_facts(&a.id).await.unwrap();
         assert_eq!(facts.handoff_note, None);
         // The debug text holds no note.
@@ -809,6 +891,128 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(note, None);
+    }
+
+    async fn note_of(
+        supervisor: &SupervisorStore,
+        member: &MemberId,
+        vendor: &str,
+    ) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT handoff_note FROM sessions WHERE member_id = ? AND vendor_session_id = ?",
+        )
+        .bind(member.as_str())
+        .bind(vendor)
+        .fetch_one(&supervisor.reader)
+        .await
+        .unwrap()
+    }
+
+    /// Issue #306: `end_open_session` ends only the open row of its vendor
+    /// session, keeps the handoff note when it is asked to, and does nothing
+    /// for a row that is not open.
+    #[tokio::test]
+    async fn end_open_session_ends_only_its_open_row_and_can_keep_the_note() {
+        let (_dir, _store, supervisor, a, b) = setup().await;
+        let open = |member: &MemberId, vendor: &str, origin: SessionOrigin| {
+            let (supervisor, member, vendor) =
+                (supervisor.clone(), member.clone(), SessionId::from(vendor));
+            async move {
+                supervisor
+                    .open_session(&member, &vendor, origin, Route::Subscription)
+                    .await
+                    .unwrap()
+            }
+        };
+        let end = |member: &MemberId, vendor: &str, keep_note: bool| {
+            let (supervisor, member, vendor) =
+                (supervisor.clone(), member.clone(), SessionId::from(vendor));
+            async move {
+                supervisor
+                    .end_open_session(&member, &vendor, keep_note)
+                    .await
+                    .unwrap()
+            }
+        };
+        // A handoff: the old row ends with the note, the new `restarted` row
+        // opens and is not ready.
+        let old = open(&a.id, "v1", SessionOrigin::Started).await;
+        supervisor
+            .end_session_with_note(&old, "the note")
+            .await
+            .unwrap();
+        let new = open(&a.id, "v2", SessionOrigin::Restarted).await;
+        // Another vendor session, or the same vendor ID of another member:
+        // no write.
+        assert!(!end(&a.id, "v-other", true).await);
+        assert!(!end(&b.id, "v2", true).await);
+        assert!(
+            !end(&a.id, "v1", false).await,
+            "an ended row stays as it is"
+        );
+        assert_eq!(
+            note_of(&supervisor, &a.id, "v1").await.as_deref(),
+            Some("the note")
+        );
+        assert_eq!(
+            supervisor.open_session_of(&a.id).await.unwrap().unwrap().id,
+            new
+        );
+
+        // The CLI lost the new session before its first turn completed: the
+        // row ends and keeps the note, so the next start gets it (6.5).
+        assert!(end(&a.id, "v2", true).await);
+        let ended = session_ended_at(&supervisor, &new).await;
+        assert!(ended.is_some());
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
+        // A late or repeated end is no write: the row keeps its first end.
+        assert!(!end(&a.id, "v2", true).await);
+        assert!(!end(&a.id, "v2", false).await);
+        assert_eq!(session_ended_at(&supervisor, &new).await, ended);
+        assert_eq!(
+            note_of(&supervisor, &a.id, "v2").await.as_deref(),
+            Some("the note")
+        );
+
+        // The same again: the note goes from row to row.
+        open(&a.id, "v3", SessionOrigin::Restarted).await;
+        assert!(end(&a.id, "v3", true).await);
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
+        // A new row that opens is not ready and keeps the note.
+        open(&a.id, "v4", SessionOrigin::Restarted).await;
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
+
+        // Start fresh ends that row with no note (section 9.4). A crash
+        // before the next row opens gets no old note: the next start is
+        // `Plain`.
+        assert!(end(&a.id, "v4", false).await);
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note, None);
+        // A crash after the row of the Start fresh opened, before its first
+        // turn completed: a `restarted` row that is not ready, with no note.
+        // The next start runs the Start fresh first turn again (6.5).
+        open(&a.id, "v5", SessionOrigin::Restarted).await;
+        let facts = supervisor.start_facts(&a.id).await.unwrap();
+        let open_row = facts.open_session.clone().unwrap();
+        assert_eq!(
+            (open_row.origin, open_row.ready),
+            (SessionOrigin::Restarted, false)
+        );
+        assert_eq!(facts.handoff_note, None);
+
+        // With no ended row there is no note to keep.
+        open(&b.id, "w1", SessionOrigin::Started).await;
+        assert!(end(&b.id, "w1", true).await);
+        assert_eq!(note_of(&supervisor, &b.id, "w1").await, None);
+        assert_eq!(
+            supervisor.start_facts(&b.id).await.unwrap().handoff_note,
+            None
+        );
     }
 
     #[tokio::test]
