@@ -33,8 +33,8 @@
 //!
 //! `AICHATROOMS_LIVE_M3_GROUPS` selects the groups: a comma list of the
 //! names above, for example `c7` or `c1,c7`. With no variable, each group
-//! runs. A variable with no name, or an unknown name, fails the test before
-//! a process starts. The test reads the model variable, and starts the
+//! runs. A variable with no name, an unknown name or a value that is not
+//! Unicode (#293) fails the test before a process starts. The test reads the model variable, and starts the
 //! provider check and the model check, only for a provider that a chosen
 //! group uses (`c7` needs no Claude model and starts no `claude` process). The groups
 //! run in the order of the table. Each check of a group that is not in the
@@ -105,9 +105,14 @@ use ai_chatrooms::process::{
     ChildControl, ChildSpec, GracefulSignal, ManagedChild, ProcessSpawner,
 };
 use futures::FutureExt as _;
+use live_common::filter::{
+    all_leaks, filter_line, filter_names, filter_raw_records, names_in_text, setup_leaks,
+    write_scrubbed,
+};
+use live_common::guard::{inside, same_path, shell_inner};
 use live_common::record::{
-    RecordSummary, Scrubber, finish_log, leaks_in_output, one_at_a_time, out_dir, recording_cli,
-    recordings, result, result_block, result_heading, save_recordings, start_log, version_number,
+    RecordSummary, Scrubber, finish_log, one_at_a_time, recording_cli, recordings, result,
+    result_block, result_heading, save_recordings, start_log, version_number,
 };
 use live_common::{GONE_LIMIT, Rig, STATE_FILES, SettingsFiles, TURN_LIMIT, live, model_var};
 use serde_json::{Value, json};
@@ -226,19 +231,6 @@ const FULL_USAGE_KEYS: &[&str] = &[
     "agents",
 ];
 
-/// The keys of a control reply that hold the setup of the user (memory
-/// files, commands, tools of other servers). The output copies keep only the
-/// key names of such a reply.
-const SETUP_KEYS: &[&str] = &[
-    "memoryFiles",
-    "slashCommands",
-    "mcpTools",
-    "skills",
-    "agents",
-    "plugins",
-    "commands",
-];
-
 /// The temporary folder of the run, for `GIT_CEILING_DIRECTORIES`: its path
 /// as given and its canonical path.
 static CEILING: OnceLock<Vec<PathBuf>> = OnceLock::new();
@@ -273,37 +265,18 @@ fn turn_cap() -> usize {
 const GROUPS_VAR: &str = "AICHATROOMS_LIVE_M3_GROUPS";
 
 /// The groups of a run, in the order of `GROUPS`, from the value of
-/// `GROUPS_VAR`. Only an absent variable (`None`) is each group. A value
-/// with no name (an empty variable of a script) and an unknown name are
+/// `GROUPS_VAR` (`live_common::groups::chosen`). Only an absent variable
+/// (`None`) is each group. A value with no name (an empty variable of a
+/// script), a value that is not Unicode (#293) and an unknown name are
 /// errors.
+fn chosen_groups_os(value: Option<&std::ffi::OsStr>) -> Result<Vec<&'static str>, String> {
+    let known: Vec<&'static str> = GROUPS.iter().map(|(group, _)| *group).collect();
+    live_common::groups::chosen(GROUPS_VAR, value, &known)
+}
+
+/// [`chosen_groups_os`] of a text.
 fn chosen_groups(value: Option<&str>) -> Result<Vec<&'static str>, String> {
-    let Some(value) = value else {
-        return Ok(GROUPS.iter().map(|(group, _)| *group).collect());
-    };
-    let names: Vec<&str> = value
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .collect();
-    if names.is_empty() {
-        return Err(format!(
-            "{GROUPS_VAR} is set but names no group; remove it to run each group"
-        ));
-    }
-    if let Some(unknown) = names
-        .iter()
-        .find(|name| !GROUPS.iter().any(|(group, _)| group == *name))
-    {
-        let known: Vec<&str> = GROUPS.iter().map(|(group, _)| *group).collect();
-        return Err(format!(
-            "{GROUPS_VAR} names the unknown group {unknown:?}; the groups are {known:?}"
-        ));
-    }
-    Ok(GROUPS
-        .iter()
-        .map(|(group, _)| *group)
-        .filter(|group| names.contains(group))
-        .collect())
+    chosen_groups_os(value.map(std::ffi::OsStr::new))
 }
 
 /// The groups of each provider: a rig of a provider starts only when a
@@ -409,84 +382,6 @@ fn workspace_policy() -> Value {
         "excludeTmpdirEnvVar": true,
         "excludeSlashTmp": true,
     })
-}
-
-/// An absolute path in a plain form: no `/private` at the start (macOS gives
-/// both forms of a temporary path) and no `/` at the end. `None` for a path
-/// that is not absolute or that has a `.` or `..` part.
-fn clean_path(path: &str) -> Option<String> {
-    // The text parts: `Path::components` drops a `.` in the middle.
-    if !path.starts_with('/') || path.split('/').any(|part| part == "." || part == "..") {
-        return None;
-    }
-    let text = match path.strip_prefix("/private/") {
-        Some(rest) => format!("/{rest}"),
-        None => path.to_owned(),
-    };
-    Some(text.trim_end_matches('/').to_owned())
-}
-
-/// `path` is the path `want`.
-fn same_path(path: &str, want: &Path) -> bool {
-    match (clean_path(path), clean_path(&want.to_string_lossy())) {
-        (Some(path), Some(want)) => path == want,
-        _ => false,
-    }
-}
-
-/// `path` is `root` or below it.
-fn inside(path: &str, root: &Path) -> bool {
-    match (clean_path(path), clean_path(&root.to_string_lossy())) {
-        (Some(path), Some(root)) => path == root || path.starts_with(&format!("{root}/")),
-        _ => false,
-    }
-}
-
-/// The command inside one known shell wrapper (`/bin/zsh -lc '<command>'`,
-/// `bash -c "<command>"`), or the command itself when it has no wrapper.
-/// The argument of the wrapper is one quoted word, or one plain word with
-/// only letters, digits, `.`, `_`, `/` and `-` (Codex quotes a word only
-/// when it must: `/bin/zsh -lc ls`). `None` for each other argument (a
-/// quote that ends early, an expansion in double quotes). It trims only
-/// ASCII white space.
-fn shell_inner(command: &str) -> Option<String> {
-    let wrapper = regex::Regex::new(r"^(?:/(?:usr/)?bin/)?(?:ba|z)?sh -l?c (.+)$").unwrap();
-    let plain = regex::Regex::new(r"^[A-Za-z0-9._/-]+$").unwrap();
-    let command = command.trim_ascii();
-    let Some(caps) = wrapper.captures(command) else {
-        return Some(command.to_owned());
-    };
-    let arg = caps[1].trim_ascii();
-    if plain.is_match(arg) {
-        return Some(arg.to_owned());
-    }
-    if arg.len() < 2 {
-        return None;
-    }
-    let body = &arg[1..arg.len() - 1];
-    if arg.starts_with('\'') && arg.ends_with('\'') {
-        // The two escapes of a single quote in a single-quoted word.
-        let escaped = ["'\\''", "'\"'\"'"];
-        let mut rest = body.to_owned();
-        for escape in escaped {
-            rest = rest.replace(escape, "");
-        }
-        if rest.contains('\'') {
-            return None;
-        }
-        let mut inner = body.to_owned();
-        for escape in escaped {
-            inner = inner.replace(escape, "'");
-        }
-        Some(inner.trim_ascii().to_owned())
-    } else if arg.starts_with('"') && arg.ends_with('"') {
-        if body.contains(['"', '\\', '$', '`']) {
-            return None;
-        }
-        Some(body.trim_ascii().to_owned())
-    } else {
-        None
-    }
 }
 
 /// `ls` as a word of a command (only to read the items of C1, never to
@@ -845,252 +740,6 @@ fn codex_request_text(request: &CodexRequest) -> String {
         None => request.method.clone(),
     };
     format!("{what} -> {}", request.decision.unwrap_or("open"))
-}
-
-// ---------------------------------------------------------------------------
-// The output filter: no MCP server names and no setup lists of the user
-// ---------------------------------------------------------------------------
-
-/// A value that the scrub or this filter already replaced.
-fn is_removed(value: &Value) -> bool {
-    value
-        .as_str()
-        .is_some_and(|text| text.starts_with("REMOVED"))
-}
-
-/// Replaces, in place, each part of a JSON value that names an MCP server of
-/// the user or holds a setup list of the user. Returns `true` when it
-/// changed the value.
-fn filter_value(value: &mut Value) -> bool {
-    let mut changed = false;
-    // A control reply with a setup list (the `get_context_usage` reply of
-    // C6): keep the key names and the two token counts.
-    if value["type"] == "control_response"
-        && let Some(body) = value.pointer_mut("/response/response")
-        && let Some(map) = body.as_object()
-        && map
-            .iter()
-            .any(|(key, inner)| SETUP_KEYS.contains(&key.as_str()) && !is_removed(inner))
-    {
-        let keys: Vec<&String> = map.keys().collect();
-        *body = json!({
-            "REMOVED (setup lists)": keys,
-            "maxTokens": map.get("maxTokens").cloned().unwrap_or(Value::Null),
-            "totalTokens": map.get("totalTokens").cloned().unwrap_or(Value::Null),
-        });
-        changed = true;
-    }
-    // The start of an MCP server other than the bus (only when the
-    // isolation failed).
-    if other_server_started(value) {
-        value["params"]["name"] = json!("REMOVED (server name)");
-        changed = true;
-    }
-    match value {
-        Value::Object(map) => {
-            for (key, inner) in map.iter_mut() {
-                if key == "mcp_servers" {
-                    changed |= filter_servers(inner);
-                } else if key == "data" {
-                    changed |= filter_status_list(inner);
-                }
-                changed |= filter_value(inner);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                changed |= filter_value(item);
-            }
-        }
-        _ => {}
-    }
-    changed
-}
-
-/// A Codex start notification of an MCP server other than the bus.
-fn other_server_started(value: &Value) -> bool {
-    value["method"] == codex_proto::MCP_STARTUP_STATUS_UPDATED
-        && value["params"]["name"]
-            .as_str()
-            .is_some_and(|name| name != SERVER_NAME && !name.starts_with("REMOVED"))
-}
-
-/// `mcp_servers` as an object (the Codex thread `config`) or a list (Claude
-/// `system/init`): keep the bus, count the others.
-fn filter_servers(value: &mut Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            let others = map
-                .keys()
-                .filter(|name| *name != SERVER_NAME && !name.starts_with("REMOVED"))
-                .count();
-            if others == 0 {
-                return false;
-            }
-            map.retain(|name, _| name == SERVER_NAME);
-            map.insert(
-                format!("REMOVED ({others} servers)"),
-                Value::String("REMOVED".to_owned()),
-            );
-            true
-        }
-        Value::Array(_) => filter_status_list(value),
-        _ => false,
-    }
-}
-
-/// A list of servers (the `data` of `mcpServerStatus/list`, the `mcp_servers`
-/// of Claude `system/init`): keep the bus, count the others.
-fn filter_status_list(value: &mut Value) -> bool {
-    let Value::Array(items) = value else {
-        return false;
-    };
-    // A thread row of `thread/list` has a `status` object, not a text.
-    let is_server = |item: &Value| {
-        item["name"].is_string()
-            && (item["runtimeStatus"].is_string() || item["status"].is_string())
-    };
-    let others = items
-        .iter()
-        .filter(|item| is_server(item) && item["name"] != SERVER_NAME)
-        .count();
-    if others == 0 {
-        return false;
-    }
-    items.retain(|item| !is_server(item) || item["name"] == SERVER_NAME);
-    items.push(json!({ "REMOVED": format!("{others} servers") }));
-    true
-}
-
-/// `mcp_servers.<name>` in a text: an error message or a `configWarning` of
-/// Codex names a server of the user this way (#194).
-fn server_name_pattern() -> regex::Regex {
-    regex::Regex::new(r#"mcp_servers\.([^\s"'.\\,:;()\[\]{}]+)"#).unwrap()
-}
-
-/// A server name of the pattern that is not the bus and not removed.
-fn other_server_name(name: &str) -> bool {
-    name != SERVER_NAME && !name.starts_with("REMOVED")
-}
-
-/// A text with each `mcp_servers.<name>` of a server other than the bus
-/// replaced.
-fn filter_names(text: &str) -> String {
-    server_name_pattern()
-        .replace_all(text, |caps: &regex::Captures| {
-            if other_server_name(&caps[1]) {
-                "mcp_servers.REMOVED".to_owned()
-            } else {
-                caps[0].to_owned()
-            }
-        })
-        .into_owned()
-}
-
-/// A text names a server other than the bus as `mcp_servers.<name>`.
-fn names_in_text(text: &str) -> bool {
-    server_name_pattern()
-        .captures_iter(text)
-        .any(|caps| other_server_name(&caps[1]))
-}
-
-/// One line of an output copy, with the filter applied. A line that is not
-/// JSON, or that the filter does not change, stays as it is (the key order
-/// of the CLI stays).
-fn filter_line(line: &str) -> String {
-    let Ok(mut value) = serde_json::from_str::<Value>(line) else {
-        return filter_names(line);
-    };
-    if filter_value(&mut value) {
-        filter_names(&value.to_string())
-    } else {
-        filter_names(line)
-    }
-}
-
-fn filter_text(text: &str) -> String {
-    text.lines().map(filter_line).collect::<Vec<_>>().join("\n") + "\n"
-}
-
-/// The kinds of setup data of the user that a text still holds: names of
-/// MCP servers other than the bus, and setup lists.
-fn setup_leaks(text: &str) -> Vec<&'static str> {
-    fn walk(value: &Value, found: &mut BTreeSet<&'static str>) {
-        match value {
-            Value::Object(map) => {
-                for (key, inner) in map {
-                    if SETUP_KEYS.contains(&key.as_str()) && !is_removed(inner) {
-                        found.insert("a setup list of the user");
-                    }
-                    if key == "mcp_servers" || key == "data" {
-                        let mut copy = inner.clone();
-                        let names = match key.as_str() {
-                            "mcp_servers" => filter_servers(&mut copy),
-                            _ => filter_status_list(&mut copy),
-                        };
-                        if names {
-                            found.insert("names of MCP servers of the user");
-                        }
-                    }
-                    walk(inner, found);
-                }
-            }
-            Value::Array(items) => items.iter().for_each(|item| walk(item, found)),
-            _ => {}
-        }
-    }
-    let mut found = BTreeSet::new();
-    for line in text.lines() {
-        if names_in_text(line) {
-            found.insert("names of MCP servers of the user");
-        }
-        match serde_json::from_str::<Value>(line) {
-            Ok(value) => {
-                if other_server_started(&value) {
-                    found.insert("names of MCP servers of the user");
-                }
-                walk(&value, &mut found);
-            }
-            Err(_) => {
-                if SETUP_KEYS
-                    .iter()
-                    .any(|key| line.contains(&format!("\"{key}\":")))
-                {
-                    found.insert("a setup list of the user");
-                }
-            }
-        }
-    }
-    found.into_iter().collect()
-}
-
-/// Each file of a folder that holds setup data of the user.
-fn setup_leaks_in(root: &Path) -> Vec<String> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.push(path);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    walk(root, &mut files);
-    files
-        .iter()
-        .filter_map(|file| {
-            let leaks = setup_leaks(&std::fs::read_to_string(file).unwrap_or_default());
-            (!leaks.is_empty()).then(|| {
-                let name = file.strip_prefix(root).unwrap_or(file);
-                format!("{}: {leaks:?}", name.display())
-            })
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3588,43 +3237,6 @@ async fn group_c7(ctx: &Ctx) -> Result<(), String> {
 // The output
 // ---------------------------------------------------------------------------
 
-/// Writes a filtered and scrubbed copy of a text to the output folder, when
-/// no leak is left. Returns `true` when it wrote the file.
-fn write_scrubbed(rel: &str, raw: &str) -> bool {
-    let scrubber = Scrubber::get();
-    let clean = scrubber.scrub(&filter_text(raw));
-    let mut leaks: Vec<&str> = scrubber.leaks(&clean);
-    leaks.extend(setup_leaks(&clean));
-    if !leaks.is_empty() {
-        eprintln!("LIVE output: {rel} not written: it still holds {leaks:?}");
-        return false;
-    }
-    let path = out_dir().join(rel);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&path, clean).is_ok()
-}
-
-/// Applies the output filter to each raw stdout record of a folder, before
-/// `save_recordings` makes the scrubbed copies. The raw files stay in the
-/// temporary folder of the run.
-fn filter_raw_records(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().ends_with(".stdout.jsonl"))
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            let _ = std::fs::write(&path, filter_text(&text));
-        }
-    }
-}
-
 /// Saves the recordings, the stdin and stderr lines and the core log,
 /// filtered and scrubbed, also when the test fails. Declare it after the
 /// temporary folder of the run, so that it drops first.
@@ -3713,14 +3325,6 @@ impl OutGuard {
         self.done = true;
         self.save()
     }
-}
-
-/// Each file of the output folder that holds data that the scrub or the
-/// filter must remove.
-fn all_leaks() -> Vec<String> {
-    let mut leaks = leaks_in_output();
-    leaks.extend(setup_leaks_in(out_dir()));
-    leaks
 }
 
 impl Drop for OutGuard {
@@ -4484,7 +4088,7 @@ async fn m3_checks_c1_to_c9() {
     }
     // The groups and the models first: with an unknown group or no model
     // variable, no process starts.
-    let groups = chosen_groups(std::env::var(GROUPS_VAR).ok().as_deref())
+    let groups = chosen_groups_os(std::env::var_os(GROUPS_VAR).as_deref())
         .unwrap_or_else(|error| panic!("{error}"));
     let cap = cap_of(&groups);
     println!("LIVE {TEST}: the groups {groups:?}, at most {cap} real turns");

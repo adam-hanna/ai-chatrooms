@@ -1,0 +1,43 @@
+{
+  "cli": "claude",
+  "version": "2.1.341 (Claude Code)",
+  "recorded": "2026-12-12",
+  "what": "Issue #285 (the M3 live test, run 3): one `/compact` step with a keep text, in the long-lived process of an adopted session, while no turn runs. The driver wrote the keep text of two lines as one line (`compact_checked` joins the white space), with the keep text of the supervisor after it. Lines: `command_lifecycle` `queued` and `started` for the `/compact` message, `system/status` `compacting`, `system/status` with `status: null` and `compact_result: \"success\"`, `system/init`, `system/compact_boundary` (`pre_tokens` 57951, `post_tokens` 6668), the summary (`isSynthetic`), the `Compacted` replay, a `result` with `local_command: \"compact\"`, `num_turns: 0` and no `terminal_reason`, and `command_lifecycle` `completed`.",
+  "program": "claude",
+  "args": [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--resume",
+    "ADOPTED-SESSION",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "/TMP/.tmpUK7eHZ/core/scratch/01a26db4-7b2f-727c-825d-05199ebba0cb/claude-061afd69-4660-4ef5-97d0-7368f626775c/mcp.json",
+    "--allowedTools",
+    "mcp__room",
+    "--append-system-prompt-file",
+    "/TMP/.tmpUK7eHZ/core/scratch/01a26db4-7b2f-727c-825d-05199ebba0cb/claude-061afd69-4660-4ef5-97d0-7368f626775c/instructions.txt",
+    "--system-prompt-snapshot",
+    "off",
+    "--permission-mode",
+    "default",
+    "--permission-prompt-tool",
+    "stdio",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "launch": "The raw protocol of the live test `live_m3` (`m3_1_sessions_approvals_context_edit_and_stop`), with the launch settings of the driver, model haiku, effort low. A wrapper copied stdout and stdin to files; the test filtered and scrubbed the copies (`live_m3.rs`, `live_common/filter.rs`, `live_common/record.rs`). The copy holds only the lines of the `/compact` step (stdout lines 133 to 142 of the process, and stdin line 6).",
+  "changes": [
+    "The session ID of the adopted session is `ADOPTED-SESSION`, the home directory is `/HOME`, and the setup lists of `system/init` are `REMOVED`.",
+    "The summary text is `REMOVED (compaction summary)`: it holds the earlier session of the user.",
+    "The copy step wrote the folder of the owner step as `/TMP/adopt` (and `-TMP-adopt` in `memory_paths`), and removed one entry of `modelUsage` of the `result`: the model of the interactive session of the owner. `total_cost_usd` still counts it."
+  ],
+  "stdin_lines": 1,
+  "stdout_lines": 10
+}
