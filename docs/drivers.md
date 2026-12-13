@@ -4155,7 +4155,7 @@ The test fails at the end when a group was not answered, a check failed or the r
 
 ### The owner step (decision 9)
 
-The group `adopt` needs one session of each interactive CLI, made by the owner in a new throwaway folder. Do it one time, just before the run: the run changes the folder and the two sessions, so a second run needs a new owner step. Your own sessions and folders are not used. No step needs a secret, and no step changes a setting except the one Codex entry that step 3 names.
+The group `adopt` needs one session of each interactive CLI, made by the owner in a new throwaway folder. Do it one time, before the first run. A run adds turns to the two sessions, but a later run can adopt them again while the folder holds exactly the three entries of step 4 and the Codex service has let go of the thread (#308): run 3 used the owner step of run 1. Your own sessions and folders are not used. No step needs a secret, and no step changes a setting except the one Codex entry that step 3 names.
 
 1. In a terminal, make the folder and go into it. `--template=` makes the repository with no template, so no hook of your git template folder is installed (the commit of `builder` runs outside the sandbox after Allow once):
 
@@ -4247,7 +4247,7 @@ The results go to `src-tauri/target/tmp/live/live_m3-<unix seconds>/` (or to `AI
 | --- | --- |
 | Claude `maxTokens` after `set_model` | `edit`: the window before and after |
 | Claude `maxTokens` after a compaction | `context`: the window before and after |
-| A line break in the keep text of `/compact` | `context`: the compaction succeeds, and the `/compact` line on stdin holds the line break |
+| A line break in the keep text of `/compact` | `context`: the compaction succeeds, and the `/compact` line on stdin holds each line of the keep text (the driver joins the lines into one line on purpose) |
 | An interrupt directly after the `started` line | `stop`: the stop of `asker` as soon as its turn row runs, with the delay, the end state and the last `result` line |
 | The trust of an adopted Codex session | `adopt`: the `projects` entry of the `thread/resume` config, and the unchanged `~/.codex/config.toml` |
 | The fixtures of the other kinds of claude 2.1.341 | the `new CLI output` list of `results.md` |
@@ -4257,12 +4257,13 @@ The results go to `src-tauri/target/tmp/live/live_m3-<unix seconds>/` (or to `AI
 
 ### The runs of 12 December 2026
 
-The orchestrator ran the test two times on head `d60b7ed`, with claude 2.1.341 and codex-cli 0.177.4, on a subscription login, with the models `haiku` (`sonnet` after the Edit) and `gpt-5.6-luna`, effort `low`. The two runs spent 16 real turns.
+The orchestrator ran the test three times, with claude 2.1.341 and codex-cli 0.177.4, on a subscription login, with the models `haiku` (`sonnet` after the Edit) and `gpt-5.6-luna`, effort `low`: runs 1 and 2 on head `d60b7ed`, run 3 on head `0a8410d`. The three runs spent 25 real turns. **Each of the six groups passed on the real CLIs: the "done when" of M3 in PRD 13 is met on the real CLIs.**
 
 | Run | Groups | Turns (of the cap) | Result |
 | --- | --- | --- | --- |
 | 1 | all, with the owner step | 2 (of 22): room 1, adopt 1 | `adopt` failed: `thread/resume` of the adopted Codex thread returned error -32600, "thread ... already has an active writer" (#308). `cody` went to `error`, the test closed the room, and the other groups did not run. |
 | 2 | `context`, `approvals`, `handoff`, `stop`, `edit` | 14 (of 18): room 1, context 2, approvals 4, handoff 3, stop 2, edit 2 | `approvals`, `handoff`, `stop` and `edit` passed. `context` was not answered (a fault of the test, see below). |
+| 3 | `adopt`, `context`, with the owner step of run 1 | 9 (of 10): room 1, adopt 4, context 4 | `adopt` and `context` passed. The folder of the owner step was unchanged, and the Codex service that held the thread in run 1 had exited, so the same two sessions were used again. |
 
 The result lines of the groups that passed (run 2):
 
@@ -4278,6 +4279,14 @@ The result lines of the groups that passed (run 2):
 - **edit Claude window (#293):** `maxTokens` before `set_model` 1 000 000, after 1 000 000.
 - **edit Codex effort and preset:** `turn/start` after the Edit: effort `medium`, `approvalPolicy` `on-request`, `sandboxPolicy` `readOnly`.
 
+The result lines of run 3:
+
+- **adopt:** the session list of the folder held each session of the owner step, and the first prompt of each held its code word. `ada` (Claude) and `cody` (Codex) adopted the two sessions; each adoption turn ended ready; each session row has the origin `adopted`; 2 `MemberJoined` events with `adopted: true`.
+- **adopt earlier context:** each agent named the code word and the file of the owner step from its earlier context.
+- **adopt Codex trust (#293):** the `thread/resume` of the adopted thread sent `projects.<folder>.trust_level = "trusted"` in the thread config. `~/.codex/config.toml` did not change.
+- **context:** the compaction of `ada` (with the keep text of two lines) ended with the room event `Compacted`. After the next turn, the Claude context was smaller: 57951 tokens before, 51355 after. The Codex context of `cody` was smaller: 30547 before, 14567 after. After the compaction, each agent stated its name and its role and quoted rules 1, 2 and 4 of the card word for word.
+- **context Claude window (#293):** `maxTokens` 1 000 000 before the compaction and 1 000 000 after the next turn.
+
 The #293 items that got an answer:
 
 | Item | Answer |
@@ -4285,20 +4294,23 @@ The #293 items that got an answer:
 | Claude `maxTokens` after `set_model` | 1 000 000 before and after (`haiku` to `sonnet`). |
 | An interrupt directly after the `started` line | 25 ms after the start of the turn row: `result` `error_during_execution` with `terminal_reason: "aborted_streaming"`, and `command_lifecycle` `cancelled`. The turn ended `Interrupted`. |
 | The Codex commit on Edit in worktree (decision 4) | The commit asked 1 time with the no-sandbox note; Allow once made the commit. |
+| Claude `maxTokens` after a compaction | 1 000 000 before and after (run 3). |
+| A line break in the keep text of `/compact` | The driver writes the keep text as one line: `compact_checked` (`drivers/claude/driver.rs`) joins all white space, also the line break, with one space, because a line break in a slash command is not tested. No text is lost. For the keep text "Keep the name and the role of each member.⏎Keep the rules of the room." run 3 wrote `/compact Keep the name and the role of each member. Keep the rules of the room. Keep: your name and role, the room rules, the current task, the open questions and the commit hashes.` (the last sentence is the keep text of the supervisor). The compaction succeeded. Whether a line break inside a slash command works is still not tested. |
+| The trust of an adopted Codex session | The thread config of `thread/resume` trusts the folder; `~/.codex/config.toml` did not change (run 3). |
 
-Not answered yet:
+Answered later: `adopt` and `context` failed or were not answered in runs 1 and 2, and passed in run 3.
 
-- **`adopt`:** codex-cli 0.177 starts a managed background service with the TUI. The service stays after the TUI exits and holds the thread as its writer, so the `codex app-server` of the app cannot resume it (#308). The test now removes the adopted member in `error` and goes on with the next groups.
-- **`context`:** a fault of the test. The core ended the compaction of `asker` after 6 s: the core log has "the hub reset the context revisions of an agent" (the `ResetSeen` effect that follows the `Compacted` room event, `supervisor/machine/context.rs`, `on_compacted`), then `asker` went `idle`. The `Compacted` event has no `after_tokens` at that time: the supervisor writes `after_tokens` at the first `Usage` of the next turn (`MeasureCompaction`). The test waited for `after_tokens` before it sent a turn, so the wait could not end, and it stopped after 300 s. The test now waits only for the event, asks the question, and then reads `after_tokens`. The same order applies to Codex.
-- **The Claude window after a compaction, and the line break of the keep text:** these come with `context`.
+- **`adopt` in run 1:** codex-cli 0.177 starts a managed background service with the TUI. The service stays after the TUI exits and holds the thread as its writer, so the `codex app-server` of the app cannot resume it (#308). The test now removes the adopted member in `error` and goes on with the next groups. In run 3, about 35 minutes later, the service had exited, and the same sessions were adopted.
+- **`context` in run 2:** a fault of the test. The core ended the compaction of `asker` after 6 s: the core log has "the hub reset the context revisions of an agent" (the `ResetSeen` effect that follows the `Compacted` room event, `supervisor/machine/context.rs`, `on_compacted`), then `asker` went `idle`. The `Compacted` event has no `after_tokens` at that time: the supervisor writes `after_tokens` at the first `Usage` of the next turn (`MeasureCompaction`). The test waited for `after_tokens` before it sent a turn, so the wait could not end, and it stopped after 300 s. The test now waits only for the event, asks the question, and then reads `after_tokens`. The same order applies to Codex.
 
 Other findings:
 
 - **The Claude `get_settings` reply holds the settings files of the user** (`effective`, and `sources` with `userSettings`: the status line command, the theme, model settings). The record filter and the core log filter now keep only its key names and `applied.model` and `applied.effort`, and the leak check flags `userSettings` and `statusLine` in each output file. The driver reads only `applied` and never logs the reply.
 - **The scrub refused one copy:** the stdout of the first Claude process of run 2 (with the `/compact` step) still held the temporary folder of the user in a form that the scrub does not know, so the test did not write it. The form is not known yet.
-- **New output kinds:** codex `skills/changed`, `turn/diff/updated`, `remoteControl/status/changed`, `account/updated`; claude `system/status` (`requesting`), `stream_event/*` (the driver sends `--include-partial-messages`), `rate_limit_event` with `allowed_warning`, `system/thinking_tokens`, `system/compact_boundary` and a `result` of the `/compact` step with no `terminal_reason`. The fixtures `codex-0.177.4/app-server-m3-live/` and `claude-2.1.341/m3-live/handoff-interrupt-edit/` hold the first group from the scrubbed copies; codex 0.177.4 is now in `TESTED_VERSIONS`.
+- **The scrub keeps the folder of the owner step:** in run 3, `system/init` of the adopted Claude session has `cwd`, `original_cwd` and `memory_paths` with the real path of the folder of step 1 (`/private/tmp/aichatrooms-adopt.<x>`), and the `thread/list` reply has its path and the preview of the first prompt. The folder is a throwaway folder with a random name, so this is not personal data, but do not copy these lines to a fixture as they are. The `result` of the adopted Claude session also lists the model of the interactive session of the owner in `modelUsage`.
+- **New output kinds:** codex `skills/changed`, `turn/diff/updated`, `remoteControl/status/changed`, `account/updated`; claude `system/status` (`requesting`), `stream_event/*` (the driver sends `--include-partial-messages`), `rate_limit_event` with `allowed_warning`, `system/thinking_tokens`, `system/compact_boundary` and a `result` of the `/compact` step with no `terminal_reason`. The fixtures `codex-0.177.4/app-server-m3-live/`, `claude-2.1.341/m3-live/handoff-interrupt-edit/` and `claude-2.1.341/m3-live/compact-keep/` (the `/compact` step of run 3; its `meta.json` lists the edits of the copy step) come from the scrubbed copies; codex 0.177.4 is now in `TESTED_VERSIONS`. Not in a fixture yet: codex `deprecationNotice`, `warning`, `thread/goal/cleared` and the `contextCompaction` items of `thread/resume` and the Codex compaction (run 3, the adopted thread: these lines hold the history of the owner session).
 
-A run of only `adopt` and `context` needs a new owner step (and #308: wait until the managed Codex service has let go of the thread, or stop it):
+After a failure of #308, the same owner step can be used again when the Codex service has let go of the thread (run 3 did this): the folder must be unchanged. A run of only `adopt` and `context` (run 3):
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_M3_TEST_GROUPS=adopt,context \

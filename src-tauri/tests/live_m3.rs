@@ -814,9 +814,12 @@ fn claude_last_result(dir: &Path, session: &str) -> Option<String> {
         .map(|line| claude_kind(&line))
 }
 
-/// The `/compact` user message on the stdin of a Claude process: whether it
-/// holds the line break of the keep text.
-fn compact_line_break(dir: &Path) -> Option<bool> {
+/// The last `/compact` user message on the stdin of a Claude process:
+/// whether it holds a line break, and whether it holds each line of
+/// [`KEEP_TEXT`]. The driver writes the keep text as one line on purpose
+/// (`drivers/claude/driver.rs`, `compact_checked`: a line break in a slash
+/// command is not tested), so run 3 gave "no line break, each line kept".
+fn compact_keep_lines(dir: &Path) -> Option<(bool, bool)> {
     raw_json(dir, CLAUDE, true)
         .into_iter()
         .filter_map(|line| {
@@ -829,9 +832,13 @@ fn compact_line_break(dir: &Path) -> Option<bool> {
                         .collect::<String>()
                 })
             })?;
-            text.trim_start()
-                .starts_with("/compact")
-                .then(|| text.contains('\n'))
+            text.trim_start().starts_with("/compact").then(|| {
+                let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let each = KEEP_TEXT.lines().all(|line| {
+                    one_line.contains(&line.split_whitespace().collect::<Vec<_>>().join(" "))
+                });
+                (text.contains('\n'), each)
+            })
         })
         .next_back()
 }
@@ -1788,14 +1795,21 @@ impl Run<'_> {
         result(
             "context Claude compaction",
             &format!(
-                "{claude_name}: the compaction {}; the /compact line on stdin holds the line \
-                 break of the keep text: {}",
+                "{claude_name}: the compaction {}; the /compact line on stdin: {}",
                 if claude_ok {
                     "ended with the room event Compacted"
                 } else {
                     "failed (CompactionFailed)"
                 },
-                compact_line_break(&self.record_dir).map_or("not recorded", yes_no)
+                compact_keep_lines(&self.record_dir).map_or("not recorded", |(kept, each)| {
+                    match (kept, each) {
+                        (true, true) => "the keep text with its line break",
+                        (false, true) => {
+                            "each line of the keep text, joined into one line (the driver rule)"
+                        }
+                        (_, false) => "A LINE OF THE KEEP TEXT IS MISSING",
+                    }
+                })
             ),
         );
         if claude_ok {
@@ -3223,7 +3237,7 @@ fn m3_0_the_helpers_with_no_process() {
     .unwrap();
     std::fs::write(
         records.join("claude-7.stdin.jsonl"),
-        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"/compact line one\\nline two\"}}\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"/compact Keep the name and the role of each member. Keep the rules of the room. Keep: more.\"}}\n",
     )
     .unwrap();
     std::fs::write(records.join("codex-9.argv"), b"codex\0app-server\0").unwrap();
@@ -3242,7 +3256,7 @@ fn m3_0_the_helpers_with_no_process() {
         claude_last_result(&records, "s1").as_deref(),
         Some("result/error_during_execution/aborted_streaming")
     );
-    assert_eq!(compact_line_break(&records), Some(true));
+    assert_eq!(compact_keep_lines(&records), Some((false, true)));
     assert_eq!(
         codex_request_of(&records, "turn/start", "t1").unwrap()["params"]["effort"],
         "medium"
