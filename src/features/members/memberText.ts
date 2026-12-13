@@ -239,6 +239,10 @@ export function errorHint(kind: MemberErrorKind): string {
     case "session_not_found":
       // M3 (docs/design-m3.md, section 9.3): the session to adopt is gone.
       return "The CLI did not find the session. Remove the agent, or click Retry to try again.";
+    case "session_busy":
+      // #308 (docs/design-m3.md, section 9.3): another process of the CLI
+      // still has the session open. The message of the core names the CLI.
+      return "The CLI still has this session open. Close it there, wait a short time, then click Retry.";
     case "other":
       return "Click Retry to try again.";
     default:

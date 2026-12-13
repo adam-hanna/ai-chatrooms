@@ -4310,6 +4310,24 @@ Other findings:
 - **The scrub keeps the folder of the owner step:** in run 3, `system/init` of the adopted Claude session has `cwd`, `original_cwd` and `memory_paths` with the real path of the folder of step 1 (`/private/tmp/aichatrooms-adopt.<x>`), and the `thread/list` reply has its path and the preview of the first prompt. The folder is a throwaway folder with a random name, so this is not personal data, but do not copy these lines to a fixture as they are. The `result` of the adopted Claude session also lists the model of the interactive session of the owner in `modelUsage`.
 - **New output kinds:** codex `skills/changed`, `turn/diff/updated`, `remoteControl/status/changed`, `account/updated`; claude `system/status` (`requesting`), `stream_event/*` (the driver sends `--include-partial-messages`), `rate_limit_event` with `allowed_warning`, `system/thinking_tokens`, `system/compact_boundary` and a `result` of the `/compact` step with no `terminal_reason`. The fixtures `codex-0.177.4/app-server-m3-live/`, `claude-2.1.341/m3-live/handoff-interrupt-edit/` and `claude-2.1.341/m3-live/compact-keep/` (the `/compact` step of run 3; its `meta.json` lists the edits of the copy step) come from the scrubbed copies; codex 0.177.4 is now in `TESTED_VERSIONS`. Not in a fixture yet: codex `deprecationNotice`, `warning`, `thread/goal/cleared` and the `contextCompaction` items of `thread/resume` and the Codex compaction (run 3, the adopted thread: these lines hold the history of the owner session).
 
+### The managed service of codex-cli 0.177 (#308)
+
+Run 1 saw this on codex-cli 0.177.4:
+
+- When the user opens the TUI, Codex starts a managed background service: a `codex app-server --listen unix://... --managed-daemon` process, and a `codex app-server daemon pid-update-loop` process, from the `app-server-daemon` package folder of Codex. The service has no terminal and stays alive after the TUI exits.
+- While the service lives, it holds the thread of the TUI session as its writer. The `thread/resume` of that thread in the `codex app-server` of the app fails with error -32600, "thread <id> already has an active writer".
+- The service process was gone about 10 minutes after the TUI exit. The update loop process stayed. In run 3, about 35 minutes later, the same thread resumed with no error.
+- codex-cli 0.158.0 (the version of the live checks of #271) did not do this.
+
+What the app does: the Codex driver maps this error of `thread/resume` (and of `thread/read`) to `DriverError::SessionBusy` (`drivers/codex/driver.rs`, `session_busy`; the match is the code -32600 and the text "already has an active writer"). The supervisor sets the member `error` with the kind `SessionBusy`. It is a definite error: no automatic restart uses an attempt on it, and no new session starts. The UI tells the user to close the session in the CLI, wait a short time, and click Retry. Retry resumes the same session. Start fresh stays the way out (`docs/design-m3.md`, section 9.3). The app does not stop the service of the user and does not use it. The fixture `codex-0.177.4/app-server-active-writer/` is written by hand from the error text of run 1 (its `meta.json` says so); the record of run 1 is not in the repository.
+
+**Not tested:**
+
+- How long the service holds a thread after the TUI exits, and what makes it let go (run 1: less than about 10 minutes; one observation).
+- Whether the service changes the result of `thread/list` (for example a thread that the service holds and that the list leaves out or marks).
+- Whether the service holds a thread of the app that the user opened in the TUI (a member of the app then gets the same `SessionBusy` at its next resume).
+- Other effects of the service on the `codex app-server` of the app (trust entries, a second app-server process next to the one of the app).
+
 After a failure of #308, the same owner step can be used again when the Codex service has let go of the thread (run 3 did this): the folder must be unchanged. A run of only `adopt` and `context` (run 3):
 
 ```sh

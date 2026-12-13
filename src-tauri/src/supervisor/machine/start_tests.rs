@@ -357,6 +357,79 @@ fn an_unknown_session_to_adopt_gives_session_not_found_and_no_new_session() {
     assert_eq!(effects, vec![Effect::Resume(session("v7"))]);
 }
 
+/// 9.3, #308: `Resumed(Err(SessionBusy))` of an adoption: `error`
+/// (`SessionBusy`) and `DropDriver`; no new session and no automatic
+/// restart. Retry resumes the same session, and the adoption turn follows.
+#[test]
+fn a_busy_session_to_adopt_gives_session_busy_and_retry_adopts_it() {
+    let mut m = machine(StartFacts {
+        adopt: Some(session("v7")),
+        ..StartFacts::default()
+    });
+    step(&mut m, Input::Begin);
+    let effects = step(
+        &mut m,
+        Input::Resumed(Err(DriverError::SessionBusy("held".to_owned()))),
+    );
+    assert_eq!(m.state(), MemberState::Error);
+    let error = m.status().error.unwrap();
+    assert_eq!(error.kind, MemberErrorKind::SessionBusy);
+    assert!(error.message.contains("held"), "{}", error.message);
+    assert_eq!(main_effects(effects), vec![Effect::DropDriver]);
+    // Retry tries the same session again, and the adoption goes on.
+    let effects = main_effects(step(&mut m, Input::Retry));
+    assert_eq!(effects, vec![Effect::Resume(session("v7"))]);
+    assert_eq!(
+        resume_ok(&mut m, "v7"),
+        vec![
+            Effect::OpenSession {
+                vendor: session("v7"),
+                route: ROUTE,
+                origin: SessionOrigin::Adopted,
+            },
+            Effect::PromptFirstTurn(input(1), FirstTurnKind::Adopted),
+        ]
+    );
+}
+
+/// #308: a busy session is not a crash. In an automatic restart (after an
+/// exit) it gives `error` (`SessionBusy`), not `ProcessExited`, and no
+/// further restart.
+#[test]
+fn a_busy_session_in_an_automatic_restart_gives_session_busy() {
+    let mut m = machine(StartFacts {
+        open_session: open("v5", SessionOrigin::Started, true),
+        ..StartFacts::default()
+    });
+    step(&mut m, Input::Begin);
+    resume_ok(&mut m, "v5");
+    assert_eq!(m.state(), MemberState::Idle);
+    let effects = main_effects(step(
+        &mut m,
+        Input::Driver(DriverEvent::Exited { code: Some(1) }),
+    ));
+    assert!(
+        effects.contains(&Effect::Resume(session("v5"))),
+        "{effects:?}"
+    );
+    let effects = main_effects(step(
+        &mut m,
+        Input::Resumed(Err(DriverError::SessionBusy("held".to_owned()))),
+    ));
+    assert_eq!(m.state(), MemberState::Error);
+    assert_eq!(
+        m.status().error.map(|error| error.kind),
+        Some(MemberErrorKind::SessionBusy)
+    );
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Start | Effect::Resume(_) | Effect::EndSession
+        )),
+        "{effects:?}"
+    );
+}
+
 /// The M1 row "resume gives `UnknownSession`: start a new session" keeps the
 /// kind of a session that was not ready.
 #[test]

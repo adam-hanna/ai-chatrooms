@@ -72,6 +72,18 @@ const MAX_CLOSING_RETRIES: usize = 3;
 /// The error text of `thread/unsubscribe` for a thread ID that is not valid.
 const INVALID_THREAD_ID: &str = "invalid thread id";
 
+/// A stable part of the error text of `thread/resume` when another process
+/// of Codex holds the thread as its writer (#308). codex-cli 0.177.4 sends
+/// error -32600 "thread <id> already has an active writer" while its
+/// managed service of the TUI still holds the thread.
+const ACTIVE_WRITER: &str = "already has an active writer";
+
+/// The text of [`DriverError::SessionBusy`] for the user. It holds no thread
+/// ID.
+const ACTIVE_WRITER_TEXT: &str = "another Codex process still has this session open. \
+     Codex can keep a background service that holds the session for some minutes \
+     after you exit Codex in the terminal";
+
 /// The error text of `thread/start` when the bus did not start (#9).
 const BUS_FAILED: &str = "required MCP servers failed to initialize";
 
@@ -698,7 +710,9 @@ async fn read_thread(
         )
         .await?
         .map_err(|error| {
-            if error.code == INVALID_REQUEST {
+            if let Some(busy) = session_busy(&error) {
+                busy
+            } else if error.code == INVALID_REQUEST {
                 DriverError::UnknownSession(id.to_string())
             } else {
                 failed_with_code(method::THREAD_READ, &error)
@@ -725,6 +739,13 @@ async fn unload_thread(
         })
 }
 
+/// `SessionBusy` when another process of Codex holds the thread as its
+/// writer (#308), else `None`. The one match of [`ACTIVE_WRITER`].
+fn session_busy(error: &RpcError) -> Option<DriverError> {
+    (error.code == INVALID_REQUEST && error.message.contains(ACTIVE_WRITER))
+        .then(|| DriverError::SessionBusy(ACTIVE_WRITER_TEXT.to_owned()))
+}
+
 /// The error of a failed `thread/start` or `thread/resume`. The codec removed
 /// the member token from the text.
 fn open_error(method: &str, error: RpcError, resume: Option<&SessionId>) -> DriverError {
@@ -732,6 +753,11 @@ fn open_error(method: &str, error: RpcError, resume: Option<&SessionId>) -> Driv
         && error.message.contains(NO_ROLLOUT)
     {
         return DriverError::UnknownSession(id.to_string());
+    }
+    if resume.is_some()
+        && let Some(busy) = session_busy(&error)
+    {
+        return busy;
     }
     if error.message.contains(BUS_FAILED) {
         return DriverError::StartCheck {
@@ -907,6 +933,28 @@ mod tests {
             open_error("thread/start", error("other"), None),
             DriverError::Protocol(_)
         ));
+        // #308: the text of codex-cli 0.177.4, only on a resume and only
+        // with the code of an invalid request.
+        let busy = "thread t-1 already has an active writer";
+        assert!(matches!(
+            open_error("thread/resume", error(busy), Some(&id)),
+            DriverError::SessionBusy(text) if !text.contains("t-1")
+        ));
+        assert!(matches!(
+            open_error("thread/start", error(busy), None),
+            DriverError::Protocol(_)
+        ));
+        assert!(matches!(
+            open_error(
+                "thread/resume",
+                RpcError {
+                    code: -32603,
+                    message: busy.into()
+                },
+                Some(&id)
+            ),
+            DriverError::Protocol(_)
+        ));
         // A start has no session to be unknown.
         assert!(matches!(
             open_error(
@@ -915,6 +963,41 @@ mod tests {
                 None
             ),
             DriverError::Protocol(_)
+        ));
+    }
+
+    /// #308: the hand-made fixture of the error of run 1 of the M3 live test
+    /// (`codex-0.177.4/app-server-active-writer/`, see its `meta.json`).
+    #[test]
+    fn the_active_writer_error_of_codex_0_177_gives_session_busy() {
+        use crate::drivers::codex::parser::test_support::{
+            fixtures_root, stdout_lines, version_dir_in,
+        };
+        use crate::drivers::codex::protocol::{Incoming, parse_line};
+
+        let dir = version_dir_in(&fixtures_root(), "0.177.4")
+            .unwrap()
+            .join("app-server-active-writer");
+        let lines = stdout_lines(&dir);
+        assert_eq!(lines.len(), 1);
+        let Ok(Incoming::Response {
+            result: Err(error), ..
+        }) = parse_line(&lines[0])
+        else {
+            panic!("the fixture line is not an error response");
+        };
+        let id = SessionId::from("00000000-0000-7000-8000-000000000001");
+        let busy = open_error("thread/resume", error.clone(), Some(&id));
+        let DriverError::SessionBusy(text) = &busy else {
+            panic!("{busy:?}");
+        };
+        // The text is for the user: it holds no thread ID.
+        assert!(!text.contains(id.as_str()), "{text}");
+        assert!(busy.to_string().starts_with("the session is busy: "));
+        // `thread/read` gives the same kind, not `UnknownSession`.
+        assert!(matches!(
+            session_busy(&error),
+            Some(DriverError::SessionBusy(_))
         ));
     }
 }
