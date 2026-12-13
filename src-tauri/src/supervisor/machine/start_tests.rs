@@ -433,6 +433,40 @@ fn a_busy_session_in_an_automatic_restart_gives_session_busy() {
     );
 }
 
+/// #306 and #308: a busy session is not a lost session. The resume of a
+/// `restarted` row that is not ready (a handoff with its note) gives
+/// `SessionBusy`: `error`, and the row stays open, with no `EndSession` and
+/// thus no note carry. Retry resumes the same row and runs the handoff first
+/// turn again (the actor reads the note of the earlier row, 6.5).
+#[test]
+fn a_busy_handoff_session_stays_open_and_retry_runs_the_handoff_again() {
+    let mut m = machine(StartFacts {
+        open_session: open("v8", SessionOrigin::Restarted, false),
+        handoff_note: Some("note".to_owned()),
+        ..StartFacts::default()
+    });
+    assert_eq!(
+        main_effects(step(&mut m, Input::Begin)),
+        vec![Effect::Resume(session("v8"))]
+    );
+    let effects = main_effects(step(
+        &mut m,
+        Input::Resumed(Err(DriverError::SessionBusy("held".to_owned()))),
+    ));
+    assert_eq!(effects, vec![Effect::DropDriver]);
+    assert_eq!(
+        m.status().error.map(|error| error.kind),
+        Some(MemberErrorKind::SessionBusy)
+    );
+    assert_eq!(m.open_session(), Some(&session("v8")));
+    let effects = main_effects(step(&mut m, Input::Retry));
+    assert_eq!(effects, vec![Effect::Resume(session("v8"))]);
+    assert_eq!(
+        resume_ok(&mut m, "v8"),
+        vec![Effect::PromptFirstTurn(input(1), FirstTurnKind::Handoff)]
+    );
+}
+
 /// The M1 row "resume gives `UnknownSession`: start a new session" keeps the
 /// kind of a session that was not ready.
 #[test]

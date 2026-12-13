@@ -10471,6 +10471,10 @@ mod tests {
                     },
                     4 => DriverError::UnknownSession("x".to_owned()),
                     5 => DriverError::TurnRunning,
+                    // #308: another process of the CLI holds the session.
+                    // Bit 3 selects it, so the choices of the regressions
+                    // keep their errors.
+                    _ if choice & 0x08 != 0 => DriverError::SessionBusy("x".to_owned()),
                     _ => DriverError::Timeout(std::time::Duration::from_secs(1)),
                 };
                 if matches!(self.pending, Some(Pending::Prompt(_))) {
