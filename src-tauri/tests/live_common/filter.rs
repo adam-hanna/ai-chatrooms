@@ -33,19 +33,76 @@ pub fn is_removed(value: &Value) -> bool {
         .is_some_and(|text| text.starts_with("REMOVED"))
 }
 
+/// The texts that mark the history of a session (the turns of a Codex
+/// thread, the Claude compaction summary, a replay of kept messages). A
+/// line that is not JSON and holds one of them is removed as a whole.
+const HISTORY_MARKS: &[&str] = &["\"turns\":[", "\"isSynthetic\":true", "\"<synthetic>\""];
+
+/// The Claude compaction summary (a synthetic `user` event), with its
+/// content not yet removed.
+fn summary_event(value: &Value) -> bool {
+    value["type"] == "user"
+        && value["isSynthetic"] == true
+        && !value["message"]["content"].is_null()
+        && !is_removed(&value["message"]["content"])
+}
+
+/// A Claude `assistant` event with the model `<synthetic>` that still holds
+/// a text. Inside a `/compact` step it is a replay of a kept message
+/// (`docs/drivers.md`, "The step replays kept messages"); outside it is the
+/// reply of a local command (for example `set_model`), which stays.
+fn replay_event(value: &Value) -> bool {
+    if value["type"] != "assistant" || value["message"]["model"] != "<synthetic>" {
+        return false;
+    }
+    match &value["message"]["content"] {
+        Value::String(text) => !text.starts_with("REMOVED"),
+        Value::Array(blocks) => blocks.iter().any(|block| {
+            block["text"]
+                .as_str()
+                .is_some_and(|text| !text.starts_with("REMOVED"))
+        }),
+        _ => false,
+    }
+}
+
+/// Replaces each text of a replay with `REMOVED (replay)`. The blocks keep
+/// their shape.
+fn mask_replay(value: &mut Value) {
+    match &mut value["message"]["content"] {
+        Value::String(text) => *text = "REMOVED (replay)".to_owned(),
+        Value::Array(blocks) => {
+            for block in blocks {
+                if block["text"].is_string() {
+                    block["text"] = json!("REMOVED (replay)");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Follows the `/compact` step of a Claude stream: it starts at the
+/// `system/status` event with `compacting` (or at the summary), and the
+/// `result` event ends it. Returns `true` when the event is inside a step.
+fn in_compact_step(value: &Value, open: &mut bool) -> bool {
+    if (value["type"] == "system"
+        && value["subtype"] == "status"
+        && value["status"] == "compacting")
+        || (value["type"] == "user" && value["isSynthetic"] == true)
+    {
+        *open = true;
+    }
+    let inside = *open;
+    if value["type"] == "result" {
+        *open = false;
+    }
+    inside
+}
+
 /// Replaces, in place, each part of a JSON value that names an MCP server of
 /// the user or holds a setup list of the user. Returns `true` when it
 /// changed the value.
-/// A Claude event of the compaction summary or of a replay of kept
-/// messages, with its content not yet removed.
-fn synthetic_history(value: &Value) -> bool {
-    let summary = value["type"] == "user" && value["isSynthetic"] == true;
-    let replay = value["type"] == "assistant" && value["message"]["model"] == "<synthetic>";
-    (summary || replay)
-        && !is_removed(&value["message"]["content"])
-        && !value["message"]["content"].is_null()
-}
-
 pub fn filter_value(value: &mut Value) -> bool {
     let mut changed = false;
     // A control reply with a setup list (the `get_context_usage` reply):
@@ -77,13 +134,11 @@ pub fn filter_value(value: &mut Value) -> bool {
             changed = true;
         }
     }
-    // The Claude `/compact` step (#285, review P2-4): the summary is a
-    // synthetic `user` event, and the step prints kept `assistant` events
-    // again with the model `<synthetic>` (`docs/drivers.md`, "The step
-    // replays kept messages"). For an adopted session they hold the earlier
-    // session of the user. Keep only the shape.
-    if synthetic_history(value) {
-        value["message"]["content"] = json!("REMOVED (compaction summary or replay)");
+    // The Claude compaction summary (#285, review P2-4): for an adopted
+    // session it holds the earlier session of the user. The replays of the
+    // step need the order of the lines (`filter_text`).
+    if summary_event(value) {
+        value["message"]["content"] = json!("REMOVED (compaction summary)");
         changed = true;
     }
     // The start of an MCP server other than the bus (only when the
@@ -205,6 +260,10 @@ pub fn names_in_text(text: &str) -> bool {
 /// of the CLI stays).
 pub fn filter_line(line: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+        // A cut line or a log line: no shape to keep (review P2-A).
+        if HISTORY_MARKS.iter().any(|mark| line.contains(mark)) {
+            return format!("REMOVED (not JSON, {} bytes)", line.len());
+        }
         return filter_names(line);
     };
     if filter_value(&mut value) {
@@ -214,8 +273,20 @@ pub fn filter_line(line: &str) -> String {
     }
 }
 
+/// [`filter_line`] for each line, and the replays of each `/compact` step.
 pub fn filter_text(text: &str) -> String {
-    text.lines().map(filter_line).collect::<Vec<_>>().join("\n") + "\n"
+    let mut open = false;
+    text.lines()
+        .map(|line| match serde_json::from_str::<Value>(line) {
+            Ok(mut value) if in_compact_step(&value, &mut open) && replay_event(&value) => {
+                mask_replay(&mut value);
+                filter_line(&value.to_string())
+            }
+            _ => filter_line(line),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
 }
 
 /// The kinds of setup data of the user that a text still holds: names of
@@ -224,8 +295,8 @@ pub fn setup_leaks(text: &str) -> Vec<&'static str> {
     fn walk(value: &Value, found: &mut BTreeSet<&'static str>) {
         match value {
             Value::Object(map) => {
-                if synthetic_history(value) {
-                    found.insert("a compaction summary or a replay");
+                if summary_event(value) {
+                    found.insert("a compaction summary");
                 }
                 for (key, inner) in map {
                     if SETUP_KEYS.contains(&key.as_str()) && !is_removed(inner) {
@@ -256,6 +327,7 @@ pub fn setup_leaks(text: &str) -> Vec<&'static str> {
         }
     }
     let mut found = BTreeSet::new();
+    let mut open = false;
     for line in text.lines() {
         if names_in_text(line) {
             found.insert("names of MCP servers of the user");
@@ -265,9 +337,15 @@ pub fn setup_leaks(text: &str) -> Vec<&'static str> {
                 if other_server_started(&value) {
                     found.insert("names of MCP servers of the user");
                 }
+                if in_compact_step(&value, &mut open) && replay_event(&value) {
+                    found.insert("a replay of a compaction");
+                }
                 walk(&value, &mut found);
             }
             Err(_) => {
+                if HISTORY_MARKS.iter().any(|mark| line.contains(mark)) {
+                    found.insert("history of a session in a line that is not JSON");
+                }
                 if SETUP_KEYS
                     .iter()
                     .any(|key| line.contains(&format!("\"{key}\":")))

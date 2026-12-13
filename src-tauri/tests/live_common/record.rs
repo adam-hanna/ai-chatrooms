@@ -220,7 +220,9 @@ pub fn finish_log_in(scrubber: &Scrubber, out: &Path, test: &str, path: &Path) -
         .filter(|(_, line)| scrubber.has_token(line))
         .map(|(index, _)| index + 1)
         .collect();
-    let clean = scrubber.scrub(&raw);
+    // The filter of the records too: a debug line can hold a raw CLI line
+    // with the history of a session.
+    let clean = scrubber.scrub(&super::filter::filter_text(&raw));
     let leaks = scrubber.leaks(&clean);
     if leaks.is_empty() {
         if let Err(error) = std::fs::write(out.join(format!("core-{test}.log")), clean) {

@@ -1558,7 +1558,11 @@ impl Run<'_> {
                 SessionId::from(session.as_str()),
             )
             .await
-            .must(&format!("describe_session of {provider}"));
+            .unwrap_or_else(|error| {
+                not_answered(&format!(
+                    "describe_session of {provider} failed ({error:?}); no turn was sent"
+                ))
+            });
             if !same_path(&summary.cwd, &owner.dir) {
                 not_answered(&format!(
                     "the {provider} session is not in the folder of the owner step; no turn was \
@@ -3039,24 +3043,52 @@ fn m3_0_the_helpers_with_no_process() {
     let filtered = live_common::filter::filter_line(resume);
     assert!(filtered.contains("REMOVED (2 turns)") && !filtered.contains("\"text\""));
     assert!(live_common::filter::setup_leaks(&filtered).is_empty());
-    for line in [
-        r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":"This session is being continued ..."}}"#,
-        r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"old"}]}}"#,
-    ] {
-        assert_eq!(
-            live_common::filter::setup_leaks(line),
-            ["a compaction summary or a replay"]
-        );
-        let filtered = live_common::filter::filter_line(line);
-        assert!(
-            filtered.contains("REMOVED (compaction summary or replay)"),
-            "{filtered}"
-        );
-        assert!(live_common::filter::setup_leaks(&filtered).is_empty());
-    }
+    use live_common::filter::{filter_line, filter_text, setup_leaks};
+    let summary = r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":"This session is being continued ..."}}"#;
+    assert_eq!(setup_leaks(summary), ["a compaction summary"]);
+    assert!(filter_line(summary).contains("REMOVED (compaction summary)"));
+    assert!(setup_leaks(&filter_line(summary)).is_empty());
+    // A replay is masked only inside a `/compact` step (review P2-B); the
+    // blocks keep their shape.
+    let replay = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"old"}]}}"#;
+    let start = r#"{"type":"system","subtype":"status","status":"compacting"}"#;
+    let end = r#"{"type":"result","subtype":"success","local_command":"compact"}"#;
+    let step = [start, summary, replay, end, replay].join("\n");
+    assert_eq!(
+        setup_leaks(&step),
+        ["a compaction summary", "a replay of a compaction"]
+    );
+    let clean = filter_text(&step);
+    let lines: Vec<&str> = clean.lines().collect();
+    assert!(
+        lines[2].contains(r#"[{"text":"REMOVED (replay)","type":"text"}]"#),
+        "{}",
+        lines[2]
+    );
+    assert_eq!(
+        lines[4], replay,
+        "a reply of a local command after the step stays"
+    );
+    assert!(setup_leaks(&clean).is_empty());
+    assert_eq!(filter_text(replay), format!("{replay}\n"));
     let normal =
         r#"{"type":"assistant","message":{"model":"m","content":[{"type":"text","text":"hi"}]}}"#;
-    assert_eq!(live_common::filter::filter_line(normal), normal);
+    assert_eq!(filter_line(normal), normal);
+    // A line that is not JSON with a mark of history (review P2-A).
+    for cut in [
+        r#"{"id":5,"result":{"thread":{"id":"t1","turns":[{"items":[{"te"#,
+        r#"DEBUG claude stdout {"type":"user","isSynthetic":true,"message":"#,
+        r#"{"type":"assistant","message":{"model":"<synthetic>","con"#,
+    ] {
+        assert_eq!(
+            setup_leaks(cut),
+            ["history of a session in a line that is not JSON"]
+        );
+        let filtered = filter_line(cut);
+        assert!(filtered.starts_with("REMOVED (not JSON, "), "{filtered}");
+        assert!(setup_leaks(&filtered).is_empty());
+    }
+    assert_eq!(filter_line("plain text"), "plain text");
     let empty = r#"{"id":6,"result":{"thread":{"id":"t1","turns":[]}}}"#;
     assert_eq!(live_common::filter::filter_line(empty), empty);
 

@@ -4135,7 +4135,7 @@ The test runs the groups in this order. `AICHATROOMS_LIVE_M3_TEST_GROUPS` select
 | --- | --- | --- | --- |
 | (room) | The room and its Claude agent `asker` (Ask). Its first turn | 1 | 1 |
 | `adopt` | The session list of the folder of the owner step holds the two sessions. Before any turn, the first prompt of each session holds its code word (`harbor-4719`, `meadow-2853`); else the group sends no turn. `ada` adopts the Claude session and `cody` the Codex session (Ask). Each adoption turn ends ready. Each answers with the code word and the file, and writes about 150 words more (so that the compaction of `context` has something to compact). The thread config of the adopted Codex thread trusts the folder (decision 11, #293) | 4 | 4 |
-| `context` | Compact `ada` with a keep text of two lines (#293) and `cody` (with no owner step: `asker` and `builder`). `after_tokens` < `before_tokens` for each (from the room events). Each states its name and its role (`builder` has the role `maintainer`) and quotes rules 1, 2 and 4 of the card word for word. A compaction that fails, or a short context that does not get smaller, is "not answered" and not a failure The Claude `maxTokens` before and after the compaction (#293) | 4 (2 compaction steps, 2 turns) | 5 (and the first turn of `builder`) |
+| `context` | Compact `ada` with a keep text of two lines (#293) and `cody` (with no owner step: `asker` and `builder`). `after_tokens` < `before_tokens` for each (from the room events). Each states its name and its role (`builder` has the role `maintainer`) and quotes rules 1, 2 and 4 of the card word for word. A compaction that fails, or a short context that does not get smaller, is "not answered" and not a failure. The Claude `maxTokens` before and after the compaction (#293) | 4 (2 compaction steps, 2 turns) | 5 (and the first turn of `builder`) |
 | `approvals` | `builder` (Codex, Edit in worktree, worktree on) joins. A `Write` request of `asker` waits; while it waits, `builder` adds a file in its worktree with no request and commits (the commit asks with the no-sandbox note, decision 4; Allow once commits). Allow once ends the turn of `asker`. Always allow of a command, and the rule allows the same command again with no tray row. Deny with a reason. Stop turn while a request waits (decision 13): the request is denied, the command does not run, the delivery is `done` | 5 (with the first turn of `builder`) | 5 |
 | `handoff` | Restart with handoff of `asker`: the handoff turn writes a note, a new session opens (origin `restarted`), the room event `Restarted`. The new session answers "What was your last task?" from the note | 3 | 4 (a task turn first) |
 | `stop` | Stop turn of `asker` directly after the start of its turn (#293), and of `builder` after its first tool call (three `sleep` commands of 20 s or more). Each turn ends `interrupted` | 2 | 3 (and the first turn of `builder`) |
@@ -4164,10 +4164,10 @@ The group `adopt` needs one session of each interactive CLI, made by the owner i
    git init -q --template=
    git -c user.name="Live Test" -c user.email=live@example.invalid -c commit.gpgsign=false \
      commit -q --allow-empty --no-verify -m init
-   pwd -P
+   D="$(pwd -P)"; echo "$D"
    ```
 
-   Copy the path that `pwd -P` prints. It is the value of `AICHATROOMS_LIVE_ADOPT_DIR`. Keep this terminal open for the steps below and for the clean-up.
+   `D` is now the real path of the folder (on macOS `/private/tmp/...`, the path that the CLIs record). Copy the path that `echo` prints. It is the value of `AICHATROOMS_LIVE_ADOPT_DIR`. Keep this terminal open for the steps below and for the clean-up.
 2. Start `claude` in this folder. If it asks whether you trust the folder, answer yes (Claude Code keeps this answer in its own state file `~/.claude.json`, not in a settings file). Type this prompt:
 
    `Remember the code word harbor-4719. Write the file claude.txt with the text blue kettle. Then stop.`
@@ -4184,12 +4184,24 @@ Do not write the two session IDs into a file of the repository. The test reads t
 
 Without the three variables, the group `adopt` gets "not run: needs the owner step", and the other groups run in a new test repository. One or two of the three variables, an empty value, a relative path or a value that is not a session ID stops the test before a process starts.
 
-**After the run: remove the test sessions and the folder (by hand).** The test deletes nothing outside its own temporary folders. In the terminal of step 1 (`$D` is the folder), after the run:
+**After the run: remove the test sessions and the folder (by hand, optional).** Without the clean-up, two small test sessions of each CLI, the folder and one Codex trust entry stay. The test deletes nothing outside its own temporary folders. Do the clean-up only in the SAME terminal as the owner step, where `D` is set by step 1. Never do it in a new terminal. Each command has `${D:?}`, so the shell stops the command when `D` is empty. Look at each list before you delete:
 
-1. The Claude sessions of the folder (the session of step 2, and the sessions of `asker` that the run made there): `rm -r ~/.claude/projects/"$(printf %s "$D" | sed 's/[^A-Za-z0-9]/-/g')"`
-2. The Codex sessions of the folder and of the worktree of `builder` below it: list them with `grep -rl --include='rollout-*.jsonl' "\"cwd\":\"$D" ~/.codex/sessions`, read the list, then remove those files with `rm`.
-3. The trust entry of step 3: open `~/.codex/config.toml` in an editor and delete the table `[projects."<the path of step 1>"]` and its `trust_level` line. Change nothing else.
-4. The folder: `rm -rf "$D"`.
+1. The Claude sessions of the folder (the session of step 2, and the sessions of `asker` that the run made there). Show the folder and its files:
+
+   ```sh
+   P=~/.claude/projects/"$(printf %s "${D:?}" | sed 's/[^A-Za-z0-9]/-/g')"; ls "$P"
+   ```
+
+   When the list shows only the test sessions, remove the folder: `rm -r "$P"`
+2. The Codex sessions of the folder and of the worktree of `builder` below it. List them:
+
+   ```sh
+   grep -rl --include='rollout-*.jsonl' "\"cwd\":\"${D:?}" ~/.codex/sessions
+   ```
+
+   Read the list, then remove those files by hand with `rm <file>`.
+3. The folder: `rm -rf "${D:?}"`
+4. The trust entry of step 3: open `~/.codex/config.toml` in an editor and delete the one table `[projects."<the path of step 1>"]` and its `trust_level` line. Change nothing else.
 
 ### The run
 
@@ -4225,7 +4237,7 @@ Each agent has the effort `low`. Time limits: 50 minutes for the run, 15 minutes
 
 ### The output
 
-The results go to `src-tauri/target/tmp/live/live_m3-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`, a new or empty folder): `results.md` (the plan, a line for each step and each #293 item, the count of each group), `records/m3/` (the arguments, stdout and stdin of each CLI process) and `core-m3.log`. Each file is filtered (no MCP server names of the user, no setup lists, and no turns of a thread: the `thread/resume` reply of an adopted thread holds the history of the interactive session, so the copy keeps only `REMOVED (<n> turns)`; and no Claude compaction summary or replay of kept messages: the `/compact` step of an adopted session prints the earlier session again, so the copy keeps only the shape) and scrubbed (no token, e-mail, home path, user name, host name, temporary folder of the user, account or plan fact, `config/read` reply, Claude `initialize` reply, or session ID of the owner step). The leak check reads each file at the end, also when a group fails.
+The results go to `src-tauri/target/tmp/live/live_m3-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`, a new or empty folder): `results.md` (the plan, a line for each step and each #293 item, the count of each group), `records/m3/` (the arguments, stdout and stdin of each CLI process) and `core-m3.log`. Each file is filtered (no MCP server names of the user, no setup lists, and no turns of a thread: the `thread/resume` reply of an adopted thread holds the history of the interactive session, so the copy keeps only `REMOVED (<n> turns)`; and no Claude compaction summary or replay of kept messages: the `/compact` step of an adopted session prints the earlier session again, so the copy keeps the blocks with `REMOVED` texts; a `<synthetic>` reply outside a `/compact` step, for example of `set_model`, stays; a line that is not JSON and holds `"turns":[`, `"isSynthetic":true` or `"<synthetic>"` becomes `REMOVED (not JSON, <n> bytes)`; the core log gets the same filter) and scrubbed (no token, e-mail, home path, user name, host name, temporary folder of the user, account or plan fact, `config/read` reply, Claude `initialize` reply, or session ID of the owner step). The leak check reads each file at the end, also when a group fails.
 
 `results.md` lists each output kind that no committed fixture of the version has (`new CLI output`). For claude 2.1.341, the folder `src-tauri/tests/fixtures/claude-2.1.341/` holds only the permission recordings, so the list shows the other kinds of that version (#293). After the run, read each listed line, and copy it from the scrubbed copies in `records/m3/` into new fixture folders of `src-tauri/tests/fixtures/` (never from the raw records), and add a parser test for each.
 

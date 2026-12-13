@@ -68,7 +68,7 @@ Run `check` before each push, then commit each changed file, also in `src/bindin
 
 ### Live tests
 
-The live tests (`src-tauri/tests/live_claude.rs`, `live_codex.rs`, `live_room.rs` and `live_m2.rs`) run the real `claude` and `codex` CLIs. CI never runs them. Without `AICHATROOMS_LIVE_TESTS=1`, each live test prints "skipped" and starts no process. Run them only when the owner asks, one file at a time:
+The live tests (`src-tauri/tests/live_claude.rs`, `live_codex.rs`, `live_room.rs`, `live_m2.rs` and `live_m3.rs`) run the real `claude` and `codex` CLIs. CI never runs them. Without `AICHATROOMS_LIVE_TESTS=1`, each live test prints "skipped" and starts no process. Run them only when the owner asks, one file at a time:
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=<model ID> AICHATROOMS_LIVE_MODEL_CODEX=<model ID> \
