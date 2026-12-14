@@ -158,13 +158,20 @@ impl Harness {
             probe: Probe::Given(env),
             cli_paths: BTreeMap::from([(ProviderId::from(PROVIDER_ID), fake_cli())]),
             check_cli: false,
+            catalog: ai_chatrooms::cli_env::test_catalog(&[]),
         };
         let limits = self.limits.clone();
         let config = CoreConfig::new(
             "test",
             "0",
             self.dir.path(),
-            vec![new_factory_with_limits(limits) as Arc<dyn DriverFactory>],
+            vec![new_factory_with_limits(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                limits,
+            ) as Arc<dyn DriverFactory>],
             self.sink.clone() as Arc<dyn EventSink>,
             options,
         );
@@ -225,6 +232,7 @@ impl Harness {
             body: BODY.to_owned(),
             kind: None,
             reply_to: None,
+            urgent: false,
         };
         let receipt = post_message_with(core, snapshot.room.id.clone(), draft)
             .await

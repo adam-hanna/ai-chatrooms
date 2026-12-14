@@ -477,6 +477,7 @@ async fn post(core: &Core, room: &RoomId, to: &[&str], body: &str) -> i64 {
         body: body.to_owned(),
         kind: None,
         reply_to: None,
+        urgent: false,
     };
     post_message_with(core, room.clone(), draft)
         .await
@@ -1180,6 +1181,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         body: "a post to a closed room".to_owned(),
         kind: None,
         reply_to: None,
+        urgent: false,
     };
     let refused = post_message_with(&core, room_a.clone(), draft)
         .await

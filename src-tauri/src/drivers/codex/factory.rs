@@ -1,6 +1,8 @@
 //! The factory of the Codex driver: `new_factory`, the `ProviderDescriptor`,
 //! the credential check and the shared `codex app-server` process (PRD 2,
-//! D11; `docs/design.md`, section 2.2).
+//! D11; `docs/design.md`, section 2.2). M4: the data facts come from the
+//! catalog entry that `new_factory` takes (`docs/design-m4.md`, section
+//! 5.4).
 //!
 //! The factory owns the process. It starts it at the first `create`, and
 //! again at the next `create` after the process ended. Each driver holds a
@@ -18,6 +20,7 @@ use tokio::sync::Mutex;
 use super::driver::CodexDriver;
 pub use super::server::CodexOptions;
 use super::server::{AppServer, TaskCounter};
+use crate::catalog::ProviderEntry;
 use crate::cli_env::AgentEnv;
 use crate::drivers::{
     AgentDriver, Capabilities, CredentialState, DriverContext, DriverFactory, DriverResult,
@@ -26,8 +29,12 @@ use crate::drivers::{
 use crate::model::ProviderId;
 use crate::process::{ChildSpec, GracefulSignal};
 
+/// The ID of the provider.
+pub const PROVIDER_ID: &str = "codex";
+
 /// The command that a user runs to log in (`docs/drivers.md`, "Codex: how a
-/// user logs in").
+/// user logs in"). Only the texts of the driver use it. The UI gets the
+/// login command of the catalog entry.
 pub(crate) const LOGIN_COMMAND: &str = "codex login";
 
 /// `docs/drivers.md`, "Variables to remove", the rows for Codex.
@@ -36,18 +43,20 @@ const ROUTE_VARIABLES: &[&str] = &["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BA
 /// The arguments of the shared process (#205).
 const UNLOAD_ARGS: &[&str] = &["app-server", "-c", "thread_unload_delay_secs=0"];
 
-/// Makes the factory of the Codex driver. `state.rs` calls it.
-pub fn new_factory() -> Arc<dyn DriverFactory> {
-    new_factory_with(CodexOptions::default())
+/// Makes the factory of the Codex driver with its catalog entry.
+/// `state.rs` calls it.
+pub fn new_factory(entry: ProviderEntry) -> Arc<dyn DriverFactory> {
+    new_factory_with(entry, CodexOptions::default())
 }
 
-/// The factory with other limits. Tests use it.
-pub fn new_factory_with(options: CodexOptions) -> Arc<CodexFactory> {
+/// The factory with other limits. Tests use it. The Codex driver uses no
+/// fact of the entry yet: the Codex entry has no fallback model list (PRD
+/// 6.3).
+pub fn new_factory_with(entry: ProviderEntry, options: CodexOptions) -> Arc<CodexFactory> {
+    let _ = entry;
     Arc::new(CodexFactory {
         descriptor: ProviderDescriptor {
-            id: ProviderId::from("codex"),
-            display_name: "Codex",
-            executable_name: "codex",
+            id: ProviderId::from(PROVIDER_ID),
             version_args: &["--version"],
             // No flag check: the check for Codex is the `initialize` reply
             // (PRD 13). The driver passes no flag but `app-server` and one
@@ -56,7 +65,10 @@ pub fn new_factory_with(options: CodexOptions) -> Arc<CodexFactory> {
             required_flags: &[],
             undeclared_flags: &[],
             route_variables: ROUTE_VARIABLES,
-            login_command: LOGIN_COMMAND,
+            // `codex app-server` ignores the key variables (#32): a Codex
+            // key route exists only for a stored key (`docs/design-m4.md`,
+            // section 6.3).
+            key_variables: &[],
         },
         options,
         server: Mutex::new(Weak::new()),
@@ -251,15 +263,20 @@ mod tests {
 
     #[test]
     fn the_descriptor_has_the_route_variables_and_no_flag_check() {
-        let factory = new_factory();
+        let catalog = crate::catalog::builtin().unwrap();
+        let entry = catalog.entry(&ProviderId::from(PROVIDER_ID)).unwrap();
+        let factory = new_factory(entry.clone());
         let descriptor = factory.descriptor();
         assert_eq!(descriptor.id.as_str(), "codex");
-        assert_eq!(descriptor.executable_name, "codex");
+        assert_eq!(entry.executable_name, "codex");
         assert!(descriptor.required_flags.is_empty());
         assert_eq!(
             descriptor.route_variables,
             ["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"]
         );
-        assert_eq!(descriptor.login_command, "codex login");
+        assert!(descriptor.key_variables.is_empty());
+        assert_eq!(entry.login_command, "codex login");
+        // The texts of the driver name the login command of the catalog.
+        assert_eq!(entry.login_command, LOGIN_COMMAND);
     }
 }

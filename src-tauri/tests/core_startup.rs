@@ -209,6 +209,7 @@ async fn post(core: &Core, room: &RoomId, to: &str, body: &str) -> i64 {
         body: body.to_owned(),
         kind: None,
         reply_to: None,
+        urgent: false,
     };
     core.hub()
         .post(PostOrigin::Human { room: room.clone() }, draft)
@@ -870,7 +871,7 @@ struct SlowShutdownDriver {
 mod slow_driver {
     use super::*;
     use ai_chatrooms::drivers::{
-        AgentDriver, Capabilities, Decision, DriverResult, LaunchConfig, ModelInfo, SessionSummary,
+        AgentDriver, Capabilities, Decision, DriverResult, LaunchConfig, ModelList, SessionSummary,
         TurnInput,
     };
     use ai_chatrooms::model::{Effort, PermissionId, PermissionPreset, SessionId, TurnId};
@@ -880,7 +881,7 @@ mod slow_driver {
         fn capabilities(&self) -> Capabilities {
             self.inner.capabilities()
         }
-        async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+        async fn list_models(&mut self) -> DriverResult<ModelList> {
             self.inner.list_models().await
         }
         async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {

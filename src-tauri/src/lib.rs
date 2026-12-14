@@ -5,6 +5,7 @@
 //! section 1.
 
 pub mod bus_mcp;
+pub mod catalog;
 pub mod cli_env;
 pub mod clock;
 pub mod commands;
@@ -35,7 +36,22 @@ pub const MAIN_WINDOW: &str = "main";
 pub fn run() {
     logging::init();
 
+    // The plugins of M4 (`docs/design-m4.md`, sections 6.5 and 10). Only
+    // the core calls their commands: `capabilities/main.json` grants the
+    // webview no permission of a plugin. The plugins still change the page:
+    // the dialog plugin replaces `window.alert` and `window.confirm` (the
+    // new `confirm` is async and its promise is always truthy), and the
+    // notification plugin replaces `window.Notification` and logs one
+    // refused call at each page load. The UI must not use these three names.
+    // The opener does not open the links of the webview by itself.
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .manage(CoreState::new())
         .invoke_handler(commands::handler())
         .setup(|app| {

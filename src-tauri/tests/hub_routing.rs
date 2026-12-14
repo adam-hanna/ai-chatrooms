@@ -369,6 +369,7 @@ fn draft(to: &[&str], body: &str) -> MessageDraft {
         body: body.to_owned(),
         kind: None,
         reply_to: None,
+        urgent: false,
     }
 }
 

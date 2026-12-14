@@ -2690,6 +2690,7 @@ mod tests {
                 body: body.into(),
                 kind: Some(crate::model::MessageKind::Question),
                 reply_to: None,
+                urgent: false,
             };
             let receipt = hub
                 .post(PostOrigin::Member(from.id.clone()), draft)

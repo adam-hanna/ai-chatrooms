@@ -285,6 +285,7 @@ async fn post_task(core: &Core, room: &RoomId) -> i64 {
         body: TASK.to_owned(),
         kind: Some(MessageKind::Task),
         reply_to: None,
+        urgent: false,
     };
     post_message_with(core, room.clone(), draft)
         .await
@@ -838,6 +839,7 @@ async fn a_message_for_a_busy_member_waits_for_its_next_turn() {
         body: SECOND.to_owned(),
         kind: None,
         reply_to: None,
+        urgent: false,
     };
     let second = post_message_with(&core, room.clone(), draft)
         .await

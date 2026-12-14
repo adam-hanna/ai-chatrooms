@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "providers": {
+    "claude": {
+      "displayName": "Claude Code",
+      "executableName": "claude",
+      "loginCommand": "claude auth login",
+      "testedVersions": ["2.1.335", "2.1.341"],
+      "fallbackModels": [],
+      "texts": {
+        "presetHelp": {
+          "ask": "Claude Code asks before each edit and each command.",
+          "edit_worktree": "Edits in the working folder run with no request. Each git commit asks. Claude Code asks before other commands.",
+          "full_auto": "Nothing asks before an edit or a command. The safety checks of the CLI are off, and no sandbox limits the agent. Nothing stops a write outside the repository path."
+        },
+        "settingsNote": "Allow rules in your Claude settings, and in .claude/settings.json of the repository, also apply.",
+        "adoptNote": null,
+        "approvalNote": null
+      }
+    },
+    "codex": {
+      "displayName": "Codex",
+      "executableName": "codex",
+      "loginCommand": "codex login",
+      "testedVersions": ["0.158.0", "0.177.4"],
+      "fallbackModels": [],
+      "texts": {
+        "presetHelp": {
+          "ask": "Codex asks before each edit. A command that only reads runs with no request. A command that writes is blocked by the sandbox, with no request, unless the agent asks to run it with no sandbox.",
+          "edit_worktree": "Edits in the working folder run with no request. Each git commit asks. Codex runs other commands in its sandbox, which can write only in the working folder.",
+          "full_auto": "Nothing asks before an edit or a command. The safety checks of the CLI are off, and no sandbox limits the agent. Nothing stops a write outside the repository path."
+        },
+        "settingsNote": null,
+        "adoptNote": "For a Codex session, the app marks the folder of the session as trusted in the thread of the agent. The project settings of that folder (.codex/config.toml, hooks, rules) then load, also when you did not trust the folder.",
+        "approvalNote": null
+      }
+    }
+  }
+}

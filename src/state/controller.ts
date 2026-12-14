@@ -73,7 +73,7 @@ import type { MemberState } from "../bindings/MemberState";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
-import type { ModelOption } from "../bindings/ModelOption";
+import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { PostReceipt } from "../bindings/PostReceipt";
@@ -141,7 +141,7 @@ export type CoreApi = {
   inspectRepo(path: string): Promise<RepoInfo>;
   worktreeStatus(memberId: string): Promise<WorktreeStatus>;
   deleteWorktree(memberId: string, force: boolean): Promise<void>;
-  listModels(provider: string, refresh: boolean): Promise<ModelOption[]>;
+  listModels(provider: string, refresh: boolean): Promise<ModelOptions>;
   // M3 (docs/design-m3.md, section 13.1).
   listApprovals(): Promise<ApprovalView[]>;
   answerApproval(approvalId: string, answer: ApprovalAnswer): Promise<void>;
@@ -206,7 +206,7 @@ export type CoreActions = {
   /** Saves the spec of the room as a template (`room_template`, then `save_template`). */
   saveRoomTemplate(roomId: string, name: string, replace: boolean): Promise<void>;
   inspectRepo(path: string): Promise<RepoInfo>;
-  listModels(provider: string, refresh: boolean): Promise<ModelOption[]>;
+  listModels(provider: string, refresh: boolean): Promise<ModelOptions>;
   worktreeStatus(memberId: string): Promise<WorktreeStatus>;
   // M3 (docs/design-m3.md, sections 13.1 and 13.3).
   /**

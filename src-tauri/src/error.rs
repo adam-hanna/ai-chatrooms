@@ -3,6 +3,7 @@
 use serde::Serialize;
 
 use crate::bus_mcp::BusError;
+use crate::catalog::CatalogError;
 use crate::hub::HubError;
 use crate::process::ProcessError;
 use crate::store::StoreError;
@@ -47,6 +48,11 @@ pub enum Error {
     /// The bus MCP server failed.
     #[error("bus error: {0}")]
     Bus(#[from] BusError),
+
+    /// M4: the provider catalog is not valid (`docs/design-m4.md`, section
+    /// 5.2). The core does not start.
+    #[error("provider catalog: {0}")]
+    Catalog(#[from] CatalogError),
 }
 
 /// The result type of the core.
@@ -105,7 +111,7 @@ impl CommandError {
 impl From<Error> for CommandError {
     fn from(error: Error) -> Self {
         let kind = match &error {
-            Error::Startup(_) | Error::DataDir(_) => ErrorKind::Startup,
+            Error::Startup(_) | Error::DataDir(_) | Error::Catalog(_) => ErrorKind::Startup,
             Error::Database(_) | Error::Migration(_) => ErrorKind::Database,
             Error::Io(_) => ErrorKind::Io,
             Error::Tauri(_) | Error::Process(_) | Error::Bus(_) => ErrorKind::Internal,

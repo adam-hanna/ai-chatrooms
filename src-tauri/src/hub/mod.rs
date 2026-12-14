@@ -756,6 +756,7 @@ mod tests {
             body: "hello".into(),
             kind: None,
             reply_to: None,
+            urgent: false,
         }
     }
 

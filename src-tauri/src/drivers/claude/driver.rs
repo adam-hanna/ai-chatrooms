@@ -79,8 +79,8 @@ use crate::bus_mcp::SERVER_NAME;
 use crate::cli_env::AgentEnv;
 use crate::drivers::{
     AgentDriver, Capabilities, Decision, DriverContext, DriverError, DriverEvent, DriverResult,
-    ErrorKind, LaunchConfig, ModelInfo, PermissionRequest, SessionSummary, StartCheck, StopReason,
-    TurnInput,
+    ErrorKind, LaunchConfig, ModelInfo, ModelList, PermissionRequest, SessionSummary, StartCheck,
+    StopReason, TurnInput,
 };
 use crate::model::{
     Effort, InputId, MemberId, PermissionId, PermissionPreset, Route, SessionId, TurnId,
@@ -1799,6 +1799,10 @@ pub struct ClaudeDriver {
     /// can differ from the process. Each later `set_model` then gives
     /// `RestartNeeded`.
     settings_unsure: bool,
+    /// M4: the fallback model list of the catalog (`docs/design-m4.md`,
+    /// section 5.2). Issue 2.2 uses it when the `initialize` reply has no
+    /// model list that the parser can read.
+    fallback_models: Vec<ModelInfo>,
 }
 
 impl std::fmt::Debug for ClaudeDriver {
@@ -1807,13 +1811,16 @@ impl std::fmt::Debug for ClaudeDriver {
             .field("member", &self.member)
             .field("opened", &self.opened)
             .field("closed", &self.closed)
+            .field("fallback_models", &self.fallback_models.len())
             .finish_non_exhaustive()
     }
 }
 
 impl ClaudeDriver {
-    /// The driver of one member. It starts no process.
-    pub fn new(ctx: DriverContext, limits: Limits) -> Self {
+    /// The driver of one member. It starts no process. `fallback_models`
+    /// comes from the catalog entry of the factory (`docs/design-m4.md`,
+    /// section 5.2).
+    pub fn new(ctx: DriverContext, limits: Limits, fallback_models: Vec<ModelInfo>) -> Self {
         Self {
             member: ctx.member,
             executable: ctx.executable,
@@ -1833,6 +1840,7 @@ impl ClaudeDriver {
             model: None,
             effort: None,
             settings_unsure: false,
+            fallback_models,
         }
     }
 
@@ -2639,7 +2647,7 @@ impl AgentDriver for ClaudeDriver {
         claude_capabilities()
     }
 
-    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+    async fn list_models(&mut self) -> DriverResult<ModelList> {
         self.enter()?;
         let cached = match &self.models {
             Some(Ok(models)) => Some(Ok(models.clone())),
@@ -2655,7 +2663,12 @@ impl AgentDriver for ClaudeDriver {
             (Ok(()), None) => Err(DriverError::NoSession),
         };
         self.leave();
-        result
+        // M4: issue 2.2 gives the fallback list of the catalog here
+        // (`docs/design-m4.md`, section 5.2).
+        result.map(|models| ModelList {
+            models,
+            from_fallback: false,
+        })
     }
 
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
@@ -3669,8 +3682,10 @@ mod tests {
                 spawner: Arc::new(NoSpawner),
                 scratch_dir: PathBuf::from("/nonexistent/scratch"),
                 events: events.clone(),
+                route: Route::Subscription,
             },
             limits,
+            Vec::new(),
         );
         let shared = Arc::new(Shared::new(
             events,
@@ -4209,8 +4224,10 @@ mod tests {
                 spawner: Arc::new(NoSpawner),
                 scratch_dir: PathBuf::from("/nonexistent/scratch"),
                 events: events.clone(),
+                route: Route::Subscription,
             },
             Limits::default(),
+            Vec::new(),
         );
         let (writer, stdin) = mpsc::channel(16);
         let shared = Arc::new(Shared::new(

@@ -648,6 +648,12 @@ mod tests {
             probe_failed: false,
             usable: false,
             capabilities: crate::model::CapabilityView::default(),
+            source: None,
+            version_tested: None,
+            route: None,
+            api_key_fallback: false,
+            texts: Default::default(),
+            catalog_note: None,
         }]));
         let names: Vec<&str> = sink.events().iter().map(UiEvent::name).collect();
         assert_eq!(names, [ROOM_CHANGED, PROVIDERS_CHANGED]);

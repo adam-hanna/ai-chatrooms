@@ -22,6 +22,7 @@ const ALL_ON: CapabilityView = {
   permissionRequests: true,
   listSessions: true,
   interrupt: true,
+  steer: false,
 };
 const ALL_OFF = provider("x").capabilities;
 

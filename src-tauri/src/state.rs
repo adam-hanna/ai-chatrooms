@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::bus_mcp::BusServer;
+use crate::catalog::{self, Catalog, CatalogError, ProviderEntry};
 use crate::cli_env::{ProviderOptions, ProviderService};
 use crate::commands::AppInfo;
 use crate::data_dir::{self, Build};
@@ -39,7 +40,7 @@ use crate::hub::{HubHandle, SupervisorLink, spawn_hub};
 use crate::instance::{
     self, Claim, FOCUS_FILE, FocusServer, InstanceError, InstanceLock, LOCK_FILE,
 };
-use crate::model::MemberId;
+use crate::model::{MemberId, ProviderId};
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
@@ -1030,6 +1031,11 @@ where
 /// Call it once, from a background task (see [`run_guarded`]). The app must
 /// manage a [`CoreState`]. `providers` comes from the entry point of the app
 /// (`setup` in `lib.rs`): the login shell of the user.
+///
+/// M4 (`docs/design-m4.md`, section 5.4): when the data directory is known,
+/// it loads the provider catalog, gives each factory its entry and gives
+/// the catalog to `ProviderService`. A catalog that is not valid fails the
+/// start with the text of `Error::Catalog`.
 pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // The soft limit of open files is 256 for an app that Finder starts
     // (issue #167). Each agent holds pipes and bus connections.
@@ -1071,17 +1077,22 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         Ok(executable) => executable,
         Err(error) => return fail(app, &Error::Io(error)),
     };
+    let catalog = match catalog::load(&dir) {
+        Ok(catalog) => catalog,
+        Err(error) => return fail(app, &Error::Catalog(error)),
+    };
+    let factories = match app_factories(&catalog) {
+        Ok(factories) => factories,
+        Err(error) => return fail(app, &Error::Catalog(error)),
+    };
     let package = app.package_info();
     let config = CoreConfig::new(
         package.name.clone(),
         package.version.to_string(),
         dir,
-        vec![
-            crate::drivers::claude::factory::new_factory(),
-            crate::drivers::codex::factory::new_factory(),
-        ],
+        factories,
         Arc::new(TauriSink::new(app.clone())),
-        providers,
+        providers.with_catalog(catalog),
     )
     .with_watchdog(executable)
     .with_instance_lock(lock);
@@ -1090,6 +1101,32 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         None => config,
     };
     launch(app, config).await;
+}
+
+/// The factory of each provider of the build, each with its catalog entry
+/// (`docs/design-m4.md`, section 5.4). `tests/catalog_builtin.rs` checks
+/// that the catalog has an entry for each factory, and a factory for each
+/// entry.
+///
+/// # Errors
+///
+/// Returns [`CatalogError::Invalid`] when the catalog has no entry for a
+/// factory.
+pub fn app_factories(catalog: &Catalog) -> Result<Vec<Arc<dyn DriverFactory>>, CatalogError> {
+    let entry = |id: &str| -> Result<ProviderEntry, CatalogError> {
+        catalog
+            .entry(&ProviderId::from(id))
+            .cloned()
+            .ok_or_else(|| CatalogError::Invalid(format!("no entry for the provider {id}")))
+    };
+    Ok(vec![
+        crate::drivers::claude::factory::new_factory(entry(
+            crate::drivers::claude::factory::PROVIDER_ID,
+        )?),
+        crate::drivers::codex::factory::new_factory(entry(
+            crate::drivers::codex::factory::PROVIDER_ID,
+        )?),
+    ])
 }
 
 /// The status of a second start that the first copy did not answer.
@@ -1408,15 +1445,17 @@ mod tests {
         platform::set_mode(&cli, 0o755).unwrap();
         let (provider, _control) = FakeProvider::with_descriptor(ProviderDescriptor {
             id: ProviderId::from("p"),
-            display_name: "Fake CLI",
-            executable_name: "aichatrooms-fake-cli-core",
             version_args: &["--version"],
             help_args: &["--help"],
             required_flags: &[],
             undeclared_flags: &[],
             route_variables: &[],
-            login_command: "fake-cli login",
+            key_variables: &[],
         });
+        let entry = crate::catalog::ProviderEntry {
+            executable_name: "aichatrooms-fake-cli-core".to_owned(),
+            ..FakeProvider::entry()
+        };
         let env = BTreeMap::from([
             (OsString::from("PATH"), bin.into_os_string()),
             (
@@ -1434,6 +1473,8 @@ mod tests {
                 probe: Probe::Given(env),
                 cli_paths: BTreeMap::new(),
                 check_cli: true,
+                catalog: crate::catalog::Catalog::default()
+                    .with_entry(ProviderId::from("p"), entry),
             },
         );
         let core = Core::start_with(config).await.unwrap();

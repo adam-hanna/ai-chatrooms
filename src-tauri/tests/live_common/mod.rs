@@ -132,6 +132,7 @@ pub fn provider_options(extra: &[(&str, &str)]) -> ProviderOptions {
         probe: Probe::Given(probe_env(extra)),
         cli_paths: BTreeMap::new(),
         check_cli: true,
+        catalog: ai_chatrooms::cli_env::test_catalog(&[]),
     }
 }
 
@@ -142,7 +143,9 @@ pub fn provider_options(extra: &[(&str, &str)]) -> ProviderOptions {
 /// configured path. Fails with a clear text when the CLI is not found.
 pub fn real_cli(factory: &Arc<dyn DriverFactory>) -> PathBuf {
     let env = probe_env(&[]);
-    let name = factory.descriptor().executable_name;
+    let catalog = ai_chatrooms::catalog::builtin().unwrap();
+    let entry = catalog.entry(&factory.descriptor().id).unwrap();
+    let name = entry.executable_name.as_str();
     let override_path = env
         .get(&OsString::from(
             ai_chatrooms::cli_env::discover::override_variable(name),
@@ -451,6 +454,7 @@ pub fn brief(event: &DriverEvent) -> String {
             kind, recoverable, ..
         } => format!("Error({kind:?}, recoverable={recoverable})"),
         DriverEvent::Exited { code } => format!("Exited({code:?})"),
+        DriverEvent::InputsCancelled { inputs } => format!("InputsCancelled({})", inputs.len()),
     }
 }
 
@@ -618,7 +622,7 @@ pub async fn turn(
 /// no session.
 pub async fn model(rig: &Rig, member: &MemberId) -> (Option<String>, Option<Effort>) {
     let (mut driver, _events) = rig.driver(member, None).await;
-    let models = driver.list_models().await.unwrap();
+    let models = driver.list_models().await.unwrap().models;
     driver.shutdown().await.unwrap();
     choose_model(&rig.provider, &models)
 }
@@ -848,6 +852,7 @@ impl Rig {
                 spawner: Arc::clone(&self.manager) as Arc<dyn ProcessSpawner>,
                 scratch_dir,
                 events,
+                route: ai_chatrooms::model::Route::Subscription,
             })
             .await
             .unwrap();

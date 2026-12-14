@@ -423,6 +423,7 @@ mod tests {
                 body: body.to_owned(),
                 kind: None,
                 reply_to: None,
+                urgent: false,
             };
             self.hub
                 .post(
@@ -441,6 +442,7 @@ mod tests {
                 body: body.to_owned(),
                 kind: None,
                 reply_to: None,
+                urgent: false,
             };
             let id = self.id(from).await;
             self.hub.post(PostOrigin::Member(id), draft).await.unwrap();

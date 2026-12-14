@@ -67,7 +67,8 @@ pub(super) fn core_error(command: &'static str, error: Error) -> CommandError {
         | Error::Io(_)
         | Error::Tauri(_)
         | Error::Process(_)
-        | Error::Bus(_)) => CommandError::from(other),
+        | Error::Bus(_)
+        | Error::Catalog(_)) => CommandError::from(other),
     };
     log_failure(command, &mapped, &detail);
     mapped

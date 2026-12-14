@@ -146,6 +146,7 @@ async fn a_second_core_on_the_same_directory_changes_nothing_of_the_first() {
                 body: "work".into(),
                 kind: None,
                 reply_to: None,
+                urgent: false,
             },
         )
         .await

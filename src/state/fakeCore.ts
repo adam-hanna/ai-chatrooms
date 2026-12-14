@@ -18,7 +18,7 @@ import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
-import type { ModelOption } from "../bindings/ModelOption";
+import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { PostReceipt } from "../bindings/PostReceipt";
@@ -47,6 +47,7 @@ export const AGENT_DEFAULTS: AgentDefaults = {
   moderatorPolicy: "restart",
   compactThreshold: 75,
   worktree: true,
+  roles: {},
 };
 
 type Calls = {
@@ -124,7 +125,7 @@ type Results = {
   inspectRepo: RepoInfo;
   worktreeStatus: WorktreeStatus;
   deleteWorktree: undefined;
-  listModels: ModelOption[];
+  listModels: ModelOptions;
   listApprovals: ApprovalView[];
   answerApproval: undefined;
   listApprovalRules: ApprovalRuleView[];

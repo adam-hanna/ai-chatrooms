@@ -98,6 +98,7 @@ describe("send", () => {
       body: "@impl fix it",
       kind: "message",
       replyTo: null,
+      urgent: false,
     });
     expect(textBox().value).toBe("");
     expect(document.activeElement).toBe(textBox());
@@ -113,6 +114,7 @@ describe("send", () => {
       body: "@reviewer check @impl and @all",
       kind: "message",
       replyTo: null,
+      urgent: false,
     });
   });
 
@@ -244,6 +246,7 @@ describe("send", () => {
       body: "note for the log",
       kind: "fyi",
       replyTo: null,
+      urgent: false,
     });
   });
 
@@ -370,6 +373,7 @@ describe("the moderator (PRD 7.2 rule 4, design-m2 11.4)", () => {
       body: "who takes this?",
       kind: "message",
       replyTo: null,
+      urgent: false,
     });
   });
 

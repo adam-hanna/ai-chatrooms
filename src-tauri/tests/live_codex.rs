@@ -42,7 +42,17 @@ async fn codex_1_start_on_an_empty_directory() {
     if !live("codex_1_start_on_an_empty_directory") {
         return;
     }
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     let member = rig.member(AGENT);
     let (model, effort) = model(&rig, &member).await;
     let cfg = rig.config(&member, model, effort, INSTRUCTIONS);
@@ -60,7 +70,17 @@ async fn codex_2_one_turn_sends_to_the_bus() {
         return;
     }
     const BODY: &str = "live-send-codex-2";
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     let member = rig.member(AGENT);
     let (model, effort) = model(&rig, &member).await;
     let cfg = rig.config(&member, model, effort, INSTRUCTIONS);
@@ -110,7 +130,17 @@ async fn codex_3_mcp_isolation() {
     if !live("codex_3_mcp_isolation") {
         return;
     }
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     let member = rig.member(AGENT);
     let (model, effort) = model(&rig, &member).await;
     let cfg = rig.config(&member, model, effort, INSTRUCTIONS);
@@ -147,7 +177,17 @@ async fn codex_4_kill_in_a_turn_then_resume() {
         return;
     }
     const WORD: &str = "heron-58";
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     let member = rig.member(AGENT);
     let (model, effort) = model(&rig, &member).await;
     let cfg = rig.config(&member, model.clone(), effort, INSTRUCTIONS);
@@ -221,7 +261,17 @@ async fn codex_5_a_stray_api_key_is_removed() {
     let stray = [("OPENAI_API_KEY", FAKE_KEY), ("CODEX_API_KEY", FAKE_KEY)];
     assert!(probe_env(&stray).contains_key(std::ffi::OsStr::new("OPENAI_API_KEY")));
     // `Rig::new` asserts that the agent environment has no route variable.
-    let rig = Rig::new(new_factory(), &[AGENT], &stray).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &stray,
+    )
+    .await;
     assert!(
         rig.service
             .env()
@@ -257,7 +307,17 @@ async fn codex_6_resume_of_a_loaded_thread() {
     const FIRST: &str = "live-loaded-codex-1";
     const SECOND: &str = "live-loaded-codex-2";
     const PASSWORD: &str = "kiwi-31";
-    let rig = Rig::new(new_factory(), &[AGENT, KEEPER], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT, KEEPER],
+        &[],
+    )
+    .await;
     let member = rig.member(AGENT);
     let (model, effort) = model(&rig, &member).await;
     let (script, record) = recorder(rig.data.path(), &rig.executable);

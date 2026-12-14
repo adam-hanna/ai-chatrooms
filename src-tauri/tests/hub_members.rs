@@ -170,6 +170,7 @@ impl Harness {
                     body: body.into(),
                     kind: None,
                     reply_to: None,
+                    urgent: false,
                 },
             )
             .await

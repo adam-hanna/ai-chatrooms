@@ -26,6 +26,10 @@
 //!   (`docs/design.md`, section 2.2; `process/`). The events of the driver
 //!   are read and discarded while the task runs, so that a driver never
 //!   waits for room in its event channel.
+//! - **M4** (`docs/design-m4.md`, section 5.4): the cache, the task result
+//!   and the reply carry a [`ModelList`] with its mark `from_fallback`. The
+//!   driver gets the environment and the route of `ReadyProvider` (section
+//!   6.3).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,7 +41,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::SupervisorError;
 use super::actor::ActorContext;
-use crate::drivers::{AgentDriver, DriverContext, DriverEvent, EVENT_CHANNEL_CAPACITY, ModelInfo};
+use crate::drivers::{AgentDriver, DriverContext, DriverEvent, EVENT_CHANNEL_CAPACITY, ModelList};
 use crate::model::{MemberId, ProviderId};
 
 /// How long the manager keeps the model list of a provider. `refresh: true`
@@ -49,7 +53,7 @@ pub const MODEL_TASK_FAILED_TEXT: &str =
     "the model list stopped by an internal error; try one more time";
 
 /// The reply of one `ListModels`.
-pub(crate) type ModelsReply = oneshot::Sender<Result<Vec<ModelInfo>, SupervisorError>>;
+pub(crate) type ModelsReply = oneshot::Sender<Result<ModelList, SupervisorError>>;
 
 /// The future of one model task. The manager runs it in its `JoinSet`, with
 /// a core token, and gives its result to [`ModelLists::on_task_end`].
@@ -59,7 +63,7 @@ pub(crate) type ModelTask = Pin<Box<dyn Future<Output = ModelsDone> + Send>>;
 #[derive(Debug)]
 pub(crate) struct ModelsDone {
     pub(crate) provider: ProviderId,
-    pub(crate) result: Result<Vec<ModelInfo>, SupervisorError>,
+    pub(crate) result: Result<ModelList, SupervisorError>,
     /// The time of the supervisor clock when the task ended.
     pub(crate) read_at: Duration,
 }
@@ -68,7 +72,7 @@ pub(crate) struct ModelsDone {
 #[derive(Debug)]
 struct Cached {
     read_at: Duration,
-    models: Vec<ModelInfo>,
+    models: ModelList,
 }
 
 /// The model lists of the manager: the cache, the replies that wait for a
@@ -173,7 +177,7 @@ async fn read_models(
     ctx: &ActorContext,
     provider: &ProviderId,
     deadline: Duration,
-) -> Result<Vec<ModelInfo>, SupervisorError> {
+) -> Result<ModelList, SupervisorError> {
     let timeout = || {
         SupervisorError::Provider(format!(
             "the CLI of {provider} did not give its models in {} s",
@@ -201,10 +205,13 @@ async fn read_models(
         let context = DriverContext {
             member: models_member(provider),
             executable: ready.executable,
-            env: ctx.providers.env(),
+            // M4: the environment and the route of `ReadyProvider`
+            // (`docs/design-m4.md`, section 6.3).
+            env: ready.env,
             spawner: Arc::clone(&ctx.spawner),
             scratch_dir,
             events: sender,
+            route: ready.route,
         };
         ready
             .factory
@@ -438,7 +445,7 @@ mod tests {
         fn capabilities(&self) -> Capabilities {
             Capabilities::default()
         }
-        async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+        async fn list_models(&mut self) -> DriverResult<ModelList> {
             if self.fail {
                 return Err(DriverError::Protocol("model/list failed: no models".into()));
             }
@@ -492,7 +499,7 @@ mod tests {
         }
     }
 
-    type Answer = oneshot::Receiver<Result<Vec<ModelInfo>, SupervisorError>>;
+    type Answer = oneshot::Receiver<Result<ModelList, SupervisorError>>;
 
     fn request(
         lists: &mut ModelLists,
@@ -505,8 +512,13 @@ mod tests {
         (task, answer)
     }
 
-    fn model_ids(answer: Result<Vec<ModelInfo>, SupervisorError>) -> Vec<String> {
-        answer.unwrap().into_iter().map(|model| model.id).collect()
+    fn model_ids(answer: Result<ModelList, SupervisorError>) -> Vec<String> {
+        answer
+            .unwrap()
+            .models
+            .into_iter()
+            .map(|model| model.id)
+            .collect()
     }
 
     /// The count of drivers that the model tasks of `fake` made.
@@ -736,7 +748,10 @@ mod tests {
         // A task end with no reply that waits changes nothing but the cache.
         lists.on_task_end(ModelsDone {
             provider: provider.clone(),
-            result: Ok(Vec::new()),
+            result: Ok(ModelList {
+                models: Vec::new(),
+                from_fallback: false,
+            }),
             read_at: Duration::ZERO,
         });
         assert!(lists.cache.contains_key(&provider));
@@ -771,5 +786,55 @@ mod tests {
         let stat = String::from_utf8_lossy(&output.stdout);
         // A zombie does not run.
         output.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    }
+
+    /// M4: an environment that differs from `ProviderService::env()`, for the
+    /// tests of `docs/design-m4.md`, section 6.3 ("The supervisor builds
+    /// each `DriverContext` from `ReadyProvider`").
+    fn marked_env() -> Arc<crate::cli_env::AgentEnv> {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("AICHATROOMS_TEST_MARK".into(), "ready".into());
+        Arc::new(crate::cli_env::AgentEnv::from_vars(vars))
+    }
+
+    /// M4 (`docs/design-m4.md`, section 6.3): the driver of a model task gets
+    /// the environment and the route of `ReadyProvider`, not
+    /// `ProviderService::env()`.
+    #[tokio::test]
+    async fn a_model_task_gives_the_driver_the_environment_and_route_of_ready_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _hub, _provider, fake) =
+            crate::supervisor::actor::tests::test_context(&dir).await;
+        let marked = marked_env();
+        ctx.providers
+            .override_ready_env(Arc::clone(&marked), crate::model::Route::ApiKey);
+        let done = model_task(ctx.clone(), ProviderId::from("fake")).await;
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        let creates = fake.creates(&models_member(&ProviderId::from("fake")));
+        assert_eq!(creates.len(), 1);
+        assert!(Arc::ptr_eq(&creates[0].env, &marked));
+        assert!(!Arc::ptr_eq(&creates[0].env, &ctx.providers.env()));
+        assert_eq!(creates[0].route, crate::model::Route::ApiKey);
+    }
+
+    /// M4 (`docs/design-m4.md`, section 5.4): the cache and the reply carry
+    /// the mark `from_fallback` of the driver.
+    #[tokio::test]
+    async fn the_cache_keeps_the_mark_of_the_fallback_list() {
+        let setup = setup().await;
+        let mut lists = ModelLists::default();
+        let provider = ProviderId::from(FAKE);
+        let list = ModelList {
+            models: Vec::new(),
+            from_fallback: true,
+        };
+        lists.on_task_end(ModelsDone {
+            provider: provider.clone(),
+            result: Ok(list.clone()),
+            read_at: setup.ctx.clock.now(),
+        });
+        let (task, mut answer) = request(&mut lists, &setup, FAKE, false);
+        assert!(task.is_none(), "the list comes from the cache");
+        assert_eq!(answer.try_recv().unwrap(), Ok(list));
     }
 }

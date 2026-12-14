@@ -109,7 +109,9 @@ function Harness(props: HarnessProps) {
       providers={options.providers ?? [LISTS, NO_LIST]}
       repo={GIT}
       roomHasModerator={options.roomHasModerator ?? false}
-      listModels={options.listModels ?? (() => Promise.resolve([]))}
+      listModels={
+        options.listModels ?? (() => Promise.resolve({ models: [], fromFallback: false }))
+      }
       mode={options.mode}
       defaults={options.defaults}
       showErrors={options.showErrors}
@@ -294,6 +296,7 @@ describe("the defaults of a new agent", () => {
       moderatorPolicy: "manual",
       compactThreshold: 60,
       worktree: true,
+      roles: {},
     };
     expect(emptyAgent("a", defaults, true)).toMatchObject({
       permissionPreset: "ask",
@@ -519,7 +522,10 @@ describe("review round 1 of PR #302", () => {
       value,
       memberId: "m-1",
       listModels: () =>
-        Promise.resolve([{ id: "m-x", displayName: "X", isDefault: true, effortLevels: ["low"] }]),
+        Promise.resolve({
+          models: [{ id: "m-x", displayName: "X", isDefault: true, effortLevels: ["low"] }],
+          fromFallback: false,
+        }),
     });
     await settle();
     expect(onChange).not.toHaveBeenCalled();

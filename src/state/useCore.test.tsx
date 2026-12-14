@@ -496,7 +496,7 @@ describe("actions", () => {
   test("postMessage posts to the active room and rejects with the CoreError", async () => {
     const core = new FakeCore();
     const hook = await startWithRoom(core);
-    const draft = { to: ["impl"], body: "Go", kind: null, replyTo: null };
+    const draft = { to: ["impl"], body: "Go", kind: null, replyTo: null, urgent: false };
 
     const sent = hook.result.current.actions.postMessage(draft);
     expect(core.calls("postMessage")).toEqual([[ROOM_ID, draft]]);
@@ -512,7 +512,13 @@ describe("actions", () => {
     const core = new FakeCore();
     const hook = renderCore(core);
     await expect(
-      hook.result.current.actions.postMessage({ to: [], body: "x", kind: null, replyTo: null }),
+      hook.result.current.actions.postMessage({
+        to: [],
+        body: "x",
+        kind: null,
+        replyTo: null,
+        urgent: false,
+      }),
     ).rejects.toMatchObject({ kind: "invalid" });
     expect(core.log).not.toContain("postMessage");
   });

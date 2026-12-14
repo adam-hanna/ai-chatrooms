@@ -31,6 +31,7 @@ const ALL_ON: CapabilityView = {
   permissionRequests: true,
   listSessions: true,
   interrupt: true,
+  steer: false,
 };
 
 function renderPanel(change: Partial<PanelProps> = {}) {

@@ -1683,6 +1683,7 @@ mod tests {
             body: body.to_owned(),
             kind: None,
             reply_to: None,
+            urgent: false,
         }
     }
 

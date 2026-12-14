@@ -39,7 +39,17 @@ async fn claude_1_start_on_an_empty_directory() {
     if !live("claude_1_start_on_an_empty_directory") {
         return;
     }
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = rig
         .service
         .env()
@@ -138,7 +148,17 @@ async fn claude_2_one_turn_sends_to_the_bus() {
         return;
     }
     const BODY: &str = "live-send-claude-2";
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     let (model, effort) = model(&rig, &rig.member(AGENT)).await;
     let member = rig.member(AGENT);
     let cfg = rig.config(&member, model, effort, INSTRUCTIONS);
@@ -194,7 +214,17 @@ async fn claude_3_mcp_isolation() {
     if !live("claude_3_mcp_isolation") {
         return;
     }
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     std::fs::write(
         rig.work.path().join(".mcp.json"),
         r#"{"mcpServers":{"stray":{"command":"/usr/bin/true","args":[]}}}"#,
@@ -235,7 +265,17 @@ async fn claude_4_kill_in_a_turn_then_resume() {
         return;
     }
     const WORD: &str = "heron-58";
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     let (model, effort) = model(&rig, &rig.member(AGENT)).await;
     let member = rig.member(AGENT);
     let cfg = rig.config(&member, model.clone(), effort, INSTRUCTIONS);
@@ -315,7 +355,17 @@ async fn claude_5_a_stray_api_key_is_removed() {
     let stray = [("ANTHROPIC_API_KEY", FAKE_KEY)];
     assert!(probe_env(&stray).contains_key(std::ffi::OsStr::new("ANTHROPIC_API_KEY")));
     // `Rig::new` asserts that the agent environment has no route variable.
-    let rig = Rig::new(new_factory(), &[AGENT], &stray).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &stray,
+    )
+    .await;
     assert!(
         rig.service
             .env()
@@ -344,7 +394,17 @@ async fn claude_6_recordings() {
         return;
     }
     const BODY: &str = "live-after-idle-claude";
-    let rig = Rig::new(new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     let (model, effort) = model(&rig, &rig.member(AGENT)).await;
     let member = rig.member(AGENT);
     let (script, record) = recorder(rig.data.path(), &rig.executable);

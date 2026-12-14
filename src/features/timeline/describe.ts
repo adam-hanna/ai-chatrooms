@@ -315,6 +315,11 @@ export function eventParts(
         ...listParts(members, kind.members),
         ". Use Edit to change it.",
       ];
+    // M4 (docs/design-m4.md, section 6.3).
+    case "route_changed":
+      return kind.route === "api_key"
+        ? [actorPart(members, kind.member, true), " now uses your API key."]
+        : [actorPart(members, kind.member, true), " uses your subscription again."];
     default:
       return unknownValue(kind, ["Room event."]);
   }

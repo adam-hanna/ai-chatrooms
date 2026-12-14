@@ -3,6 +3,7 @@ import { useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { CatchUp } from "../../bindings/CatchUp";
 import type { ModelOption } from "../../bindings/ModelOption";
+import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
@@ -37,6 +38,11 @@ const MODELS: ModelOption[] = [
   { id: "two", displayName: "Two levels", isDefault: false, effortLevels: ["low", "high"] },
   { id: "flat", displayName: "Flat", isDefault: false, effortLevels: [] },
 ];
+
+/** The answer of `list_models` (M4: `ModelOptions`) with these models. */
+function modelOptions(models: ModelOption[]): ModelOptions {
+  return { models, fromFallback: false };
+}
 
 const GIT: RepoInfo = {
   path: "/repo",
@@ -115,7 +121,7 @@ function Harness(props: HarnessProps) {
 function renderForm(options: Options = {}) {
   const onChange = vi.fn<(value: NewAgent) => void>();
   const onCatchUp = vi.fn<(value: CatchUp) => void>();
-  const listModels = vi.fn(options.listModels ?? (() => Promise.resolve(MODELS)));
+  const listModels = vi.fn(options.listModels ?? (() => Promise.resolve(modelOptions(MODELS))));
   const view = render(
     <Harness
       options={options}
@@ -197,7 +203,7 @@ describe("the provider", () => {
   });
 
   test("an unusable provider of a template shows why", async () => {
-    const listModels = vi.fn(() => Promise.resolve(MODELS));
+    const listModels = vi.fn(() => Promise.resolve(modelOptions(MODELS)));
     renderForm({ value: agent({ provider: "login" }), listModels, showErrors: true });
     await settle();
     expect(screen.getByText("Login CLI is not usable.")).toBeTruthy();
@@ -278,16 +284,16 @@ describe("the model and the effort", () => {
   });
 
   test("an answer for a provider that is no longer chosen is dropped", async () => {
-    const first = deferred<ModelOption[]>();
+    const first = deferred<ModelOptions>();
     const B = provider("b", { displayName: "Beta CLI" });
     const listModels = vi.fn((id: string) =>
-      id === "a" ? first.promise : Promise.resolve([MODELS[1] as ModelOption]),
+      id === "a" ? first.promise : Promise.resolve(modelOptions([MODELS[1] as ModelOption])),
     );
     renderForm({ providers: [READY, B], listModels });
     await settle();
     fireEvent.change(select("Provider"), { target: { value: "b" } });
     await settle();
-    await settle(() => first.resolve(MODELS));
+    await settle(() => first.resolve(modelOptions(MODELS)));
     const options = within(select("Model")).getAllByRole("option");
     expect(options.map((option) => option.textContent)).toEqual([
       "Default of the CLI",

@@ -8,4 +8,8 @@ export type CapabilityView = { compact: boolean,
 /**
  * `false`: compact accepts no keep text.
  */
-compactKeep: boolean, setModelLive: boolean, contextUsage: boolean, permissionRequests: boolean, listSessions: boolean, interrupt: boolean, };
+compactKeep: boolean, setModelLive: boolean, contextUsage: boolean, permissionRequests: boolean, listSessions: boolean, interrupt: boolean, 
+/**
+ * M4: `steer` reaches a running turn (`docs/design-m4.md`, section 7.2).
+ */
+steer: boolean, };

@@ -4,4 +4,4 @@
  * The credential state of a provider (PRD 5 (e)). The UI shows it, so it
  * lives here and `drivers` re-exports it.
  */
-export type CredentialState = "subscription" | "login_needed" | "api_key" | "no_credential" | "unknown";
+export type CredentialState = "subscription" | "login_needed" | "api_key" | "no_credential" | "other_credential" | "unknown";

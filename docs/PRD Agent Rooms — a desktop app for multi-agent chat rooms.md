@@ -15,7 +15,7 @@ AI Chatrooms is a desktop app where one person creates chat rooms, puts several 
 - Context is managed per agent: a context meter, manual and automatic compaction, and restart with a handoff note.
 - The human is a full member: reads everything, posts, answers permission requests, pauses a room.
 - Nothing is lost. Every message is saved before delivery, and a crash or restart resumes each room where it stopped.
-- Every provider runs on the user's subscription login: a Claude subscription for Claude Code and a ChatGPT plan for Codex. The app never requires an API key. The subscription login is the route that must work. An API key is the fallback: the app uses it only when the provider has no subscription login.
+- Every provider runs on the user's subscription login: a Claude subscription for Claude Code and a ChatGPT plan for Codex. The app never requires an API key. The subscription login is the route that must work. An API key is the fallback: the app uses it only when the user turned on "Use my API key" for that provider, and only when the provider has no subscription login (section 5 (e); `docs/design-m4.md`, section 6.3, decision 1).
 
 ### Non-goals for v1
 
@@ -35,7 +35,7 @@ Moving everything into the app changes the core design: the app drives each agen
 | --- | --- | --- | --- |
 | D1 | How agents are driven | Headless structured protocols over stdio. No terminal, no PTY. | The app owns the turn loop, so push delivery, idle detection, compaction and permission prompts are all direct calls. |
 | D2 | Which protocols | Native drivers for Claude Code and Codex. No other provider is in the scope. The generic ACP driver for Gemini CLI and other ACP agents is deferred (section 5, "Deferred: Gemini CLI and ACP"). | Compaction, resume and effort must be first-class for Claude and Codex. The owner decided on 2026-12-03 to consider only these two providers for now. |
-| D3 | Credentials | The app stores none. Each CLI uses the subscription login it already has. This is the route that must work for every provider. The app removes API-key environment variables from agent processes by default. A provider with no subscription login runs on an API key if one is present. A provider with neither is an error. The app checks which route a session uses and shows it. The app does not need the plan of the subscription and does not store it. Section 5, "Agent process environment". | Keeps subscriptions usable and keeps secrets out of the app. Claude Code, and `codex exec`, use a key in place of the login when one is set (`docs/drivers.md`, #32), so a key left in the environment would bill the user without notice. |
+| D3 | Credentials | The app stores none. Each CLI uses the subscription login it already has. This is the route that must work for every provider. The app removes API-key environment variables from agent processes by default. A provider with no subscription login runs on an API key only when the user turned on the API-key setting of that provider (an opt-in, off by default; `docs/design-m4.md`, decision 1). A provider with neither is an error. The app checks which route a session uses and shows it. The app does not need the plan of the subscription and does not store it. Section 5, "Agent process environment". | Keeps subscriptions usable and keeps secrets out of the app. Claude Code, and `codex exec`, use a key in place of the login when one is set (`docs/drivers.md`, #32), so a key left in the environment would bill the user without notice. |
 | D4 | Platform | macOS first. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1. | The owner develops on macOS. Section 5 keeps the Windows and WSL design notes. |
 | D5 | Stack | Tauri 2. Rust core on tokio. SQLite. React and TypeScript frontend. | As requested. One process, one installer. |
 | D6 | Moderator | An ordinary agent member with the moderator role and extra bus tools. | Provider, model and effort come for free from the member config. |
@@ -55,8 +55,10 @@ Moving everything into the app changes the core design: the app drives each agen
 - [x] The product name is resolved (issue #24): AI Chatrooms (D12).
 - [x] The driver process model is resolved (issue #19): D11.
 - [x] The M3 decisions are resolved. The owner accepted the 13 decisions of `docs/design-m3.md`, section 17, on 2026-12-10 (PR #269). Issue #272 put the PRD changes of its section 16 into this document. Each changed passage names its design section.
+- [x] The M4 decisions 0 to 10 are resolved. The owner answered them on 2026-12-13 and 2026-12-14 (`docs/design-m4.md`, section 18). Issue #316 put the PRD changes of its section 17 into this document. Each changed passage names its design section.
+- [ ] Update notices (`docs/design-m4.md`, section 11.4, decision 11): in v1 or after v1? The working rule until the owner answers: after v1, with no update notice and no updater in v1. No M4 issue depends on it.
 
-No question is open on 2026-12-03. Each M0 spike is complete, and section 5 holds the results of process cleanup (#18) and of the Finder-launched app (#33). One owner step stays open on #33: a run of the spike bundle that starts with a double-click in Finder.
+Each M0 spike is complete, and section 5 holds the results of process cleanup (#18) and of the Finder-launched app (#33). One owner step stays open on #33: a run of the spike bundle that starts with a double-click in Finder. M4 gets this evidence in steps F0, F1, L3 and L4 (`docs/design-m4.md`, section 11.2), and issue #332 (M4 6.1) records the result here. A Developer ID signature is after v1 (decision 2), so it stays not tested in v1.
 
 ## 3. Concepts
 
@@ -130,7 +132,14 @@ Model and effort are editable at adoption. Both CLIs accept a new model and a ne
 - The user can stop any agent's running turn. A stop also cancels each urgent message that the agent has not started (#5). On Codex, a shell command that the agent started can stay alive after the stop (#10, #18).
 - What a stop does (`docs/design-m3.md`, section 10.2, decision 13). The deliveries of the stopped turn go to `done`: the agent got them, and the human stopped the work on purpose. When a permission request of the turn waits, the supervisor first answers each open request with the deny-and-stop answer of the CLI (Claude Code `interrupt: true`, Codex `cancel`), then sends the interrupt.
 - Milestones (decision 1 of `docs/design-m3.md`). Stop turn comes in M3. Urgent messages (steer) come in M4.
-- The user can mark a message urgent so it is injected into a running turn where the driver supports steering. Both drivers support it. An urgent message does not stop the work in progress: the agent gets it when the tool call or the model request in progress ends (#5, #10). The longest wait is the run time of that tool. To change the work of an agent at once, the user stops the turn and then posts.
+- The user can mark a message urgent so it is injected into a running turn where the driver supports steering. Both drivers support it, in a turn that the app started. A Codex compaction turn does not accept a steer (section 6.1). An urgent message does not stop the work in progress: the agent gets it when the tool call or the model request in progress ends (#5, #10). The longest wait is the run time of that tool. To change the work of an agent at once, the user stops the turn and then posts.
+- The rules of an urgent message (`docs/design-m4.md`, sections 7.1 and 7.8, decision 8):
+  - The Urgent toggle is enabled only when the message names at least one recipient, the kind is not `fyi`, and the room is running. The hub refuses an urgent message with no recipient, of the kind `fyi`, or in a room that is not running. Thus an urgent message never needs routing.
+  - An urgent message to an idle agent is a normal delivery: the next turn starts with it.
+  - An urgent message to an agent in a turn that its CLI started by itself (#195), or in a compaction, handoff or apply step, is not steered. The next turn of the agent starts with it.
+  - While a permission request of the agent waits, the message waits for the answer. Then it is steered into the turn if the turn still runs, or the next turn starts with it (`docs/design-m4.md`, sections 7.6, row 4, and 7.8).
+  - An urgent message to `@all` goes to each agent of the room. Each agent gets it by the rules above.
+  - On Claude Code, a steered message that the CLI holds as the next turn (section 6.1) runs as one turn, also when the room was paused or a turn limit or a rate limit was reached meanwhile (`docs/design-m4.md`, section 7.6, rows 15 to 20; the owner may change this rule). When the CLI does not start the held message in time, the supervisor stops it and the message goes back to `pending` (rows 21 and 22). Stop turn and the removal of the agent stop it. When the API-key route of the agent ends at that moment (section 5 (e)), the held message goes back to `pending` and never runs on the key.
 
 ### F5. Compact or restart an agent
 
@@ -146,7 +155,7 @@ Model and effort are editable at adoption. Both CLIs accept a new model and a ne
 
 What the spikes add (#7, #12):
 
-- **Always allow.** The app keeps the rule, in the `approvals` table. Neither CLI keeps such a rule longer than its process. When a later request of the same agent matches a rule, the supervisor answers Allow itself and the tray does not show the request. A request matches a rule when its match key is equal to the key of the rule (decision 5 of `docs/design-m3.md`, sections 5.1 to 5.3 and 7.2). The driver gives the key: the tool and the input, with the text that only explains the action left out. The agent writes that text again for each request: the `reason` of a Codex command request, and the `description` of a Claude Code tool input (for `Bash` also `timeout`). A wider match, for example a prefix rule for shell commands, needs its own design.
+- **Always allow.** The app keeps the rule, in the `approvals` table. Neither CLI keeps such a rule longer than its process. When a later request of the same agent matches a rule, the supervisor answers Allow itself and the tray does not show the request. A request matches a rule when its match key is equal to the key of the rule (decision 5 of `docs/design-m3.md`, sections 5.1 to 5.3 and 7.2). The driver gives the key: the tool and the input, with the text that only explains the action left out. The agent writes that text again for each request: the `reason` of a Codex command request, and the `description` of a Claude Code tool input (for `Bash` also `timeout`). A wider match, for example a prefix rule for shell commands, needs its own design. It is after v1 (`docs/design-m4.md`, section 1): a wider rule lets an agent run commands that the user did not see.
 - **Deny with a reason.** The reason reaches the agent on both CLIs, and the turn continues. On Codex the driver sends the reason as a steered message after the deny (tested one time).
 - **Allow once on Codex.** An accepted command runs with no sandbox, so it can write outside the working directory. The tray says this on each Codex command request.
 - **A request can close with no answer.** When the turn stops or the tool call of the request ends, the driver reports it and the tray removes the request.
@@ -187,7 +196,7 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 - On startup the core resets every delivery left in `in_turn` to `pending` and resumes sessions for rooms that were running.
 - The UI can be closed and reopened without affecting agents. Agents stop only when the core exits.
 - Child processes are killed when the core exits. Orphans must not survive a crash of the core. Each child process starts and stops through one module of the core. See "Process cleanup" below.
-- The core removes the route variables from the environment of every agent process. These are the API-key and token variables, and the variables that select another provider or endpoint. The tested list for Claude Code and Codex is in `docs/drivers.md`, "Variables to remove". The only exception is a provider that has no subscription login and has an API key: the core keeps the key variables of that provider. See "Agent process environment" below.
+- The core removes the route variables from the environment of every agent process. These are the API-key and token variables, and the variables that select another provider or endpoint. The tested list for Claude Code and Codex is in `docs/drivers.md`, "Variables to remove". The only exception is a provider that has no subscription login, has an API key, and has the API-key opt-in of the user on: the core keeps the key variables of that provider, only in the processes of that provider. See "Agent process environment" below (`docs/design-m4.md`, section 6.3).
 
 ### Launch environments
 
@@ -252,17 +261,24 @@ Every agent must run on the user's subscription login (D3). The environment that
   - A start of the app with `open` from a terminal, or from a development server, passes the environment of that shell to the app. It is not a valid test of this rule. Use Finder, `env -i /usr/bin/open -n <bundle>`, or a launchd job (#33).
 - **(b) CLI discovery.** The core looks for each CLI in this order: the explicit setting (an environment variable for one run, then the stored setting), then the `PATH` of the probe, then the fallback list `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. A configured path that does not exist is an error. It is not a fall-through to the next step. A directory and a file that is not executable are not hits. The core starts each CLI by its full path and sets the working directory of each agent process: the app itself runs in `/` (#33). With the `PATH` of a GUI app, only the fallback list finds the two CLIs.
 - **(c) Key stripping.** The core removes the route variables in "Rules the implementation must keep" from each agent process. It does this after the probe: an rc file can export a key, so removal before the probe is not sufficient (#33). Spike #32 tested the variables for Claude Code and Codex. Claude Code uses `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` in place of the login. `codex exec` uses `CODEX_API_KEY` in place of the login. `codex app-server` ignores the Codex key variables. Key stripping does not prove the route, because a settings file can also change it. That is the reason for (d).
+  - The API-key route of v1 (`docs/design-m4.md`, section 6.3, decision 1). Claude Code: only `ANTHROPIC_API_KEY`. `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` are not supported in v1: with either one, signal 2 of each turn is `apiKeySource: "none"`, the same value as "no credential", so no turn check can prove the route. A key in a Claude settings file, an `apiKeyHelper`, a token and a cloud provider are a credential that the app does not use. Codex: only a key that `codex login --with-api-key` stored (`account.type: "apiKey"`), because `codex app-server` ignores the key variables.
 - **(d) Positive route check.** Each driver confirms that a session is on the subscription login, and the app shows the route. The driver does the check before the first turn. Spike #32 tested the signals for Claude Code and Codex (`docs/drivers.md`, "Subscription route details (#32)"):
   - Claude: the `account` object in the reply to the `initialize` control request. The session is on the subscription login when `subscriptionType` is present, `apiProvider` is `"firstParty"`, and `apiKeySource` and `tokenSource` are absent. `claude auth status --json` gives the login state with no session and no turn. `apiKeySource` in the init event is not a signal of a login: it is `"none"` also when there is no credential.
   - Codex: `account/read` on `codex app-server`. `account.type` is `"chatgpt"`, `"apiKey"`, or `account` is `null`. `codex login status` gives the same state. The stream of `codex exec` has no route signal.
   - The driver tests only that a plan field is present. It does not compare the value, and the app does not store it.
+  - On the API-key route the check is the same with other values (`docs/design-m4.md`, section 6.4). Claude: `apiProvider: "firstParty"` and `apiKeySource: "ANTHROPIC_API_KEY"`; each other key source, and a `tokenSource` with no `apiKeySource`, fails the start. Codex: `account.type: "apiKey"`. The Claude driver also checks each turn: `apiKeySource` in the `system/init` of the turn must match the route of the session (`"none"` on the subscription, `"ANTHROPIC_API_KEY"` on the key). A turn whose signal does not match fails.
 - **(e) Credential states.** The core finds the state of each provider with the no-turn check, with the route variables removed. The states are:
   - Subscription login present: the agent runs on it. The core removes the route variables.
   - Login needed: a login was present and is now expired or logged out, or a turn fails with a login error. The app tells the user to log in and gives the command. It does not start a turn. This is not the missing-key error. The CLIs do not tell "never logged in" apart from "logged out", so the app also uses this state when it cannot tell.
-  - No subscription login, API key present: the agent runs on the key. The core keeps the key variables of that provider. The app shows the route as API key. This is not an error.
+  - No subscription login, API key present, and the user turned on "Use my API key" for that provider: the agent runs on the key. The core keeps the key variables of that provider. The app shows the route as API key. This is not an error. With the opt-in off, the app does not use the key: the state is "Login needed" or "no subscription login", and the text names the login command and the setting.
+  - A credential that the app does not use (section 5 (c)): an error, also with the opt-in on. The app tells the user to log in with the subscription.
   - No subscription login and no API key: an error. The app shows it to the user and names the two ways to fix it.
   - A missing API key is an error only in the last state.
-- **(f) macOS Keychain.** A child process of a GUI-launched app can read the login that Claude Code keeps in the macOS Keychain, with no prompt (#33). Codex keeps its login in `~/.codex/auth.json`, and that also works. The login needs no special step and does not need the probe: it needs `HOME`, which launchd gives. Tested for a bundle with a linker signature and with an ad-hoc signature, started by LaunchServices (`open`) and by launchd. Not tested: a double-click in Finder (the owner does this run, issue #33), a Developer ID signature, a locked keychain, and a working directory in a protected folder such as Documents. Do not turn on the App Sandbox: it blocks the reads of the CLI directories and the start of the CLIs.
+  - The opt-in is a setting for each provider, off by default (section 11.8; `docs/design-m4.md`, section 6.3, decision 1). It replaces the earlier rule of 2026-12-03, by which the app used a key automatically (`docs/drivers.md`, "Credential states"). The reason: an automatic key moves agents to a paid route with no notice when the subscription login expires, which is the risk that D3 names.
+  - The end of the key route. When the user turns the opt-in off, or a "Check again" finds the subscription login again, each agent on the key stops its key process at the end of its current turn or step. No turn, compaction, handoff turn or apply step starts on the key after the settings command returned. When an agent does not confirm in time, the command says so: the agent still drops its key process when it reads the command, but the guarantee is not proven for it. The next turn resumes the session on the route that the check then gives.
+  - A notice. When an agent starts a session on the key, the timeline shows "<agent> now uses your API key", and a desktop notification says so (section 11.8). When it moves back, the timeline shows "<agent> uses your subscription again".
+  - The core reads the key one time, in the login-shell probe at start. A key that the user exports later needs a restart of the app. The app never stores, logs or shows the value.
+- **(f) macOS Keychain.** A child process of a GUI-launched app can read the login that Claude Code keeps in the macOS Keychain, with no prompt (#33). Codex keeps its login in `~/.codex/auth.json`, and that also works. The login needs no special step and does not need the probe: it needs `HOME`, which launchd gives. Tested for a bundle with a linker signature and with an ad-hoc signature, started by LaunchServices (`open`) and by launchd. Not tested: a double-click in Finder (the owner does this run, issue #33; M4 steps F0, F1, L3 and L4 of `docs/design-m4.md`, section 11.2), a locked keychain, and a working directory in a protected folder such as Documents (M4 step L4). A Developer ID signature stays not tested: it is after v1, and v1 has an ad-hoc signature (`docs/design-m4.md`, section 11.1, decision 2). Do not turn on the App Sandbox: it blocks the reads of the CLI directories and the start of the CLIs.
 
 ### Deferred: Gemini CLI and ACP
 
@@ -299,14 +315,17 @@ src-tauri/src/
   model/        shared types
   cli_env/      login-shell probe, CLI discovery, provider status
   process/      start and stop of child processes, watchdog, startup sweep
-  worktree.rs
+  worktree/     git worktrees of the agents
+  catalog/      reads the built-in providers.json (M4)
+  notify/       desktop notifications (M4)
+  export/       room export as Markdown or JSON (M4)
   commands.rs   Tauri commands
   events.rs     Tauri event payloads
   state.rs      startup, recovery, shutdown
 src/            React UI
 ```
 
-`docs/design.md` has the module map, the exact shared types and the actor layout for M1.
+`docs/design.md` has the module map, the exact shared types and the actor layout for M1. `docs/design-m4.md`, section 2, has the M4 modules. `catalog/`, `notify/` and `export/` know no provider by name, as `hub/` and `supervisor/` do not.
 
 ## 6. Agent drivers
 
@@ -320,7 +339,7 @@ The M0 spikes compared this trait with the two CLIs. The sketch below is the cor
 #[async_trait]
 pub trait AgentDriver: Send {
     fn capabilities(&self) -> Capabilities;
-    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>>;
+    async fn list_models(&mut self) -> DriverResult<ModelList>;
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId>;
     async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()>;
     async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>>;
@@ -354,6 +373,11 @@ pub struct Capabilities {
     pub permission_requests: bool,
 }
 
+pub struct ModelList {
+    pub models: Vec<ModelInfo>,
+    pub from_fallback: bool,           // true: the Claude fallback list of providers.json (section 6.3)
+}
+
 pub struct ModelInfo {
     pub id: String,                    // the value for LaunchConfig.model and set_model
     pub display_name: String,
@@ -384,6 +408,7 @@ pub enum DriverEvent {
     PermissionClosed { id: PermissionId },
     Usage { context_tokens: u64, context_window: Option<u64>, input: u64, output: u64 },
     TurnCompleted { turn_id: TurnId, stop: StopReason, inputs: Vec<InputId> },
+    InputsCancelled { inputs: Vec<InputId> },
     Compacted { cause: CompactionCause, before_tokens: Option<u64> },
     Error { message: String, kind: ErrorKind, recoverable: bool },
     Exited { code: Option<i32> },
@@ -412,7 +437,7 @@ Tested values of `Capabilities` for the process models of decision D11 (`docs/dr
 
 What the spikes changed, and the rules that each driver and the supervisor must keep:
 
-- **`list_models` is new (proposed).** Section 6.3 needs the model list and the effort levels of each model at runtime. The Claude driver reads `models[]` in the reply to the `initialize` control request (#5). The Codex driver calls `model/list` (#10). Neither spends a turn. `Capabilities.effort_levels` gives only the levels that the driver can map. The levels of one model come from `ModelInfo.effort_levels`.
+- **`list_models` is new (proposed).** Section 6.3 needs the model list and the effort levels of each model at runtime. The Claude driver reads `models[]` in the reply to the `initialize` control request (#5). The Codex driver calls `model/list` (#10). Neither spends a turn. `Capabilities.effort_levels` gives only the levels that the driver can map. The levels of one model come from `ModelInfo.effort_levels`. M4 wraps the list in `ModelList`, so that the UI can say when the models come from the fallback list of section 6.3 (`docs/design-m4.md`, section 5.4).
 - **`start` makes the session usable, and does three checks before it sends `SessionReady`.** It does the positive route check of section 5 (d). It checks that the bus MCP server is connected, and it fails if not: a CLI with no bus connection still runs (#4, #9). On Codex it checks that only the bus MCP server started (#9). `SessionReady.route` is new (proposed): it gives the route to the UI (section 11.8).
 - **A session is durable only after its first turn starts.** Claude Code creates the transcript file in the first turn (#3). Codex creates the rollout file in the first turn, and `thread/resume` of a thread with no turn fails (#8). The supervisor must not record a session as resumable before the first `TurnStarted`.
 - **The Claude session ID is made by the driver** and passed with `--session-id`. An ID is spent when the CLI creates the transcript file. After a failed start, the driver tries `--resume <id>` first. If the CLI reports `No conversation found with session ID`, the driver starts again with `--session-id <id>` (#3). The Codex thread ID is made by the server (#8).
@@ -420,8 +445,16 @@ What the spikes changed, and the rules that each driver and the supervisor must 
 - **A turn that the CLI starts by itself is a turn of the member (#195).** Claude Code 2.1.335 starts a turn with no user message when a background task of the agent ends: `system/task_notification`, then `system/init` ... `result`. The driver reports it with `TurnStarted`, its events, and a `TurnCompleted` with no inputs. A `prompt` while it runs returns `TurnRunning`. The supervisor treats the member as busy until the end of that turn (section 7.4).
 - **The turn ID of a Claude turn is made by the driver.** The Claude stream has no turn ID (#3). The Codex turn ID is `turn.id` (#8).
 - **`steer` does not stop work in progress.** On Claude Code the model gets the steered message at the next tool boundary of the running turn. If the turn has no later tool boundary, the CLI holds the message and runs it as a new turn directly after the running turn (#5). On Codex the model gets the message when the model request or the tool call in progress ends, in the same turn (#10). The driver always uses `turn/steer` on Codex, with `expectedTurnId`. To change the work of an agent at once, the supervisor calls `interrupt` and then `prompt`.
+- **The rules of `steer` (M4; `docs/design-m4.md`, section 7.2).**
+  - The supervisor calls `steer` only while a delivery turn of the member runs. It never steers into a turn that the CLI started by itself (#195), a compaction, handoff or apply step, a first turn, or a turn with an open permission request.
+  - A steered input **starts** when the CLI gives it to the model. Claude Code: the `command_lifecycle` line `started` of the input, or its `uuid` in `user_message_uuids` of a `result`. Codex: the `userMessage` item of the input in the turn.
+  - A Codex compaction turn refuses a steer with `activeTurnNotSteerable` (from the schema; not tested). The supervisor does not steer in a step, so this is a safety net.
+  - `steer` returns after the write, with no wait for a reply of the CLI. Each input that `steer` accepted ends exactly one time: in the `inputs` of a `TurnCompleted`, in an `InputsCancelled`, or with `Exited`.
+  - **`DriverError::NotSteerable` is new.** The driver knows before the write that no turn can take the steer: no running turn, a step of the driver, or a turn that is ending. Nothing reached the CLI, and it is not a failure of the member. The supervisor returns the input to `pending` with no attempt.
+  - **`DriverEvent::InputsCancelled` is new.** It lists steered inputs that the CLI dropped or refused before the model got them: the interrupt with `cancel_queued` on Claude Code, an error result of `turn/steer`, or a Codex steer with no `userMessage` item at the end of its turn. The supervisor returns them to `pending` with no attempt.
+  - The steer was tested on Claude Code 2.1.335 and codex-cli 0.158.0 (#5, #10). The live checks L1 and L2 of `docs/design-m4.md`, section 15.3, tested it on Claude Code 2.1.341 and codex-cli 0.177.4 on 14 December 2026 (issue #315, PR #336). `docs/drivers.md`, "M4 live checks (#315)", has the results.
 - **`TurnInput.id` and `TurnCompleted.inputs` are new (proposed).** A turn that takes a steered message gives one `TurnCompleted` for two inputs. A steered message that Claude Code holds gets a turn of its own. `inputs` tells the supervisor which inputs the completed turn answered, so that it can set the correct deliveries to `done` (section 7.4). The Claude driver puts the ID in `uuid` of the user message and reads `command_lifecycle` events or `user_message_uuids` of the `result` (#5). On Codex each accepted steer is in the active turn (#10).
-- **`interrupt` stops the running turn and cancels each steered input that has not started.** The Claude driver sends the `interrupt` control request with `cancel_queued: true`. Without that member, a steered message that waits starts a new turn after the stop (#5). The Codex driver sends `turn/interrupt` only after the notification `turn/started`: an earlier request fails with `no active turn to interrupt`, and the turn then runs to its end (#10). An interrupt with no running turn returns `Ok` and gives no `TurnCompleted` (#5). The supervisor returns each cancelled input to `pending`.
+- **`interrupt` stops the running turn and cancels each steered input that has not started.** The Claude driver sends the `interrupt` control request with `cancel_queued: true`. Without that member, a steered message that waits starts a new turn after the stop (#5). The Codex driver sends `turn/interrupt` only after the notification `turn/started`: an earlier request fails with `no active turn to interrupt`, and the turn then runs to its end (#10). An interrupt with no running turn returns `Ok` and gives no `TurnCompleted` (#5). The driver reports the cancelled inputs with `InputsCancelled` before the `TurnCompleted` of the stopped turn, and the supervisor returns each one to `pending`.
 - **An interrupt does not always stop the tool of the agent.** On Claude Code the Bash child was gone after the interrupt (#5). On Codex a shell command that the agent started stays alive after `turn/interrupt`, and its `item/completed` arrives after `turn/completed` (#10). Thus the supervisor must accept a `ToolResult` for a turn that is complete. The cleanup of that command belongs to "Process cleanup" in section 5 (#18).
 - **`StopReason` has three values: `Completed`, `Interrupted`, `Failed`.** The Codex driver maps `turn.status` of `turn/completed` directly (#8, #10). The Claude driver judges the `result` event in this order (#3, #5, #7):
   1. An event with `num_turns: 0` and a `local_command` key is the reply to a slash command. It is not a turn.
@@ -510,9 +543,11 @@ Do not launch Claude with `--bare`. Bare mode does not use the subscription logi
 - The UI offers only the levels of the chosen model, from `ModelInfo.effort_levels`. A model can have fewer levels, or no effort setting: one Claude model in the list of 2.1.335 has none (#5).
 - Real turns ran with `low`, `medium` and `high` on Claude Code, and with `low` and `max` on Codex. The other levels were set or listed, and no turn ran with them (#5, #10).
 - Model lists come from the provider at runtime, through `list_models`. Claude Code: `models[]` in the reply to the `initialize` control request, about 0.2 s and no turn (#5). Codex: `model/list`, which also gives the default model in `isDefault` (#10). The lists belong to the login of the user and they change. Model names never go in Rust source.
-- The Claude list is not a documented interface. The parser must fail closed, and an editable `providers.json` in the app data directory holds the fallback list for Claude Code. Codex needs no fallback list.
+- The Claude list is not a documented interface. The parser must fail closed, and `providers.json` holds the fallback list for Claude Code. The driver uses it only when the CLI gives no list that the parser can read, and the agent form then says that the models come from the app. Codex needs no fallback list.
 - An unknown effort value is not an error on Claude Code: the CLI prints a warning and uses its default (#5). An unknown model or effort on Codex fails the turn and stays on the thread (#10). Thus a driver sends only values from its model list.
-- `providers.json` also holds each provider's executable name and default arguments.
+- **`providers.json` is a built-in catalog of data** (`docs/design-m4.md`, sections 5.1 to 5.3, decision 4). The app compiles it in. It holds, for each provider, the display name, the executable name, the login command, the tested CLI versions, the Claude fallback model list, and the help texts that the UI shows. It holds no flag that a driver passes, no route variable and no argument: a user-editable argument list could add `--bare`, drop `--strict-mcp-config` or select plan mode, and each of these breaks a hard rule of sections 6.2 and 12. Flags and route variables stay in driver code. The app has no user-editable default arguments.
+- **The user file.** An optional `providers.json` in the app data directory may set only the Claude fallback model list. The app never writes or makes it. The app ignores the whole file when it has any other key, an unknown provider, another schema version or bad JSON, and the Providers settings group shows the reason. The core reads it one time at start.
+- **The executable.** The catalog holds the executable name that discovery looks for (section 5 (b)). The user chooses another CLI with the CLI path setting of section 5 (b) in Settings, Providers (section 11.8), not in `providers.json`.
 
 ### 6.4 Permission presets
 
@@ -588,7 +623,7 @@ Every message is stored once in its room's log and is visible to every member. R
 | `body` | markdown text | Capped at 32 KB. Larger content goes in a file and the message names the path. |
 | `reply_to` | seq, optional | The message this answers. |
 | `depth` | integer | 0 for human messages. A message sent during a turn gets the highest depth among that turn's input messages, plus one. A message from an agent in a turn with no input message gets the depth of the last turn of that agent that had input messages (its highest input depth, plus one), or 1 when the agent had no such turn, such as in its first turn. A turn that the CLI starts by itself is a turn with no input message, so a background task does not reset the depth. |
-| `urgent` | boolean | Human only. Requests steering into a running turn. |
+| `urgent` | boolean | Human only. Requests steering into a running turn. Needs at least one recipient, a kind that is not `fyi`, and a running room; the hub refuses each other case (section 4, F4; `docs/design-m4.md`, section 7.4). |
 
 ### 7.2 Routing rules
 
@@ -632,7 +667,9 @@ Rules that come from the spikes:
 - **The supervisor enforces one turn at a time.** It calls `prompt` only when the member is `idle`. Neither CLI refuses a second turn: Codex steers the active turn with it, and Claude Code puts it in a queue (#5, #10).
 - **A steered delivery is `in_turn`.** It becomes `done` when a `TurnCompleted` lists its input in `inputs` (section 6.1). This is normally the running turn. On Claude Code it can be a turn that the CLI starts directly after the running turn, when that turn had no later tool boundary (#5). The driver reports that turn with `TurnStarted` and `TurnCompleted`, and the member stays `running`.
 - **A turn that the CLI starts by itself also holds the member (#195).** The member is `running` until that turn ends, and a delivery that arrives meanwhile waits for it. The turn has no input: it delivers nothing, and its failure counts no attempt of any delivery.
-- **A stop returns steered deliveries that did not start to `pending`.** This does not count as an attempt.
+- **A stop returns steered deliveries that did not start to `pending`.** This does not count as an attempt. "Started" has the meaning of section 6.1: the CLI gave the input to the model (`docs/design-m4.md`, section 7.2). The driver reports the others with `InputsCancelled`. They start the next turn of the member as normal deliveries.
+- **A steer starts no turn** (`docs/design-m4.md`, section 7.4). The supervisor claims only the urgent deliveries of the member for a steer. The claim gives no roster, brief or `[you]` update: those come in the next delivery turn. A steer does not count against the turns per agent per hour or the room turn budget, and takes no turn slot (section 7.5). The supervisor finishes the inputs of a turn and the steered inputs that ended in it together, so the turn counts one time. On Claude Code a steered message that the CLI holds runs as a turn of its own (section 6.1). That turn counts as each turn counts.
+- **No steer in a step.** During a compaction, handoff or apply step, an urgent delivery stays `pending` and goes in the next turn (section 8.4).
 - **After a crash in a turn on Codex, the agent sees the messages of that turn two times.** The prompt of the killed turn stays in the thread, and the delivery is sent again (#8).
 
 The turn input uses this exact shape, so agents learn one format:
@@ -672,8 +709,10 @@ All limits are per room, editable in room settings, with these defaults.
 | Room turn budget | Off | When set and reached, the room pauses. |
 | Duplicate send | 60 seconds | The same body from the same sender to the same recipients is rejected with a tool error. |
 | Undecided routing | 5 minutes | The message is flagged for the human. |
-| Quiet room | All agents idle, nothing pending | The room shows Quiet and optionally raises a desktop notification. |
+| Quiet room | All agents idle, nothing pending | The room shows Quiet and optionally raises a desktop notification (off by default, section 11.8). |
 | Closing | Human confirms | The moderator's `close_room` posts a proposal. The room closes when the human accepts. |
+
+A steered urgent message starts no turn, so the turn limits do not apply to it (section 7.4). A steered message that Claude Code holds as its next turn counts as a turn. It runs also when the room was paused or a limit was reached meanwhile, and it takes no turn slot, so the concurrent turns of a room can be one higher for that turn (`docs/design-m4.md`, section 7.6, decision 8; the owner may change this rule).
 
 The protocol card tells agents not to send acknowledgements or thanks, to use `fyi` for status, and to end a turn without sending when no reply is needed. The guardrails exist for when they do not comply.
 
@@ -963,7 +1002,7 @@ CREATE TABLE turns (
 CREATE TABLE turn_events (              -- the agent's transcript
   turn_id      TEXT NOT NULL REFERENCES turns(id),
   idx          INTEGER NOT NULL,
-  type         TEXT NOT NULL,           -- text | tool_call | tool_result | error
+  type         TEXT NOT NULL,           -- text | tool_call | tool_result | error | permission (M3) | steered (M4)
   payload_json TEXT NOT NULL,
   PRIMARY KEY (turn_id, idx)
 );
@@ -1029,6 +1068,8 @@ Notes:
 - The supervisor claims deliveries with an input ID before the driver returns the turn ID, and one turn can answer two inputs (section 6.1). Thus a delivery in `in_turn` holds `input_id`, and `turn_id` is set when the turn completes.
 - The first migration of M1 creates the tables that M1 uses: `rooms`, `members`, `sessions`, `messages`, `deliveries`, `turns`, `turn_events` and `child_processes`. `routing_decisions`, `room_events` and `templates` come with M2, and `approvals` with M3 (`docs/design.md`, section 3).
 - A room template's `spec_json` and the New room form share one TypeScript and one Rust type.
+- M4 adds two type values and no migration (`docs/design-m4.md`, sections 3.3 and 4.1). `turn_events.type` `steered`: an urgent message that the supervisor steered into the running turn, with the payload `{ "inputId", "text" }` (section 11.5). `room_events.type` `route_changed`: a member started a session on another route than its last session (section 5 (e)). Both columns are `TEXT` with no `CHECK`.
+- M4 deletes the rows of a closed room on Delete room (section 12, "Data at rest").
 
 ## 11. UI
 
@@ -1045,13 +1086,13 @@ The main window has three columns: rooms on the left, the selected room's timeli
 - A routed message shows the decision beneath it, for example "lead routed this to reviewer: you own correctness".
 - A message waiting for routing shows Needs routing. In a room with no moderator the human can pick recipients there.
 - `fyi` messages are shown muted.
-- Room events appear inline: joined, left, compacted with before and after sizes, restarted, paused, guardrail hit. A depth-cap event carries the Continue button.
+- Room events appear inline: joined, left, compacted with before and after sizes, restarted, paused, guardrail hit, and (M4) a change of the route of an agent (section 5 (e)). A depth-cap event carries the Continue button.
 - Filters: by member and by kind.
 
 ### 11.3 Composer
 
 - `@` autocompletes member names and `@all`.
-- Kind selector, default `message`. Urgent toggle (M4: section 4, F4; decision 1 of `docs/design-m3.md`).
+- Kind selector, default `message`. Urgent toggle (M4: section 4, F4; decision 1 of `docs/design-m3.md`). It is enabled only when the message names a recipient, the kind is not `fyi`, and the room is running. Its help says: "An urgent message reaches a working agent when its current tool call or model request ends. To stop the work at once, use Stop turn." (`docs/design-m4.md`, section 7.1).
 - Enter sends. Shift+Enter adds a line.
 
 ### 11.4 Members panel
@@ -1060,13 +1101,14 @@ Each agent is a card showing name, role, provider, model, effort, state, context
 
 Card actions: Open transcript, Stop turn, Compact, Restart with handoff, Hold, Edit, Remove. Actions the driver does not support are hidden. Both v1 drivers support each action. The "what to keep" field of Compact shows a note when the driver has `compact_keep: false`: the agent gets the text with its next turn (section 8.4).
 
-Panel actions: Add agent, Pause or Resume room, Close room, Room settings, Save as template.
+Panel actions: Add agent, Pause or Resume room, Close room, Room settings, Save as template. M4 adds Export room (with the warning of section 11.8) and, for a closed room, Delete room (section 12; `docs/design-m4.md`, sections 8.2, 8.3 and 14.3).
 
 ### 11.5 Agent transcript drawer
 
 - Read-only live view of one agent's turns: the turn input collapsed, streamed text, tool calls with collapsed input and result, and token usage per turn.
 - A tool call can have no result, and on Codex a command that the sandbox blocked has no tool call at all (#12). The drawer does not wait for a result to close a turn.
 - Bus tool calls are visually distinct from the agent's other tools.
+- An urgent message that the supervisor steered into a turn is a row of that turn, labelled "Urgent message", shown like the folded input of the turn (`docs/design-m4.md`, section 7.7). A steered message that Claude Code ran as a turn of its own is the input of that turn.
 - A Message this agent button pre-fills the composer with its name.
 
 ### 11.6 Agent form
@@ -1086,7 +1128,7 @@ The same form is used in the New room wizard, Add agent and Edit. Add agent has 
 | Worktree | Toggle | Disabled when the room has no repo path. Off and locked for adopted sessions. |
 | Context policy | Select and percent | Compact, Restart or Manual, with the threshold. |
 
-Editing model or effort on a running agent applies at its next turn where the driver supports a live change. Otherwise the form says a restart with handoff is required and offers it. Both v1 drivers support the live change (#5, #10). A change of the permission preset also applies at the next turn (section 6.1). On Claude Code a change to or from Full auto restarts the process of the agent, and its context stays: the form says so (`docs/design-m3.md`, section 10.1). An edit of the role or of the prompt reaches a running session at its next delivery turn: the turn input carries the new role and prompt in a `[you]` block (`docs/design-m3.md`, sections 10.1 and 11.4, decision 6). The next process gets them in its card. A new role also reaches the other agents in their roster line. The context policy and the threshold apply at once. In the Edit dialog (a running or paused room), the moderator toggle is not editable in M3 (decision 6).
+Editing model or effort on a running agent applies at its next turn where the driver supports a live change. Otherwise the form says a restart with handoff is required and offers it. Both v1 drivers support the live change (#5, #10). A change of the permission preset also applies at the next turn (section 6.1). On Claude Code a change to or from Full auto restarts the process of the agent, and its context stays: the form says so (`docs/design-m3.md`, section 10.1). An edit of the role or of the prompt reaches a running session at its next delivery turn: the turn input carries the new role and prompt in a `[you]` block (`docs/design-m3.md`, sections 10.1 and 11.4, decision 6). The next process gets them in its card. A new role also reaches the other agents in their roster line. The context policy and the threshold apply at once. In the Edit dialog (a running or paused room), the moderator toggle is not editable in M3 (decision 6). This stays so in v1: a change of the moderator in a running room is after v1 (`docs/design-m4.md`, section 1). The user can close the room and make a new one.
 
 ### 11.7 Approvals tray
 
@@ -1099,17 +1141,29 @@ Editing model or effort on a running agent applies at its next turn where the dr
 
 ### 11.8 Settings
 
-The settings are one page with these groups. The design of this page needs its own issue: this section gives only its content. The group "Defaults for new agents" comes in M3 (#52), without the provider, model and effort for each role preset. The other groups come in M4 (decision 3 of `docs/design-m3.md`, section 12).
+The settings are one page with these groups. The design of this page needs its own issue: this section gives only its content. The group "Defaults for new agents" comes in M3 (#52), without the provider, model and effort for each role preset. The other groups come in M4 (decision 3 of `docs/design-m3.md`, section 12). `docs/design-m4.md`, section 9, has the M4 content of each group.
 
-- **Providers.** For each provider: detected path, version, login status and, beside it, the route in use (subscription or API key), with a Test button that runs a trivial headless prompt. The login status and the route come from the no-turn check of section 5 (d), so the page shows them with no prompt spent. For "Login needed", the page shows the login command of the provider.
+- **Providers** (`docs/design-m4.md`, sections 6.2 and 9). For each provider:
+  - The detected path, and how the app found it: "found on your PATH", "set in Settings", and the other steps of section 5 (b).
+  - The CLI path setting of section 5 (b): "Choose CLI…" opens a file panel of the core, and "Use automatic" removes the setting. The core checks that the chosen file is executable.
+  - The version, with a warning when the catalog does not list it as tested (section 14). The warning never blocks: the flag check of section 13 stays the gate.
+  - The login status and, beside it, the route in use (subscription or API key). For "Login needed", the page shows the login command of the provider.
+  - The toggle "Use my API key when there is no subscription login" (section 5 (e)), off by default, with a warning that turns on the key are paid by the key.
+  - The note of the catalog when the app ignored the user file of `providers.json` (section 6.3).
+
+  One "Check again" button runs the no-turn check of section 5 (d) again. It spends no turn, and the user can click it as often as needed: each run has the time limits of the checks, and a click while a check runs joins that check (`docs/design-m4.md`, decision 3). A Test button that runs a real turn is after v1.
 - **Defaults for new agents.** The agent form starts with these values, and the user can change each one for each agent.
   - Permission preset: Ask, Edit in worktree or Full auto. The start value of this setting is Edit in worktree (section 6.4). When the user sets Full auto as the default, the page shows the same warning as the badge of section 12.
   - Context policy and threshold: `compact`, `restart` or `manual`, and the percent (section 8.5). The start values are `compact` and 75% for a worker, and `restart` for the moderator.
-  - Provider, model and effort for each role preset (proposed). The model list comes from the provider (section 6.3).
+  - Provider, model and effort for each role preset (M4, `docs/design-m4.md`, section 9, decision 0). The model list comes from the provider (section 6.3). A new agent keeps the default model only when the model list still has it, and the effort only when the model has that level.
   - Worktree on or off, for a room with a repo path (proposed). The start value is on (D10).
-- **Defaults for new rooms (proposed).** The guardrail limits of section 7.5.
-- **Notifications.** Approval needed, room quiet, guardrail hit, agent error.
-- **Data.** Location of the database, and Export room as Markdown or JSON.
+- **Defaults for new rooms.** The guardrail limits of section 7.5, with the ranges of the room settings dialog. The New room wizard fills a new room from them. The owner chose the full M4 scope with this group (`docs/design-m4.md`, section 9, decision 0).
+- **Notifications** (`docs/design-m4.md`, section 10, decision 6). A toggle for each kind, and "Send a test notification":
+  - Approval needed (on), agent error (on), guardrail hit (on), an agent now uses your API key (on, section 5 (e)), room quiet (off).
+  - A notification holds only the room name, the agent name and the kind. It never holds a message body, a tool input, a path, model output or a token.
+  - The app sends no notification while its main window is in front: the badges of the UI show the same facts.
+  - At most one notification for each room and kind in 10 seconds. More events in that time make one notification with a count.
+- **Data** (`docs/design-m4.md`, sections 8 and 9). The location and size of the database, the log folder, and Export room as Markdown or JSON. Before the save panel opens, the export shows this warning: "The export holds the full transcripts of the agents: file contents, command output, paths and branch names. It can hold secrets, for example keys in a file that an agent read. Check it before you share it." Section 12, "Data at rest", gives the content of an export.
 
 A change of a default does not change an agent that exists.
 
@@ -1134,9 +1188,11 @@ The app runs code-writing agents with the user's own permissions, so the require
 - **The app does not change the files of the user.** A driver never calls the Codex methods `config/value/write` and `config/batchWrite`. The Claude driver never answers a permission request with a rule for `localSettings`, `userSettings` or `projectSettings`: the CLI writes such a rule to a settings file (#7, #9). The Codex driver never answers with `acceptWithExecpolicyAmendment`, which can write the configuration of the user (`docs/design-m3.md`, section 5.3).
 - **Codex project trust** (decision 11 of `docs/design-m3.md`, sections 5.3 and 17). The thread config sends `trusted` for the working directory of each Codex member, on each preset, also for an adopted session in a folder of the user. The rule that the app never causes a write to the settings of a CLI comes first (#194). The trust decides only which project layers load; the preset still limits what the agent can do. In a folder that the user marked untrusted, the project layers (`.codex/config.toml`, hooks, rules) thus load in the thread. The agent form says so for an adopted Codex session (section 4, F3).
 - **Claude settings files apply.** The allow rules of the Claude settings files of the user and of the repository apply to the agents on Ask and Edit in worktree (section 6.4, decision 10 of `docs/design-m3.md`).
-- **Credentials.** The app stores none and does not log the environment it passes to child processes.
-- **Data at rest.** Transcripts can contain source code and secrets. They stay in the local database. Delete room removes all its rows. Export is an explicit user action.
-- **Logs.** Rotating log files in the app data directory. Message bodies and tool inputs are logged only at debug level.
+- **Credentials.** The app stores none and does not log the environment it passes to child processes. On the API-key route (section 5 (e)), the key stays in the memory of the core. The app never stores, logs or shows it.
+- **Data at rest.** Transcripts can contain source code and secrets. They stay in the local database. Export is an explicit user action.
+  - **Delete room** (`docs/design-m4.md`, section 8.3, decision 7). Only a closed room can be deleted. The delete removes each row of the room: messages, deliveries, routing decisions, room events, turns, turn events, sessions, approvals (also the "Always allow" rules), members and the room, and the scratch folders of its members. A `child_processes` row of a member with no end time stays for the startup sweep (section 5, "Process cleanup"). The worktrees stay on disk, as for a removed agent (section 8.7). The confirmation lists them.
+  - **Export** (`docs/design-m4.md`, section 8.1, decision 5). The export holds the timeline (room, members, messages, routing decisions, room events) and the full transcripts of the agents: each turn, its input, and its text, tool calls with their input, tool results, errors, permission rows and steered messages. Never in an export: a member token or its hash, an environment value, a session ID, the input of an approval row, and each CLI output of "What a driver never logs" above. The export shows the warning of section 11.8: a transcript can hold secrets. The core writes the file with mode 0600. No command of the UI gives the core a path to write: the core opens the save panel itself.
+- **Logs** (`docs/design-m4.md`, section 12). Rotating log files in `<data dir>/logs/`: at most 10 MiB for each file and 5 files. The folder has mode 0700 and each file mode 0600. Message bodies and tool inputs are logged only at debug level. Thus at `RUST_LOG=debug` the file holds bodies and tool inputs, up to 50 MiB on disk.
 
 ## 13. Milestones
 
@@ -1145,11 +1201,11 @@ Build in this order. Each milestone ends in something the owner can run, and non
 | Milestone | Scope | Done when |
 | --- | --- | --- |
 | M0 Spikes | Throwaway Rust binaries, run on macOS only, that drive Claude Code and Codex headlessly. | For each CLI: start a session, run two turns, stream text, call a tool on a local MCP server, kill the process and resume by ID, compact, complete one permission round trip, and read context usage. Every *verify* in section 6.2 is replaced by a tested answer, and the Claude raw-protocol or sidecar choice is made. The process cleanup mechanism in section 5 is tested: no agent process survives a kill of its parent. Every spike runs on the subscription login with no API key in the environment, and records the evidence of the route used. |
-| M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. Process cleanup, the login-shell probe and CLI discovery. Interim rule (decided on 2026-12-03): M1 and M2 have no approvals tray, so each agent runs on Full auto, the UI shows the Full auto warning badge, and `members.permission_preset` holds `full_auto`. The rule stays until M3 adds the other presets and the tray (decided on 2026-12-09). M3 ends it. Agents of M1 and M2 rooms keep Full auto, and each room with such an agent gets one notice in the timeline (decision 8 of `docs/design-m3.md`, sections 3.4 and 4.1). Interim rule: an agent starts only on the subscription route. The API-key fallback of section 5 (e) comes with M4. No worktrees: each agent of a room works in the repo path of the room. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
+| M1 Core loop | Tauri shell, store, hub, supervisor, `FakeDriver`, `ClaudeDriver`, `CodexDriver`, bus tools `send`, `members`, `read_log`. One room. Timeline, composer, member cards with state. Addressed messages only. Process cleanup, the login-shell probe and CLI discovery. Interim rule (decided on 2026-12-03): M1 and M2 have no approvals tray, so each agent runs on Full auto, the UI shows the Full auto warning badge, and `members.permission_preset` holds `full_auto`. The rule stays until M3 adds the other presets and the tray (decided on 2026-12-09). M3 ends it. Agents of M1 and M2 rooms keep Full auto, and each room with such an agent gets one notice in the timeline (decision 8 of `docs/design-m3.md`, sections 3.4 and 4.1). Interim rule: an agent starts only on the subscription route. The API-key fallback of section 5 (e) comes with M4, as an opt-in (`docs/design-m4.md`, decision 1). No worktrees: each agent of a room works in the repo path of the room. | The human creates a room with one Claude and one Codex agent and posts a task. The agents complete three review and fix round trips with no further input. Killing the app mid-turn and relaunching resumes the room with no message lost. |
 | M2 Rooms | Several rooms in parallel. New room wizard and templates. Add and remove agents in a running room. Moderator role, routing tools and guardrails. Pause, close, reopen. Worktrees. | Two rooms with 5 and 3 agents run at once. An unaddressed message is routed by the moderator and the decision shows in the timeline. A pair of agents prompted to reply forever is stopped by the depth cap. An agent added mid-room gets its catch-up and answers when addressed. |
 | M3 Sessions and context | Adopt existing sessions. Permission presets and approvals tray. Context meter, manual and automatic compaction, card re-injection (in v1: the roster, brief and prompt updates come again after each compaction, section 8.4), restart with handoff. Editing model, effort, preset, context policy, role and prompt. Stop turn (section 4, F4). The settings group "Defaults for new agents" (section 11.8). Failure handling. The engineering design is `docs/design-m3.md` (sections 1 and 16, decisions 1, 3 and 6). | A Claude session and a Codex session begun in terminals are adopted and each correctly answers a question about its earlier work. After Compact, an agent's context is smaller and it still states its name, role and the room rules. An approval request blocks only its own agent. |
-| M4 Breadth | `providers.json`. Export, the other groups of the settings page, provider detection, notifications, installer. Urgent messages (steer) (section 4, F4; decision 1 of `docs/design-m3.md`). | (proposed) The installed app, started from Finder, shows the path, the version, the login status and the route of each CLI. A default that the user changes in the settings applies to the next new agent. A room exports as Markdown and as JSON. |
-| After v1 | External members (section 6.5). Gemini CLI and the ACP driver. Windows and WSL. | Not planned. Each one needs its own spikes first. |
+| M4 Breadth | The built-in provider catalog `providers.json` (section 6.3). Export with the full transcripts, and Delete room for a closed room (section 12). The other groups of the settings page (section 11.8). Provider detection and status, and the API-key route as an opt-in for each provider, off by default (section 5 (e)). Desktop notifications. The installer and the release build for macOS, with an ad-hoc signature. Rotating log files. Urgent messages (steer) (section 4, F4; decision 1 of `docs/design-m3.md`). The engineering design is `docs/design-m4.md` (sections 1 and 17, decisions 0 to 10). | (proposed) The installed app, started from Finder, shows the path, the version, the login status and the route of each CLI. A default that the user changes in the settings applies to the next new agent. A room exports as Markdown and as JSON. (Owner, `docs/design-m4.md`, decision 9) An urgent message works on both providers: it reaches the running turn of a Claude agent and of a Codex agent. An approval notification arrives while the app is in the back. |
+| After v1 | External members (section 6.5). Gemini CLI and the ACP driver. Windows and WSL. A Developer ID signature and notarization (`docs/design-m4.md`, decision 2). A change of the moderator in a running room, and an "Always allow" rule that is wider than one exact input (`docs/design-m4.md`, section 1). A Test button that runs a real turn (decision 3). | Not planned. Each one needs its own spikes or design first. |
 
 State of M0 on 2026-12-03: M0 is complete.
 
@@ -1170,7 +1226,7 @@ State of M0 on 2026-12-03: M0 is complete.
 
 ### Instructions to the implementing agent
 
-- Keep provider names out of `hub/` and `supervisor/`. Anything provider-specific belongs in `drivers/` or `providers.json`.
+- Keep provider names out of `hub/` and `supervisor/`, and also out of `catalog/`, `notify/` and `export/` (M4). Anything provider-specific belongs in `drivers/` or `providers.json`. `providers.json` holds data only: no flag and no route variable (section 6.3).
 - When a vendor protocol differs from section 6.2, follow the vendor's current documentation and record the difference in `docs/drivers.md`.
 - Stop and ask the owner about anything in the open questions of section 2 before building on an assumption.
 - A rule in this document that has the mark "(proposed)" is the recommendation of the M0 wrap-up, not an owner decision. Build it as written, and tell the owner before you change it.
@@ -1182,7 +1238,7 @@ The design depends on two vendor protocols that change often, so the largest ris
 
 | Risk | Why it matters | Mitigation |
 | --- | --- | --- |
-| Vendor protocols change | A CLI update can break a driver. | Record the CLI versions each driver was tested with. Check the installed version at provider detection and warn on an untested one. Keep all protocol code inside `drivers/`. |
+| Vendor protocols change | A CLI update can break a driver. | Record the CLI versions each driver was tested with, in `providers.json` (section 6.3). Check the installed version at provider detection and warn on an untested one (section 11.8). Keep all protocol code inside `drivers/`. |
 | Claude's raw stream protocol is not enough | Interrupt and steering may need the SDK's control channel. | Resolved in M0: the raw protocol did interrupt, steer, and model and effort change (#5, D11). No sidecar. The fallback is one process per turn, which loses steer and the live model change. |
 | The drivers use interfaces that the vendors do not document | The Claude control requests (`initialize`, `get_context_usage`, `get_settings`, `mcp_status`, `set_model`, `apply_flag_settings`), the fields of `system/compact_boundary` after `pre_tokens`, and the transcript file format are not documented interfaces. A CLI update can remove them. | Each parser fails closed: an unknown shape gives "unknown", not a wrong value. `providers.json` is the fallback for the Claude model list. The recorded fixtures of section 13 show a change at once. |
 | Codex MCP isolation is a deny list | Codex has no strict flag. The driver disables the servers that it finds. A server that the user adds between the read and the start can load. | The driver checks the started servers after each `thread/start` and `thread/resume`, and stops the thread if a server other than the bus started (#9). |
@@ -1193,9 +1249,9 @@ The design depends on two vendor protocols that change often, so the largest ris
 | Shared rate limits | Several agents on one subscription login drain one allowance. | The concurrent-turn limit in section 7.5 and the `held` state. Several processes can share one login (#32). The failure at the limit is not tested for either CLI. |
 | Context usage is not reported uniformly | The automatic threshold needs a number. | Both v1 drivers report usage and a window (#6, #11). Automatic compaction runs only where the driver reports both. Elsewhere the control is manual. |
 | The moderator routes badly | Work goes to the wrong agent or to too many. | Every decision is visible and the human can re-route. Rooms can run with no moderator. |
-| Terms of use | A vendor may restrict driving its CLI from another app on a subscription. Under the subscription requirement there is no API-key fallback, so a restriction blocks that provider. | The owner confirmed on 2026-12-03 that this use is acceptable (issue #21). Vendor terms can change: check them again before a public release. |
-| A turn is billed to an API key without the user knowing | Claude Code and `codex exec` use a key in place of the login when one is set. A key in the user's shell changes who pays. | Strip the key variables from agent processes, run a positive route check, and show the route in the UI. Section 5. |
-| The app cannot find the CLIs or the login when started from Finder | A GUI app does not have the user's `PATH` or shell variables. On macOS the login can be in the Keychain. | Resolved in M0 (#33): the login-shell probe and the fallback list find the CLIs, and a child of a GUI-launched app reads the Keychain login with no prompt. Not tested: a Developer ID build, a locked keychain, and a working directory in a protected folder. Test from a real app bundle, not with `open` from a terminal. Section 5. |
+| Terms of use | A vendor may restrict driving its CLI from another app on a subscription. Under the subscription requirement, the only other route is the API-key route of section 5 (e), which the user turns on and pays for, so a restriction blocks that provider for most users. | The owner confirmed on 2026-12-03 that this use is acceptable (issue #21). Vendor terms can change: check them again before a public release. |
+| A turn is billed to an API key without the user knowing | Claude Code and `codex exec` use a key in place of the login when one is set. A key in the user's shell changes who pays. | Strip the key variables from agent processes, run a positive route check, and show the route in the UI. Use a key only with the opt-in of the user for that provider, tell the user when an agent moves to the key, and end the key route at the end of the turn when the opt-in goes off (`docs/design-m4.md`, section 6.3, decision 1). Section 5. |
+| The app cannot find the CLIs or the login when started from Finder | A GUI app does not have the user's `PATH` or shell variables. On macOS the login can be in the Keychain. | Resolved in M0 (#33): the login-shell probe and the fallback list find the CLIs, and a child of a GUI-launched app reads the Keychain login with no prompt. Not tested: a locked keychain, and a working directory in a protected folder. Test from a real app bundle, not with `open` from a terminal: M4 steps F0, F1, L3 and L4 (`docs/design-m4.md`, section 11.2). A Developer ID build is after v1 and stays not tested (decision 2). Section 5. |
 | Orphaned processes | A crash could leave agents running and editing files. A kill of the process group of an agent does not reach its tool commands, which run in a new session. | Tested in M0 (#18): one stop procedure that reads the process tree first, a watchdog process for a crash of the core, and a startup sweep with an identity check of process ID and start time. Limits: a tool command that starts a daemon, and the tool commands of an agent that died by itself, are found only from the recorded descendants. Not tested with a tokio runtime, a Tauri core or more than one agent: M1 tests these. Section 5. |
 
 ## Sources

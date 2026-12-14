@@ -142,7 +142,15 @@ export function provider(id: string, change: Partial<ProviderStatus> = {}): Prov
       permissionRequests: false,
       listSessions: false,
       interrupt: false,
+      steer: false,
     },
+    // M4 (docs/design-m4.md, section 3.2).
+    source: null,
+    versionTested: null,
+    route: null,
+    apiKeyFallback: false,
+    texts: { presetHelp: {}, settingsNote: null, adoptNote: null, approvalNote: null },
+    catalogNote: null,
     ...change,
   };
 }

@@ -4,7 +4,7 @@ import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
 import type { DecisionDraft } from "../../bindings/DecisionDraft";
 import type { MessageDraft } from "../../bindings/MessageDraft";
-import type { ModelOption } from "../../bindings/ModelOption";
+import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
@@ -59,7 +59,7 @@ export type MembersRoomProps = {
   room: RoomSummary;
   /** `RoomView` reads it once with `inspect_repo`. `null` with no repository or before the answer. */
   repo: RepoInfo | null;
-  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
   onAddAgent: (member: NewMember) => Promise<void>;
   onRemove: (memberId: string) => Promise<void>;
@@ -119,7 +119,7 @@ export type RoomCalls = {
   deleteWorktree: (memberId: string, force: boolean) => Promise<void>;
   saveTemplate: (name: string, replace: boolean) => Promise<void>;
   inspectRepo: (path: string) => Promise<RepoInfo>;
-  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
   // M3 (docs/design-m3.md, sections 13.1 and 13.5).
   compactMember: (memberId: string, keep: string | null) => Promise<void>;

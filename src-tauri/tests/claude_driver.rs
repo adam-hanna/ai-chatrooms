@@ -152,8 +152,17 @@ impl Rig {
     }
 
     async fn driver(&self, scenario: &str) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
-        self.driver_with(new_factory(), scenario, EVENT_CHANNEL_CAPACITY)
-            .await
+        self.driver_with(
+            new_factory(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+            ),
+            scenario,
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await
     }
 
     async fn driver_with(
@@ -171,6 +180,7 @@ impl Rig {
                 spawner: Arc::clone(&self.manager) as _,
                 scratch_dir: self.scratch(),
                 events,
+                route: ai_chatrooms::model::Route::Subscription,
             })
             .await
             .unwrap();
@@ -654,12 +664,22 @@ fn the_recorded_help_text_declares_each_required_flag() {
 #[test]
 fn no_descriptor_lists_a_login_directory_as_a_route_variable() {
     let descriptors = [
-        ai_chatrooms::drivers::claude::factory::new_factory()
-            .descriptor()
-            .clone(),
-        ai_chatrooms::drivers::codex::factory::new_factory()
-            .descriptor()
-            .clone(),
+        ai_chatrooms::drivers::claude::factory::new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        )
+        .descriptor()
+        .clone(),
+        ai_chatrooms::drivers::codex::factory::new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        )
+        .descriptor()
+        .clone(),
     ];
     for descriptor in descriptors {
         for keep in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
@@ -691,7 +711,10 @@ fn no_descriptor_lists_a_login_directory_as_a_route_variable() {
 #[tokio::test]
 async fn credential_state_reads_the_json_of_auth_status() {
     let rig = Rig::new().await;
-    let factory = new_factory();
+    let factory = new_factory(
+        ai_chatrooms::catalog::builtin_entry(ai_chatrooms::drivers::claude::factory::PROVIDER_ID)
+            .unwrap(),
+    );
     let cases: &[(&str, &str, CredentialState)] = &[
         (
             r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"<plan>","email":"fake.user@example.com"}"#,
@@ -782,7 +805,7 @@ async fn start_sends_initialize_and_mcp_status_then_session_ready_one_time() {
     )
     .unwrap();
     let models = models_from_initialize(&reply["response"]["response"]).unwrap();
-    assert_eq!(driver.list_models().await.unwrap(), models);
+    assert_eq!(driver.list_models().await.unwrap().models, models);
     let capabilities = driver.capabilities();
     // The tested values of PRD 6.1, with `steer: false` in M3 (design-m3
     // 5.1, decision 1). The factory gives the same value.
@@ -790,7 +813,16 @@ async fn start_sends_initialize_and_mcp_status_then_session_ready_one_time() {
     assert!(capabilities.compact && capabilities.compact_keep && capabilities.permission_requests);
     assert!(capabilities.list_sessions && capabilities.set_model_live && capabilities.interrupt);
     assert!(!capabilities.steer);
-    assert_eq!(new_factory().capabilities(), capabilities);
+    assert_eq!(
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID
+            )
+            .unwrap()
+        )
+        .capabilities(),
+        capabilities
+    );
     assert_quiet(&mut events).await;
     let child = rig.live_child();
     driver.shutdown().await.unwrap();
@@ -986,7 +1018,13 @@ async fn a_silent_cli_gives_timeout_and_is_stopped() {
         let rig = Rig::new().await;
         let (mut driver, mut events) = rig
             .driver_with(
-                new_factory_with_limits(limits.clone()),
+                new_factory_with_limits(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                    limits.clone(),
+                ),
                 scenario,
                 EVENT_CHANNEL_CAPACITY,
             )
@@ -1018,7 +1056,13 @@ async fn a_silent_cli_gives_timeout_and_is_stopped() {
     };
     let (mut driver, _events) = rig
         .driver_with(
-            new_factory_with_limits(limits),
+            new_factory_with_limits(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                limits,
+            ),
             "bus_pending_forever",
             EVENT_CHANNEL_CAPACITY,
         )
@@ -1054,7 +1098,13 @@ async fn the_deadline_of_start_keeps_the_specific_error() {
         let rig = Rig::new().await;
         let (mut driver, mut events) = rig
             .driver_with(
-                new_factory_with_limits(limits.clone()),
+                new_factory_with_limits(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                    limits.clone(),
+                ),
                 scenario,
                 EVENT_CHANNEL_CAPACITY,
             )
@@ -1490,7 +1540,13 @@ async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
         let rig = Rig::new().await;
         let (mut driver, mut events) = rig
             .driver_with(
-                new_factory_with_limits(limits.clone()),
+                new_factory_with_limits(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                    limits.clone(),
+                ),
                 scenario,
                 EVENT_CHANNEL_CAPACITY,
             )
@@ -1536,7 +1592,13 @@ async fn a_stray_line_early_in_a_turn_does_not_stop_a_later_silence() {
     };
     let (mut driver, mut events) = rig
         .driver_with(
-            new_factory_with_limits(limits),
+            new_factory_with_limits(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                limits,
+            ),
             "stray_then_slow_result",
             EVENT_CHANNEL_CAPACITY,
         )
@@ -1614,7 +1676,13 @@ async fn a_cut_result_line_ends_the_turn_after_the_lost_line_limit() {
     };
     let (mut driver, mut events) = rig
         .driver_with(
-            new_factory_with_limits(limits),
+            new_factory_with_limits(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                limits,
+            ),
             "lost_result_cut",
             EVENT_CHANNEL_CAPACITY,
         )
@@ -1664,7 +1732,13 @@ async fn an_oversize_line_that_is_not_the_result_arms_no_timer() {
     };
     let (mut driver, mut events) = rig
         .driver_with(
-            new_factory_with_limits(limits),
+            new_factory_with_limits(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                limits,
+            ),
             "oversize_event_then_slow_result",
             EVENT_CHANNEL_CAPACITY,
         )
@@ -1704,7 +1778,13 @@ async fn an_oversize_result_with_a_readable_start_ends_the_turn() {
     };
     let (mut driver, mut events) = rig
         .driver_with(
-            new_factory_with_limits(limits),
+            new_factory_with_limits(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                limits,
+            ),
             "oversize_result",
             EVENT_CHANNEL_CAPACITY,
         )
@@ -1802,7 +1882,13 @@ async fn a_prompt_after_a_stop_request_gets_exited_and_no_turn() {
     };
     let (mut driver, mut events) = rig
         .driver_with(
-            new_factory_with_limits(limits),
+            new_factory_with_limits(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                limits,
+            ),
             "init_unreadable_hold",
             EVENT_CHANNEL_CAPACITY,
         )
@@ -2036,7 +2122,13 @@ async fn shutdown_kills_a_cli_that_ignores_sigterm_within_the_limit() {
     };
     let (mut driver, mut events) = rig
         .driver_with(
-            new_factory_with_limits(limits),
+            new_factory_with_limits(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                limits,
+            ),
             "ignore_term",
             EVENT_CHANNEL_CAPACITY,
         )
@@ -2261,7 +2353,7 @@ async fn model_preset_and_window_controls_on_the_fake() {
     let logs = ai_chatrooms::logging::capture(tracing::Level::DEBUG);
     let (mut driver, mut events) =
         started_with(&rig, "normal", PermissionPreset::EditWorktree).await;
-    let models = driver.list_models().await.unwrap();
+    let models = driver.list_models().await.unwrap().models;
     let model = models
         .iter()
         .find(|m| m.effort_levels.contains(&Effort::High) && !m.is_default)
@@ -2336,7 +2428,7 @@ async fn model_preset_and_window_controls_on_the_fake() {
 async fn an_effort_that_the_cli_does_not_apply_fails() {
     let rig = Rig::new().await;
     let (mut driver, _events) = started_with(&rig, "effort_ignored", PermissionPreset::Ask).await;
-    let models = driver.list_models().await.unwrap();
+    let models = driver.list_models().await.unwrap().models;
     let model = models
         .iter()
         .find(|m| m.effort_levels.contains(&Effort::Max) && !m.is_default)
@@ -2472,17 +2564,21 @@ async fn the_session_scan_reads_a_temporary_config_folder() {
 
     let env = rig.env_with("normal", &[("CLAUDE_CONFIG_DIR", config.to_str().unwrap())]);
     let (sender, _events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-    let mut driver = new_factory()
-        .create(DriverContext {
-            member: member(),
-            executable: fake_cli(),
-            env,
-            spawner: Arc::clone(&rig.manager) as _,
-            scratch_dir: rig.scratch(),
-            events: sender,
-        })
-        .await
-        .unwrap();
+    let mut driver = new_factory(
+        ai_chatrooms::catalog::builtin_entry(ai_chatrooms::drivers::claude::factory::PROVIDER_ID)
+            .unwrap(),
+    )
+    .create(DriverContext {
+        member: member(),
+        executable: fake_cli(),
+        env,
+        spawner: Arc::clone(&rig.manager) as _,
+        scratch_dir: rig.scratch(),
+        events: sender,
+        route: ai_chatrooms::model::Route::Subscription,
+    })
+    .await
+    .unwrap();
     let sessions = driver.list_sessions(&rig.work()).await.unwrap();
     let got: Vec<(&str, &str)> = sessions
         .iter()
@@ -2526,7 +2622,7 @@ async fn the_session_scan_reads_a_temporary_config_folder() {
 async fn list_models_with_no_session_runs_a_short_process_and_stops_it() {
     let rig = Rig::new().await;
     let (mut driver, mut events) = rig.driver("normal").await;
-    let models = driver.list_models().await.unwrap();
+    let models = driver.list_models().await.unwrap().models;
     assert!(!models.is_empty());
     assert!(models.iter().any(|model| model.is_default));
     assert!(rig.manager.live_children().is_empty());

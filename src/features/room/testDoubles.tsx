@@ -105,7 +105,7 @@ export function fakeRoomCalls(change: Partial<RoomCalls> = {}): RoomCalls {
     // No answer: a test that checks the repository gives its own call. An
     // answer after the render would change the state outside `act`.
     inspectRepo: () => new Promise<never>(() => undefined),
-    listModels: () => Promise.resolve([]),
+    listModels: () => Promise.resolve({ models: [], fromFallback: false }),
     worktreeStatus: (memberId) =>
       Promise.resolve({
         memberId,
