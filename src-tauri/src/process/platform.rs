@@ -390,6 +390,38 @@ pub fn open_private_lock_file(path: &std::path::Path) -> std::io::Result<std::fs
     Ok(file)
 }
 
+/// Issue #319: opens the log file `path` for appending, and makes it with
+/// mode 0600 when it does not exist. An older file with a wider mode gets
+/// mode 0600 (best effort). A symbolic link at `path` is refused
+/// (`O_NOFOLLOW`). Each write goes to the end of the file, also after the
+/// user empties it.
+pub fn open_private_append_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+/// Issue #319: gives the directory `path`, which the app owns, mode 0700
+/// when its mode is wider (best effort). Do not use it for a folder that
+/// the user chose, such as the data directory.
+pub fn restrict_own_dir(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.is_dir()
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// The soft limit of open files that the core asks for at startup. An app
 /// that Finder starts gets a soft limit of 256 on macOS, and each agent
 /// holds pipes, a bus connection and database files. 10240 is `OPEN_MAX` of
