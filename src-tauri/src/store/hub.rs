@@ -1621,7 +1621,7 @@ impl HubWriter {
     }
 
     /// Deletes each row of a `closed` room in one transaction (section
-    /// 8.3). `InvalidState` for a room that is not closed. Returns the
+    /// 8.3). `Conflict` for a room that is not closed. Returns the
     /// worktree paths and the member IDs, for the confirmation text and the
     /// scratch folders. It is the one `DELETE` of supervisor tables outside
     /// the supervisor writer (`tests/architecture.rs`): keep each such
@@ -1635,6 +1635,13 @@ impl HubWriter {
     /// and the room. A `child_processes` row with no end time stays for the
     /// startup sweep (section 8.3). One transaction: a crash or an error
     /// leaves each row of the room.
+    ///
+    /// The write connection has `secure_delete = ON`, so the deleted
+    /// content is overwritten with zeros. After the commit, a WAL checkpoint
+    /// (`TRUNCATE`) moves the overwritten pages into the database file and
+    /// empties the WAL file, so that the old page copies go too. The
+    /// checkpoint is best effort: a failure or an incomplete checkpoint (an
+    /// open read) is logged and does not fail the delete.
     ///
     /// # Errors
     ///
@@ -1688,6 +1695,7 @@ impl HubWriter {
                 .await?;
         }
         tx.commit().await?;
+        self.checkpoint().await;
 
         let mut deleted = DeletedRoom::default();
         for (id, worktree) in members {
@@ -1697,6 +1705,30 @@ impl HubWriter {
                 .extend(worktree.filter(|path| !path.is_empty()));
         }
         Ok(deleted)
+    }
+}
+
+impl HubWriter {
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` after a delete
+    /// ([`Self::delete_room`]). Best effort: it logs a failure or an
+    /// incomplete checkpoint and returns nothing.
+    async fn checkpoint(&self) {
+        let result: Result<(i64, i64, i64), sqlx::Error> =
+            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&self.writer)
+                .await;
+        match result {
+            Ok((0, _, _)) => {}
+            Ok((busy, log, done)) => tracing::warn!(
+                busy,
+                log,
+                done,
+                "the checkpoint after a room delete is not complete; old pages stay in the WAL file until the next checkpoint"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "the checkpoint after a room delete failed");
+            }
+        }
     }
 }
 
@@ -5214,7 +5246,9 @@ mod m4_tests {
 
     /// The tables that hold no row of a room. Each other table must be in
     /// [`count_query`], so that a new table fails the test until
-    /// `delete_room` handles it.
+    /// `delete_room` handles it. The test does not see a new column that
+    /// points to a room or a member in a table of this list; add such a
+    /// table to `count_query`, not here.
     const NOT_OF_A_ROOM: &[&str] = &["_sqlx_migrations", "app_meta", "templates"];
 
     /// The count of the rows of one table that belong to a room, by the
@@ -5495,6 +5529,121 @@ mod m4_tests {
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    }
+
+    /// A room whose message body, turn input, turn event and approval input
+    /// hold `marker`. The room is closed.
+    async fn room_with_marker(
+        store: &Store,
+        writer: &mut HubWriter,
+        name: &str,
+        marker: &str,
+    ) -> Room {
+        let row = room(name);
+        let (h, a) = (human(&row), agent(&row, "a"));
+        writer
+            .create_room(&row, &[a.clone(), h.clone()])
+            .await
+            .unwrap();
+        let body = NewMessage {
+            body: marker.repeat(20),
+            ..draft(&row, &h, &[&a])
+        };
+        writer
+            .append_message(&body, std::slice::from_ref(&a.id))
+            .await
+            .unwrap();
+        let supervisor = store.supervisor();
+        let session = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from(format!("{name}-vendor")),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let turn = TurnId::from(format!("{name}-turn"));
+        supervisor
+            .begin_turn(&NewTurn {
+                id: turn.clone(),
+                member: a.id.clone(),
+                session,
+                trigger: TurnTrigger::Delivery,
+                input: marker.to_owned(),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .append_turn_event(
+                &turn,
+                0,
+                TurnEventKind::Text,
+                &serde_json::json!({ "text": marker }),
+            )
+            .await
+            .unwrap();
+        supervisor
+            .open_approval(&NewApproval {
+                member_id: a.id.clone(),
+                room_id: row.id.clone(),
+                turn_id: Some(turn),
+                permission_id: PermissionId::from("p-1"),
+                tool: "Bash".into(),
+                input_json: serde_json::json!({ "command": marker }).to_string(),
+                match_key: "Bash:cat".into(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .set_room_state(&row.id, RoomState::Closed, None)
+            .await
+            .unwrap()
+    }
+
+    /// True when the file holds `marker`. A missing file holds nothing.
+    fn file_has(path: &std::path::Path, marker: &str) -> bool {
+        std::fs::read(path).is_ok_and(|bytes| {
+            bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        })
+    }
+
+    /// Design-m4 8.3: after a delete, the text of the room is in neither the
+    /// database file nor the WAL file (`secure_delete` and the checkpoint
+    /// of `delete_room`). The text of another room stays, so the search
+    /// works.
+    #[tokio::test]
+    async fn delete_room_leaves_no_text_of_the_room_in_the_files() {
+        let (dir, store, mut writer) = open().await;
+        // The write connection, which runs `delete_room`, deletes securely.
+        let secure: i64 = sqlx::query_scalar("PRAGMA secure_delete")
+            .fetch_one(&store.writer)
+            .await
+            .unwrap();
+        assert_eq!(secure, 1);
+
+        let gone = "MARKER-of-the-deleted-room-5d1e";
+        let kept = "MARKER-of-the-kept-room-9b72";
+        let alpha = room_with_marker(&store, &mut writer, "alpha", gone).await;
+        room_with_marker(&store, &mut writer, "beta", kept).await;
+        let database = dir.path().join(super::super::DATABASE_FILE);
+        let wal = dir
+            .path()
+            .join(format!("{}-wal", super::super::DATABASE_FILE));
+        // Before the delete, the text is in the files.
+        writer.checkpoint().await;
+        assert!(file_has(&database, gone));
+
+        writer.delete_room(&alpha.id).await.unwrap();
+        assert!(
+            !file_has(&database, gone),
+            "the database file holds the text"
+        );
+        assert!(!file_has(&wal, gone), "the WAL file holds the text");
+        assert!(file_has(&database, kept) || file_has(&wal, kept));
     }
 
     /// The delete is one transaction: a failed statement in it leaves each

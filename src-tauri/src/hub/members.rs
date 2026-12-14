@@ -15,7 +15,7 @@
 //! its events itself first.
 
 use super::actor::{After, Hub};
-use super::validate::{compact_target, validate_agent_settings};
+use super::validate::{check_edited_texts, compact_target, validate_agent_settings};
 use super::{Claim, ContextAction, HubError};
 use crate::events::UiEvent;
 use crate::model::{
@@ -128,6 +128,8 @@ impl Hub {
             return Err(HubError::InvalidRoomState { state: room.state });
         }
         validate_agent_settings(settings)?;
+        // M4 (`docs/design-m4.md`, section 13.3): only a changed text.
+        check_edited_texts(&old.agent_settings(), settings)?;
         let pending = self.pending_of(&old).await?;
         if *settings == old.agent_settings() {
             return Ok((MemberView::from_member(&old, pending), After::default()));
@@ -592,5 +594,151 @@ mod tests {
             hub.deadlines.iter().cloned().collect::<Vec<_>>(),
             [(5, kept.clone(), 1)]
         );
+    }
+
+    /// A hub with no task, on a new store, with a recording sink.
+    async fn manual() -> (
+        tempfile::TempDir,
+        crate::store::Store,
+        Hub,
+        std::sync::Arc<crate::events::RecordingSink>,
+    ) {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join(crate::store::DATABASE_FILE))
+            .await
+            .unwrap();
+        let writer = store.take_hub_writer().unwrap();
+        let sink = Arc::new(crate::events::RecordingSink::new());
+        let hub = Hub::new(
+            writer,
+            store.clone(),
+            Arc::new(NoLink),
+            Arc::clone(&sink) as Arc<dyn crate::events::EventSink>,
+            Arc::new(crate::clock::SystemClock),
+        );
+        (dir, store, hub, sink)
+    }
+
+    async fn agent_of(store: &crate::store::Store, room: &RoomId) -> Member {
+        store
+            .members(room)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|member| member.kind == MemberKind::Agent)
+            .unwrap()
+    }
+
+    /// Design-m4 7.4: a dropped reply of `ClaimUrgent` returns the batch to
+    /// `pending` with no attempt, and the UI gets the pending count before
+    /// the claim again.
+    #[tokio::test]
+    async fn a_dropped_reply_of_the_urgent_claim_returns_the_deliveries() {
+        use super::super::{HubCommand, PostOrigin};
+        use crate::model::{DeliveryState, MessageDraft};
+
+        let (dir, store, mut hub, sink) = manual().await;
+        let repo = dir.path().to_str().unwrap().to_owned();
+        let room = new_room(&mut hub, "billing", &repo).await;
+        let a = agent_of(&store, &room).await;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let draft = MessageDraft {
+            to: vec![a.name.clone()],
+            body: "stop now".into(),
+            kind: None,
+            reply_to: None,
+            urgent: true,
+        };
+        hub.handle(HubCommand::Post {
+            origin: PostOrigin::Human { room: room.clone() },
+            draft,
+            reply,
+        })
+        .await;
+        let seq = answer.await.unwrap().unwrap().seq;
+        sink.take();
+
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        drop(answer);
+        hub.handle(HubCommand::ClaimUrgent {
+            member: a.id.clone(),
+            input: InputId::from("steer-1"),
+            reply,
+        })
+        .await;
+        let delivery = store.deliveries(&room, seq).await.unwrap().remove(0);
+        assert_eq!(delivery.state, DeliveryState::Pending);
+        assert_eq!(delivery.attempts, 0);
+        assert_eq!(delivery.input_id, None);
+        let counts: Vec<u32> = sink
+            .take()
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::MemberChanged(view) if view.id == a.id => Some(view.pending_deliveries),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [0, 1], "the claim, then the undo");
+    }
+
+    /// Design-m4 13.3: a brief or a prompt from before M4 over its limit
+    /// does not block a change of another setting; a new text over the
+    /// limit is refused.
+    #[tokio::test]
+    async fn a_stored_text_over_a_limit_does_not_block_another_change() {
+        use super::super::validate::{MAX_BRIEF_BYTES, MAX_PROMPT_BYTES};
+        use crate::model::{RoomPatch, RoomSettings};
+
+        let (dir, store, mut hub, _sink) = manual().await;
+        let repo = dir.path().to_str().unwrap().to_owned();
+        let room = new_room(&mut hub, "billing", &repo).await;
+        let a = agent_of(&store, &room).await;
+
+        // The brief.
+        let big = "b".repeat(MAX_BRIEF_BYTES + 1);
+        hub.writer
+            .update_room(&room, Some(&big), None)
+            .await
+            .unwrap();
+        let settings = RoomSettings {
+            depth_cap: RoomSettings::default().depth_cap + 1,
+            ..RoomSettings::default()
+        };
+        let patch = RoomPatch {
+            brief: Some(big.clone()),
+            settings: Some(settings),
+        };
+        hub.update_room(&room, patch).await.unwrap();
+        assert_eq!(store.room(&room).await.unwrap().unwrap().settings, settings);
+        let patch = RoomPatch {
+            brief: Some(format!("{big}x")),
+            settings: None,
+        };
+        let Err(error) = hub.update_room(&room, patch).await else {
+            panic!("a new brief over the limit passed");
+        };
+        assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+
+        // The prompt.
+        let stored = AgentSettings {
+            prompt: "p".repeat(MAX_PROMPT_BYTES + 1),
+            ..a.agent_settings()
+        };
+        hub.writer.edit_member(&a.id, &stored).await.unwrap();
+        let other_model = AgentSettings {
+            model: Some("another-model".into()),
+            ..stored.clone()
+        };
+        hub.edit_member(&a.id, &other_model).await.unwrap();
+        let longer = AgentSettings {
+            prompt: format!("{}p", stored.prompt),
+            ..other_model
+        };
+        let Err(error) = hub.edit_member(&a.id, &longer).await else {
+            panic!("a new prompt over the limit passed");
+        };
+        assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
     }
 }

@@ -412,16 +412,16 @@ fn check_adoption(adopt: &AdoptSession, worktree: bool) -> Result<(), HubError> 
 }
 
 /// Checks the settings of an Edit (`docs/design-m3.md`, section 10.1): the
-/// rules of the agent form. The role and the prompt are in their size
-/// limits ([`MAX_ROLE_CHARS`], [`MAX_PROMPT_BYTES`]), the threshold is in
+/// rules of the agent form. The threshold is in
 /// [`COMPACT_THRESHOLD_RANGE`], and a model is `None` (the default of the
-/// CLI) or a name with a visible character.
+/// CLI) or a name with a visible character. The size limits of the role
+/// and the prompt are [`check_edited_texts`]: they apply only to a text
+/// that the Edit changes.
 ///
 /// # Errors
 ///
 /// [`HubError::InvalidSettings`] with a text that names the field.
 pub fn validate_agent_settings(settings: &AgentSettings) -> Result<(), HubError> {
-    check_agent_texts(None, &settings.role, &settings.prompt).map_err(HubError::InvalidSettings)?;
     let threshold = settings.compact_threshold;
     if !COMPACT_THRESHOLD_RANGE.contains(&threshold) {
         return Err(HubError::InvalidSettings(format!(
@@ -588,6 +588,29 @@ fn check_agent_texts(name: Option<&str>, role: &str, prompt: &str) -> Result<(),
         ));
     }
     Ok(())
+}
+
+/// The size limits of an Edit (`docs/design-m4.md`, section 13.3): the role
+/// ([`MAX_ROLE_CHARS`]) and the prompt ([`MAX_PROMPT_BYTES`]), each only
+/// when the Edit changes it. A text from before M4 over a limit thus does
+/// not block a change of another setting.
+///
+/// # Errors
+///
+/// [`HubError::InvalidSettings`] with a text that names the field and the
+/// limit.
+pub fn check_edited_texts(old: &AgentSettings, new: &AgentSettings) -> Result<(), HubError> {
+    let role = if new.role == old.role {
+        ""
+    } else {
+        new.role.as_str()
+    };
+    let prompt = if new.prompt == old.prompt {
+        ""
+    } else {
+        new.prompt.as_str()
+    };
+    check_agent_texts(None, role, prompt).map_err(HubError::InvalidSettings)
 }
 
 /// The size limit of the brief of a room (`docs/design-m4.md`, section
@@ -3703,7 +3726,7 @@ mod m4_tests {
             &roster()[1..],
         )
         .unwrap();
-        validate_agent_settings(&edit(at, String::new())).unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit(at, String::new())).unwrap();
 
         let error = validate_new_room(
             &spec(String::new(), new_agent(over.clone(), String::new())),
@@ -3725,12 +3748,26 @@ mod m4_tests {
             error.to_string(),
             "the role of \"impl\" has 201 characters; the limit is 200"
         );
-        let error = validate_agent_settings(&edit(over, String::new())).unwrap_err();
+        let error = check_edited_texts(
+            &AgentSettings::default(),
+            &edit(over.clone(), String::new()),
+        )
+        .unwrap_err();
         assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
         assert_eq!(
             error.to_string(),
             "the role has 201 characters; the limit is 200"
         );
+        // A stored role over the limit that the Edit does not change passes.
+        let stored = edit(over.clone(), String::new());
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                model: Some("another".into()),
+                ..stored.clone()
+            },
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3744,7 +3781,7 @@ mod m4_tests {
             &roster()[1..],
         )
         .unwrap();
-        validate_agent_settings(&edit("r".into(), at)).unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit("r".into(), at)).unwrap();
 
         let text = format!(
             "the prompt of \"impl\" has {} bytes; the limit is {MAX_PROMPT_BYTES} bytes",
@@ -3764,7 +3801,8 @@ mod m4_tests {
         .unwrap_err();
         assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
         assert_eq!(error.to_string(), text);
-        let error = validate_agent_settings(&edit("r".into(), over)).unwrap_err();
+        let error = check_edited_texts(&AgentSettings::default(), &edit("r".into(), over.clone()))
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
@@ -3772,6 +3810,25 @@ mod m4_tests {
                 MAX_PROMPT_BYTES + 1
             )
         );
+        // A stored prompt over the limit that the Edit does not change
+        // passes; a changed role is still checked.
+        let stored = edit("r".into(), over);
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                compact_threshold: 80,
+                ..stored.clone()
+            },
+        )
+        .unwrap();
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                role: role(MAX_ROLE_CHARS + 1),
+                ..stored.clone()
+            },
+        )
+        .unwrap_err();
     }
 
     #[test]

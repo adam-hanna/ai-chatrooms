@@ -16,7 +16,9 @@ to: Array<string>, body: string,
  */
 kind: MessageKind | null, replyTo: number | null, 
 /**
- * M4: an urgent message (PRD F4; `docs/design-m4.md`, section 7). The
- * bus tool `send` sets it from its argument `urgent`.
+ * M4: an urgent message (PRD F4; `docs/design-m4.md`, section 7). Only
+ * the human sets it (`post_message`). The bus tool `send` has no
+ * argument `urgent` and always sends `false`, and the hub refuses an
+ * urgent draft of an agent.
  */
 urgent: boolean, };

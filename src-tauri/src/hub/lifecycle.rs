@@ -70,11 +70,13 @@ impl Hub {
         if let Some(settings) = &patch.settings {
             validate_settings(settings)?;
         }
-        // M4 (`docs/design-m4.md`, section 13.3): the size limit of the brief.
-        if let Some(brief) = &patch.brief {
+        let brief = patch.brief.filter(|brief| *brief != row.brief);
+        // M4 (`docs/design-m4.md`, section 13.3): the size limit of a new
+        // brief. A stored brief over the limit does not block a change of
+        // the settings.
+        if let Some(brief) = &brief {
             check_brief(brief).map_err(HubError::InvalidSettings)?;
         }
-        let brief = patch.brief.filter(|brief| *brief != row.brief);
         let settings = patch.settings.filter(|settings| *settings != row.settings);
         let timeout_changed = settings.as_ref().is_some_and(|settings| {
             settings.routing_timeout_secs != row.settings.routing_timeout_secs
