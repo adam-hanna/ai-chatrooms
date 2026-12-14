@@ -23,12 +23,17 @@
 //!   heartbeat.
 //! - `approvals.rs`: the reads and writes of `approvals`, a supervisor table
 //!   (`docs/design-m3.md`, section 4.2).
-//! - `settings.rs`: the defaults for new agents in `app_meta` (section 12).
+//! - `settings.rs`: the defaults for new agents in `app_meta` (section 12),
+//!   and the M4 keys of `docs/design-m4.md`, section 4.3.
 //!
 //! No M1 method returns [`StoreError::NotImplemented`], and a test in
 //! `read.rs` proves it. The M2 methods of wave 0 (#213) that are stubs return
 //! it until issue #215 writes them. The M3 methods of wave 0 (#270) that are
-//! stubs return it until issue #273 writes them.
+//! stubs return it until issue #273 writes them. The M4 methods of wave 0
+//! (#314, `docs/design-m4.md`, section 4.2) return it until the issue that
+//! owns each one writes it: `claim_urgent_deliveries` and `delete_room`
+//! (issue 2.1), `room_export` and `room_transcript_page` (issue 4.1),
+//! `drop_handoff_note` (issue 1.3).
 //!
 //! # Writes and reads
 //!
@@ -95,9 +100,10 @@ mod settings;
 pub mod supervisor;
 mod templates;
 
-pub use hub::{HubWriter, InputOutcome, NewMessage, RecoveryReport};
+pub use hub::{DeletedRoom, HubWriter, InputOutcome, NewMessage, RecoveryReport};
 pub use process::{ChildRow, ProcessLog};
-pub use read::RoomRows;
+pub use read::{RoomExport, RoomRows, TurnExport};
+pub use settings::{NOTIFICATION_SETTINGS_KEY, PROVIDER_SETTINGS_KEY, ROOM_DEFAULTS_KEY};
 pub use supervisor::{
     NewTurn, OpenSessionFacts, SessionRow, StartFacts, SupervisorStore, TurnEventRow, TurnRow,
     TurnUsage,

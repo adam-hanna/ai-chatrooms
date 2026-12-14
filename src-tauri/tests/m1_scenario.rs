@@ -1097,6 +1097,9 @@ fn names_it_in_a_pattern(line: &str) -> bool {
 ///
 /// M3 (issue #270) adds the stubs of wave 0 in the files of
 /// [`M3_STUB_FILES`], with the same rule.
+///
+/// M4 (issue #314) adds the stubs of wave 0 in the files of
+/// [`M4_STUB_FILES`], with the same rule.
 #[test]
 fn no_code_outside_tests_makes_a_not_implemented_value() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1116,6 +1119,7 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
             M2_STUB_FILES
                 .iter()
                 .chain(M3_STUB_FILES)
+                .chain(M4_STUB_FILES)
                 .flat_map(|files| files.iter())
                 .any(|stub| file == Path::new(stub))
         }) {
@@ -1182,6 +1186,55 @@ const STUBS_279: &[&str] = &[];
 
 /// Issue #280: adoption, the session list, Edit and Start fresh.
 const STUBS_280: &[&str] = &[];
+
+/// The files with the stubs of M4 wave 0 (issue #314), one list for each
+/// issue that builds them (`docs/design-m4-issues.md`). An issue makes only
+/// its own list empty (`&[]`). It does not delete its `const` or edit
+/// [`M4_STUB_FILES`].
+const M4_STUB_FILES: &[&[&str]] = &[
+    STUBS_M4_320,
+    STUBS_M4_321,
+    STUBS_M4_324,
+    STUBS_M4_325,
+    STUBS_M4_327,
+    STUBS_M4_328,
+];
+
+/// Issue #320 (1.3): `drop_handoff_note`.
+const STUBS_M4_320: &[&str] = &["store/supervisor.rs"];
+
+/// Issue #321 (2.1): the urgent claim and Delete room of the hub and the
+/// store.
+const STUBS_M4_321: &[&str] = &["hub/members.rs", "store/hub.rs"];
+
+/// Issue #324 (3.1): the steer. Its hooks keep the M3 behaviour and return
+/// no `NotImplemented`.
+const STUBS_M4_324: &[&str] = &[];
+
+/// Issue #325 (3.2): the provider commands.
+const STUBS_M4_325: &[&str] = &["commands/providers.rs"];
+
+/// Issue #327 (4.1): the export reads and the data commands.
+const STUBS_M4_327: &[&str] = &["store/read.rs", "commands/data.rs"];
+
+/// Issue #328 (4.2): the test notification.
+const STUBS_M4_328: &[&str] = &["commands/notify.rs"];
+
+/// Each file of a non-empty M4 stub list exists and still has a stub, so
+/// that the issue that builds it also empties its list.
+#[test]
+fn each_m4_stub_file_still_has_a_stub() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in M4_STUB_FILES.iter().flat_map(|files| files.iter()) {
+        let text = std::fs::read_to_string(src.join(file)).unwrap();
+        let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            code.lines()
+                .any(|line| !line.trim().starts_with("//") && line.contains("NotImplemented")),
+            "{file} has no stub: empty its list"
+        );
+    }
+}
 
 /// The issues of M2 and of M3 waves 1 to 3 built each stub of wave 0, so
 /// each list is empty now (issue #284). A new stub needs a new list.

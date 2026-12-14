@@ -75,6 +75,19 @@
 //! - **The card revisions.** The launch keeps the revisions of the card of
 //!   the process (`card_revs`, section 8.5) for `ResetSeen`.
 //!
+//! # M4 (`docs/design-m4.md`, sections 6.3, 7.6 and 13.1)
+//!
+//! - **Hook files.** `steer.rs` runs the steer effects (`ClaimUrgent`,
+//!   `Steer`, `SteerTranscript`, and the stored text of a held steer for
+//!   `BeginTurn`), and `session.rs` runs `DropHandoffNote`. This file calls
+//!   them.
+//! - **Commands.** `Urgent` gives `Input::Urgent`. `ReleaseKeyRoute` of
+//!   another provider is answered at once; else it gives
+//!   `Input::ReleaseKeyRoute`, and the actor answers after the step of that
+//!   input (section 6.3).
+//! - **The route of the last session.** `MachineSetup.last_route` is the
+//!   `route` of the stored member status.
+//!
 //! # The transcript and the UI (design 4.3)
 //!
 //! The actor joins text deltas into one `text` row of `turn_events`, and
@@ -144,6 +157,7 @@ use crate::store::{
 pub mod approval;
 pub mod context;
 pub mod session;
+pub mod steer;
 use crate::worktree::{Git, WorktreeError, WorktreePlan};
 
 /// The time limit of `start` and `resume`, with the readiness check and the
@@ -793,6 +807,11 @@ struct Actor {
     approval_hooks: approval::ApprovalHooks,
     context_hooks: context::ContextHooks,
     session_hooks: session::SessionHooks,
+    // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
+    steer_hooks: steer::SteerHooks,
+    /// The replies of the `ReleaseKeyRoute` commands, in the order of their
+    /// inputs in `ready`. The actor answers after the step of the input.
+    release_replies: VecDeque<oneshot::Sender<()>>,
 }
 
 /// Runs the actor of one member until `Shutdown`. The task holds `token` for
@@ -842,7 +861,15 @@ pub(crate) async fn run_actor(
                         ) => {
                             let _ = reply.send(Err(SupervisorError::NotRunning));
                         }
-                        Some(MemberCommand::RulesChanged | MemberCommand::Edited) => {}
+                        Some(
+                            MemberCommand::RulesChanged
+                            | MemberCommand::Edited
+                            | MemberCommand::Urgent,
+                        ) => {}
+                        // M4 (section 6.3): no driver, no key route.
+                        Some(MemberCommand::ReleaseKeyRoute { reply, .. }) => {
+                            let _ = reply.send(());
+                        }
                         Some(
                             MemberCommand::Wake | MemberCommand::Retry | MemberCommand::Stop { .. },
                         ) => {
@@ -897,6 +924,8 @@ pub(crate) async fn run_actor(
         settings: loaded.member.agent_settings(),
         capabilities,
         rules: approval::rules(&ctx.store, &member).await,
+        // M4 (`docs/design-m4.md`, section 6.3).
+        last_route: loaded.member.status.route,
     };
     let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
     let actor = Actor {
@@ -933,6 +962,8 @@ pub(crate) async fn run_actor(
         approval_hooks: approval::ApprovalHooks::default(),
         context_hooks: context::ContextHooks::default(),
         session_hooks: session::SessionHooks::default(),
+        steer_hooks: steer::SteerHooks::default(),
+        release_replies: VecDeque::new(),
     };
     actor.run().await
 }
@@ -970,7 +1001,9 @@ fn own_event(kind: &mut crate::model::RoomEventKind, member: &MemberId) {
         RoomEventKind::Compacted { member: about, .. }
         | RoomEventKind::CompactionFailed { member: about, .. }
         | RoomEventKind::Restarted { member: about, .. }
-        | RoomEventKind::RestartFailed { member: about } => *about = member.clone(),
+        | RoomEventKind::RestartFailed { member: about }
+        // M4 (`docs/design-m4.md`, section 6.3).
+        | RoomEventKind::RouteChanged { member: about, .. } => *about = member.clone(),
         _ => {}
     }
 }
@@ -1192,6 +1225,17 @@ impl Actor {
                     tracing::warn!(member = %self.id(), %error, "cannot read the edited member; the edit applies at the next start");
                 }
             },
+            // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
+            MemberCommand::Urgent => self.ready.push_back(Input::Urgent),
+            MemberCommand::ReleaseKeyRoute { provider, reply } => {
+                if self.member.provider.as_ref() == Some(&provider) {
+                    self.release_replies.push_back(reply);
+                    self.ready.push_back(Input::ReleaseKeyRoute);
+                } else {
+                    // Another provider: nothing to release.
+                    let _ = reply.send(());
+                }
+            }
             MemberCommand::Wake
             | MemberCommand::Retry
             | MemberCommand::Stop { .. }
@@ -1208,6 +1252,10 @@ impl Actor {
         )
         .then(|| self.command_replies.pop_front())
         .flatten();
+        // M4 (section 6.3): the answer comes after the step that set the flag.
+        let release = matches!(input, Input::ReleaseKeyRoute)
+            .then(|| self.release_replies.pop_front())
+            .flatten();
         let effects = step(&mut self.machine, input);
         let mut answer = Ok(());
         for effect in effects {
@@ -1218,6 +1266,9 @@ impl Actor {
         }
         if let Some(reply) = reply {
             let _ = reply.send(answer);
+        }
+        if let Some(release) = release {
+            let _ = release.send(());
         }
     }
 
@@ -1476,6 +1527,14 @@ impl Actor {
             Effect::Reply(_) => {
                 tracing::error!(member = %self.id(), "a reply with no command is dropped");
             }
+            // M4 (`docs/design-m4.md`, sections 7.6 and 13.1): the hook
+            // files.
+            Effect::ClaimUrgent(input) => steer::claim(self, input).await,
+            Effect::Steer(input, batch) => steer::steer(self, input, batch).await,
+            Effect::SteerTranscript { turn, input } => {
+                steer::transcript(self, turn, input).await;
+            }
+            Effect::DropHandoffNote => session::drop_handoff_note(self).await,
         }
     }
 
@@ -1687,7 +1746,10 @@ impl Actor {
         );
         // The machine only logs a failed record of the transcript. One
         // delayed failure of such a kind is enough, so the list stays small.
-        let record = matches!(kind, "BeginTurn" | "EndTurn" | "Transcript");
+        let record = matches!(
+            kind,
+            "BeginTurn" | "EndTurn" | "Transcript" | "SteerTranscript"
+        );
         if record
             && self
                 .delayed
@@ -2126,9 +2188,12 @@ impl Actor {
             (Some(input), Some(prompt)) if prompt.input == *input => {
                 (prompt.trigger, prompt.stored)
             }
-            (Some(_), other) => {
+            (Some(input), other) => {
                 self.last_prompt = other;
-                (TurnTrigger::Delivery, String::new())
+                // M4 (section 7.6, row 16): the turn of a held steer has the
+                // stored text of the steered input.
+                let stored = steer::stored_input(self, input).unwrap_or_default();
+                (TurnTrigger::Delivery, stored)
             }
         };
         self.turn_log(&turn);
@@ -2593,6 +2658,10 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::PermissionLog { .. } => "PermissionLog",
         Effect::Apply { .. } => "Apply",
         Effect::Reply(_) => "Reply",
+        Effect::ClaimUrgent(_) => "ClaimUrgent",
+        Effect::Steer(..) => "Steer",
+        Effect::SteerTranscript { .. } => "SteerTranscript",
+        Effect::DropHandoffNote => "DropHandoffNote",
     }
 }
 
@@ -2769,6 +2838,8 @@ pub(crate) mod tests {
             stopping: false,
             command_replies: VecDeque::new(),
             card_revs: ContextRevs::default(),
+            steer_hooks: steer::SteerHooks::default(),
+            release_replies: VecDeque::new(),
             ready_owed: None,
             approval_hooks: approval::ApprovalHooks::default(),
             context_hooks: context::ContextHooks::default(),

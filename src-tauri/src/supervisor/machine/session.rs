@@ -61,9 +61,20 @@
 //!   `StartFresh`, and `RoomEvent(Restarted { StartFresh })`. While the
 //!   call of the failed step is still pending, Start fresh waits for its
 //!   result, as Retry does (`retry_pending`).
+//!
+//! M4 (`docs/design-m4.md`, sections 6.3 and 13.1): the hooks of the
+//! release of the API-key route and of `RouteChanged`. `mod.rs` calls
+//! [`on_release_key_route`] for `Input::ReleaseKeyRoute`, [`release_gate`]
+//! at the first line of `advance`, in the `SessionReady` arm (before the
+//! first turn) and in the `Claimed` arm (a batch of the open claim),
+//! [`on_session_ready`] in the `SessionReady` arm (with the route of the last
+//! session still in `Machine.route`), and [`on_effect_failed`] for a failed
+//! `DropHandoffNote`. Issue 1.3 fills them; until then they keep the M3
+//! behaviour: no release, no event.
 
 use super::{Effect, Machine, MachineSetup};
 use crate::drivers::{DriverError, DriverResult};
+use crate::model::Route;
 use crate::model::{
     AgentSettings, Effort, HoldReason, MemberErrorKind, MemberId, MemberState, PermissionPreset,
     RestartReason, RoomEventKind,
@@ -304,6 +315,39 @@ impl Machine {
             self.kept_rate_hold = Some(hold);
         }
     }
+}
+
+/// M4 (section 6.3): `Input::ReleaseKeyRoute` of the provider of the member.
+/// Sets `release_owed` when a driver exists or a launch is in flight, unless
+/// the route of that driver is known and is `Subscription`.
+pub(super) fn on_release_key_route(machine: &mut Machine, out: &mut Vec<Effect>) {
+    let _ = &machine.session;
+    Machine::log(out, "ReleaseKeyRoute: the release is not built yet");
+}
+
+/// M4 (section 6.3): with `release_owed`, `DropDriver` at the first moment
+/// with no turn and no step, before each other effect of the step that
+/// starts work. `true` when it gave `DropDriver`: then the caller gives no
+/// other effect in this step.
+pub(super) fn release_gate(machine: &mut Machine, out: &mut Vec<Effect>) -> bool {
+    let _ = (&machine.session, out);
+    false
+}
+
+/// M4 (section 6.3): the `SessionReady` of a launch with the route `route`.
+/// `Machine.route` still holds the route of the last session (from
+/// `MachineSetup.last_route` at the start of the actor). Gives
+/// `RoomEvent(RouteChanged)` when the route changed (not for `None` to
+/// `Subscription`), and clears `release_owed` on `Subscription`.
+pub(super) fn on_session_ready(machine: &mut Machine, route: Route, out: &mut Vec<Effect>) {
+    let _ = (&machine.session, route, out);
+}
+
+/// M4 (section 13.1): a failed `DropHandoffNote`. The Start fresh waits for
+/// it, with the backoff of design 4.2.
+pub(super) fn on_effect_failed(machine: &mut Machine, effect: Effect, out: &mut Vec<Effect>) {
+    let _ = (&machine.session, effect);
+    Machine::log(out, "DropHandoffNote failed; it is not built yet");
 }
 
 #[cfg(test)]

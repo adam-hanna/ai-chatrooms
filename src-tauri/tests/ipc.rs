@@ -32,7 +32,8 @@ use ai_chatrooms::drivers::fake::FakeProvider;
 use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{
     APPROVAL_CHANGED, CORE_READY, CORE_RESYNC, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED,
-    MESSAGE_APPENDED, PROVIDERS_CHANGED, ROOM_CHANGED, ROOM_EVENT, TauriSink, UiEvent,
+    MESSAGE_APPENDED, PROVIDERS_CHANGED, ROOM_CHANGED, ROOM_DELETED, ROOM_EVENT, TauriSink,
+    UiEvent,
 };
 use ai_chatrooms::hub::{
     HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, SupervisorLink, spawn_hub,
@@ -992,6 +993,23 @@ fn valid_args(command: &str) -> Value {
         "set_agent_defaults" => json!({ "defaults": {
             "permissionPreset": "edit_worktree", "workerPolicy": "compact",
             "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": false } }),
+        // M4 (`docs/design-m4.md`, section 14.1).
+        "choose_cli_path" | "clear_cli_path" => json!({ "provider": FAKE }),
+        "delete_room" => json!({ "roomId": ROOM }),
+        "export_room" => json!({ "roomId": ROOM, "format": "markdown" }),
+        "get_data_info"
+        | "get_notification_settings"
+        | "get_provider_settings"
+        | "get_room_defaults"
+        | "send_test_notification" => json!({}),
+        "reveal_data_dir" => json!({ "which": "logs" }),
+        "set_notification_settings" => json!({ "settings": {
+            "approval": true, "agentError": true, "guardrail": true, "quiet": false,
+            "apiKeyRoute": true } }),
+        "set_provider_settings" => json!({ "settings": { "apiKeyFallback": {} } }),
+        "set_room_defaults" => json!({ "settings": {
+            "depthCap": 8, "turnsPerAgentPerHour": 30, "concurrentTurns": 2, "turnBudget": null,
+            "duplicateWindowSecs": 60, "routingTimeoutSecs": 120 } }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }
@@ -1658,6 +1676,51 @@ fn during_shutdown_each_command_gets_a_defined_error() {
     );
 }
 
+/// M4 (`docs/design-m4.md`, sections 4.3 and 14.1): the settings keys of
+/// the room defaults and of the notifications. A read with no row gives the
+/// default; a write reads back. A room default out of its range is
+/// `invalid` and writes nothing.
+#[test]
+fn the_m4_settings_commands_read_back_what_they_write() {
+    let harness = Harness::new(None, None);
+    let defaults = harness.invoke("get_room_defaults", json!({})).unwrap();
+    let written = valid_args("set_room_defaults")["settings"].clone();
+    assert_ne!(defaults, written);
+    harness
+        .invoke("set_room_defaults", valid_args("set_room_defaults"))
+        .unwrap();
+    assert_eq!(
+        harness.invoke("get_room_defaults", json!({})).unwrap(),
+        written
+    );
+    let mut bad = written.clone();
+    bad["depthCap"] = json!(0);
+    let error = harness
+        .invoke("set_room_defaults", json!({ "settings": bad }))
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "invalid", "{error}");
+    assert_eq!(
+        harness.invoke("get_room_defaults", json!({})).unwrap(),
+        written
+    );
+
+    let mut notices = valid_args("set_notification_settings")["settings"].clone();
+    notices["quiet"] = json!(true);
+    harness
+        .invoke("set_notification_settings", json!({ "settings": notices }))
+        .unwrap();
+    assert_eq!(
+        harness
+            .invoke("get_notification_settings", json!({}))
+            .unwrap(),
+        notices
+    );
+    assert_eq!(
+        harness.invoke("get_provider_settings", json!({})).unwrap(),
+        json!({ "apiKeyFallback": {} })
+    );
+}
+
 #[test]
 fn a_database_error_rejects_with_database_and_a_text_with_no_internals() {
     let harness = Harness::new(None, None);
@@ -2140,6 +2203,10 @@ fn one_event_of_each_kind(harness: &Harness) -> Vec<UiEvent> {
             created_at: 8,
             answered_at: None,
         }),
+        // M4 (`docs/design-m4.md`, section 3.4).
+        UiEvent::RoomDeleted(ai_chatrooms::model::RoomDeleted {
+            room_id: RoomId::from(ROOM),
+        }),
     ]
 }
 
@@ -2153,6 +2220,7 @@ fn payload_json(event: &UiEvent) -> Value {
         UiEvent::ProvidersChanged(providers) => serde_json::to_value(providers),
         UiEvent::RoomEvent(event) => serde_json::to_value(event),
         UiEvent::ApprovalChanged(approval) => serde_json::to_value(approval),
+        UiEvent::RoomDeleted(deleted) => serde_json::to_value(deleted),
     }
     .unwrap()
 }
@@ -2167,6 +2235,7 @@ fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
         PROVIDERS_CHANGED,
         ROOM_EVENT,
         APPROVAL_CHANGED,
+        ROOM_DELETED,
     ];
     let (harness, mut listeners) = Harness::listening(HubMode::Stopped, None, |app| {
         kinds
@@ -2198,7 +2267,8 @@ fn the_tauri_sink_sends_each_event_with_its_name_and_typed_payload() {
             MEMBER_ACTIVITY,
             PROVIDERS_CHANGED,
             ROOM_EVENT,
-            APPROVAL_CHANGED
+            APPROVAL_CHANGED,
+            ROOM_DELETED
         ])
     );
 

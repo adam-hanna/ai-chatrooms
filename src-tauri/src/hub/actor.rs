@@ -116,7 +116,7 @@ pub fn spawn_hub_with(
 
 /// The effects of a command, after its commit and before its answer, in
 /// this order: the UI events, then `member_added`, then `stop_member`, then
-/// `wake`.
+/// `wake`, then `urgent`.
 #[derive(Default)]
 pub(super) struct After {
     pub(super) events: Vec<UiEvent>,
@@ -124,6 +124,26 @@ pub(super) struct After {
     /// `(member, end_session)` for `SupervisorLink::stop_member`.
     pub(super) stops: Vec<(MemberId, bool)>,
     pub(super) wakes: Vec<MemberId>,
+    /// M4: the agents with a delivery of a stored urgent message, for
+    /// `SupervisorLink::urgent` after their wake (`docs/design-m4.md`,
+    /// section 7.4).
+    pub(super) urgents: Vec<MemberId>,
+}
+
+/// M4 (`docs/design-m4.md`, section 7.4): the agents that get
+/// `SupervisorLink::urgent` for a committed message. Each agent with a
+/// delivery of the message, when the stored message is urgent; else none.
+/// It reads `urgent` of the stored row, so it gives nothing until the hub
+/// stores urgent messages (issue 2.1).
+pub(super) fn urgent_recipients(message: &Message, recipients: &[&Member]) -> Vec<MemberId> {
+    if !message.urgent {
+        return Vec::new();
+    }
+    recipients
+        .iter()
+        .filter(|member| member.kind == MemberKind::Agent)
+        .map(|member| member.id.clone())
+        .collect()
 }
 
 /// The state of the hub task.
@@ -364,6 +384,20 @@ impl Hub {
                 let result = self.measure_compaction(&member, after).await;
                 self.answer("measure_compaction", reply, result);
             }
+            // M4 (`docs/design-m4.md`, sections 7.4 and 8.3): `members.rs`.
+            HubCommand::ClaimUrgent {
+                member,
+                input,
+                reply,
+            } => {
+                let result = self.claim_urgent(&member, &input).await;
+                self.answer_claim("claim_urgent", &member, &input, reply, result)
+                    .await;
+            }
+            HubCommand::DeleteRoom { room, reply } => {
+                let result = self.delete_room(&room).await;
+                self.answer("delete_room", reply, result);
+            }
         }
         None
     }
@@ -411,6 +445,11 @@ impl Hub {
         }
         for member in after.wakes {
             self.link.wake(member);
+        }
+        // M4 (section 7.4): after the wakes, so that an idle member claims
+        // as for each message.
+        for member in after.urgents {
+            self.link.urgent(member);
         }
     }
 
@@ -833,6 +872,7 @@ impl Hub {
                 )));
             after.wakes.push(recipient.id.clone());
         }
+        after.urgents = urgent_recipients(&message, &recipients);
         if human_delta != 0 {
             let mut row = room.clone();
             row.next_seq = message.seq.saturating_add(1);
@@ -900,15 +940,31 @@ impl Hub {
     /// claim adds nothing to `turns_used`: the finish of a turn that started
     /// counts it ([`Self::finish_inputs`]), so a dropped claim does not.
     async fn claim(&mut self, member: &MemberId, input: &InputId, reply: Reply<Claim>) {
-        match self.claim_batch(member, input).await {
+        let result = self.claim_batch(member, input).await;
+        self.answer_claim("claim_deliveries", member, input, reply, result)
+            .await;
+    }
+
+    /// Answers a claim: `ClaimDeliveries`, and the urgent claim of M4
+    /// (`docs/design-m4.md`, section 7.4). A batch whose caller dropped its
+    /// reply goes back to `pending` ([`Self::return_claim`]).
+    pub(super) async fn answer_claim(
+        &mut self,
+        command: &'static str,
+        member: &MemberId,
+        input: &InputId,
+        reply: Reply<Claim>,
+        result: Result<(Claim, Option<UiEvent>, After), HubError>,
+    ) {
+        match result {
             Ok((Claim::Batch(batch), Some(undo), after)) => {
                 self.apply(after);
                 if reply.send(Ok(Claim::Batch(batch))).is_err() {
                     self.return_claim(member, input, undo).await;
                 }
             }
-            Ok((claim, _, after)) => self.answer("claim_deliveries", reply, Ok((claim, after))),
-            Err(error) => self.answer("claim_deliveries", reply, Err(error)),
+            Ok((claim, _, after)) => self.answer(command, reply, Ok((claim, after))),
+            Err(error) => self.answer(command, reply, Err(error)),
         }
     }
 
@@ -1397,6 +1453,8 @@ mod tests {
         Added(MemberId),
         Wake(MemberId),
         Stop(MemberId, bool),
+        /// M4 (`docs/design-m4.md`, section 7.4).
+        Urgent(MemberId),
     }
 
     type WakeCheck = Box<dyn Fn(&MemberId) + Send + Sync>;
@@ -1425,7 +1483,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|signal| match signal {
                     Signal::Wake(member) => Some(member),
-                    Signal::Added(_) | Signal::Stop(..) => None,
+                    Signal::Added(_) | Signal::Stop(..) | Signal::Urgent(_) => None,
                 })
                 .collect()
         }
@@ -1445,6 +1503,10 @@ mod tests {
 
         fn stop_member(&self, member: MemberId, end_session: bool) {
             self.lock().push(Signal::Stop(member, end_session));
+        }
+
+        fn urgent(&self, member: MemberId) {
+            self.lock().push(Signal::Urgent(member));
         }
     }
 
@@ -2973,6 +3035,100 @@ mod tests {
             })
             .collect();
         assert_eq!(counts, [1, 2]);
+    }
+
+    /// M4 (`docs/design-m4.md`, section 7.4): `urgent` comes after the
+    /// wakes, for each agent in `After.urgents`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn apply_sends_urgent_after_the_wakes() {
+        let mut h = Harness::new().await;
+        let hub = manual_hub(&mut h).await;
+        let (a, b) = (MemberId::from("a"), MemberId::from("b"));
+        hub.apply(After {
+            urgents: vec![a.clone()],
+            wakes: vec![a.clone(), b.clone()],
+            added: vec![b.clone()],
+            ..After::default()
+        });
+        assert_eq!(
+            h.link.take(),
+            [
+                Signal::Added(b.clone()),
+                Signal::Wake(a.clone()),
+                Signal::Wake(b),
+                Signal::Urgent(a)
+            ]
+        );
+    }
+
+    /// M4 (section 7.4): only an urgent stored message gives `urgent`, and
+    /// only for its agent recipients, after their wakes. A post of a normal
+    /// message gives no `urgent`. Until issue 2.1 the hub stores no urgent
+    /// message, so the test stores one with the writer of the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_urgent_stored_message_reaches_urgent_after_its_wake() {
+        let mut h = Harness::new().await;
+        let room = h.room(&["impl", "review"]).await;
+        h.link.take();
+        h.human_post(&room, draft(&["impl"], "one")).await.unwrap();
+        assert!(
+            !h.link
+                .take()
+                .iter()
+                .any(|signal| matches!(signal, Signal::Urgent(_))),
+            "a normal message gives no urgent"
+        );
+        let normal = h.all_messages(&room).await.remove(0);
+        let members = h.store.members(&room.id).await.unwrap();
+        let human = members
+            .iter()
+            .find(|member| member.kind == MemberKind::Human)
+            .unwrap();
+        let agents: Vec<&Member> = members
+            .iter()
+            .filter(|member| member.kind == MemberKind::Agent)
+            .collect();
+        assert_eq!(agents.len(), 2);
+        assert!(urgent_recipients(&normal, &agents).is_empty());
+
+        // The test helper: an urgent row to both agents and the human.
+        let mut hub = manual_hub(&mut h).await;
+        let to: Vec<MemberId> = members.iter().map(|member| member.id.clone()).collect();
+        let stored = hub
+            .writer
+            .append_message(
+                &crate::store::NewMessage {
+                    room_id: room.id.clone(),
+                    from: human.id.clone(),
+                    to: to.clone(),
+                    kind: MessageKind::Message,
+                    body: "now".to_owned(),
+                    reply_to: None,
+                    depth: 0,
+                    urgent: true,
+                    routing_state: RoutingState::Addressed,
+                    sent_in_turn: None,
+                },
+                &to,
+            )
+            .await
+            .unwrap();
+        let message = h.all_messages(&room).await.pop().unwrap();
+        assert_eq!(message, stored);
+        assert!(message.urgent);
+
+        let recipients: Vec<&Member> = members.iter().collect();
+        let after = After {
+            wakes: agents.iter().map(|agent| agent.id.clone()).collect(),
+            urgents: urgent_recipients(&message, &recipients),
+            ..After::default()
+        };
+        hub.apply(after);
+        let signals = h.link.take();
+        let ids: Vec<MemberId> = agents.iter().map(|agent| agent.id.clone()).collect();
+        let mut expected: Vec<Signal> = ids.iter().cloned().map(Signal::Wake).collect();
+        expected.extend(ids.into_iter().map(Signal::Urgent));
+        assert_eq!(signals, expected, "no urgent for the human");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -658,7 +658,8 @@ pub enum Input { /* M1 to M3 */
 }
 pub enum Effect { /* M1 to M3 */
     ClaimUrgent(InputId),
-    Steer(InputId, String),            // the rendered text; Debug shows only the length
+    Steer(InputId, TurnBatch),         // the actor renders it (7.5) with a new marker; Debug shows the seqs only
+    SteerTranscript { turn: TurnId, input: InputId },   // the `steered` row of 7.7; a record effect
     DropHandoffNote,                   // #311, section 13.1
 }
 pub struct MachineSetup { /* M1 to M3 */ pub last_route: Option<Route> }   // MemberStatus.route (6.3)
@@ -669,18 +670,21 @@ pub enum SupervisorError { /* M1 to M3 */ Timeout(usize) }   // release_key_rout
 
 | Hook | Where the glue calls it | What it does |
 | --- | --- | --- |
-| `steer::on_input` | `machine/mod.rs`, `handle`: the arms of `Input::Urgent`, `UrgentClaimed`, `Steered`, `DriverEvent::InputsCancelled` | The rows below |
-| `steer::on_turn_completed` | `machine/mod.rs`, the `TurnCompleted` arm, before the M1 effects | Adds the ended steered inputs to the one `FinishInputs` of the turn (7.4); sets `steer_held`, or, with `release_owed`, returns the held input (6.3) |
-| `steer::on_turn_started` | `machine/mod.rs`, the `TurnStarted` arm, before the M1 rows | Row 16 |
-| `steer::on_timer` | `machine/mod.rs`, the `Input::Timer` arm | The time limit of `steer_held` (rows 21, 22) |
-| `steer::after_step` | `machine/mod.rs`, `step`, after `advance` | With `want` and the row 1 condition: `ClaimUrgent`, and `want = false` (one claim for each `want`). This one place covers each change back to a plain delivery turn (an approval answered, a stop that did not come, a step that ended), so no other file needs a call |
-| `session::on_release_key_route` | `machine/mod.rs`, the arm of `Input::ReleaseKeyRoute` | Sets `release_owed` by the rule of 6.3 |
-| `session::release_gate` | `machine/mod.rs`: the first line of `advance`, the `SessionReady` arm, the `Claimed` arm | `DropDriver` at the first moment with no turn and no step (6.3); when it gives it, `advance` gives no other effect |
-| `session::on_session_ready` | `machine/mod.rs`, the `SessionReady` arm | `RouteChanged`; clears `release_owed` on `Subscription` (section 6.3) |
+| `steer::on_input(machine, input, out)` | `machine/mod.rs`, `handle`: the arms of `Input::Urgent`, `UrgentClaimed`, `Steered`; `on_event`: `DriverEvent::InputsCancelled` (as `Input::Driver`); `on_effect_failed`: `ClaimUrgent` and `Steer` (as `Input::EffectFailed`) | The rows below |
+| `steer::on_turn_completed(machine, &turn, stop, inputs, out) -> SteerTurnEnd` | `machine/mod.rs`, `on_turn_completed`, in the path of a turn that the machine started, before the M1 effects | Rows 14, 15, 15a. `SteerTurnEnd.finish`: the ended steered inputs, which the glue adds to the one `FinishInputs` of the turn (7.4). `SteerTurnEnd.held`: row 15; the glue keeps the member `running` and gives no `after_turn`. With `release_owed`, the hook gives the `FinishInputs` of the held input itself (6.3) |
+| `steer::on_turn_started(machine, &turn, out) -> bool` | `machine/mod.rs`, `on_turn_started`, before the M1 rows | Row 16. `true`: the hook took the turn, and the M1 rows do not run |
+| `steer::on_timer(machine, out) -> bool` | `machine/mod.rs`, `on_timer`, before the M1 rows | The time limit of `steer_held` (rows 21, 22). `true`: the timer was that limit |
+| `steer::after_step(machine, out)` | `machine/mod.rs`, `step`, after `advance` | With `want` and the row 1 condition: `ClaimUrgent`, and `want = false` (one claim for each `want`). This one place covers each change back to a plain delivery turn (an approval answered, a stop that did not come, a step that ended), so no other file needs a call |
+| `steer::on_turn_aborted(machine, out) -> Vec<InputId>` | `machine/mod.rs`, `abort_turn` and `end_open_work` | Rows 13 and 19: the open turn ends with no `TurnCompleted` (an exit, an error, a stop, a shutdown). The glue adds the returned steered inputs to the finish of the turn input, so the M1 exit rules decide their attempt (with no turn: one `FinishInputs` of their own) |
+| `session::on_release_key_route(machine, out)` | `machine/mod.rs`, the arm of `Input::ReleaseKeyRoute` | Sets `release_owed` by the rule of 6.3 |
+| `session::release_gate(machine, out) -> bool` | `machine/mod.rs`: the first line of `advance`; the `SessionReady` path, after `on_session_ready` and before the first turn; the `Claimed` arm, for a non-empty batch of the open claim | `DropDriver` at the first moment with no turn and no step (6.3). `true`: it gave `DropDriver`, and the caller gives no other effect. In the `Claimed` arm the glue then returns the batch (`claim = None`, `FinishInputs(Retry { count_attempt: false })`) |
+| `session::on_session_ready(machine, route, out)` | `machine/mod.rs`, the `SessionReady` path, before `Machine.route` takes the new route | `RouteChanged`; clears `release_owed` on `Subscription` (section 6.3) |
+| `session::on_effect_failed(machine, effect, out)` | `machine/mod.rs`, `on_effect_failed`: `DropHandoffNote` | #311 (13.1): the backoff of design 4.2 |
 | `Machine.route` from `MachineSetup.last_route` | `machine/mod.rs` (`Machine::with_setup`); `actor/mod.rs` fills it from `MemberStatus.route` where it builds `MachineSetup` | Section 6.3 |
-| `actor::steer::{claim, steer, transcript}` | `actor/mod.rs`, the arms of `Effect::ClaimUrgent`, `Steer`, and the transcript row | The effects |
+| `actor::steer::{claim, steer, transcript}` | `actor/mod.rs`, the arms of `Effect::ClaimUrgent`, `Steer`, `SteerTranscript` | The effects. A failed `SteerTranscript` is a record effect: the machine only logs it |
+| `actor::steer::stored_input(actor, &input) -> Option<String>` | `actor/mod.rs`, `begin_turn`, for the input of a delivery turn that is not the last prompt | Row 16: the stored text of a held steer for `turns.input` |
 | `actor::session::drop_handoff_note` | `actor/mod.rs`, the arm of `Effect::DropHandoffNote` | #311 (13.1) |
-| `MemberCommand::Urgent`, `ReleaseKeyRoute` | `actor/mod.rs`, `on_m3_command` (the M3 path of a command) | Push the input; `ReleaseKeyRoute` answers after its step |
+| `MemberCommand::Urgent`, `ReleaseKeyRoute` | `actor/mod.rs`, `on_m3_command` (the M3 path of a command) | Push the input; `ReleaseKeyRoute` of another provider is answered at once; else it answers after the step of its input |
 
 **The order of inputs.** The actor runs the effects of a step one at a time and pushes their results to its `ready` queue. It reads a new driver event only when `ready` is empty (`Actor::run` in `actor/mod.rs`). `ClaimUrgent` waits for the hub inside the effect, and `Steer` calls the driver with `side_call`, which returns after the write. Thus `UrgentClaimed` and `Steered` reach the machine before each driver event that comes after the call, also a `TurnCompleted`. A `TurnCompleted` that the driver read before the steer write is in the event channel, not in `ready`: the machine sees it after `Steered`, and the driver treats the steer by its rules (Claude: the line is held as the next turn; Codex: an error result gives `InputsCancelled`). The machine test of each row checks this order with a scripted actor.
 
@@ -696,10 +700,10 @@ pub enum SupervisorError { /* M1 to M3 */ Timeout(usize) }   // release_key_rout
 | 4 | `needs_approval`, a step, `starting`, the member state `held`, stop asked, `steer_held`, `release_owed` | `Urgent` | same | `want = true`; `after_step` claims when row 1 holds again |
 | 5 | `idle` | `Urgent` | as `Wake` (M1) | The normal claim takes the urgent delivery |
 | 6 | `error`, `stopped` | `Urgent` | same | None |
-| 7 | can steer except `call` | `UrgentClaimed(id, Some(batch))` | `running` | `Steer(id, render_steer_input(..))` |
+| 7 | can steer except `call` | `UrgentClaimed(id, Some(batch))` | `running` | `Steer(id, batch)`; the actor renders it with `render_steer_input` |
 | 8 | any | `UrgentClaimed(id, None)` | same | `call = None` |
 | 9 | not "can steer except `call`" (a stop was asked, a request opened, the turn ended) | `UrgentClaimed(id, Some(_))` | same | `FinishInputs([id], Retry { count_attempt: false })`; `call = None`; `want = true` |
-| 10 | any | `Steered(id, Ok)` | same | `steered += id`; `Transcript(steered row)`; `call = None` |
+| 10 | any | `Steered(id, Ok)` | same | `steered += id`; `SteerTranscript { turn, input: id }`; `call = None` |
 | 11 | any | `Steered(id, Err(NotSteerable \| Unsupported \| TurnRunning))` | same | `FinishInputs([id], Retry { count_attempt: false })`; `call = None` |
 | 12 | any | `Steered(id, Err(Timeout))` | same | As `Ok`: the line can be written. The driver ends the input (7.2 rules) |
 | 13 | any | `Steered(id, Err(Exited))` | as the M1 exit row | The input joins the inputs of the turn: the exit rules decide its attempt |
@@ -1114,6 +1118,22 @@ Total on the subscription: L1 to L4 about 9 real turns and 1 compaction step, wi
 | design-m3 15 `ready_owed` | One slot for each session row (13.1) |
 | design-m3 13.5 the agent form | Texts from `ProviderStatus.texts` (5.5); the role default fill (9) |
 | `logging.rs` "Rotating log files … are not set up yet" | Section 12, with `attach_file` |
+
+**Adjustments of the contracts issue 0.1b (#314).** The issue found these gaps and closed them in the code and in this document:
+
+- **`Effect::Steer(InputId, TurnBatch)`**, not `Steer(InputId, String)`. The machine has no I/O and no random source, and the marker of design 4.2 is random (`TurnMarker::random`). So the actor renders the text, as for `Prompt`, and keeps the copy with no marker for the transcript row and for `turns.input` of a held steer (`actor::steer::stored_input`). Row 7 of 7.6 says so.
+- **`Effect::SteerTranscript { turn, input }`** is new: the `steered` row of 7.7 (row 10). The actor keeps the text, so the machine names only the turn and the input. A failure only logs, as for `Transcript`.
+- **The hook table of 7.6** gives the signature of each hook and its return value: `on_turn_completed` returns `SteerTurnEnd { finish, held }`; `on_turn_started` and `on_timer` return `true` when they took the input; `release_gate` returns `true` when it gave `DropDriver`. New hooks: `steer::on_turn_aborted` (rows 13 and 19: the steered inputs join the finish of the turn input in `abort_turn` and `end_open_work`), `session::on_effect_failed` (a failed `DropHandoffNote`), and `actor::steer::stored_input` (row 16). The failures of `ClaimUrgent` and `Steer` reach `steer::on_input` as `Input::EffectFailed`.
+- **`release_gate` in the `Claimed` arm** runs only for a non-empty batch of the open claim. When it gives `DropDriver`, the glue returns the batch with no attempt (6.3, "A `Claimed` batch that arrives after the flag"). In the `SessionReady` path it runs after `on_session_ready`, so that a `Subscription` route clears `release_owed` first.
+- **The release fan-out** (6.3): one task of the `JoinSet` of the manager waits for the answers, with `Limits::start`. The answer of an actor that ends is the drop of its reply: the queued command drops with the inbox of the actor (or a forward task refuses it). So `on_task_end` does not count answers. At the limit the log names each member that did not answer. An actor answers `ReleaseKeyRoute` at once when the provider is another one, and also in its stop loop and in the loop after a load error.
+- **`forget_room`** (8.3) keeps one `ForgetWaiter` for each call and an `AbortHandle` for each task of a member (`Actor`, `Cleanup`, `EndSession`, `Forward`). While a waiter exists, the end of a task of its members starts no new task for them: no end of a session row, no cleanup, no pending start, no restart. The commands that wait in a forward queue of these members get `UnknownMember`. The waiter clears their `crashed` and `stopping` entries when it answers.
+- **`MachineSetup.last_route`** is the first value of `Machine.route`. The property test model of PR #305 sets it to `None`; issue 1.3 changes that model.
+- **`SupervisorError::Timeout(usize)`** maps to the command error kind `unavailable` (`error.rs`).
+- **The store keys of 4.3** are read with the lenient rule: a missing key or a value that does not parse gives the `Default`, and the warning names the key, the line and the column only. `settings.agent_defaults` (M3) keeps its rule (`Corrupt`).
+- **The commands of 14.1.** `get_room_defaults`, `set_room_defaults` (the ranges of `hub::validate::validate_settings`; the error kind `invalid`), `get_provider_settings`, `get_notification_settings` and `set_notification_settings` are built. `choose_cli_path`, `clear_cli_path`, `set_provider_settings` (issue 3.2), `send_test_notification` (issue 4.2), `get_data_info`, `reveal_data_dir`, `export_room` and `delete_room` (issue 4.1) return `NotImplemented` (the error kind `internal`).
+- **`RoomEventKind::RouteChanged`** names a member. The hub (`event_member` in `hub/members.rs`) and the actor (`own_event`) know it, so the event reaches the member as the M3 member events.
+- **`tests/architecture.rs`**: `catalog` is in the provider-free list. `notify` and `export` are checked when their folder exists (issues 4.1, 4.2 move them to the list). A new check permits a `DELETE` of a supervisor table only in `store/supervisor.rs` and in `delete_room` of `store/hub.rs` (4.2).
+- **`tests/m1_scenario.rs`**: the lists `STUBS_M4_320`, `STUBS_M4_321`, `STUBS_M4_324` (empty: the steer hooks keep the M3 behaviour and return no `NotImplemented`), `STUBS_M4_325`, `STUBS_M4_327` and `STUBS_M4_328`. A test fails when a listed file has no stub left, so that the issue empties its list.
 
 **Adjustments of the contracts issue 0.1a (#313).** The issue found these gaps and closed them in the code and in this document:
 

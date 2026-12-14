@@ -201,6 +201,10 @@ export const approvalChanged = (payload: ApprovalView): CoreEvent => ({
   name: "approval://changed",
   payload,
 });
+export const roomDeleted = (roomId: string): CoreEvent => ({
+  name: "room://deleted",
+  payload: { roomId },
+});
 
 /** One turn of the transcript drawer. */
 export function turn(id: string, change: Partial<TranscriptTurn> = {}): TranscriptTurn {

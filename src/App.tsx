@@ -6,10 +6,11 @@ import { errorText } from "./core/coreText";
 import type { CoreError } from "./core/errors";
 import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
 import { type RoomCalls, RoomView } from "./features/room/RoomView";
-import { SettingsPage } from "./features/settings/SettingsPage";
+import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { Wizard, type WizardProps } from "./features/wizard/Wizard";
 import type { CoreActions, CoreApi } from "./state/controller";
+import type { UiState } from "./state/reducer";
 import { useCore } from "./state/useCore";
 import "./App.css";
 
@@ -233,10 +234,65 @@ export function App(props: { api?: CoreApi }): JSX.Element {
           defaults={state.agentDefaults}
           onSave={actions.saveAgentDefaults}
           onClose={actions.closeSettings}
+          providers={state.providers}
+          loadModels={(provider) => actions.listModels(provider, false)}
+          {...settingsGroups(state, actions)}
         />
       </div>
     );
   }
+}
+
+/**
+ * The props of the M4 settings groups (docs/design-m4.md, section 14.3). A
+ * group whose value the core did not give yet gets `null`, and does not show.
+ */
+function settingsGroups(
+  state: UiState,
+  actions: CoreActions,
+): Pick<
+  SettingsPageProps,
+  "providersGroup" | "roomDefaultsGroup" | "notificationsGroup" | "dataGroup"
+> {
+  const providerSettings = state.providerSettings;
+  return {
+    providersGroup:
+      providerSettings === null
+        ? null
+        : {
+            statuses: state.providers,
+            settings: providerSettings,
+            onCheckAgain: actions.refreshProviders,
+            onChooseCli: actions.chooseCliPath,
+            onClearCli: actions.clearCliPath,
+            onSetApiKeyFallback: (provider, on) =>
+              actions.saveProviderSettings({
+                ...providerSettings,
+                apiKeyFallback: { ...providerSettings.apiKeyFallback, [provider]: on },
+              }),
+          },
+    roomDefaultsGroup:
+      state.roomDefaults === null
+        ? null
+        : { defaults: state.roomDefaults, onSave: actions.saveRoomDefaults },
+    notificationsGroup:
+      state.notificationSettings === null
+        ? null
+        : {
+            settings: state.notificationSettings,
+            onSave: actions.saveNotificationSettings,
+            onTest: actions.sendTestNotification,
+          },
+    dataGroup:
+      state.dataInfo === null
+        ? null
+        : {
+            info: state.dataInfo,
+            rooms: Object.values(state.rooms),
+            onReveal: actions.revealDataDir,
+            onExport: actions.exportRoom,
+          },
+  };
 }
 
 /** The first screen of the wizard (`initialView`, docs/design-m2.md 11.5). */

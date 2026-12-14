@@ -802,6 +802,20 @@ async function runSwitches(
     readTranscript: unused,
     getAgentDefaults: () => Promise.resolve(AGENT_DEFAULTS),
     setAgentDefaults: unused,
+    // M4: the settings page does not open in this test.
+    chooseCliPath: unused,
+    clearCliPath: unused,
+    getProviderSettings: unused,
+    setProviderSettings: unused,
+    getRoomDefaults: unused,
+    setRoomDefaults: unused,
+    getNotificationSettings: unused,
+    setNotificationSettings: unused,
+    sendTestNotification: unused,
+    getDataInfo: unused,
+    revealDataDir: unused,
+    exportRoom: unused,
+    deleteRoom: unused,
   };
 
   /** The core sends an event, or loses it (with a resync later) when `lossy`. */

@@ -20,9 +20,11 @@
 //! Tests that check what the core logs use [`capture`].
 //!
 //! Rotating log files in the app data directory (PRD 12, "Logs") are not set up
-//! yet.
+//! yet. [`attach_file`] is the M4 contract of issue 1.2 (`docs/design-m4.md`,
+//! section 12); it does nothing until that issue fills it.
 
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tracing::Dispatch;
@@ -76,6 +78,14 @@ pub fn init() {
                 .with_filter(filter),
         )
         .try_init();
+}
+
+/// M4 (`docs/design-m4.md`, section 12): gives the file layer its folder,
+/// `<dir>`, after the data directory is known and `instance::claim` gave
+/// `Claim::First`. A second call does nothing. Issue 1.2 fills it; until then
+/// it does nothing, and the core logs only to standard error.
+pub fn attach_file(dir: &Path) {
+    let _ = dir;
 }
 
 /// The log lines of one test, in memory. Drop it to stop the capture.

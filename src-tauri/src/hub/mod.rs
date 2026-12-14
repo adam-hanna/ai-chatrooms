@@ -11,8 +11,10 @@
 //! and the post and claim flows. The M2 parts each have one file:
 //! `lifecycle.rs`, `moderation.rs`, `guardrails.rs` and `batch.rs`, with the
 //! hooks of `docs/design-m2.md`, section 5.2. `members.rs` holds the M3
-//! commands (`docs/design-m3.md`, section 11). Provider names stay out of
-//! this module.
+//! commands (`docs/design-m3.md`, section 11) and the M4 commands
+//! `ClaimUrgent` and `DeleteRoom` (`docs/design-m4.md`, sections 7.4 and
+//! 8.3). The hub never waits for the supervisor (section 8.3). Provider names
+//! stay out of this module.
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,7 +24,7 @@ use crate::model::{
     PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId, RoomPatch, RoomSnapshot, RoomState,
     RoomSummary, RoutingState, Seq, TurnId,
 };
-use crate::store::{InputOutcome, StoreError};
+use crate::store::{DeletedRoom, InputOutcome, StoreError};
 
 pub mod actor;
 pub mod batch;
@@ -154,6 +156,20 @@ pub enum HubCommand {
         member: MemberId,
         after: u64,
         reply: Reply<()>,
+    },
+    // M4 (`docs/design-m4.md`, sections 7.4 and 8.3): `members.rs`.
+    /// The urgent claim of a steer: only the `pending` urgent deliveries of
+    /// the member, as one batch with `items` only.
+    ClaimUrgent {
+        member: MemberId,
+        input: InputId,
+        reply: Reply<Claim>,
+    },
+    /// Deletes a closed room and each of its rows. The hub does not call the
+    /// supervisor: the command calls `SupervisorHandle::forget_room` first.
+    DeleteRoom {
+        room: RoomId,
+        reply: Reply<DeletedRoom>,
     },
 }
 
@@ -304,6 +320,13 @@ pub trait SupervisorLink: Send + Sync {
     /// default does nothing, as [`Self::member_edited`].
     fn context_request(&self, member: MemberId, request: ContextRequest, trigger: ContextTrigger) {
         let _ = (member, request, trigger);
+    }
+    /// M4: an urgent message for the member is committed
+    /// (`docs/design-m4.md`, section 7.4). The hub calls it after the `wake`
+    /// of the same member. The default does nothing, as
+    /// [`Self::member_edited`].
+    fn urgent(&self, member: MemberId) {
+        let _ = member;
     }
 }
 
@@ -732,6 +755,36 @@ impl HubHandle {
             reply,
         })
         .await
+    }
+
+    /// M4: the urgent claim of a steer (`docs/design-m4.md`, section 7.4).
+    /// Only the `pending` urgent deliveries of the member, as one batch with
+    /// `items` only. [`Claim::Nothing`] when none waits, the room is paused or
+    /// closed, or the member is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn claim_urgent(&self, member: MemberId, input: InputId) -> Result<Claim, HubError> {
+        self.request(|reply| HubCommand::ClaimUrgent {
+            member,
+            input,
+            reply,
+        })
+        .await
+    }
+
+    /// M4: deletes a closed room and each of its rows (section 8.3). Call
+    /// `SupervisorHandle::forget_room` first: the hub does not wait for the
+    /// supervisor.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`]: `InvalidRoomState` for a room that is not
+    /// closed.
+    pub async fn delete_room(&self, room: RoomId) -> Result<DeletedRoom, HubError> {
+        self.request(|reply| HubCommand::DeleteRoom { room, reply })
+            .await
     }
 
     /// Asks the hub to handle its queue and stop. Returns when it stopped, or

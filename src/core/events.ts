@@ -12,6 +12,7 @@ import type { CoreResync } from "../bindings/CoreResync";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RoomDeleted } from "../bindings/RoomDeleted";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomSummary } from "../bindings/RoomSummary";
 
@@ -25,6 +26,7 @@ export const EVENTS = {
   messageAppended: "message://appended",
   providersChanged: "providers://changed",
   roomChanged: "room://changed",
+  roomDeleted: "room://deleted",
   roomEvent: "room://event",
 } as const;
 
@@ -40,6 +42,8 @@ export type EventPayloads = {
   [EVENTS.messageAppended]: MessageView;
   [EVENTS.providersChanged]: ProviderStatus[];
   [EVENTS.roomChanged]: RoomSummary;
+  /** A closed room and its rows were deleted (docs/design-m4.md, section 8.3). */
+  [EVENTS.roomDeleted]: RoomDeleted;
   /** A room event: a join, a pause, a guardrail (docs/design-m2.md, section 3.4). */
   [EVENTS.roomEvent]: RoomEventView;
 };
@@ -68,6 +72,11 @@ export function onCoreReady(handler: (info: AppInfo) => void): Promise<UnlistenF
 /** Calls `handler` when a room is made or its state changes. */
 export function onRoomChanged(handler: (room: RoomSummary) => void): Promise<UnlistenFn> {
   return on(EVENTS.roomChanged, handler);
+}
+
+/** Calls `handler` when a closed room was deleted. */
+export function onRoomDeleted(handler: (deleted: RoomDeleted) => void): Promise<UnlistenFn> {
+  return on(EVENTS.roomDeleted, handler);
 }
 
 /** Calls `handler` when the status or the pending count of a member changes. */
