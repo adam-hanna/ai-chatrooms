@@ -1598,9 +1598,6 @@ mod tests {
         manager.forget_room(RoomId::from("room"), vec![member.clone()], reply);
         assert!(answer.try_recv().is_err());
         assert!(!manager.crashed[&member].restart_requested);
-        // The guard of `cleanup_ended`: a requested restart does not start
-        // an actor while the waiter is open.
-        manager.crashed.get_mut(&member).unwrap().restart_requested = true;
 
         // No new task while the waiter is open.
         assert!(matches!(
@@ -1610,6 +1607,9 @@ mod tests {
         manager.start_actor(member.clone());
         manager.stop_member(&member, true);
         assert_eq!(manager.owners.len(), 2, "no new task");
+        // The guard of `cleanup_ended`: a requested restart does not start
+        // an actor while the waiter is open.
+        manager.crashed.get_mut(&member).unwrap().restart_requested = true;
         assert!(!manager.actors.contains_key(&member));
 
         cleanup.send(()).unwrap();
@@ -1628,6 +1628,49 @@ mod tests {
         assert!(answer.try_recv().unwrap().is_ok());
         assert!(manager.crashed.is_empty());
         assert!(manager.tasks.is_empty());
+    }
+
+    /// Section 8.3: the waiter counts each task kind of a member, and no
+    /// other task.
+    #[test]
+    fn the_waiter_counts_the_four_task_kinds_of_a_member() {
+        let member = MemberId::from("m");
+        for owner in [
+            Owner::Actor(member.clone()),
+            Owner::Cleanup(member.clone()),
+            Owner::EndSession(member.clone()),
+            Owner::Forward(member.clone()),
+        ] {
+            assert_eq!(owner.member(), Some(&member));
+        }
+        for owner in [
+            Owner::Sessions(ProviderId::from("p")),
+            Owner::Release(ProviderId::from("p")),
+            Owner::Approval(ApprovalId::from("a")),
+        ] {
+            assert_eq!(owner.member(), None);
+        }
+    }
+
+    /// Section 7.4: the manager sends `Urgent` of the hub link to the
+    /// inbox of the actor.
+    #[tokio::test]
+    async fn the_manager_gives_urgent_to_the_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _clock) = m4_manager(&dir).await;
+        let member = MemberId::from("m");
+        let (link, mut inbox, _signals) = MemberLink::new(4);
+        let actor = tokio::spawn(std::future::pending::<()>());
+        manager.actors.insert(member.clone(), (link, actor.id()));
+        let (handle, rx) = super::super::supervisor_channel();
+        let run = tokio::spawn(manager.run(rx));
+        crate::hub::SupervisorLink::urgent(&handle, member);
+        let command = tokio::time::timeout(Duration::from_secs(10), inbox.recv())
+            .await
+            .unwrap();
+        assert!(matches!(command, Some(MemberCommand::Urgent)));
+        run.abort();
+        actor.abort();
     }
 
     /// Section 8.3: an actor that ends after its `Shutdown` with a pending

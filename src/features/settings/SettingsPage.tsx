@@ -11,6 +11,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { CoreError } from "../../core/errors";
 import { AgentDefaultsGroup } from "./AgentDefaultsGroup";
 import { DataGroup, type DataGroupProps } from "./DataGroup";
+import { NotBuiltGroup } from "./NotBuilt";
 import { NotificationsGroup, type NotificationsGroupProps } from "./NotificationsGroup";
 import { ProvidersGroup, type ProvidersGroupProps } from "./ProvidersGroup";
 import { ReadFailedGroup } from "./ReadFailedGroup";
@@ -75,6 +76,12 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
   function group(name: keyof GroupErrors, shown: ReactNode): ReactNode {
     const error = props.groupErrors?.[name] ?? null;
     const hasValue = props[name] != null;
+    if (error?.kind === "internal" && !hasValue) {
+      // A command that a later M4 issue builds answers `NotImplemented`
+      // (the kind `internal`): the group is not built yet, so no error and
+      // no Try again.
+      return <NotBuiltGroup title={GROUP_TITLES[name]} />;
+    }
     return (
       <>
         {error !== null && (

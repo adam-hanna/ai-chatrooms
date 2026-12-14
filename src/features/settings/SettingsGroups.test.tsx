@@ -122,6 +122,24 @@ test("a failed read again shows its error above the group with its older value",
   expect(screen.getAllByText("Not built yet.")).toHaveLength(1);
 });
 
+test("a read that is not built yet (the kind internal) shows Not built yet, not an error", async () => {
+  render(
+    <SettingsPage
+      defaults={BUILT_IN_DEFAULTS}
+      onSave={done}
+      onClose={() => undefined}
+      dataGroup={null}
+      groupErrors={{ dataGroup: new CoreError("internal", "not implemented") }}
+      onRetryRead={() => Promise.resolve()}
+    />,
+  );
+  await settle();
+  const data = screen.getByRole("group", { name: "Data" });
+  expect(within(data).getByText("Not built yet.")).toBeTruthy();
+  expect(within(data).queryByRole("alert")).toBeNull();
+  expect(within(data).queryByRole("button", { name: "Try again" })).toBeNull();
+});
+
 test("Escape closes the page only in a form of a group, as in M3", async () => {
   const onClose = vi.fn();
   render(<SettingsPage defaults={BUILT_IN_DEFAULTS} onSave={done} onClose={onClose} />);
