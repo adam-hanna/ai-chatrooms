@@ -36,10 +36,6 @@ use super::protocol::{ProtocolError, redact_bus_url};
 use crate::drivers::{CompactionCause, DriverEvent, ErrorKind, StopReason};
 use crate::model::{InputId, TurnId, UnixMillis};
 
-/// The CLI versions whose recordings the tests replay. Each one has the
-/// directory `tests/fixtures/codex-<version>/`.
-pub const TESTED_VERSIONS: &[&str] = &["0.158.0", "0.177.4"];
-
 /// Makes the `TurnId` of each turn. The driver gives `TurnId::new_v7`, a test
 /// gives a counter.
 pub type TurnIdSource = Box<dyn FnMut() -> TurnId + Send>;
@@ -1585,6 +1581,17 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::{Value, json};
 
+    /// The CLI versions whose recorded output the tests replay: the
+    /// `testedVersions` of the catalog entry (`docs/design-m4.md`, section
+    /// 5.1). Each version has the directory
+    /// `tests/fixtures/<provider>-<version>/`, and a test fails when it is
+    /// missing.
+    static TESTED_VERSIONS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let catalog = crate::catalog::builtin().unwrap();
+        let id = crate::model::ProviderId::from(super::super::factory::PROVIDER_ID);
+        catalog.entry(&id).unwrap().tested_versions.clone()
+    });
+
     use super::test_support::{
         Replay, fixtures_root, recorded_result, replay, run_dir, stdout_lines, summary,
         version_dir_in,
@@ -1715,7 +1722,7 @@ mod tests {
     #[test]
     fn each_tested_version_has_a_fixture_directory_with_runs() {
         assert!(!TESTED_VERSIONS.is_empty());
-        for version in TESTED_VERSIONS {
+        for version in TESTED_VERSIONS.iter() {
             let dir = version_dir_in(&fixtures_root(), version)
                 .unwrap_or_else(|error| panic!("fixtures of codex {version}: {error}"));
             let runs = names(&dir);
@@ -1741,7 +1748,7 @@ mod tests {
 
     #[test]
     fn each_run_of_each_tested_version_replays_with_no_error_and_keeps_the_turn_rules() {
-        for version in TESTED_VERSIONS {
+        for version in TESTED_VERSIONS.iter() {
             let dir = version_dir_in(&fixtures_root(), version).unwrap();
             for run in names(&dir) {
                 let replay = replay(&dir.join(&run));
@@ -1821,7 +1828,7 @@ mod tests {
         let ids = regex::Regex::new(r#""(chatgptAccountId|accountId|installationId)":"([^"]*)""#)
             .unwrap();
         let mut files = 0;
-        for version in TESTED_VERSIONS {
+        for version in TESTED_VERSIONS.iter() {
             let dir = version_dir_in(&fixtures_root(), version).unwrap();
             for run in names(&dir) {
                 for file in ["stdout.jsonl", "stdin.txt", "meta.json"] {

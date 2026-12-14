@@ -918,6 +918,7 @@ pub fn driver_error_name(error: &DriverError) -> &'static str {
         DriverError::Process(_) => "Process",
         DriverError::RestartNeeded(_) => "RestartNeeded",
         DriverError::SessionBusy(_) => "SessionBusy",
+        DriverError::NotSteerable(_) => "NotSteerable",
     }
 }
 
@@ -945,7 +946,8 @@ impl fmt::Debug for RedactedDriverError<'_> {
             | DriverError::Protocol(_)
             | DriverError::Process(_)
             | DriverError::RestartNeeded(_)
-            | DriverError::SessionBusy(_) => write!(f, "{name}(..)"),
+            | DriverError::SessionBusy(_)
+            | DriverError::NotSteerable(_) => write!(f, "{name}(..)"),
         }
     }
 }
@@ -1074,6 +1076,10 @@ impl fmt::Debug for RedactedEvent<'_> {
                 .field("recoverable", recoverable)
                 .finish_non_exhaustive(),
             DriverEvent::Exited { code } => f.debug_struct("Exited").field("code", code).finish(),
+            DriverEvent::InputsCancelled { inputs } => f
+                .debug_struct("InputsCancelled")
+                .field("inputs", &SafeIds(inputs))
+                .finish(),
         }
     }
 }
@@ -1374,7 +1380,10 @@ fn definite_launch_error(error: &DriverError) -> Option<MemberErrorKind> {
     match error {
         DriverError::LoginNeeded(_) => Some(MemberErrorKind::LoginNeeded),
         DriverError::StartCheck { .. } => Some(MemberErrorKind::StartCheckFailed),
-        DriverError::Unsupported(_) | DriverError::InvalidConfig(_) => Some(MemberErrorKind::Other),
+        // M4: a launch never steers, so `NotSteerable` is a bug of a driver.
+        DriverError::Unsupported(_)
+        | DriverError::InvalidConfig(_)
+        | DriverError::NotSteerable(_) => Some(MemberErrorKind::Other),
         // #308: another process of the CLI holds the session. It is not a
         // crash, so no automatic restart uses an attempt on it. Retry
         // resumes the same session again (`docs/design-m3.md`, section 9.3).
@@ -1405,6 +1414,7 @@ fn event_name(event: &DriverEvent) -> &'static str {
         DriverEvent::Compacted { .. } => "Compacted",
         DriverEvent::Error { .. } => "Error",
         DriverEvent::Exited { .. } => "Exited",
+        DriverEvent::InputsCancelled { .. } => "InputsCancelled",
     }
 }
 
@@ -3141,6 +3151,12 @@ impl Machine {
                 self.on_permission(event, out);
             }
             DriverEvent::Compacted { .. } => self.on_compacted(event, out),
+            // M4: no driver sends it until the steer of waves 2 and 3
+            // (`docs/design-m4.md`, section 7.6). Issue 3.1 returns the
+            // inputs to `pending` with no attempt.
+            DriverEvent::InputsCancelled { .. } => {
+                Self::log(out, "InputsCancelled is ignored until the steer is built");
+            }
         }
     }
 
@@ -7998,6 +8014,7 @@ mod tests {
                         body: format!("{n}").repeat(body_bytes),
                         kind: None,
                         reply_to: None,
+                        urgent: false,
                     },
                 )
                 .await

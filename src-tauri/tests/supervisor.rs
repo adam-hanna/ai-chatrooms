@@ -31,7 +31,7 @@ use ai_chatrooms::drivers::fake::{
 };
 use ai_chatrooms::drivers::{
     AgentDriver, BusUrl, Capabilities, CredentialState, Decision, DriverContext, DriverError,
-    DriverEvent, DriverFactory, DriverResult, ModelInfo, ProviderDescriptor, SessionSummary,
+    DriverEvent, DriverFactory, DriverResult, ModelList, ProviderDescriptor, SessionSummary,
     StartCheck, StopReason, TurnInput,
 };
 use ai_chatrooms::events::{EventSink, UiEvent};
@@ -234,6 +234,7 @@ impl FakeBus for TestBus {
                     body: args["body"].as_str().unwrap_or_default().to_owned(),
                     kind,
                     reply_to: None,
+                    urgent: false,
                 };
                 let receipt = self
                     .hub
@@ -416,7 +417,7 @@ impl AgentDriver for TestDriver {
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
-    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+    async fn list_models(&mut self) -> DriverResult<ModelList> {
         self.check("list_models");
         self.inner.list_models().await
     }
@@ -985,6 +986,7 @@ impl Harness {
             body: body.to_owned(),
             kind: None,
             reply_to: None,
+            urgent: false,
         };
         self.hub
             .post(PostOrigin::Human { room: room.clone() }, draft)
@@ -1465,6 +1467,7 @@ async fn one_turn_at_a_time_with_twenty_messages_that_arrive_during_turns() {
                 body: format!("message {index}"),
                 kind: None,
                 reply_to: None,
+                urgent: false,
             };
             hub.post(
                 PostOrigin::Human {
@@ -3957,9 +3960,12 @@ async fn list_models_gives_the_models_of_the_provider_through_the_manager() {
     use ai_chatrooms::error::ErrorKind;
     use ai_chatrooms::supervisor::SupervisorError;
     let h = Harness::start(Config::default()).await;
-    let models = ai_chatrooms::commands::list_models_with(&h.core, ProviderId::from(FAKE), false)
+    let options = ai_chatrooms::commands::list_models_with(&h.core, ProviderId::from(FAKE), false)
         .await
         .unwrap();
+    // M4: the command gives `ModelOptions` (`docs/design-m4.md`, section 5.4).
+    assert!(!options.from_fallback);
+    let models = options.models;
     let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(ids, [ai_chatrooms::drivers::fake::FAKE_MODEL]);
     assert!(models[0].is_default);
@@ -3969,6 +3975,8 @@ async fn list_models_gives_the_models_of_the_provider_through_the_manager() {
         .list_models(ProviderId::from(FAKE), false)
         .await
         .unwrap();
+    assert!(!again.from_fallback);
+    let again = again.models;
     assert_eq!(again.len(), 1);
     assert_eq!(
         h.fake.calls(&MemberId::from("models:fake")),

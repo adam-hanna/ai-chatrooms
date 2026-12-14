@@ -1805,6 +1805,7 @@ impl Runner {
             body,
             kind: kind.draft_kind(),
             reply_to,
+            urgent: false,
         };
         let receipt = self
             .h
@@ -2235,6 +2236,7 @@ impl Runner {
                     body,
                     kind: None,
                     reply_to: None,
+                    urgent: false,
                 };
                 let (entered, release) = self.h.rec.arm(true, HoldAt::Wake);
                 let command = tokio::spawn(async move { hub.post(origin, draft).await.map(drop) });
@@ -2328,6 +2330,7 @@ impl Runner {
                     body: self.body("q"),
                     kind: None,
                     reply_to: None,
+                    urgent: false,
                 };
                 let origin = self.origin(Who::Human);
                 queued(async move { hub.post(origin, draft).await })
@@ -2364,6 +2367,7 @@ impl Runner {
             body,
             kind: None,
             reply_to: None,
+            urgent: false,
         };
         let mut send = tokio::spawn(async move { hub.post(origin, draft).await });
         self.wait_held(entered, &mut send).await;
@@ -2401,6 +2405,7 @@ impl Runner {
                     body: "barrier".to_owned(),
                     kind: None,
                     reply_to: None,
+                    urgent: false,
                 },
             )
             .await
@@ -2458,6 +2463,7 @@ impl Runner {
             body: body.to_owned(),
             kind: None,
             reply_to,
+            urgent: false,
         };
         // A valid `to` for each sender: the human names agent 1, agent 0 names
         // the human.
@@ -2608,6 +2614,7 @@ impl Runner {
                     body: self.body(prefix),
                     kind: None,
                     reply_to: None,
+                    urgent: false,
                 };
                 Some(
                     self.h
@@ -2947,6 +2954,7 @@ async fn run_concurrent(plans: Vec<Vec<ConcurrentSend>>) {
                         body: body.clone(),
                         kind: None,
                         reply_to: None,
+                        urgent: false,
                     };
                     let receipt = hub.post(origin, draft).await.unwrap();
                     acked.push((send.room, receipt.seq, body, recipient));
@@ -4993,6 +5001,7 @@ impl Runner2 {
             body: body.clone(),
             kind: fyi.then_some(MessageKind::Fyi),
             reply_to,
+            urgent: false,
         };
         let answer = self.h.hub.post(self.origin(from), draft).await;
 

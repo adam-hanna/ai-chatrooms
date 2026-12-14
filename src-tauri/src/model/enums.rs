@@ -192,7 +192,7 @@ pub enum Effort {
 text_enum!(Effort { Low => "low", Medium => "medium", High => "high", Max => "max" });
 
 /// A permission preset (PRD 6.4). M1 runs each agent on `FullAuto`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionPreset {
@@ -303,6 +303,11 @@ pub enum CredentialState {
     LoginNeeded,
     ApiKey,
     NoCredential,
+    /// M4: a credential that the app does not use for an agent: an
+    /// `apiKeyHelper`, a token variable, a cloud provider, or a key in a
+    /// variable that is not in `key_variables` (`docs/design-m4.md`, section
+    /// 6.3).
+    OtherCredential,
     Unknown,
 }
 text_enum!(CredentialState {
@@ -310,6 +315,7 @@ text_enum!(CredentialState {
     LoginNeeded => "login_needed",
     ApiKey => "api_key",
     NoCredential => "no_credential",
+    OtherCredential => "other_credential",
     Unknown => "unknown",
 });
 
@@ -377,6 +383,9 @@ pub enum TurnEventKind {
     /// M3: a permission request and its answer (`docs/design-m3.md`,
     /// section 7.5).
     Permission,
+    /// M4: an urgent input that reached the running turn
+    /// (`docs/design-m4.md`, section 7.7).
+    Steered,
 }
 text_enum!(TurnEventKind {
     Text => "text",
@@ -384,6 +393,7 @@ text_enum!(TurnEventKind {
     ToolResult => "tool_result",
     Error => "error",
     Permission => "permission",
+    Steered => "steered",
 });
 
 /// Why a child process row ended: the column `child_processes.end_reason`

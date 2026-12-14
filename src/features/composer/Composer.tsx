@@ -273,7 +273,13 @@ export function Composer(props: {
     setError(null);
     setTimedOut(false);
     // The recipients are the ones that the "To" line shows now.
-    const draft: MessageDraft = { to: mentions.recipients, body: text, kind, replyTo: null };
+    const draft: MessageDraft = {
+      to: mentions.recipients,
+      body: text,
+      kind,
+      replyTo: null,
+      urgent: false,
+    };
     let late = false;
     timer.current = setTimeout(() => {
       if (current()) {

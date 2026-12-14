@@ -623,6 +623,7 @@ async fn post(core: &Core, room: &RoomId, to: &[&str], body: &str) -> i64 {
         body: body.to_owned(),
         kind: None,
         reply_to: None,
+        urgent: false,
     };
     post_message_with(core, room.clone(), draft)
         .await
@@ -1067,8 +1068,18 @@ async fn m2_1_two_rooms_with_real_agents() {
 
     // The core, with each CLI behind the recording wrapper.
     let factories: Vec<Arc<dyn DriverFactory>> = vec![
-        claude::factory::new_factory() as Arc<dyn DriverFactory>,
-        codex::factory::new_factory(),
+        claude::factory::new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ) as Arc<dyn DriverFactory>,
+        codex::factory::new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
     ];
     let mut cli_paths = BTreeMap::new();
     for factory in &factories {
@@ -1088,6 +1099,7 @@ async fn m2_1_two_rooms_with_real_agents() {
             probe: Probe::Given(probe_env(&[])),
             cli_paths,
             check_cli: true,
+            catalog: ai_chatrooms::cli_env::test_catalog(&[]),
         },
     );
     let core = Core::start_with(config).await.unwrap();
@@ -1650,7 +1662,17 @@ async fn m2_2_claude_queued_input_at_an_exit_and_recordings() {
     let resume_dir = temp.path().join("records-resume");
     records.dirs.push(("first".to_owned(), first_dir.clone()));
     records.dirs.push(("resume".to_owned(), resume_dir.clone()));
-    let rig = Rig::new(claude::factory::new_factory(), &[AGENT], &[]).await;
+    let rig = Rig::new(
+        claude::factory::new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ),
+        &[AGENT],
+        &[],
+    )
+    .await;
     records.versions = versions_of(&rig.service.statuses());
     let member = rig.member(AGENT);
     std::fs::write(rig.work.path().join("wait.sh"), WAIT_SH).unwrap();

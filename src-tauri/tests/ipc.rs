@@ -204,6 +204,9 @@ enum TsType {
     Literal(String),
     Array(Box<TsType>),
     Object(Vec<(String, TsType)>),
+    /// M4: a mapped type `{ [key in K]?: V }`, the binding of a map
+    /// (`ProviderTexts.presetHelp`, `ProviderSettings.apiKeyFallback`).
+    Map(Box<TsType>, Box<TsType>),
     Union(Vec<TsType>),
     Named(String),
 }
@@ -310,22 +313,45 @@ impl<'a> TsParser<'a> {
         name
     }
 
+    /// The fields of an object type, after its `{`.
+    fn object(&mut self) -> TsType {
+        let mut fields = Vec::new();
+        while !self.eat("}") {
+            self.space();
+            let key = if self.rest().starts_with('"') {
+                self.quoted()
+            } else {
+                self.ident()
+            };
+            self.expect(":");
+            fields.push((key, self.union()));
+            self.eat(",");
+        }
+        TsType::Object(fields)
+    }
+
+    /// A mapped type `[key in K]?: V }`, after its `{[`.
+    fn map(&mut self) -> TsType {
+        self.ident();
+        self.expect("in");
+        let key = self.union();
+        self.expect("]");
+        self.eat("?");
+        self.expect(":");
+        let value = self.union();
+        self.eat(",");
+        self.expect("}");
+        TsType::Map(Box::new(key), Box::new(value))
+    }
+
     fn term(&mut self) -> TsType {
         self.space();
         let mut ty = if self.eat("{") {
-            let mut fields = Vec::new();
-            while !self.eat("}") {
-                self.space();
-                let key = if self.rest().starts_with('"') {
-                    self.quoted()
-                } else {
-                    self.ident()
-                };
-                self.expect(":");
-                fields.push((key, self.union()));
-                self.eat(",");
+            if self.eat("[") {
+                self.map()
+            } else {
+                self.object()
             }
-            TsType::Object(fields)
         } else if self.rest().starts_with('"') {
             TsType::Literal(self.quoted())
         } else {
@@ -411,6 +437,16 @@ fn check_ts(value: &Value, ty: &TsType, path: &str) -> Result<(), String> {
             }
             for (key, field) in fields {
                 check_ts(&object[key], field, &format!("{path}.{key}"))?;
+            }
+            Ok(())
+        }
+        TsType::Map(key, field) => {
+            let Some(object) = value.as_object() else {
+                return fail("an object");
+            };
+            for (name, item) in object {
+                check_ts(&Value::String(name.clone()), key, &format!("{path}[key]"))?;
+                check_ts(item, field, &format!("{path}.{name}"))?;
             }
             Ok(())
         }

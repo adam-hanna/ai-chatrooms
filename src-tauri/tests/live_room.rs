@@ -98,8 +98,18 @@ async fn start_core(data: &std::path::Path, sink: &Arc<Sink>) -> (Core, ChildGua
         "0",
         data,
         vec![
-            claude::factory::new_factory() as Arc<dyn DriverFactory>,
-            codex::factory::new_factory(),
+            claude::factory::new_factory(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+            ) as Arc<dyn DriverFactory>,
+            codex::factory::new_factory(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+            ),
         ],
         Arc::clone(sink) as Arc<dyn EventSink>,
         provider_options(&[]),
@@ -286,6 +296,7 @@ async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
         body: TASK.to_owned(),
         kind: Some(MessageKind::Task),
         reply_to: None,
+        urgent: false,
     };
     post_message_with(&core, room.clone(), draft).await.unwrap();
 

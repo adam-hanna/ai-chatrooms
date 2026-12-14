@@ -1276,6 +1276,7 @@ pub(super) mod fixtures {
             body: body.into(),
             kind: None,
             reply_to: None,
+            urgent: false,
         }
     }
 

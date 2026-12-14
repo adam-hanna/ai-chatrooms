@@ -67,11 +67,6 @@ use crate::drivers::{
 };
 use crate::model::{Effort, InputId, Route, SessionId, TurnId, UnixMillis};
 
-/// The versions of Claude Code whose recorded output the tests replay. Each
-/// version has a fixture directory `tests/fixtures/claude-<version>/`, and a
-/// test fails when it is missing.
-pub const TESTED_VERSIONS: &[&str] = &["2.1.335", "2.1.341"];
-
 /// The longest `ToolResult.summary`, in bytes.
 pub const MAX_SUMMARY_BYTES: usize = 4096;
 
@@ -1689,6 +1684,17 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::json;
 
+    /// The CLI versions whose recorded output the tests replay: the
+    /// `testedVersions` of the catalog entry (`docs/design-m4.md`, section
+    /// 5.1). Each version has the directory
+    /// `tests/fixtures/<provider>-<version>/`, and a test fails when it is
+    /// missing.
+    static TESTED_VERSIONS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let catalog = crate::catalog::builtin().unwrap();
+        let id = crate::model::ProviderId::from(super::super::factory::PROVIDER_ID);
+        catalog.entry(&id).unwrap().tested_versions.clone()
+    });
+
     use super::super::protocol::{
         ControlBody, MAX_KEPT_VALUE_BYTES, MAX_LINE_BYTES, MAX_PROBLEMS_PER_LINE, SYNTHETIC_MODEL,
         control_request, parse_line, user_message,
@@ -1769,7 +1775,7 @@ mod tests {
     /// Each recorded stdout line of each tested version.
     static ALL_LINES: LazyLock<Vec<String>> = LazyLock::new(|| {
         let mut lines = Vec::new();
-        for version in TESTED_VERSIONS {
+        for version in TESTED_VERSIONS.iter() {
             let dir = fixture_dir_in(&fixtures_root(), version).unwrap();
             for file in files_below(&dir) {
                 let name = file.file_name().unwrap().to_string_lossy().into_owned();
@@ -2147,7 +2153,7 @@ mod tests {
     #[test]
     fn each_tested_version_has_a_fixture_directory() {
         assert!(!TESTED_VERSIONS.is_empty());
-        for version in TESTED_VERSIONS {
+        for version in TESTED_VERSIONS.iter() {
             fixture_dir_in(&fixtures_root(), version).unwrap();
         }
     }
@@ -2182,7 +2188,7 @@ mod tests {
     #[test]
     fn each_fixture_replays_and_each_turn_ends_one_time() {
         let mut replayed = 0;
-        for version in TESTED_VERSIONS {
+        for version in TESTED_VERSIONS.iter() {
             let root = fixture_dir_in(&fixtures_root(), version).unwrap();
             for file in files_below(&root) {
                 if file.file_name().unwrap() != "stdout.jsonl" {
@@ -4840,7 +4846,7 @@ mod tests {
     fn the_parser_logs_no_content() {
         const MARK: &str = "SECRET-7Q";
         let logs = crate::logging::capture(tracing::Level::TRACE);
-        for version in TESTED_VERSIONS {
+        for version in TESTED_VERSIONS.iter() {
             let root = fixture_dir_in(&fixtures_root(), version).unwrap();
             for file in files_below(&root) {
                 if file.file_name().unwrap() == "stdout.jsonl" {

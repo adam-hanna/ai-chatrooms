@@ -8,8 +8,11 @@
 //! `UiEvent::ProvidersChanged`. `ready` gives the supervisor a provider that
 //! can start an agent now.
 //!
-//! The service knows no provider. Each name, flag and route variable comes
-//! from a `ProviderDescriptor`. It never logs a value of the environment.
+//! The service knows no provider. Each flag and route variable comes from a
+//! `ProviderDescriptor`. M4: each name and login command comes from the
+//! catalog entry of the provider (`docs/design-m4.md`, section 5.4). A
+//! provider with no entry is not found. The service never logs a value of
+//! the environment.
 //!
 //! Each CLI run is a recorded child of the [`ProcessSpawner`] of the core
 //! (issue #141): it has a `child_processes` row, the watchdog and the startup
@@ -33,9 +36,10 @@ use super::{
     ProviderOptions, ReadyProvider, build_agent_env, discover, missing_flags,
     probe_login_shell_with,
 };
+use crate::catalog::{Catalog, ProviderEntry};
 use crate::drivers::{Capabilities, DriverFactory};
 use crate::events::{EventSink, UiEvent};
-use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus};
+use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus, Route};
 use crate::process::launcher::PIPE_GRACE;
 use crate::process::{
     ChildControl, ChildSpec, ExitInfo, GracefulSignal, ManagedChild, ProcessSpawner, platform,
@@ -66,6 +70,13 @@ pub struct ProviderService {
     cli_paths: BTreeMap<ProviderId, PathBuf>,
     check_cli: bool,
     probe_failed: bool,
+    /// M4: the provider catalog (`docs/design-m4.md`, section 5.4).
+    catalog: Catalog,
+    /// Unit tests only: the environment and the route that `ready` gives,
+    /// so that a test can tell them from [`Self::env`] (`docs/design-m4.md`,
+    /// section 6.3).
+    #[cfg(test)]
+    ready_override: Mutex<Option<(Arc<AgentEnv>, Route)>>,
     /// The result of the last refresh, in the order of `factories`.
     checks: Mutex<Vec<Check>>,
 }
@@ -139,6 +150,9 @@ impl ProviderService {
             cli_paths: options.cli_paths,
             check_cli: options.check_cli,
             probe_failed,
+            catalog: options.catalog,
+            #[cfg(test)]
+            ready_override: Mutex::new(None),
             checks: Mutex::new(Vec::new()),
         });
         service.refresh().await;
@@ -173,9 +187,17 @@ impl ProviderService {
             .collect()
     }
 
-    /// The environment of agent processes.
+    /// The shared environment of agent processes, with no route variable.
+    /// M4: a driver gets its environment from [`ReadyProvider::env`]. This
+    /// one is for the calls that are not a driver: git, the credential check
+    /// and the probe (`docs/design-m4.md`, section 6.3).
     pub fn env(&self) -> Arc<AgentEnv> {
         Arc::clone(&self.env)
+    }
+
+    /// The provider catalog (`docs/design-m4.md`, section 5.4).
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
     }
 
     /// The capabilities of the drivers of a provider, with no process
@@ -233,19 +255,63 @@ impl ProviderService {
         let credential = self.credential_state(factory.as_ref(), &executable).await;
         self.update_credential(provider, credential);
         match credential {
-            CredentialState::Subscription => Ok(ReadyProvider {
-                factory: Arc::clone(factory),
-                executable,
-            }),
+            // M4: the environment and the route of the drivers. Issue 3.2
+            // adds the API-key route (`docs/design-m4.md`, section 6.3).
+            CredentialState::Subscription => {
+                let (env, route) = self.ready_env();
+                Ok(ReadyProvider {
+                    factory: Arc::clone(factory),
+                    executable,
+                    env,
+                    route,
+                })
+            }
             CredentialState::LoginNeeded => Err(ProviderError::LoginNeeded {
                 provider: provider.clone(),
-                login_command: factory.descriptor().login_command.to_owned(),
+                login_command: self
+                    .entry(provider)
+                    .map(|entry| entry.login_command.clone())
+                    .unwrap_or_default(),
             }),
             credential => Err(ProviderError::NoSubscription {
                 provider: provider.clone(),
                 credential,
             }),
         }
+    }
+
+    /// The environment and the route of a ready provider: the shared
+    /// stripped environment and the subscription (M3). Issue 3.2 adds the
+    /// API-key route.
+    #[cfg(not(test))]
+    fn ready_env(&self) -> (Arc<AgentEnv>, Route) {
+        (Arc::clone(&self.env), Route::Subscription)
+    }
+
+    /// The test form of [`Self::ready_env`]: the value of
+    /// [`Self::override_ready_env`], else the value of the app.
+    #[cfg(test)]
+    fn ready_env(&self) -> (Arc<AgentEnv>, Route) {
+        self.ready_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| (Arc::clone(&self.env), Route::Subscription))
+    }
+
+    /// Unit tests only: `ready` gives this environment and this route from
+    /// now on.
+    #[cfg(test)]
+    pub(crate) fn override_ready_env(&self, env: Arc<AgentEnv>, route: Route) {
+        *self
+            .ready_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((env, route));
+    }
+
+    /// The catalog entry of a provider.
+    fn entry(&self, provider: &ProviderId) -> Option<&ProviderEntry> {
+        self.catalog.entry(provider)
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Check>> {
@@ -281,22 +347,45 @@ impl ProviderService {
     /// Finds, runs and checks the CLI of one provider.
     async fn check(&self, factory: &Arc<dyn DriverFactory>) -> Check {
         let descriptor = factory.descriptor();
-        let (located, run_cli) = self
-            .locate(&descriptor.id, descriptor.executable_name)
-            .await;
+        let entry = self.entry(&descriptor.id);
         let mut status = ProviderStatus {
             id: descriptor.id.clone(),
-            display_name: descriptor.display_name.to_owned(),
+            display_name: entry.map_or_else(
+                || descriptor.id.to_string(),
+                |entry| entry.display_name.clone(),
+            ),
             install: ProviderInstall::NotFound,
             missing_flags: Vec::new(),
             credential: CredentialState::Unknown,
-            login_command: descriptor.login_command.to_owned(),
+            login_command: entry
+                .map(|entry| entry.login_command.clone())
+                .unwrap_or_default(),
             probe_failed: self.probe_failed,
             usable: false,
             // `docs/design-m3.md`, section 3.5: the UI hides each control
             // that the driver does not support.
             capabilities: factory.capabilities().view(),
+            // M4: issues 1.1 and 3.2 fill these fields
+            // (`docs/design-m4.md`, sections 5 and 6).
+            source: None,
+            version_tested: None,
+            route: None,
+            api_key_fallback: false,
+            texts: Default::default(),
+            catalog_note: None,
         };
+        let Some(entry) = entry else {
+            // Each factory of the build has an entry (`tests/catalog_builtin.rs`).
+            tracing::warn!(
+                provider = %descriptor.id,
+                "the catalog has no entry for a provider; it is not found"
+            );
+            return Check {
+                location: Location::NotFound,
+                status,
+            };
+        };
+        let (located, run_cli) = self.locate(&descriptor.id, &entry.executable_name).await;
         let location = match located {
             Err(DiscoverError::NotFound) => Location::NotFound,
             Err(DiscoverError::ConfiguredPathMissing(path)) => {
@@ -709,6 +798,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+    use crate::catalog::{Catalog, ProviderEntry};
     use crate::cli_env::probe::tests::{RcHome, shells};
     use crate::drivers::fake::{FakeControl, FakeProvider};
     use crate::drivers::{
@@ -730,6 +820,9 @@ mod tests {
         store: Store,
         events: Arc<RecordingSink>,
         manager: Arc<ProcessManager>,
+        /// M4: the catalog entries of [`Fixture::descriptor`]. `start` adds
+        /// them to the catalog of its options.
+        entries: Mutex<BTreeMap<ProviderId, ProviderEntry>>,
     }
 
     impl Fixture {
@@ -742,7 +835,33 @@ mod tests {
                 store,
                 events: Arc::new(RecordingSink::new()),
                 manager,
+                entries: Mutex::new(BTreeMap::new()),
             }
+        }
+
+        /// The descriptor of a fake CLI. The fixture keeps its catalog
+        /// entry: the name "Fake CLI", the executable name and the login
+        /// command "fake-cli login".
+        fn descriptor(
+            &self,
+            id: &str,
+            executable_name: &str,
+            required_flags: &'static [&'static str],
+            undeclared_flags: &'static [&'static str],
+        ) -> ProviderDescriptor {
+            let entry = ProviderEntry {
+                display_name: "Fake CLI".to_owned(),
+                executable_name: executable_name.to_owned(),
+                login_command: "fake-cli login".to_owned(),
+                tested_versions: Vec::new(),
+                fallback_models: Vec::new(),
+                texts: Default::default(),
+            };
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(ProviderId::from(id), entry);
+            descriptor(id, required_flags, undeclared_flags)
         }
 
         /// Runs a CLI through the manager of the fixture, with the owner of
@@ -809,6 +928,11 @@ mod tests {
             factories: Vec<Arc<dyn DriverFactory>>,
             options: ProviderOptions,
         ) -> Arc<ProviderService> {
+            let mut catalog = options.catalog.clone();
+            for (id, entry) in self.entries.lock().unwrap().iter() {
+                catalog = catalog.with_entry(id.clone(), entry.clone());
+            }
+            let options = options.with_catalog(catalog);
             ProviderService::start_with(
                 factories,
                 self.store.clone(),
@@ -820,22 +944,21 @@ mod tests {
         }
     }
 
+    /// A descriptor with no catalog entry. [`Fixture::descriptor`] adds the
+    /// entry.
     fn descriptor(
         id: &str,
-        executable_name: &'static str,
         required_flags: &'static [&'static str],
         undeclared_flags: &'static [&'static str],
     ) -> ProviderDescriptor {
         ProviderDescriptor {
             id: ProviderId::from(id),
-            display_name: "Fake CLI",
-            executable_name,
             version_args: &["--version"],
             help_args: &["--help"],
             required_flags,
             undeclared_flags,
             route_variables: &["AICHATROOMS_FAKE_API_KEY"],
-            login_command: "fake-cli login",
+            key_variables: &[],
         }
     }
 
@@ -866,15 +989,16 @@ mod tests {
     async fn statuses_for_installed_not_found_configured_path_missing_and_a_missing_flag() {
         let fixture = Fixture::new().await;
         let cli = fixture.fake_cli("bin/aichatrooms-fake-cli-a", FAKE_HELP);
-        let (installed, _) = fake(descriptor(
+        let (installed, _) = fake(fixture.descriptor(
             "installed",
             "aichatrooms-fake-cli-a",
             &["--print", "-p", "--model", "--hidden"],
             &["--hidden"],
         ));
-        let (absent, _) = fake(descriptor("absent", "aichatrooms-absent-cli-58", &[], &[]));
-        let (configured, _) = fake(descriptor("configured", "aichatrooms-fake-cli-c", &[], &[]));
-        let (flagless, _) = fake(descriptor(
+        let (absent, _) = fake(fixture.descriptor("absent", "aichatrooms-absent-cli-58", &[], &[]));
+        let (configured, _) =
+            fake(fixture.descriptor("configured", "aichatrooms-fake-cli-c", &[], &[]));
+        let (flagless, _) = fake(fixture.descriptor(
             "flagless",
             "aichatrooms-fake-cli-a",
             &["--print", "--absent-flag", "--mod"],
@@ -887,6 +1011,7 @@ mod tests {
             probe: Probe::Given(fixture.env(&["empty", "bin"], &[])),
             cli_paths: BTreeMap::from([(ProviderId::from("configured"), missing_path.clone())]),
             check_cli: true,
+            catalog: Catalog::default(),
         };
         let service = fixture
             .start(vec![installed, absent, configured, flagless], options)
@@ -908,6 +1033,12 @@ mod tests {
             probe_failed: false,
             usable: true,
             capabilities: installed_capabilities,
+            source: None,
+            version_tested: None,
+            route: None,
+            api_key_fallback: false,
+            texts: Default::default(),
+            catalog_note: None,
         };
         assert_eq!(status_of(&statuses, "installed"), &installed_status);
 
@@ -972,7 +1103,7 @@ mod tests {
     async fn the_cli_runs_with_the_agent_environment_in_the_root_directory() {
         let fixture = Fixture::new().await;
         let cli = fixture.fake_cli("bin/aichatrooms-fake-cli-a", FAKE_HELP);
-        let (provider, _) = fake(descriptor("p", "aichatrooms-fake-cli-a", &[], &[]));
+        let (provider, _) = fake(fixture.descriptor("p", "aichatrooms-fake-cli-a", &[], &[]));
         let env = fixture.env(
             &["bin"],
             &[
@@ -985,6 +1116,7 @@ mod tests {
             probe: Probe::Given(env),
             cli_paths: BTreeMap::new(),
             check_cli: true,
+            catalog: Catalog::default(),
         };
         let service = fixture.start(vec![provider], options).await;
         assert!(service.statuses()[0].usable);
@@ -1025,13 +1157,15 @@ mod tests {
             ),
         ];
         for (env, cli_path, expected) in cases {
-            let (provider, _) = fake(descriptor("p", "aichatrooms-fake-cli-order", &[], &[]));
+            let (provider, _) =
+                fake(fixture.descriptor("p", "aichatrooms-fake-cli-order", &[], &[]));
             let options = ProviderOptions {
                 probe: Probe::Given(env),
                 cli_paths: cli_path
                     .map(|path| BTreeMap::from([(ProviderId::from("p"), path)]))
                     .unwrap_or_default(),
                 check_cli: true,
+                catalog: Catalog::default(),
             };
             let service = fixture.start(vec![provider], options).await;
             let ready = service.ready(&ProviderId::from("p")).await.unwrap();
@@ -1040,7 +1174,7 @@ mod tests {
 
         // A variable that names no file is `ConfiguredPathMissing`, also with
         // a hit on `PATH`.
-        let (provider, _) = fake(descriptor("p", "aichatrooms-fake-cli-order", &[], &[]));
+        let (provider, _) = fake(fixture.descriptor("p", "aichatrooms-fake-cli-order", &[], &[]));
         let missing = fixture.path("none/cli");
         let options = ProviderOptions {
             probe: Probe::Given(
@@ -1048,6 +1182,7 @@ mod tests {
             ),
             cli_paths: BTreeMap::new(),
             check_cli: true,
+            catalog: Catalog::default(),
         };
         let service = fixture.start(vec![provider], options).await;
         assert_eq!(
@@ -1065,20 +1200,21 @@ mod tests {
         std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
         std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
         platform::set_mode(&cli, 0o755).unwrap();
-        let (provider, _) = fake(descriptor(
+        let (provider, _) = fake(fixture.descriptor(
             "p",
             "aichatrooms-fake-cli-broken",
             &["--print", "--hidden"],
             &["--hidden"],
         ));
-        let mut no_help = descriptor("q", "aichatrooms-fake-cli-broken", &["--print"], &[]);
+        let mut no_help = fixture.descriptor("q", "aichatrooms-fake-cli-broken", &["--print"], &[]);
         no_help.help_args = &[];
         let (no_help, _) = fake(no_help);
-        let (no_flags, _) = fake(descriptor("r", "aichatrooms-fake-cli-broken", &[], &[]));
+        let (no_flags, _) = fake(fixture.descriptor("r", "aichatrooms-fake-cli-broken", &[], &[]));
         let options = ProviderOptions {
             probe: Probe::Given(fixture.env(&["bin"], &[])),
             cli_paths: BTreeMap::new(),
             check_cli: true,
+            catalog: Catalog::default(),
         };
         let service = fixture
             .start(vec![provider, no_help, no_flags], options)
@@ -1215,7 +1351,7 @@ mod tests {
     }
 
     fn recording(id: &str, routes: &'static [&'static str], hang: bool) -> Arc<RecordingFactory> {
-        let mut descriptor = descriptor(id, "aichatrooms-fake-cli-rec", &[], &[]);
+        let mut descriptor = descriptor(id, &[], &[]);
         descriptor.route_variables = routes;
         Arc::new(RecordingFactory {
             descriptor,

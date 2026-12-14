@@ -1,5 +1,6 @@
 //! The payload types of the UI boundary (`docs/design.md`, section 8.1;
-//! `docs/design-m2.md`, section 3.5; `docs/design-m3.md`, section 3.5).
+//! `docs/design-m2.md`, section 3.5; `docs/design-m3.md`, section 3.5;
+//! `docs/design-m4.md`, section 3.2).
 //!
 //! `ts-rs` generates a TypeScript type from each type here into
 //! `src/bindings/`. Each struct has camelCase fields. An enum value is
@@ -8,6 +9,8 @@
 //!
 //! The `from_*` functions map a row to its view. They copy fields and hold no
 //! rule, so that the hub and the commands make the same view.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -475,6 +478,18 @@ pub struct ModelOption {
     pub effort_levels: Vec<Effort>,
 }
 
+/// M4: the answer of the command `list_models` (`docs/design-m4.md`,
+/// sections 3.2 and 5.4). It replaces the M2 answer `Vec<ModelOption>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOptions {
+    pub models: Vec<ModelOption>,
+    /// The models come from the catalog of the app, because the model list
+    /// of the CLI could not be read (section 5.2). The form shows a note.
+    pub from_fallback: bool,
+}
+
 /// A message to send. The UI sends it with `post_message`. The bus tool `send`
 /// makes one from its arguments (the tool arguments are snake_case JSON,
 /// `docs/design.md`, section 5.2).
@@ -488,6 +503,10 @@ pub struct MessageDraft {
     /// `None`: `message`.
     pub kind: Option<MessageKind>,
     pub reply_to: Option<Seq>,
+    /// M4: an urgent message (PRD F4; `docs/design-m4.md`, section 7). The
+    /// bus tool `send` sets it from its argument `urgent`.
+    #[serde(default)]
+    pub urgent: bool,
 }
 
 /// The answer to a post.
@@ -574,6 +593,100 @@ pub struct ProviderStatus {
     /// control that it does not support (`docs/design-m3.md`, section 3.5).
     #[serde(default)]
     pub capabilities: CapabilityView,
+    // M4 (`docs/design-m4.md`, sections 3.2 and 6.2).
+    /// How the discovery found the CLI. `None`: not found.
+    #[serde(default)]
+    pub source: Option<CliSource>,
+    /// The version is one of `testedVersions` of the catalog. `None`: no
+    /// version text. `Some(false)` shows a warning and never blocks.
+    #[serde(default)]
+    pub version_tested: Option<bool>,
+    /// The route of the next agent. `None`: not usable.
+    #[serde(default)]
+    pub route: Option<Route>,
+    /// The setting "Use my API key" of decision 1.
+    #[serde(default)]
+    pub api_key_fallback: bool,
+    /// The texts of the provider, from the catalog (section 5).
+    #[serde(default)]
+    pub texts: ProviderTexts,
+    /// Why the user file of the catalog was not used (section 5.3).
+    #[serde(default)]
+    pub catalog_note: Option<String>,
+}
+
+/// How the discovery found the CLI of a provider (`docs/design-m4.md`,
+/// section 3.2): the view of `cli_env::FoundBy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum CliSource {
+    /// The variable `AICHATROOMS_CLI_<NAME>`.
+    Override,
+    /// The setting `cli.path.<provider id>`.
+    Setting,
+    /// The `PATH` of the login shell.
+    Path,
+    /// The fallback list of directories.
+    Fallback,
+}
+
+/// The texts of a provider that the UI shows, from the catalog
+/// (`docs/design-m4.md`, sections 3.2 and 5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderTexts {
+    /// One line for each preset (PRD 6.4, 11.6).
+    #[serde(default)]
+    pub preset_help: BTreeMap<PermissionPreset, String>,
+    /// The note about the settings files of the CLI (decision 10 of
+    /// `docs/design-m3.md`).
+    #[serde(default)]
+    pub settings_note: Option<String>,
+    /// The note of an adopted session (decision 11 of `docs/design-m3.md`).
+    #[serde(default)]
+    pub adopt_note: Option<String>,
+    /// The tray note of a command request, when the driver gives none.
+    #[serde(default)]
+    pub approval_note: Option<String>,
+}
+
+/// The facts of the data directory for the settings page, group "Data"
+/// (`docs/design-m4.md`, section 3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct DataInfo {
+    pub database_path: String,
+    pub log_dir: String,
+    pub database_bytes: u64,
+}
+
+/// The format of a room export (`docs/design-m4.md`, section 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+/// The answer to a room export: the file that the core wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ExportReceipt {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// The payload of `room://deleted` (`docs/design-m4.md`, section 3.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct RoomDeleted {
+    pub room_id: RoomId,
 }
 
 /// The capabilities of a driver for the UI (PRD 6.1). `drivers` makes it
@@ -590,6 +703,9 @@ pub struct CapabilityView {
     pub permission_requests: bool,
     pub list_sessions: bool,
     pub interrupt: bool,
+    /// M4: `steer` reaches a running turn (`docs/design-m4.md`, section 7.2).
+    #[serde(default)]
+    pub steer: bool,
 }
 
 #[cfg(test)]
@@ -804,8 +920,73 @@ mod tests {
                 to: vec!["impl".into()],
                 body: "b".into(),
                 kind: None,
-                reply_to: Some(3)
+                reply_to: Some(3),
+                urgent: false
             }
         );
+    }
+
+    #[test]
+    fn the_m4_view_types_have_the_json_of_the_design() {
+        let draft: MessageDraft = serde_json::from_value(json!({
+            "to": ["impl"], "body": "b", "kind": null, "replyTo": null, "urgent": true
+        }))
+        .unwrap();
+        assert!(draft.urgent);
+        assert_eq!(
+            serde_json::to_value(ModelOptions {
+                models: Vec::new(),
+                from_fallback: true
+            })
+            .unwrap(),
+            json!({ "models": [], "fromFallback": true })
+        );
+        let texts = ProviderTexts {
+            preset_help: [(PermissionPreset::EditWorktree, "e".to_owned())].into(),
+            settings_note: Some("s".into()),
+            adopt_note: None,
+            approval_note: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&texts).unwrap(),
+            json!({ "presetHelp": { "edit_worktree": "e" }, "settingsNote": "s",
+                    "adoptNote": null, "approvalNote": null })
+        );
+        assert_eq!(
+            serde_json::to_value(CliSource::Setting).unwrap(),
+            json!("setting")
+        );
+        assert_eq!(
+            serde_json::to_value(ExportFormat::Markdown).unwrap(),
+            json!("markdown")
+        );
+        assert_eq!(
+            serde_json::to_value(RoomDeleted {
+                room_id: RoomId::from("r")
+            })
+            .unwrap(),
+            json!({ "roomId": "r" })
+        );
+    }
+
+    #[test]
+    fn an_m3_provider_status_reads_with_the_m4_defaults() {
+        let status: ProviderStatus = serde_json::from_value(json!({
+            "id": "p", "displayName": "P", "install": { "state": "not_found" },
+            "missingFlags": [], "credential": "unknown", "loginCommand": "",
+            "probeFailed": false, "usable": false,
+            "capabilities": { "compact": true, "compactKeep": false, "setModelLive": false,
+                              "contextUsage": false, "permissionRequests": false,
+                              "listSessions": false, "interrupt": true }
+        }))
+        .unwrap();
+        assert_eq!(status.source, None);
+        assert_eq!(status.version_tested, None);
+        assert_eq!(status.route, None);
+        assert!(!status.api_key_fallback);
+        assert_eq!(status.texts, ProviderTexts::default());
+        assert_eq!(status.catalog_note, None);
+        assert!(!status.capabilities.steer);
+        assert!(status.capabilities.interrupt);
     }
 }

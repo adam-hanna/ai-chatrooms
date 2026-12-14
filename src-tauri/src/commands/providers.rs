@@ -9,7 +9,7 @@ use tauri::State;
 use super::support::{ready, supervisor_error};
 
 use crate::error::CommandError;
-use crate::model::{ModelOption, ProviderId, ProviderStatus};
+use crate::model::{ModelOption, ModelOptions, ProviderId, ProviderStatus};
 use crate::state::{Core, CoreState};
 
 /// Returns the status of each provider. With `refresh: true` it finds and
@@ -59,12 +59,13 @@ pub async fn list_models(
     core: State<'_, CoreState>,
     provider: ProviderId,
     refresh: bool,
-) -> Result<Vec<ModelOption>, CommandError> {
+) -> Result<ModelOptions, CommandError> {
     list_models_with(&*ready(&core, "list_models").await?, provider, refresh).await
 }
 
 /// The body of [`list_models`]. Only the supervisor calls a driver
-/// (`docs/design-m2.md`, section 6.6).
+/// (`docs/design-m2.md`, section 6.6). M4: the answer has the mark
+/// `from_fallback` (`docs/design-m4.md`, section 5.4).
 ///
 /// # Errors
 ///
@@ -73,21 +74,25 @@ pub async fn list_models_with(
     core: &Core,
     provider: ProviderId,
     refresh: bool,
-) -> Result<Vec<ModelOption>, CommandError> {
+) -> Result<ModelOptions, CommandError> {
     const COMMAND: &str = "list_models";
     tracing::debug!(command = COMMAND, provider = %provider, refresh, "command");
-    let models = core
+    let list = core
         .supervisors()
         .list_models(provider, refresh)
         .await
         .map_err(|error| supervisor_error(COMMAND, error))?;
-    Ok(models
-        .into_iter()
-        .map(|model| ModelOption {
-            id: model.id,
-            display_name: model.display_name,
-            is_default: model.is_default,
-            effort_levels: model.effort_levels,
-        })
-        .collect())
+    Ok(ModelOptions {
+        models: list
+            .models
+            .into_iter()
+            .map(|model| ModelOption {
+                id: model.id,
+                display_name: model.display_name,
+                is_default: model.is_default,
+                effort_levels: model.effort_levels,
+            })
+            .collect(),
+        from_fallback: list.from_fallback,
+    })
 }

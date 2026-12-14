@@ -142,13 +142,13 @@ pub struct ProviderSettings {
 }
 
 /// Decision 6. The defaults are in `impl Default`. Old JSON reads with the
-/// default of each missing field.
+/// default of each missing field (`serde(default)` on the struct).
+#[serde(rename_all = "camelCase", default)]
 pub struct NotificationSettings {
     pub approval: bool,      // default true
     pub agent_error: bool,   // default true
     pub guardrail: bool,     // default true
     pub quiet: bool,         // default false
-    #[serde(default = "yes")]
     pub api_key_route: bool, // default true: an agent moved to the API-key route (section 6.3)
 }
 ```
@@ -196,6 +196,10 @@ pub struct ExportReceipt { pub path: String, pub bytes: u64 }
 /// New. The answer of the `list_models` command (section 5.4). Replaces the
 /// M2 return type `Vec<ModelOption>`; `ModelOption` stays.
 pub struct ModelOptions { pub models: Vec<ModelOption>, pub from_fallback: bool }
+
+/// New. The payload of `room://deleted` (section 3.4). It is in `model/`, so
+/// that 0.1b changes no type of `model/`.
+pub struct RoomDeleted { pub room_id: RoomId }
 ```
 
 Each type gets the ts-rs derive of AGENTS.md ("Bindings"). `CliSource` replaces no type: `cli_env::FoundBy` stays inside `cli_env` and maps to it.
@@ -361,12 +365,35 @@ pub struct ProviderEntry {
 }
 pub enum OverlayState { Absent, Applied, Ignored(String) }   // Ignored: the reason, for the UI
 
+pub enum CatalogError { Parse(String), Invalid(String) }   // Error::Catalog(#[from] CatalogError)
+
 /// The built-in file. A test proves that it parses; at runtime a failure is
 /// `Error::Catalog` and the core start fails with that text.
 pub fn builtin() -> Result<Catalog, CatalogError>;
 /// The built-in file with the user file of section 5.3 applied.
 pub fn load(data_dir: &Path) -> Result<Catalog, CatalogError>;
-impl Catalog { pub fn entry(&self, id: &ProviderId) -> Option<&ProviderEntry>; }
+/// One entry of the built-in file. Tests make a factory with it.
+pub fn builtin_entry(id: &str) -> Result<ProviderEntry, CatalogError>;
+impl Catalog {   // also `Default`: no entry, `OverlayState::Absent`
+    pub fn entry(&self, id: &ProviderId) -> Option<&ProviderEntry>;
+    pub fn ids(&self) -> impl Iterator<Item = &ProviderId>;
+    pub fn from_entries(entries: BTreeMap<ProviderId, ProviderEntry>) -> Self;   // tests
+    pub fn with_entry(self, id: ProviderId, entry: ProviderEntry) -> Self;        // tests
+}
+
+// catalog/overlay.rs: the reader of section 5.3. Issue 0.1a: a stub that
+// gives `OverlayState::Absent`; issue 1.1 fills it.
+pub(super) fn apply(catalog: &mut Catalog, data_dir: &Path) -> OverlayState;
+
+// cli_env/mod.rs: how `ProviderService` gets the catalog.
+pub struct ProviderOptions { /* M1 fields */ pub catalog: Catalog }
+impl ProviderOptions { pub fn with_catalog(self, catalog: Catalog) -> Self; }
+/// The built-in catalog plus `FakeProvider::entry()` for each provider that it
+/// lacks. `ProviderOptions::for_fake_providers` uses it.
+pub fn test_catalog(providers: &[ProviderId]) -> Catalog;
+
+// state.rs: the factories of the build, each with its entry.
+pub fn app_factories(catalog: &Catalog) -> Result<Vec<Arc<dyn DriverFactory>>, CatalogError>;
 ```
 
 Rules:
@@ -388,7 +415,8 @@ The catalog is built in. The owner chose one exception: a user file for the Clau
 ### 5.4 Who reads the catalog
 
 - `state::start` (`state.rs`) loads it, after the data directory is known (a release build learns the directory only there, as for the log file of section 12), and before it makes the factories. It gives each factory its entry: today the factories are `claude::factory::new_factory()` and `codex::factory::new_factory()` with no argument; issue 0.1a gives both a `ProviderEntry` argument (`new_factory(entry)`, new). It gives the catalog to `ProviderService`. A load error fails the start with the text of `Error::Catalog`.
-- `ProviderDescriptor` keeps only the code facts (section 7.2). `cli_env` reads `executable_name`, `display_name` and `login_command` from the entry.
+- `ProviderDescriptor` keeps only the code facts (section 7.2). `cli_env` reads `executable_name`, `display_name` and `login_command` from the entry. A provider with no entry is "not found" (a log warning); the catalog test proves that each factory of the build has one.
+- `ProviderOptions::login_shell()` has an empty catalog; `state::start` sets the loaded one with `with_catalog`. The factory forms: `claude::factory::new_factory(entry)`, `new_factory_with_limits(entry, limits)`, `codex::factory::new_factory(entry)`, `new_factory_with(entry, options)`. The Claude factory gives `entry.fallback_models` to `ClaudeDriver::new(ctx, limits, fallback_models)`.
 - The model list path changes from the driver to the UI. This is a contract change of the M2 trait and command (`docs/design-m2.md`, section 6.6; section 16):
 
 | Layer | Today (M2) | M4 |
@@ -1083,6 +1111,21 @@ Total on the subscription: L1 to L4 about 9 real turns and 1 compaction step, wi
 | design-m3 15 `ready_owed` | One slot for each session row (13.1) |
 | design-m3 13.5 the agent form | Texts from `ProviderStatus.texts` (5.5); the role default fill (9) |
 | `logging.rs` "Rotating log files … are not set up yet" | Section 12, with `attach_file` |
+
+**Adjustments of the contracts issue 0.1a (#313).** The issue found these gaps and closed them in the code and in this document:
+
+- **`NotificationSettings`** has `serde(default)` on the struct, not `serde(default = "yes")` on one field: the doc comment says that each missing field reads with its default (3.1).
+- **`RoomDeleted`** is a type of `model/view.rs` (3.2), so that 0.1b adds no type to `model/`.
+- **`AgentDefaults`** is no longer `Copy` (it has a map). `PermissionPreset` derives `Ord`, for the key of `ProviderTexts.preset_help`.
+- **The catalog API** (5.2): `CatalogError { Parse, Invalid }`, `Error::Catalog(#[from] CatalogError)` (the command kind `startup`), `builtin_entry`, `Catalog::{ids, from_entries, with_entry}`, `Default`. A fallback model with no `displayName` shows its `id`.
+- **How the catalog reaches `ProviderService`** (5.4): the field `ProviderOptions.catalog` and `with_catalog`. `for_fake_providers` gives `cli_env::test_catalog`, so the M1 to M3 tests keep their calls. `ProviderService::catalog()` gives it to later issues. `state::app_factories(&catalog)` makes the factories of the build; the catalog test uses it.
+- **The factories** (5.4): `codex::factory::PROVIDER_ID` is new. The Claude constant `LOGIN_COMMAND` is gone. The Codex constant `LOGIN_COMMAND` stays for the texts of the Codex driver, and a test proves that it is the login command of the catalog.
+- **`TESTED_VERSIONS`** is a `LazyLock` of the test module of each parser that reads the catalog entry. The fixture rule of AGENTS.md ("Tests") holds.
+- **The fields of `ProviderStatus` that 0.1a adds** (`source`, `version_tested`, `route`, `api_key_fallback`, `texts`, `catalog_note`) keep their defaults (`None`, `false`, empty). Issue 1.1 fills `source`, `version_tested`, `texts` and `catalog_note`; issue 3.2 fills `route` and `api_key_fallback`.
+- **`ReadyProvider`** (6.3): `ProviderService::ready` gives `env` = the shared stripped environment and `route` = `Subscription`. A unit test hook `ProviderService::override_ready_env` (`cfg(test)`) makes `ready` give another environment, so that the tests of the three places (`LaunchJob::prepare`, `read_models`, `OpenDriver::new`) prove that each one takes `ready.env` and `ready.route`.
+- **The `FakeProvider` knobs** (15): `FakeProvider::entry()` (the catalog entry of a fake), `FakeControl::script_credential_states(states)` (one state for each credential check, then the state of `set_credential_state`), `credential_envs()`, `set_ready_route(Option<Route>)` (the route of each `SessionReady`; the fake has no route check), and `creates(member)` (the environment and the route of each `DriverContext`).
+- **The new enum values in M3 code.** The machine logs `DriverEvent::InputsCancelled` and does nothing else until issue 3.1; the actor writes no transcript row for it; the Codex queue keeps it (it is never dropped). `DriverError::NotSteerable` of a launch is a member error `Other` (a launch never steers).
+- **The UI.** `providerText.ts` has a stub text for `other_credential` until issue 4.3. The agent form reads `ModelOptions.models`; the note of `fromFallback` comes with issue 4.3. The props `listModels` of the wizard and the room view carry `ModelOptions`.
 
 ## 17. PRD changes proposed
 

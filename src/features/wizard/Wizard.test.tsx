@@ -91,7 +91,9 @@ const SUMMARY: TemplateSummary = { id: "t1", name: "Review pair", agentCount: 2,
 function makeApi(change: Partial<WizardApi> = {}) {
   return {
     inspectRepo: vi.fn(change.inspectRepo ?? (() => Promise.resolve(repoInfo()))),
-    listModels: vi.fn(change.listModels ?? (() => Promise.resolve(MODELS))),
+    listModels: vi.fn(
+      change.listModels ?? (() => Promise.resolve({ models: MODELS, fromFallback: false })),
+    ),
     getTemplate: vi.fn(change.getTemplate ?? (() => Promise.resolve(TEMPLATE))),
     saveTemplate: vi.fn(
       change.saveTemplate ??
@@ -724,6 +726,7 @@ describe("the defaults for new agents (docs/design-m3.md, section 12)", () => {
     moderatorPolicy: "compact",
     compactThreshold: 60,
     worktree: false,
+    roles: {},
   };
 
   test("each new agent takes the defaults, and the moderator its own policy", async () => {
@@ -826,6 +829,7 @@ describe("defaults that arrive late (review round 1 of PR #302)", () => {
       moderatorPolicy: "compact",
       compactThreshold: 60,
       worktree: false,
+      roles: {},
     };
     rerender(<Wizard {...props} defaults={late} />);
     await settle();

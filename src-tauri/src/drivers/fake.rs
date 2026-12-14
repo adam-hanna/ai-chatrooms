@@ -60,6 +60,20 @@
 //!   turn steps there, are script errors (violations) at the start of the
 //!   script.
 //!
+//! # M4 (`docs/design-m4.md`, sections 5.4, 6.3 and 15)
+//!
+//! - The descriptor has no data facts: [`FakeProvider::entry`] is the
+//!   catalog entry of a fake provider. `ProviderOptions::for_fake_providers`
+//!   puts it in the catalog of the test.
+//! - [`FakeControl::script_credential_states`] scripts the result of each
+//!   credential check, and [`FakeControl::credential_envs`] gives the
+//!   environment of each check.
+//! - [`FakeControl::set_ready_route`] scripts the route of each
+//!   `SessionReady`. The fake has no start check of the route: the scripted
+//!   route decides, also when it differs from `DriverContext::route`.
+//! - [`FakeControl::creates`] gives the environment and the route of the
+//!   `DriverContext` of each `create`.
+//!
 //! A break of the contract by the supervisor is a **violation**: `prompt`
 //! while a turn of a prompt runs (it also panics, as design 9 says), a call after a call
 //! returned `DriverError::Exited`, a call after `shutdown`, and a call other
@@ -84,7 +98,7 @@
 //! This module is public and is not behind `cfg(test)`, because integration
 //! tests use it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -99,9 +113,11 @@ use tokio::task::AbortHandle;
 use super::{
     AgentDriver, BusUrl, Capabilities, CompactionCause, CredentialState, Decision, DriverContext,
     DriverError, DriverEvent, DriverFactory, DriverResult, ErrorKind, LaunchConfig, ModelInfo,
-    PermissionRequest, ProviderDescriptor, SessionSummary, StartCheck, StopReason, TurnInput,
+    ModelList, PermissionRequest, ProviderDescriptor, SessionSummary, StartCheck, StopReason,
+    TurnInput,
 };
 use crate::bus_mcp::{SERVER_NAME, ToolOutcome};
+use crate::catalog::ProviderEntry;
 use crate::cli_env::AgentEnv;
 use crate::model::{
     Effort, InputId, MemberId, MessageKind, PermissionId, PermissionPreset, ProviderId, Route,
@@ -466,15 +482,27 @@ impl FakeProvider {
     pub fn new(id: &str) -> (Arc<Self>, FakeControl) {
         Self::with_descriptor(ProviderDescriptor {
             id: ProviderId::from(id),
-            display_name: "Fake",
-            executable_name: "aichatrooms-fake-cli",
             version_args: &["--version"],
             help_args: &["--help"],
             required_flags: &[],
             undeclared_flags: &[],
             route_variables: &["AICHATROOMS_FAKE_API_KEY"],
-            login_command: "aichatrooms-fake-cli login",
+            key_variables: &[],
         })
+    }
+
+    /// The catalog entry of a fake provider (`docs/design-m4.md`, section
+    /// 5.2): the names and the login command of the fake CLI, no tested
+    /// version, no fallback model and no text.
+    pub fn entry() -> ProviderEntry {
+        ProviderEntry {
+            display_name: "Fake".to_owned(),
+            executable_name: "aichatrooms-fake-cli".to_owned(),
+            login_command: "aichatrooms-fake-cli login".to_owned(),
+            tested_versions: Vec::new(),
+            fallback_models: Vec::new(),
+            texts: Default::default(),
+        }
     }
 
     /// A fake provider with this descriptor, for tests of `cli_env` that need
@@ -518,6 +546,37 @@ impl FakeControl {
     /// `Subscription`.
     pub fn set_credential_state(&self, state: CredentialState) {
         self.shared.lock().credential = state;
+    }
+
+    /// M4: the results of the next credential checks, one for each check, in
+    /// order. When the list is used up, the checks give the state of
+    /// [`Self::set_credential_state`]. A new list replaces the rest of the
+    /// old one.
+    pub fn script_credential_states(&self, states: Vec<CredentialState>) {
+        self.shared.lock().credential_script = states.into();
+    }
+
+    /// M4: the environment of each credential check so far, in order.
+    pub fn credential_envs(&self) -> Vec<AgentEnv> {
+        self.shared.lock().credential_envs.clone()
+    }
+
+    /// M4: the route of each `SessionReady` from now on, for each driver of
+    /// the provider. `None`: the route of the script (`FakeStart::Ok`). The
+    /// fake does not compare it with `DriverContext::route`.
+    pub fn set_ready_route(&self, route: Option<Route>) {
+        self.shared.lock().ready_route = route;
+    }
+
+    /// M4: the environment and the route of the `DriverContext` of each
+    /// `create` for the member, in order.
+    pub fn creates(&self, member: &MemberId) -> Vec<FakeCreate> {
+        self.shared
+            .lock()
+            .members
+            .get(member)
+            .map(|fake| fake.creates.clone())
+            .unwrap_or_default()
     }
 
     /// The capabilities of the provider and of each of its drivers from
@@ -762,8 +821,13 @@ impl DriverFactory for FakeProvider {
         self.shared.lock().capabilities.clone()
     }
 
-    async fn credential_state(&self, _executable: &Path, _env: &AgentEnv) -> CredentialState {
-        self.shared.lock().credential
+    async fn credential_state(&self, _executable: &Path, env: &AgentEnv) -> CredentialState {
+        let mut state = self.shared.lock();
+        state.credential_envs.push(env.clone());
+        match state.credential_script.pop_front() {
+            Some(scripted) => scripted,
+            None => state.credential,
+        }
     }
 
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
@@ -779,7 +843,12 @@ impl DriverFactory for FakeProvider {
             if !state.order.contains(&ctx.member) {
                 state.order.push(ctx.member.clone());
             }
-            state.member(&ctx.member).live = Arc::downgrade(&live);
+            let member = state.member(&ctx.member);
+            member.live = Arc::downgrade(&live);
+            member.creates.push(FakeCreate {
+                env: Arc::clone(&ctx.env),
+                route: ctx.route,
+            });
         }
         Ok(Box::new(FakeDriver {
             member: ctx.member,
@@ -850,6 +919,9 @@ struct SharedState {
     default_script: FakeScript,
     text_scripts: Vec<(String, FakeScript)>,
     credential: CredentialState,
+    credential_script: VecDeque<CredentialState>,
+    credential_envs: Vec<AgentEnv>,
+    ready_route: Option<Route>,
     bus: Option<Arc<dyn FakeBus>>,
     permits: HashMap<String, u32>,
     members: HashMap<MemberId, MemberFake>,
@@ -864,6 +936,9 @@ impl Default for SharedState {
             default_script: FakeScript::default(),
             text_scripts: Vec::new(),
             credential: CredentialState::Subscription,
+            credential_script: VecDeque::new(),
+            credential_envs: Vec::new(),
+            ready_route: None,
             bus: None,
             permits: HashMap::new(),
             members: HashMap::new(),
@@ -914,12 +989,20 @@ impl SharedState {
     }
 }
 
+/// The facts of the `DriverContext` of one `create` (M4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeCreate {
+    pub env: Arc<AgentEnv>,
+    pub route: Route,
+}
+
 /// What the fake knows about one member.
 #[derive(Default)]
 struct MemberFake {
     script: Option<ScriptRun>,
     calls: Vec<FakeCall>,
     launches: Vec<LaunchConfig>,
+    creates: Vec<FakeCreate>,
     /// The last driver of the member.
     live: Weak<Live>,
 }
@@ -1484,14 +1567,18 @@ impl FakeDriver {
     }
 
     /// The recoverable errors before `SessionReady`, then `SessionReady`.
+    /// The route of [`FakeControl::set_ready_route`] wins over `route`.
     async fn ready(&self, session: &SessionId, route: Route) {
-        let noise = self
-            .shared
-            .lock()
-            .member(&self.member)
-            .script
-            .as_ref()
-            .map_or(0, |run| run.script.errors_before_ready);
+        let (noise, route) = {
+            let mut state = self.shared.lock();
+            let route = state.ready_route.unwrap_or(route);
+            let noise = state
+                .member(&self.member)
+                .script
+                .as_ref()
+                .map_or(0, |run| run.script.errors_before_ready);
+            (noise, route)
+        };
         for index in 0..noise {
             let error = DriverEvent::Error {
                 message: format!("fake start event {index}"),
@@ -1857,15 +1944,16 @@ impl AgentDriver for FakeDriver {
         self.shared.lock().capabilities.clone()
     }
 
-    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+    async fn list_models(&mut self) -> DriverResult<ModelList> {
         self.enter(FakeCall::ListModels);
-        let result = self.check_alive().map(|()| {
-            vec![ModelInfo {
+        let result = self.check_alive().map(|()| ModelList {
+            models: vec![ModelInfo {
                 id: FAKE_MODEL.to_owned(),
                 display_name: "Fake model".to_owned(),
                 is_default: true,
                 effort_levels: Effort::ALL.to_vec(),
-            }]
+            }],
+            from_fallback: false,
         });
         self.leave();
         result

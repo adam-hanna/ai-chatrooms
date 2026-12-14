@@ -198,10 +198,13 @@ impl OpenDriver {
             let context = DriverContext {
                 member: sessions_member(provider),
                 executable: ready.executable,
-                env: ctx.providers.env(),
+                // M4: the environment and the route of `ReadyProvider`
+                // (`docs/design-m4.md`, section 6.3).
+                env: ready.env,
                 spawner: Arc::clone(&ctx.spawner),
                 scratch_dir,
                 events: sender,
+                route: ready.route,
             };
             ready
                 .factory
@@ -288,5 +291,41 @@ mod tests {
             DriverError::UnknownSession("secret-id".to_owned()),
         );
         assert!(!error.to_string().contains("secret-id"));
+    }
+
+    /// M4: an environment that differs from `ProviderService::env()`, for the
+    /// tests of `docs/design-m4.md`, section 6.3 ("The supervisor builds
+    /// each `DriverContext` from `ReadyProvider`").
+    fn marked_env() -> Arc<crate::cli_env::AgentEnv> {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("AICHATROOMS_TEST_MARK".into(), "ready".into());
+        Arc::new(crate::cli_env::AgentEnv::from_vars(vars))
+    }
+
+    /// M4 (`docs/design-m4.md`, section 6.3): the driver of a session task
+    /// gets the environment and the route of `ReadyProvider`, not
+    /// `ProviderService::env()`.
+    #[tokio::test]
+    async fn a_session_task_gives_the_driver_the_environment_and_route_of_ready_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _hub, _provider, fake) =
+            crate::supervisor::actor::tests::test_context(&dir).await;
+        let marked = marked_env();
+        ctx.providers
+            .override_ready_env(Arc::clone(&marked), crate::model::Route::ApiKey);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        list(
+            &ctx,
+            ProviderId::from("fake"),
+            PathBuf::from("/repo"),
+            reply,
+        )
+        .await;
+        assert_eq!(answer.await.unwrap(), Ok(Vec::new()));
+        let creates = fake.creates(&sessions_member(&ProviderId::from("fake")));
+        assert_eq!(creates.len(), 1);
+        assert!(Arc::ptr_eq(&creates[0].env, &marked));
+        assert!(!Arc::ptr_eq(&creates[0].env, &ctx.providers.env()));
+        assert_eq!(creates[0].route, crate::model::Route::ApiKey);
     }
 }

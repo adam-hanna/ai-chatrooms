@@ -106,6 +106,7 @@ async fn driver_with_capacity(
             spawner: Arc::new(NoSpawner),
             scratch_dir: PathBuf::from("/tmp"),
             events: tx,
+            route: Route::Subscription,
         })
         .await
         .unwrap();
@@ -932,7 +933,66 @@ async fn a_driver_moves_into_a_spawned_task() {
     ));
     assert_eq!(control.calls(&member()).len(), 2);
     let factory: Arc<dyn DriverFactory> = provider;
-    assert_eq!(factory.descriptor().display_name, "Fake");
+    assert_eq!(factory.descriptor().id, ProviderId::from("fake"));
+    // M4: the display name is in the catalog entry of the fake.
+    assert_eq!(FakeProvider::entry().display_name, "Fake");
+}
+
+/// M4 (`docs/design-m4.md`, section 15): the two knobs of the fake. The
+/// scripted credential states come in order, then the set state. The
+/// scripted route of `SessionReady` wins over the script and over
+/// `DriverContext::route`: the fake has no start check of the route.
+#[tokio::test]
+async fn the_credential_and_route_knobs_script_the_checks_and_session_ready() {
+    let (provider, control) = FakeProvider::new("fake");
+    control.set_credential_state(CredentialState::LoginNeeded);
+    control.script_credential_states(vec![
+        CredentialState::ApiKey,
+        CredentialState::OtherCredential,
+    ]);
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("A".into(), "1".into());
+    let env = AgentEnv::from_vars(vars);
+    let path = Path::new("/nonexistent/fake-cli");
+    let mut states = Vec::new();
+    for _ in 0..3 {
+        states.push(provider.credential_state(path, &env).await);
+    }
+    assert_eq!(
+        states,
+        [
+            CredentialState::ApiKey,
+            CredentialState::OtherCredential,
+            CredentialState::LoginNeeded
+        ]
+    );
+    assert_eq!(control.credential_envs(), vec![env.clone(); 3]);
+
+    control.set_ready_route(Some(Route::ApiKey));
+    let (mut driver, mut events) = driver_for(&provider, member()).await;
+    driver.start(&cfg()).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            route: Route::ApiKey,
+            ..
+        }
+    ));
+    let creates = control.creates(&member());
+    assert_eq!(creates.len(), 1);
+    assert_eq!(creates[0].route, Route::Subscription);
+    // `None` gives the route of the script again.
+    control.set_ready_route(None);
+    let session = SessionId::from("s");
+    driver.resume(&cfg(), &session).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            route: Route::Subscription,
+            ..
+        }
+    ));
+    assert!(control.violations().is_empty());
 }
 
 /// Drains each event until the channel closes.

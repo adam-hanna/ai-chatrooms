@@ -60,6 +60,7 @@ describe("the settings page", () => {
       moderatorPolicy: BUILT_IN_DEFAULTS.moderatorPolicy,
       compactThreshold: 80,
       worktree: false,
+      roles: {},
     });
     expect(screen.getByText("The defaults are saved. They apply to each new agent.")).toBeTruthy();
   });

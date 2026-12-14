@@ -88,7 +88,13 @@ impl Harness {
             dir,
             _store: store,
             manager,
-            factory: new_factory_with(options),
+            factory: new_factory_with(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+                options,
+            ),
             env: Arc::new(AgentEnv::from_vars(env)),
         }
     }
@@ -108,6 +114,7 @@ impl Harness {
             spawner,
             scratch_dir: self.scratch_dir(),
             events,
+            route: ai_chatrooms::model::Route::Subscription,
         };
         (ctx, receiver)
     }
@@ -560,7 +567,7 @@ async fn a_model_or_an_effort_that_is_not_in_the_list_is_refused() {
     assert!(harness.requests("thread/start").is_empty());
     assert!(events.try_recv().is_err());
     // The model list of the driver: two pages, no hidden model.
-    let models = driver.list_models().await.unwrap();
+    let models = driver.list_models().await.unwrap().models;
     let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(ids, ["fake-model-a", "fake-model-b"]);
     assert_eq!(models[1].effort_levels, [Effort::Low]);

@@ -1458,6 +1458,7 @@ impl Run<'_> {
             body: body.to_owned(),
             kind: None,
             reply_to: None,
+            urgent: false,
         };
         post_message_with(self.core, self.room.clone(), draft)
             .await
@@ -3330,10 +3331,17 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
     let mut out = OutGuard::new(data.path(), record_dir.clone());
 
     // The core, with each CLI behind the recording wrapper.
-    let mut factories: Vec<Arc<dyn DriverFactory>> =
-        vec![claude::factory::new_factory() as Arc<dyn DriverFactory>];
+    let mut factories: Vec<Arc<dyn DriverFactory>> = vec![claude::factory::new_factory(
+        ai_chatrooms::catalog::builtin_entry(ai_chatrooms::drivers::claude::factory::PROVIDER_ID)
+            .unwrap(),
+    ) as Arc<dyn DriverFactory>];
     if setup.uses_codex() {
-        factories.push(codex::factory::new_factory());
+        factories.push(codex::factory::new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        ));
     }
     let mut cli_paths = BTreeMap::new();
     for factory in &factories {
@@ -3360,6 +3368,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
             probe: Probe::Given(probe_env(&extra)),
             cli_paths,
             check_cli: true,
+            catalog: ai_chatrooms::cli_env::test_catalog(&[]),
         },
     );
     let core = Core::start_with(config).await.must("the start of the core");
@@ -3393,7 +3402,8 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
     let claude_model = setup.claude_model.clone().must("the Claude model");
     let claude_models = list_models_with(&core, ProviderId::from(CLAUDE), false)
         .await
-        .must("list_models (Claude)");
+        .must("list_models (Claude)")
+        .models;
     for wanted in std::iter::once(&claude_model).chain(setup.edit_model.as_ref()) {
         let model = claude_models
             .iter()
@@ -3408,7 +3418,8 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
     if let Some(wanted) = &setup.codex_model {
         let models = list_models_with(&core, ProviderId::from(CODEX), false)
             .await
-            .must("list_models (Codex)");
+            .must("list_models (Codex)")
+            .models;
         let model = models
             .iter()
             .find(|model| &model.id == wanted)

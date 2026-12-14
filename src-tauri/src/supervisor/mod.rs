@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::bus_mcp::BusEndpoints;
 use crate::cli_env::ProviderService;
-use crate::drivers::ModelInfo;
+use crate::drivers::ModelList;
 use crate::events::EventSink;
 use crate::hub::{HubHandle, SupervisorLink};
 use crate::model::{
@@ -73,7 +73,7 @@ pub enum SupervisorCommand {
     ListModels {
         provider: ProviderId,
         refresh: bool,
-        reply: oneshot::Sender<Result<Vec<ModelInfo>, SupervisorError>>,
+        reply: oneshot::Sender<Result<ModelList, SupervisorError>>,
     },
     // M3 (`docs/design-m3.md`, section 6.1).
     /// The answer of the human to a request. The manager finds the member
@@ -262,7 +262,9 @@ impl SupervisorHandle {
         answer.await.map_err(|_| SupervisorError::Stopped)?
     }
 
-    /// The models of a provider (`docs/design-m2.md`, section 6.6).
+    /// The models of a provider (`docs/design-m2.md`, section 6.6). M4:
+    /// with the mark of the fallback list (`docs/design-m4.md`, section
+    /// 5.4).
     ///
     /// # Errors
     ///
@@ -271,7 +273,7 @@ impl SupervisorHandle {
         &self,
         provider: ProviderId,
         refresh: bool,
-    ) -> Result<Vec<ModelInfo>, SupervisorError> {
+    ) -> Result<ModelList, SupervisorError> {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(SupervisorCommand::ListModels {

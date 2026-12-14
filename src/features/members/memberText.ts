@@ -261,6 +261,9 @@ export function credentialLabel(state: CredentialState): string {
       return "API key only";
     case "no_credential":
       return "Not logged in";
+    // M4: a stub text until issue 4.3 (docs/design-m4.md, section 6.3).
+    case "other_credential":
+      return "Other credential";
     case "unknown":
       return "Unknown";
     default:

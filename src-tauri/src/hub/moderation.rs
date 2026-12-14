@@ -419,6 +419,7 @@ impl Hub {
             body: summary,
             kind: Some(MessageKind::Result),
             reply_to: None,
+            urgent: false,
         };
         let checked = validate_draft(&draft, &room, &sender, &roster)?;
         // Rule 3 to the human only: no delivery, and so no depth cap.
@@ -1035,6 +1036,7 @@ fn check_note(
         body: text.to_owned(),
         kind: Some(MessageKind::Fyi),
         reply_to: None,
+        urgent: false,
     };
     match validate_draft(&draft, room, caller, roster) {
         Ok(_) => Ok(Some(text.to_owned())),

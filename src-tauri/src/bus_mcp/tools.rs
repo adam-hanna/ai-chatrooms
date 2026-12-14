@@ -318,6 +318,7 @@ async fn send(hub: &HubHandle, member: &MemberRef, args: Value) -> ToolOutcome {
         body: args.body,
         kind,
         reply_to,
+        urgent: false,
     };
     // `from` is the member of the token, never a value of the arguments.
     let origin = PostOrigin::Member(member.member.clone());
@@ -1085,6 +1086,7 @@ mod tests {
                 body: "please review".into(),
                 kind: Some(MessageKind::Task),
                 reply_to: Some(3),
+                urgent: false,
             }
         );
     }

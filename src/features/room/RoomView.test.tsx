@@ -162,7 +162,7 @@ describe("the props of the parts", () => {
 
   test("onSend of Composer posts the draft and resolves with no value", async () => {
     const props = renderRoom();
-    const draft = { to: ["impl"], body: "Go", kind: null, replyTo: null };
+    const draft = { to: ["impl"], body: "Go", kind: null, replyTo: null, urgent: false };
     await expect(seen.composer?.onSend(draft)).resolves.toBeUndefined();
     expect(props.onSend).toHaveBeenCalledWith(draft);
   });
@@ -171,7 +171,7 @@ describe("the props of the parts", () => {
     const error = new CoreError("invalid", "unknown member");
     renderRoom({ onSend: () => Promise.reject(error) });
     await expect(
-      seen.composer?.onSend({ to: ["x"], body: "Go", kind: null, replyTo: null }),
+      seen.composer?.onSend({ to: ["x"], body: "Go", kind: null, replyTo: null, urgent: false }),
     ).rejects.toBe(error);
   });
 });

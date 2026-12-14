@@ -5,7 +5,7 @@ import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "re
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { CatchUp } from "../../bindings/CatchUp";
 import type { MemberView } from "../../bindings/MemberView";
-import type { ModelOption } from "../../bindings/ModelOption";
+import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { NewMember } from "../../bindings/NewMember";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
@@ -35,7 +35,7 @@ export type AddAgentProps = {
   members: readonly MemberView[];
   providers: ProviderStatus[];
   repo: RepoInfo | null;
-  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   /** Adds the member. Rejects with a `CoreError`. */
   onAddAgent: (member: NewMember) => Promise<void>;
   /** Closes the form: after an add, and for Cancel. */
