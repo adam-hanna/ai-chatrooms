@@ -84,7 +84,7 @@ fn no_user_file_is_absent_and_the_app_makes_none() {
 }
 
 #[test]
-fn a_good_user_file_is_applied_and_reaches_the_factory_input() {
+fn a_good_user_file_is_applied_to_the_entry_that_the_factory_gets() {
     let (with, without) = providers();
     let catalog = load_with(&file(&with, json!({ "fallbackModels": user_models() })));
     assert_eq!(catalog.overlay, OverlayState::Applied);
@@ -117,13 +117,82 @@ fn a_good_user_file_is_applied_and_reaches_the_factory_input() {
 
     // `state::start` makes the factories from this catalog: each factory
     // gets its entry by value, with the user list (`docs/design-m4.md`,
-    // section 5.4).
+    // section 5.4). `app_factories` takes each entry from its argument: with
+    // no entry for the provider it fails. A factory does not show its list,
+    // so the proof that the driver gives the user list (`list_models` with
+    // `from_fallback: true`) is a test of issue 2.2.
     let factories = app_factories(&catalog).unwrap();
     assert!(
         factories
             .iter()
             .any(|factory| factory.descriptor().id == with)
     );
+    let mut entries = std::collections::BTreeMap::new();
+    for id in catalog.ids().filter(|id| **id != with) {
+        entries.insert(id.clone(), catalog.entry(id).unwrap().clone());
+    }
+    assert!(app_factories(&Catalog::from_entries(entries)).is_err());
+}
+
+/// Runs `catalog::load` on a thread and fails when it does not return in
+/// a few seconds: the open of a FIFO waits for a writer.
+#[cfg(unix)]
+fn load_in_time(dir: &Path) -> Catalog {
+    let dir = dir.to_owned();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(catalog::load(&dir).unwrap());
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("catalog::load waits on the user file")
+}
+
+/// Makes a FIFO with `mkfifo` (on macOS and Linux).
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_and_a_link_to_a_fifo_are_ignored_with_no_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    make_fifo(&dir.path().join(USER_FILE));
+    let catalog = load_in_time(dir.path());
+    assert_ignored(&catalog, "not a regular file");
+
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    make_fifo(&fifo);
+    std::os::unix::fs::symlink(&fifo, dir.path().join(USER_FILE)).unwrap();
+    let catalog = load_in_time(dir.path());
+    assert_ignored(&catalog, "not a regular file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_followed_and_a_link_to_nothing_gives_a_note() {
+    let (with, _) = providers();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.json");
+    std::fs::write(
+        &target,
+        file(&with, json!({ "fallbackModels": user_models() })),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join(USER_FILE)).unwrap();
+    assert_eq!(load_in_time(dir.path()).overlay, OverlayState::Applied);
+
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(dir.path().join("nothing.json"), dir.path().join(USER_FILE))
+        .unwrap();
+    let catalog = load_in_time(dir.path());
+    assert_ignored(&catalog, "a link to a file that does not exist");
 }
 
 #[test]
@@ -191,9 +260,15 @@ fn each_rule_of_section_5_3_ignores_the_whole_file() {
         (
             file(
                 &with,
-                json!({ "fallbackModels": [{ "id": "x".repeat(catalog::MAX_TEXT_CHARS + 1) }] }),
+                json!({ "fallbackModels": [{
+                    "id": "m", "displayName": "x".repeat(catalog::MAX_TEXT_CHARS + 1)
+                }] }),
             ),
             "more than",
+        ),
+        (
+            file(&with, json!({ "fallbackModels": [{ "id": "--bare" }] })),
+            "not a plain model name",
         ),
     ];
     for (text, part) in cases {

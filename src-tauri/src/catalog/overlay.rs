@@ -8,29 +8,48 @@
 //! { "schema": 1, "providers": { "<provider id>": { "fallbackModels": [ … ] } } }
 //! ```
 //!
-//! Each model has the form and the rules of the built-in file (section 5.2).
-//! The app ignores the whole file when it has another key, an unknown
-//! provider, a provider with no built-in fallback list, a schema other than
-//! [`SCHEMA`], a model that breaks a rule, bad JSON, or more than
-//! [`MAX_USER_FILE_BYTES`]. An ignored file never stops the app: the
-//! built-in values apply, the log has a warning with the reason, and each
-//! `ProviderStatus` has the note of [`OverlayState::note`].
+//! Each model has the form and the rules of the built-in file (section 5.2,
+//! `check_models` in `catalog/mod.rs`). The user list replaces the built-in
+//! list. The app ignores the whole file when it has:
+//!
+//! - another key, an unknown provider, or a provider with no built-in
+//!   fallback list;
+//! - a schema other than [`SCHEMA`], or no schema;
+//! - a model that breaks a rule, or more than
+//!   [`super::MAX_FALLBACK_MODELS`] models for one provider;
+//! - bad JSON, or one key two times in one object;
+//! - more than [`MAX_USER_FILE_BYTES`];
+//! - a path that is not a regular file (a folder, a FIFO, a device), a link
+//!   to nothing, or a file that the app cannot read.
+//!
+//! A link to a regular file is followed. An ignored file never stops the
+//! app: the built-in values apply, the log has a warning with the reason,
+//! and each `ProviderStatus` has the note of [`OverlayState::note`]. A
+//! reason names no value and no unknown key of the file.
 //!
 //! The core reads the file one time, at start (`state::start` calls
 //! [`super::load`]). The app never writes the file and never makes it: this
-//! module only opens it to read. A reason names no value of the file.
+//! module only reads it.
+//!
+//! The kind of the path is checked before the open, because the open of a
+//! FIFO waits for a writer. A FIFO that replaces the file between the check
+//! and the open can still make the open wait. That needs write access to
+//! the data directory; the app accepts this, because a fix needs a
+//! platform-specific open (no wait) that this portable module does not have.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::{Catalog, OverlayState, RawModel, SCHEMA, check_models};
+use super::{Catalog, MAX_FALLBACK_MODELS, OverlayState, RawModel, SCHEMA, check_models};
 use crate::drivers::ModelInfo;
-use crate::model::ProviderId;
+use crate::model::{Effort, ProviderId};
 
 /// The name of the user file in the data directory.
 pub const USER_FILE: &str = "providers.json";
@@ -75,11 +94,18 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     // Check the kind before the open: an open of a FIFO can wait.
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // A link to nothing is a file that the user made: give a note.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(path) {
+                Ok(_) => Err("it is a link to a file that does not exist".to_owned()),
+                Err(_) => Ok(None),
+            };
+        }
         Err(error) => return Err(format!("the file cannot be read ({})", error.kind())),
     };
+    let not_regular = || "it is not a regular file".to_owned();
     if !metadata.is_file() {
-        return Err("it is not a regular file".to_owned());
+        return Err(not_regular());
     }
     let too_large = || format!("it has more than {} KiB", MAX_USER_FILE_BYTES / 1024);
     if metadata.len() > MAX_USER_FILE_BYTES {
@@ -90,6 +116,14 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
         ErrorKind::NotFound => "the file went away while the app read it".to_owned(),
         kind => format!("the file cannot be read ({kind})"),
     })?;
+    // The path can change between the check and the open: check the file
+    // that is open, too.
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("the file cannot be read ({})", error.kind()))?;
+    if !opened.is_file() {
+        return Err(not_regular());
+    }
     let mut bytes = Vec::new();
     file.take(MAX_USER_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -113,6 +147,11 @@ fn fallback_lists(
             error.column()
         )
     })?;
+    // `Value` keeps the last value of a key that occurs two times. The rule
+    // "any fault ignores the whole file" refuses it.
+    if serde_json::from_slice::<UniqueKeys>(bytes).is_err() {
+        return Err("an object in it has one key two times".to_owned());
+    }
     let Value::Object(file) = file else {
         return Err("it is not a JSON object".to_owned());
     };
@@ -158,13 +197,20 @@ fn fallback_lists(
         let Some(Value::Array(rows)) = value.get("fallbackModels") else {
             return Err(format!("fallbackModels of {name} is not a JSON array"));
         };
+        if rows.len() > MAX_FALLBACK_MODELS {
+            return Err(format!(
+                "{name}: it has more than {MAX_FALLBACK_MODELS} fallback models"
+            ));
+        }
         let mut raw = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
             let model = RawModel::deserialize(row).map_err(|_| {
+                let levels: Vec<&str> = Effort::ALL.iter().map(Effort::as_str).collect();
                 format!(
                     "fallback model {} of {name} is not valid: it needs an id, and it can \
-                     have only displayName, isDefault and effortLevels (low, medium, high, max)",
-                    index + 1
+                     have only displayName, isDefault and effortLevels ({})",
+                    index + 1,
+                    levels.join(", ")
                 )
             })?;
             raw.push(model);
@@ -173,6 +219,66 @@ fn fallback_lists(
         lists.insert(id, models);
     }
     Ok(lists)
+}
+
+/// Any JSON value. An object with one key two times is an error, at each
+/// depth. It keeps nothing: the reason of the error names no key.
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueKeysVisitor)
+    }
+}
+
+struct UniqueKeysVisitor;
+
+impl<'de> Visitor<'de> for UniqueKeysVisitor {
+    type Value = UniqueKeys;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<UniqueKeys, E> {
+        Ok(UniqueKeys)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<UniqueKeys, A::Error> {
+        while seq.next_element::<UniqueKeys>()?.is_some() {}
+        Ok(UniqueKeys)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UniqueKeys, A::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(de::Error::custom("one key two times"));
+            }
+            map.next_value::<UniqueKeys>()?;
+        }
+        Ok(UniqueKeys)
+    }
 }
 
 #[cfg(test)]
@@ -348,7 +454,39 @@ mod tests {
             ),
             (
                 file(json!({ "with": { "fallbackModels": [{ "id": "a\tb" }] } })),
-                "control character",
+                "not a plain model name",
+            ),
+            (
+                file(json!({ "with": { "fallbackModels": [{ "id": "--bare" }] } })),
+                "not a plain model name",
+            ),
+            (
+                file(json!({ "with": { "fallbackModels": [{ "id": "a", "displayName": "A\u{202E}" }] } })),
+                "zero-width or direction",
+            ),
+            (
+                file(json!({ "with": { "fallbackModels": [{ "id": "a", "displayName": "" }] } })),
+                "empty displayName",
+            ),
+            (
+                file(json!({ "with": { "fallbackModels": (0..=MAX_FALLBACK_MODELS)
+                    .map(|index| json!({ "id": format!("m{index}") }))
+                    .collect::<Vec<_>>() } })),
+                "more than 64 fallback models",
+            ),
+            (
+                r#"{"schema": 2, "schema": 1, "providers": {}}"#.to_owned(),
+                "one key two times",
+            ),
+            (
+                r#"{"schema": 1, "providers": {"with": {"fallbackModels": [{"id": "a", "id": "b"}]}}}"#
+                    .to_owned(),
+                "one key two times",
+            ),
+            (
+                r#"{"schema": 1, "providers": {"with": {"fallbackModels": []}, "with": {"fallbackModels": []}}}"#
+                    .to_owned(),
+                "one key two times",
             ),
             (
                 file(

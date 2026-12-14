@@ -796,9 +796,12 @@ fn fill_from_catalog(
     if let (Some(false), ProviderInstall::Installed { version, .. }) =
         (status.version_tested, &status.install)
     {
+        // Only the version number: the first line of `--version` of a CLI
+        // path that the user set can hold other text (M1 logs it only at
+        // debug).
         tracing::warn!(
             provider = %status.id,
-            %version,
+            version = crate::catalog::version_number(version).unwrap_or("none"),
             "the version of the CLI is not a tested version; the app uses it"
         );
     }
@@ -1032,6 +1035,8 @@ mod tests {
         let (untested, _) =
             fake(fixture.descriptor("untested", "aichatrooms-fake-cli-t", &[], &[]));
         let (absent, _) = fake(fixture.descriptor("absent", "aichatrooms-absent-cli-91", &[], &[]));
+        // A provider with no catalog entry still gets the note.
+        let (no_entry, _) = fake(descriptor("no-entry", &[], &[]));
         let texts = crate::model::ProviderTexts {
             preset_help: BTreeMap::from([(crate::model::PermissionPreset::Ask, "asks".to_owned())]),
             settings_note: Some("settings".to_owned()),
@@ -1058,7 +1063,9 @@ mod tests {
             check_cli: true,
             catalog,
         };
-        let service = fixture.start(vec![tested, untested, absent], options).await;
+        let service = fixture
+            .start(vec![tested, untested, absent, no_entry], options)
+            .await;
         let statuses = service.statuses();
         let note = crate::catalog::OverlayState::Ignored("it has no schema".to_owned()).note();
         assert!(note.is_some());
@@ -1079,7 +1086,12 @@ mod tests {
         assert_eq!(absent.version_tested, None);
         assert_eq!(absent.texts, texts);
 
+        let no_entry = status_of(&statuses, "no-entry");
+        assert_eq!(no_entry.install, ProviderInstall::NotFound);
+        assert_eq!(no_entry.version_tested, None);
+
         // Each provider gets the note of the ignored user file.
+        assert_eq!(statuses.len(), 4);
         for status in &statuses {
             assert_eq!(status.catalog_note, note, "{}", status.id);
         }
