@@ -59,7 +59,7 @@ src-tauri/
       settings.rs             RoleDefault, ProviderSettings, NotificationSettings (section 3).
       view.rs                 ProviderStatus fields, ProviderTexts, CliSource, DataInfo, ExportFormat,
                               ExportReceipt, ModelOptions, MessageDraft.urgent, CapabilityView.steer.
-      enums.rs                TurnEventKind::Steered, CredentialState::OtherCredential (sections 3.4, 6.3).
+      enums.rs                TurnEventKind::Steered, CredentialState::OtherCredential (sections 3.3, 6.3).
       events.rs               RoomEventKind::RouteChanged (section 6.3).
     store/
       settings.rs             The new app_meta keys (section 4).
@@ -77,9 +77,9 @@ src-tauri/
       members.rs              ClaimUrgent, DeleteRoom (section 7.4, 8.3).
       validate.rs             Size limits (section 13.2).
     supervisor/
-      mod.rs, manager.rs      forget_room, release_key_route (sections 6.3, 8.3). Wave 0 builds forget_room
+      mod.rs, manager.rs      forget_room, release_key_route (sections 6.3, 8.3). Issue 0.1b builds forget_room
                               and the fan-out of release_key_route; issue 1.3 builds the machine part.
-      models.rs, sessions.rs  DriverContext from ReadyProvider (section 6.3). Wave 0.
+      models.rs, sessions.rs  DriverContext from ReadyProvider (section 6.3). Issue 0.1a.
       machine/steer.rs        New hook file: the steer rows (section 7.6).
       actor/steer.rs          New hook file: the steer effects.
       machine/context.rs, machine/session.rs   #307 rows, #311 effect, the key-route release (sections 6.3, 13).
@@ -200,7 +200,7 @@ pub struct ModelOptions { pub models: Vec<ModelOption>, pub from_fallback: bool 
 
 Each type gets the ts-rs derive of AGENTS.md ("Bindings"). `CliSource` replaces no type: `cli_env::FoundBy` stays inside `cli_env` and maps to it.
 
-### 3.4 Enum values (`model/enums.rs`, `model/events.rs`)
+### 3.3 Enum values (`model/enums.rs`, `model/events.rs`)
 
 ```rust
 pub enum TurnEventKind { /* M1 to M3 */ Steered }   // text "steered" (section 7.7)
@@ -219,14 +219,14 @@ pub enum RoomEventKind { /* M1 to M3 */
 
 `turn_events.type` and `room_events.type` are `TEXT` with no `CHECK`, so the new values need no migration. Each new value gets its binding.
 
-### 3.3 Events (`events.rs`)
+### 3.4 Events (`events.rs`)
 
 | Constant | Name | Payload |
 | --- | --- | --- |
 | `ROOM_DELETED` (new) | `room://deleted` | `RoomDeleted { room_id: RoomId }` |
 | `PROVIDERS_CHANGED` (changed payload) | `providers://changed` | `ProviderStatus[]` with the new fields |
 
-One new room event kind, `RouteChanged` (section 3.4). A steered input is a transcript row (section 7.7), not a room event.
+One new room event kind, `RouteChanged` (section 3.3). A steered input is a transcript row (section 7.7), not a room event.
 
 ## 4. Store
 
@@ -382,12 +382,12 @@ The catalog is built in. The owner chose one exception: a user file for the Clau
 
 - It may set only `schema` and `fallbackModels` of a provider whose built-in entry has a fallback list (Claude Code only; the Codex entry has none, PRD 6.3). Each other key, an unknown provider ID, a provider with no built-in fallback list, a newer or older `schema` than 1, or bad JSON makes the app ignore the whole file.
 - An ignored file gives `OverlayState::Ignored(reason)`, a warning in the log (the reason, not the content), and `ProviderStatus.catalog_note` for each provider. The built-in values apply.
-- The core reads the file at start and at each `refresh` (the "Check again" button).
+- The core reads the file one time, at start. A factory gets its `ProviderEntry` by value when `state::start` makes it, so a later read could not reach it. A change of the file needs a restart of the app; the help of the catalog note says so.
 - The rule "a later schema" is: the app reads only the schema versions that it knows. A future app that changes the schema keeps a reader for each older version.
 
 ### 5.4 Who reads the catalog
 
-- `lib.rs` loads it at start and gives it to each factory (`ClaudeFactory::new(entry, …)`) and to `ProviderService`.
+- `state::start` (`state.rs`) loads it, after the data directory is known (a release build learns the directory only there, as for the log file of section 12), and before it makes the factories. It gives each factory its entry: today the factories are `claude::factory::new_factory()` and `codex::factory::new_factory()` with no argument; issue 0.1a gives both a `ProviderEntry` argument (`new_factory(entry)`, new). It gives the catalog to `ProviderService`. A load error fails the start with the text of `Error::Catalog`.
 - `ProviderDescriptor` keeps only the code facts (section 7.2). `cli_env` reads `executable_name`, `display_name` and `login_command` from the entry.
 - The model list path changes from the driver to the UI. This is a contract change of the M2 trait and command (`docs/design-m2.md`, section 6.6; section 16):
 
@@ -397,7 +397,7 @@ The catalog is built in. The owner chose one exception: a user file for the Clau
 | The cache of the supervisor (`supervisor/models.rs`: `ModelsReply`, the task result, the cache entry) and `SupervisorHandle::list_models` (`supervisor/mod.rs`, `manager.rs`) | `Vec<ModelInfo>` | `ModelList` |
 | The command `list_models` (`commands/providers.rs`) | `Vec<ModelOption>` | `ModelOptions { models, from_fallback }` (section 3.2) |
 
-Issue 0.1 makes this change in each layer, with `from_fallback: false` from each driver. Issue 2.2 sets it to true in the Claude driver. The UI shows the note when `from_fallback` is true.
+Issue 0.1a makes this change in each layer, with `from_fallback: false` from each driver. Issue 2.2 sets it to true in the Claude driver. The UI shows the note when `from_fallback` is true.
 
 ### 5.5 The UI
 
@@ -435,21 +435,31 @@ The procedure of `ready(provider)` and of `refresh`:
 
 1. Check with the stripped environment (as today). `Subscription`: the route is the subscription. The environment is the stripped one. Done.
 2. `Unknown`: an error as today. `OtherCredential`: the error `NoSubscription` with the text "<name> uses a credential that the app does not use (an API key helper, a token or a cloud provider). Log in with your subscription." Also with the opt-in on.
-3. Else, when `api_key_fallback` of the provider is off: the M1 errors (`LoginNeeded`, `NoSubscription`). The text names the setting: "<name> has no subscription login. Run `<login command>`, or turn on 'Use my API key' in Settings, Providers." The name and the command come from the catalog, never from a literal in `cli_env`.
-4. Else: build the keyed environment of the provider: the stripped environment plus each variable of `key_variables` that the probe result has. Check again with it. `ApiKey`: the route is the API key, with the keyed environment. Else: `NoCredential` ("no login and no API key", PRD 5 (e)).
+3. `ApiKey` from the stripped environment. For a provider with `key_variables` (Claude Code), the stripped environment has no key variable, so the key comes from a settings file of the CLI (`env` in a Claude settings file gives the same `apiKeySource: "ANTHROPIC_API_KEY"`, `docs/drivers.md`, signal 1). The app does not use it: `OtherCredential`, as step 2, also with the opt-in on and also when a subscription login exists. For a provider with no `key_variables` (Codex), it is a stored key: with the opt-in on, the route is the API key with the stripped environment; with the opt-in off, `NoSubscription` as in step 4.
+4. Else, when `api_key_fallback` of the provider is off: the M1 errors (`LoginNeeded`, `NoSubscription`). The text names the setting: "<name> has no subscription login. Run `<login command>`, or turn on 'Use my API key' in Settings, Providers." The name and the command come from the catalog, never from a literal in `cli_env`.
+5. Else, only when the probe result has at least one variable of `key_variables`: build the keyed environment of the provider (the stripped environment plus each such variable). Check again with it. `ApiKey`: the route is the API key, with the keyed environment. Else, and when the probe result has no key variable: `NoCredential` ("no login and no API key", PRD 5 (e)).
 
 Rules:
 
-- **The supervisor builds each `DriverContext` from `ReadyProvider`.** `ProviderService::ready` returns `ReadyProvider { factory, executable, env, route }` (`env` and `route` are new; `cli_env/mod.rs`). The three places that call `ready` and build a `DriverContext` take `env: ready.env` and `route: ready.route`: the launch of a member (`supervisor/actor/mod.rs`, the `prepare` step of a launch), the model task (`supervisor/models.rs`, `read_models`) and the session list (`supervisor/sessions.rs`, `OpenDriver::new`). They do not call `ProviderService::env()` any more. Thus the model task and the session list get the keyed environment only when the route procedure chose the key for that provider; neither spends a turn. `ProviderService::env()`, the shared stripped environment, stays for the calls that are not a driver: git (`worktree/`), the credential check of step 1, the probe. Issue 0.1 makes this change with `env` = the stripped environment and `route` = `Subscription` (the M3 behaviour). Issue 3.2 adds steps 2 to 4.
+- **The supervisor builds each `DriverContext` from `ReadyProvider`.** `ProviderService::ready` returns `ReadyProvider { factory, executable, env, route }` (`env` and `route` are new; `cli_env/mod.rs`). The three places that call `ready` and build a `DriverContext` take `env: ready.env` and `route: ready.route`: the launch of a member (`supervisor/actor/mod.rs`, the `prepare` step of a launch), the model task (`supervisor/models.rs`, `read_models`) and the session list (`supervisor/sessions.rs`, `OpenDriver::new`). They do not call `ProviderService::env()` any more. Thus the model task and the session list get the keyed environment only when the route procedure chose the key for that provider; neither spends a turn. `ProviderService::env()`, the shared stripped environment, stays for the calls that are not a driver: git (`worktree/`), the credential check of step 1, the probe. Issue 0.1a makes this change with `env` = the stripped environment and `route` = `Subscription` (the M3 behaviour). Issue 3.2 adds steps 2 to 5.
 - The keyed environment goes only to the drivers of that provider. The shared `AgentEnv` stays stripped. `Debug` of `ReadyProvider` and of `AgentEnv` shows no name and no value of a variable (a count).
-- `DriverContext.route` is the route of step 1 or 4. The positive route check of each driver (PRD 5 (d), section 6.4) fails the start when the CLI reports another route (`StartCheck::Route`), and fails each turn whose signal does not match the route.
-- **The route of a session ends with the consent (P0 of the review of PR #312).** A Claude process keeps the key in its environment for its whole life. So:
-  - When the user turns `api_key_fallback` of a provider off, `set_provider_settings` writes the setting, then calls `SupervisorHandle::release_key_route(provider)` and waits for it. It returns only after each actor of a member of that provider confirmed the release (or is gone). Then the command refreshes the statuses and returns them.
-  - `release_key_route(provider)` sends `MemberCommand::ReleaseKeyRoute { provider, reply }` to each actor. An actor whose member has another provider, or whose session route is not `ApiKey`, answers at once and does nothing. Else the machine sets `release_owed` (in `SessionPart`, `machine/session.rs`) and the actor answers after that step.
-  - With `release_owed`, the member starts no turn on the old process: a running turn ends as normal; at the next step to `idle` (or at once when idle), before the claim, the machine gives `DropDriver`, and the next claim resumes the same session with a new `ready()`. A `Claimed` batch that arrives after the flag goes back to `pending` with no attempt (`FinishInputs(Retry { count_attempt: false })`), and the machine drops the driver first. With the opt-in off, `ready()` then gives the M1 error (login needed or no subscription), and the member shows it. On Claude Code `DropDriver` ends the process of the member. On Codex it ends the thread of the member in the shared process, and the resume runs `account/read` again.
-  - **The login comes back.** At each `refresh` (the "Check again" button, the start of the app), when step 1 gives `Subscription` for a provider, the command `list_providers` also calls `release_key_route(provider)`. The members of that provider then move back to the subscription at the end of their turn, by the same path. The Providers group tells the user to click "Check again" after a new login.
-  - The PR of issue 3.2 tests both paths in the scenario test: no turn starts on the key after the switch goes off, also when a claim was in flight.
-- **A notice when a member moves to the key.** At each `SessionReady` whose route differs from the last route of the member (`Machine.route`, from the member status at the actor start), the machine adds `RoomEvent(RouteChanged { member, route })`. The first `SessionReady` of a member on `ApiKey` also gives it. The timeline shows "<agent> now uses your API key" or "<agent> uses your subscription again". The notifier sends a notice for a change to `ApiKey` (section 10).
+- `DriverContext.route` is the route of step 1, 3 or 5. The positive route check of each driver (PRD 5 (d), section 6.4) fails the start when the CLI reports another route (`StartCheck::Route`), and fails each turn whose signal does not match the route.
+- **The route of a session ends with the consent** (P0 of both reviews of PR #312). A Claude process keeps the key in its environment for its whole life, and a launch in flight can still bring a key route. So the rule is stated by the **driver**, not by the last known route.
+  - **The command.** When the user turns `api_key_fallback` of a provider off, `set_provider_settings` writes the setting, then calls `SupervisorHandle::release_key_route(provider)` and waits for it, then refreshes the statuses and returns them. The guarantee to the user: **no turn, no compaction, no handoff turn and no apply step starts on the key after the command returned.** A turn or a step that started before it ends as normal (it was already paid).
+  - **The fan-out.** `release_key_route(provider)` sends `MemberCommand::ReleaseKeyRoute { provider, reply }` to each actor. The manager does not wait in its loop: it keeps one waiter for the call, counts the answers (an actor that ends counts as an answer, from `on_task_end`), and answers the caller when each actor answered. The time limit is `Limits::start` of the supervisor. At the limit the call returns `SupervisorError::Timeout(usize)` (new: the count of actors that did not answer); the command then returns the error "The setting is off. <n> agents did not confirm in time; each one drops its key process when it reads the command." Each command stays in the inbox of its actor, so the flag still comes; only the guarantee above is not proven for those agents. An actor reads its inbox between steps, so a miss means an actor that is stuck in one step: a bug, and the log names the member.
+  - **The flag.** An actor whose member has another provider answers at once and does nothing. Else the machine sets `release_owed` (in `SessionPart`, `machine/session.rs`) when **a driver exists or a launch is in flight** (`Call::Launch`), **unless the route of that driver is known and is `Subscription`** (the `SessionReady` of the current driver came with `route: Subscription`; `Launch.ready` during a launch). With no driver and no launch it does nothing: the next start runs `ready()`. The actor answers after the step that set the flag.
+  - **When the driver goes.** With `release_owed`, the machine gives `DropDriver` **at the first moment when no turn and no step runs, in each state** (`idle`, `held`, `error`, `needs_approval` after a stopped turn, "steer held", a launch that just ended), **before each other effect of that step that starts work** (a claim, `PromptFirstTurn`, a compaction, a handoff turn, an apply, a steer). The cases:
+    - `SessionReady { route: ApiKey }` of a launch in flight: `DropDriver` at once, before the first turn and before `PromptFirstTurn`. `SessionReady { route: Subscription }`: clear `release_owed` (the new driver is not on the key).
+    - The `TurnCompleted` of a turn: the M1 effects of the ended turn, then `DropDriver` in the same step, before the claim and before a queued context step.
+    - The `TurnCompleted` of a turn with a held steer (7.6, row 15): `DropDriver` at once; no "steer held". The held input goes back to `pending` with no attempt (`FinishInputs(Retry { count_attempt: false })` before `DropDriver`), and the next turn takes it on the new driver.
+    - A compaction, handoff or apply step that runs: it ends as normal; `DropDriver` comes at its end, before the next effect.
+    - A `Claimed` batch that arrives after the flag: back to `pending` with no attempt, and `DropDriver`.
+    - `Urgent` with `release_owed`: `want = true`; no steer goes out ("can steer" is false, 7.6).
+    - A turn that the CLI starts by itself (#195) needs a live driver with no turn; at that moment the driver is already gone.
+  - After `DropDriver` the flag clears. The next claim resumes the same session with a new `ready()`. With the opt-in off, `ready()` gives the M1 error (login needed or no subscription), and the member shows it. On Claude Code `DropDriver` ends the process of the member. On Codex it ends the thread of the member in the shared process, and the resume runs `account/read` again.
+  - **Where it is built.** The glue (issue 0.1b) calls `session::release_gate(machine, out)` at the start of `advance` (`machine/mod.rs`) and in the `SessionReady` arm; when it gives `DropDriver`, `advance` gives no other effect in that step. Issue 1.3 fills the hook. The machine tests of 1.3 cover each case above, also a launch in flight; scenario step 7 (15.1) covers a launch in flight and a claim in flight.
+  - **The login comes back.** At each `refresh` (the "Check again" button, the start of the app), when step 1 gives `Subscription` for a provider, the command `list_providers` also calls `release_key_route(provider)`. The members of that provider move back to the subscription by the same path. The Providers group tells the user to click "Check again" after a new login. **Not tested:** whether the shared `codex app-server` reads a changed login (`codex login` while it runs) at the next `account/read`. L5 adds one step for it (15.3). If it does not, issue 3.2 restarts the shared Codex process in `drivers/codex/factory.rs` when the login of Codex comes back.
+- **A notice when a member moves to the key.** `Machine.route` comes from the member status (`MemberStatus.route`) at the actor start, through a new field `MachineSetup.last_route` (issue 0.1b; today it is `None` at each start, `Machine::with_setup`). At a `SessionReady` whose route differs from `Machine.route`, the machine adds `RoomEvent(RouteChanged { member, route })`, with one exception: `None` to `Subscription` gives no event (a new member on the subscription). So the first `SessionReady` of a member on `ApiKey` gives it, and a restart of the app does not give it again. The timeline shows "<agent> now uses your API key" or "<agent> uses your subscription again". The notifier sends a notice for a change to `ApiKey` (section 10).
 - The core reads the environment one time, in the login-shell probe at start. A key that the user exports later needs a restart of the app. The value of a key stays in the memory of the core while the app runs. It is never logged, never stored and never shown.
 - Login needed is a separate state (PRD 5 (e)). With the opt-in on, a login that expired makes the next start use the key, also an automatic restart. The `RouteChanged` event and its notice tell the user. The Providers group shows "Route: API key (your subscription login is not found)".
 
@@ -564,7 +574,7 @@ The Claude parser has the steered inputs since M1 (`StreamParser::on_steer`, the
 ### 7.4 The hub
 
 - `post_message` with `urgent: true` (the human only; the bus sends `urgent: false` always). The hub refuses, with `InvalidArguments` and a text for the composer: an empty `to` ("an urgent message needs a recipient"), the kind `fyi`, a room that is not `running`. Else the message is stored with `urgent = 1` and routed by rule 3 of PRD 7.2 as each message.
-- After the commit, the hub calls `SupervisorLink::urgent(member)` for each agent delivery of the message, after the `wake` of M1.
+- After the commit, the hub calls `SupervisorLink::urgent(member)` for each agent delivery of the message, after the `wake` of M1. The code path: `Hub::post` (`hub/actor.rs`) adds each such member to a new list `After.urgents`, and `Hub::apply` calls `urgent` for each one after the loop of `After.wakes`. Issue 0.1b builds this glue for real: the fill reads `urgent` of the stored message, so it does nothing until issue 2.1 (`hub/routing.rs`, `store/hub.rs`) stores urgent messages.
 - `HubCommand::ClaimUrgent { member, input, reply: Reply<Claim> }` calls `claim_urgent_deliveries`. The batch has `items` only: `roster`, `brief` and `you` are `None`, and `finish_revs` writes nothing for it. The revisions reach the agent in its next delivery turn (design-m2 7.1, design-m3 8.5).
 - The deliveries of the batch are `in_turn` with the input ID of the steer. `FinishInputs` treats them as each other input (design 3.3).
 - A steer starts no turn. It does not count against "turns per agent per hour" or the room turn budget, and takes no turn slot (PRD 7.5). The hub counts a turn at the finish of its inputs with a turn ID (`finish_inputs` in `hub/actor.rs`: one count for each call). So the supervisor finishes the inputs of a turn and the steered inputs that ended in it in **one** `FinishInputs` call. The Claude turn that runs a held steer (7.3) is a turn of the agent: its own `TurnCompleted` gives its own `FinishInputs`, and it counts as each turn counts (PRD 7.5).
@@ -602,7 +612,7 @@ The protocol card does not change: the card already says that each input has thi
 
 ### 7.6 The supervisor
 
-New hook files `supervisor/machine/steer.rs` and `supervisor/actor/steer.rs` (wave 0 makes them with stubs and the dispatch, as in design-m3 6.3). New inputs and effects:
+New hook files `supervisor/machine/steer.rs` and `supervisor/actor/steer.rs` (issue 0.1b makes them with stubs and the dispatch, as in design-m3 6.3). New inputs and effects:
 
 ```rust
 pub enum MemberCommand { /* M1 to M3 */
@@ -620,33 +630,39 @@ pub enum Effect { /* M1 to M3 */
     Steer(InputId, String),            // the rendered text; Debug shows only the length
     DropHandoffNote,                   // #311, section 13.1
 }
+pub struct MachineSetup { /* M1 to M3 */ pub last_route: Option<Route> }   // MemberStatus.route (6.3)
+pub enum SupervisorError { /* M1 to M3 */ Timeout(usize) }   // release_key_route (6.3)
 ```
 
-**The hook points** (issue 0.1 puts each call in the glue; the later issues fill the hook files):
+**The hook points** (issue 0.1b puts each call in the glue; the later issues fill the hook files):
 
 | Hook | Where the glue calls it | What it does |
 | --- | --- | --- |
 | `steer::on_input` | `machine/mod.rs`, `handle`: the arms of `Input::Urgent`, `UrgentClaimed`, `Steered`, `DriverEvent::InputsCancelled` | The rows below |
-| `steer::on_turn_completed` | `machine/mod.rs`, the `TurnCompleted` arm, before the M1 effects | Adds the ended steered inputs to the one `FinishInputs` of the turn (7.4); sets "steer held" |
-| `steer::on_turn_started` | `machine/mod.rs`, the `TurnStarted` arm, before the M1 rows | The "steer held" row |
-| `steer::after_step` | `machine/mod.rs`, `step`, after `advance` | With `want` and the row 1 condition: `ClaimUrgent`. This one place covers each change back to a plain delivery turn (an approval answered, a stop that did not come, a step that ended), so no other file needs a call |
-| `session::on_release_key_route`, `session::before_claim` | `machine/mod.rs`, the arm of `Input::ReleaseKeyRoute`; the step to `idle` before the claim, and the `Claimed` arm | The rows of section 6.3 (`release_owed`) |
-| `session::on_session_ready` | `machine/mod.rs`, the `SessionReady` arm | `RouteChanged` (section 6.3) |
+| `steer::on_turn_completed` | `machine/mod.rs`, the `TurnCompleted` arm, before the M1 effects | Adds the ended steered inputs to the one `FinishInputs` of the turn (7.4); sets `steer_held`, or, with `release_owed`, returns the held input (6.3) |
+| `steer::on_turn_started` | `machine/mod.rs`, the `TurnStarted` arm, before the M1 rows | Row 16 |
+| `steer::on_timer` | `machine/mod.rs`, the `Input::Timer` arm | The time limit of `steer_held` (rows 21, 22) |
+| `steer::after_step` | `machine/mod.rs`, `step`, after `advance` | With `want` and the row 1 condition: `ClaimUrgent`, and `want = false` (one claim for each `want`). This one place covers each change back to a plain delivery turn (an approval answered, a stop that did not come, a step that ended), so no other file needs a call |
+| `session::on_release_key_route` | `machine/mod.rs`, the arm of `Input::ReleaseKeyRoute` | Sets `release_owed` by the rule of 6.3 |
+| `session::release_gate` | `machine/mod.rs`: the first line of `advance`, the `SessionReady` arm, the `Claimed` arm | `DropDriver` at the first moment with no turn and no step (6.3); when it gives it, `advance` gives no other effect |
+| `session::on_session_ready` | `machine/mod.rs`, the `SessionReady` arm | `RouteChanged`; clears `release_owed` on `Subscription` (section 6.3) |
+| `Machine.route` from `MachineSetup.last_route` | `machine/mod.rs` (`Machine::with_setup`); `actor/mod.rs` fills it from `MemberStatus.route` where it builds `MachineSetup` | Section 6.3 |
 | `actor::steer::{claim, steer, transcript}` | `actor/mod.rs`, the arms of `Effect::ClaimUrgent`, `Steer`, and the transcript row | The effects |
+| `actor::session::drop_handoff_note` | `actor/mod.rs`, the arm of `Effect::DropHandoffNote` | #311 (13.1) |
 | `MemberCommand::Urgent`, `ReleaseKeyRoute` | `actor/mod.rs`, `on_m3_command` (the M3 path of a command) | Push the input; `ReleaseKeyRoute` answers after its step |
 
 **The order of inputs.** The actor runs the effects of a step one at a time and pushes their results to its `ready` queue. It reads a new driver event only when `ready` is empty (`Actor::run` in `actor/mod.rs`). `ClaimUrgent` waits for the hub inside the effect, and `Steer` calls the driver with `side_call`, which returns after the write. Thus `UrgentClaimed` and `Steered` reach the machine before each driver event that comes after the call, also a `TurnCompleted`. A `TurnCompleted` that the driver read before the steer write is in the event channel, not in `ready`: the machine sees it after `Steered`, and the driver treats the steer by its rules (Claude: the line is held as the next turn; Codex: an error result gives `InputsCancelled`). The machine test of each row checks this order with a scripted actor.
 
-`SteerPart` (the state of `steer.rs`): `want: bool` (an `Urgent` came while the member could not steer), `call: Option<InputId>` (one claim or steer call at a time), `steered: BTreeSet<InputId>` (accepted, not ended), `held: bool` ("steer held": a `TurnCompleted` ended with a steered input that the CLI holds as its next turn).
+`SteerPart` (the state of `steer.rs`): `want: bool` (an `Urgent` came while the member could not steer), `call: Option<InputId>` (one claim or steer call at a time), `steered: BTreeSet<InputId>` (accepted, not ended), `steer_held: Option<Duration>` ("steer held": a `TurnCompleted` ended with a steered input that the CLI holds as its next turn; the value is the deadline on the supervisor clock). The name is not `held`, so that it is not confused with the member state `held`.
 
-"Can steer" (the condition of row 1): `running` in a delivery turn (not a turn of the CLI, not a step, not a first turn); no stop asked; no open permission request; `Capabilities.steer`; no `call`; not `held`.
+"Can steer" (the condition of row 1): `running` in a delivery turn (not a turn of the CLI, not a step, not a first turn); no stop asked; no open permission request; `Capabilities.steer`; no `call`; no `steer_held`; no `release_owed` (6.3).
 
 | # | State | Input | Next | Effects |
 | --- | --- | --- | --- | --- |
 | 1 | can steer | `Urgent` | `running` | `ClaimUrgent(new id)`; `call = id` |
 | 2 | `running` with a `call` | `Urgent` | same | `want = true` |
 | 3 | `running` in a turn of the CLI (#195) | `Urgent` | same | `want = true`. No steer (7.2). At the end of the turn the member claims as from `idle`, and that claim takes the urgent delivery; `want` is cleared there |
-| 4 | `needs_approval`, a step, `starting`, `held`, stop asked, "steer held" | `Urgent` | same | `want = true`; `after_step` claims when row 1 holds again |
+| 4 | `needs_approval`, a step, `starting`, the member state `held`, stop asked, `steer_held`, `release_owed` | `Urgent` | same | `want = true`; `after_step` claims when row 1 holds again |
 | 5 | `idle` | `Urgent` | as `Wake` (M1) | The normal claim takes the urgent delivery |
 | 6 | `error`, `stopped` | `Urgent` | same | None |
 | 7 | can steer except `call` | `UrgentClaimed(id, Some(batch))` | `running` | `Steer(id, render_steer_input(..))` |
@@ -657,23 +673,27 @@ pub enum Effect { /* M1 to M3 */
 | 12 | any | `Steered(id, Err(Timeout))` | same | As `Ok`: the line can be written. The driver ends the input (7.2 rules) |
 | 13 | any | `Steered(id, Err(Exited))` | as the M1 exit row | The input joins the inputs of the turn: the exit rules decide its attempt |
 | 14 | `running` | `TurnCompleted { inputs }`, each `steered` input in `inputs` (or none steered) | as M1 to M3 | M1 effects, with one `FinishInputs` for the turn inputs and the steered inputs; `steered -= inputs`; `want = false` |
-| 15 | `running` | `TurnCompleted { inputs }`, a `steered` input not in `inputs` | `running`, `held = true` | M1 effects of the ended turn; the member does not claim. The next `TurnStarted` is the turn of the held input (Claude, 7.3) |
-| 16 | `held` | `TurnStarted { id }` | `running` | `BeginTurn(id, trigger: Delivery, input: the steered text)`; `held = false` |
-| 17 | any | `InputsCancelled { inputs }` | same; `held` with no steered input left gives `idle` | `FinishInputs(inputs, Retry { count_attempt: false })`; `steered -= inputs` |
-| 18 | `held` | `StopTurn` (design-m3 10.2) | same | `Interrupt` (Claude sends `cancel_queued: true`). The CLI did not start the input: row 17. It started: the Stop turn rules of a running turn |
-| 19 | `held` | the member is removed, the room closes, `Shutdown` | as M1 to M3 | The M2 stop of the member (`StopDriver`). The held input ends with `Exited`; a removed member's deliveries go `failed` with no attempt, a closed room's go `pending` at the next start (M2 rules) |
-| 20 | `held` | the room pauses, the room turn budget or the hourly turn limit is reached, a rate limit | no change | No effect: the held turn runs (see below) |
+| 15 | `running`, no `release_owed` | `TurnCompleted { inputs }`, a `steered` input not in `inputs` | `running`, `steer_held = now + Limits::start` | M1 effects of the ended turn; `WakeAt(deadline)`; the member does not claim. The next `TurnStarted` is the turn of the held input (Claude, 7.3) |
+| 15a | `running`, `release_owed` | the same | as M1 to M3, then the release | M1 effects of the ended turn; `FinishInputs(held inputs, Retry { count_attempt: false })`; `DropDriver` (6.3). No `steer_held`. The held input ends with `Exited`, already back in `pending` |
+| 16 | `steer_held` | `TurnStarted { id }` | `running` | `BeginTurn(id, trigger: Delivery, input: the steered text)`; `steer_held = None` |
+| 17 | any | `InputsCancelled { inputs }` | same; `steer_held` with no steered input left gives `idle` | `FinishInputs(inputs, Retry { count_attempt: false })`; `steered -= inputs` |
+| 18 | `steer_held` | `StopTurn` (design-m3 10.2) | same | `Interrupt` (Claude sends `cancel_queued: true`). The CLI did not start the input: row 17. It started: the Stop turn rules of a running turn |
+| 19 | `steer_held` | the member is removed, the room closes, `Shutdown` | as M1 to M3 | The M2 stop of the member (`StopDriver`). The held input ends with `Exited`; a removed member's deliveries go `failed` with no attempt, a closed room's go `pending` at the next start (M2 rules) |
+| 20 | `steer_held` | the room pauses, the room turn budget or the hourly turn limit is reached, a rate limit | no change | No effect: the held turn runs (see below) |
+| 21 | `steer_held`, the deadline passed, no `Interrupt` sent | `Timer` | same; `steer_held = now + Limits::start` | `Interrupt` (with `cancel_queued`). Then row 17 (the CLI cancels the input) or row 16 (the turn starts and is stopped by the Stop turn rules) |
+| 22 | `steer_held`, the second deadline passed | `Timer` | `idle` with no driver | `FinishInputs(held inputs, Retry { count_attempt: false })`; `DropDriver`; a member warning "The CLI did not run an urgent message; the agent starts again". The next claim resumes the session and takes the input |
 
-**A held steer and the guardrails (decision 8).** The supervisor learns of a pause or a limit only from the answer to a claim (design-m3 8.2), and the CLI starts a held input right after the `result` of the running turn (7.3). An interrupt after the `TurnCompleted` thus races with a turn that the CLI already started, and a late interrupt stops a turn that the model already got. So the rule is: **a held steer runs as one turn, also when the room was paused, the room turn budget or the hourly limit was reached, or a rate limit came while the steered turn ran.** At most one turn for each held steer runs past the guardrail. It counts as a turn (7.4). After it, the member claims as normal, and the hub answers with the hold. A rate limit makes that turn fail as each rate-limited turn (M2 rules: its inputs go back to `pending` with no attempt). Stop turn (row 18) and the removal of the member (row 19) do stop it. The UI shows nothing extra: the urgent message is in the timeline, and the turn shows in the transcript.
+**A held steer and the guardrails (decision 8; the owner may change this rule).** The supervisor learns of a pause or a limit only from the answer to a claim (design-m3 8.2), and the CLI starts a held input right after the `result` of the running turn (7.3). An interrupt after the `TurnCompleted` thus races with a turn that the CLI already started, and a late interrupt stops a turn that the model already got. So the rule is: **a held steer runs as one turn, also when the room was paused, the room turn budget or the hourly limit was reached, or a rate limit came while the steered turn ran.** At most one turn for each held steer runs past the guardrail. It counts as a turn (7.4). It takes no turn slot of the hub: the room limit on concurrent turns (PRD 7.5) can thus be one higher for that turn. After it, the member claims as normal, and the hub answers with the hold. The exception is the API-key release (6.3, row 15a): with `release_owed` the held input never runs on the old process; it goes back to `pending`. A rate limit makes that turn fail as each rate-limited turn (M2 rules: its inputs go back to `pending` with no attempt). Stop turn (row 18) and the removal of the member (row 19) do stop it. The UI shows nothing extra: the urgent message is in the timeline, and the turn shows in the transcript.
 
 - "Stop turn" (design-m3 10.2): the deliveries of the stopped turn that started go to `done`. The steered inputs that did not start come back as `InputsCancelled` and go to `pending` with no attempt (PRD 7.4). They then start the next turn of the member as normal deliveries (decision 8).
 - The deliveries of a held steer (a held input on Claude) stay `in_turn` until their turn ends. A crash resets them to `pending` (AGENTS.md startup rule).
-- The termination property of the machine (design 4.2) runs with `Urgent`, `UrgentClaimed`, `Steered`, `InputsCancelled` and `ReleaseKeyRoute`.
+- **The time limit of "steer held".** The CLI starts a held input at once in each recording (7.3). If it does not, the member must not stay `running` with deliveries `in_turn` for ever. The limit is `Limits::start` of the supervisor (the limit of a launch), from the `TurnCompleted`: then `Interrupt` with `cancel_queued` (row 21); after a second `Limits::start` with neither `InputsCancelled` nor `TurnStarted`, `DropDriver` (row 22). The input goes back to `pending` with no attempt both times.
+- The termination property of the machine (design 4.2) runs with `Urgent`, `UrgentClaimed`, `Steered`, `InputsCancelled`, `ReleaseKeyRoute` and the timer of `steer_held`.
 - The actor renders the text, writes the transcript row and calls `driver.steer` with `side_call` (`actor/mod.rs`), as it calls `interrupt`: no turn call is pending while a turn runs.
 
 ### 7.7 Transcript
 
-A steer adds one turn event of kind `TurnEventKind::Steered` (text `steered`, section 3.4) to the running turn, with the payload `{ "inputId": …, "text": … }`. The text is the stored copy of the rendered input with no marker, as `turns.input` holds the input of a turn (`redact_marker_with`). The drawer shows it like the folded input of the turn, labelled "Urgent message". A held steer that runs as its own turn has its text in `turns.input` and no `steered` row.
+A steer adds one turn event of kind `TurnEventKind::Steered` (text `steered`, section 3.3) to the running turn, with the payload `{ "inputId": …, "text": … }`. The text is the stored copy of the rendered input with no marker, as `turns.input` holds the input of a turn (`redact_marker_with`). The drawer shows it like the folded input of the turn, labelled "Urgent message". A held steer that runs as its own turn has its text in `turns.input` and no `steered` row.
 
 ### 7.8 Interplay
 
@@ -681,11 +701,11 @@ A steer adds one turn event of kind `TurnEventKind::Steered` (text `steered`, se
 | --- | --- |
 | Approvals | No steer while a request is open; `want` waits for the answer. The deny reason of Codex stays a driver steer (M3) and is not a delivery. |
 | Compaction, handoff, apply steps | No steer. The urgent delivery stays `pending` (PRD 8.4) and goes in the next turn. |
-| Pause, turn limits, rate limit | A paused room gives no urgent claim. A turn limit or a rate-limit hold makes the member `held`: no steer. A steer into a running turn is not stopped by a turn limit, because it starts no turn. A held steer on Claude runs as one turn past a pause or a limit (7.6, rows 15 to 20). |
+| Pause, turn limits, rate limit | A paused room gives no urgent claim. A turn limit or a rate-limit hold makes the member `held`: no steer. A steer into a running turn is not stopped by a turn limit, because it starts no turn. A held steer on Claude runs as one turn past a pause or a limit (7.6, rows 15 to 20; the owner may change this rule). |
 | A turn of the CLI (#195) | No steer. The urgent delivery goes in the next turn (7.6, row 3). |
 | Stop turn | Section 7.6, rows 17 and 18. |
 | Removal of the member, close of the room | Section 7.6, row 19. |
-| The API-key release (6.3) | `release_owed` does not stop a running turn, so a steer into it is allowed. A held steer runs on the old process; the release acts at the next step to `idle`. |
+| The API-key release (6.3) | With `release_owed`, no steer goes out ("can steer" is false; `want` waits for the new driver). A held steer never runs on the old process: at the `TurnCompleted` the held input goes back to `pending` and the driver goes (row 15a). |
 | Moderator | An urgent message needs a recipient, so it never needs routing. The human can name the moderator. |
 | Edit (design-m3 10.1) | No effect: a steer does not apply settings. |
 
@@ -724,7 +744,12 @@ Rules:
 The owner chose: delete for a closed room only; the worktrees stay on disk.
 
 - `delete_room { roomId }` → `null`. Only a `closed` room (`InvalidRoomState` else). The command (`commands/data.rs`) runs two steps, in this order:
-  1. `SupervisorHandle::forget_room(room)` (new, `supervisor/mod.rs` and `manager.rs`). The manager sends `Shutdown` to each actor of a member of the room that still runs (a closed room stops its actors, but a stop can still run), and waits until each one has exited, with the shutdown limit of the core. It drops the cached facts of those members. Issue 0.1 builds it for real.
+  1. `SupervisorHandle::forget_room(room, members)` (new, `supervisor/mod.rs` and `manager.rs`). The command reads the member IDs of the room first (each member, also a removed one), because the manager keeps actors by member and does not know their room. The manager:
+     - removes the members from `pending_starts` and from `early_retries`, and clears `restart_requested` of their `crashed` entries, so that `on_task_end` starts no new actor on rows that go;
+     - sends `Shutdown` to each actor of these members that still runs (a closed room stops its actors, but a stop can still run);
+     - does not wait in its loop: it keeps one waiter for the call and answers it from `on_task_end` when no task of these members is left (owner `Actor`, `Cleanup`, `EndSession` or `Forward`);
+     - at `Limits::shutdown` of the supervisor after the call, aborts each task of these members that is left (the drop of a driver stops its CLI process through `process/`), waits for the aborts to end, and then answers `Ok`. The delete then goes on: no task of the room is left.
+     Issue 0.1b builds it for real.
   2. `HubCommand::DeleteRoom`: the hub checks `closed` again and calls `delete_room` of the store in one transaction, then emits `room://deleted`.
 - The hub never waits for the supervisor: an actor that stops can need the hub (`FinishInputs`), so a wait in the hub task could lock both. That is the reason for the order in the command.
 - A reopen between step 1 and step 2 makes step 2 fail with `InvalidRoomState` (the room is not closed). A reopen and a second close between the two steps is a race that leaves actors that stop while the rows go. The dialog of the UI is modal, so the UI cannot make it. It is accepted.
@@ -734,7 +759,7 @@ The owner chose: delete for a closed room only; the worktrees stay on disk.
 
 ## 9. The settings page (PRD 11.8)
 
-The page keeps one column of groups. Wave 0 splits `SettingsPage.tsx` into one component for each group (section 14.3), so that parallel issues do not edit one file.
+The page keeps one column of groups. Issue 0.1b splits `SettingsPage.tsx` into one component for each group (section 14.3), so that parallel issues do not edit one file.
 
 | Group | Content | Commands |
 | --- | --- | --- |
@@ -834,7 +859,7 @@ The release job starts the built app as the user would, with no shell environmen
 | Privacy | One request to GitHub at each check (the IP address of the user) | The same |
 | Cost | One S issue (about 1.2 % of a weekly budget) | One M issue for the core and the UI, one S change of `release.yml`, an owner step to make and keep the key, a live check of one update: about 4 % |
 
-**Recommendation: after v1, then (B) together with the Developer ID signature.** v1 goes to the owner and to developers, who can watch the releases of the repository. (B) with an ad-hoc signature has an unproven macOS path and new folder prompts after each update. (A) is cheap but is more than one small part of an issue, so it is not in the M4 issue list. If the owner wants a notice in v1, the orchestrator adds (A) as one S issue in wave 4 (it owns a new `src-tauri/src/update.rs`, `commands/update.rs`, one setting key and one banner component).
+**Recommendation, and the working rule until the owner answers (the owner may change it): after v1, then (B) together with the Developer ID signature.** v1 goes to the owner and to developers, who can watch the releases of the repository. (B) with an ad-hoc signature has an unproven macOS path and new folder prompts after each update. (A) is cheap but is more than one small part of an issue, so it is not in the M4 issue list. If the owner wants a notice in v1, the orchestrator adds (A) as one S issue in wave 4 (it owns a new `src-tauri/src/update.rs`, `commands/update.rs`, one setting key and one banner component).
 
 ## 12. Rotating log files (#231, PRD 12)
 
@@ -969,7 +994,7 @@ The M1 to M3 sets stay. New and changed sets:
 | Credential mapping | `drivers/claude/factory.rs` | `credential_from_status` for each row of `docs/drivers.md` "Claude Code: the signals": `api_key` with `ANTHROPIC_API_KEY` is `ApiKey`; `api_key_helper`, `oauth_token`, `third_party` and `api_key` with another source are `OtherCredential` |
 | Drivers | `tests/claude_driver.rs`, `tests/codex_driver.rs` | Steer from fixtures: Claude 2.1.341 and Codex 0.177.4 recordings of L1 and L2; `InputsCancelled` at an interrupt; `NotSteerable` for each Codex error; the Codex stop branch that L2 shows; the route check on `ApiKey` for each `account` row of 6.4 (accepted and refused); signal 2 of each turn on each route |
 | FakeDriver | `drivers/fake.rs` | Steps `SteerResult(Result)`, `TakeSteer` (the next `TurnCompleted` lists it), `HoldSteer` (the input gets its own turn), `CancelSteer`; a scripted route of `SessionReady`; a scripted credential state of `FakeProvider` |
-| Machine | `supervisor/machine/steer.rs`, `session.rs`, `context.rs` | One test for each row of 7.6 (with the order rule); the rows of #307 and #311; `ReleaseKeyRoute` (idle, running, a claim in flight, another provider, the route already `Subscription`); `RouteChanged` |
+| Machine | `supervisor/machine/steer.rs`, `session.rs`, `context.rs` | One test for each row of 7.6 (with the order rule and the timer rows); the rows of #307 and #311; `ReleaseKeyRoute` and `release_gate` for each case of 6.3 (idle, running, a launch in flight with `SessionReady` on each route, a claim in flight, a queued compaction or handoff at the end of the turn, a held steer, the member state `held`, `error`, another provider, the route of the driver already `Subscription`); `RouteChanged` (also no event for `None` to `Subscription`, and none after a restart) |
 | Supervisor with FakeDriver | `tests/supervisor_steer.rs`, `tests/supervisor_key_route.rs` | A steer into a running turn; a held steer; a held steer in a room that was paused during the turn (one more turn, then the hold); Stop turn and removal with a held steer; a steer refused at the end of the turn; no steer in a step, in `needs_approval` (it follows the answer), in a turn of the CLI, in a paused room. The key-route release: no turn starts on the old driver after `release_key_route` returned |
 | Hub | `tests/hub_urgent.rs` | The urgent refusals of 7.4; `@all`; the claim takes only urgent deliveries; no revisions in the batch; one turn counted for a turn with steered inputs; `DeleteRoom` (a running room refused, the rows gone, `room://deleted`); the size limits |
 | Turn input | `supervisor/turn_input.rs` | The exact steer text; the reference parser reads it |
@@ -991,7 +1016,7 @@ The real core in a temporary directory, `FakeProvider` agents on the HTTP bus.
 4. **Export.** Export the room with `export_room_to` in both formats: the files parse (JSON) or match the heading and fence rules (Markdown); the transcripts hold the turns of step 2 with the `steered` row; no token hash, no session ID, no approval input (PRD 13 M4 "done when", part 3).
 5. **Delete.** A running room refuses the delete. Close the room and delete it: no row of the room is left in any table; the scratch folders of its members are gone; `room://deleted` came; a second room still runs.
 6. **Notifications.** With a recording notifier and the window "not focused": an approval of the fake gives one notice with the room name and the agent name, and no body.
-7. **The API-key route.** A `FakeProvider` whose credential check gives `ApiKey`, with the opt-in on: the member starts on `ApiKey`; `RouteChanged` and its notice come. Turn the opt-in off while a turn runs and a delivery waits: the turn ends; no turn starts on the old driver; the member shows the login error. Turn the opt-in on and give `Subscription`: "Check again" moves the member back, with `RouteChanged`.
+7. **The API-key route.** A `FakeProvider` whose credential check gives `ApiKey`, with the opt-in on: the member starts on `ApiKey`; `RouteChanged` and its notice come. Turn the opt-in off while a turn runs and a delivery waits: the turn ends; no turn starts on the old driver; the member shows the login error. Again with the opt-in off while a launch is in flight (the fake holds `SessionReady { route: ApiKey }` until the command returned): `DropDriver` before the first turn. Turn the opt-in on and give `Subscription`: "Check again" moves the member back, with `RouteChanged`. The fake driver has no start check of the route, so the scripted route of `SessionReady` decides.
 
 ### 15.2 The live test (`tests/live_m4.rs`)
 
@@ -1016,7 +1041,7 @@ The owner approved the plan (decision 10). Each owner step still needs the owner
 | L1 | 0, issue 0.2 | Claude 2.1.341: a steer at a tool boundary of a `sleep` turn; a second steer in the same turn; a steer into a text-only turn (held as the next turn: `started`, new `system/init`, `user_message_uuids`); an interrupt with a held steer (`cancelled`). A steer during a turn of the CLI is left out: M4 does not do it (7.2) | 7.3 rows on the current version | 3 | No |
 | L2 | 0, issue 0.2 | Codex 0.177.4: `turn/steer` with `clientUserMessageId` (does the `userMessage` item carry it?); two steers in one turn; a steer, then `turn/interrupt` before the step ends (is the text in `thread/read` of the thread? does the next turn see it? this picks the branch of 7.3); `activeTurnNotSteerable` with a steer during `thread/compact/start` (one compaction step) | 7.3 rows; the match rule; the cancel rule | 3 and 1 compaction step | No |
 | F1 | 3, issue 3.3 | The first draft release from Finder (11.2) | #33, Gatekeeper | 0 | **Yes**, about 10 minutes |
-| L5 | 3, issue 3.2 (a merge condition) | The API-key route with the owner's own key: one turn of each CLI with the opt-in on and the subscription login hidden (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` set to new empty folders). Claude: the owner exports `ANTHROPIC_API_KEY` in the shell of that one run. Codex: the owner runs `codex login --with-api-key` with `CODEX_HOME` set to the throwaway folder. Record signal 1, signal 2 of the turn, the `rate_limit_event` and the result. Then the opt-in off: the start fails with the login error and spends nothing. The test never prints, logs or writes the key or any environment value; the throwaway folders are deleted after the run | 6.3 (a turn on a key is not tested) | 2, paid by the owner's key, not the subscription | **Yes**, the owner's key and money |
+| L5 | 3, issue 3.2 (a merge condition) | The API-key route with the owner's own key: one turn of each CLI with the opt-in on and the subscription login hidden (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` set to new empty folders). Claude: the owner exports `ANTHROPIC_API_KEY` in the shell of that one run. Codex: the owner runs `codex login --with-api-key` with `CODEX_HOME` set to the throwaway folder. Record signal 1, signal 2 of the turn, the `rate_limit_event` and the result. Then the opt-in off: the start fails with the login error and spends nothing. Then, for Codex, with the same shared process: the owner runs `codex login` (the subscription) in the throwaway `CODEX_HOME`, and the test calls `account/read` again in the running process: does it show the new login? (6.3, "The login comes back"; no turn) The test never prints, logs or writes the key or any environment value; the throwaway folders are deleted after the run | 6.3 (a turn on a key is not tested) | 2, paid by the owner's key, not the subscription | **Yes**, the owner's key and money |
 | L3 | 6, issue 6.1 | The release candidate as a DMG that the owner downloads from the draft release (quarantine). Double-click in Finder. Check: the first start with Gatekeeper; the Providers group shows path, source, version, login state and route of each CLI; "Send a test notification" (the permission prompt and the notice); a room with one agent of each CLI, one turn each; an approval notice with the window in the back (Claude on Ask, one file write); one export. The owner sends the log lines "a provider is checked" (scrubbed before a commit, 11.2) | PRD 13 M4 "done when" parts 1 and 3; the notification part of decision 9; #33 | 2 | **Yes** |
 | L4 | 6, issue 6.1 | The same app, a room whose repository is in the Documents folder: the folder prompt of macOS, its text, who it names, and that the turn completes after Allow | PRD 5 (f), `docs/drivers.md` #33 "Not tested" | 1 | **Yes** |
 
@@ -1047,8 +1072,11 @@ Total on the subscription: L1 to L4 about 9 real turns and 1 compaction step, wi
 | design 4.2 the machine | `steer.rs` hook files; `Urgent`, `UrgentClaimed`, `Steered`, `ReleaseKeyRoute`; `ClaimUrgent`, `Steer`, `DropHandoffNote`; the hook points of 7.6 (7.6, 6.3, 13.1) |
 | design 4.2 `MemberCommand` | `Urgent`, `ReleaseKeyRoute { provider, reply }` (7.6) |
 | design-m2 the hub link | `urgent` (7.4). No `forget_room` on the link: the hub never waits for the supervisor (8.3) |
-| design-m2 `SupervisorHandle` | `forget_room(room)` and `release_key_route(provider)`, both async with an answer (6.3, 8.3) |
-| design 3.1 `TurnEventKind`; design-m2 3.1 `RoomEventKind` | `Steered`; `RouteChanged` (3.4) |
+| design-m2 `SupervisorHandle`, `SupervisorError` | `forget_room(room, members)` and `release_key_route(provider)`, both async with an answer and a waiter in the manager (6.3, 8.3); `SupervisorError::Timeout(usize)` |
+| design 4.2 `MachineSetup` | `last_route` (6.3) |
+| The hub `After` (`hub/actor.rs`, M1) | `urgents: Vec<MemberId>`: `post` fills it from the stored urgent message, and `apply` calls `SupervisorLink::urgent` after the wakes (7.4) |
+| design 6 the factories (`claude::factory::new_factory()`, `codex::factory::new_factory()` and their `_with` forms for tests) | Take a `ProviderEntry`; `state::start` loads the catalog first (5.4) |
+| design 3.1 `TurnEventKind`; design-m2 3.1 `RoomEventKind` | `Steered`; `RouteChanged` (3.3) |
 | design-m3 3.2 `AgentDefaults` | `roles` (3.1) |
 | design-m3 3.5 `ProviderStatus`, `CapabilityView` | The new fields (3.2) |
 | design-m3 6.4 Start fresh order | `DropHandoffNote` first when no row is open; the text gives the order of the code (13.1) |
@@ -1086,7 +1114,7 @@ The owner answered the decisions of the first draft of this section (PR #312) on
 
 | # | Topic | Decision of the owner | Effect on this document |
 | --- | --- | --- | --- |
-| 0 | Size of M4 | **The full M4**: all items and all issue drafts. More than half of a weekly budget is acceptable. | Section 1; section 19 has 19 issues and the owner steps. |
+| 0 | Size of M4 | **The full M4**: all items and all issue drafts. More than half of a weekly budget is acceptable. | Section 1; section 19 has 20 issues (0.1 is two PRs) and the owner steps. |
 | 1 | The API-key route | **It stays in M4: an opt-in for each provider, off by default** (option (b) of the draft). The owner's earlier rule (2026-12-03, `docs/drivers.md`, "Credential states": the key is used automatically) changes to this opt-in. | Section 6.3: `ANTHROPIC_API_KEY` only for Claude Code; the release at the end of a turn when the opt-in goes off or the login comes back; the per-turn rule; the `RouteChanged` notice. L5 on the owner's own key is a merge condition of issue 3.2 (decision 10). |
 | 2 | Signing | **Ad-hoc signing now. Developer ID and notarization after v1.** | Section 11.1. L6 of the draft is gone. |
 | 3 | "Check again" in Providers | **Free**: no limit beyond a bounded run. | Section 6.2. |
@@ -1097,56 +1125,62 @@ The owner answered the decisions of the first draft of this section (PR #312) on
 | 8 | Urgent message rules | **As recommended**, plus the two cases that the review found: a turn that the CLI started by itself gets no steer (the urgent message goes in the next turn), and a held steer on Claude Code has rules for a pause, a limit, Stop turn and the removal of the member. | Sections 7.1, 7.2, 7.6 (rows 3, 15 to 20), 7.8. |
 | 9 | "Done when" of M4 | **Add**: an urgent message works on both providers, and an approval notification arrives. | Section 15.4; PRD change item 6. |
 | 10 | Live runs | **Approved in principle**: about 13 to 15 subscription turns plus the owner steps. Each owner step needs the owner at that time. L5 uses the owner's own API key; the app never stores or logs it. | Section 15.3. |
-| 11 | Update notices | **Open** (section 11.4): in v1 or after v1? | Recommendation: after v1, then an in-app update with `tauri-plugin-updater` together with the Developer ID signature. No M4 issue depends on it. If the owner wants a plain "new version" notice in v1, it is one optional S issue in wave 4. |
+| 11 | Update notices | **Open** (section 11.4): in v1 or after v1? | Working rule until the owner answers (the owner may change it): **after v1**, then an in-app update with `tauri-plugin-updater` together with the Developer ID signature. No M4 issue depends on it. If the owner wants a plain "new version" notice in v1, it is one optional S issue in wave 4. |
 
 Points that the owner did not answer, where this document keeps its recommendation:
 
 - Apple silicon only for v1 (section 11.1).
 - A change of the moderator in a running room and a wider "Always allow" rule (moved to M4 by design-m3) are after v1 (section 1).
-- The rule of a held steer accepts one turn past a pause or a limit (section 7.6). The owner's decision 8 asked for rules for these cases; this is the rule.
+- **Open, working rule (the owner may change it):** a held steer may run one counted turn past a pause or a limit (section 7.6, rows 15 to 20). The exception is the API-key release: with `release_owed` the held input goes back to `pending` and never runs on the key (row 15a). The owner's decision 8 asked for rules for these cases; this is the rule.
 - The two #293 items of design-m3 (8.2 threshold after Resume, 10.1 batch values) close, unless the owner objects (section 13.3).
 
 ## 19. Wave plan
 
-At most 3 coding issues in a wave. Within a wave no two issues own the same file. The one exception is `tests/m1_scenario.rs`: each issue edits only its own `STUBS_M4_<issue>` line, as in M3. `docs/design-m4-issues.md` has the draft of each issue. Sizes: S, M, L. **High risk** issues get the stronger reviewer. An owner step is not a coding issue.
+At most 3 coding issues run at the same time. Within a wave no two issues own the same file, with two exceptions: `tests/m1_scenario.rs` (each issue edits only its own `STUBS_M4_<issue>` line, as in M3) and `docs/design-m4.md` (each issue may change the contract that it builds, in the same PR, section 16). Issues 0.1a and 0.1b own parts of the same files, but they run one after the other, never at the same time. `docs/design-m4-issues.md` has the draft of each issue. Sizes: S, M, L. **High risk** issues get the stronger reviewer. An owner step is not a coding issue.
 
 | Wave | Issue | Title | Size | Depends on | Risk | Live / owner |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 0.1 | M4 contracts: types, catalog skeleton, trait, `ModelList`, `ReadyProvider` into `DriverContext`, `forget_room`, commands, events, stubs, plugins | L | the decisions (done) | **high** | no |
+| 0 | 0.1a | Contracts A: model types and bindings, catalog, driver trait and descriptor, `ReadyProvider` into `DriverContext`, `ModelList` path, factories in `state::start`, plugins | M | the decisions (done) | **high** | no |
+| 0 | 0.1b | Contracts B: hub commands and `After.urgents`, steer and session hooks, `MemberCommand`, `MachineSetup.last_route`, `forget_room`, the release fan-out, store stubs and settings keys, the other commands, events, `src/core`, `src/state`, the settings split, the test lists | L | 0.1a merged | **high** | no |
 | 0 | 0.2 | Live checks L1, L2 (steer); the F0 bundle and its record | M | owner approval | | **yes**, 6 turns |
 | 0 | 0.3 | PRD, AGENTS.md and epic changes; #293 sort | S | the decisions | | no |
 | 0 | 0.4 | Owner step F0: the Finder double-click of the spike bundle (#33) | — | the bundle of 0.2 | | **owner**, no turn |
-| 1 | 1.1 | Provider catalog: `providers.json`, user file, texts, version check | M | 0.1 | | no |
-| 1 | 1.2 | Rotating log files (closes #231) | M | 0.1 | | no |
-| 1 | 1.3 | Supervisor: #307, #311, the key-route release and `RouteChanged` (closes #307, #311) | M | 0.1 | **high** | no |
-| 2 | 2.1 | Hub and store: urgent posts and claims, delete room, size limits | M | 0.1 | | no |
-| 2 | 2.2 | Claude driver: steer, the route check, the fallback models | M | 0.1, 0.2 | **high** | no |
-| 2 | 2.3 | Codex driver: steer and the route check | M | 0.1, 0.2 | **high** | no |
+| 1 | 1.1 | Provider catalog: `providers.json`, user file, texts, version check | M | 0.1a, 0.1b | | no |
+| 1 | 1.2 | Rotating log files (closes #231) | M | 0.1a, 0.1b | | no |
+| 1 | 1.3 | Supervisor: #307, #311, the key-route release and `RouteChanged` (closes #307, #311) | M | 0.1a, 0.1b | **high** | no |
+| 2 | 2.1 | Hub and store: urgent posts and claims, delete room, size limits | M | wave 0 | | no |
+| 2 | 2.2 | Claude driver: steer, the route check, the fallback models | M | wave 0 | **high** | no |
+| 2 | 2.3 | Codex driver: steer and the route check | M | wave 0 | **high** | no |
 | 3 | 3.1 | Supervisor: steer | L | 2.1, 2.2, 2.3, 1.3 | **high** | no |
 | 3 | 3.2 | Provider detection and the API-key route (`cli_env`) | M | 1.1, 1.3, 2.2, 2.3 | **high** (money) | **owner**: L5 with the owner's key, 2 turns, a merge condition |
 | 3 | 3.3 | Release build, workflow, README install; owner step F1 | M | 1.2 | | **owner**: F1, no turn |
 | 4 | 4.1 | Export (full transcripts) and the data commands, delete room command | M | 2.1 | | no |
-| 4 | 4.2 | Notifications | M | 0.1, 1.3 | | no |
+| 4 | 4.2 | Notifications | M | wave 0, 1.3 | | no |
 | 4 | 4.3 | UI: Urgent toggle, transcript row, catalog texts, role default fill, room actions, #293 UI items | M | 3.1, 1.1 | | no |
 | 5 | 5.1 | UI: the settings groups and the room defaults of the wizard | L | 3.2, 4.1, 4.2 | | no |
 | 5 | 5.2 | M4 scenario test and property test | M | 3.1, 3.2, 4.1, 4.2 | | no |
 | 6 | 6.1 | Live test of M4 and the Finder runs L3, L4 (closes #33) | M | all, the release draft of 3.3 | | **yes**, about 6 turns + owner steps L3, L4 (3 turns) |
 | 6 | 6.2 | PRD 12 review before the release | S | all | | no |
 
-Why this order: the #307, #311 fixes need only 0.1, so they come in wave 1, apart from the steer (review P2-13). The log files come in wave 1, so the release build (it needs the ready line in the log file) and its Finder run F1 come in wave 3, three waves before the end (review P2-7). The drivers come in wave 2, after the live checks of wave 0 and before the steer of the supervisor. The route of `cli_env` comes after the driver route checks, because L5 needs both.
+Wave 0 runs in two steps: 0.1a, 0.2 and 0.3 at the same time (0.4 when its bundle exists); then 0.1b after 0.1a merged, next to the rest of 0.2 and 0.3. Wave 1 starts when both 0.1a and 0.1b merged.
 
-File ownership check (each wave):
+Why this order: the contracts are two PRs, because one PR with five "for real" parts in high-risk files cannot get a good review (review round 2, P2-8). The #307, #311 fixes need only wave 0, so they come in wave 1, apart from the steer. The log files come in wave 1, so the release build (it needs the ready line in the log file) and its Finder run F1 come in wave 3, three waves before the end. The drivers come in wave 2, after the live checks of wave 0 and before the steer of the supervisor. The route of `cli_env` comes after the driver route checks, because L5 needs both.
 
-- Wave 0: 0.1 owns the code, the design file and the new dependencies (the list in its draft); 0.2 owns `tests/live_m4_checks.rs`, `docs/drivers.md`, new fixtures; 0.3 owns the PRD and `AGENTS.md`; 0.4 owns no file.
-- Wave 1: `catalog/**`, `providers.json`, the fill function of `cli_env/service.rs`, `tests/catalog.rs`; `logging.rs`, `logging/**`, `state.rs` (the `attach_file` call and the ready line), `lib.rs` (the start line); `supervisor/machine/{context,session}.rs`, `supervisor/actor/session.rs`, `store/supervisor.rs`, `docs/design-m3.md`, `tests/supervisor_key_route.rs`.
+File ownership check (each wave; the full lists are in the drafts):
+
+- Wave 0, step 1: 0.1a owns `Cargo.toml`, `Cargo.lock`, `lib.rs` (the plugins), `providers.json`, `catalog/**`, `model/**`, `src/bindings/**`, `drivers/**` (named parts), `cli_env/**` (named parts), `state.rs` (the catalog load and the factory calls), `supervisor/models.rs`, `supervisor/sessions.rs`, and named parts of `supervisor/{actor/mod,mod,manager}.rs`, `commands/providers.rs`, `src/core/commands.ts`, `src/state/**`, `src/features/agentForm/**`. 0.2 owns `tests/live_m4_checks.rs`, `docs/drivers.md`, new fixtures; 0.3 owns the PRD and `AGENTS.md`; 0.4 owns no file.
+- Wave 0, step 2: 0.1b owns `events.rs`, `command_list.rs`, `commands.rs`, `commands/**` (not the `list_models` part), `hub/{mod,actor,members}.rs`, `supervisor/machine/**` (not the test module part of 1.3), `supervisor/actor/**` (not the launch part of 0.1a), the `forget_room` and fan-out parts of `supervisor/{mod,manager}.rs`, `store/{mod,settings}.rs` and the stubs in `store/{hub,read,supervisor}.rs`, `logging.rs` (the stub), `src/core/**`, `src/state/**` (not the `list_models` call), `src/features/settings/**`, `tests/architecture.rs`, `tests/m1_scenario.rs`.
+- Wave 1: `catalog/**`, `providers.json`, the fill function of `cli_env/service.rs`, `tests/catalog.rs`; `logging.rs`, `logging/**`, `state.rs` (the `attach_file` call and the ready line), `lib.rs` (the start line), `tests/log_file.rs`; `supervisor/machine/{context,session}.rs`, `supervisor/actor/session.rs`, the `ready_owed` field and its uses in `supervisor/actor/mod.rs`, the model of the property test in the test module of `supervisor/machine/mod.rs`, `store/supervisor.rs`, `docs/design-m3.md`, `tests/supervisor_key_route.rs`.
 - Wave 2: `hub/{routing,members,validate}.rs`, `store/hub.rs`, `commands/{rooms,context}.rs`, `tests/hub_urgent.rs`; `drivers/claude/**` except `factory.rs`, `tests/claude_driver.rs`; `drivers/codex/**` except `factory.rs`, `tests/codex_driver.rs`.
 - Wave 3: `supervisor/machine/steer.rs`, `supervisor/actor/steer.rs`, `supervisor/turn_input.rs`, `templates/steer_input.txt`, `drivers/fake.rs`, `drivers/fake/tests.rs`, `tests/supervisor_steer.rs`; `cli_env/**`, `drivers/{claude,codex}/factory.rs`, `commands/providers.rs`, `tests/provider_route.rs`, `tests/live_m4_checks.rs`, `docs/drivers.md`; `.github/workflows/release.yml`, `package.json` (scripts only), `tauri.conf.json` (bundle only), `README.md`, `scripts/release-smoke.mjs`.
-- Wave 4: `export/**`, `store/read.rs`, `commands/data.rs`, `tests/export.rs`, `README.md` (the Export paragraph); `notify/**`, `commands/notify.rs`, `lib.rs` (the event sink wrap only), `tests/notify.rs`; `src/features/{composer,transcript,agentForm,roomSettings,approvals,timeline}/**`.
+- Wave 4: `export/**`, `store/read.rs`, `commands/data.rs`, `tests/export.rs`, `README.md` (the Export paragraph); `notify/**`, `commands/notify.rs`, `state.rs` (the notifier wrap of the event sink only: `TauriSink::new` and the `Store` are made there), `tests/notify.rs`; `src/features/{composer,transcript,agentForm,roomSettings,approvals,timeline}/**`.
 - Wave 5: `src/features/{settings,wizard}/**`; `tests/m4_scenario.rs`, `tests/hub_property.rs`, `tests/common/**`.
 - Wave 6: `tests/live_m4.rs`, `tests/live_common/**`, `docs/drivers.md`, the PRD lines of item 12, fixtures; review notes only.
 
-No M4 issue after wave 0 edits `supervisor/machine/mod.rs`, `supervisor/actor/mod.rs`, `supervisor/manager.rs`, `supervisor/mod.rs`, `supervisor/models.rs`, `supervisor/sessions.rs`, `hub/actor.rs`, `hub/mod.rs`, `drivers/mod.rs`, `events.rs`, `command_list.rs`, `src/core/**` or `src/state/**`. A need to change one of them goes to the orchestrator.
+No M4 issue after wave 0 edits `supervisor/machine/mod.rs`, `supervisor/actor/mod.rs`, `supervisor/manager.rs`, `supervisor/mod.rs`, `supervisor/models.rs`, `supervisor/sessions.rs`, `hub/actor.rs`, `hub/mod.rs`, `drivers/mod.rs`, `events.rs`, `command_list.rs`, `src/core/**` or `src/state/**`, with one named exception: issue 1.3 owns the field `ready_owed` and its uses in `supervisor/actor/mod.rs`, and the model of the property test of PR #305 in the test module of `supervisor/machine/mod.rs` (13.1, 13.2). A need to change any other part goes to the orchestrator.
+
+Where each contract comes from: each later issue uses only contracts of 0.1a or 0.1b. 0.1a: the model types (3.1 to 3.3), the catalog (5.2), the driver trait, `ModelList`, the descriptor and `DriverContext.route` (7.2), `ReadyProvider` (6.3), the factory entries (5.4), the `FakeProvider` knobs (15). 0.1b: the hub commands and `After.urgents` (7.4), the hooks and inputs of 7.6, `MemberCommand`, `MachineSetup.last_route`, `SupervisorError::Timeout`, `forget_room`, the fan-out of `release_key_route` (6.3, 8.3), the store signatures and settings keys (4), `attach_file` (12), the commands and events (14), the settings split (14.3).
 
 Open M4 issues: #231 closes with 1.2. #307 and #311 close with 1.3. #33 closes with 6.1 (L3). #293 closes with 0.3 (its "later" items move to a new issue in the milestone after v1).
 
-**Usage estimate** (the M3 basis: S ≈ 1.2 %, M ≈ 2.3 %, L ≈ 4 % of the weekly usage, with reviews): 3 L, 14 M, 2 S ≈ 47 %. Issue 0.1 is larger than an M3 L (about 1.5 % more), and the live runs add about 3 %. M3 needed about 2.2 points for each issue with its fixes, and M4 has six high-risk issues. Plan **50 to 55 %** of a weekly budget. The owner accepted more than half (decision 0). This design took about 4 %, and this fix round about 3 %.
+**Usage estimate** (the M3 basis: S ≈ 1.2 %, M ≈ 2.3 %, L ≈ 4 % of the weekly usage, with reviews): 3 L, 15 M, 2 S ≈ 49 %, and the live runs add about 3 %. M3 needed about 2.2 points for each issue with its fixes, and M4 has seven high-risk issues. Plan **50 to 55 %** of a weekly budget. The owner accepted more than half (decision 0). This design took about 4 %, and the two fix rounds about 5 %.
