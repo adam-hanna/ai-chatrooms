@@ -49,6 +49,7 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `silent_init`, `silent_mcp` | No reply to `initialize` or to `mcp_status`. |
 | `control_error` | An error reply to `initialize`. Its text holds the bus URL. |
 | `route_api_key`, `route_bedrock`, `no_credential` | Another `account` in the `initialize` reply. |
+| `bad_models` | The first model row of the `initialize` reply has no `value`, so the driver cannot read the model list (M4: the fallback list of the catalog). |
 | `bus_failed` | The bus server is `failed` (unknown token). |
 | `bus_pending`, `bus_pending_forever` | The bus server is `pending` for two replies, or for each reply. |
 | `isolation` | A second MCP server is in the `mcp_status` reply. |

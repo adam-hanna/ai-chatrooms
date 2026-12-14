@@ -719,6 +719,12 @@ impl StreamParser {
     /// With no running turn, the result holds one `InputsCancelled` for the
     /// inputs at once. While a turn runs, they end at the end of that turn
     /// (see the field `dropped`), and the result is empty.
+    ///
+    /// The order is not sure in one case: when the interrupt reply (or the
+    /// `cancelled` line) of a waiting steer comes after the `result` of the
+    /// stopped turn, the `InputsCancelled` comes after its `TurnCompleted`.
+    /// The input still ends one time. No recording shows this order
+    /// (`docs/design-m4.md`, section 7.2).
     pub fn on_cancelled(&mut self, inputs: &[InputId]) -> Vec<Parsed> {
         let mut out = Vec::new();
         self.cancel_queued(inputs, &mut out);
@@ -1417,6 +1423,13 @@ impl StreamParser {
 
     /// A `result` that the driver could not read whole, with a stop reason
     /// from its start (issue #170).
+    ///
+    /// Known limit (M4, `docs/design-m4.md`, section 7.3): the parser cannot
+    /// read `user_message_uuids` of such a line. A steer whose `started` line
+    /// was also lost thus stays "held", although the model got it. The CLI
+    /// never starts it again, so the time limit of a held steer (design-m4
+    /// 7.6, row 22) returns it, and the model gets it a second time. It
+    /// needs two lost lines in one turn.
     fn on_lost_result(&mut self, facts: &LostPrefix, stop: StopReason, out: &mut Vec<Parsed>) {
         // Any `result` ends a compaction, and takes the limit mark.
         let compaction_open = std::mem::take(&mut self.compacting);

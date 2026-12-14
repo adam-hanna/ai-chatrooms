@@ -2124,7 +2124,7 @@ impl ClaudeDriver {
     }
 
     /// The session of a call of M3 that needs an idle process: no turn runs,
-    /// and no prompt waits for its turn (`docs/design-m3.md`, section 5.1:
+    /// no steered input is held (M4), and no prompt waits for its turn (`docs/design-m3.md`, section 5.1:
     /// `set_model` and `set_permission_preset` are called only while no turn
     /// runs).
     fn idle_session(&mut self) -> DriverResult<&mut Session> {
@@ -2140,7 +2140,11 @@ impl ClaudeDriver {
             if state.stop_requested {
                 return Err(DriverError::Exited { code: None });
             }
-            if state.parser.running_turn().is_some() || state.parser.written_prompt().is_some() {
+            // M4: a held steer is the next turn of the CLI (design-m4 7.3).
+            if state.parser.running_turn().is_some()
+                || state.parser.written_prompt().is_some()
+                || !state.parser.queued_inputs().is_empty()
+            {
                 return Err(DriverError::TurnRunning);
             }
         }
@@ -2494,11 +2498,14 @@ impl ClaudeDriver {
         let Some(session) = self.session.as_ref() else {
             return Err(DriverError::NoSession);
         };
-        // The CLI runs an input that starts with `/` as a slash command.
+        // The CLI runs an input that starts with `/` as a slash command, and
+        // no turn takes it: the designed refusal of a steer that reaches no
+        // turn (design-m4 7.6, row 11). The text of the supervisor starts
+        // with `[marker`, so this does not occur.
         if input.text.trim_start().starts_with('/') {
-            return Err(DriverError::Protocol(
-                "a steered input must not start with `/`: the CLI runs it as a slash command"
-                    .to_owned(),
+            tracing::debug!(member = %self.member, "claude: a steered input that starts with `/` is refused");
+            return Err(DriverError::NotSteerable(
+                "the text starts with `/`, which the CLI runs as a slash command",
             ));
         }
         let wire = InputId::from(new_v4()?);
@@ -5554,9 +5561,10 @@ mod tests {
             })
             .await;
         assert!(
-            matches!(result, Err(DriverError::Protocol(_))),
+            matches!(result, Err(DriverError::NotSteerable(_))),
             "{result:?}"
         );
+        assert!(rig.written().is_empty());
         // The process is going away, then gone.
         rig.shared.lock().request_stop();
         not_steerable(rig.driver.steer(steer("s7")).await);
@@ -5828,5 +5836,236 @@ mod tests {
             rig.driver.list_models().await,
             Err(DriverError::Protocol(_))
         ));
+    }
+
+    /// P2-1 of the review of PR #343: while a steer is held (the next turn of
+    /// the CLI), `compact`, `set_model` and `set_permission_preset` return
+    /// `TurnRunning` and write nothing, as `prompt` does.
+    #[tokio::test(start_paused = true)]
+    async fn the_calls_of_an_idle_process_refuse_while_a_steer_is_held() {
+        let mut rig = m3_rig(true);
+        let (result, _) = with_write(
+            &mut rig.stdin,
+            rig.driver.steer(TurnInput {
+                id: InputId::from("h"),
+                text: "urgent".to_owned(),
+            }),
+        )
+        .await;
+        result.unwrap();
+        rig.line(&result_line());
+        rig.drain();
+        assert_eq!(rig.shared.lock().parser.queued_inputs().len(), 1);
+        assert!(matches!(
+            rig.driver.compact(None).await,
+            Err(DriverError::TurnRunning)
+        ));
+        assert!(matches!(
+            rig.driver
+                .set_permission_preset(PermissionPreset::EditWorktree)
+                .await,
+            Err(DriverError::TurnRunning)
+        ));
+        rig.driver.models = Some(Ok(fallback()));
+        assert!(matches!(
+            rig.driver
+                .set_model(Some("fallback-a"), Some(Effort::Low))
+                .await,
+            Err(DriverError::TurnRunning)
+        ));
+        assert!(matches!(
+            rig.driver
+                .prompt(TurnInput {
+                    id: InputId::from("p"),
+                    text: "next".to_owned(),
+                })
+                .await,
+            Err(DriverError::TurnRunning)
+        ));
+        assert!(rig.written().is_empty());
+        assert!(!rig.shared.lock().parser.command_pending());
+    }
+
+    /// P3-4 of the review of PR #343: the accounting property of the parser,
+    /// through the driver state (the `uuid` map, `end_turn`, `on_exit`).
+    /// Each steer that the driver accepted ends exactly one time with the
+    /// input ID of the supervisor: in a `TurnCompleted`, in an
+    /// `InputsCancelled`, or at `Exited` (a steer that still waits).
+    mod steer_property {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        enum Step {
+            Prompt,
+            Steer(u8),
+            Started(u8),
+            Cancelled(u8),
+            Interrupt,
+            Reply(u8),
+            Result(u8),
+            Aborted(u8),
+            Exit,
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                Just(Step::Prompt),
+                (0u8..4).prop_map(Step::Steer),
+                (0u8..4).prop_map(Step::Started),
+                (0u8..4).prop_map(Step::Cancelled),
+                Just(Step::Interrupt),
+                (0u8..16).prop_map(Step::Reply),
+                (0u8..16).prop_map(Step::Result),
+                (0u8..16).prop_map(Step::Aborted),
+                Just(Step::Exit),
+            ]
+        }
+
+        fn steer_wire(k: u8) -> String {
+            format!("wire-s{k}")
+        }
+
+        fn wires(mask: u8) -> Vec<String> {
+            (0..4)
+                .filter(|bit| mask & (1 << bit) != 0)
+                .map(steer_wire)
+                .collect()
+        }
+
+        fn new_state() -> Shared {
+            let (events, _) = mpsc::channel(1);
+            Shared::new(
+                events,
+                State {
+                    ready: true,
+                    session_id: Some(SessionId::from(SID)),
+                    ..State::default()
+                },
+            )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn each_steer_ends_one_time_with_its_input(
+                steps in proptest::collection::vec(step(), 0..40)
+            ) {
+                let mut shared = new_state();
+                let mut accepted: Vec<InputId> = Vec::new();
+                let mut ends: HashMap<InputId, usize> = HashMap::new();
+                let mut prompts = 0;
+                let mut interrupts = 0;
+                let count = |events: Vec<DriverEvent>, ends: &mut HashMap<InputId, usize>| {
+                    for event in events {
+                        let inputs = match event {
+                            DriverEvent::TurnCompleted { inputs, .. }
+                            | DriverEvent::InputsCancelled { inputs } => inputs,
+                            _ => continue,
+                        };
+                        for input in inputs {
+                            prop_assert!(!input.as_str().starts_with("wire-"), "{input:?}");
+                            if input.as_str().starts_with("steer-") {
+                                *ends.entry(input).or_default() += 1;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                for step in steps.iter().chain(std::iter::once(&Step::Exit)) {
+                    let line = match step {
+                        Step::Prompt => {
+                            prompts += 1;
+                            let mut state = shared.lock();
+                            let wire = InputId::from(format!("wire-p{prompts}"));
+                            if state.parser.on_prompt(&wire).is_ok() {
+                                state.note_prompt(InputId::from(format!("p{prompts}")), wire.clone());
+                                Some(lifecycle_line(wire.as_str(), "started"))
+                            } else {
+                                None
+                            }
+                        }
+                        Step::Steer(k) => {
+                            // The checks and the record of `steer_checked`.
+                            let input = InputId::from(format!("steer-{k}"));
+                            let mut state = shared.lock();
+                            let steerable = state.parser.running_turn().is_some()
+                                && !state.parser.running_turn_by_cli()
+                                && !state.interrupt_sent;
+                            if steerable && !accepted.contains(&input) {
+                                let wire = InputId::from(steer_wire(*k));
+                                state.parser.on_steer(&wire).unwrap();
+                                state.steer_inputs.insert(wire, input.clone());
+                                accepted.push(input);
+                            }
+                            None
+                        }
+                        Step::Started(k) => Some(lifecycle_line(&steer_wire(*k), "started")),
+                        Step::Cancelled(k) => Some(lifecycle_line(&steer_wire(*k), "cancelled")),
+                        Step::Interrupt => {
+                            interrupts += 1;
+                            let mut state = shared.lock();
+                            state.parser.on_interrupt(&format!("int-{interrupts}"));
+                            state.interrupt_sent = true;
+                            None
+                        }
+                        Step::Reply(mask) => Some(serde_json::json!({"type": "control_response",
+                            "response": {"subtype": "success",
+                                "request_id": format!("int-{interrupts}"),
+                                "response": {"cancelled": wires(*mask)}}}).to_string()),
+                        Step::Result(mask) => Some(serde_json::json!({"type": "result",
+                            "subtype": "success", "is_error": false,
+                            "terminal_reason": "completed", "session_id": SID,
+                            "user_message_uuids": wires(*mask)}).to_string()),
+                        Step::Aborted(mask) => Some(serde_json::json!({"type": "result",
+                            "subtype": "error_during_execution", "is_error": true,
+                            "terminal_reason": "aborted_tools", "session_id": SID,
+                            "user_message_uuids": wires(*mask)}).to_string()),
+                        Step::Exit => {
+                            // A steer that waits ends with `Exited`.
+                            let waiting: Vec<InputId> = {
+                                let state = shared.lock();
+                                state
+                                    .parser
+                                    .queued_inputs()
+                                    .iter()
+                                    .map(|wire| state.input_of(wire.clone()))
+                                    .collect()
+                            };
+                            for input in waiting {
+                                *ends.entry(input).or_default() += 1;
+                            }
+                            on_exit(&shared, Some(1));
+                            let events = shared.lock().outbox.drain(..).map(|(_, e)| e).collect();
+                            count(events, &mut ends)?;
+                            prop_assert!(shared.lock().steer_inputs.is_empty());
+                            shared = new_state();
+                            None
+                        }
+                    };
+                    if let Some(line) = line {
+                        on_stdout_line(&shared, &line);
+                        // The turn needs its `system/init` for its checks.
+                        let needs_init = {
+                            let state = shared.lock();
+                            state.parser.running_turn().is_some() && !state.init_seen
+                        };
+                        if needs_init {
+                            on_stdout_line(&shared, &init_line());
+                        }
+                        let events = shared.lock().outbox.drain(..).map(|(_, e)| e).collect();
+                        count(events, &mut ends)?;
+                    }
+                }
+                for input in &accepted {
+                    prop_assert_eq!(ends.get(input).copied(), Some(1), "{:?}", input);
+                }
+                for input in ends.keys() {
+                    prop_assert!(accepted.contains(input), "{:?} ended, never steered", input);
+                }
+            }
+        }
     }
 }

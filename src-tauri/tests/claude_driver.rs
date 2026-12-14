@@ -2080,6 +2080,121 @@ async fn the_api_key_route_checks_the_start_and_each_turn() {
     assert_eq!(rig.fake_failures(), Vec::<String>::new());
 }
 
+/// M4 (design-m4 5.2, 5.3, 5.4; P1-1 and P2-2 of the review of PR #343): the
+/// fallback list of the user file reaches the driver through
+/// `catalog::load` and `new_factory(entry)`. The fake CLI gives an
+/// `initialize` reply whose model list the parser cannot read
+/// (`bad_models`). `list_models` then gives the user list with
+/// `from_fallback: true`, with no session (the probe process) and in a
+/// session. `start` and `set_model` accept a model of that list. With no
+/// fallback list, the M3 errors stay.
+#[tokio::test]
+async fn the_fallback_list_of_the_user_file_reaches_the_driver() {
+    let rig = Rig::new().await;
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        data.path().join("providers.json"),
+        serde_json::json!({"schema": 1, "providers": {"claude": {"fallbackModels": [
+            {"id": "user-model", "displayName": "User model", "isDefault": true,
+                "effortLevels": ["low", "max"]},
+            {"id": "user-other", "displayName": "User other"}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let catalog = ai_chatrooms::catalog::load(data.path()).unwrap();
+    assert_eq!(
+        catalog.overlay,
+        ai_chatrooms::catalog::OverlayState::Applied
+    );
+    let entry = catalog
+        .entry(&ai_chatrooms::model::ProviderId::from(factory::PROVIDER_ID))
+        .unwrap()
+        .clone();
+    let ids: Vec<&str> = entry
+        .fallback_models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect();
+    assert_eq!(ids, ["user-model", "user-other"]);
+    let expected = ai_chatrooms::drivers::ModelList {
+        models: entry.fallback_models.clone(),
+        from_fallback: true,
+    };
+
+    // No session: the probe process.
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory(entry.clone()),
+            "bad_models",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    assert_eq!(driver.list_models().await.unwrap(), expected);
+    driver.shutdown().await.unwrap();
+    assert_quiet(&mut events).await;
+
+    // A session with a model and an effort of the fallback list.
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory(entry.clone()),
+            "bad_models",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    let mut config = cfg(&rig.work());
+    config.model = Some("user-model".to_owned());
+    config.effort = Some(Effort::Max);
+    let id = driver.start(&config).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            session_id: id,
+            route: Route::Subscription
+        }
+    );
+    assert_eq!(driver.list_models().await.unwrap(), expected);
+    // `set_model` checks against the same list: the current values pass
+    // (nothing to change), a model that is not in it does not.
+    driver
+        .set_model(Some("user-model"), Some(Effort::Max))
+        .await
+        .unwrap();
+    assert!(matches!(
+        driver.set_model(Some("opus"), Some(Effort::Max)).await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    driver.shutdown().await.unwrap();
+
+    // No fallback list: the list fails closed, and so does a start with a
+    // model.
+    let empty = ai_chatrooms::catalog::ProviderEntry {
+        fallback_models: Vec::new(),
+        ..entry
+    };
+    let (mut driver, _events) = rig
+        .driver_with(
+            new_factory(empty.clone()),
+            "bad_models",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    assert!(matches!(
+        driver.list_models().await,
+        Err(DriverError::Protocol(_))
+    ));
+    driver.shutdown().await.unwrap();
+    let (mut driver, _events) = rig
+        .driver_with(new_factory(empty), "bad_models", EVENT_CHANNEL_CAPACITY)
+        .await;
+    assert!(matches!(
+        driver.start(&config).await,
+        Err(DriverError::Protocol(_))
+    ));
+    assert!(rig.manager.live_children().is_empty());
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_route_change_in_a_turn_fails_the_turn_and_stops_the_process() {
     let rig = Rig::new().await;
