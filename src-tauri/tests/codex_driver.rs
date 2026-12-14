@@ -541,6 +541,129 @@ async fn start_fails_closed_for_each_failed_check() {
     }
 }
 
+/// M4 (`docs/design-m4.md`, section 6.4): the start check accepts
+/// `account.type: "chatgpt"` only on `Route::Subscription` and `"apiKey"`
+/// only on `Route::ApiKey`, and `SessionReady` carries that route. Each other
+/// pair fails closed with no `SessionReady`. No error text holds the key of
+/// the environment.
+#[tokio::test]
+async fn the_route_check_accepts_each_account_only_on_its_route() {
+    const KEY: &str = "sk-FAKE-KEY-OF-THE-ROUTE-TEST-0000";
+    for (account, route, accepted) in [
+        ("chatgpt", Route::Subscription, true),
+        ("chatgpt", Route::ApiKey, false),
+        ("apikey", Route::Subscription, false),
+        ("apikey", Route::ApiKey, true),
+    ] {
+        let harness =
+            Harness::new(&[("FAKE_CODEX_ACCOUNT", account), ("OPENAI_API_KEY", KEY)]).await;
+        let (mut ctx, mut events) = harness.context();
+        ctx.route = route;
+        let mut driver = harness.factory.create(ctx).await.unwrap();
+        match driver.start(&harness.config()).await {
+            Ok(session) => {
+                assert!(accepted, "{account} on {route:?}");
+                assert_eq!(
+                    next(&mut events).await,
+                    DriverEvent::SessionReady {
+                        session_id: session,
+                        route,
+                    }
+                );
+            }
+            Err(error) => {
+                assert!(!accepted, "{account} on {route:?}: {error:?}");
+                assert!(
+                    matches!(
+                        error,
+                        DriverError::StartCheck {
+                            check: StartCheck::Route,
+                            ..
+                        }
+                    ),
+                    "{account} on {route:?}: {error:?}"
+                );
+                assert!(!error.to_string().contains(KEY));
+                assert!(events.try_recv().is_err());
+            }
+        }
+        driver.shutdown().await.unwrap();
+        harness.assert_clean().await;
+    }
+}
+
+/// M4 (`docs/design-m4.md`, sections 7.2 and 7.3): `steer` writes
+/// `turn/steer` into the running turn, with `expectedTurnId` and
+/// `clientUserMessageId` = the input ID, and never a second `turn/start`.
+/// The fake sends no `userMessage` item for a steer, so the stop of the turn
+/// gives `InputsCancelled` for it before the `TurnCompleted`. With no running
+/// turn, `NotSteerable` writes nothing. The steered text is in no log.
+#[tokio::test]
+async fn a_steer_goes_into_the_running_turn_and_with_no_item_the_stop_cancels_it() {
+    const STEER_SECRET: &str = "STEER-SECRET-TEXT";
+    let capture = capture_trace();
+    let harness = Harness::new(&[]).await;
+    let (mut driver, mut events, session) = started(&harness).await;
+    assert!(driver.capabilities().steer);
+    assert!(matches!(
+        driver.steer(input("early")).await,
+        Err(DriverError::NotSteerable(_))
+    ));
+    let prompt = input("hang");
+    let prompt_id = prompt.id.clone();
+    let turn_id = driver.prompt(prompt).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        DriverEvent::TurnStarted {
+            turn_id: turn_id.clone()
+        }
+    );
+    let steer = input(&format!("urgent {STEER_SECRET}"));
+    let steer_id = steer.id.clone();
+    driver.steer(steer).await.unwrap();
+    assert!(matches!(
+        driver.prompt(input("second")).await,
+        Err(DriverError::TurnRunning)
+    ));
+    let deadline = Instant::now() + LIMIT;
+    while harness.requests("turn/steer").is_empty() {
+        assert!(Instant::now() < deadline, "no turn/steer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    driver.interrupt().await.unwrap();
+    let got = until(&mut events, is_completed).await;
+    let cancelled = got
+        .iter()
+        .position(|event| {
+            matches!(event, DriverEvent::InputsCancelled { inputs } if *inputs == [steer_id.clone()])
+        })
+        .expect("no InputsCancelled");
+    assert_eq!(cancelled, got.len() - 2, "{got:?}");
+    assert_eq!(
+        completed_of(&got),
+        (turn_id, StopReason::Interrupted, vec![prompt_id])
+    );
+    harness.wait_interrupted(1).await;
+    let steers = harness.requests("turn/steer");
+    assert_eq!(steers.len(), 1);
+    let params = &steers[0]["params"];
+    assert_eq!(params["threadId"], session.as_str());
+    assert_eq!(params["expectedTurnId"], harness.interrupted()[0].as_str());
+    assert_eq!(params["clientUserMessageId"], steer_id.as_str());
+    assert_eq!(harness.requests("turn/start").len(), 1);
+    // After the end of the turn: `NotSteerable`, and nothing is written.
+    assert!(matches!(
+        driver.steer(input("after")).await,
+        Err(DriverError::NotSteerable(_))
+    ));
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+    assert_eq!(harness.requests("turn/steer").len(), 1);
+    let logs = capture.logs.text();
+    assert!(logs.contains("Codex request sent"), "{logs}");
+    assert!(!logs.contains(STEER_SECRET), "the steered text is in the log");
+}
+
 #[tokio::test]
 async fn a_model_or_an_effort_that_is_not_in_the_list_is_refused() {
     let harness = Harness::new(&[]).await;

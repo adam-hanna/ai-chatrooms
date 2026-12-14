@@ -602,6 +602,14 @@ Rules of `steer(input)`:
 | The match of a steer to its item | `uuid` of the line, `command_lifecycle` | `clientId` of the `userMessage` item = `clientUserMessageId` of `turn/steer`. An item with `clientId: null` is not a steered input (the input of `turn/start`, or the M3 deny-reason steer, which sends no ID). | #315: tested on 0.177.4 |
 | Current CLI versions | 2.1.341: tested (#315) | 0.177.4: tested (#315) | `docs/drivers.md`, "M4 live checks" |
 
+The Codex driver (issue 2.3, #323) adds these details to the Codex column:
+
+- The match. An input starts at the first `userMessage` item (`item/started` or `item/completed`) whose `clientId` is the input ID and whose `turnId` is the turn of the steer. Each other item changes nothing: `clientId: null`, an item of another turn (also a late item of an ended turn), a repeat.
+- Each end of a turn with steered inputs that have no item gives `InputsCancelled` for them before its `TurnCompleted`: `turn/completed` of each status, and an end that the driver forces (a process exit, a turn message that the driver cannot read). So Codex never gives row 15 of 7.6.
+- `NotSteerable` (nothing written) also covers: a turn of `prompt` with no `turn/started` yet, a turn that Codex started alone (#200), a turn that got `turn/interrupt` (Stop turn, or an overflow of the event queue), an input ID that the turn already has, and more than 64 steered inputs that wait for their item in one turn. A late or a stale turn is never the active turn of the parser, so a steer there is `NotSteerable` too.
+- The driver keeps the input and writes the line under one lock of the shared process state. A write that fails returns `Exited` and gives no event for the input (row 13 of 7.6). An error answer that comes after the end of the turn gives nothing: the turn end already cancelled the input.
+- The start check takes the route of `DriverContext.route`: the factory passes it to the driver (a one-line change of `drivers/codex/factory.rs`).
+
 The Claude parser has the steered inputs since M1 (`StreamParser::on_steer`, the fixtures `turn-control/steer-tool`, `steer-text`, `steer-priority-now`; `docs/design.md`, section 5.4). The Claude driver writes the line and calls `on_steer`; the M3 driver returns `Unsupported` today.
 
 ### 7.4 The hub

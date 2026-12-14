@@ -201,6 +201,7 @@ impl DriverFactory for CodexFactory {
             server,
             handle,
             self.options.clone(),
+            ctx.route,
         )))
     }
 }
