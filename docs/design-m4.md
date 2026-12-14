@@ -494,7 +494,8 @@ The webview never sends a path that the core writes or runs (section 2). For `ch
 - The composer has an Urgent toggle. It is enabled only when the message names at least one recipient, the kind is not `fyi`, and the room is running (decision 8).
 - An urgent message to an agent with a running turn reaches that agent inside the turn, when the tool call or the model request in progress ends (PRD F4). It does not stop the work. To stop the work at once, the user clicks Stop turn and then posts.
 - An urgent message to an idle agent is a normal delivery: the next turn starts with it.
-- An urgent message to an agent in a turn that its CLI started by itself (#195), in a compaction or handoff step, or while it waits for an approval, waits: the next turn of the agent starts with it (decision 8).
+- An urgent message to an agent in a turn that its CLI started by itself (#195), or in a compaction, handoff or apply step, waits: the next turn of the agent starts with it (decision 8).
+- While a permission request of the agent waits, the urgent message waits for the answer. Then it is steered into the turn if the turn still runs, or the next turn starts with it (7.6, row 4 and `after_step`; 7.8). Issue #316 corrected this line to agree with 7.6 (review of PR #335).
 - An urgent message to `@all` goes to each agent of the room, as each message to `@all` (PRD 7.2). Each agent gets it by the rules above.
 - The timeline shows the Urgent badge (exists). The transcript of the agent shows the steered input in the turn that took it (section 7.7).
 - The help of the toggle: "An urgent message reaches a working agent when its current tool call or model request ends. To stop the work at once, use Stop turn."
@@ -908,7 +909,7 @@ The release job starts the built app as the user would, with no shell environmen
 | The keep text lives only in memory; it is dropped with no notice when a Compact becomes a restart | Later |
 | The tray: an `A` after a key release outside; the busy check test; styled markers; "Last line" of a long line; `approval_owner` test cases | Later |
 | The drawer: focus of the text boxes; `boxText` and spaces; focus behind the drawer; `inert` at 720 px | Later (accessibility; one UI issue after v1) |
-| A bounded automatic retry of an adopted resume that is `SessionBusy` (#311, PR #309); the live check of the "not tested" items of the Codex 0.177 service | Later. The manual Retry works. The check needs the TUI of the owner. |
+| A bounded automatic retry of an adopted resume that is `SessionBusy` (#308, PR #309); the live check of the "not tested" items of the Codex 0.177 service | Later. The manual Retry works. The check needs the TUI of the owner. |
 | The oversize deny on the real CLI; what Claude sends when it cancels a written prompt behind its own turn | Later (expensive to provoke; section 14.2 of `docs/drivers.md`) |
 | Scenario assertion gaps of PR #303 | Later |
 | A FakeDriver test: a request in the handoff turn is denied with no tray row | Close if a test on `develop` has it (design-m3-issues, the approvals issue, listed it in its acceptance; `machine/approval.rs` has the row). Issue 0.3 checks; else Later |
