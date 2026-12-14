@@ -250,6 +250,9 @@ Common rules for each issue:
   - `KEY_SOURCE` (`ANTHROPIC_API_KEY`) is in `drivers/claude/parser.rs`. `route_from_account(account, expected)` and the check of each turn compare with `DriverContext.route`; `factory.rs` (`KEY_VARIABLES`, `credential_from_status`) is not changed by 2.2.
   - On the key route, no credential at the start (`tokenSource: "none"`) is `StartCheck::Route` with the text "the CLI has no credential", not `LoginNeeded`. On the subscription route it stays `LoginNeeded`.
   - A real key turn is still not tested (L5).
+- **Notes from 3.3 (PR #345).**
+  - Add `source` (the source of the path: configured, override variable, probe `PATH`, fallback list) to the INFO line "a provider is checked" in `cli_env/service.rs`. Do not add the path at the info level: it stays in the DEBUG line "the CLI of a provider is found". Then F1 (if it runs after this merge) and L3 can show the source of the path from a Finder start (#33).
+  - The README section "Install" describes only what is built. When this issue builds the API-key opt-in, add its paragraph to "What you need" in `README.md` (a glue change; list it at the top of the PR): the setting is off by default; the app uses the key only while the provider has no subscription login; after a new login the agents go back to the subscription only at a refresh, that is, after "Check again" in Settings, Providers or a restart of the app (6.3, "The login comes back"). Also add the configured CLI path ("Choose CLI…") to the discovery order of the README.
 
 ### 3.3 Release build, workflow and README install; owner step F1
 
@@ -327,6 +330,7 @@ Common rules for each issue:
 - **Depends on.** 3.2, 4.1, 4.2.
 - **Wave 5, size L. Live: no.**
 - **Notes from 0.1b (PR #338).** The controller reads the room defaults at the start of the app and at each resync. `App.tsx` passes `roomDefaults` (`RoomSettings | null`) to the wizard as an optional prop. A failed read of a settings part shows `ReadFailedGroup` with a Try again button on the settings page.
+- **Notes from 3.3 (PR #345).** The README section "Install" describes only what is built. When this issue builds the Providers group, update the README paragraphs that 3.2 added (or add them, if 3.2 did not): the names of the toggle and of "Choose CLI…" as the UI shows them, and the step "click Check again after a new login" (a glue change; list it at the top of the PR).
 
 ### 5.2 M4 scenario test and property test
 
