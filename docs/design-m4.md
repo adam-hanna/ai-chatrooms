@@ -398,7 +398,7 @@ pub fn app_factories(catalog: &Catalog) -> Result<Vec<Arc<dyn DriverFactory>>, C
 
 Rules:
 
-- `serde(deny_unknown_fields)` on each object. An executable name is one path component with no `/`. Each fallback model has at least an `id`. A text is at most 1,000 characters and has no control character but line feed.
+- `serde(deny_unknown_fields)` on each object. A provider ID has only lower-case letters, digits, `-` and `_`. An executable name is one path component with no `/`. Each fallback model has at least an `id`. A text is at most 1,000 characters and has no control character but line feed.
 - Each factory of the build must have an entry, and each entry must have a factory: a test checks both directions.
 - The fallback models are model names in a data file, not in Rust source (AGENTS.md rule). The built-in list holds the aliases that the CLI accepts with `--model` (decision 4). The Codex entry has no fallback list (PRD 6.3).
 - The Claude driver uses `fallback_models` only when the `initialize` reply has no model list that the parser can read. The factory gives the list to the driver when it makes it. The log says that the fallback list is in use. The agent form shows "The model list of the CLI could not be read. These models come from the app." when `list_models` says so (section 5.4).
@@ -514,6 +514,8 @@ A turn whose signal does not match fails as an M1 route failure of a turn.
 ### 6.5 File panels
 
 The webview never sends a path that the core writes or runs (section 2). For `choose_cli_path` and `export_room` the core opens the panel with the Rust side of `tauri-plugin-dialog`, off the main thread (`spawn_blocking`). The webview gets no dialog permission: `capabilities/main.json` does not change. A cancel returns `null`.
+
+The UI must not use `window.alert`, `window.confirm` or `window.Notification`. The init scripts of the dialog and notification plugins replace them, and with no permission they do not work: `confirm` returns a promise, which is always truthy. A question to the user is a component of the UI. The notification script logs one refused call in the console at each page load; this is accepted. Issue 0.1b adds a frontend test that forbids the three names in `src/`.
 
 ## 7. Urgent messages: steer (PRD F4, 6.1, 7.1, 7.4, 11.3; decision 8)
 

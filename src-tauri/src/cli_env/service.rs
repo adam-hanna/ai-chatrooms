@@ -1099,6 +1099,32 @@ mod tests {
         assert_eq!(providers_changed(&fixture.events), [statuses]);
     }
 
+    /// M4 (`docs/design-m4.md`, section 5.4): a provider with no catalog
+    /// entry is not found. Its status shows the ID as the name and no login
+    /// command, and `ready` gives `NotFound`.
+    #[tokio::test]
+    async fn a_provider_with_no_catalog_entry_is_not_found() {
+        let fixture = Fixture::new().await;
+        let (provider, _) = fake(descriptor("p", &[], &[]));
+        let options = ProviderOptions {
+            probe: Probe::Given(fixture.env(&["bin"], &[])),
+            cli_paths: BTreeMap::new(),
+            check_cli: true,
+            catalog: Catalog::default(),
+        };
+        let service = fixture.start(vec![provider], options).await;
+        let status = &service.statuses()[0];
+        assert_eq!(status.install, ProviderInstall::NotFound);
+        assert_eq!(status.display_name, "p");
+        assert_eq!(status.login_command, "");
+        assert_eq!(status.credential, CredentialState::Unknown);
+        assert!(!status.usable);
+        assert!(matches!(
+            service.ready(&ProviderId::from("p")).await,
+            Err(ProviderError::NotFound { provider }) if provider.as_str() == "p"
+        ));
+    }
+
     #[tokio::test]
     async fn the_cli_runs_with_the_agent_environment_in_the_root_directory() {
         let fixture = Fixture::new().await;

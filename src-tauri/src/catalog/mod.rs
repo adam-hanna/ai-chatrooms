@@ -13,6 +13,7 @@
 //! Rules of the built-in file (section 5.2):
 //!
 //! - Each object refuses an unknown key.
+//! - A provider ID has only lower-case letters, digits, `-` and `_`.
 //! - An executable name is one path component with no `/`.
 //! - Each fallback model has an `id`.
 //! - A text has at most [`MAX_TEXT_CHARS`] characters and no control
@@ -78,10 +79,10 @@ pub enum OverlayState {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
     /// The text is not JSON of the schema.
-    #[error("providers.json cannot be read: {0}")]
+    #[error("the built-in provider catalog cannot be read: {0}")]
     Parse(String),
     /// The JSON breaks a rule of section 5.2.
-    #[error("providers.json is not valid: {0}")]
+    #[error("the built-in provider catalog is not valid: {0}")]
     Invalid(String),
 }
 
