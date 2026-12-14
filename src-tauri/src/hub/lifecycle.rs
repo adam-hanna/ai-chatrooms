@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use super::HubError;
 use super::actor::{After, Hub};
 use super::members::agent_fields;
-use super::validate::{validate_new_member, validate_settings};
+use super::validate::{check_brief, validate_new_member, validate_settings};
 use crate::events::UiEvent;
 use crate::model::{
     CatchUp, CatchUpKind, ContextRevs, LaunchEnv, Member, MemberId, MemberKind, MemberState,
@@ -71,6 +71,12 @@ impl Hub {
             validate_settings(settings)?;
         }
         let brief = patch.brief.filter(|brief| *brief != row.brief);
+        // M4 (`docs/design-m4.md`, section 13.3): the size limit of a new
+        // brief. A stored brief over the limit does not block a change of
+        // the settings.
+        if let Some(brief) = &brief {
+            check_brief(brief).map_err(HubError::InvalidSettings)?;
+        }
         let settings = patch.settings.filter(|settings| *settings != row.settings);
         let timeout_changed = settings.as_ref().is_some_and(|settings| {
             settings.routing_timeout_secs != row.settings.routing_timeout_secs

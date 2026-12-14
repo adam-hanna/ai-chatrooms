@@ -221,6 +221,13 @@ Common rules for each issue:
   - The driver does not refuse a steer while a permission request is open, or during a compaction that the CLI starts inside a turn. The supervisor must keep the rule of 7.2.
   - A turn that the CLI started by itself, and that later took the written prompt (#201), stays not steerable until its end.
   - Known limit (design-m4 7.3): a lost `started` line together with a lost `result` leaves a steer "held" that the model already got; row 22 returns it, and the model gets it two times.
+- **Notes from 2.1 (PR #342).**
+  - Use a new input ID for each `ClaimUrgent`. `claim_urgent` removes the `input_revs` entry of its input ID; with the ID of the turn input, the revisions of the turn would be lost.
+  - Finish a steered input that did not run (rows 9, 11, 17, 22) with **no turn ID**. `finish_inputs` of the store sets `turns.counted = 0` for a `Retry { count_attempt: false }` with a turn ID, and the running turn would drop out of the turn rate.
+  - Finish the turn input and its steered inputs in one `FinishInputs` with the turn ID: one count. Two calls with a turn ID count two turns.
+  - `claim_urgent` gives `Claim::Nothing` for a paused or closed room and for a removed member, and `MemberNotFound` after a delete of the room.
+  - The hub sends `urgent` only at the post. After Resume of a paused room, and after the return of a dropped claim, the member gets only `wake`. If the member runs a turn then, the urgent delivery waits for its next turn unless the machine keeps `want`.
+  - The deliveries of a held steer keep the member in `turn_slots` until the held turn ends (design-m4 7.6 now says so).
 
 ### 3.2 Provider detection and the API-key route
 
@@ -270,6 +277,10 @@ Common rules for each issue:
 - **Depends on.** 2.1.
 - **Wave 4, size M. Live: no.**
 - **Notes from 0.1b (PR #338).** `Core::data_dir()` gives the data directory (`None` in tests of the commands that build a core with no data directory); the scratch folder of a member is `data_dir/SCRATCH_DIR/<member id>`. `forget_room` aborts a stuck actor at `Limits::shutdown`; its deliveries can stay `in_turn` until the next start of the app (8.3). Empty `STUBS_M4_327` when the stubs are built.
+- **Notes from 2.1 (PR #342).**
+  - `HubHandle::delete_room` gives `DeletedRoom { members, worktrees }`: each member in join order, also removed ones and the human; only non-empty worktree paths. A room that is not closed gives `InvalidRoomState`, an unknown room `RoomNotFound`. The command never sees the `Conflict` of the store.
+  - After the delete, each hub call for a member of the room gives `MemberNotFound`. The member tokens are in the memory of the bus (`TokenTable`), not in the deleted rows: a token stops working only when its actor revokes it. Check that an actor that `forget_room` aborts at the limit revokes its token (the review of PR #342 did not check it). A call with such a token cannot write (the hub answers `MemberNotFound`), and reads of the store find no row.
+  - The delete overwrites the deleted content (`secure_delete`) and checkpoints the WAL file (design-m4 8.3, "What the delete guarantees"). The README text of the delete and the confirmation must not promise more than that list: backups, the log files at debug level, the worktrees, the exported files and the CLI session files are not covered.
 
 
 ### 4.2 Notifications
@@ -295,6 +306,10 @@ Common rules for each issue:
 - **Depends on.** 3.1, 1.1.
 - **Wave 4, size M. Live: no.**
 - **Notes from 0.1b (PR #338).** `src/features/roomSettings/RoomActions.tsx` is a stub that renders nothing. `RoomView` mounts it for each room state (also `closed`) with `room`, `members` (also removed ones), `onExport` and `onDelete`, wired to the controller (`RoomActionsProps`, design 14.3). `Composer` gets `roomRunning` (an optional prop now; make it required when you use it).
+- **Notes from 2.1 (PR #342).**
+  - The refusal texts of an urgent post are in design-m4 7.4 (not the human, room not running, `fyi`, no recipient). The size limits are `MAX_ROLE_CHARS`, `MAX_PROMPT_BYTES`, `MAX_BRIEF_BYTES` and `MAX_KEEP_BYTES` in `hub/validate.rs` if the UI shows them.
+  - Edit and `update_room` check a size limit only for a text that changes, so the UI may send an unchanged brief, role or prompt in each patch.
+  - The confirmation of Delete room must not promise more than design-m4 8.3, "What the delete guarantees".
 
 
 ---
