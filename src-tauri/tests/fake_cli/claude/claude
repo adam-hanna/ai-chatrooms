@@ -278,9 +278,14 @@ on_initialize() {
         route_bedrock) account='"account":{"apiProvider":"bedrock"}' ;;
         no_credential) account='"account":{"apiProvider":"firstParty","tokenSource":"none"}' ;;
     esac
+    # bad_models: the first model row has no `value`, so the driver cannot
+    # read the model list (M4, the fallback list of the catalog).
+    models='s/^//'
+    [ "$scenario" = bad_models ] && models='s/"value":"/"no_value":"/'
     sed -n '1p' "$fixtures/turn-control/initialize/stdout.jsonl" \
         | sed -e "s/\"request_id\":\"spike5-1\"/\"request_id\":\"$rid\"/" \
-              -e "s/\"account\":{[^}]*}/$account/"
+              -e "s/\"account\":{[^}]*}/$account/" \
+              -e "$models"
 }
 
 mcp_count=0

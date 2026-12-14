@@ -21,7 +21,7 @@ use ai_chatrooms::drivers::claude::parser::{
 use ai_chatrooms::drivers::claude::protocol::{
     MAX_KEPT_VALUE_BYTES, MAX_LINE_BYTES, MAX_LINE_VALUES, MAX_PROBLEMS_PER_LINE, ProtocolError,
 };
-use ai_chatrooms::model::InputId;
+use ai_chatrooms::model::{InputId, Route};
 
 /// Counts the live heap bytes and their peak. A `realloc` that grows counts
 /// the old and the new block together, because the allocator can move it.
@@ -558,7 +558,7 @@ fn the_memory_of_one_line_has_its_bound() {
         panic!("no control reply");
     };
     let payload = reply.outcome.as_ref().unwrap();
-    assert!(route_from_account(&payload["account"]).is_ok());
+    assert!(route_from_account(&payload["account"], Route::Subscription).is_ok());
     assert!(!models_from_initialize(payload).unwrap().is_empty());
     // A line that keeps too many values is refused as a whole (#140). Its
     // start tells a type of events, so it is not a lost line (#170). The same line with its `type` after the start is lost.

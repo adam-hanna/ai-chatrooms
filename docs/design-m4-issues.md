@@ -210,6 +210,17 @@ Common rules for each issue:
   - `actor::steer::claim` answers `UrgentClaimed(None)` and `steer` answers `Steered(Err(Unsupported))` today.
   - The termination property and the model of PR #305 in the test module of `machine/mod.rs` give `Urgent` and `InputsCancelled` and answer `ClaimUrgent` with no batch and `Steer` with `NotSteerable`. Add urgent batches, accepted steers, held steers and the timer of `steer_held` there (the M4 answers in "Owns").
   - `STUBS_M4_324` stays empty.
+- **Notes from 2.2 (PR #343, the review "What issue 3.1 must know").**
+  - After a `TurnCompleted` (each stop reason, also `Failed` and `Interrupted`) a steered input can be in none of its `inputs` and in no `InputsCancelled`: it is held (row 15), or the process is going away. At an `Exited`, each steered input that did not end is in no event: return it with no attempt. Example: a lost line gives `Error OutputLost`, `TurnCompleted Failed [prompt, started steers]`, `Exited`; the waiting steer is in none of them.
+  - `InputsCancelled` comes just before the `TurnCompleted` of a running turn, or with no running turn (a held steer, rows 17, 18, 21). It can also come after the `TurnCompleted` of the stopped turn (the interrupt reply or the `cancelled` line comes after the `result`; design-m4 7.2): the machine must take row 15 and then row 17.
+  - The turn of a held steer comes only as `TurnStarted` with a new ID; no `prompt` returns that ID. It has its own `system/init` check, so it can fail as each turn.
+  - While a steer is held, `prompt`, `compact`, `set_model` and `set_permission_preset` return `TurnRunning` and write nothing, and `steer` returns `NotSteerable("no turn runs")`.
+  - `interrupt` with a held steer writes the request. The CLI answer in this state is not tested live (`docs/drivers.md`, "Not tested on 2.1.341"): keep the second time limit of row 22.
+  - After an `interrupt` or a `DenyAndStop` answer, `steer` returns `NotSteerable("the turn is ending")` until the turn ends or the next prompt. A stop that comes too late (the `result` was already written) does not stop a held steer: its turn runs.
+  - `steer` can also return `Exited` (the process is gone, or the stdin pipe broke), `NoSession`, and `Timeout` (the line is in the write queue; the driver stops the process, and `Exited` ends the input). A text that starts with `/` is `NotSteerable` (the text of 7.5 starts with `[marker`, so it does not occur).
+  - The driver does not refuse a steer while a permission request is open, or during a compaction that the CLI starts inside a turn. The supervisor must keep the rule of 7.2.
+  - A turn that the CLI started by itself, and that later took the written prompt (#201), stays not steerable until its end.
+  - Known limit (design-m4 7.3): a lost `started` line together with a lost `result` leaves a steer "held" that the model already got; row 22 returns it, and the model gets it two times.
 
 ### 3.2 Provider detection and the API-key route
 
@@ -228,6 +239,10 @@ Common rules for each issue:
   - `get_provider_settings` is built; a stored value that does not parse reads as "off".
   - A command that opens a panel can take an `AppHandle`. The tests of `ipc.rs` call each command only with a failed startup (`valid_args`).
   - Empty `STUBS_M4_325` when the three stubs are built.
+- **Notes from 2.2 (PR #343).**
+  - `KEY_SOURCE` (`ANTHROPIC_API_KEY`) is in `drivers/claude/parser.rs`. `route_from_account(account, expected)` and the check of each turn compare with `DriverContext.route`; `factory.rs` (`KEY_VARIABLES`, `credential_from_status`) is not changed by 2.2.
+  - On the key route, no credential at the start (`tokenSource: "none"`) is `StartCheck::Route` with the text "the CLI has no credential", not `LoginNeeded`. On the subscription route it stays `LoginNeeded`.
+  - A real key turn is still not tested (L5).
 
 ### 3.3 Release build, workflow and README install; owner step F1
 
