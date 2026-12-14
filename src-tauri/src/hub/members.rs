@@ -3,6 +3,11 @@
 //! supervisor (`MemberEvent`, `MeasureCompaction`), the M3 fields of a new
 //! agent, and the adoption of a session at `AddMember`.
 //!
+//! M4 (`docs/design-m4.md`, sections 7.4 and 8.3): `ClaimUrgent` and
+//! `DeleteRoom`. Issue 2.1 builds them; until then each one returns
+//! [`HubError::NotImplemented`]. `MemberEvent` also takes `RouteChanged`
+//! (section 6.3).
+//!
 //! `actor.rs` dispatches each command to this file. Each command keeps the
 //! rules of that file: it reads the rows that it needs before its write, and
 //! after its commit it does no step that can fail the command. The order
@@ -13,14 +18,15 @@
 
 use super::actor::{After, Hub};
 use super::validate::{compact_target, validate_agent_settings};
-use super::{ContextAction, HubError};
+use super::{Claim, ContextAction, HubError};
 use crate::events::UiEvent;
 use crate::model::{
     AgentSettings, ContextPolicy, ContextRequest, ContextRevs, ContextTrigger,
-    DEFAULT_COMPACT_THRESHOLD, Member, MemberId, MemberKind, MemberView, NewAgent, NewMember,
-    PermissionPreset, RoomEvent, RoomEventKind, RoomEventView, RoomId, RoomState, SessionId,
-    clamp_compact_threshold,
+    DEFAULT_COMPACT_THRESHOLD, InputId, Member, MemberId, MemberKind, MemberView, NewAgent,
+    NewMember, PermissionPreset, RoomEvent, RoomEventKind, RoomEventView, RoomId, RoomState,
+    SessionId, clamp_compact_threshold,
 };
+use crate::store::DeletedRoom;
 
 /// The M3 fields of the member row of a new agent (`docs/design-m3.md`,
 /// sections 3.3 and 7.1).
@@ -64,7 +70,9 @@ fn event_member(kind: &RoomEventKind) -> Option<&MemberId> {
         RoomEventKind::Compacted { member, .. }
         | RoomEventKind::CompactionFailed { member, .. }
         | RoomEventKind::Restarted { member, .. }
-        | RoomEventKind::RestartFailed { member } => Some(member),
+        | RoomEventKind::RestartFailed { member }
+        // M4 (`docs/design-m4.md`, section 6.3).
+        | RoomEventKind::RouteChanged { member, .. } => Some(member),
         _ => None,
     }
 }
@@ -271,6 +279,34 @@ impl Hub {
                 .push(UiEvent::RoomEvent(RoomEventView::from_event(&event)));
         }
         Ok(((), effects))
+    }
+
+    /// M4: the urgent claim of a steer (`docs/design-m4.md`, section 7.4):
+    /// `claim_urgent_deliveries` of the store. The batch has `items` only
+    /// (`roster`, `brief` and `you` are `None`), and `finish_revs` writes
+    /// nothing for it. The answer has the shape of `claim_batch` in
+    /// `actor.rs`: for a batch, the `MemberChanged` event of the state
+    /// before the claim, so that `actor.rs` can return the deliveries of a
+    /// dropped reply. Issue 2.1 builds it.
+    pub(super) async fn claim_urgent(
+        &mut self,
+        member: &MemberId,
+        input: &InputId,
+    ) -> Result<(Claim, Option<UiEvent>, After), HubError> {
+        let _ = (member, input);
+        Err(HubError::NotImplemented("claim_urgent"))
+    }
+
+    /// M4: deletes a closed room in one transaction (`docs/design-m4.md`,
+    /// section 8.3), then emits `room://deleted`. `InvalidRoomState` for a
+    /// room that is not closed. The hub calls no supervisor method: the
+    /// command called `forget_room` first. Issue 2.1 builds it.
+    pub(super) async fn delete_room(
+        &mut self,
+        room: &RoomId,
+    ) -> Result<(DeletedRoom, After), HubError> {
+        let _ = room;
+        Err(HubError::NotImplemented("delete_room"))
     }
 
     /// Writes a room event after a commit. A failure is logged: the commit

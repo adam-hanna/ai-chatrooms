@@ -12,7 +12,10 @@ import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
 import type { ApprovalId } from "../bindings/ApprovalId";
 import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
 import type { ApprovalView } from "../bindings/ApprovalView";
+import type { DataInfo } from "../bindings/DataInfo";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
+import type { ExportFormat } from "../bindings/ExportFormat";
+import type { ExportReceipt } from "../bindings/ExportReceipt";
 import type { MemberId } from "../bindings/MemberId";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
@@ -20,14 +23,17 @@ import type { MessageView } from "../bindings/MessageView";
 import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
+import type { NotificationSettings } from "../bindings/NotificationSettings";
 import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderId } from "../bindings/ProviderId";
+import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RepoInfo } from "../bindings/RepoInfo";
 import type { RoomAction } from "../bindings/RoomAction";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomId } from "../bindings/RoomId";
 import type { RoomPatch } from "../bindings/RoomPatch";
+import type { RoomSettings } from "../bindings/RoomSettings";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
@@ -49,17 +55,25 @@ export const COMMANDS = {
   answerApproval: "answer_approval",
   answerClose: "answer_close",
   appInfo: "app_info",
+  chooseCliPath: "choose_cli_path",
+  clearCliPath: "clear_cli_path",
   compactMember: "compact_member",
   continueMessage: "continue_message",
   createRoom: "create_room",
   decideMessage: "decide_message",
+  deleteRoom: "delete_room",
   deleteTemplate: "delete_template",
   deleteWorktree: "delete_worktree",
   describeSession: "describe_session",
   editMember: "edit_member",
+  exportRoom: "export_room",
   getAgentDefaults: "get_agent_defaults",
+  getDataInfo: "get_data_info",
   getMemberSettings: "get_member_settings",
+  getNotificationSettings: "get_notification_settings",
+  getProviderSettings: "get_provider_settings",
   getRoom: "get_room",
+  getRoomDefaults: "get_room_defaults",
   getTemplate: "get_template",
   inspectRepo: "inspect_repo",
   listApprovalRules: "list_approval_rules",
@@ -77,10 +91,15 @@ export const COMMANDS = {
   removeMember: "remove_member",
   restartMember: "restart_member",
   retryMember: "retry_member",
+  revealDataDir: "reveal_data_dir",
   revokeApprovalRule: "revoke_approval_rule",
   roomTemplate: "room_template",
   saveTemplate: "save_template",
+  sendTestNotification: "send_test_notification",
   setAgentDefaults: "set_agent_defaults",
+  setNotificationSettings: "set_notification_settings",
+  setProviderSettings: "set_provider_settings",
+  setRoomDefaults: "set_room_defaults",
   setRoomState: "set_room_state",
   startFresh: "start_fresh",
   stopTurn: "stop_turn",
@@ -356,4 +375,84 @@ export function getAgentDefaults(): Promise<AgentDefaults> {
 /** Writes the defaults for new agents. */
 export function setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults> {
   return call<AgentDefaults>(COMMANDS.setAgentDefaults, { defaults });
+}
+
+// ---- M4 (docs/design-m4.md, section 14.1) ----
+
+/**
+ * Opens a file panel in the core to choose the CLI of a provider. Returns the
+ * chosen path, or `null` when the user cancelled. The UI never sends a path.
+ */
+export function chooseCliPath(provider: ProviderId): Promise<string | null> {
+  return call<string | null>(COMMANDS.chooseCliPath, { provider });
+}
+
+/** Removes the CLI path setting of a provider: the core finds the CLI again. */
+export async function clearCliPath(provider: ProviderId): Promise<void> {
+  await call<null>(COMMANDS.clearCliPath, { provider });
+}
+
+/** Returns the provider settings (the API-key opt-in of each provider). */
+export function getProviderSettings(): Promise<ProviderSettings> {
+  return call<ProviderSettings>(COMMANDS.getProviderSettings);
+}
+
+/**
+ * Writes the provider settings. Returns the statuses of the providers after the
+ * release of the API-key route and a refresh (docs/design-m4.md, section 6.3).
+ */
+export function setProviderSettings(settings: ProviderSettings): Promise<ProviderStatus[]> {
+  return call<ProviderStatus[]>(COMMANDS.setProviderSettings, { settings });
+}
+
+/** Returns the guardrail defaults for new rooms. */
+export function getRoomDefaults(): Promise<RoomSettings> {
+  return call<RoomSettings>(COMMANDS.getRoomDefaults);
+}
+
+/** Writes the guardrail defaults for new rooms. */
+export async function setRoomDefaults(settings: RoomSettings): Promise<void> {
+  await call<null>(COMMANDS.setRoomDefaults, { settings });
+}
+
+/** Returns the notification settings. */
+export function getNotificationSettings(): Promise<NotificationSettings> {
+  return call<NotificationSettings>(COMMANDS.getNotificationSettings);
+}
+
+/** Writes the notification settings. */
+export async function setNotificationSettings(settings: NotificationSettings): Promise<void> {
+  await call<null>(COMMANDS.setNotificationSettings, { settings });
+}
+
+/** Sends a test notification. */
+export async function sendTestNotification(): Promise<void> {
+  await call<null>(COMMANDS.sendTestNotification);
+}
+
+/** Returns the paths and the size of the data of the app. */
+export function getDataInfo(): Promise<DataInfo> {
+  return call<DataInfo>(COMMANDS.getDataInfo);
+}
+
+/** The folders that `revealDataDir` can show. */
+export type DataDirKind = "database" | "logs";
+
+/** Shows the database or the log folder in the file manager of the OS. */
+export async function revealDataDir(which: DataDirKind): Promise<void> {
+  await call<null>(COMMANDS.revealDataDir, { which });
+}
+
+/**
+ * Exports a room. The core opens the save panel. Returns the written file, or
+ * `null` when the user cancelled. Show the export warning first
+ * (docs/design-m4.md, section 8.2).
+ */
+export function exportRoom(roomId: RoomId, format: ExportFormat): Promise<ExportReceipt | null> {
+  return call<ExportReceipt | null>(COMMANDS.exportRoom, { roomId, format });
+}
+
+/** Deletes a closed room and its rows. The worktrees stay on disk. */
+export async function deleteRoom(roomId: RoomId): Promise<void> {
+  await call<null>(COMMANDS.deleteRoom, { roomId });
 }

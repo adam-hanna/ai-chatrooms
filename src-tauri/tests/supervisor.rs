@@ -3847,6 +3847,11 @@ async fn a_turn_that_the_cli_starts_runs_alone_and_a_delivery_waits_for_it() {
     assert_eq!(kinds.first(), Some(&ActivityKind::TurnStarted));
     assert_eq!(kinds.last(), Some(&ActivityKind::TurnCompleted));
     assert!(kinds.contains(&ActivityKind::ToolCall));
+    // The machine finishes the inputs of a turn before it sets the status
+    // `idle` (design 4.2), so the delivery can be `done` before the last
+    // `MemberChanged`. Wait for that status (review of PR #338: a race of
+    // this test, also on `develop`).
+    h.wait_state(a, MemberState::Idle).await;
     let states = h.sink.states(a);
     assert!(
         states.ends_with(&[

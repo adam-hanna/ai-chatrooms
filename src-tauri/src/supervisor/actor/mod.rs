@@ -75,6 +75,19 @@
 //! - **The card revisions.** The launch keeps the revisions of the card of
 //!   the process (`card_revs`, section 8.5) for `ResetSeen`.
 //!
+//! # M4 (`docs/design-m4.md`, sections 6.3, 7.6 and 13.1)
+//!
+//! - **Hook files.** `steer.rs` runs the steer effects (`ClaimUrgent`,
+//!   `Steer`, `SteerTranscript`, and the stored text of a held steer for
+//!   `BeginTurn`), and `session.rs` runs `DropHandoffNote`. This file calls
+//!   them.
+//! - **Commands.** `Urgent` gives `Input::Urgent`. `ReleaseKeyRoute` of
+//!   another provider is answered at once; else it gives
+//!   `Input::ReleaseKeyRoute`, and the actor answers after the step of that
+//!   input (section 6.3).
+//! - **The route of the last session.** `MachineSetup.last_route` is the
+//!   `route` of the stored member status.
+//!
 //! # The transcript and the UI (design 4.3)
 //!
 //! The actor joins text deltas into one `text` row of `turn_events`, and
@@ -144,6 +157,7 @@ use crate::store::{
 pub mod approval;
 pub mod context;
 pub mod session;
+pub mod steer;
 use crate::worktree::{Git, WorktreeError, WorktreePlan};
 
 /// The time limit of `start` and `resume`, with the readiness check and the
@@ -793,6 +807,56 @@ struct Actor {
     approval_hooks: approval::ApprovalHooks,
     context_hooks: context::ContextHooks,
     session_hooks: session::SessionHooks,
+    // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
+    steer_hooks: steer::SteerHooks,
+    /// The replies of the `ReleaseKeyRoute` commands, in the order of their
+    /// inputs in `ready`. The actor answers after the step of the input.
+    release_replies: VecDeque<oneshot::Sender<()>>,
+}
+
+/// Answers a command that comes while no machine runs (the actor waits for
+/// Retry after a load error). Returns the commands that the loop handles
+/// itself: `Shutdown`, `Wake`, `Retry` and `Stop`.
+fn answer_with_no_machine(command: MemberCommand) -> Option<MemberCommand> {
+    match command {
+        // M3: no machine runs yet.
+        MemberCommand::Answer { reply, .. }
+        | MemberCommand::Context { reply, .. }
+        | MemberCommand::StopTurn { reply }
+        | MemberCommand::StartFresh { reply } => {
+            let _ = reply.send(Err(SupervisorError::NotRunning));
+            None
+        }
+        MemberCommand::RulesChanged | MemberCommand::Edited | MemberCommand::Urgent => None,
+        // M4 (`docs/design-m4.md`, section 6.3): no driver, no key route.
+        MemberCommand::ReleaseKeyRoute { reply, .. } => {
+            let _ = reply.send(());
+            None
+        }
+        command @ (MemberCommand::Shutdown { .. }
+        | MemberCommand::Wake
+        | MemberCommand::Retry
+        | MemberCommand::Stop { .. }) => Some(command),
+    }
+}
+
+/// The setup of the machine from the rows that the actor read
+/// (`docs/design-m3.md`, section 6.5; M4: `last_route` and `start_limit`,
+/// `docs/design-m4.md`, sections 6.3 and 7.6).
+fn machine_setup(
+    loaded: &Loaded,
+    capabilities: crate::drivers::Capabilities,
+    rules: Vec<crate::model::ApprovalRule>,
+    limits: &Limits,
+) -> MachineSetup {
+    MachineSetup {
+        facts: loaded.facts.clone(),
+        settings: loaded.member.agent_settings(),
+        capabilities,
+        rules,
+        last_route: loaded.member.status.route,
+        start_limit: limits.start,
+    }
 }
 
 /// Runs the actor of one member until `Shutdown`. The task holds `token` for
@@ -827,25 +891,16 @@ pub(crate) async fn run_actor(
                     tracing::warn!(member = %member, %error, "cannot set the member status");
                 }
                 loop {
-                    match inbox.recv().await {
-                        None => return ActorExit::Stopped,
+                    let Some(command) = inbox.recv().await else {
+                        return ActorExit::Stopped;
+                    };
+                    match answer_with_no_machine(command) {
+                        None => {}
                         Some(MemberCommand::Shutdown { reply }) => {
                             let _ = reply.send(());
                             return ActorExit::Stopped;
                         }
-                        // M3: no machine runs yet.
-                        Some(
-                            MemberCommand::Answer { reply, .. }
-                            | MemberCommand::Context { reply, .. }
-                            | MemberCommand::StopTurn { reply }
-                            | MemberCommand::StartFresh { reply },
-                        ) => {
-                            let _ = reply.send(Err(SupervisorError::NotRunning));
-                        }
-                        Some(MemberCommand::RulesChanged | MemberCommand::Edited) => {}
-                        Some(
-                            MemberCommand::Wake | MemberCommand::Retry | MemberCommand::Stop { .. },
-                        ) => {
+                        Some(_) => {
                             let inputs = signals.take();
                             // A stop wins over a Retry (review of PR #232):
                             // the actor has no driver and no input, so it
@@ -892,12 +947,8 @@ pub(crate) async fn run_actor(
         .as_ref()
         .and_then(|provider| ctx.providers.capabilities(provider))
         .unwrap_or_default();
-    let setup = MachineSetup {
-        facts: loaded.facts,
-        settings: loaded.member.agent_settings(),
-        capabilities,
-        rules: approval::rules(&ctx.store, &member).await,
-    };
+    let rules = approval::rules(&ctx.store, &member).await;
+    let setup = machine_setup(&loaded, capabilities, rules, &ctx.limits);
     let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
     let actor = Actor {
         supervisor_store: ctx.store.supervisor(),
@@ -933,6 +984,8 @@ pub(crate) async fn run_actor(
         approval_hooks: approval::ApprovalHooks::default(),
         context_hooks: context::ContextHooks::default(),
         session_hooks: session::SessionHooks::default(),
+        steer_hooks: steer::SteerHooks::default(),
+        release_replies: VecDeque::new(),
     };
     actor.run().await
 }
@@ -970,7 +1023,9 @@ fn own_event(kind: &mut crate::model::RoomEventKind, member: &MemberId) {
         RoomEventKind::Compacted { member: about, .. }
         | RoomEventKind::CompactionFailed { member: about, .. }
         | RoomEventKind::Restarted { member: about, .. }
-        | RoomEventKind::RestartFailed { member: about } => *about = member.clone(),
+        | RoomEventKind::RestartFailed { member: about }
+        // M4 (`docs/design-m4.md`, section 6.3).
+        | RoomEventKind::RouteChanged { member: about, .. } => *about = member.clone(),
         _ => {}
     }
 }
@@ -1192,6 +1247,17 @@ impl Actor {
                     tracing::warn!(member = %self.id(), %error, "cannot read the edited member; the edit applies at the next start");
                 }
             },
+            // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
+            MemberCommand::Urgent => self.ready.push_back(Input::Urgent),
+            MemberCommand::ReleaseKeyRoute { provider, reply } => {
+                if self.member.provider.as_ref() == Some(&provider) {
+                    self.release_replies.push_back(reply);
+                    self.ready.push_back(Input::ReleaseKeyRoute);
+                } else {
+                    // Another provider: nothing to release.
+                    let _ = reply.send(());
+                }
+            }
             MemberCommand::Wake
             | MemberCommand::Retry
             | MemberCommand::Stop { .. }
@@ -1208,6 +1274,10 @@ impl Actor {
         )
         .then(|| self.command_replies.pop_front())
         .flatten();
+        // M4 (section 6.3): the answer comes after the step that set the flag.
+        let release = matches!(input, Input::ReleaseKeyRoute)
+            .then(|| self.release_replies.pop_front())
+            .flatten();
         let effects = step(&mut self.machine, input);
         let mut answer = Ok(());
         for effect in effects {
@@ -1218,6 +1288,9 @@ impl Actor {
         }
         if let Some(reply) = reply {
             let _ = reply.send(answer);
+        }
+        if let Some(release) = release {
+            let _ = release.send(());
         }
     }
 
@@ -1476,6 +1549,14 @@ impl Actor {
             Effect::Reply(_) => {
                 tracing::error!(member = %self.id(), "a reply with no command is dropped");
             }
+            // M4 (`docs/design-m4.md`, sections 7.6 and 13.1): the hook
+            // files.
+            Effect::ClaimUrgent(input) => steer::claim(self, input).await,
+            Effect::Steer(input, batch) => steer::steer(self, input, batch).await,
+            Effect::SteerTranscript { turn, input } => {
+                steer::transcript(self, turn, input).await;
+            }
+            Effect::DropHandoffNote => session::drop_handoff_note(self).await,
         }
     }
 
@@ -1687,7 +1768,10 @@ impl Actor {
         );
         // The machine only logs a failed record of the transcript. One
         // delayed failure of such a kind is enough, so the list stays small.
-        let record = matches!(kind, "BeginTurn" | "EndTurn" | "Transcript");
+        let record = matches!(
+            kind,
+            "BeginTurn" | "EndTurn" | "Transcript" | "SteerTranscript"
+        );
         if record
             && self
                 .delayed
@@ -2126,9 +2210,12 @@ impl Actor {
             (Some(input), Some(prompt)) if prompt.input == *input => {
                 (prompt.trigger, prompt.stored)
             }
-            (Some(_), other) => {
+            (Some(input), other) => {
                 self.last_prompt = other;
-                (TurnTrigger::Delivery, String::new())
+                // M4 (section 7.6, row 16): the turn of a held steer has the
+                // stored text of the steered input.
+                let stored = steer::stored_input(self, input).unwrap_or_default();
+                (TurnTrigger::Delivery, stored)
             }
         };
         self.turn_log(&turn);
@@ -2593,6 +2680,10 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::PermissionLog { .. } => "PermissionLog",
         Effect::Apply { .. } => "Apply",
         Effect::Reply(_) => "Reply",
+        Effect::ClaimUrgent(_) => "ClaimUrgent",
+        Effect::Steer(..) => "Steer",
+        Effect::SteerTranscript { .. } => "SteerTranscript",
+        Effect::DropHandoffNote => "DropHandoffNote",
     }
 }
 
@@ -2769,6 +2860,8 @@ pub(crate) mod tests {
             stopping: false,
             command_replies: VecDeque::new(),
             card_revs: ContextRevs::default(),
+            steer_hooks: steer::SteerHooks::default(),
+            release_replies: VecDeque::new(),
             ready_owed: None,
             approval_hooks: approval::ApprovalHooks::default(),
             context_hooks: context::ContextHooks::default(),
@@ -2926,6 +3019,104 @@ pub(crate) mod tests {
         // A repeat is a success.
         actor.perform(end("v1")).await;
         assert!(actor.ready.is_empty(), "no EffectFailed");
+    }
+
+    // ---- M4 (`docs/design-m4.md`, sections 6.3 and 7.6) ----
+
+    /// `Urgent` reaches the machine as `Input::Urgent`.
+    #[tokio::test]
+    async fn urgent_gives_the_input_urgent() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        actor.on_m3_command(MemberCommand::Urgent).await;
+        assert!(matches!(actor.ready.pop_front(), Some(Input::Urgent)));
+        assert!(actor.ready.is_empty());
+    }
+
+    /// `ReleaseKeyRoute` of another provider is answered at once and gives
+    /// no input. Of the provider of the member, it gives the input, and the
+    /// answer comes only after the step of that input.
+    #[tokio::test]
+    async fn release_key_route_is_answered_at_once_or_after_its_step() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let (reply, mut answer) = oneshot::channel();
+        actor
+            .on_m3_command(MemberCommand::ReleaseKeyRoute {
+                provider: ProviderId::from("other"),
+                reply,
+            })
+            .await;
+        assert!(answer.try_recv().is_ok(), "another provider: at once");
+        assert!(actor.ready.is_empty());
+
+        let (reply, mut answer) = oneshot::channel();
+        actor
+            .on_m3_command(MemberCommand::ReleaseKeyRoute {
+                provider: ProviderId::from("fake"),
+                reply,
+            })
+            .await;
+        assert!(answer.try_recv().is_err(), "no answer before the step");
+        let input = actor.ready.pop_front().unwrap();
+        assert!(matches!(input, Input::ReleaseKeyRoute));
+        actor.step(input).await;
+        assert!(answer.try_recv().is_ok(), "the answer after the step");
+    }
+
+    /// While no machine runs (the wait for Retry after a load error), the
+    /// actor answers `ReleaseKeyRoute`, ignores `Urgent`, and gives the
+    /// commands of the loop back.
+    #[test]
+    fn with_no_machine_release_is_answered_and_urgent_is_ignored() {
+        let (reply, mut answer) = oneshot::channel();
+        assert!(
+            answer_with_no_machine(MemberCommand::ReleaseKeyRoute {
+                provider: ProviderId::from("fake"),
+                reply,
+            })
+            .is_none()
+        );
+        assert!(answer.try_recv().is_ok());
+        assert!(answer_with_no_machine(MemberCommand::Urgent).is_none());
+        assert!(matches!(
+            answer_with_no_machine(MemberCommand::Retry),
+            Some(MemberCommand::Retry)
+        ));
+        let (reply, _answer) = oneshot::channel();
+        assert!(matches!(
+            answer_with_no_machine(MemberCommand::Shutdown { reply }),
+            Some(MemberCommand::Shutdown { .. })
+        ));
+    }
+
+    /// `MachineSetup.last_route` is the route of the stored member status,
+    /// and it becomes the route of the machine; `start_limit` is
+    /// `Limits::start`.
+    #[tokio::test]
+    async fn the_stored_route_and_the_start_limit_reach_the_machine() {
+        let (_dir, _hub, actor, _fake) = test_actor().await;
+        let mut member = actor.member.clone();
+        member.status.route = Some(crate::model::Route::ApiKey);
+        let loaded = Loaded {
+            member,
+            room: actor.room.clone(),
+            roster: Vec::new(),
+            session: None,
+            facts: StartFacts::default(),
+        };
+        let limits = Limits {
+            start: Duration::from_secs(77),
+            ..Limits::default()
+        };
+        let setup = machine_setup(
+            &loaded,
+            crate::drivers::Capabilities::default(),
+            Vec::new(),
+            &limits,
+        );
+        assert_eq!(setup.last_route, Some(crate::model::Route::ApiKey));
+        assert_eq!(setup.start_limit, Duration::from_secs(77));
+        let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
+        assert_eq!(machine.status().route, Some(crate::model::Route::ApiKey));
     }
 
     #[tokio::test]

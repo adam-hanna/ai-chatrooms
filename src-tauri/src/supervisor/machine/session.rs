@@ -61,9 +61,20 @@
 //!   `StartFresh`, and `RoomEvent(Restarted { StartFresh })`. While the
 //!   call of the failed step is still pending, Start fresh waits for its
 //!   result, as Retry does (`retry_pending`).
+//!
+//! M4 (`docs/design-m4.md`, sections 6.3 and 13.1): the hooks of the
+//! release of the API-key route and of `RouteChanged`. `mod.rs` calls
+//! [`on_release_key_route`] for `Input::ReleaseKeyRoute`, [`release_gate`]
+//! at the first line of `advance`, in the `SessionReady` arm (before the
+//! first turn) and in the `Claimed` arm (a batch of the open claim),
+//! [`on_session_ready`] in the `SessionReady` arm (with the route of the last
+//! session still in `Machine.route`), and [`on_effect_failed`] for a failed
+//! `DropHandoffNote`. Issue 1.3 fills them; until then they keep the M3
+//! behaviour: no release, no event.
 
 use super::{Effect, Machine, MachineSetup};
 use crate::drivers::{DriverError, DriverResult};
+use crate::model::Route;
 use crate::model::{
     AgentSettings, Effort, HoldReason, MemberErrorKind, MemberId, MemberState, PermissionPreset,
     RestartReason, RoomEventKind,
@@ -100,6 +111,11 @@ pub struct SessionPart {
     reload_due: bool,
     /// Start fresh came in `error` while a call was pending.
     fresh_pending: bool,
+    /// Test only, until issue 1.3 adds `release_owed`: the gate drops the
+    /// driver one time at the first moment with no call and no turn. The
+    /// tests of the glue use it to prove where `release_gate` runs.
+    #[cfg(test)]
+    pub(super) test_gate: bool,
 }
 
 impl std::fmt::Debug for SessionPart {
@@ -119,6 +135,8 @@ impl SessionPart {
             applying: None,
             reload_due: false,
             fresh_pending: false,
+            #[cfg(test)]
+            test_gate: false,
         }
     }
 }
@@ -304,6 +322,58 @@ impl Machine {
             self.kept_rate_hold = Some(hold);
         }
     }
+}
+
+/// M4 (section 6.3): `Input::ReleaseKeyRoute` of the provider of the member.
+/// Sets `release_owed` when a driver exists or a launch is in flight, unless
+/// the route of that driver is known and is `Subscription`.
+pub(super) fn on_release_key_route(machine: &mut Machine, out: &mut Vec<Effect>) {
+    let _ = &machine.session;
+    Machine::log(out, "ReleaseKeyRoute: the release is not built yet");
+}
+
+/// M4 (section 6.3): with `release_owed`, `DropDriver` at the first moment
+/// with no turn and no step, before each other effect of the step that
+/// starts work. `true` when it gave `DropDriver`: then the caller gives no
+/// other effect in this step.
+///
+/// The caller in `try_ready` sees a complete launch with no call, in each
+/// order of `SessionReady` and the result of `start` or `resume`. At
+/// `SessionReady` the launch call is still pending: the first turn starts
+/// only from `try_ready`. `release_gate` also runs at the first line of
+/// `advance`, before the checks of `Stopped` and of a pending call, so the
+/// hook must check both itself.
+pub(super) fn release_gate(machine: &mut Machine, out: &mut Vec<Effect>) -> bool {
+    #[cfg(test)]
+    if machine.session.test_gate
+        && machine.driver
+        && machine.call.is_none()
+        && machine.launch.is_none()
+        && machine.turn.is_none()
+        && machine.cli_turn.is_none()
+    {
+        machine.session.test_gate = false;
+        machine.drop_driver(out);
+        return true;
+    }
+    let _ = (&machine.session, out);
+    false
+}
+
+/// M4 (section 6.3): the `SessionReady` of a launch with the route `route`.
+/// `Machine.route` still holds the route of the last session (from
+/// `MachineSetup.last_route` at the start of the actor). Gives
+/// `RoomEvent(RouteChanged)` when the route changed (not for `None` to
+/// `Subscription`), and clears `release_owed` on `Subscription`.
+pub(super) fn on_session_ready(machine: &mut Machine, route: Route, out: &mut Vec<Effect>) {
+    let _ = (&machine.session, route, out);
+}
+
+/// M4 (section 13.1): a failed `DropHandoffNote`. The Start fresh waits for
+/// it, with the backoff of design 4.2.
+pub(super) fn on_effect_failed(machine: &mut Machine, effect: Effect, out: &mut Vec<Effect>) {
+    let _ = (&machine.session, effect);
+    Machine::log(out, "DropHandoffNote failed; it is not built yet");
 }
 
 #[cfg(test)]
@@ -952,6 +1022,74 @@ mod tests {
         assert_eq!(
             effects,
             vec![Effect::PromptFirstTurn(input(3), FirstTurnKind::StartFresh)]
+        );
+    }
+
+    // ---- M4 (`docs/design-m4.md`, section 6.3): the place of the gate ----
+
+    fn key_ready(session: &str) -> Input {
+        Input::Driver(DriverEvent::SessionReady {
+            session_id: SessionId::from(session),
+            route: Route::ApiKey,
+        })
+    }
+
+    fn gated(m: &mut Machine) {
+        m.session.test_gate = true;
+    }
+
+    /// P1-1 of the review of PR #338: each driver sends `SessionReady`
+    /// before `start` returns, so the launch is complete only at `Started`.
+    /// The gate must run there, before `PromptFirstTurn`.
+    #[test]
+    fn the_gate_runs_before_the_first_turn_when_session_ready_comes_first() {
+        let mut m = Machine::with_setup(MachineSetup::with_session(None), counter());
+        step(&mut m, Input::Begin);
+        gated(&mut m);
+        assert!(main(step(&mut m, key_ready("s1"))).is_empty());
+        let effects = main(step(&mut m, Input::Started(Ok(SessionId::from("s1")))));
+        assert!(effects.contains(&Effect::DropDriver), "{effects:?}");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::PromptFirstTurn(..))),
+            "{effects:?}"
+        );
+    }
+
+    /// The other order: the result of `start` first, then `SessionReady`.
+    #[test]
+    fn the_gate_runs_before_the_first_turn_when_the_start_result_comes_first() {
+        let mut m = Machine::with_setup(MachineSetup::with_session(None), counter());
+        step(&mut m, Input::Begin);
+        gated(&mut m);
+        assert!(main(step(&mut m, Input::Started(Ok(SessionId::from("s1"))))).is_empty());
+        let effects = main(step(&mut m, key_ready("s1")));
+        assert!(effects.contains(&Effect::DropDriver), "{effects:?}");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::PromptFirstTurn(..))),
+            "{effects:?}"
+        );
+    }
+
+    /// A resume: the gate runs before `idle` and the claim.
+    #[test]
+    fn the_gate_runs_before_the_claim_after_a_resume() {
+        let mut setup = MachineSetup::with_session(Some(SessionId::from("s0")));
+        setup.settings = settings();
+        let mut m = Machine::with_setup(setup, counter());
+        step(&mut m, Input::Begin);
+        gated(&mut m);
+        step(&mut m, key_ready("s0"));
+        let effects = main(step(&mut m, Input::Resumed(Ok(()))));
+        assert!(effects.contains(&Effect::DropDriver), "{effects:?}");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Claim(_))),
+            "{effects:?}"
         );
     }
 

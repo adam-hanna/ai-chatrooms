@@ -15,10 +15,14 @@ import type { ActivityKind } from "../bindings/ActivityKind";
 import type { AgentDefaults } from "../bindings/AgentDefaults";
 import type { AppInfo } from "../bindings/AppInfo";
 import type { ApprovalView } from "../bindings/ApprovalView";
+import type { DataInfo } from "../bindings/DataInfo";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
+import type { NotificationSettings } from "../bindings/NotificationSettings";
+import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RoomEventView } from "../bindings/RoomEventView";
+import type { RoomSettings } from "../bindings/RoomSettings";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
@@ -73,6 +77,30 @@ export type ReadName =
  */
 export type TranscriptCache = { memberId: string; turns: TranscriptTurn[]; fromStart: boolean };
 
+/**
+ * The values of the settings groups of M4 (docs/design-m4.md, sections 9 and
+ * 14.3), by the name of their read. The controller reads them when the
+ * settings page opens, not at the start: a group that the core does not
+ * build yet gives no error on the other screens.
+ */
+export type SettingsValues = {
+  providerSettings: ProviderSettings;
+  notificationSettings: NotificationSettings;
+  roomDefaults: RoomSettings;
+  dataInfo: DataInfo;
+};
+
+/** The name of one read of the M4 settings groups. */
+export type SettingsRead = keyof SettingsValues;
+
+/** The names of the M4 settings reads, in the order of the groups of the page. */
+export const SETTINGS_READS: readonly SettingsRead[] = [
+  "providerSettings",
+  "roomDefaults",
+  "notificationSettings",
+  "dataInfo",
+];
+
 export type UiState = {
   core:
     | { state: "starting" }
@@ -113,6 +141,22 @@ export type UiState = {
   agentDefaults: AgentDefaults | null;
   /** The transcript drawer of one member of the active room, or `null` when it is closed. */
   transcript: TranscriptCache | null;
+  // M4 (docs/design-m4.md, sections 9 and 14.3). Each one is `null` until
+  // its first read.
+  /** The API-key opt-in of each provider (`get_provider_settings`). */
+  providerSettings: ProviderSettings | null;
+  /** The notification toggles (`get_notification_settings`). */
+  notificationSettings: NotificationSettings | null;
+  /** The guardrail defaults for new rooms (`get_room_defaults`). */
+  roomDefaults: RoomSettings | null;
+  /** The paths and the size of the data (`get_data_info`). */
+  dataInfo: DataInfo | null;
+  /**
+   * The last error of each M4 settings read. A read that succeeds clears its
+   * error. Apart from `readErrors`, so that the reads of M1 to M3 keep their
+   * shape.
+   */
+  settingsErrors: Record<SettingsRead, CoreError | null>;
 };
 
 export type Action =
@@ -187,7 +231,17 @@ export type Action =
       turns: TranscriptTurn[];
       fromStart: boolean;
       older: boolean;
-    };
+    }
+  // M4 (docs/design-m4.md, section 14.3).
+  /** The result of an M4 settings read or save. It clears the error of that read. */
+  | { type: "settingsValue"; value: SettingsValue }
+  /** An M4 settings read starts (`error: null`) or failed. */
+  | { type: "settingsError"; read: SettingsRead; error: CoreError | null };
+
+/** One value of an M4 settings read, with its name. */
+export type SettingsValue = {
+  [Read in SettingsRead]: { read: Read; value: SettingsValues[Read] };
+}[SettingsRead];
 
 /** The live text of a member is cut to this count of characters. The newest text stays. */
 export const ACTIVITY_TEXT_LIMIT = 4000;
@@ -215,6 +269,16 @@ export const initialState: UiState = {
   approvals: [],
   agentDefaults: null,
   transcript: null,
+  providerSettings: null,
+  notificationSettings: null,
+  roomDefaults: null,
+  dataInfo: null,
+  settingsErrors: {
+    providerSettings: null,
+    notificationSettings: null,
+    roomDefaults: null,
+    dataInfo: null,
+  },
 };
 
 export function reduce(state: UiState, action: Action): UiState {
@@ -269,7 +333,21 @@ export function reduce(state: UiState, action: Action): UiState {
         : { ...withReadError(state, "transcript", null), transcript: null };
     case "transcript":
       return reduceTranscript(state, action);
+    case "settingsValue":
+      return {
+        ...withSettingsError(state, action.value.read, null),
+        [action.value.read]: action.value.value,
+      };
+    case "settingsError":
+      return withSettingsError(state, action.read, action.error);
   }
+}
+
+function withSettingsError(state: UiState, read: SettingsRead, error: CoreError | null): UiState {
+  if (state.settingsErrors[read] === error) {
+    return state;
+  }
+  return { ...state, settingsErrors: { ...state.settingsErrors, [read]: error } };
 }
 
 function withReadError(state: UiState, read: ReadName, error: CoreError | null): UiState {
@@ -576,7 +654,48 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
       return reduceRoomEvent(state, event.payload);
     case "approval://changed":
       return reduceApprovalChanged(state, event.payload);
+    case "room://deleted":
+      return reduceRoomDeleted(state, event.payload.roomId);
   }
+}
+
+/**
+ * `room://deleted` (docs/design-m4.md, sections 8.3 and 14.2): the room, its
+ * summary, its requests and, for the active room, its members, messages,
+ * events and the transcript drawer go. When the UI shows that room, it shows
+ * the next room, or the New room wizard when no room is left.
+ */
+function reduceRoomDeleted(state: UiState, roomId: string): UiState {
+  const known =
+    roomId in state.rooms ||
+    roomId in state.lastSeqs ||
+    state.activeRoomId === roomId ||
+    state.approvals.some((item) => item.roomId === roomId);
+  if (!known) {
+    return state;
+  }
+  const rooms = { ...state.rooms };
+  delete rooms[roomId];
+  const lastSeqs = { ...state.lastSeqs };
+  delete lastSeqs[roomId];
+  const approvals = state.approvals.filter((item) => item.roomId !== roomId);
+  if (state.activeRoomId !== roomId) {
+    return { ...state, rooms, lastSeqs, approvals };
+  }
+  const nextRoom = Object.keys(rooms)[0] ?? null;
+  let next = withReadError(state, "room", null);
+  next = withReadError(next, "messages", null);
+  next = withReadError(next, "transcript", null);
+  return {
+    ...next,
+    rooms,
+    lastSeqs,
+    approvals,
+    activeRoomId: nextRoom,
+    room: null,
+    transcript: null,
+    view: nextRoom === null && state.view === "room" ? "wizard" : state.view,
+  };
 }
 
 /** Sorts the requests the oldest first (`createdAt`, then `id`) and removes duplicates: a later item wins. */

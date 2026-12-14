@@ -1,9 +1,28 @@
 //! The settings page, group "Defaults for new agents" (`docs/design-m3.md`,
 //! section 12; PRD 11.8, #52): the `app_meta` key
 //! [`AGENT_DEFAULTS_KEY`](crate::model::AGENT_DEFAULTS_KEY), as JSON.
+//!
+//! M4 (`docs/design-m4.md`, section 4.3): the keys [`ROOM_DEFAULTS_KEY`],
+//! [`PROVIDER_SETTINGS_KEY`] and [`NOTIFICATION_SETTINGS_KEY`], as JSON. A
+//! missing key gives the `Default`. A value that does not parse gives the
+//! `Default` and a warning in the log, with the key and no value. (The M3
+//! key keeps its M3 rule: a bad value is `Corrupt`.)
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use super::{Store, StoreError, StoreResult, rows};
-use crate::model::{AGENT_DEFAULTS_KEY, AgentDefaults, clamp_compact_threshold};
+use crate::model::{
+    AGENT_DEFAULTS_KEY, AgentDefaults, NotificationSettings, ProviderSettings, RoomSettings,
+    clamp_compact_threshold,
+};
+
+/// M4: the `app_meta` key of the defaults for new rooms (`RoomSettings`).
+pub const ROOM_DEFAULTS_KEY: &str = "settings.room_defaults";
+/// M4: the `app_meta` key of the provider settings (decision 1).
+pub const PROVIDER_SETTINGS_KEY: &str = "settings.providers";
+/// M4: the `app_meta` key of the notification settings (decision 6).
+pub const NOTIFICATION_SETTINGS_KEY: &str = "settings.notifications";
 
 /// The JSON name of `AgentDefaults::compact_threshold`.
 const THRESHOLD_FIELD: &str = "compactThreshold";
@@ -55,6 +74,105 @@ impl Store {
         )
         .bind(AGENT_DEFAULTS_KEY)
         .bind(rows::to_json(defaults, AGENT_DEFAULTS_KEY)?)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    // ---- M4 (`docs/design-m4.md`, section 4.3) ----
+
+    /// The defaults for new rooms. The wizard reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`] when the read fails. A bad value gives the
+    /// default.
+    pub async fn room_defaults(&self) -> StoreResult<RoomSettings> {
+        self.lenient_setting(ROOM_DEFAULTS_KEY).await
+    }
+
+    /// Writes the defaults for new rooms. The caller checks the ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn set_room_defaults(&self, settings: &RoomSettings) -> StoreResult<()> {
+        self.write_setting(ROOM_DEFAULTS_KEY, settings).await
+    }
+
+    /// The provider settings (decision 1). `cli_env` reads them at each
+    /// `ready` and `refresh`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`] when the read fails. A bad value gives the
+    /// default: no provider uses an API key.
+    pub async fn provider_settings(&self) -> StoreResult<ProviderSettings> {
+        self.lenient_setting(PROVIDER_SETTINGS_KEY).await
+    }
+
+    /// Writes the provider settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn set_provider_settings(&self, settings: &ProviderSettings) -> StoreResult<()> {
+        self.write_setting(PROVIDER_SETTINGS_KEY, settings).await
+    }
+
+    /// The notification settings (decision 6). `notify` reads them at each
+    /// notice.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`] when the read fails. A bad value gives the
+    /// default.
+    pub async fn notification_settings(&self) -> StoreResult<NotificationSettings> {
+        self.lenient_setting(NOTIFICATION_SETTINGS_KEY).await
+    }
+
+    /// Writes the notification settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn set_notification_settings(
+        &self,
+        settings: &NotificationSettings,
+    ) -> StoreResult<()> {
+        self.write_setting(NOTIFICATION_SETTINGS_KEY, settings)
+            .await
+    }
+
+    /// The value of an M4 key: the `Default` for a missing key, and for a
+    /// value that does not parse (with a warning that names only the key).
+    async fn lenient_setting<T: DeserializeOwned + Default>(&self, key: &str) -> StoreResult<T> {
+        let Some(text) = self.setting(key).await? else {
+            return Ok(T::default());
+        };
+        match serde_json::from_str(&text) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                // The error names a line and a column; it holds no value.
+                tracing::warn!(
+                    key,
+                    line = error.line(),
+                    column = error.column(),
+                    "a setting does not parse; the default applies"
+                );
+                Ok(T::default())
+            }
+        }
+    }
+
+    /// Writes one `app_meta` key as JSON. A second write replaces the first.
+    async fn write_setting<T: Serialize>(&self, key: &str, value: &T) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO app_meta (key, value) VALUES (?, ?) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(rows::to_json(value, key)?)
         .execute(&self.writer)
         .await?;
         Ok(())
@@ -143,5 +261,123 @@ mod tests {
             store.agent_defaults().await,
             Err(StoreError::Corrupt(_))
         ));
+    }
+
+    async fn write_key(store: &Store, key: &str, value: &str) {
+        sqlx::query("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)")
+            .bind(key)
+            .bind(value)
+            .execute(&store.writer)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_m4_keys_give_the_default_then_the_written_value() {
+        let (_dir, store, _writer) = open().await;
+        assert_eq!(
+            store.room_defaults().await.unwrap(),
+            RoomSettings::default()
+        );
+        assert_eq!(
+            store.provider_settings().await.unwrap(),
+            ProviderSettings::default()
+        );
+        assert_eq!(
+            store.notification_settings().await.unwrap(),
+            NotificationSettings::default()
+        );
+
+        let room = RoomSettings {
+            depth_cap: 5,
+            turn_budget: Some(40),
+            ..RoomSettings::default()
+        };
+        store.set_room_defaults(&room).await.unwrap();
+        assert_eq!(store.room_defaults().await.unwrap(), room);
+
+        let mut providers = ProviderSettings::default();
+        providers
+            .api_key_fallback
+            .insert(crate::model::ProviderId::from("p"), true);
+        store.set_provider_settings(&providers).await.unwrap();
+        assert_eq!(store.provider_settings().await.unwrap(), providers);
+
+        let notifications = NotificationSettings {
+            approval: false,
+            quiet: true,
+            ..NotificationSettings::default()
+        };
+        store
+            .set_notification_settings(&notifications)
+            .await
+            .unwrap();
+        assert_eq!(store.notification_settings().await.unwrap(), notifications);
+
+        // A second write replaces the first, and the keys do not mix.
+        let again = NotificationSettings {
+            api_key_route: false,
+            ..notifications
+        };
+        store.set_notification_settings(&again).await.unwrap();
+        assert_eq!(store.notification_settings().await.unwrap(), again);
+        assert_eq!(store.room_defaults().await.unwrap(), room);
+        assert_eq!(store.provider_settings().await.unwrap(), providers);
+        assert_eq!(
+            store.agent_defaults().await.unwrap(),
+            AgentDefaults::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_m4_key_that_does_not_parse_gives_the_default() {
+        let (_dir, store, _writer) = open().await;
+        for key in [
+            ROOM_DEFAULTS_KEY,
+            PROVIDER_SETTINGS_KEY,
+            NOTIFICATION_SETTINGS_KEY,
+        ] {
+            write_key(&store, key, "not json").await;
+        }
+        assert_eq!(
+            store.room_defaults().await.unwrap(),
+            RoomSettings::default()
+        );
+        assert_eq!(
+            store.provider_settings().await.unwrap(),
+            ProviderSettings::default()
+        );
+        assert_eq!(
+            store.notification_settings().await.unwrap(),
+            NotificationSettings::default()
+        );
+        // A value of the wrong type also gives the default.
+        write_key(&store, ROOM_DEFAULTS_KEY, r#"{"depthCap":"deep"}"#).await;
+        assert_eq!(
+            store.room_defaults().await.unwrap(),
+            RoomSettings::default()
+        );
+        // A missing field gives its default (`serde(default)` on each type).
+        write_key(&store, NOTIFICATION_SETTINGS_KEY, r#"{"quiet":true}"#).await;
+        assert_eq!(
+            store.notification_settings().await.unwrap(),
+            NotificationSettings {
+                quiet: true,
+                ..NotificationSettings::default()
+            }
+        );
+        write_key(&store, ROOM_DEFAULTS_KEY, r#"{"depthCap":7}"#).await;
+        assert_eq!(
+            store.room_defaults().await.unwrap(),
+            RoomSettings {
+                depth_cap: 7,
+                ..RoomSettings::default()
+            }
+        );
+        write_key(&store, PROVIDER_SETTINGS_KEY, "{}").await;
+        assert_eq!(
+            store.provider_settings().await.unwrap(),
+            ProviderSettings::default()
+        );
     }
 }

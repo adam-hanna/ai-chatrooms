@@ -184,6 +184,8 @@ impl From<SupervisorError> for CommandError {
     fn from(error: SupervisorError) -> Self {
         let kind = match error {
             SupervisorError::Stopped | SupervisorError::Provider(_) => ErrorKind::Unavailable,
+            // M4 (`docs/design-m4.md`, section 6.3): `release_key_route`.
+            SupervisorError::Timeout(_) => ErrorKind::Unavailable,
             SupervisorError::UnknownMember(_) => ErrorKind::NotFound,
             SupervisorError::NotImplemented => ErrorKind::Internal,
             // `docs/design-m3.md`, section 6.1.

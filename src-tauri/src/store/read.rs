@@ -725,6 +725,67 @@ impl Store {
     }
 }
 
+/// The timeline part of an export (`docs/design-m4.md`, sections 4.2 and
+/// 8.1), as one read transaction saw it. The export writes only the fields
+/// of section 8.1: never a token hash, a session ID or `status_json`.
+/// Issue 4.1 can change the fields with section 8.1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomExport {
+    pub room: Room,
+    /// Also the removed members, in join order.
+    pub members: Vec<Member>,
+    /// In `seq` order.
+    pub messages: Vec<Message>,
+    /// In `seq` order.
+    pub decisions: Vec<RoutingDecision>,
+    /// In `id` order.
+    pub events: Vec<RoomEvent>,
+}
+
+/// One turn of a transcript of an export (section 8.1): the turn row (the
+/// member, the trigger, the state, the stored input with no marker, the
+/// token counts, the times) and its turn events in `idx` order. Issue 4.1
+/// can change the fields with section 8.1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnExport {
+    pub turn: TurnRow,
+    pub events: Vec<TurnEventRow>,
+}
+
+/// The M4 reads (`docs/design-m4.md`, section 4.2). Issue 4.1 builds them;
+/// until then each one returns [`StoreError::NotImplemented`].
+impl Store {
+    /// The timeline part (section 8.1) in one read transaction: room,
+    /// members (no token hash), messages, routing decisions, room events.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn room_export(&self, room: &RoomId) -> StoreResult<RoomExport> {
+        let _ = room;
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The transcripts (decision 5), one page at a time, so that a large
+    /// room never sits in memory as a whole. Order: member join order, then
+    /// turn start time, then turn ID. `after`: the last turn of the page
+    /// before. Each page is its own read: a turn that ends during the export
+    /// can be in the file as `running`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn room_transcript_page(
+        &self,
+        room: &RoomId,
+        after: Option<&TurnId>,
+        limit: u32,
+    ) -> StoreResult<Vec<TurnExport>> {
+        let _ = (room, after, limit);
+        Err(StoreError::NotImplemented)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::hub::testing::{agent, draft, human, open, room, send};

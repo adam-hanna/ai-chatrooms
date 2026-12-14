@@ -16,6 +16,10 @@
 //!   `members.catch_up` (design-m2 7.4). The Start fresh first turn has the
 //!   last [`START_FRESH_MESSAGES`] messages of the room. The stored copy has
 //!   no marker. Each text goes to a log only at debug level.
+//!
+//! M4 (`docs/design-m4.md`, section 13.1): [`drop_handoff_note`]
+//! (`Effect::DropHandoffNote`, #311). Issue 1.3 fills it; until then it does
+//! nothing.
 
 use super::{Actor, CallEnd};
 use crate::drivers::DriverError;
@@ -35,6 +39,15 @@ pub const START_FRESH_MESSAGES: u32 = 20;
 /// The session state of the actor.
 #[derive(Debug, Default)]
 pub(super) struct SessionHooks {}
+
+/// M4, #311 (`docs/design-m4.md`, section 13.1): `Effect::DropHandoffNote`.
+/// `SupervisorStore::drop_handoff_note` of the member. A failure gives
+/// `EffectFailed(DropHandoffNote)` with the backoff of design 4.2. Issue 1.3
+/// fills it; until then it does nothing.
+pub(super) async fn drop_handoff_note(actor: &mut Actor) {
+    let _ = &actor.session_hooks;
+    tracing::debug!(member = %actor.id(), "DropHandoffNote is not built yet");
+}
 
 /// `Effect::Apply`: `set_model` and `set_permission_preset` as a pending
 /// call, with the parts that changed. The result is `Input::Applied`.

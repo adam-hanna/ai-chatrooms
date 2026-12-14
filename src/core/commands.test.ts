@@ -14,17 +14,25 @@ import {
   answerClose,
   appInfo,
   COMMANDS,
+  chooseCliPath,
+  clearCliPath,
   compactMember,
   continueMessage,
   createRoom,
   decideMessage,
+  deleteRoom,
   deleteTemplate,
   deleteWorktree,
   describeSession,
   editMember,
+  exportRoom,
   getAgentDefaults,
+  getDataInfo,
   getMemberSettings,
+  getNotificationSettings,
+  getProviderSettings,
   getRoom,
+  getRoomDefaults,
   getTemplate,
   inspectRepo,
   listApprovalRules,
@@ -42,10 +50,15 @@ import {
   removeMember,
   restartMember,
   retryMember,
+  revealDataDir,
   revokeApprovalRule,
   roomTemplate,
   saveTemplate,
+  sendTestNotification,
   setAgentDefaults,
+  setNotificationSettings,
+  setProviderSettings,
+  setRoomDefaults,
   setRoomState,
   startFresh,
   stopTurn,
@@ -198,6 +211,28 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await readTranscript("m1", "t1", 20);
   await getAgentDefaults();
   await setAgentDefaults(defaults);
+  // M4 (docs/design-m4.md, section 14.1).
+  const providerSettings = { apiKeyFallback: { p: true } };
+  const notifications = {
+    approval: true,
+    agentError: false,
+    guardrail: true,
+    quiet: false,
+    apiKeyRoute: true,
+  };
+  await chooseCliPath("p");
+  await clearCliPath("p");
+  await getProviderSettings();
+  await setProviderSettings(providerSettings);
+  await getRoomDefaults();
+  await setRoomDefaults(DEFAULT_ROOM_SETTINGS);
+  await getNotificationSettings();
+  await setNotificationSettings(notifications);
+  await sendTestNotification();
+  await getDataInfo();
+  await revealDataDir("logs");
+  await exportRoom("r1", "markdown");
+  await deleteRoom("r1");
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -240,6 +275,19 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "read_transcript", args: { memberId: "m1", beforeTurnId: "t1", limit: 20 } },
     { cmd: "get_agent_defaults", args: {} },
     { cmd: "set_agent_defaults", args: { defaults } },
+    { cmd: "choose_cli_path", args: { provider: "p" } },
+    { cmd: "clear_cli_path", args: { provider: "p" } },
+    { cmd: "get_provider_settings", args: {} },
+    { cmd: "set_provider_settings", args: { settings: providerSettings } },
+    { cmd: "get_room_defaults", args: {} },
+    { cmd: "set_room_defaults", args: { settings: DEFAULT_ROOM_SETTINGS } },
+    { cmd: "get_notification_settings", args: {} },
+    { cmd: "set_notification_settings", args: { settings: notifications } },
+    { cmd: "send_test_notification", args: {} },
+    { cmd: "get_data_info", args: {} },
+    { cmd: "reveal_data_dir", args: { which: "logs" } },
+    { cmd: "export_room", args: { roomId: "r1", format: "markdown" } },
+    { cmd: "delete_room", args: { roomId: "r1" } },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

@@ -114,6 +114,25 @@
 //!   `Prompt`: their results are `CompactDone` and `Applied`. `Interrupt` is
 //!   not a pending call: the actor sends it next to the pending call
 //!   (section 10.2).
+//!
+//! M4 (`docs/design-m4.md`, sections 6.3, 7.6 and 13.1):
+//!
+//! - **Hook files.** `steer.rs` holds the steer rows ([`steer::SteerPart`]),
+//!   and `session.rs` the release of the API-key route and `RouteChanged`.
+//!   This file calls each hook of the table "The hook points" of section 7.6:
+//!   `steer::on_input` (the inputs `Urgent`, `UrgentClaimed`, `Steered`, the
+//!   failures of `ClaimUrgent` and `Steer`, and `InputsCancelled`),
+//!   `steer::on_turn_completed`, `steer::on_turn_started`, `steer::on_timer`,
+//!   `steer::after_step` (after `advance`), `steer::on_turn_aborted` (the
+//!   steered inputs that end with an aborted turn), `session::release_gate`
+//!   (the first line of `advance`, `try_ready` when a launch is complete,
+//!   the `Claimed` arm), `session::on_release_key_route`, `session::on_session_ready` and
+//!   `session::on_effect_failed` (`DropHandoffNote`). No M4 issue after wave
+//!   0 edits this file, except the parts that `docs/design-m4-issues.md`
+//!   names.
+//! - **The route of the last session.** [`MachineSetup::last_route`] (the
+//!   `route` of the stored member status) is the first value of the route
+//!   of the machine, so that a restart of the actor gives no `RouteChanged`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -140,6 +159,7 @@ pub mod control;
 pub mod session;
 #[cfg(test)]
 mod start_tests;
+pub mod steer;
 
 /// The most text that the machine joins for a handoff note
 /// (`docs/design-m3.md`, section 8.6). More text is cut.
@@ -294,7 +314,7 @@ impl Turn {
 /// What the actor reads at its start for a new machine
 /// (`docs/design-m3.md`, section 6.5). No `Debug`: the settings hold the
 /// prompt.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MachineSetup {
     /// `SupervisorStore::start_facts`.
     pub facts: StartFacts,
@@ -305,6 +325,27 @@ pub struct MachineSetup {
     pub capabilities: Capabilities,
     /// The "Always allow" rules of the member (section 7.2).
     pub rules: Vec<ApprovalRule>,
+    /// M4: the route of the last session of the member, from the stored
+    /// member status (`MemberStatus.route`; `docs/design-m4.md`, section
+    /// 6.3). `None` for a new member.
+    pub last_route: Option<Route>,
+    /// M4: `Limits::start` of the supervisor, the time limit of "steer held"
+    /// (`docs/design-m4.md`, section 7.6, rows 15, 21 and 22). The machine
+    /// has no clock: it gives `WakeAt { at: None, after: start_limit }`.
+    pub start_limit: Duration,
+}
+
+impl Default for MachineSetup {
+    fn default() -> Self {
+        Self {
+            facts: StartFacts::default(),
+            settings: AgentSettings::default(),
+            capabilities: Capabilities::default(),
+            rules: Vec::new(),
+            last_route: None,
+            start_limit: crate::supervisor::actor::Limits::default().start,
+        }
+    }
 }
 
 impl MachineSetup {
@@ -418,6 +459,8 @@ pub struct Machine {
     context: context::ContextPart,
     session: session::SessionPart,
     control: control::ControlPart,
+    /// M4: the part of `steer.rs` (`docs/design-m4.md`, section 7.6).
+    steer: steer::SteerPart,
 }
 
 impl fmt::Debug for Machine {
@@ -472,6 +515,7 @@ impl fmt::Debug for Machine {
             .field("context", &self.context)
             .field("session", &self.session)
             .field("control", &self.control)
+            .field("steer", &self.steer)
             .finish_non_exhaustive()
     }
 }
@@ -492,10 +536,12 @@ impl Machine {
         let context = context::ContextPart::new(&setup);
         let session = session::SessionPart::new(&setup);
         let control = control::ControlPart::new(&setup);
+        let steer = steer::SteerPart::new(&setup);
         let MachineSetup {
             facts,
             settings,
             capabilities,
+            last_route,
             ..
         } = setup;
         let StartFacts {
@@ -532,7 +578,8 @@ impl Machine {
             open_session,
             next_input_id,
             error: None,
-            route: None,
+            // M4 (`docs/design-m4.md`, section 6.3).
+            route: last_route,
             begun: false,
             driver: false,
             call: None,
@@ -565,6 +612,7 @@ impl Machine {
             context,
             session,
             control,
+            steer,
         }
     }
 
@@ -668,6 +716,17 @@ pub enum Input {
     Applied(DriverResult<()>),
     /// The result of `EndSessionWithNote` (section 8.6).
     HandoffEnded(Result<(), StoreError>),
+    // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
+    /// `MemberCommand::Urgent`.
+    Urgent,
+    /// The answer of the hub to `ClaimUrgent`. `None`: nothing to claim, or
+    /// held.
+    UrgentClaimed(InputId, Option<TurnBatch>),
+    /// The result of `steer`.
+    Steered(InputId, DriverResult<()>),
+    /// `MemberCommand::ReleaseKeyRoute` of the provider of the member: the
+    /// actor checked the provider first. The actor answers after the step.
+    ReleaseKeyRoute,
 }
 
 /// One row of the transcript of a turn: a driver event and the turn that it
@@ -824,6 +883,24 @@ pub enum Effect {
     /// The answer to the command of this step (`Answer`, `Context`,
     /// `StopTurn`, `StartFresh`).
     Reply(Result<(), SupervisorError>),
+    // M4 (`docs/design-m4.md`, sections 7.6 and 13.1).
+    /// `HubHandle::claim_urgent` with this input. The answer is
+    /// [`Input::UrgentClaimed`].
+    ClaimUrgent(InputId),
+    /// `steer` of the driver with the batch of the urgent claim: the actor
+    /// renders it with a new marker (`render_steer_input`), keeps the stored
+    /// copy with no marker, and calls `steer` next to the pending call. The
+    /// result is [`Input::Steered`].
+    Steer(InputId, TurnBatch),
+    /// The `steered` row of the transcript (section 7.7): the stored text of
+    /// the steered input `input`, in the turn `turn`.
+    SteerTranscript {
+        turn: TurnId,
+        input: InputId,
+    },
+    /// #311 (section 13.1): clear the handoff note that waits for the next
+    /// start of the member.
+    DropHandoffNote,
 }
 
 /// An ID or a name from a driver or the hub, for `Debug` and `Log` texts. It
@@ -1277,6 +1354,21 @@ impl fmt::Debug for Effect {
                 .debug_tuple("Reply")
                 .field(&result.as_ref().err())
                 .finish(),
+            Effect::ClaimUrgent(input) => f
+                .debug_tuple("ClaimUrgent")
+                .field(&SafeId(input.as_str()))
+                .finish(),
+            Effect::Steer(input, batch) => f
+                .debug_tuple("Steer")
+                .field(&SafeId(input.as_str()))
+                .field(&RedactedBatch(batch))
+                .finish(),
+            Effect::SteerTranscript { turn, input } => f
+                .debug_struct("SteerTranscript")
+                .field("turn", &SafeId(turn.as_str()))
+                .field("input", &SafeId(input.as_str()))
+                .finish(),
+            Effect::DropHandoffNote => f.write_str("DropHandoffNote"),
         }
     }
 }
@@ -1358,6 +1450,18 @@ impl fmt::Debug for Input {
                 .field(&RedactedResult(result.as_ref().map(|()| None)))
                 .finish(),
             Input::HandoffEnded(result) => f.debug_tuple("HandoffEnded").field(result).finish(),
+            Input::Urgent => f.write_str("Urgent"),
+            Input::UrgentClaimed(input, batch) => f
+                .debug_tuple("UrgentClaimed")
+                .field(&SafeId(input.as_str()))
+                .field(&batch.as_ref().map(RedactedBatch))
+                .finish(),
+            Input::Steered(input, result) => f
+                .debug_tuple("Steered")
+                .field(&SafeId(input.as_str()))
+                .field(&RedactedResult(result.as_ref().map(|()| None)))
+                .finish(),
+            Input::ReleaseKeyRoute => f.write_str("ReleaseKeyRoute"),
         }
     }
 }
@@ -1371,6 +1475,9 @@ pub fn step(machine: &mut Machine, input: Input) -> Vec<Effect> {
     // turn in this step.
     machine.rate_hold_due = None;
     machine.advance(&mut out);
+    // M4 (`docs/design-m4.md`, section 7.6): the claim of a waiting urgent
+    // message, when the member can steer again.
+    steer::after_step(machine, &mut out);
     out
 }
 
@@ -1454,6 +1561,10 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::PermissionLog { .. } => "PermissionLog",
         Effect::Apply { .. } => "Apply",
         Effect::Reply(_) => "Reply",
+        Effect::ClaimUrgent(_) => "ClaimUrgent",
+        Effect::Steer(..) => "Steer",
+        Effect::SteerTranscript { .. } => "SteerTranscript",
+        Effect::DropHandoffNote => "DropHandoffNote",
     }
 }
 
@@ -1528,7 +1639,26 @@ impl Machine {
             Input::Started(result) => self.on_started(result, out),
             Input::Resumed(result) => self.on_resumed(result, out),
             Input::Prompted(input, result) => self.on_prompted(input, result, out),
-            Input::Claimed(input, batch) => self.on_claimed(input, batch, out),
+            Input::Claimed(input, batch) => {
+                // M4 (`docs/design-m4.md`, section 6.3): a batch of the open
+                // claim that comes after the release flag goes back with no
+                // attempt, when the gate drops the driver.
+                let returned = self.claim.as_ref() == Some(&input)
+                    && batch.as_ref().is_some_and(|batch| !batch.items.is_empty())
+                    && session::release_gate(self, out);
+                if returned {
+                    self.claim = None;
+                    out.push(Effect::FinishInputs {
+                        inputs: vec![input],
+                        turn: None,
+                        outcome: InputOutcome::Retry {
+                            count_attempt: false,
+                        },
+                    });
+                } else {
+                    self.on_claimed(input, batch, out);
+                }
+            }
             Input::EffectFailed(effect) => self.on_effect_failed(effect, out),
             Input::Driver(event) => self.on_event(event, out),
             Input::ClaimHeld(input, hold) => self.on_claim_held(input, hold, out),
@@ -1571,6 +1701,11 @@ impl Machine {
                 None => {}
             },
             Input::HandoffEnded(result) => self.on_handoff_ended(result, out),
+            // M4: the hook files (`docs/design-m4.md`, section 7.6).
+            input @ (Input::Urgent | Input::UrgentClaimed(..) | Input::Steered(..)) => {
+                steer::on_input(self, input, out);
+            }
+            Input::ReleaseKeyRoute => session::on_release_key_route(self, out),
         }
     }
 
@@ -1601,6 +1736,11 @@ impl Machine {
     /// The work that is due after each input: a claim in `idle` or `held`,
     /// the drop of the driver in `error`, a `Retry` that waited for a call.
     fn advance(&mut self, out: &mut Vec<Effect>) {
+        // M4 (`docs/design-m4.md`, section 6.3): the release of the API-key
+        // route goes first. When it drops the driver, no other effect.
+        if session::release_gate(self, out) {
+            return;
+        }
         if self.state == MemberState::Stopped || self.call.is_some() {
             return;
         }
@@ -1810,8 +1950,12 @@ impl Machine {
             return;
         };
         launch.ready = Some(route);
+        let resume = launch.resume;
+        // M4 (`docs/design-m4.md`, section 6.3): `RouteChanged`, with the
+        // route of the last session still in `self.route`.
+        session::on_session_ready(self, route, out);
         self.route = Some(route);
-        if launch.resume && self.open_session.as_ref().or(self.adopt.as_ref()) != Some(session) {
+        if resume && self.open_session.as_ref().or(self.adopt.as_ref()) != Some(session) {
             Self::log(
                 out,
                 format!(
@@ -1833,6 +1977,11 @@ impl Machine {
             return;
         };
         self.launch = None;
+        // M4 (`docs/design-m4.md`, section 6.3): the launch is complete in
+        // each order of `SessionReady` and the result of the call (each
+        // driver sends `SessionReady` before `start` or `resume` returns).
+        // With `release_owed`, the gate drops the driver here, before the
+        // first turn and before `idle`. The rows of the session come first.
         match result {
             // A resumed session needs no first turn (design 10, item 9). Its
             // row is open. M3 (`docs/design-m3.md`, sections 6.5 and 9.3): a
@@ -1849,6 +1998,9 @@ impl Machine {
                         origin: SessionOrigin::Adopted,
                     });
                 }
+                if session::release_gate(self, out) {
+                    return;
+                }
                 match self.resume_kind {
                     Some(kind) => self.prompt_first_turn(kind, out),
                     None => self.become_idle(out),
@@ -1856,6 +2008,9 @@ impl Machine {
             }
             Some(session) => {
                 self.new_session = Some((session, route));
+                if session::release_gate(self, out) {
+                    return;
+                }
                 let kind = self.start_kind;
                 self.prompt_first_turn(kind, out);
             }
@@ -2157,6 +2312,11 @@ impl Machine {
     }
 
     fn on_timer(&mut self, out: &mut Vec<Effect>) {
+        // M4 (`docs/design-m4.md`, section 7.6, rows 21 and 22): the time
+        // limit of a held steer.
+        if steer::on_timer(self, out) {
+            return;
+        }
         if self.state == MemberState::Held {
             self.want_claim = true;
         } else if self.kept_rate_hold.take().is_some() {
@@ -2479,6 +2639,11 @@ impl Machine {
     }
 
     fn on_turn_started(&mut self, turn_id: TurnId, out: &mut Vec<Effect>) {
+        // M4 (`docs/design-m4.md`, section 7.6, row 16): the turn of a held
+        // steer.
+        if steer::on_turn_started(self, &turn_id, out) {
+            return;
+        }
         if self.turn.is_none()
             && self.cli_turn.is_none()
             && matches!(self.state, MemberState::Idle | MemberState::Held)
@@ -2740,7 +2905,7 @@ impl Machine {
                 ),
             );
             let finish = Self::stopped_finish(stopped, stop);
-            self.finish_turn_inputs(turn, turn_id, finish, out);
+            self.finish_turn_inputs(turn, turn_id, finish, Vec::new(), out);
         } else if !inputs.is_empty() {
             Self::log(
                 out,
@@ -2764,13 +2929,20 @@ impl Machine {
     /// when it did not fail. A rate-limited turn that failed returns its
     /// input with no attempt (`docs/design-m2.md`, section 6.2), and the
     /// member goes to `held` at the end of the step.
+    ///
+    /// M4 (`docs/design-m4.md`, section 7.4): `steered` are the steered
+    /// inputs that ended in this turn. They go into the same `FinishInputs`,
+    /// so that the hub counts one turn.
     fn finish_turn_inputs(
         &mut self,
         turn: Turn,
         turn_id: TurnId,
         stop: StopReason,
+        steered: Vec<InputId>,
         out: &mut Vec<Effect>,
     ) {
+        let mut inputs = vec![turn.input.clone()];
+        inputs.extend(steered);
         if stop == StopReason::Failed
             && let Some(resets_at) = turn.rate_limited
         {
@@ -2778,7 +2950,7 @@ impl Machine {
             self.keep_lost_output(&turn, stop);
             self.rate_hold_due = Some(resets_at);
             out.push(Effect::FinishInputs {
-                inputs: vec![turn.input],
+                inputs,
                 turn: Some(turn_id),
                 outcome: InputOutcome::Retry {
                     count_attempt: false,
@@ -2798,7 +2970,7 @@ impl Machine {
             },
         };
         out.push(Effect::FinishInputs {
-            inputs: vec![turn.input],
+            inputs,
             turn: Some(turn_id),
             outcome,
         });
@@ -2865,6 +3037,9 @@ impl Machine {
             );
             return;
         };
+        // M4 (`docs/design-m4.md`, section 7.6, rows 14, 15 and 15a): the
+        // steered inputs of the turn, before the M1 effects.
+        let steer_end = steer::on_turn_completed(self, &turn_id, stop, inputs, out);
         // `docs/design-m3.md`, section 7.3: the requests of the turn end
         // first. Section 10.2: a turn after Stop turn finishes its inputs as
         // `Interrupted`.
@@ -2928,7 +3103,7 @@ impl Machine {
             // Progress: a turn with deliveries that the session handled. Only
             // such a turn gives the automatic restarts back.
             let finish = Self::stopped_finish(stopped, stop);
-            self.finish_turn_inputs(turn, turn_id, finish, out);
+            self.finish_turn_inputs(turn, turn_id, finish, steer_end.finish, out);
             // M3 (section 8.2): the threshold and the keep text.
             self.on_input_turn_end(finish, out);
         } else {
@@ -2953,8 +3128,24 @@ impl Machine {
                     count_attempt: true,
                 },
             });
+            // M4 (P3-4 of the review of PR #338): the steered inputs that the
+            // turn listed reached the agent. They are `done`, not sent
+            // again. No turn ID, so the hub counts this turn one time.
+            if !steer_end.finish.is_empty() {
+                out.push(Effect::FinishInputs {
+                    inputs: steer_end.finish,
+                    turn: None,
+                    outcome: InputOutcome::Done,
+                });
+            }
         }
-        if self.cli_turn.is_none() {
+        if steer_end.held {
+            // M4 (section 7.6, row 15): the CLI runs the held steer as its
+            // next turn. The member stays `running` and does not claim.
+            if changed {
+                self.set_status(out);
+            }
+        } else if self.cli_turn.is_none() {
             self.after_turn(out);
         } else {
             if changed {
@@ -3036,10 +3227,16 @@ impl Machine {
             // depends on it, and the hub can refuse it for good (a closed
             // room): it is not sent again.
             Effect::RoomEvent(_) => Self::log(out, "RoomEvent failed; the event is lost"),
+            // M4 (`docs/design-m4.md`, sections 7.6 and 13.1): the hooks.
+            Effect::ClaimUrgent(_) | Effect::Steer(..) => {
+                steer::on_input(self, Input::EffectFailed(effect), out);
+            }
+            Effect::DropHandoffNote => session::on_effect_failed(self, effect, out),
             Effect::BeginTurn { .. }
             | Effect::EndTurn { .. }
             | Effect::MarkCliTurn(_)
             | Effect::Transcript(_)
+            | Effect::SteerTranscript { .. }
             | Effect::MemberWarning(_) => {
                 // A record of the transcript. No member state and no delivery
                 // depends on it. The startup closes a turn row that stays open.
@@ -3151,11 +3348,9 @@ impl Machine {
                 self.on_permission(event, out);
             }
             DriverEvent::Compacted { .. } => self.on_compacted(event, out),
-            // M4: no driver sends it until the steer of waves 2 and 3
-            // (`docs/design-m4.md`, section 7.6). Issue 3.1 returns the
-            // inputs to `pending` with no attempt.
+            // M4 (`docs/design-m4.md`, section 7.6, row 17).
             DriverEvent::InputsCancelled { .. } => {
-                Self::log(out, "InputsCancelled is ignored until the steer is built");
+                steer::on_input(self, Input::Driver(event), out);
             }
         }
     }
@@ -3229,8 +3424,13 @@ impl Machine {
     /// Ends the open turn: `EndTurn` when it began, and the retry of its input.
     /// A turn that the CLI started by itself gets only its `EndTurn`: it has
     /// no input (issue #195).
+    ///
+    /// M4 (`docs/design-m4.md`, section 7.6, row 13): the steered inputs
+    /// that end with the turn (`steer::on_turn_aborted`) join the finish of
+    /// its input, so that the exit rules decide their attempt.
     fn abort_turn(&mut self, stop: StopReason, count_attempt: bool, out: &mut Vec<Effect>) {
         self.close_approvals(out);
+        let steered = steer::on_turn_aborted(self, out);
         if let Some(id) = self.cli_turn.take() {
             out.push(Effect::EndTurn {
                 turn: id.clone(),
@@ -3239,6 +3439,13 @@ impl Machine {
             self.last_turn = Some(id);
         }
         let Some(turn) = self.turn.take() else {
+            if !steered.is_empty() {
+                out.push(Effect::FinishInputs {
+                    inputs: steered,
+                    turn: None,
+                    outcome: InputOutcome::Retry { count_attempt },
+                });
+            }
             return;
         };
         self.keep_lost_output(&turn, stop);
@@ -3253,11 +3460,16 @@ impl Machine {
         }
         // The handoff request turn carries no delivery. Its hook records
         // that the step ended (section 8.6, step 4).
+        let mut inputs = Vec::new();
         if turn.handoff {
             self.on_handoff_turn_aborted(stop, out);
         } else if !turn.first {
+            inputs.push(turn.input);
+        }
+        inputs.extend(steered);
+        if !inputs.is_empty() {
             out.push(Effect::FinishInputs {
-                inputs: vec![turn.input],
+                inputs,
                 turn: turn.id,
                 outcome: InputOutcome::Retry { count_attempt },
             });
@@ -3456,6 +3668,9 @@ impl Machine {
     /// returns the open input and the open claim with no attempt counted.
     fn end_open_work(&mut self, out: &mut Vec<Effect>) {
         self.close_approvals(out);
+        // M4 (`docs/design-m4.md`, section 7.6, row 19): the steered inputs
+        // return with the open input.
+        let steered = steer::on_turn_aborted(self, out);
         let mut inputs = Vec::new();
         let mut turn_id = None;
         if let Some(id) = self.cli_turn.take() {
@@ -3484,6 +3699,7 @@ impl Machine {
         if let Some(claim) = self.claim.take() {
             inputs.push(claim);
         }
+        inputs.extend(steered);
         if !inputs.is_empty() {
             out.push(Effect::FinishInputs {
                 inputs,
@@ -8161,6 +8377,20 @@ mod tests {
             holds: u32,
             /// `Stop` after this many inputs of the run.
             stop_at: Option<(usize, bool)>,
+            /// M4 (`docs/design-m4.md`, section 7.6): the count of M4 inputs
+            /// (`Urgent`, `ReleaseKeyRoute`, `InputsCancelled`) that the run
+            /// gives, one after each third input. 0: none, as in M1 to M3.
+            m4_inputs: u8,
+        }
+
+        /// M4: an input of the human or of the core that issues 1.3 and 3.1
+        /// handle. The run gives the answer of each M4 effect itself.
+        fn m4_input(index: u8) -> Input {
+            match index % 3 {
+                0 => Input::Urgent,
+                1 => Input::ReleaseKeyRoute,
+                _ => Input::Driver(DriverEvent::InputsCancelled { inputs: Vec::new() }),
+            }
         }
 
         /// Runs the machine with a driver that does what `choices` says, in a
@@ -8182,6 +8412,7 @@ mod tests {
             let mut counter = 0;
             let mut next = 0;
             let mut given = 0;
+            let mut m4_left = setup.m4_inputs;
             for _ in 0..20_000 {
                 if let Some(input) = inputs.pop() {
                     given += 1;
@@ -8227,8 +8458,23 @@ mod tests {
                                 assert!(at.is_some() || after >= RATE_LIMIT_BACKOFF_FIRST);
                                 wake_armed = true;
                             }
+                            // M4: the hub has no urgent delivery in this run,
+                            // and the driver refuses each steer.
+                            Effect::ClaimUrgent(id) => {
+                                inputs.insert(0, Input::UrgentClaimed(id, None));
+                            }
+                            Effect::Steer(id, _) => {
+                                inputs.insert(
+                                    0,
+                                    Input::Steered(id, Err(DriverError::NotSteerable("no turn"))),
+                                );
+                            }
                             _ => {}
                         }
+                    }
+                    if m4_left > 0 && given % 3 == 0 {
+                        m4_left -= 1;
+                        inputs.insert(0, m4_input(m4_left));
                     }
                     // Issue #248 (review of PR #256, P2-1): a member in a
                     // rate-limited hold with no open or wanted claim always
@@ -8440,7 +8686,22 @@ mod tests {
                 stop_at in proptest::option::of((1usize..200, any::<bool>())),
                 choices in proptest::collection::vec(any::<u8>(), 1..40),
             ) {
-                let setup = Setup { with_session, deliveries, holds, stop_at };
+                let setup = Setup { with_session, deliveries, holds, stop_at, m4_inputs: 0 };
+                check(setup, &choices)?;
+            }
+
+            /// M4 (`docs/design-m4.md`, section 7.6): the M4 inputs keep the
+            /// bound. Issues 1.3 and 3.1 add the answers that their hooks
+            /// need (a held steer, the timer of `steer_held`).
+            #[test]
+            fn the_m4_inputs_keep_the_bound(
+                with_session in any::<bool>(),
+                deliveries in 0i64..6,
+                holds in 0u32..6,
+                m4_inputs in 0u8..12,
+                choices in proptest::collection::vec(any::<u8>(), 1..40),
+            ) {
+                let setup = Setup { with_session, deliveries, holds, stop_at: None, m4_inputs };
                 check(setup, &choices)?;
             }
         }
@@ -8510,7 +8771,7 @@ mod tests {
         use crate::model::ContextPolicy;
 
         /// The count of actions of [`World::act`].
-        const ACTIONS: u8 = 30;
+        const ACTIONS: u8 = 31;
 
         /// A driver call that the actor runs.
         #[derive(Debug, Clone, PartialEq)]
@@ -8673,6 +8934,9 @@ mod tests {
             /// #279: a compaction or handoff step ran before the input of
             /// this step.
             step_before: bool,
+            /// M4: the answers of the side calls `ClaimUrgent` and `Steer`
+            /// that the world did not give yet.
+            side: Vec<Input>,
             // #286: the M3 operations and a crash of the core.
             /// The setup of the case.
             setup: Setup,
@@ -8847,6 +9111,8 @@ mod tests {
                         settings: settings.clone(),
                         capabilities: setup.capabilities(),
                         rules: store_rules.clone(),
+                        last_route: None,
+                        ..MachineSetup::default()
                     },
                     counter(),
                 );
@@ -8909,6 +9175,7 @@ mod tests {
                     stop_was_asked: false,
                     fresh_asked: false,
                     step_before: false,
+                    side: Vec::new(),
                 }
             }
 
@@ -9056,6 +9323,8 @@ mod tests {
                         settings: self.settings.clone(),
                         capabilities: self.setup.capabilities(),
                         rules: self.store_rules.clone(),
+                        last_route: None,
+                        ..MachineSetup::default()
                     },
                     counter_after(self.crashes),
                 );
@@ -9833,6 +10102,22 @@ mod tests {
                     // M3: the commands of this test get the reply of a stub
                     // (`docs/design-m3.md`, section 6.3).
                     Effect::Reply(_) => {}
+                    // M4 (`docs/design-m4.md`, section 7.6): the hub of this
+                    // world has no urgent delivery, and the driver refuses
+                    // each steer. Issue 3.1 adds urgent batches, accepted
+                    // steers and held steers to this model.
+                    Effect::ClaimUrgent(id) => {
+                        self.side.push(Input::UrgentClaimed(id.clone(), None));
+                    }
+                    Effect::Steer(id, _) => {
+                        self.side.push(Input::Steered(
+                            id.clone(),
+                            Err(DriverError::NotSteerable("no turn")),
+                        ));
+                    }
+                    Effect::SteerTranscript { .. } => {}
+                    // #311: issue 1.3 clears the note of the store here.
+                    Effect::DropHandoffNote => {}
                     // Issue #278: requests, answers and Stop turn.
                     Effect::OpenApproval(new) => self.opened.push(new.permission_id.clone()),
                     Effect::AnswerPermission {
@@ -10050,6 +10335,12 @@ mod tests {
                         self.give(Input::Claimed(id, None));
                         continue;
                     }
+                    // M4: the answer of a side call.
+                    if !self.side.is_empty() {
+                        let input = self.side.remove(0);
+                        self.give(input);
+                        continue;
+                    }
                     if !self.must_fail.is_empty() {
                         let effect = self.must_fail.remove(0);
                         self.give(Input::EffectFailed(effect));
@@ -10219,6 +10510,23 @@ mod tests {
                     27 => self.permission_event(choice),
                     28 => self.human_or_store(choice),
                     29 => self.own_turn_during_prompt(choice),
+                    // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
+                    30 => match choice % 4 {
+                        0 => self.give(Input::Urgent),
+                        1 => self.give(Input::ReleaseKeyRoute),
+                        2 => {
+                            if self.driver_live {
+                                self.queue
+                                    .push_back(DriverEvent::InputsCancelled { inputs: Vec::new() });
+                            }
+                        }
+                        _ => {
+                            if !self.side.is_empty() {
+                                let input = self.side.remove(0);
+                                self.give(input);
+                            }
+                        }
+                    },
                     14 => {
                         // Rare: a shutdown in the middle of the run.
                         if choice.is_multiple_of(8) {

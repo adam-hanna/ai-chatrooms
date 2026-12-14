@@ -11,8 +11,12 @@
 //! `machine/` holds the state machine, `actor/` and `manager.rs` the tasks,
 //! `turn_input.rs` and `card.rs` the texts, `models.rs` the model list and
 //! `sessions.rs` the session list. The M3 hook files of `machine/` and
-//! `actor/` hold the M3 rows (`docs/design-m3.md`, section 6.3). Provider
-//! names stay out of this module.
+//! `actor/` hold the M3 rows (`docs/design-m3.md`, section 6.3), and
+//! `steer.rs` in each the M4 rows of the steer (`docs/design-m4.md`, section
+//! 7.6). M4 adds `forget_room` and `release_key_route` (sections 6.3 and 8.3):
+//! the manager answers both from a waiter, never from a wait in its loop.
+//! Provider names stay out of this module: a `ProviderId` is data, and
+//! `release_key_route` only compares IDs.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -26,8 +30,8 @@ use crate::drivers::ModelList;
 use crate::events::EventSink;
 use crate::hub::{HubHandle, SupervisorLink};
 use crate::model::{
-    ApprovalAnswer, ApprovalId, ContextRequest, ContextTrigger, MemberId, ProviderId, SessionId,
-    SessionOption,
+    ApprovalAnswer, ApprovalId, ContextRequest, ContextTrigger, MemberId, ProviderId, RoomId,
+    SessionId, SessionOption,
 };
 use crate::process::ProcessSpawner;
 use crate::state::CoreToken;
@@ -116,6 +120,21 @@ pub enum SupervisorCommand {
         id: SessionId,
         reply: Reply<SessionOption>,
     },
+    // M4 (`docs/design-m4.md`, sections 6.3, 7.4 and 8.3).
+    /// `SupervisorLink::urgent`: goes to the actor as `MemberCommand::Urgent`.
+    Urgent(MemberId),
+    /// Delete room, step 1: stop and forget each task of these members.
+    ForgetRoom {
+        room: RoomId,
+        members: Vec<MemberId>,
+        reply: Reply<()>,
+    },
+    /// The opt-in of the API-key route of a provider went off, or its login
+    /// came back: each actor gets `MemberCommand::ReleaseKeyRoute`.
+    ReleaseKeyRoute {
+        provider: ProviderId,
+        reply: Reply<()>,
+    },
 }
 
 /// The inbox of one member actor.
@@ -151,6 +170,16 @@ pub enum MemberCommand {
     },
     /// The actor reads the member row and gives `Input::Edited`.
     Edited,
+    // M4 (`docs/design-m4.md`, section 7.6).
+    /// An urgent message for the member is committed.
+    Urgent,
+    /// Section 6.3: the API-key route of `provider` ends. An actor of
+    /// another provider answers at once; else it answers after the step that
+    /// set `release_owed`.
+    ReleaseKeyRoute {
+        provider: ProviderId,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// An error of the supervisor.
@@ -179,6 +208,11 @@ pub enum SupervisorError {
     /// The driver of the member does not have the capability.
     #[error("the agent does not support {0}")]
     Unsupported(&'static str),
+    // M4 (`docs/design-m4.md`, section 6.3).
+    /// `release_key_route`: the count of actors that did not answer in
+    /// `Limits::start`. Each one still gets the command in its inbox.
+    #[error("{0} agents did not confirm in time")]
+    Timeout(usize),
 }
 
 /// The handle of the supervisor manager. Clones send to the same manager.
@@ -244,6 +278,13 @@ impl SupervisorLink for SupervisorHandle {
             .is_err()
         {
             tracing::debug!("the supervisor stopped; context_request is dropped");
+        }
+    }
+
+    /// M4 (`docs/design-m4.md`, section 7.4). Never waits.
+    fn urgent(&self, member: MemberId) {
+        if self.tx.send(SupervisorCommand::Urgent(member)).is_err() {
+            tracing::debug!("the supervisor stopped; urgent is dropped");
         }
     }
 }
@@ -403,6 +444,44 @@ impl SupervisorHandle {
         .await
     }
 
+    /// M4, Delete room step 1 (`docs/design-m4.md`, section 8.3). The
+    /// manager drops each pending start and early Retry of these members,
+    /// starts no new actor for them, sends `Shutdown` to each of their actors,
+    /// and answers when no task of these members is left. At
+    /// `Limits::shutdown` after the call it aborts the tasks that are left,
+    /// and answers when they ended. `members`: each member of the room, also
+    /// the removed ones (the manager does not know the room of an actor).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorError::Stopped`] when the manager stopped.
+    pub async fn forget_room(
+        &self,
+        room: RoomId,
+        members: Vec<MemberId>,
+    ) -> Result<(), SupervisorError> {
+        self.request(|reply| SupervisorCommand::ForgetRoom {
+            room,
+            members,
+            reply,
+        })
+        .await
+    }
+
+    /// M4 (`docs/design-m4.md`, section 6.3): sends
+    /// `MemberCommand::ReleaseKeyRoute` to each actor and returns when each
+    /// one answered (an actor that ended counts as an answer).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorError::Timeout`] with the count of actors that did
+    /// not answer in `Limits::start`, and [`SupervisorError::Stopped`] when
+    /// the manager stopped.
+    pub async fn release_key_route(&self, provider: ProviderId) -> Result<(), SupervisorError> {
+        self.request(|reply| SupervisorCommand::ReleaseKeyRoute { provider, reply })
+            .await
+    }
+
     /// Stops each member actor and the manager. Returns when they stopped, or
     /// at once when the manager already stopped.
     pub async fn shutdown(&self) {
@@ -475,6 +554,18 @@ mod tests {
         // A stopped manager does not make the link fail or wait.
         drop(rx);
         link.wake(MemberId::from("c"));
+    }
+
+    /// M4 (`docs/design-m4.md`, section 7.4): the hub never waits for
+    /// `urgent`, also when the manager stopped.
+    #[tokio::test]
+    async fn the_link_sends_urgent_without_a_wait() {
+        let (handle, mut rx) = supervisor_channel();
+        let link: Arc<dyn SupervisorLink> = Arc::new(handle);
+        link.urgent(MemberId::from("e"));
+        assert!(matches!(rx.recv().await, Some(SupervisorCommand::Urgent(m)) if m.as_str() == "e"));
+        drop(rx);
+        link.urgent(MemberId::from("e"));
     }
 
     #[tokio::test]

@@ -76,6 +76,8 @@ describe("start", () => {
     expect([...core.log.slice(2)].sort()).toEqual([
       "appInfo",
       "getAgentDefaults",
+      // M4: the wizard needs the room defaults (docs/design-m4.md, section 9).
+      "getRoomDefaults",
       "listApprovals",
       "listProviders",
       "listRooms",

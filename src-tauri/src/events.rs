@@ -26,8 +26,8 @@ use tauri::{AppHandle, Emitter, Runtime};
 use crate::commands::AppInfo;
 use crate::error::Result;
 use crate::model::{
-    ActivityEvent, ApprovalView, MemberView, MessageView, ProviderStatus, RoomEventView,
-    RoomSummary,
+    ActivityEvent, ApprovalView, MemberView, MessageView, ProviderStatus, RoomDeleted,
+    RoomEventView, RoomSummary,
 };
 
 // The event names. One on each line, in alphabetical order of the name.
@@ -58,6 +58,10 @@ pub const PROVIDERS_CHANGED: &str = "providers://changed";
 /// count, read `seq` or close proposal changed. The payload is
 /// [`RoomSummary`].
 pub const ROOM_CHANGED: &str = "room://changed";
+/// M4: a closed room and each of its rows are deleted (`docs/design-m4.md`,
+/// sections 3.4 and 8.3). The payload is [`RoomDeleted`]. The command
+/// `list_rooms` returns the same state: the room is not in it.
+pub const ROOM_DELETED: &str = "room://deleted";
 /// A room event is committed (`docs/design-m2.md`, section 11.2). The
 /// payload is [`RoomEventView`]. The command `read_room_events` returns the
 /// same state.
@@ -95,6 +99,8 @@ pub enum UiEvent {
     RoomEvent(RoomEventView),
     /// M3 (`docs/design-m3.md`, section 13.2).
     ApprovalChanged(ApprovalView),
+    /// M4 (`docs/design-m4.md`, section 3.4).
+    RoomDeleted(RoomDeleted),
 }
 
 impl UiEvent {
@@ -108,6 +114,7 @@ impl UiEvent {
             Self::ProvidersChanged(_) => PROVIDERS_CHANGED,
             Self::RoomEvent(_) => ROOM_EVENT,
             Self::ApprovalChanged(_) => APPROVAL_CHANGED,
+            Self::RoomDeleted(_) => ROOM_DELETED,
         }
     }
 
@@ -206,6 +213,7 @@ fn send_to_webview<R: Runtime>(app: &AppHandle<R>, outgoing: &Outgoing) -> tauri
         Outgoing::Event(UiEvent::ProvidersChanged(providers)) => app.emit(name, providers),
         Outgoing::Event(UiEvent::RoomEvent(event)) => app.emit(name, event),
         Outgoing::Event(UiEvent::ApprovalChanged(approval)) => app.emit(name, approval),
+        Outgoing::Event(UiEvent::RoomDeleted(deleted)) => app.emit(name, deleted),
         Outgoing::Resync(resync) => app.emit(name, resync),
     }
 }

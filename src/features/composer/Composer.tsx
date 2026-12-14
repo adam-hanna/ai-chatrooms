@@ -116,6 +116,11 @@ export function Composer(props: {
   disabled: boolean;
   onSend: (draft: MessageDraft) => Promise<void>;
   mention?: { name: string; key: number } | null | undefined;
+  /**
+   * M4 (docs/design-m4.md, sections 7.1 and 14.3): `true` when the room is
+   * `running`. Issue 4.3 uses it for the Urgent toggle. Not used yet.
+   */
+  roomRunning?: boolean | undefined;
 }): JSX.Element {
   const { members, disabled, onSend } = props;
   const id = useId();

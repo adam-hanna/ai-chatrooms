@@ -61,6 +61,10 @@
 //   `needs_approval` or `compacting` to another state).
 // - The defaults for new agents are read at the start, at each resync and
 //   when the settings page opens.
+// - M4 (docs/design-m4.md, section 14.3): the provider settings, the room
+//   defaults, the notification settings and the data info are read when the
+//   settings page opens, and at a resync while it shows. Each save reads the
+//   value again. `room://deleted` goes through the gate of the rooms.
 
 import type { AgentDefaults } from "../bindings/AgentDefaults";
 import type { AgentSettings } from "../bindings/AgentSettings";
@@ -68,7 +72,10 @@ import type { AppInfo } from "../bindings/AppInfo";
 import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
 import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
 import type { ApprovalView } from "../bindings/ApprovalView";
+import type { DataInfo } from "../bindings/DataInfo";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
+import type { ExportFormat } from "../bindings/ExportFormat";
+import type { ExportReceipt } from "../bindings/ExportReceipt";
 import type { MemberState } from "../bindings/MemberState";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
@@ -76,12 +83,15 @@ import type { MessageView } from "../bindings/MessageView";
 import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
+import type { NotificationSettings } from "../bindings/NotificationSettings";
 import type { PostReceipt } from "../bindings/PostReceipt";
+import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RepoInfo } from "../bindings/RepoInfo";
 import type { RoomAction } from "../bindings/RoomAction";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomPatch } from "../bindings/RoomPatch";
+import type { RoomSettings } from "../bindings/RoomSettings";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
@@ -100,6 +110,10 @@ import {
   pageRun,
   type ReadName,
   reduce,
+  SETTINGS_READS,
+  type SettingsRead,
+  type SettingsValue,
+  type SettingsValues,
   type UiState,
 } from "./reducer";
 
@@ -162,6 +176,20 @@ export type CoreApi = {
   ): Promise<TranscriptTurn[]>;
   getAgentDefaults(): Promise<AgentDefaults>;
   setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults>;
+  // M4 (docs/design-m4.md, section 14.1).
+  chooseCliPath(provider: string): Promise<string | null>;
+  clearCliPath(provider: string): Promise<void>;
+  getProviderSettings(): Promise<ProviderSettings>;
+  setProviderSettings(settings: ProviderSettings): Promise<ProviderStatus[]>;
+  getRoomDefaults(): Promise<RoomSettings>;
+  setRoomDefaults(settings: RoomSettings): Promise<void>;
+  getNotificationSettings(): Promise<NotificationSettings>;
+  setNotificationSettings(settings: NotificationSettings): Promise<void>;
+  sendTestNotification(): Promise<void>;
+  getDataInfo(): Promise<DataInfo>;
+  revealDataDir(which: "database" | "logs"): Promise<void>;
+  exportRoom(roomId: string, format: ExportFormat): Promise<ExportReceipt | null>;
+  deleteRoom(roomId: string): Promise<void>;
 };
 
 /** The actions of the user. Each one rejects with a `CoreError`. */
@@ -238,6 +266,26 @@ export type CoreActions = {
   closeSettings(): void;
   /** Writes the defaults for new agents. The state then holds the saved value. */
   saveAgentDefaults(defaults: AgentDefaults): Promise<void>;
+  // M4 (docs/design-m4.md, sections 9 and 14). After each save the
+  // controller reads the value of the core again: the UI holds no source of
+  // truth.
+  /** The core opens a file panel for the CLI of a provider. `providers://changed` gives the new status. */
+  chooseCliPath(provider: string): Promise<void>;
+  /** Removes the CLI path setting of a provider. */
+  clearCliPath(provider: string): Promise<void>;
+  /** Writes the provider settings. The answer replaces the provider statuses. */
+  saveProviderSettings(settings: ProviderSettings): Promise<void>;
+  /** Writes the guardrail defaults for new rooms. */
+  saveRoomDefaults(settings: RoomSettings): Promise<void>;
+  /** Writes the notification toggles. */
+  saveNotificationSettings(settings: NotificationSettings): Promise<void>;
+  sendTestNotification(): Promise<void>;
+  /** Shows the database or the log folder in the file manager of the OS. */
+  revealDataDir(which: "database" | "logs"): Promise<void>;
+  /** Exports a room. `null`: the user cancelled the save panel. Show the warning first. */
+  exportRoom(roomId: string, format: ExportFormat): Promise<ExportReceipt | null>;
+  /** Deletes a closed room. `room://deleted` removes it from the state. */
+  deleteRoom(roomId: string): Promise<void>;
 };
 
 /** The most messages that one `read_messages` call returns (design 8.2). */
@@ -325,6 +373,7 @@ function domainOf(event: CoreEvent): Domain | null {
     case "providers://changed":
       return "providers";
     case "room://changed":
+    case "room://deleted":
       return "rooms";
     case "member://changed":
     case "member://activity":
@@ -432,6 +481,13 @@ export function createCoreController(
    */
   let transcriptTicket = 0;
   let readingOlderTurns: Promise<void> | null = null;
+  /** Each M4 settings read and save takes a ticket of its part: a later call wins. */
+  const settingsTickets: Record<SettingsRead, { next: number; applied: number }> = {
+    providerSettings: { next: 0, applied: 0 },
+    notificationSettings: { next: 0, applied: 0 },
+    roomDefaults: { next: 0, applied: 0 },
+    dataInfo: { next: 0, applied: 0 },
+  };
 
   function roomIsNewer(roomId: string, time: number): boolean {
     return (roomTimes.get(roomId) ?? -1) > time;
@@ -455,6 +511,7 @@ export function createCoreController(
     }
     if (previous.view !== "settings" && state.view === "settings" && live !== null) {
       void readAgentDefaults();
+      void readSettings();
     }
     if (turnEnded(previous, state)) {
       void readTranscriptLast();
@@ -489,6 +546,45 @@ export function createCoreController(
         dispatch({ type: "agentDefaults", defaults });
       }
     });
+  }
+
+  /** The read of each M4 settings part. */
+  const settingsReaders: { [Read in SettingsRead]: () => Promise<SettingsValues[Read]> } = {
+    providerSettings: () => api.getProviderSettings(),
+    notificationSettings: () => api.getNotificationSettings(),
+    roomDefaults: () => api.getRoomDefaults(),
+    dataInfo: () => api.getDataInfo(),
+  };
+
+  /** Applies a value of an M4 settings part when no later read or save was applied. */
+  function applySettings(ticket: number, value: SettingsValue): void {
+    const tickets = settingsTickets[value.read];
+    if (ticket > tickets.applied) {
+      tickets.applied = ticket;
+      dispatch({ type: "settingsValue", value });
+    }
+  }
+
+  /** Reads one M4 settings part. It never rejects: the state holds the error. */
+  async function readSettingsPart(read: SettingsRead): Promise<void> {
+    const ticket = ++settingsTickets[read].next;
+    dispatch({ type: "settingsError", read, error: null });
+    try {
+      const value = await settingsReaders[read]();
+      applySettings(ticket, { read, value } as SettingsValue);
+    } catch (reason: unknown) {
+      if (ticket >= settingsTickets[read].next) {
+        dispatch({ type: "settingsError", read, error: toCoreError(reason) });
+      }
+    }
+  }
+
+  /**
+   * Reads each M4 settings part (the settings page opens, a resync on that
+   * page). The start and each other resync read only the room defaults.
+   */
+  async function readSettings(): Promise<void> {
+    await Promise.all(SETTINGS_READS.map((read) => readSettingsPart(read)));
   }
 
   /**
@@ -650,6 +746,12 @@ export function createCoreController(
   function applyEvent(index: number, event: CoreEvent): void {
     if (event.name === "room://changed") {
       roomTimes.set(event.payload.id, index);
+    }
+    if (event.name === "room://deleted" && event.payload.roomId === state.activeRoomId) {
+      // The cache of the room goes, as at a change of the room (`selectRoom`):
+      // a read of its messages in flight is then old.
+      roomEpoch += 1;
+      loaded = null;
     }
     dispatch({ type: "event", event });
   }
@@ -1064,6 +1166,13 @@ export function createCoreController(
       readPart("approvals"),
       readAgentDefaults(),
     ];
+    if (state.view === "settings") {
+      all.push(readSettings());
+    } else {
+      // The wizard fills a new room with the room defaults, so they are read
+      // as the defaults for new agents are (docs/design-m4.md, section 9).
+      all.push(readSettingsPart("roomDefaults"));
+    }
     if (state.activeRoomId !== null) {
       all.push(readPart("room"));
     }
@@ -1149,6 +1258,10 @@ export function createCoreController(
         void readPart("rooms");
         void readPart("approvals");
         void readAgentDefaults();
+        // The wizard fills a new room with the room defaults (docs/design-m4.md,
+        // section 9). A failed read goes to `settingsErrors`, and only the
+        // settings page shows it.
+        void readSettingsPart("roomDefaults");
         // The members panel needs the template names (Save as template asks
         // before it replaces one), also before the wizard opens.
         void readTemplates();
@@ -1291,6 +1404,39 @@ export function createCoreController(
         dispatch({ type: "agentDefaults", defaults: saved });
       }
     },
+    chooseCliPath: (provider) => act(() => api.chooseCliPath(provider)),
+    clearCliPath: (provider) => act(() => api.clearCliPath(provider)),
+    async saveProviderSettings(settings) {
+      // The answer is the statuses after the release of the API-key route and
+      // a refresh (docs/design-m4.md, section 6.3). It replaces the statuses
+      // as a read of the providers does: a newer read or save wins, and the
+      // held `providers://changed` events that are older than it go.
+      const ticket = ++providersTicket;
+      await call(() =>
+        gated(["providers"], async () => {
+          const mark = gates.providers.mark();
+          const statuses = await api.setProviderSettings(settings);
+          if (ticket > providersApplied) {
+            providersApplied = ticket;
+            dispatch({ type: "providers", providers: statuses });
+            gates.providers.drop(mark, () => true);
+          }
+        }),
+      );
+      await readSettingsPart("providerSettings");
+    },
+    async saveRoomDefaults(settings) {
+      await call(() => api.setRoomDefaults(settings));
+      await readSettingsPart("roomDefaults");
+    },
+    async saveNotificationSettings(settings) {
+      await call(() => api.setNotificationSettings(settings));
+      await readSettingsPart("notificationSettings");
+    },
+    sendTestNotification: () => act(() => api.sendTestNotification()),
+    revealDataDir: (which) => act(() => api.revealDataDir(which)),
+    exportRoom: (roomId, format) => call(() => api.exportRoom(roomId, format)),
+    deleteRoom: (roomId) => act(() => api.deleteRoom(roomId)),
 
     createRoom: async (spec) => {
       creating += 1;
@@ -1360,6 +1506,11 @@ export function createCoreController(
       }
       if (state.readErrors.transcript !== null) {
         all.push(readTranscriptLast());
+      }
+      for (const read of SETTINGS_READS) {
+        if (state.settingsErrors[read] !== null) {
+          all.push(readSettingsPart(read));
+        }
       }
       await Promise.all(all);
     },

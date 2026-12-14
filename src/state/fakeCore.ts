@@ -6,7 +6,9 @@
 // the M1 tests need no change for the M2 reads (`read_room_events`,
 // `mark_room_read`, `list_templates`). A test that controls one of them calls
 // `manual(name)` first. The M3 reads of the start (`list_approvals`,
-// `get_agent_defaults`) also answer at once.
+// `get_agent_defaults`) also answer at once, and so do the M4 reads of the
+// settings page (`get_provider_settings`, `get_room_defaults`,
+// `get_notification_settings`, `get_data_info`).
 
 import type { AgentDefaults } from "../bindings/AgentDefaults";
 import type { AgentSettings } from "../bindings/AgentSettings";
@@ -14,19 +16,25 @@ import type { AppInfo } from "../bindings/AppInfo";
 import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
 import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
 import type { ApprovalView } from "../bindings/ApprovalView";
+import type { DataInfo } from "../bindings/DataInfo";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
+import type { ExportFormat } from "../bindings/ExportFormat";
+import type { ExportReceipt } from "../bindings/ExportReceipt";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
 import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
+import type { NotificationSettings } from "../bindings/NotificationSettings";
 import type { PostReceipt } from "../bindings/PostReceipt";
+import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RepoInfo } from "../bindings/RepoInfo";
 import type { RoomAction } from "../bindings/RoomAction";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomPatch } from "../bindings/RoomPatch";
+import type { RoomSettings } from "../bindings/RoomSettings";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
@@ -35,6 +43,7 @@ import type { TemplateSummary } from "../bindings/TemplateSummary";
 import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import type { CoreEvent } from "../core/events";
+import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import type { CoreApi } from "./controller";
 import { type Deferred, deferred } from "./testing";
 
@@ -48,6 +57,21 @@ export const AGENT_DEFAULTS: AgentDefaults = {
   compactThreshold: 75,
   worktree: true,
   roles: {},
+};
+
+/** The M4 settings values that the getters give until a test calls `manual`. */
+export const PROVIDER_SETTINGS: ProviderSettings = { apiKeyFallback: {} };
+export const NOTIFICATION_SETTINGS: NotificationSettings = {
+  approval: true,
+  agentError: true,
+  guardrail: true,
+  quiet: false,
+  apiKeyRoute: true,
+};
+export const DATA_INFO: DataInfo = {
+  databasePath: "/data/aichatrooms.sqlite",
+  logDir: "/data/logs",
+  databaseBytes: 4096,
 };
 
 type Calls = {
@@ -97,6 +121,19 @@ type Calls = {
   readTranscript: [memberId: string, beforeTurnId: string | null, limit: number | null];
   getAgentDefaults: [];
   setAgentDefaults: [defaults: AgentDefaults];
+  chooseCliPath: [provider: string];
+  clearCliPath: [provider: string];
+  getProviderSettings: [];
+  setProviderSettings: [settings: ProviderSettings];
+  getRoomDefaults: [];
+  setRoomDefaults: [settings: RoomSettings];
+  getNotificationSettings: [];
+  setNotificationSettings: [settings: NotificationSettings];
+  sendTestNotification: [];
+  getDataInfo: [];
+  revealDataDir: [which: "database" | "logs"];
+  exportRoom: [roomId: string, format: ExportFormat];
+  deleteRoom: [roomId: string];
 };
 
 type Results = {
@@ -141,6 +178,19 @@ type Results = {
   readTranscript: TranscriptTurn[];
   getAgentDefaults: AgentDefaults;
   setAgentDefaults: AgentDefaults;
+  chooseCliPath: string | null;
+  clearCliPath: undefined;
+  getProviderSettings: ProviderSettings;
+  setProviderSettings: ProviderStatus[];
+  getRoomDefaults: RoomSettings;
+  setRoomDefaults: undefined;
+  getNotificationSettings: NotificationSettings;
+  setNotificationSettings: undefined;
+  sendTestNotification: undefined;
+  getDataInfo: DataInfo;
+  revealDataDir: undefined;
+  exportRoom: ExportReceipt | null;
+  deleteRoom: undefined;
 };
 
 export type CommandName = keyof Calls;
@@ -152,6 +202,11 @@ const AUTO_ANSWERS: { [Name in CommandName]?: () => Results[Name] } = {
   listTemplates: () => [],
   listApprovals: () => [],
   getAgentDefaults: () => AGENT_DEFAULTS,
+  // M4: the settings page reads them when it opens.
+  getProviderSettings: () => PROVIDER_SETTINGS,
+  getRoomDefaults: () => DEFAULT_ROOM_SETTINGS,
+  getNotificationSettings: () => NOTIFICATION_SETTINGS,
+  getDataInfo: () => DATA_INFO,
 };
 
 type Pending<Name extends CommandName> = { args: Calls[Name]; reply: Deferred<Results[Name]> };
@@ -207,6 +262,19 @@ export class FakeCore {
     readTranscript: [],
     getAgentDefaults: [],
     setAgentDefaults: [],
+    chooseCliPath: [],
+    clearCliPath: [],
+    getProviderSettings: [],
+    setProviderSettings: [],
+    getRoomDefaults: [],
+    setRoomDefaults: [],
+    getNotificationSettings: [],
+    setNotificationSettings: [],
+    sendTestNotification: [],
+    getDataInfo: [],
+    revealDataDir: [],
+    exportRoom: [],
+    deleteRoom: [],
   };
   /** The commands that answer at once. */
   private readonly auto = new Set<CommandName>(Object.keys(AUTO_ANSWERS) as CommandName[]);
@@ -262,6 +330,19 @@ export class FakeCore {
       this.call("readTranscript", memberId, beforeTurnId, limit),
     getAgentDefaults: () => this.call("getAgentDefaults"),
     setAgentDefaults: (defaults) => this.call("setAgentDefaults", defaults),
+    chooseCliPath: (provider) => this.call("chooseCliPath", provider),
+    clearCliPath: (provider) => this.call("clearCliPath", provider),
+    getProviderSettings: () => this.call("getProviderSettings"),
+    setProviderSettings: (settings) => this.call("setProviderSettings", settings),
+    getRoomDefaults: () => this.call("getRoomDefaults"),
+    setRoomDefaults: (settings) => this.call("setRoomDefaults", settings),
+    getNotificationSettings: () => this.call("getNotificationSettings"),
+    setNotificationSettings: (settings) => this.call("setNotificationSettings", settings),
+    sendTestNotification: () => this.call("sendTestNotification"),
+    getDataInfo: () => this.call("getDataInfo"),
+    revealDataDir: (which) => this.call("revealDataDir", which),
+    exportRoom: (roomId, format) => this.call("exportRoom", roomId, format),
+    deleteRoom: (roomId) => this.call("deleteRoom", roomId),
   };
 
   /** The command waits for the test from now on, as each other command does. */

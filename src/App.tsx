@@ -2,14 +2,16 @@ import { type JSX, useCallback, useMemo, useState } from "react";
 import type { AgentDefaults } from "./bindings/AgentDefaults";
 import type { MemberView } from "./bindings/MemberView";
 import type { NewRoom } from "./bindings/NewRoom";
+import type { RoomSettings } from "./bindings/RoomSettings";
 import { errorText } from "./core/coreText";
 import type { CoreError } from "./core/errors";
 import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
 import { type RoomCalls, RoomView } from "./features/room/RoomView";
-import { SettingsPage } from "./features/settings/SettingsPage";
+import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { Wizard, type WizardProps } from "./features/wizard/Wizard";
 import type { CoreActions, CoreApi } from "./state/controller";
+import type { UiState } from "./state/reducer";
 import { useCore } from "./state/useCore";
 import "./App.css";
 
@@ -133,9 +135,11 @@ export function App(props: { api?: CoreApi }): JSX.Element {
     if (state.view === "wizard") {
       // The defaults for the agent forms of the wizard (docs/design-m3.md,
       // section 12), passed with a spread: a `Wizard` that does not declare
-      // them yet still builds.
-      const wizardM3: { defaults: AgentDefaults | undefined } = {
+      // them yet still builds. M4: the defaults for new rooms
+      // (docs/design-m4.md, section 9), which issue 5.1 uses.
+      const wizardM3: { defaults: AgentDefaults | undefined; roomDefaults: RoomSettings | null } = {
         defaults: state.agentDefaults ?? undefined,
+        roomDefaults: state.roomDefaults,
       };
       return (
         <div className="app-wizard">
@@ -233,10 +237,80 @@ export function App(props: { api?: CoreApi }): JSX.Element {
           defaults={state.agentDefaults}
           onSave={actions.saveAgentDefaults}
           onClose={actions.closeSettings}
+          providers={state.providers}
+          loadModels={(provider) => actions.listModels(provider, false)}
+          {...settingsGroups(state, actions)}
         />
       </div>
     );
   }
+}
+
+/**
+ * The props of the M4 settings groups (docs/design-m4.md, section 14.3). A
+ * group whose value the core did not give yet gets `null`, and does not show.
+ * A group whose read failed shows the error (`groupErrors`), and Try again
+ * reads each failed part again.
+ */
+function settingsGroups(
+  state: UiState,
+  actions: CoreActions,
+): Pick<
+  SettingsPageProps,
+  | "providersGroup"
+  | "roomDefaultsGroup"
+  | "notificationsGroup"
+  | "dataGroup"
+  | "groupErrors"
+  | "onRetryRead"
+> {
+  const providerSettings = state.providerSettings;
+  const errors = state.settingsErrors;
+  return {
+    groupErrors: {
+      providersGroup: errors.providerSettings,
+      roomDefaultsGroup: errors.roomDefaults,
+      notificationsGroup: errors.notificationSettings,
+      dataGroup: errors.dataInfo,
+    },
+    onRetryRead: actions.reload,
+    providersGroup:
+      providerSettings === null
+        ? null
+        : {
+            statuses: state.providers,
+            settings: providerSettings,
+            onCheckAgain: actions.refreshProviders,
+            onChooseCli: actions.chooseCliPath,
+            onClearCli: actions.clearCliPath,
+            onSetApiKeyFallback: (provider, on) =>
+              actions.saveProviderSettings({
+                ...providerSettings,
+                apiKeyFallback: { ...providerSettings.apiKeyFallback, [provider]: on },
+              }),
+          },
+    roomDefaultsGroup:
+      state.roomDefaults === null
+        ? null
+        : { defaults: state.roomDefaults, onSave: actions.saveRoomDefaults },
+    notificationsGroup:
+      state.notificationSettings === null
+        ? null
+        : {
+            settings: state.notificationSettings,
+            onSave: actions.saveNotificationSettings,
+            onTest: actions.sendTestNotification,
+          },
+    dataGroup:
+      state.dataInfo === null
+        ? null
+        : {
+            info: state.dataInfo,
+            rooms: Object.values(state.rooms),
+            onReveal: actions.revealDataDir,
+            onExport: actions.exportRoom,
+          },
+  };
 }
 
 /** The first screen of the wizard (`initialView`, docs/design-m2.md 11.5). */
@@ -270,6 +344,9 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
     openTranscript: (memberId) => actions.openTranscript(memberId),
     loadOlderTurns: () => actions.loadOlderTurns(),
     closeTranscript: () => actions.closeTranscript(),
+    // M4 (docs/design-m4.md, sections 8.2 and 8.3).
+    exportRoom: (format) => actions.exportRoom(roomId, format),
+    deleteRoom: () => actions.deleteRoom(roomId),
   };
 }
 

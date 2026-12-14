@@ -1,99 +1,120 @@
-// The settings page: the group "Defaults for new agents" (PRD 6.4, 11.8,
-// #52; docs/design-m3.md, sections 12 and 13.5, decision 3). The core keeps
-// the defaults. A change does not change an agent that exists.
+// The settings page (PRD 11.8; docs/design-m3.md, section 12;
+// docs/design-m4.md, sections 9 and 14.3). It only mounts the groups, one
+// file for each, so that parallel issues do not edit one file. The core
+// keeps each value. A change of a default does not change an agent or a room
+// that exists.
 
-import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
+import { type JSX, type ReactNode, useEffect, useId, useRef } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
-import { errorText } from "../../core/coreText";
-import { type CoreError, toCoreError } from "../../core/errors";
-import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS } from "../agentForm/context";
-import { CLAUDE_SETTINGS_HELP, PRESET_HELP } from "../agentForm/providerText";
-import { THRESHOLD_MAX, THRESHOLD_MIN, thresholdError } from "../members/agentSettings";
-import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import type { ModelOptions } from "../../bindings/ModelOptions";
+import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import type { CoreError } from "../../core/errors";
+import { AgentDefaultsGroup } from "./AgentDefaultsGroup";
+import { DataGroup, type DataGroupProps } from "./DataGroup";
+import { NotBuiltGroup } from "./NotBuilt";
+import { NotificationsGroup, type NotificationsGroupProps } from "./NotificationsGroup";
+import { ProvidersGroup, type ProvidersGroupProps } from "./ProvidersGroup";
+import { ReadFailedGroup } from "./ReadFailedGroup";
+import { RoomDefaultsGroup, type RoomDefaultsGroupProps } from "./RoomDefaultsGroup";
 import "./settings.css";
 
 export type SettingsPageProps = {
+  /** The group "Defaults for new agents" (M3). */
   defaults: AgentDefaults;
   /** Rejects with a `CoreError`. */
   onSave: (defaults: AgentDefaults) => Promise<void>;
   onClose: () => void;
+  /** The statuses for the role defaults of the group "Defaults for new agents". */
+  providers?: ProviderStatus[];
+  loadModels?: (provider: string) => Promise<ModelOptions>;
+  // The M4 groups. A group with no props or `null` (its value is not read yet) does not show.
+  providersGroup?: ProvidersGroupProps | null;
+  roomDefaultsGroup?: RoomDefaultsGroupProps | null;
+  notificationsGroup?: NotificationsGroupProps | null;
+  dataGroup?: DataGroupProps | null;
+  /**
+   * The error of the last read of each M4 group, or `null`. A group whose
+   * read failed shows the error text in its place.
+   */
+  groupErrors?: GroupErrors;
+  /** Reads each failed group again (the Try again button of a failed read). */
+  onRetryRead?: () => Promise<void>;
 };
 
-/** The form keeps the threshold as text, so that the user can clear it and type. */
-type Draft = Omit<AgentDefaults, "compactThreshold"> & { threshold: string };
+/** The error of the last read of each M4 group, by the name of its prop. */
+export type GroupErrors = {
+  [Group in
+    | "providersGroup"
+    | "roomDefaultsGroup"
+    | "notificationsGroup"
+    | "dataGroup"]?: CoreError | null;
+};
 
-function draftOf(defaults: AgentDefaults): Draft {
-  const { compactThreshold, ...rest } = defaults;
-  return { ...rest, threshold: String(compactThreshold) };
-}
+/** The heading of each M4 group in its failed read. */
+const GROUP_TITLES: { [Group in keyof GroupErrors]-?: string } = {
+  providersGroup: "Providers",
+  roomDefaultsGroup: "Defaults for new rooms",
+  notificationsGroup: "Notifications",
+  dataGroup: "Data",
+};
 
-function thresholdOf(text: string): number {
-  return text.trim().length === 0 ? Number.NaN : Number(text.trim());
-}
+const NO_PROVIDERS: ProviderStatus[] = [];
 
-function sameDraft(a: Draft, b: Draft): boolean {
-  return (
-    a.permissionPreset === b.permissionPreset &&
-    a.workerPolicy === b.workerPolicy &&
-    a.moderatorPolicy === b.moderatorPolicy &&
-    a.worktree === b.worktree &&
-    thresholdOf(a.threshold) === thresholdOf(b.threshold)
-  );
+function noModels(): Promise<ModelOptions> {
+  return Promise.resolve({ models: [], fromFallback: false });
 }
 
 export function SettingsPage(props: SettingsPageProps): JSX.Element {
   const id = useId();
-  const saved = draftOf(props.defaults);
-  const [draft, setDraft] = useState<Draft>(saved);
-  const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<CoreError | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
-  const [checked, setChecked] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
-  const dirty = !sameDraft(draft, saved);
-
-  // New defaults from the core (another save, a resync) replace a form with
-  // no change.
-  const [seen, setSeen] = useState(props.defaults);
-  if (seen !== props.defaults) {
-    setSeen(props.defaults);
-    if (sameDraft(draft, draftOf(seen))) setDraft(draftOf(props.defaults));
-  }
 
   useEffect(() => {
     heading.current?.focus();
   }, []);
 
-  const threshold = thresholdOf(draft.threshold);
-  const thresholdProblem = thresholdError(threshold);
-  const shownThreshold = checked ? thresholdProblem : null;
-  const change = (patch: Partial<Draft>) => {
-    setDraft((current) => ({ ...current, ...patch }));
-    setStatus(null);
-  };
-
-  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (busy) return;
-    setChecked(true);
-    setFailure(null);
-    setStatus(null);
-    if (thresholdProblem !== null) return;
-    const { threshold: _text, ...rest } = draft;
-    setBusy(true);
-    try {
-      await props.onSave({ ...rest, compactThreshold: threshold });
-      setStatus("The defaults are saved. They apply to each new agent.");
-      setChecked(false);
-    } catch (reason: unknown) {
-      setFailure(toCoreError(reason));
-    } finally {
-      setBusy(false);
+  /** The failed read of a group, then the group when it has a value. */
+  function group(name: keyof GroupErrors, shown: ReactNode): ReactNode {
+    const error = props.groupErrors?.[name] ?? null;
+    const hasValue = props[name] != null;
+    if (error?.kind === "internal" && !hasValue) {
+      // A command that a later M4 issue builds answers `NotImplemented`
+      // (the kind `internal`): the group is not built yet, so no error and
+      // no Try again.
+      return <NotBuiltGroup title={GROUP_TITLES[name]} />;
     }
+    return (
+      <>
+        {error !== null && (
+          <ReadFailedGroup
+            title={GROUP_TITLES[name]}
+            error={error}
+            stale={hasValue}
+            onRetry={props.onRetryRead}
+          />
+        )}
+        {hasValue && shown}
+      </>
+    );
   }
 
   return (
-    <section className="settings-page" aria-labelledby={`${id}-title`}>
+    <section
+      className="settings-page"
+      aria-labelledby={`${id}-title`}
+      onKeyDown={(event) => {
+        // As in M3, Escape in a form of a group closes the page, as Close
+        // does: also during a save. The save goes on in the core. Escape on
+        // the heading or on the Close button does nothing.
+        if (
+          event.key === "Escape" &&
+          event.target instanceof Element &&
+          event.target.closest("form") !== null
+        ) {
+          event.preventDefault();
+          props.onClose();
+        }
+      }}
+    >
       <div className="settings-header">
         <h1 id={`${id}-title`} ref={heading} tabIndex={-1}>
           Settings
@@ -102,168 +123,27 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
           Close
         </button>
       </div>
-      <form
-        noValidate
-        onSubmit={(event) => void submit(event)}
-        onKeyDown={(event) => {
-          // As Close: also during a save. The save goes on in the core.
-          if (event.key === "Escape") {
-            event.preventDefault();
-            props.onClose();
-          }
-        }}
-      >
-        <fieldset className="settings-group" disabled={busy}>
-          <legend>Defaults for new agents</legend>
-          <p className="hint">
-            The New room wizard and Add agent fill each new agent with these values. You can change
-            each value for one agent. A change here does not change an agent that exists.
-          </p>
-
-          <div className="settings-field">
-            <label htmlFor={`${id}-preset`}>Permission preset</label>
-            <div className="settings-preset">
-              <select
-                id={`${id}-preset`}
-                value={draft.permissionPreset}
-                aria-describedby={`${id}-preset-hint`}
-                onChange={(event) => {
-                  const preset = PRESETS.find((item) => item === event.target.value);
-                  if (preset !== undefined) change({ permissionPreset: preset });
-                }}
-              >
-                {PRESETS.map((preset) => (
-                  <option key={preset} value={preset}>
-                    {PRESET_LABELS[preset]}
-                  </option>
-                ))}
-              </select>
-              {draft.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
-            </div>
-            <div className="hint" id={`${id}-preset-hint`}>
-              {draft.permissionPreset === "full_auto" ? (
-                <p className="settings-warning" role="note">
-                  Each new agent runs on Full auto. {FULL_AUTO_WARNING}
-                </p>
-              ) : (
-                <>
-                  {PRESET_HELP[draft.permissionPreset].map((line) => (
-                    <p key={line}>{line}</p>
-                  ))}
-                  <p>{CLAUDE_SETTINGS_HELP}</p>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="settings-field">
-            <label htmlFor={`${id}-worker`}>When the context is full: agents</label>
-            <select
-              id={`${id}-worker`}
-              value={draft.workerPolicy}
-              aria-describedby={`${id}-worker-hint`}
-              onChange={(event) => {
-                const policy = POLICIES.find((item) => item === event.target.value);
-                if (policy !== undefined) change({ workerPolicy: policy });
-              }}
-            >
-              {POLICIES.map((policy) => (
-                <option key={policy} value={policy}>
-                  {POLICY_TEXT[policy].label}
-                </option>
-              ))}
-            </select>
-            <p className="hint" id={`${id}-worker-hint`}>
-              {POLICY_TEXT[draft.workerPolicy].hint}
-            </p>
-          </div>
-
-          <div className="settings-field">
-            <label htmlFor={`${id}-moderator`}>When the context is full: the moderator</label>
-            <select
-              id={`${id}-moderator`}
-              value={draft.moderatorPolicy}
-              aria-describedby={`${id}-moderator-hint`}
-              onChange={(event) => {
-                const policy = POLICIES.find((item) => item === event.target.value);
-                if (policy !== undefined) change({ moderatorPolicy: policy });
-              }}
-            >
-              {POLICIES.map((policy) => (
-                <option key={policy} value={policy}>
-                  {POLICY_TEXT[policy].label}
-                </option>
-              ))}
-            </select>
-            <p className="hint" id={`${id}-moderator-hint`}>
-              {POLICY_TEXT[draft.moderatorPolicy].hint}
-            </p>
-          </div>
-
-          <div className="settings-field">
-            <label htmlFor={`${id}-threshold`}>Threshold (percent)</label>
-            <input
-              id={`${id}-threshold`}
-              type="text"
-              inputMode="numeric"
-              autoComplete="off"
-              value={draft.threshold}
-              aria-invalid={shownThreshold !== null}
-              aria-describedby={`${id}-threshold-hint${shownThreshold !== null ? ` ${id}-threshold-error` : ""}`}
-              onChange={(event) => change({ threshold: event.target.value })}
-              onBlur={() => setChecked(true)}
-            />
-            <p className="hint" id={`${id}-threshold-hint`}>
-              The share of the context window that starts the policy. {THRESHOLD_MIN} to{" "}
-              {THRESHOLD_MAX}.
-            </p>
-            {shownThreshold !== null && (
-              <p className="field-error" id={`${id}-threshold-error`}>
-                {shownThreshold}
-              </p>
-            )}
-          </div>
-
-          <div className="settings-field">
-            <label className="settings-check">
-              <input
-                type="checkbox"
-                checked={draft.worktree}
-                aria-describedby={`${id}-worktree-hint`}
-                onChange={(event) => change({ worktree: event.target.checked })}
-              />
-              Own git worktree
-            </label>
-            <p className="hint" id={`${id}-worktree-hint`}>
-              Only when the room has a git repository. An agent that uses an existing session has no
-              worktree.
-            </p>
-          </div>
-
-          <div className="settings-actions">
-            <button type="submit" className="primary" disabled={!dirty}>
-              {busy ? "Saving…" : "Save"}
-            </button>
-            <button
-              type="button"
-              disabled={!dirty}
-              onClick={() => {
-                setDraft(saved);
-                setChecked(false);
-                setFailure(null);
-              }}
-            >
-              Undo changes
-            </button>
-          </div>
-        </fieldset>
-      </form>
-      <div aria-live="polite">{status !== null && <p className="hint">{status}</p>}</div>
-      {failure !== null && (
-        <p className="field-error" role="alert">
-          The defaults were not saved: {errorText(failure)}
-        </p>
-      )}
+      <div className="settings-groups">
+        {group(
+          "providersGroup",
+          props.providersGroup != null && <ProvidersGroup {...props.providersGroup} />,
+        )}
+        <AgentDefaultsGroup
+          defaults={props.defaults}
+          providers={props.providers ?? NO_PROVIDERS}
+          loadModels={props.loadModels ?? noModels}
+          onSave={props.onSave}
+        />
+        {group(
+          "roomDefaultsGroup",
+          props.roomDefaultsGroup != null && <RoomDefaultsGroup {...props.roomDefaultsGroup} />,
+        )}
+        {group(
+          "notificationsGroup",
+          props.notificationsGroup != null && <NotificationsGroup {...props.notificationsGroup} />,
+        )}
+        {group("dataGroup", props.dataGroup != null && <DataGroup {...props.dataGroup} />)}
+      </div>
     </section>
   );
 }

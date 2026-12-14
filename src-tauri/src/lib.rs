@@ -17,6 +17,7 @@ pub mod hub;
 pub mod instance;
 pub mod logging;
 pub mod model;
+pub mod notify;
 pub mod process;
 pub mod state;
 pub mod store;

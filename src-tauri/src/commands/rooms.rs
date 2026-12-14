@@ -255,6 +255,9 @@ pub async fn post_message(
 /// the hub finds the human member from the room. The UI cannot give a member
 /// ID as the sender.
 ///
+/// M4 (`docs/design-m4.md`, section 7.4): `draft.urgent` goes to the hub as
+/// it is. The hub refuses or stores it (issue 2.1).
+///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
@@ -270,6 +273,7 @@ pub async fn post_message_with(
         room = %room_id,
         recipients = draft.to.len(),
         bytes = draft.body.len(),
+        urgent = draft.urgent,
         "command"
     );
     core.hub()

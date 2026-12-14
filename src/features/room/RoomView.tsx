@@ -3,6 +3,8 @@ import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
 import type { DecisionDraft } from "../../bindings/DecisionDraft";
+import type { ExportFormat } from "../../bindings/ExportFormat";
+import type { ExportReceipt } from "../../bindings/ExportReceipt";
 import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
@@ -23,6 +25,7 @@ import { Composer } from "../composer/Composer";
 import { MembersPanel } from "../members/MembersPanel";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { roomWarnings } from "../members/presetWarning";
+import { RoomActions } from "../roomSettings/RoomActions";
 import { RoomSettings } from "../roomSettings/RoomSettings";
 import { Timeline } from "../timeline/Timeline";
 import { TranscriptDrawer } from "../transcript/TranscriptDrawer";
@@ -137,6 +140,11 @@ export type RoomCalls = {
   /** Reads the turns before the first one of the drawer. */
   loadOlderTurns: () => Promise<void>;
   closeTranscript: () => void;
+  // M4 (docs/design-m4.md, sections 8.2, 8.3 and 14.3): the room actions.
+  /** Exports the room. The core opens the save panel. `null`: the user cancelled. */
+  exportRoom: (format: ExportFormat) => Promise<ExportReceipt | null>;
+  /** Deletes the room. The core refuses a room that is not closed. */
+  deleteRoom: () => Promise<void>;
 };
 
 export type RoomViewProps = {
@@ -198,8 +206,9 @@ const NO_NAMES: readonly string[] = [];
  * name or an element of this file.
  *
  * The header holds the room controls (Pause or Resume, Close, Reopen, Room
- * settings) and the reason of a pause. Room settings opens `RoomSettings`
- * below the controls. The app mounts one `RoomView` for each room (a `key`),
+ * settings), the room actions (`RoomActions`, M4: Export and Delete room)
+ * and the reason of a pause. Room settings opens `RoomSettings` below the
+ * controls. `RoomActions` shows for each room state, also for a closed room. The app mounts one `RoomView` for each room (a `key`),
  * so a switch of the room starts each local state again.
  */
 export function RoomView(props: RoomViewProps): JSX.Element {
@@ -319,6 +328,14 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           onAction={calls.setRoomState}
           onToggleSettings={() => setSettingsOpen((open) => !open)}
         />
+        {/* M4: Export and Delete room (Delete only for a closed room). It
+            shows nothing until issue 4.3 builds it. */}
+        <RoomActions
+          room={summary}
+          members={members}
+          onExport={calls.exportRoom}
+          onDelete={calls.deleteRoom}
+        />
         {summary.brief.length > 0 && (
           // A long brief scrolls in a box of some lines, so that it cannot
           // take the height of the timeline. The box takes the focus, so that
@@ -371,6 +388,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           <Composer
             members={activeMembers}
             disabled={summary.state === "closed"}
+            roomRunning={summary.state === "running"}
             onSend={send}
             {...composerM3}
           />

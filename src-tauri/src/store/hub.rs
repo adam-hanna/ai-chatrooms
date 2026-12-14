@@ -1578,6 +1578,51 @@ async fn write_decision(
     Ok(())
 }
 
+/// What [`HubWriter::delete_room`] deleted (`docs/design-m4.md`, section
+/// 8.3): the worktree paths of the members for the confirmation text, and
+/// the member IDs for the scratch folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeletedRoom {
+    pub worktrees: Vec<String>,
+    pub members: Vec<MemberId>,
+}
+
+/// The M4 writes (`docs/design-m4.md`, section 4.2). Issue 2.1 builds them;
+/// until then each one returns [`StoreError::NotImplemented`].
+impl HubWriter {
+    /// Like [`Self::claim_deliveries`] (design 3.3, PRD 7.4 size limit), but
+    /// only the `pending` deliveries of the member whose message has
+    /// `urgent = 1`, in `seq` order. A paused or closed room, or a removed
+    /// member, gives an empty list. The turn limits are not checked: a steer
+    /// starts no turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn claim_urgent_deliveries(
+        &mut self,
+        member: &MemberId,
+        input: &InputId,
+    ) -> StoreResult<Vec<(Delivery, Message)>> {
+        let _ = (member, input);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Deletes each row of a `closed` room in one transaction (section
+    /// 8.3). `InvalidState` for a room that is not closed. Returns the
+    /// worktree paths and the member IDs, for the confirmation text and the
+    /// scratch folders. It is the one `DELETE` of supervisor tables outside
+    /// the supervisor writer (`tests/architecture.rs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn delete_room(&mut self, room: &RoomId) -> StoreResult<DeletedRoom> {
+        let _ = room;
+        Err(StoreError::NotImplemented)
+    }
+}
+
 /// Fixtures for the tests of the store. They write only through the store
 /// API, so that the tests of the other files write no SQL to the hub tables.
 #[cfg(test)]

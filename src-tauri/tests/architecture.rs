@@ -41,11 +41,62 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// The directories that must not name a provider.
-const PROVIDER_FREE: &[&str] = &["hub", "supervisor", "bus_mcp", "store", "model", "worktree"];
+/// The directories that must not name a provider. M4 adds `catalog`
+/// (`docs/design-m4.md`, sections 2 and 5.1).
+const PROVIDER_FREE: &[&str] = &[
+    "hub",
+    "supervisor",
+    "bus_mcp",
+    "store",
+    "model",
+    "worktree",
+    "catalog",
+    "notify",
+];
+
+/// M4: the provider-free directory that a later M4 issue makes: `export`
+/// (issue 4.1). The check reads it when it exists. When its issue merges,
+/// the directory moves to [`PROVIDER_FREE`].
+const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &["export"];
 
 /// The only file that writes the hub tables.
 const HUB_WRITER_FILE: &str = "store/hub.rs";
+
+/// M4 (`docs/design-m4.md`, section 4.2): the writer of the supervisor
+/// tables, and the one function outside it that may `DELETE` from them.
+const SUPERVISOR_WRITER_FILE: &str = "store/supervisor.rs";
+const SUPERVISOR_DELETE_EXCEPTION: (&str, &str) = ("store/hub.rs", "delete_room");
+
+/// A `DELETE` from a supervisor table (`turns`, `turn_events`, `sessions`,
+/// `approvals`) in an SQL string.
+static SUPERVISOR_DELETE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\bdelete\s+from\s+(?:(?:main|temp)\s*\.\s*)?["`\[]?(?:turns|turn_events|sessions|approvals)\b"#,
+    )
+    .unwrap()
+});
+
+/// Each line of `source` with a `DELETE` from a supervisor table that is not
+/// in the body of the function `allowed` (`None`: no function may).
+fn supervisor_deletes(source: &str, allowed: Option<&str>) -> Vec<usize> {
+    let lexed = lex(source);
+    let body = allowed.and_then(|name| {
+        let definition = Regex::new(&format!(r"\bfn\s+{name}\b")).unwrap();
+        let hit = definition.find(&lexed.code)?;
+        let open = hit.end() + lexed.code[hit.end()..].find('{')?;
+        let close = close_of(&lexed.code, open)?;
+        Some(line_at(&lexed.code, open)..=line_at(&lexed.code, close))
+    });
+    lexed
+        .strings
+        .iter()
+        .filter(|(line, text)| {
+            SUPERVISOR_DELETE.is_match(text)
+                && !body.as_ref().is_some_and(|lines| lines.contains(line))
+        })
+        .map(|(line, _)| *line)
+        .collect()
+}
 
 /// The only file with platform-specific process code.
 const PLATFORM_FILE: &str = "process/platform.rs";
@@ -792,7 +843,10 @@ fn seam_uses(file: &str, source: &str) -> Vec<String> {
 #[test]
 fn no_provider_name_in_the_provider_free_modules() {
     let mut errors = Vec::new();
-    for dir in PROVIDER_FREE {
+    let present = PROVIDER_FREE_WHEN_PRESENT
+        .iter()
+        .filter(|dir| src_dir().join(dir).is_dir());
+    for dir in PROVIDER_FREE.iter().chain(present) {
         let files = rust_files(&src_dir().join(dir));
         assert!(!files.is_empty(), "src/{dir} has Rust files");
         for (file, source) in files {
@@ -835,6 +889,36 @@ fn only_store_hub_rs_writes_the_hub_tables() {
         "a write to a hub table outside {HUB_WRITER_FILE} (docs/design.md, section 3.2):\n{}",
         errors.join("\n")
     );
+}
+
+/// M4 (`docs/design-m4.md`, section 4.2): only `store/supervisor.rs`
+/// deletes from the supervisor tables, and `delete_room` of `store/hub.rs`,
+/// which deletes each row of a closed room in one transaction.
+#[test]
+fn only_the_supervisor_writer_and_delete_room_delete_supervisor_rows() {
+    let mut errors = Vec::new();
+    for (file, source) in rust_files(&src_dir()) {
+        if file == SUPERVISOR_WRITER_FILE {
+            continue;
+        }
+        let allowed =
+            (file == SUPERVISOR_DELETE_EXCEPTION.0).then_some(SUPERVISOR_DELETE_EXCEPTION.1);
+        for line in supervisor_deletes(&source, allowed) {
+            errors.push(format!("{file}:{line}"));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "a DELETE of a supervisor table outside store/supervisor.rs and delete_room:\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn the_supervisor_delete_check_permits_only_the_named_function() {
+    let source = "fn delete_room() {\n    q(\"DELETE FROM turns WHERE x\");\n}\nfn other() {\n    q(\"delete from approvals\");\n    q(\"SELECT * FROM sessions\");\n}\n";
+    assert_eq!(supervisor_deletes(source, Some("delete_room")), [5]);
+    assert_eq!(supervisor_deletes(source, None), [2, 5]);
 }
 
 #[test]

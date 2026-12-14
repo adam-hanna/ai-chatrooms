@@ -599,6 +599,22 @@ impl SupervisorStore {
     }
 }
 
+/// The M4 write of #311 (`docs/design-m4.md`, sections 4.2 and 13.1). Issue
+/// 1.3 builds it; until then it returns [`StoreError::NotImplemented`].
+impl SupervisorStore {
+    /// Clears the handoff note that waits for the next start of the member
+    /// (the note of its newest ended session row when no open row exists).
+    /// Returns true when it cleared one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn drop_handoff_note(&mut self, member: &MemberId) -> StoreResult<bool> {
+        let _ = member;
+        Err(StoreError::NotImplemented)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
