@@ -107,7 +107,7 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 
 M4 has two live files (`docs/design-m4.md`, sections 15.2 and 15.3). Each one exists only after the issue that adds it merges. Run them only when the owner approves the run.
 
-- `live_m4_checks` (issue #315 adds `l1` and `l2`, issue #325 adds `l5`): the live checks of the steer and of the API-key route. `AICHATROOMS_LIVE_M4_GROUPS` selects groups, a comma list of `l1` (Claude steer), `l2` (Codex steer) and `l5`, by the rules of `live_common::groups` (only an absent variable runs each group). The cap of `l1` and `l2` together is 7 real turns and 1 compaction step. `l5` spends 2 turns on the owner's own API key, not on the subscription, and needs an owner step: run it only with the owner at the machine, and never print, log or write the key. `docs/drivers.md`, "M4 live checks", gives the details:
+- `live_m4_checks` (issue #315 adds `l1` and `l2`, issue #325 adds `l5`): the live checks of the steer and of the API-key route. `AICHATROOMS_LIVE_M4_GROUPS` selects groups, a comma list of `l1` (Claude steer), `l2` (Codex steer) and `l5`, by the rules of `live_common::groups` (only an absent variable runs each group). The cap of `l1` and `l2` together is 7 real turns and 1 compaction step. `l5` spends 2 turns on the owner's own API key, not on the subscription, and needs an owner step: run it only with the owner at the machine, and never print, log or write the key. `docs/drivers.md`, "M4 live checks (#315)", gives the details:
 
   ```sh
   AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
@@ -207,8 +207,8 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - A message is committed to SQLite before any delivery for it is attempted.
 - All hub mutations go through one channel to one task. No other code writes messages, deliveries or routing rows.
 - The supervisor is the only code that calls a driver. A member runs one turn at a time. The supervisor enforces this itself: neither CLI refuses a second turn (PRD 7.4).
-- Provider names stay out of `hub/`, `supervisor/`, `bus_mcp/`, `store/`, `model/`, `worktree/`, `catalog/`, `notify/` and `export/`, and out of `src/features/` and `src/state/` of the UI (a frontend test checks the UI). Anything provider-specific belongs in `drivers/` or `providers.json`. Model names never go in Rust source. `providers.json` holds data only: no flag that a driver passes, no route variable and no rule that weakens a safety check (`docs/design-m4.md`, sections 2 and 5.1).
-- No Tauri command takes a file path from the UI to write or to run. The core opens each file panel itself, and the webview gets no dialog, opener or notification permission (`docs/design-m4.md`, sections 2 and 6.5).
+- Provider names stay out of `hub/`, `supervisor/`, `bus_mcp/`, `store/`, `model/`, `worktree/`, `catalog/`, `notify/` and `export/`. From issue #314, they also stay out of `src/features/` and `src/state/` of the UI: a frontend test checks it, with an allow list for the files that still have such text until issue #329 moves the text to the catalog. Anything provider-specific belongs in `drivers/` or `providers.json`. Model names never go in Rust source. `providers.json` holds data only: no flag that a driver passes, no route variable and no rule that weakens a safety check (`docs/design-m4.md`, sections 2 and 5.1).
+- No Tauri command takes from the UI the path of a file that the core writes (an export) or starts as a program (a CLI). The core opens the file panel for such a path itself, and the webview gets no dialog, opener or notification permission (`docs/design-m4.md`, sections 2 and 6.5).
 - The hub never waits for the supervisor. A command that needs both calls the supervisor first and the hub after it (`docs/design-m4.md`, section 8.3): an actor that stops can need the hub, so a wait in the hub task could lock both.
 - `from` on a message is always derived from the member token. No tool accepts a sender name.
 - The UI holds no source of truth. It renders state from the core and sends user actions.
@@ -245,7 +245,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - Hub and supervisor tests use a scripted `FakeDriver`. No unit test may need a real CLI.
 - Every routing rule in PRD 7.2 and every guardrail in PRD 7.5 has a unit test.
 - A property test covers interleaved sends, turn completions and simulated crashes: `seq` has no gaps, and every delivery ends `done` or `failed`.
-- The property tests of the supervisor state machine (`supervisor/machine/mod.rs`) run 10 000 cases each, about 1 s in CI. For a long local run, set `MACHINE_PROPERTY_CASES=<count>`, for example `MACHINE_PROPERTY_CASES=200000 pnpm --dir <worktree> test:rust --lib supervisor::machine::tests::property`. Do not lower the default in a commit: the rare interleavings come only at a high count.
+- The properties in `tests::property` of `supervisor/machine/mod.rs` (the supervisor state machine) run 10 000 cases each, about 1 s in CI. For a long local run, set `MACHINE_PROPERTY_CASES=<count>`, for example `MACHINE_PROPERTY_CASES=200000 pnpm --dir <worktree> test:rust --lib supervisor::machine::tests::property`. Do not lower the default in a commit: the rare interleavings come only at a high count.
 - Tests against real CLIs run only when `AICHATROOMS_LIVE_TESTS=1`.
 - Driver parser tests replay recorded CLI output from `src-tauri/tests/fixtures/`. A missing fixture for a tested CLI version fails the test.
 
