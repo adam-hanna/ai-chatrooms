@@ -1,0 +1,21 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.177.4",
+  "recorded": "2026-12-14",
+  "what": "Issue #315, check L2 (design-m4 7.3). One `codex app-server` process, one thread on `approvalPolicy: \"never\"` and the `read-only` sandbox. Turn D: `sleep 6`, then `sleep 5`; two `turn/steer` requests with `clientUserMessageId` 1.5 s after the `item/started` of the first command: each `userMessage` item comes 3 ms after the reply, with `clientId` set to the `clientUserMessageId`, while the command still runs. Turn E: `sleep 12`; a steer, then `turn/interrupt` 0.5 s later: the `userMessage` item of the steer before `turn/completed` (`interrupted`); `thread/read` with `includeTurns: true` (the turns are `REMOVED` in the copy). Turn F: a plain turn. Then `thread/compact/start` and a `turn/steer` at the `turn/started` of the compaction: the error -32600 `cannot steer a compact turn` with `codexErrorInfo.activeTurnNotSteerable.turnKind: \"compact\"`. New kinds for this version: `deprecationNotice` (after `thread/read` with `includeTurns: true`), `item/started/contextCompaction`, `item/completed/contextCompaction`.",
+  "program": "codex",
+  "args": [
+    "app-server",
+    "-c",
+    "thread_unload_delay_secs=0"
+  ],
+  "launch": "The raw protocol of the live test `live_m4_checks` (`m4_checks_l1_l2`, group `l2`), with the thread parameters of `thread_start_params` of the driver, model gpt-5.6-luna, effort low. A wrapper copied stdout to a file; the test filtered and scrubbed the copy (`live_m4_checks.rs`, `live_common/filter.rs`, `live_common/record.rs`). `stdin.txt` holds the lines that the test wrote to stdin. `timeline.jsonl` holds the order of each stdin and stdout line, with the milliseconds since the start of the process (a JSON-RPC reply has no `emittedAtMs`).",
+  "changes": [
+    "The temporary folders are `/TMP/...`, and the home directory is `/HOME`.",
+    "The bus URL holds `<token>` in place of the member token. The `config/read` reply and the `turns` of the two `thread/read` replies are `REMOVED`. The copy step wrote `installationId` as all zeros, the form of the other fixtures (the scrub of the run wrote `REMOVED`).",
+    "The copy step replaced the thread ID with `00000000-0000-7000-8000-000000000002`."
+  ],
+  "thread_read": "The copy removed the turns of the two `thread/read` replies. The `results.md` of the run gives their summary (labels of the test, no text): after turn E, 2 turns, turn E has the status `interrupted` and the `userMessage` items [prompt E, steer 3]; after turn F, 3 turns, turn E unchanged.",
+  "stdin_lines": 16,
+  "stdout_lines": 108
+}
