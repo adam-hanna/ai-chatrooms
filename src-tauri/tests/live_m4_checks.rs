@@ -2226,15 +2226,26 @@ async fn group_l2(ctx: &Ctx) -> Result<(), String> {
                     in_read(&read_f),
                     status_f.as_deref().unwrap_or("none"),
                     yes_no(seen_f),
-                    // codex-cli 0.177.4 sends the item milliseconds after
-                    // the accept (the run of 14 December 2026), so the item
-                    // can come before the interrupt. The answer is the text
-                    // in the thread and in the next turn.
-                    match (accepted, kept, item_before_end) {
+                    // The rule of design-m4 7.3 goes by the item: an item
+                    // before `turn/completed` puts the steer in the inputs
+                    // of the stopped turn; with no item, the case of the
+                    // row. codex-cli 0.177.4 sends the item milliseconds
+                    // after the accept (#315), so the second case is rare.
+                    match (accepted, item_before_end, kept) {
                         (false, ..) => "not decided (the steer was refused)",
-                        (true, true, true) => "kept (the item came before the interrupt)",
-                        (true, true, false) => "kept (with no item before the end of the turn)",
-                        (true, false, _) => "not kept",
+                        (true, true, true) => {
+                            "item before turn/completed: kept (the inputs of the stopped turn)"
+                        }
+                        (true, true, false) => {
+                            "item before turn/completed, but the text is not kept (a contradiction \
+                             of #315: check the rule)"
+                        }
+                        (true, false, true) => {
+                            "no item before turn/completed: kept (the case of the row, seen)"
+                        }
+                        (true, false, false) => {
+                            "no item before turn/completed: not kept (the case of the row, seen)"
+                        }
                     }
                 ),
             );
@@ -2505,10 +2516,17 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 
 type GroupFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
 
+/// The code of a group. A group with no code (a new name in `GROUPS`, for
+/// example `l5` before issue 3.2 adds its code) is an error, so that it never
+/// spends the plan of another group.
 fn group_future<'a>(ctx: &'a Ctx, group: &str) -> GroupFuture<'a> {
     match group {
         "l1" => Box::pin(group_l1(ctx)),
-        _ => Box::pin(group_l2(ctx)),
+        "l2" => Box::pin(group_l2(ctx)),
+        other => {
+            let error = format!("the group {other} has no code in this test");
+            Box::pin(async move { Err(error) })
+        }
     }
 }
 
@@ -2744,6 +2762,139 @@ fn m4_checks_0_the_helpers_with_no_process() {
         ]
     );
     assert!(thread_user_texts(&json!({})).is_empty());
+
+    // The facts of the #315 recordings that design-m4 7.3 rests on. A new
+    // scrub of a fixture must keep them.
+    l1_recording_facts();
+    l2_recording_facts();
+}
+
+/// L1 (`claude-2.1.341/turn-control/steer-l1`): the lifecycle of each
+/// input, the interrupt reply and the `result` lines.
+fn l1_recording_facts() {
+    let log = fixture_lines("claude-2.1.341/turn-control/steer-l1/stdout.jsonl");
+    let stdin = fixture_lines("claude-2.1.341/turn-control/steer-l1/stdin.jsonl");
+    let users: Vec<String> = stdin
+        .iter()
+        .filter(|line| line["type"] == "user")
+        .map(|line| line["uuid"].as_str().unwrap().to_owned())
+        .collect();
+    let [prompt_a, one, two, three, prompt_b, four] = users.as_slice() else {
+        panic!("six user lines: {users:?}");
+    };
+    // L1.1, L1.2: both steers start at the boundary of command 1.
+    for steer in [one, two] {
+        let started = lifecycle_at(&log, steer, "started").unwrap();
+        assert!(started > tool_use_at(&log, 0).unwrap());
+        assert!(started < tool_use_at(&log, 1).unwrap());
+        // L1.3: a started steer of an interrupted turn ends `cancelled`.
+        assert_eq!(lifecycle(&log, steer), ["queued", "started", "cancelled"]);
+    }
+    assert_eq!(
+        lifecycle(&log, prompt_a),
+        ["queued", "started", "cancelled"]
+    );
+    // L1.3: the waiting steer: `cancelled` with no `started`, and only it in
+    // the `cancelled` list of the reply.
+    assert_eq!(lifecycle(&log, three), ["queued", "cancelled"]);
+    let reply = log
+        .iter()
+        .find(|line| text_at(line, "/response/request_id") == "l1-interrupt")
+        .unwrap();
+    assert_eq!(
+        strings(&reply["response"]["response"]["cancelled"]),
+        std::slice::from_ref(three)
+    );
+    assert!(strings(&reply["response"]["response"]["still_queued"]).is_empty());
+    let results = result_indexes(&log);
+    assert_eq!(results.len(), 3);
+    let first = &log[results[0]];
+    assert_eq!(text_at(first, "/subtype"), "error_during_execution");
+    assert_eq!(text_at(first, "/terminal_reason"), "aborted_tools");
+    assert_eq!(
+        strings(&first["user_message_uuids"]),
+        [prompt_a.clone(), one.clone(), two.clone()]
+    );
+    // L1.4: the held steer starts after the result of turn B, with a new
+    // init that lists it.
+    assert_eq!(
+        lifecycle(&log, prompt_b),
+        ["queued", "started", "completed"]
+    );
+    assert_eq!(lifecycle(&log, four), ["queued", "started", "completed"]);
+    assert!(lifecycle_at(&log, four, "started").unwrap() > results[1]);
+    assert_eq!(
+        strings(&log[results[1]]["user_message_uuids"]),
+        std::slice::from_ref(prompt_b)
+    );
+    assert_eq!(
+        strings(&log[results[2]]["user_message_uuids"]),
+        std::slice::from_ref(four)
+    );
+    assert!(
+        inits(&log)
+            .iter()
+            .any(|init| strings(&init["user_message_uuids"]) == std::slice::from_ref(four))
+    );
+}
+
+/// L2 (`codex-0.177.4/turn-control`): `clientId`, the interrupted turn and
+/// the compaction error.
+fn l2_recording_facts() {
+    let log = fixture_lines("codex-0.177.4/turn-control/stdout.jsonl");
+    let turns: Vec<String> = log
+        .iter()
+        .filter(|line| line["method"] == "turn/started")
+        .map(|line| text_at(&line["params"], "/turn/id").to_owned())
+        .collect();
+    let [turn_d, turn_e, turn_f, compaction] = turns.as_slice() else {
+        panic!("four turns: {turns:?}");
+    };
+    let client_ids = |turn: &str| -> Vec<Value> {
+        user_items(&log, turn)
+            .into_iter()
+            .map(|(client, _)| client)
+            .collect()
+    };
+    // L2.1, L2.2: each steer item carries its `clientUserMessageId`.
+    assert_eq!(
+        client_ids(turn_d),
+        [
+            Value::Null,
+            json!(L2_CLIENT_IDS[0]),
+            json!(L2_CLIENT_IDS[1])
+        ]
+    );
+    assert_eq!(client_ids(turn_f), [Value::Null]);
+    // L2.3: the item of the steer comes before the end of the interrupted
+    // turn.
+    assert_eq!(client_ids(turn_e), [Value::Null, json!(L2_CLIENT_IDS[2])]);
+    let end_e = log
+        .iter()
+        .find(|line| {
+            line["method"] == "turn/completed" && text_at(&line["params"], "/turn/id") == turn_e
+        })
+        .unwrap();
+    assert_eq!(text_at(&end_e["params"], "/turn/status"), "interrupted");
+    // L2.2: the steer items come while the first command still runs.
+    let at = |matches: &dyn Fn(&Value) -> bool| log.iter().position(matches).unwrap();
+    let steer_item = at(&|line| {
+        line["method"] == "item/started" && line["params"]["item"]["clientId"] == L2_CLIENT_IDS[0]
+    });
+    let command_end = at(&|line| {
+        line["method"] == "item/completed"
+            && text_at(&line["params"], "/turnId") == turn_d
+            && text_at(&line["params"], "/item/type") == "commandExecution"
+    });
+    assert!(steer_item < command_end);
+    // L2.4: the steer into the compaction turn gets `activeTurnNotSteerable`.
+    let error = log.iter().find_map(|line| line.get("error")).unwrap();
+    assert_eq!(error["code"], -32600);
+    assert_eq!(
+        error["data"]["codexErrorInfo"]["activeTurnNotSteerable"]["turnKind"],
+        "compact"
+    );
+    assert!(client_ids(compaction).is_empty());
 }
 
 /// The live checks L1 and L2 (issue #315).

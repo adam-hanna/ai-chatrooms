@@ -9,12 +9,13 @@
     "-c",
     "thread_unload_delay_secs=0"
   ],
-  "launch": "The raw protocol of the live test `live_m4_checks` (`m4_checks_l1_l2`, group `l2`), with the thread parameters of `thread_start_params` of the driver, model gpt-5.6-luna, effort low. A wrapper copied stdout to a file; the test filtered and scrubbed the copy (`live_m4_checks.rs`, `live_common/filter.rs`, `live_common/record.rs`). `stdin.txt` holds the lines that the test wrote to stdin.",
+  "launch": "The raw protocol of the live test `live_m4_checks` (`m4_checks_l1_l2`, group `l2`), with the thread parameters of `thread_start_params` of the driver, model gpt-5.6-luna, effort low. A wrapper copied stdout to a file; the test filtered and scrubbed the copy (`live_m4_checks.rs`, `live_common/filter.rs`, `live_common/record.rs`). `stdin.txt` holds the lines that the test wrote to stdin. `timeline.jsonl` holds the order of each stdin and stdout line, with the milliseconds since the start of the process (a JSON-RPC reply has no `emittedAtMs`).",
   "changes": [
     "The temporary folders are `/TMP/...`, and the home directory is `/HOME`.",
     "The bus URL holds `<token>` in place of the member token. The `config/read` reply and the `turns` of the two `thread/read` replies are `REMOVED`. The copy step wrote `installationId` as all zeros, the form of the other fixtures (the scrub of the run wrote `REMOVED`).",
     "The copy step replaced the thread ID with `00000000-0000-7000-8000-000000000002`."
   ],
+  "thread_read": "The copy removed the turns of the two `thread/read` replies. The `results.md` of the run gives their summary (labels of the test, no text): after turn E, 2 turns, turn E has the status `interrupted` and the `userMessage` items [prompt E, steer 3]; after turn F, 3 turns, turn E unchanged.",
   "stdin_lines": 16,
   "stdout_lines": 108
 }

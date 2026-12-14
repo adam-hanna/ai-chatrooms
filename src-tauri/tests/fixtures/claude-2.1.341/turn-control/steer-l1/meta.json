@@ -36,7 +36,7 @@
   "changes": [
     "The temporary folder of the run is `/TMP/aichatrooms-live-m4-VPaMhx`, and the home directory is `/HOME`.",
     "The values of the setup lists of `system/init` (`slash_commands`, `terminal_slash_commands`, `agents`, `skills`, `plugins`) are `REMOVED`.",
-    "The copy step replaced the session ID with `00000000-0000-7000-8000-000000000001`."
+    "The copy step replaced the session ID with `00000000-0000-7000-8000-000000000001`, and `credential_expires_at` with `2027-01-01T00:00:00.000Z`, the value of the other fixtures."
   ],
   "stdin_lines": 9,
   "stdout_lines": 287
