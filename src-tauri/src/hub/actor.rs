@@ -170,13 +170,6 @@ pub(super) struct Hub {
     /// The parts of the context that each claimed input carries
     /// (`docs/design-m2.md`, section 7.1; `docs/design-m3.md`, section 8.5).
     pub(super) input_revs: HashMap<InputId, PartialRevs>,
-    /// Test only, until issue 2.1 stores urgent posts: `post` stores each
-    /// message with `urgent = 1`, so that a test proves the fill of
-    /// `After.urgents` through the real `post` (`docs/design-m4.md`,
-    /// section 7.4). Issue 2.1 removes it with its own test of an urgent
-    /// post.
-    #[cfg(test)]
-    pub(super) test_urgent: bool,
 }
 
 impl Hub {
@@ -197,8 +190,6 @@ impl Hub {
             slot_waiters: HashMap::new(),
             deadlines: BTreeSet::new(),
             input_revs: HashMap::new(),
-            #[cfg(test)]
-            test_urgent: false,
         }
     }
 
@@ -808,12 +799,7 @@ impl Hub {
 
         // 4. Commit the message and its deliveries in one transaction, with
         // the reply decision when it has one.
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut draft = checked.into_new_message(&routing, depth);
-        #[cfg(test)]
-        if self.test_urgent {
-            draft.urgent = true;
-        }
+        let draft = checked.into_new_message(&routing, depth);
         let (message, decision) = match &answered {
             Some(target) => {
                 let decision = RoutingDecision {
@@ -3086,13 +3072,15 @@ mod tests {
         let review_id = h.id(&room, "review").await;
         let mut hub = manual_hub(&mut h).await;
         h.link.take();
-        hub.test_urgent = true;
         let (reply, answer) = oneshot::channel();
         let command = HubCommand::Post {
             origin: PostOrigin::Human {
                 room: room.id.clone(),
             },
-            draft: draft(&["impl", "review"], "now"),
+            draft: MessageDraft {
+                urgent: true,
+                ..draft(&["impl", "review"], "now")
+            },
             reply,
         };
         assert!(hub.handle(command).await.is_none());

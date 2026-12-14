@@ -1205,7 +1205,7 @@ const STUBS_M4_320: &[&str] = &["store/supervisor.rs"];
 
 /// Issue #321 (2.1): the urgent claim and Delete room of the hub and the
 /// store.
-const STUBS_M4_321: &[&str] = &["hub/members.rs", "store/hub.rs"];
+const STUBS_M4_321: &[&str] = &[];
 
 /// Issue #324 (3.1): the steer. Its hooks keep the M3 behaviour and return
 /// no `NotImplemented`.

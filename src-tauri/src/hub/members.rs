@@ -4,9 +4,7 @@
 //! agent, and the adoption of a session at `AddMember`.
 //!
 //! M4 (`docs/design-m4.md`, sections 7.4 and 8.3): `ClaimUrgent` and
-//! `DeleteRoom`. Issue 2.1 builds them; until then each one returns
-//! [`HubError::NotImplemented`]. `MemberEvent` also takes `RouteChanged`
-//! (section 6.3).
+//! `DeleteRoom`. `MemberEvent` also takes `RouteChanged` (section 6.3).
 //!
 //! `actor.rs` dispatches each command to this file. Each command keeps the
 //! rules of that file: it reads the rows that it needs before its write, and
@@ -23,8 +21,8 @@ use crate::events::UiEvent;
 use crate::model::{
     AgentSettings, ContextPolicy, ContextRequest, ContextRevs, ContextTrigger,
     DEFAULT_COMPACT_THRESHOLD, InputId, Member, MemberId, MemberKind, MemberView, NewAgent,
-    NewMember, PermissionPreset, RoomEvent, RoomEventKind, RoomEventView, RoomId, RoomState,
-    SessionId, clamp_compact_threshold,
+    NewMember, PermissionPreset, RoomDeleted, RoomEvent, RoomEventKind, RoomEventView, RoomId,
+    RoomState, SessionId, clamp_compact_threshold,
 };
 use crate::store::DeletedRoom;
 
@@ -287,26 +285,112 @@ impl Hub {
     /// nothing for it. The answer has the shape of `claim_batch` in
     /// `actor.rs`: for a batch, the `MemberChanged` event of the state
     /// before the claim, so that `actor.rs` can return the deliveries of a
-    /// dropped reply. Issue 2.1 builds it.
+    /// dropped reply.
+    ///
+    /// No guardrail gate: a steer starts no turn, so the turn budget, the
+    /// turn rate and the turn slots do not apply (PRD 7.5). The store gives
+    /// nothing in a room that is not `running`, and a removed member gets
+    /// nothing. The other `pending` deliveries of the member stay `pending`
+    /// for its next turn. The claim keeps no `input_revs` entry, so
+    /// `finish_revs` writes nothing for the input: the revisions reach the
+    /// agent in its next delivery turn (design-m2 7.1). No step that can
+    /// fail comes between the commit of the claim and the answer.
     pub(super) async fn claim_urgent(
         &mut self,
         member: &MemberId,
         input: &InputId,
     ) -> Result<(Claim, Option<UiEvent>, After), HubError> {
-        let _ = (member, input);
-        Err(HubError::NotImplemented("claim_urgent"))
+        let recipient = self.member_row(member).await?;
+        if recipient.removed_at.is_some() {
+            return Ok((Claim::Nothing, None, After::default()));
+        }
+        let room = self.room_row(&recipient.room_id).await?;
+        let pending = self.pending_of(&recipient).await?;
+        let roster = self.store.members(&room.id).await?;
+        let claimed = self.writer.claim_urgent_deliveries(member, input).await?;
+        if claimed.is_empty() {
+            return Ok((Claim::Nothing, None, After::default()));
+        }
+        tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed urgent deliveries");
+        // `build` keeps the revisions that the batch would carry. The batch
+        // of a steer carries none: drop them, and the parts.
+        let mut batch = self.build(&recipient, &room, &roster, input, &claimed);
+        self.input_revs.remove(input);
+        batch.roster = None;
+        batch.brief = None;
+        batch.you = None;
+        // An urgent delivery is never re-flagged: it names its recipient.
+        let claimed_count = u32::try_from(
+            claimed
+                .iter()
+                .filter(|(delivery, _)| !delivery.reflagged)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let after = After {
+            events: vec![UiEvent::MemberChanged(MemberView::from_member(
+                &recipient,
+                pending.saturating_sub(claimed_count),
+            ))],
+            ..After::default()
+        };
+        let undo = UiEvent::MemberChanged(MemberView::from_member(&recipient, pending));
+        Ok((Claim::Batch(batch), Some(undo), after))
     }
 
     /// M4: deletes a closed room in one transaction (`docs/design-m4.md`,
     /// section 8.3), then emits `room://deleted`. `InvalidRoomState` for a
     /// room that is not closed. The hub calls no supervisor method: the
-    /// command called `forget_room` first. Issue 2.1 builds it.
+    /// command called `forget_room` first.
+    ///
+    /// The reads come before the one transaction of the store. After the
+    /// commit, the hub forgets what it keeps in memory for the room and its
+    /// members (`last_turn_depths`, `slot_waiters`, `deadlines`,
+    /// `input_revs`), then emits `room://deleted`. A failed delete changes
+    /// nothing, also not the memory of the hub.
     pub(super) async fn delete_room(
         &mut self,
         room: &RoomId,
     ) -> Result<(DeletedRoom, After), HubError> {
-        let _ = room;
-        Err(HubError::NotImplemented("delete_room"))
+        let row = self.room_row(room).await?;
+        if row.state != RoomState::Closed {
+            return Err(HubError::InvalidRoomState { state: row.state });
+        }
+        // The open inputs of the members: an actor that stopped at the
+        // limit of `forget_room` can leave them (`docs/design-m4.md`,
+        // section 8.3).
+        let mut inputs = Vec::new();
+        for member in self.store.members(room).await? {
+            for (delivery, _) in self.store.in_turn_deliveries(&member.id).await? {
+                inputs.extend(delivery.input_id);
+            }
+        }
+
+        let deleted = self.writer.delete_room(room).await?;
+        tracing::info!(
+            room = %room,
+            members = deleted.members.len(),
+            worktrees = deleted.worktrees.len(),
+            "the hub deleted a closed room"
+        );
+
+        // After the commit: no step that can fail the command.
+        for member in &deleted.members {
+            self.last_turn_depths.remove(member);
+        }
+        self.slot_waiters.remove(room);
+        self.deadlines
+            .retain(|(_, deadline_room, _)| deadline_room != room);
+        for input in &inputs {
+            self.input_revs.remove(input);
+        }
+        let after = After {
+            events: vec![UiEvent::RoomDeleted(RoomDeleted {
+                room_id: room.clone(),
+            })],
+            ..After::default()
+        };
+        Ok((deleted, after))
     }
 
     /// Writes a room event after a commit. A failure is logged: the commit
@@ -391,5 +475,122 @@ mod tests {
         ] {
             assert_eq!(event_member(&kind), None, "{kind:?}");
         }
+    }
+
+    // ----- M4: the memory of the hub at a delete (section 8.3) -----
+
+    struct NoLink;
+
+    impl super::super::SupervisorLink for NoLink {
+        fn member_added(&self, _member: MemberId) {}
+        fn wake(&self, _member: MemberId) {}
+        fn stop_member(&self, _member: MemberId, _end_session: bool) {}
+    }
+
+    async fn new_room(hub: &mut Hub, name: &str, repo: &str) -> RoomId {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let spec = crate::model::NewRoom {
+            name: name.into(),
+            brief: String::new(),
+            repo_path: repo.into(),
+            base_branch: None,
+            settings: Default::default(),
+            agents: vec![agent()],
+        };
+        hub.handle(super::super::HubCommand::CreateRoom { spec, reply })
+            .await;
+        answer.await.unwrap().unwrap().room.id
+    }
+
+    /// After a delete, the hub keeps nothing in memory for the room and its
+    /// members, and keeps each entry of another room.
+    #[tokio::test]
+    async fn delete_room_forgets_the_memory_of_the_room_only() {
+        use std::sync::Arc;
+
+        use super::super::PartialRevs;
+        use crate::store::{DATABASE_FILE, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let writer = store.take_hub_writer().unwrap();
+        let sink = Arc::new(crate::events::RecordingSink::new());
+        let mut hub = Hub::new(
+            writer,
+            store.clone(),
+            Arc::new(NoLink),
+            sink,
+            Arc::new(crate::clock::SystemClock),
+        );
+        let repo = dir.path().to_str().unwrap().to_owned();
+        let gone = new_room(&mut hub, "gone", &repo).await;
+        let kept = new_room(&mut hub, "kept", &repo).await;
+        let agent_of = |members: Vec<Member>| {
+            members
+                .into_iter()
+                .find(|member| member.kind == MemberKind::Agent)
+                .unwrap()
+                .id
+        };
+        let a = agent_of(store.members(&gone).await.unwrap());
+        let b = agent_of(store.members(&kept).await.unwrap());
+        // An open input of each agent, with its revisions.
+        let revs = PartialRevs {
+            roster: Some(1),
+            brief: None,
+            prompt: None,
+        };
+        for (room, member, input) in [(&gone, &a, "in-a"), (&kept, &b, "in-b")] {
+            // The human of the room sends one message to the agent.
+            let human = store
+                .members(room)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|row| row.kind == MemberKind::Human)
+                .unwrap();
+            let message = crate::store::NewMessage {
+                room_id: room.clone(),
+                from: human.id,
+                to: vec![member.clone()],
+                kind: crate::model::MessageKind::Message,
+                body: "x".into(),
+                reply_to: None,
+                depth: 0,
+                urgent: false,
+                routing_state: crate::model::RoutingState::Addressed,
+                sent_in_turn: None,
+            };
+            hub.writer
+                .append_message(&message, std::slice::from_ref(member))
+                .await
+                .unwrap();
+            let input = InputId::from(input);
+            hub.writer.claim_deliveries(member, &input).await.unwrap();
+            hub.input_revs.insert(input, revs);
+            hub.last_turn_depths.insert(member.clone(), 2);
+            hub.slot_waiters
+                .entry(room.clone())
+                .or_default()
+                .push_back(member.clone());
+            hub.deadlines.insert((5, room.clone(), 1));
+        }
+        hub.writer
+            .set_room_state(&gone, RoomState::Closed, None)
+            .await
+            .unwrap();
+
+        let (deleted, _after) = hub.delete_room(&gone).await.unwrap();
+        assert!(deleted.members.contains(&a));
+        assert!(!hub.input_revs.contains_key(&InputId::from("in-a")));
+        assert!(hub.input_revs.contains_key(&InputId::from("in-b")));
+        assert!(!hub.last_turn_depths.contains_key(&a));
+        assert!(hub.last_turn_depths.contains_key(&b));
+        assert!(!hub.slot_waiters.contains_key(&gone));
+        assert!(hub.slot_waiters.contains_key(&kept));
+        assert_eq!(
+            hub.deadlines.iter().cloned().collect::<Vec<_>>(),
+            [(5, kept.clone(), 1)]
+        );
     }
 }

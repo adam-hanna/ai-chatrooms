@@ -255,13 +255,17 @@ impl HubWriter {
     /// `pending` deliveries of the member whose message has `urgent = 1`, in
     /// `seq` order. A paused or closed room, or a removed member, gives an
     /// empty list. The turn limits are not checked: a steer starts no turn.
+    /// The size limit counts only the urgent deliveries (issue 2.1).
     pub async fn claim_urgent_deliveries(&mut self, member: &MemberId, input: &InputId)
         -> StoreResult<Vec<(Delivery, Message)>>;
 
     /// Deletes each row of a `closed` room in one transaction (section 8.3).
-    /// `InvalidState` for a room that is not closed. Returns the worktree
-    /// paths and the member IDs, for the confirmation text and the scratch
-    /// folders.
+    /// `Conflict` for a room that is not closed (`StoreError` has no
+    /// `InvalidState`; the hub checks the state first and answers
+    /// `InvalidRoomState`), `NotFound` for an unknown room. Returns the
+    /// worktree paths (each non-empty `worktree_path`) and the member IDs
+    /// (each member, also a removed one), for the confirmation text and the
+    /// scratch folders.
     pub async fn delete_room(&mut self, room: &RoomId) -> StoreResult<DeletedRoom>;
 }
 pub struct DeletedRoom { pub worktrees: Vec<String>, pub members: Vec<MemberId> }
@@ -606,9 +610,10 @@ The Claude parser has the steered inputs since M1 (`StreamParser::on_steer`, the
 
 ### 7.4 The hub
 
-- `post_message` with `urgent: true` (the human only; the bus sends `urgent: false` always). The hub refuses, with `InvalidArguments` and a text for the composer: an empty `to` ("an urgent message needs a recipient"), the kind `fyi`, a room that is not `running`. Else the message is stored with `urgent = 1` and routed by rule 3 of PRD 7.2 as each message.
+- `post_message` with `urgent: true` (the human only; the bus sends `urgent: false` always). The hub refuses, with `InvalidArguments` and a text for the composer, in this order (`check_urgent` in `hub/validate.rs`, after the M1 checks): a sender that is not the human ("only the human can send an urgent message"), a room that is not `running` ("an urgent message needs a running room; resume the room first"; a closed room gives `RoomClosed` first, rule 1), the kind `fyi` ("an fyi message cannot be urgent; select another kind"), a `to` with no member other than the sender ("an urgent message needs a recipient"). Else the message is stored with `urgent = 1` and routed by rule 3 of PRD 7.2 as each message.
 - After the commit, the hub calls `SupervisorLink::urgent(member)` for each agent delivery of the message, after the `wake` of M1. The code path: `Hub::post` (`hub/actor.rs`) adds each such member to a new list `After.urgents`, and `Hub::apply` calls `urgent` for each one after the loop of `After.wakes`. Issue 0.1b builds this glue for real: the fill reads `urgent` of the stored message, so it does nothing until issue 2.1 (`hub/routing.rs`, `store/hub.rs`) stores urgent messages.
-- `HubCommand::ClaimUrgent { member, input, reply: Reply<Claim> }` calls `claim_urgent_deliveries`. The batch has `items` only: `roster`, `brief` and `you` are `None`, and `finish_revs` writes nothing for it. The revisions reach the agent in its next delivery turn (design-m2 7.1, design-m3 8.5).
+- `HubCommand::ClaimUrgent { member, input, reply: Reply<Claim> }` calls `claim_urgent_deliveries`. The batch has `items` only: `roster`, `brief` and `you` are `None`, and `finish_revs` writes nothing for it (no `input_revs` entry). The revisions reach the agent in its next delivery turn (design-m2 7.1, design-m3 8.5). It has no guardrail gate and no `close_decided`; a removed member and a room that is not `running` give `Claim::Nothing`. A batch emits `MemberChanged` with the new pending count; a dropped reply returns the batch to `pending` as `ClaimDeliveries` does.
+- A claimed urgent delivery is `in_turn`, so the member is in `turn_slots` while the steer is open. The member already runs a turn then, so this takes no new slot.
 - The deliveries of the batch are `in_turn` with the input ID of the steer. `FinishInputs` treats them as each other input (design 3.3).
 - A steer starts no turn. It does not count against "turns per agent per hour" or the room turn budget, and takes no turn slot (PRD 7.5). The hub counts a turn at the finish of its inputs with a turn ID (`finish_inputs` in `hub/actor.rs`: one count for each call). So the supervisor finishes the inputs of a turn and the steered inputs that ended in it in **one** `FinishInputs` call. The Claude turn that runs a held steer (7.3) is a turn of the agent: its own `TurnCompleted` gives its own `FinishInputs`, and it counts as each turn counts (PRD 7.5).
 - Depth: a message that the agent sends later in that turn gets the highest depth of the turn inputs plus one (PRD 7.1). The urgent message of the human has depth 0.
@@ -790,7 +795,7 @@ The owner chose: delete for a closed room only; the worktrees stay on disk.
      - does not wait in its loop: it keeps one waiter for the call and answers it from `on_task_end` when no task of these members is left (owner `Actor`, `Cleanup`, `EndSession` or `Forward`);
      - at `Limits::shutdown` of the supervisor after the call, aborts each task of these members that is left (the drop of a driver stops its CLI process through `process/`), waits for the aborts to end, and then answers `Ok`. The delete then goes on: no task of the room is left.
      Issue 0.1b builds it for real.
-  2. `HubCommand::DeleteRoom`: the hub checks `closed` again and calls `delete_room` of the store in one transaction, then emits `room://deleted`.
+  2. `HubCommand::DeleteRoom`: the hub checks `closed` again and calls `delete_room` of the store in one transaction, then forgets its memory of the room and its members (`last_turn_depths`, `slot_waiters`, `deadlines`, and the `input_revs` of the `in_turn` inputs that it read before the delete), then emits `room://deleted`.
 - The hub never waits for the supervisor: an actor that stops can need the hub (`FinishInputs`), so a wait in the hub task could lock both. That is the reason for the order in the command.
 - A reopen between step 1 and step 2 makes step 2 fail with `InvalidRoomState` (the room is not closed). A reopen and a second close between the two steps is a race that leaves actors that stop while the rows go. The dialog of the UI is modal, so the UI cannot make it. It is accepted.
 - Deleted with the rows: the messages, deliveries, routing decisions, room events, turns, turn events, sessions, approvals (also the "Always allow" rules of the members: they are `approvals` rows), the members and the room. After the commit, the command removes the scratch folder of each member (`<data dir>/scratch/<member id>`: `SCRATCH_DIR` in `state.rs`, made by the launch of the actor). An error there is only logged.
@@ -938,7 +943,7 @@ The release job starts the built app as the user would, with no shell environmen
 
 | Item | Place |
 | --- | --- |
-| Size limits: the role and the prompt (`create_room`, `add_member`, Edit), the brief, the keep text of a compaction, the instructions of an adopted session | **M4**, issue 2.1. Limits in `hub/validate.rs` and the commands: role 200 characters, prompt and brief 32 KB (the body limit), keep text 4 KB. The error names the field and the limit. No cut in the renderer. |
+| Size limits: the role and the prompt (`create_room`, `add_member`, Edit), the brief, the keep text of a compaction, the instructions of an adopted session | **M4**, issue 2.1. Limits in `hub/validate.rs` and the commands: role 200 characters, prompt and brief 32 KB (the body limit, in bytes), keep text 4 KB (4096 bytes). The error names the field and the limit. No cut in the renderer. The constants are `MAX_ROLE_CHARS`, `MAX_PROMPT_BYTES`, `MAX_BRIEF_BYTES` and `MAX_KEEP_BYTES` of `hub/validate.rs`. `validate_new_room`, `validate_new_member` and `validate_agent_settings` check the role and the prompt; `validate_new_room` and `update_room` (`hub/lifecycle.rs`) check the brief; `compact_member` checks the keep text before the supervisor gets the request. The instructions of an adopted session are the protocol card of the role, the prompt and the brief, so these limits bound them. |
 | The tray: bidi isolation of the working directory and of file paths | **M4**, issue 4.3 (a path can hide its real end with bidi characters) |
 | `settingsOf` trims the prompt and the role | **M4**, issue 4.3 (the UI must not change user text) |
 | `MACHINE_PROPERTY_CASES` is not in AGENTS.md | **M4**, issue 0.3 |
