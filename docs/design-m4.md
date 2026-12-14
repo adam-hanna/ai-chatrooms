@@ -381,8 +381,20 @@ impl Catalog {   // also `Default`: no entry, `OverlayState::Absent`
     pub fn with_entry(self, id: ProviderId, entry: ProviderEntry) -> Self;        // tests
 }
 
-// catalog/overlay.rs: the reader of section 5.3. Issue 0.1a: a stub that
-// gives `OverlayState::Absent`; issue 1.1 fills it.
+impl ProviderEntry {
+    /// `ProviderStatus.version_tested` (section 6.2). None: an empty text.
+    pub fn version_tested(&self, version_text: &str) -> Option<bool>;
+}
+impl OverlayState {
+    /// `ProviderStatus.catalog_note` (section 5.3). Some only for `Ignored`.
+    pub fn note(&self) -> Option<String>;
+}
+/// The first word `N.N.N` of a version text (section 6.2).
+pub fn version_number(text: &str) -> Option<&str>;
+
+// catalog/overlay.rs: the reader of section 5.3 (issue 1.1).
+pub const USER_FILE: &str = "providers.json";
+pub const MAX_USER_FILE_BYTES: u64 = 256 * 1024;
 pub(super) fn apply(catalog: &mut Catalog, data_dir: &Path) -> OverlayState;
 
 // cli_env/mod.rs: how `ProviderService` gets the catalog.
@@ -398,9 +410,9 @@ pub fn app_factories(catalog: &Catalog) -> Result<Vec<Arc<dyn DriverFactory>>, C
 
 Rules:
 
-- `serde(deny_unknown_fields)` on each object. A provider ID has only lower-case letters, digits, `-` and `_`. An executable name is one path component with no `/`. Each fallback model has at least an `id`. A text is at most 1,000 characters and has no control character but line feed.
+- `serde(deny_unknown_fields)` on each object. A provider ID has only lower-case letters, digits, `-` and `_`. An executable name is one path component with no `/`. Each item of `testedVersions` has the form `N.N.N`. The `displayName` of a provider is not empty. A provider has at most 64 fallback models (`MAX_FALLBACK_MODELS`). Each fallback model has an `id`, no two fallback models of a provider have one `id`, and an absent `displayName` is the `id`; a `displayName` is not empty. The `id` is a plain model name, the rule of the model value of the drivers (`check_model_value` in `drivers/claude/launch.rs`): at most 128 bytes of ASCII letters, digits, `-`, `_`, `.`, `:`, `[` and `]`, with no `-` at the start. So no `id` looks like a flag or holds a space, a control character or a zero-width character, and a model of the list never fails the start of an agent. A text is at most 1,000 characters, has no control character but line feed, and has no zero-width or direction character (U+00AD, U+061C, U+180E, U+200B to U+200F, U+202A to U+202E, U+2060 to U+2064, U+2066 to U+206F, U+FEFF).
 - Each factory of the build must have an entry, and each entry must have a factory: a test checks both directions.
-- The fallback models are model names in a data file, not in Rust source (AGENTS.md rule). The built-in list holds the aliases that the CLI accepts with `--model` (decision 4). The Codex entry has no fallback list (PRD 6.3).
+- The fallback models are model names in a data file, not in Rust source (AGENTS.md rule). The built-in list holds the aliases that the CLI accepts with `--model` (decision 4): `default` (the one `isDefault` model), `opus`, `fable`, `sonnet` and `haiku`, each with the effort levels `low`, `medium`, `high` and `max` (the `initialize` list of Claude Code 2.1.335, `docs/drivers.md`, "Effort levels"). The display names have no version number, because an alias moves to newer models. The Codex entry has no fallback list (PRD 6.3).
 - The Claude driver uses `fallback_models` only when the `initialize` reply has no model list that the parser can read. The factory gives the list to the driver when it makes it. The log says that the fallback list is in use. The agent form shows "The model list of the CLI could not be read. These models come from the app." when `list_models` says so (section 5.4).
 
 ### 5.3 The user file (decision 4)
@@ -408,7 +420,9 @@ Rules:
 The catalog is built in. The owner chose one exception: a user file for the Claude fallback model list. `<data dir>/providers.json` is optional. The app never writes it and never makes it.
 
 - It may set only `schema` and `fallbackModels` of a provider whose built-in entry has a fallback list (Claude Code only; the Codex entry has none, PRD 6.3). Each other key, an unknown provider ID, a provider with no built-in fallback list, a newer or older `schema` than 1, or bad JSON makes the app ignore the whole file.
-- An ignored file gives `OverlayState::Ignored(reason)`, a warning in the log (the reason, not the content), and `ProviderStatus.catalog_note` for each provider. The built-in values apply.
+- The form: `{ "schema": 1, "providers": { "<provider id>": { "fallbackModels": [ … ] } } }`. `schema` and `providers` are required, and each provider object has exactly the key `fallbackModels`. Each model has the form and the rules of the built-in file (5.2). The user list replaces the built-in list. An empty list is allowed: then the driver has no fallback and fails closed, as in M3. A file that names no provider applies and changes nothing.
+- The app also ignores a file that is not a regular file (a folder, a FIFO, a device), a link to nothing, a file that it cannot read, a file that has more than `MAX_USER_FILE_BYTES` (256 KiB), and a file with one key two times in one object (`serde_json::Value` would keep the last value). It follows a link to a regular file. It checks the kind of the path before it opens it, so a FIFO cannot stop the start (a test runs `load` on a FIFO and on a link to a FIFO with a time limit), and it checks the kind of the open file again. Accepted: a FIFO that replaces the file between the check and the open can still make the open wait. That needs write access to the data directory, and a fix needs a platform-specific open with no wait. A bad file never fails `load` and never stops the app.
+- An ignored file gives `OverlayState::Ignored(reason)`, a warning in the log (the reason, not the content), and `ProviderStatus.catalog_note` for each provider (`OverlayState::note`: the reason, "the app uses its built-in values", and "restart the app"). The built-in values apply. A reason names no value and no unknown key of the file (a test checks it), only the names of the schema and the display name of a known provider.
 - The core reads the file one time, at start. A factory gets its `ProviderEntry` by value when `state::start` makes it, so a later read could not reach it. A change of the file needs a restart of the app; the help of the catalog note says so.
 - The rule "a later schema" is: the app reads only the schema versions that it knows. A future app that changes the schema keeps a reader for each older version.
 
@@ -444,7 +458,7 @@ Issue 0.1a makes this change in each layer, with `from_fallback: false` from eac
 | Need | Design |
 | --- | --- |
 | How the CLI was found (PRD 11.8 "detected path") | `ProviderStatus.source` from `FoundBy`. |
-| Untested version warning (PRD 14) | `version_tested`: the first `N.N.N` token of the version text, compared with `testedVersions` of the catalog. `Some(false)` shows a warning; it never blocks. The flag check of `--help` stays the gate (PRD 13). |
+| Untested version warning (PRD 14) | `version_tested`: the first `N.N.N` token of the version text, compared with `testedVersions` of the catalog (`ProviderEntry::version_tested`). A token is a word of the text with the punctuation at its ends and a leading `v` removed, and each `N` is one or more digits (`1.2.3-beta.1` is not a token). `None`: no CLI, or an empty version text. A text with no token is `Some(false)`. `Some(false)` shows a warning and a log warning; it never blocks. The flag check of `--help` stays the gate (PRD 13). |
 | The route (PRD 11.8, 5 (d)) | `ProviderStatus.route`: the route that `ready()` would choose now. The member card and the transcript keep showing `SessionReady.route` of the session (M1). |
 | The CLI path setting (PRD 5 (b)) | `choose_cli_path { provider }`: the core opens a file panel (section 6.5), checks that the file is executable, writes `cli.path.<id>`, and refreshes. `clear_cli_path { provider }` removes the key. The override variable still wins. |
 | Check again | `list_providers { refresh: true }` (exists). The button reads "Check again". It spends no turn (decision 3). The owner chose no limit on the clicks. Each run is bounded: the probe and each CLI check keep their M1 time limits, and a click while a check runs joins that check (no second run). |

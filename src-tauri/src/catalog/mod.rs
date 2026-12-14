@@ -15,9 +15,17 @@
 //! - Each object refuses an unknown key.
 //! - A provider ID has only lower-case letters, digits, `-` and `_`.
 //! - An executable name is one path component with no `/`.
-//! - Each fallback model has an `id`.
-//! - A text has at most [`MAX_TEXT_CHARS`] characters and no control
-//!   character but a line feed.
+//! - Each item of `testedVersions` has the form `N.N.N`
+//!   ([`version_number`]).
+//! - A provider has at most [`MAX_FALLBACK_MODELS`] fallback models. Each
+//!   one has an `id` that is a plain model name ([`check_model_id`]), and
+//!   no two have one `id`. A `displayName` is not empty; an absent one is
+//!   the `id`.
+//! - The `displayName` of a provider is not empty.
+//! - A text has at most [`MAX_TEXT_CHARS`] characters, no control character
+//!   but a line feed, and no zero-width or direction character.
+//!
+//! The user file of section 5.3 (`overlay.rs`) uses the same model rules.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -37,6 +45,13 @@ pub const SCHEMA: u32 = 1;
 
 /// The most characters of one text of the catalog.
 pub const MAX_TEXT_CHARS: usize = 1000;
+
+/// The most fallback models of one provider.
+pub const MAX_FALLBACK_MODELS: usize = 64;
+
+/// The most bytes of the `id` of a fallback model (the limit of the model
+/// value of the drivers).
+pub const MAX_MODEL_ID_BYTES: usize = 128;
 
 /// The facts of each provider of the catalog.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -231,26 +246,11 @@ impl RawEntry {
         check_executable_name(&self.executable_name)?;
         check_text("loginCommand", &self.login_command)?;
         for version in &self.tested_versions {
-            check_text("testedVersions", version)?;
-            if version.trim().is_empty() {
-                return Err("testedVersions has an empty version".to_owned());
+            if version_number(version) != Some(version.as_str()) {
+                return Err("each item of testedVersions must be a version N.N.N".to_owned());
             }
         }
-        let mut fallback_models = Vec::with_capacity(self.fallback_models.len());
-        for model in self.fallback_models {
-            if model.id.trim().is_empty() {
-                return Err("a fallback model has no id".to_owned());
-            }
-            check_text("fallbackModels.id", &model.id)?;
-            let display_name = model.display_name.unwrap_or_else(|| model.id.clone());
-            check_text("fallbackModels.displayName", &display_name)?;
-            fallback_models.push(ModelInfo {
-                id: model.id,
-                display_name,
-                is_default: model.is_default,
-                effort_levels: model.effort_levels,
-            });
-        }
+        let fallback_models = check_models(self.fallback_models)?;
         let texts = self.texts;
         for text in texts.preset_help.values() {
             check_text("presetHelp", text)?;
@@ -280,8 +280,123 @@ impl RawEntry {
     }
 }
 
-/// At most [`MAX_TEXT_CHARS`] characters, and no control character but a
-/// line feed.
+/// Checks the fallback models of a catalog file (section 5.2): each model has
+/// an `id`, no two models have one `id`, and each text keeps the rules of
+/// [`check_text`]. An absent `displayName` is the `id`. The user file of
+/// section 5.3 uses the same rules. An error names no value of the file.
+fn check_models(raw: Vec<RawModel>) -> Result<Vec<ModelInfo>, String> {
+    if raw.len() > MAX_FALLBACK_MODELS {
+        return Err(format!(
+            "it has more than {MAX_FALLBACK_MODELS} fallback models"
+        ));
+    }
+    let mut models: Vec<ModelInfo> = Vec::with_capacity(raw.len());
+    let mut ids = std::collections::HashSet::with_capacity(raw.len());
+    for model in raw {
+        if model.id.trim().is_empty() {
+            return Err("a fallback model has no id".to_owned());
+        }
+        check_model_id(&model.id)?;
+        if !ids.insert(model.id.clone()) {
+            return Err("two fallback models have the same id".to_owned());
+        }
+        let display_name = model.display_name.unwrap_or_else(|| model.id.clone());
+        check_text("fallbackModels.displayName", &display_name)?;
+        if display_name.trim().is_empty() {
+            return Err("a fallback model has an empty displayName".to_owned());
+        }
+        models.push(ModelInfo {
+            id: model.id,
+            display_name,
+            is_default: model.is_default,
+            effort_levels: model.effort_levels,
+        });
+    }
+    Ok(models)
+}
+
+/// The version number of a version text: the first word of the form
+/// `N.N.N` (each `N` one or more digits), with punctuation at its ends and
+/// a leading `v` removed (`docs/design-m4.md`, section 6.2). `None`: the
+/// text has no such word.
+///
+/// Examples: `2.1.341 (Some CLI)` gives `2.1.341`, `some-cli 0.177.4`
+/// gives `0.177.4`, and `tool 1.2.3-beta.1` gives `None`.
+pub fn version_number(text: &str) -> Option<&str> {
+    text.split_whitespace().find_map(|word| {
+        let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let word = word.strip_prefix('v').unwrap_or(word);
+        let mut parts = 0;
+        for part in word.split('.') {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            parts += 1;
+        }
+        (parts == 3).then_some(word)
+    })
+}
+
+impl ProviderEntry {
+    /// `ProviderStatus.version_tested` for the version text of the CLI
+    /// (`docs/design-m4.md`, section 6.2). `None`: the text is empty.
+    /// `Some(true)`: its version number is one of `tested_versions`.
+    /// `Some(false)`: else, also when the text has no version number. The
+    /// UI shows a warning for `Some(false)`. It never blocks a start.
+    pub fn version_tested(&self, version_text: &str) -> Option<bool> {
+        if version_text.trim().is_empty() {
+            return None;
+        }
+        Some(version_number(version_text).is_some_and(|number| {
+            self.tested_versions
+                .iter()
+                .any(|tested| tested.as_str() == number)
+        }))
+    }
+}
+
+impl OverlayState {
+    /// `ProviderStatus.catalog_note` (section 5.3): the text for the UI when
+    /// the app ignored the user file. `None` when the file is absent or
+    /// applied.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::Absent | Self::Applied => None,
+            Self::Ignored(reason) => Some(format!(
+                "The app does not use the file {} in its data folder: {reason}. \
+                 The app uses its built-in values. Correct or remove the file, \
+                 then restart the app.",
+                overlay::USER_FILE
+            )),
+        }
+    }
+}
+
+/// The `id` of a fallback model is a plain model name: at most
+/// [`MAX_MODEL_ID_BYTES`] bytes of ASCII letters, digits, `-`, `_`, `.`,
+/// `:`, `[` and `]`, with no `-` at the start. These are the rules of the
+/// model value of the drivers, so that a model of the list never fails the
+/// start of an agent. Thus no `id` looks like a flag, and none has a space,
+/// a control character or a zero-width character.
+fn check_model_id(id: &str) -> Result<(), String> {
+    let plain = !id.is_empty()
+        && !id.starts_with('-')
+        && id.len() <= MAX_MODEL_ID_BYTES
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '[' | ']'));
+    if plain {
+        Ok(())
+    } else {
+        Err(format!(
+            "a fallback model id is not a plain model name (ASCII letters, digits, \
+             - _ . : [ ], at most {MAX_MODEL_ID_BYTES} bytes, no - at the start)"
+        ))
+    }
+}
+
+/// At most [`MAX_TEXT_CHARS`] characters, no control character but a line
+/// feed, and no zero-width or direction character ([`is_hidden_char`]).
 fn check_text(name: &str, text: &str) -> Result<(), String> {
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(format!("{name} has more than {MAX_TEXT_CHARS} characters"));
@@ -289,7 +404,27 @@ fn check_text(name: &str, text: &str) -> Result<(), String> {
     if text.chars().any(|c| c.is_control() && c != '\n') {
         return Err(format!("{name} has a control character"));
     }
+    if text.chars().any(is_hidden_char) {
+        return Err(format!("{name} has a zero-width or direction character"));
+    }
     Ok(())
+}
+
+/// A character that the UI does not show but that changes the text: the
+/// zero-width characters, the direction marks and controls, the word
+/// joiners, the soft hyphen and the byte order mark.
+fn is_hidden_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
 }
 
 /// One path component: not empty, no `/`, not `.` or `..`, no control
@@ -458,5 +593,178 @@ mod tests {
             CatalogError::Parse(_)
         ));
         assert!(matches!(parse("{"), Err(CatalogError::Parse(_))));
+        // Empty display names.
+        assert!(matches!(
+            bad(&|e| e["displayName"] = json!(" ")),
+            CatalogError::Invalid(_)
+        ));
+        assert!(matches!(
+            bad(&|e| e["fallbackModels"] = json!([{ "id": "m", "displayName": "" }])),
+            CatalogError::Invalid(_)
+        ));
+        // A model id that is not a plain model name.
+        for id in [
+            "-bare",
+            "--bare",
+            "a b",
+            "a\nb",
+            "a\u{202E}b",
+            "a\u{200B}b",
+            "é",
+        ] {
+            assert!(
+                matches!(
+                    bad(&|e| e["fallbackModels"] = json!([{ "id": id }])),
+                    CatalogError::Invalid(_)
+                ),
+                "{id:?}"
+            );
+        }
+        let long_id = "m".repeat(MAX_MODEL_ID_BYTES + 1);
+        assert!(matches!(
+            bad(&|e| e["fallbackModels"] = json!([{ "id": long_id }])),
+            CatalogError::Invalid(_)
+        ));
+        let mut entry = entry_json();
+        entry["fallbackModels"] = json!([
+            { "id": "sonnet[1m]" }, { "id": "a-b_c.d:e" }, { "id": "m".repeat(MAX_MODEL_ID_BYTES) }
+        ]);
+        parse(&file_with(entry)).unwrap();
+        // A hidden character in a text.
+        assert!(matches!(
+            bad(&|e| e["texts"]["presetHelp"]["ask"] = json!("a\u{202E}b")),
+            CatalogError::Invalid(_)
+        ));
+        assert!(matches!(
+            bad(&|e| e["fallbackModels"] = json!([{ "id": "m", "displayName": "M\u{200B}" }])),
+            CatalogError::Invalid(_)
+        ));
+        // Too many models; the limit itself is allowed.
+        let models = |count: usize| {
+            (0..count)
+                .map(|index| json!({ "id": format!("m{index}") }))
+                .collect::<Vec<_>>()
+        };
+        assert!(matches!(
+            bad(&|e| e["fallbackModels"] = json!(models(MAX_FALLBACK_MODELS + 1))),
+            CatalogError::Invalid(_)
+        ));
+        let mut entry = entry_json();
+        entry["fallbackModels"] = json!(models(MAX_FALLBACK_MODELS));
+        parse(&file_with(entry)).unwrap();
+        // A tested version that is not N.N.N, two models with one id.
+        assert!(matches!(
+            bad(&|e| e["testedVersions"] = json!(["1.0"])),
+            CatalogError::Invalid(_)
+        ));
+        assert!(matches!(
+            bad(&|e| e["fallbackModels"] = json!([{ "id": "m" }, { "id": "m" }])),
+            CatalogError::Invalid(_)
+        ));
+    }
+
+    /// Each text of the built-in file, one at a time, over the limit: the
+    /// file is refused. Each text of the file as it is keeps the limit.
+    #[test]
+    fn each_builtin_text_over_the_limit_is_refused() {
+        let file: Value = serde_json::from_str(BUILTIN).unwrap();
+        let long = json!("x".repeat(MAX_TEXT_CHARS + 1));
+        let mut paths: Vec<Vec<String>> = Vec::new();
+        for (id, entry) in file["providers"].as_object().unwrap() {
+            let at = |parts: &[&str]| {
+                let mut path = vec!["providers".to_owned(), id.clone()];
+                path.extend(parts.iter().map(|part| (*part).to_owned()));
+                path
+            };
+            paths.push(at(&["displayName"]));
+            paths.push(at(&["loginCommand"]));
+            for (name, text) in entry["texts"].as_object().unwrap() {
+                if name == "presetHelp" {
+                    for preset in text.as_object().unwrap().keys() {
+                        paths.push(at(&["texts", "presetHelp", preset]));
+                    }
+                } else {
+                    paths.push(at(&["texts", name]));
+                }
+            }
+            for (index, model) in entry["fallbackModels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let index = index.to_string();
+                paths.push(at(&["fallbackModels", &index, "id"]));
+                if model.get("displayName").is_some() {
+                    paths.push(at(&["fallbackModels", &index, "displayName"]));
+                }
+            }
+        }
+        assert!(paths.len() > 10, "{paths:?}");
+        for path in paths {
+            let mut changed = file.clone();
+            let mut at = &mut changed;
+            for part in &path {
+                at = match at {
+                    Value::Array(items) => &mut items[part.parse::<usize>().unwrap()],
+                    other => &mut other[part.as_str()],
+                };
+            }
+            *at = long.clone();
+            assert!(
+                matches!(parse(&changed.to_string()), Err(CatalogError::Invalid(_))),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_version_number_is_the_first_n_n_n_word() {
+        for (text, number) in [
+            ("2.1.341 (Some CLI)", Some("2.1.341")),
+            ("some-cli 0.177.4", Some("0.177.4")),
+            ("tool v10.0.12, build 7", Some("10.0.12")),
+            ("(1.2.3)", Some("1.2.3")),
+            ("tool 1.2 then 3.4.5", Some("3.4.5")),
+            ("tool 1.2.3-beta.1", None),
+            ("tool 1.2.3.4", None),
+            ("tool 1..3", None),
+            ("", None),
+        ] {
+            assert_eq!(version_number(text), number, "{text}");
+        }
+    }
+
+    #[test]
+    fn version_tested_for_a_tested_an_untested_and_a_missing_version() {
+        let mut entry = builtin_entry_for_tests();
+        entry.tested_versions = vec!["1.2.3".to_owned(), "1.3.0".to_owned()];
+        assert_eq!(entry.version_tested("tool 1.2.3"), Some(true));
+        assert_eq!(entry.version_tested("1.3.0 (Tool)"), Some(true));
+        assert_eq!(entry.version_tested("tool 1.2.4"), Some(false));
+        assert_eq!(entry.version_tested("tool 1.2.30"), Some(false));
+        assert_eq!(entry.version_tested("no number here"), Some(false));
+        assert_eq!(entry.version_tested(""), None);
+        assert_eq!(entry.version_tested("  "), None);
+        entry.tested_versions.clear();
+        assert_eq!(entry.version_tested("tool 1.2.3"), Some(false));
+    }
+
+    #[test]
+    fn only_an_ignored_user_file_has_a_note() {
+        assert_eq!(OverlayState::Absent.note(), None);
+        assert_eq!(OverlayState::Applied.note(), None);
+        let note = OverlayState::Ignored("it has no schema".to_owned())
+            .note()
+            .unwrap();
+        assert!(note.contains("it has no schema"), "{note}");
+        assert!(note.contains(overlay::USER_FILE), "{note}");
+        assert!(note.contains("restart the app"), "{note}");
+        assert!(check_text("note", &note).is_ok());
+    }
+
+    fn builtin_entry_for_tests() -> ProviderEntry {
+        let catalog = parse(&file_with(entry_json())).unwrap();
+        catalog.entry(&ProviderId::from("p")).unwrap().clone()
     }
 }
