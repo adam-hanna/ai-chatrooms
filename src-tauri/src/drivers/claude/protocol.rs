@@ -2776,7 +2776,7 @@ mod tests {
             };
             let payload = reply.outcome.unwrap();
             assert_eq!(
-                route_from_account(&payload["account"]),
+                route_from_account(&payload["account"], crate::model::Route::Subscription),
                 Ok(crate::model::Route::Subscription),
                 "{commands} commands, {agents} agents ({} bytes)",
                 line.len()
@@ -2854,7 +2854,7 @@ mod tests {
             };
             let payload = reply.outcome.unwrap();
             assert_eq!(
-                route_from_account(&payload["account"]),
+                route_from_account(&payload["account"], crate::model::Route::Subscription),
                 expected,
                 "{account}"
             );
@@ -3067,8 +3067,14 @@ mod tests {
                         match (full.outcome, pruned.outcome) {
                             (Ok(full), Ok(pruned)) => {
                                 assert_eq!(
-                                    route_from_account(&full["account"]),
-                                    route_from_account(&pruned["account"])
+                                    route_from_account(
+                                        &full["account"],
+                                        crate::model::Route::Subscription
+                                    ),
+                                    route_from_account(
+                                        &pruned["account"],
+                                        crate::model::Route::Subscription
+                                    )
                                 );
                                 assert_eq!(
                                     models_from_initialize(&full).ok(),

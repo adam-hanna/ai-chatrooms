@@ -479,13 +479,47 @@ pub struct InitInfo {
     /// True for the first `system/init` of this parser.
     pub first: bool,
     /// Signal 2 of `docs/drivers.md`, "Claude Code: the signals":
-    /// `apiKeySource` is `"none"` and `served_by_anthropic` is `true`. It is
-    /// necessary for the subscription route, but not sufficient.
-    pub route_signal_ok: bool,
+    /// `apiKeySource` of the turn. The name of a source, never a key. M4: the
+    /// driver compares it with the route of the session
+    /// ([`InitInfo::route_signal`]; `docs/design-m4.md`, section 6.4).
+    pub api_key_source: Option<String>,
+    /// Signal 2: `served_by_anthropic` of the turn. `false` shows a changed
+    /// endpoint.
+    pub served_by_anthropic: Option<bool>,
     /// The MCP servers and their state. `None`: the list is absent or one of
     /// its entries cannot be read (`protocol::read_mcp_servers`); the check
     /// of the turn then fails closed (#140).
     pub mcp_servers: Option<Vec<McpServer>>,
+}
+
+/// The `apiKeySource` of `ANTHROPIC_API_KEY`, the one key variable that the
+/// app keeps on the API-key route (`docs/design-m4.md`, section 6.3). A key
+/// in `env` of a Claude settings file gives the same value (`docs/drivers.md`,
+/// signal 1); the route procedure of `cli_env` refuses that case before a
+/// driver starts.
+pub const KEY_SOURCE: &str = "ANTHROPIC_API_KEY";
+
+/// The `apiKeySource` of a turn with no API key.
+const NO_KEY_SOURCE: &str = "none";
+
+/// The most `interrupt` request IDs that the parser keeps for their replies.
+/// The driver writes at most one or two for each turn.
+pub const MAX_INTERRUPTS: usize = 8;
+
+impl InitInfo {
+    /// Signal 2 matches `route` (`docs/design-m4.md`, section 6.3, the table
+    /// "The route of each turn"): `served_by_anthropic` is `true`, and
+    /// `apiKeySource` is `"none"` on the subscription route and
+    /// [`KEY_SOURCE`] on the API-key route. A missing value fails. On the
+    /// subscription route the signal is necessary, not sufficient: the start
+    /// check of `route_from_account` proves the route.
+    pub fn route_signal(&self, route: Route) -> bool {
+        let source = match route {
+            Route::Subscription => NO_KEY_SOURCE,
+            Route::ApiKey => KEY_SOURCE,
+        };
+        self.served_by_anthropic == Some(true) && self.api_key_source.as_deref() == Some(source)
+    }
 }
 
 /// A prompt that the driver wrote and whose turn did not start (issue #201).
@@ -500,6 +534,9 @@ struct WrittenPrompt {
 #[derive(Debug)]
 struct Turn {
     id: TurnId,
+    /// The CLI started the turn by itself, with no input (#195). The driver
+    /// does not steer into such a turn (`docs/design-m4.md`, section 7.2).
+    by_cli: bool,
     /// The inputs that the turn took, in order.
     inputs: Vec<InputId>,
     /// The IDs of the `tool_use` blocks that gave a `ToolCall`.
@@ -515,6 +552,18 @@ pub struct StreamParser {
     turn: Option<Turn>,
     /// Steered inputs that no turn took yet, in order.
     queued: Vec<InputId>,
+    /// M4: steered inputs that the CLI cancelled before they started, while
+    /// a turn runs: a `command_lifecycle` `cancelled` line with no earlier
+    /// `started`, or the `cancelled` list of an interrupt reply. They end at
+    /// the end of that turn: in its `inputs` when its `result` lists them in
+    /// `user_message_uuids` (a lost `started` line), else in one
+    /// `InputsCancelled` before its `TurnCompleted` (`docs/design-m4.md`,
+    /// section 7.3; #315). Empty while no turn runs.
+    dropped: Vec<InputId>,
+    /// M4: the request IDs of the `interrupt` control requests that the
+    /// driver wrote ([`StreamParser::on_interrupt`]). Their replies hold the
+    /// `cancelled` list.
+    interrupts: Vec<String>,
     session_id: Option<SessionId>,
     /// From `system/status` `"compacting"` to the end of the compaction. No
     /// recording shows if the CLI streams the summary request, and the summary
@@ -662,11 +711,68 @@ impl StreamParser {
         self.command_pending
     }
 
-    /// Forgets the steered inputs that the CLI cancelled, for example those of
-    /// the `cancelled` list of the reply to `interrupt` with
-    /// `cancel_queued: true`. No turn takes them (M3).
-    pub fn on_cancelled(&mut self, inputs: &[InputId]) {
-        self.queued.retain(|queued| !inputs.contains(queued));
+    /// The steered inputs that the CLI cancelled before they started, for
+    /// example those of the `cancelled` list of the reply to `interrupt` with
+    /// `cancel_queued: true`. An input that started, or that is not a waiting
+    /// steered input, is not changed: each input ends one time.
+    ///
+    /// With no running turn, the result holds one `InputsCancelled` for the
+    /// inputs at once. While a turn runs, they end at the end of that turn
+    /// (see the field `dropped`), and the result is empty.
+    ///
+    /// The order is not sure in one case: when the interrupt reply (or the
+    /// `cancelled` line) of a waiting steer comes after the `result` of the
+    /// stopped turn, the `InputsCancelled` comes after its `TurnCompleted`.
+    /// The input still ends one time. No recording shows this order
+    /// (`docs/design-m4.md`, section 7.2).
+    pub fn on_cancelled(&mut self, inputs: &[InputId]) -> Vec<Parsed> {
+        let mut out = Vec::new();
+        self.cancel_queued(inputs, &mut out);
+        out
+    }
+
+    /// Records the request ID of an `interrupt` control request that the
+    /// driver writes. Its reply ends each steered input of its `cancelled`
+    /// list, as [`on_cancelled`](Self::on_cancelled) does. The parser keeps
+    /// at most [`MAX_INTERRUPTS`] IDs.
+    pub fn on_interrupt(&mut self, request_id: &str) {
+        if self.interrupts.len() >= MAX_INTERRUPTS {
+            self.interrupts.remove(0);
+        }
+        self.interrupts.push(request_id.to_owned());
+    }
+
+    /// True while the turn that runs is a turn that the CLI started by itself
+    /// (#195), also when it later took the written prompt (#201).
+    pub fn running_turn_by_cli(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.by_cli)
+    }
+
+    /// Takes the steered inputs that the CLI cancelled in the running turn
+    /// (see the field `dropped`). The driver calls it at an exit, before the
+    /// `TurnCompleted { Failed }` of the turn.
+    pub fn take_dropped(&mut self) -> Vec<InputId> {
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// Ends each waiting steered input of `inputs`: at once with no running
+    /// turn, else at the end of the turn.
+    fn cancel_queued(&mut self, inputs: &[InputId], out: &mut Vec<Parsed>) {
+        let mut now = Vec::new();
+        for input in inputs {
+            let Some(position) = self.queued.iter().position(|queued| queued == input) else {
+                continue;
+            };
+            let input = self.queued.remove(position);
+            if self.turn.is_some() {
+                self.dropped.push(input);
+            } else {
+                now.push(input);
+            }
+        }
+        if !now.is_empty() {
+            out.push(Parsed::Event(DriverEvent::InputsCancelled { inputs: now }));
+        }
     }
 
     /// Forgets each steered input that waits, and returns them in order. The
@@ -714,6 +820,20 @@ impl StreamParser {
     /// Records a steered input: a user message that is written while a turn
     /// runs. The CLI gives it to the running turn at the next tool boundary,
     /// or runs it as the next turn (`docs/drivers.md`, "Steer").
+    ///
+    /// M4 (`docs/design-m4.md`, section 7.3; #315). Each steered input ends
+    /// one time:
+    ///
+    /// - It starts (`command_lifecycle` `started`, or its `uuid` in
+    ///   `user_message_uuids` of a `result`): it is an input of that turn,
+    ///   and its `TurnCompleted` lists it. A later `cancelled` line does not
+    ///   undo the start: the CLI sends `cancelled` for each input of an
+    ///   interrupted turn.
+    /// - The CLI cancels it before it started (`cancelled` with no earlier
+    ///   `started`, or the `cancelled` list of an interrupt reply):
+    ///   `InputsCancelled`, at the end of the running turn (see the field
+    ///   `dropped`), or at once when no turn runs.
+    /// - The process exits first: `Exited` ends it.
     pub fn on_steer(&mut self, input: &InputId) -> DriverResult<()> {
         if self.turn.is_none() {
             return Err(DriverError::Protocol("no turn runs".to_owned()));
@@ -765,8 +885,8 @@ impl StreamParser {
     ///   `Error.message`: at most `MAX_ERROR_BYTES`.
     /// - `TextDelta`: one for each line, at most the size of the line.
     /// - `Control`: only the payload keys that a reader uses.
-    /// - `TurnStarted`, `Usage`, `TurnCompleted`, `Compacted`: at most one
-    ///   each. `Error`: at most two for one `result`. `TurnCompleted.inputs`
+    /// - `TurnStarted`, `Usage`, `TurnCompleted`, `Compacted`,
+    ///   `InputsCancelled`: at most one each. `Error`: at most two for one `result`. `TurnCompleted.inputs`
     ///   holds only inputs that the driver gave.
     ///
     /// Memory, measured by `tests/claude_line_memory.rs` (a counting
@@ -833,6 +953,7 @@ impl StreamParser {
     fn start_turn(&mut self, id: TurnId, input: InputId) -> TurnId {
         let id = self.start_cli_turn(id);
         if let Some(turn) = self.turn.as_mut() {
+            turn.by_cli = false;
             turn.inputs.push(input);
         }
         id
@@ -858,6 +979,7 @@ impl StreamParser {
         self.limit = None;
         self.turn = Some(Turn {
             id: id.clone(),
+            by_cli: true,
             inputs: Vec::new(),
             tool_uses: HashSet::new(),
             context_tokens: None,
@@ -953,7 +1075,10 @@ impl StreamParser {
             Inbound::Assistant(assistant) => self.on_assistant(assistant, out),
             Inbound::User(user) => on_user(user, out),
             Inbound::Result(result) => self.on_result(result, out),
-            Inbound::ControlResponse(reply) => out.push(Parsed::Control(reply)),
+            Inbound::ControlResponse(reply) => {
+                self.on_interrupt_reply(&reply, out);
+                out.push(Parsed::Control(reply));
+            }
             Inbound::ControlRequest(request) => out.push(Parsed::Request(Box::new(request))),
             Inbound::ControlCancelRequest { request_id } => {
                 out.push(Parsed::CancelRequest(request_id));
@@ -1010,8 +1135,8 @@ impl StreamParser {
         out.push(Parsed::Init(InitInfo {
             session_id,
             first,
-            route_signal_ok: init.api_key_source.as_deref() == Some("none")
-                && init.served_by_anthropic == Some(true),
+            api_key_source: init.api_key_source,
+            served_by_anthropic: init.served_by_anthropic,
             mcp_servers: init.mcp_servers,
         }));
     }
@@ -1084,10 +1209,19 @@ impl StreamParser {
                 }
             }
             LifecycleState::Started => {
-                let Some(position) = self.queued.iter().position(|queued| *queued == input) else {
+                let input = if let Some(position) =
+                    self.queued.iter().position(|queued| *queued == input)
+                {
+                    self.queued.remove(position)
+                } else if let Some(position) =
+                    self.dropped.iter().position(|dropped| *dropped == input)
+                {
+                    // `started` after `cancelled` (no recording shows it):
+                    // the model got the input, so the turn takes it.
+                    self.dropped.remove(position)
+                } else {
                     return;
                 };
-                let input = self.queued.remove(position);
                 match self.turn.as_mut() {
                     // The running turn takes the steered input at a tool
                     // boundary.
@@ -1100,9 +1234,41 @@ impl StreamParser {
                     }
                 }
             }
-            LifecycleState::Cancelled => self.queued.retain(|queued| *queued != input),
+            // Only a steered input that did not start is dropped: the CLI
+            // sends `cancelled` also for each input of an interrupted turn
+            // that started (#315). The `result` of that turn lists those.
+            LifecycleState::Cancelled => self.cancel_queued(std::slice::from_ref(&input), out),
             LifecycleState::Queued | LifecycleState::Completed | LifecycleState::Other => {}
         }
+    }
+
+    /// The reply to an `interrupt` of the driver
+    /// ([`on_interrupt`](Self::on_interrupt)): its `cancelled` list names the
+    /// steered inputs that the CLI dropped (#5, #315). An unreadable list
+    /// changes nothing: the `cancelled` lines and the `result` still end each
+    /// input.
+    fn on_interrupt_reply(&mut self, reply: &ControlResponse, out: &mut Vec<Parsed>) {
+        let Some(position) = self
+            .interrupts
+            .iter()
+            .position(|id| *id == reply.request_id)
+        else {
+            return;
+        };
+        self.interrupts.remove(position);
+        let Ok(payload) = &reply.outcome else {
+            debug!("claude: the interrupt failed");
+            return;
+        };
+        let Some(list) = payload.get("cancelled").and_then(Value::as_array) else {
+            return;
+        };
+        let inputs: Vec<InputId> = list
+            .iter()
+            .filter_map(Value::as_str)
+            .map(InputId::from)
+            .collect();
+        self.cancel_queued(&inputs, out);
     }
 
     /// A `rate_limit_event` (#217). The last one tells the state: a refused
@@ -1257,6 +1423,13 @@ impl StreamParser {
 
     /// A `result` that the driver could not read whole, with a stop reason
     /// from its start (issue #170).
+    ///
+    /// Known limit (M4, `docs/design-m4.md`, section 7.3): the parser cannot
+    /// read `user_message_uuids` of such a line. A steer whose `started` line
+    /// was also lost thus stays "held", although the model got it. The CLI
+    /// never starts it again, so the time limit of a held steer (design-m4
+    /// 7.6, row 22) returns it, and the model gets it a second time. It
+    /// needs two lost lines in one turn.
     fn on_lost_result(&mut self, facts: &LostPrefix, stop: StopReason, out: &mut Vec<Parsed>) {
         // Any `result` ends a compaction, and takes the limit mark.
         let compaction_open = std::mem::take(&mut self.compacting);
@@ -1315,7 +1488,10 @@ impl StreamParser {
 
     /// Ends the running turn. `uuids` are the `user_message_uuids` of the
     /// `result`: a steered input, or the written prompt, that the turn took
-    /// also when no `command_lifecycle` event said so.
+    /// also when no `command_lifecycle` event said so. M4: a steered input
+    /// that the CLI cancelled in the turn (the field `dropped`) is an input of
+    /// the turn when `uuids` lists it (its `started` line was lost), else it
+    /// gets one `InputsCancelled` before the `TurnCompleted`.
     fn finish_turn(&mut self, stop: StopReason, uuids: &[String], out: &mut Vec<Parsed>) {
         let Some(turn) = self.turn.take() else {
             return;
@@ -1328,9 +1504,18 @@ impl StreamParser {
             }
             if let Some(position) = self.queued.iter().position(|queued| *queued == input) {
                 inputs.push(self.queued.remove(position));
+            } else if let Some(position) = self.dropped.iter().position(|dropped| *dropped == input)
+            {
+                inputs.push(self.dropped.remove(position));
             } else if let Some(written) = self.written.take_if(|written| written.input == input) {
                 inputs.push(written.input);
             }
+        }
+        let dropped = std::mem::take(&mut self.dropped);
+        if !dropped.is_empty() {
+            out.push(Parsed::Event(DriverEvent::InputsCancelled {
+                inputs: dropped,
+            }));
         }
         out.push(Parsed::Event(DriverEvent::TurnCompleted {
             turn_id: turn.id,
@@ -1486,12 +1671,12 @@ fn names_any(text: &str, texts: &[&str]) -> bool {
     texts.iter().any(|part| text.contains(part))
 }
 
-/// Why `account` does not show the subscription route.
+/// Why `account` does not show the route that the app chose.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RouteProblem {
     #[error("the CLI reported no readable account")]
     Unreadable,
-    #[error("the CLI uses the API provider {0}, not the subscription login")]
+    #[error("the CLI uses the API provider {0}, which the app does not use")]
     OtherProvider(String),
     #[error("the CLI uses an API key from {0}, not the subscription login")]
     ApiKey(String),
@@ -1501,14 +1686,34 @@ pub enum RouteProblem {
     NoCredential,
     #[error("the account shows no subscription")]
     NoSubscription,
+    /// M4, the API-key route: a key source other than [`KEY_SOURCE`], for
+    /// example `apiKeyHelper`.
+    #[error("the CLI uses an API key from {0}, not the API key of the app")]
+    OtherKeySource(String),
+    /// M4, the API-key route: a token source and no key source.
+    #[error("the CLI uses a token from {0}, not the API key of the app")]
+    TokenNotKey(String),
+    /// M4, the API-key route: no key source and no token source.
+    #[error("the CLI reports no API key")]
+    NoKey,
 }
 
 /// The route of a session from `account` in the `initialize` reply (PRD 5 (d);
-/// `docs/drivers.md`, "Claude Code: the signals"). The route is
-/// `Subscription` only when `apiProvider` is `"firstParty"`, `apiKeySource`
-/// and `tokenSource` are absent, and `subscriptionType` is present. The
-/// function reads no value of `subscriptionType` and keeps none.
-pub fn route_from_account(account: &Value) -> Result<Route, RouteProblem> {
+/// `docs/drivers.md`, "Claude Code: the signals"), checked against
+/// `expected`, the route that `ProviderService::ready` chose
+/// (`docs/design-m4.md`, section 6.4). Each other account fails closed.
+///
+/// - `Subscription`: `apiProvider` is `"firstParty"`, `apiKeySource` and
+///   `tokenSource` are absent, and `subscriptionType` is present (M1).
+/// - `ApiKey`: `apiProvider` is `"firstParty"` and `apiKeySource` is
+///   [`KEY_SOURCE`]. A `tokenSource` next to it is allowed (the CLI showed
+///   `tokenSource: "claude.ai"` with a key and a stored login). Each other
+///   key source (also `apiKeyHelper`), a token source alone (also
+///   `tokenSource: "none"`, no credential) and each other provider are
+///   refused.
+///
+/// The function reads no value of `subscriptionType` and keeps none.
+pub fn route_from_account(account: &Value, expected: Route) -> Result<Route, RouteProblem> {
     let Value::Object(map) = account else {
         return Err(RouteProblem::Unreadable);
     };
@@ -1522,6 +1727,17 @@ pub fn route_from_account(account: &Value) -> Result<Route, RouteProblem> {
         Some("firstParty") => {}
         Some(provider) => return Err(RouteProblem::OtherProvider(plain_name(provider))),
         None => return Err(RouteProblem::Unreadable),
+    }
+    if expected == Route::ApiKey {
+        return match (get("apiKeySource"), get("tokenSource")) {
+            (Some(source), _) if source.as_str() == Some(KEY_SOURCE) => Ok(Route::ApiKey),
+            (Some(source), _) => Err(RouteProblem::OtherKeySource(name(source))),
+            (None, Some(source)) if source.as_str() == Some(NO_KEY_SOURCE) => {
+                Err(RouteProblem::NoCredential)
+            }
+            (None, Some(source)) => Err(RouteProblem::TokenNotKey(name(source))),
+            (None, None) => Err(RouteProblem::NoKey),
+        };
     }
     if let Some(source) = get("apiKeySource") {
         return Err(RouteProblem::ApiKey(name(source)));
@@ -1804,6 +2020,9 @@ mod tests {
         },
         Control {
             request_id: String,
+            /// M4: an `interrupt` request. Its reply holds the `cancelled`
+            /// list of the steered inputs that the CLI dropped.
+            interrupt: bool,
         },
         /// M3: the answer of the driver to a control request of the CLI
         /// (`can_use_tool`). The parser keeps no state for it.
@@ -1852,6 +2071,7 @@ mod tests {
                 },
                 Some("control_request") => Input::Control {
                     request_id: value["request_id"].as_str().unwrap().to_owned(),
+                    interrupt: value["request"]["subtype"] == "interrupt",
                 },
                 Some("control_response") => Input::Answer,
                 other => panic!("{}: stdin type {other:?}", path.display()),
@@ -1879,6 +2099,13 @@ mod tests {
 
         /// What the driver does when it writes the line to stdin.
         fn write(&mut self, input: &Input) {
+            if let Input::Control {
+                request_id,
+                interrupt: true,
+            } = input
+            {
+                self.parser.on_interrupt(request_id);
+            }
             if let Input::User { slash: true, .. } = input {
                 self.parser.on_command();
             }
@@ -1964,7 +2191,7 @@ mod tests {
             for input in &inputs {
                 replay.write(input);
                 match input {
-                    Input::Control { request_id } => {
+                    Input::Control { request_id, .. } => {
                         let reply = |line: &Value| {
                             line["type"] == "control_response"
                                 && line["response"]["request_id"] == request_id.as_str()
@@ -2021,7 +2248,7 @@ mod tests {
                 Parsed::Init(init) => format!(
                     "init{}{}",
                     if init.first { " first" } else { "" },
-                    if init.route_signal_ok {
+                    if init.route_signal(Route::Subscription) {
                         ""
                     } else {
                         " route-signal-bad"
@@ -2072,6 +2299,14 @@ mod tests {
                         cause,
                         before_tokens,
                     } => format!("compacted {cause:?} before={before_tokens:?}"),
+                    DriverEvent::InputsCancelled { inputs } => format!(
+                        "cancelled [{}]",
+                        inputs
+                            .iter()
+                            .map(InputId::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                     DriverEvent::Error {
                         message,
                         kind,
@@ -2460,6 +2695,9 @@ mod tests {
                 "control spike5-1 ok",
                 "result toolu_01HhfC7RMUdEWirW1kG7BUmS error",
                 "usage context=6409 window=None in=6409 out=55",
+                // M4: the steered input that waited ends before the stopped
+                // turn (design-m4 7.3).
+                "cancelled [8c83ccb1-9fc7-4a95-872d-7e62dde1f746]",
                 "end t1 interrupted [ca35a09d-bf4d-4825-a4a1-853a49142863]",
                 "start t2",
                 "init",
@@ -2475,7 +2713,8 @@ mod tests {
                 "end t3 completed [68a33ccf-7103-4652-9cc2-fa0864a6aaf4]",
             ],
         );
-        // The cancelled input is in no turn.
+        // The cancelled input is in no turn: it ends one time, with
+        // `InputsCancelled`.
         let cancelled = InputId::from("8c83ccb1-9fc7-4a95-872d-7e62dde1f746");
         assert!(!events(&replay("turn-control/interrupt-queued")).iter().any(
             |event| matches!(event, DriverEvent::TurnCompleted { inputs, .. } if inputs.contains(&cancelled))
@@ -3003,7 +3242,7 @@ mod tests {
     fn initialize_gives_the_subscription_route() {
         let payload = initialize_payload();
         assert_eq!(
-            route_from_account(&payload["account"]),
+            route_from_account(&payload["account"], Route::Subscription),
             Ok(Route::Subscription)
         );
     }
@@ -3117,7 +3356,11 @@ mod tests {
             ),
         ];
         for (account, expected) in rows {
-            assert_eq!(route_from_account(&account), expected, "{account}");
+            assert_eq!(
+                route_from_account(&account, Route::Subscription),
+                expected,
+                "{account}"
+            );
         }
     }
 
@@ -3150,10 +3393,135 @@ mod tests {
             ),
         ];
         for (account, expected) in cases {
-            let problem = route_from_account(&account).unwrap_err();
+            let problem = route_from_account(&account, Route::Subscription).unwrap_err();
             assert_eq!(problem, expected, "{account}");
             assert!(!problem.to_string().contains("SECRET"));
         }
+    }
+
+    /// M4 (`docs/design-m4.md`, section 6.4): each `account` row of
+    /// `docs/drivers.md`, signal 1, against the API-key route. Only
+    /// `apiProvider: "firstParty"` with `apiKeySource: "ANTHROPIC_API_KEY"`
+    /// passes (a `tokenSource` next to it is allowed). `apiKeyHelper`, a
+    /// token source alone (also `"none"`), another provider and the
+    /// subscription login are refused.
+    #[test]
+    fn each_account_row_against_the_api_key_route() {
+        let rows = [
+            (
+                json!({"apiProvider": "firstParty", "email": "<email>", "organization": "<org>",
+                    "subscriptionType": "<plan>"}),
+                Err(RouteProblem::NoKey),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                    "tokenSource": "claude.ai"}),
+                Ok(Route::ApiKey),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY"}),
+                Ok(Route::ApiKey),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "ANTHROPIC_AUTH_TOKEN"}),
+                Err(RouteProblem::TokenNotKey("ANTHROPIC_AUTH_TOKEN".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"}),
+                Err(RouteProblem::TokenNotKey("CLAUDE_CODE_OAUTH_TOKEN".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "apiKeyHelper",
+                    "tokenSource": "apiKeyHelper"}),
+                Err(RouteProblem::OtherKeySource("apiKeyHelper".into())),
+            ),
+            (
+                json!({"apiProvider": "bedrock"}),
+                Err(RouteProblem::OtherProvider("bedrock".into())),
+            ),
+            (
+                json!({"apiProvider": "bedrock", "apiKeySource": "ANTHROPIC_API_KEY"}),
+                Err(RouteProblem::OtherProvider("bedrock".into())),
+            ),
+            (
+                json!({"apiProvider": "vertex"}),
+                Err(RouteProblem::OtherProvider("vertex".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "tokenSource": "none"}),
+                Err(RouteProblem::NoCredential),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                    "tokenSource": "none"}),
+                Ok(Route::ApiKey),
+            ),
+            (
+                json!({"apiKeySource": "ANTHROPIC_API_KEY"}),
+                Err(RouteProblem::Unreadable),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": "a SECRET source"}),
+                Err(RouteProblem::OtherKeySource("<other>".into())),
+            ),
+            (
+                json!({"apiProvider": "firstParty", "apiKeySource": 7}),
+                Err(RouteProblem::OtherKeySource("<other>".into())),
+            ),
+            (json!(null), Err(RouteProblem::Unreadable)),
+        ];
+        for (account, expected) in rows {
+            let got = route_from_account(&account, Route::ApiKey);
+            assert_eq!(got, expected, "{account}");
+            if let Err(problem) = got {
+                assert!(!problem.to_string().contains("SECRET"));
+            }
+        }
+    }
+
+    /// M4: signal 2 of a turn (`docs/drivers.md`, "Claude Code: the
+    /// signals", the `system/init` table) against each route
+    /// (`docs/design-m4.md`, section 6.3).
+    #[test]
+    fn the_route_signal_of_each_turn_matches_only_its_route() {
+        let info = |source: Option<&str>, served: Option<bool>| InitInfo {
+            session_id: SessionId::from("s"),
+            first: false,
+            api_key_source: source.map(str::to_owned),
+            served_by_anthropic: served,
+            mcp_servers: None,
+        };
+        // (apiKeySource, served_by_anthropic, subscription, API key)
+        let rows = [
+            (Some("none"), Some(true), true, false),
+            (Some("ANTHROPIC_API_KEY"), Some(true), false, true),
+            (Some("apiKeyHelper"), Some(true), false, false),
+            (Some("none"), Some(false), false, false),
+            (Some("ANTHROPIC_API_KEY"), Some(false), false, false),
+            (None, Some(true), false, false),
+            (Some("ANTHROPIC_API_KEY"), None, false, false),
+        ];
+        for (source, served, subscription, key) in rows {
+            let init = info(source, served);
+            assert_eq!(
+                init.route_signal(Route::Subscription),
+                subscription,
+                "{init:?}"
+            );
+            assert_eq!(init.route_signal(Route::ApiKey), key, "{init:?}");
+        }
+        // The parser keeps both values of the line.
+        let (mut parser, _) = running();
+        let parsed = feed(
+            &mut parser,
+            json!({"type": "system", "subtype": "init", "session_id": "s",
+                "apiKeySource": "ANTHROPIC_API_KEY", "served_by_anthropic": true}),
+        );
+        let [Parsed::Init(init)] = parsed.as_slice() else {
+            panic!("{parsed:?}");
+        };
+        assert!(init.route_signal(Route::ApiKey));
+        assert!(!init.route_signal(Route::Subscription));
     }
 
     // ---------------------------------------------------------------------
@@ -4631,7 +4999,8 @@ mod tests {
             [Parsed::Init(InitInfo {
                 session_id: SessionId::from("s-1"),
                 first: true,
-                route_signal_ok: true,
+                api_key_source: Some("none".into()),
+                served_by_anthropic: Some(true),
                 mcp_servers: Some(vec![McpServer {
                     name: "room".into(),
                     status: "connected".into()
@@ -4714,7 +5083,8 @@ mod tests {
                 "init route-signal-bad",
             ]
         );
-        // A cancelled input is in no turn.
+        // A cancelled input is in no turn: it ends with `InputsCancelled`
+        // before the end of the turn (M4).
         let (mut parser, _) = running();
         parser.on_steer(&InputId::from("in-2")).unwrap();
         feed(
@@ -4724,8 +5094,413 @@ mod tests {
         assert!(parser.queued_inputs().is_empty());
         assert_eq!(
             render(&feed(&mut parser, result_line(json!({})))),
-            ["end t1 completed [in-1]"]
+            ["cancelled [in-2]", "end t1 completed [in-1]"]
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // M4: steer (`docs/design-m4.md`, sections 7.2 and 7.3; #315)
+    // ---------------------------------------------------------------------
+
+    /// The fixture `turn-control/steer-l1` of 2.1.341 (live check L1, #315).
+    fn steer_l1() -> PathBuf {
+        fixture_dir_in(&fixtures_root(), "2.1.341")
+            .unwrap()
+            .join("turn-control/steer-l1")
+    }
+
+    /// The lines of `render` that start, end or cancel, and each init.
+    fn turn_marks(parsed: &[Parsed]) -> Vec<String> {
+        render(parsed)
+            .into_iter()
+            .filter(|line| {
+                ["start ", "end ", "cancelled ", "init"]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+            })
+            .collect()
+    }
+
+    /// The acceptance replay of L1 (2.1.341). Turn A: two steers at a tool
+    /// boundary (`started` for both), a third steer that waits, and an
+    /// interrupt with `cancel_queued`. `cancelled` comes for each input of
+    /// turn A, also for the two started steers and the prompt; only the
+    /// waiting steer is in the `cancelled` list of the reply. Thus turn A
+    /// gives one `InputsCancelled` for the third steer, then its
+    /// `TurnCompleted` with the prompt and the two started steers. Turn B: a
+    /// steer that the CLI holds runs as a turn of its own, with a new ID and
+    /// a new `system/init`.
+    #[test]
+    fn the_steer_l1_replay_ends_each_input_one_time() {
+        let prompt_a = "01a275df-bc99-772e-84bb-1ff5359288aa";
+        let steer_1 = "01a275df-c8a4-733f-b3fc-376696486660";
+        let steer_2 = "01a275df-c8a5-71da-a1cd-1806a0eec995";
+        let steer_3 = "01a275df-ee2d-76b4-b8da-5adc29166f20";
+        let prompt_b = "01a275df-fc20-77b4-b1af-52f9016c6ef2";
+        let steer_4 = "01a275df-fe5f-768c-ad94-caa0901a6c90";
+        let parsed = replay_dir(&steer_l1());
+        assert_eq!(
+            turn_marks(&parsed),
+            [
+                "start t1".to_owned(),
+                "init first".to_owned(),
+                format!("cancelled [{steer_3}]"),
+                format!("end t1 interrupted [{prompt_a}, {steer_1}, {steer_2}]"),
+                "start t2".to_owned(),
+                "init".to_owned(),
+                format!("end t2 completed [{prompt_b}]"),
+                "start t3".to_owned(),
+                "init".to_owned(),
+                format!("end t3 completed [{steer_4}]"),
+            ]
+        );
+        // No error: `aborted_tools` is an interrupt (PRD 6.1).
+        assert!(
+            !events(&parsed)
+                .iter()
+                .any(|event| matches!(event, DriverEvent::Error { .. })),
+            "{parsed:?}"
+        );
+    }
+
+    /// A steered input that started ends in its turn also when the CLI
+    /// sends `cancelled` for it later, and also when its `started` line was
+    /// lost: `user_message_uuids` of the `result` wins over `cancelled`.
+    #[test]
+    fn a_started_steer_is_never_cancelled() {
+        let lifecycle = |input: &str, state: &str| json!({"type": "command_lifecycle", "command_uuid": input, "state": state});
+        let interrupted = |uuids: Value| {
+            result_line(
+                json!({"subtype": "error_during_execution", "is_error": true,
+                "terminal_reason": "aborted_tools", "user_message_uuids": uuids}),
+            )
+        };
+        // `started`, then `cancelled` at the end of the interrupted turn.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("s")).unwrap();
+        let mut out = feed(&mut parser, lifecycle("s", "started"));
+        out.extend(feed(&mut parser, lifecycle("s", "cancelled")));
+        out.extend(feed(&mut parser, interrupted(json!(["in-1", "s"]))));
+        assert_eq!(render(&out), ["end t1 interrupted [in-1, s]"]);
+
+        // The `started` line is lost: `cancelled` with no earlier `started`
+        // waits for the end of the turn, and the `result` lists the input.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("s")).unwrap();
+        let mut out = feed(&mut parser, lifecycle("s", "cancelled"));
+        assert!(events(&out).is_empty(), "{out:?}");
+        out.extend(feed(&mut parser, interrupted(json!(["in-1", "s"]))));
+        assert_eq!(render(&out), ["end t1 interrupted [in-1, s]"]);
+
+        // `started` after `cancelled` (not recorded): the turn takes it.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("s")).unwrap();
+        let mut out = feed(&mut parser, lifecycle("s", "cancelled"));
+        out.extend(feed(&mut parser, lifecycle("s", "started")));
+        out.extend(feed(&mut parser, interrupted(json!(["in-1"]))));
+        assert_eq!(render(&out), ["end t1 interrupted [in-1, s]"]);
+    }
+
+    /// The `cancelled` list of the interrupt reply ends a waiting steer, also
+    /// with no `cancelled` line. The reply and the line together end it one
+    /// time, in each order. A reply that lists a started input, or the reply
+    /// of a request that is not an interrupt of the driver, changes nothing.
+    #[test]
+    fn the_interrupt_reply_ends_each_dropped_steer_one_time() {
+        let reply = |id: &str, cancelled: Value| {
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": id, "response": {"still_queued": [], "cancelled": cancelled}}})
+        };
+        let cancelled = |input: &str| json!({"type": "command_lifecycle", "command_uuid": input, "state": "cancelled"});
+        let aborted = result_line(json!({"is_error": true, "terminal_reason": "aborted_tools",
+            "user_message_uuids": ["in-1"]}));
+
+        // The reply only (a lost `cancelled` line).
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("w")).unwrap();
+        parser.on_interrupt("int-1");
+        let mut out = feed(&mut parser, reply("int-1", json!(["w"])));
+        assert_eq!(render(&out), ["control int-1 ok"]);
+        out.extend(feed(&mut parser, aborted.clone()));
+        assert_eq!(
+            render(&out),
+            [
+                "control int-1 ok",
+                "cancelled [w]",
+                "end t1 interrupted [in-1]"
+            ]
+        );
+        assert!(parser.queued_inputs().is_empty());
+
+        // The line, then the reply, then a second reply of the same ID.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("w")).unwrap();
+        parser.on_interrupt("int-1");
+        let mut out = feed(&mut parser, cancelled("w"));
+        out.extend(feed(&mut parser, reply("int-1", json!(["w"]))));
+        out.extend(feed(&mut parser, aborted.clone()));
+        out.extend(feed(&mut parser, reply("int-1", json!(["w"]))));
+        out.extend(feed(&mut parser, cancelled("w")));
+        assert_eq!(
+            render(&out),
+            [
+                "control int-1 ok",
+                "cancelled [w]",
+                "end t1 interrupted [in-1]",
+                "control int-1 ok"
+            ]
+        );
+
+        // A reply that lists a started steer, and a reply of another request.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("s")).unwrap();
+        parser.on_steer(&InputId::from("w")).unwrap();
+        parser.on_interrupt("int-1");
+        feed(
+            &mut parser,
+            json!({"type": "command_lifecycle", "command_uuid": "s", "state": "started"}),
+        );
+        let mut out = feed(&mut parser, reply("other", json!(["w"])));
+        out.extend(feed(
+            &mut parser,
+            reply("int-1", json!(["s", 7, "unknown"])),
+        ));
+        out.extend(feed(&mut parser, aborted));
+        assert_eq!(
+            render(&out),
+            [
+                "control other ok",
+                "control int-1 ok",
+                "end t1 interrupted [in-1, s]"
+            ]
+        );
+        // `w` waits: the CLI holds it as the next turn.
+        assert_eq!(parser.queued_inputs(), [InputId::from("w")]);
+    }
+
+    /// A held steer (the CLI runs it after the turn): with no running turn,
+    /// the interrupt reply or the `cancelled` line ends it at once. Its
+    /// `started` line starts a turn with a new ID.
+    #[test]
+    fn a_held_steer_runs_as_a_new_turn_or_is_cancelled_at_once() {
+        let (mut parser, first) = running();
+        parser.on_steer(&InputId::from("h")).unwrap();
+        let mut out = feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["in-1"]})),
+        );
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "command_lifecycle", "command_uuid": "h", "state": "started"}),
+        ));
+        out.extend(feed(&mut parser, text_delta("for h")));
+        out.extend(feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["h"]})),
+        ));
+        assert_eq!(
+            render(&out),
+            [
+                "end t1 completed [in-1]",
+                "start t2",
+                "text \"for h\"",
+                "end t2 completed [h]"
+            ]
+        );
+        let DriverEvent::TurnStarted { turn_id } = &events(&out)[1] else {
+            panic!("{out:?}");
+        };
+        assert_ne!(*turn_id, first);
+        assert!(!parser.running_turn_by_cli());
+
+        // An interrupt while the steer is held: `cancelled` ends it at once.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("h")).unwrap();
+        feed(
+            &mut parser,
+            result_line(json!({"user_message_uuids": ["in-1"]})),
+        );
+        parser.on_interrupt("int-9");
+        let mut out = feed(
+            &mut parser,
+            json!({"type": "command_lifecycle", "command_uuid": "h", "state": "cancelled"}),
+        );
+        out.extend(feed(
+            &mut parser,
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": "int-9", "response": {"cancelled": ["h"], "still_queued": []}}}),
+        ));
+        assert_eq!(render(&out), ["cancelled [h]", "control int-9 ok"]);
+        assert!(parser.queued_inputs().is_empty());
+        parser.on_prompt_started(&InputId::from("next")).unwrap();
+    }
+
+    /// A turn that the CLI started by itself is marked (the driver does not
+    /// steer into it); the turn of a prompt is not.
+    #[test]
+    fn a_turn_of_the_cli_is_marked() {
+        let (parser, _) = running();
+        assert!(!parser.running_turn_by_cli());
+        let mut parser = StreamParser::new();
+        feed(
+            &mut parser,
+            json!({"type": "system", "subtype": "init", "session_id": "s",
+                "capabilities": ["msg_lifecycle_v1"]}),
+        );
+        assert!(parser.running_turn().is_some());
+        assert!(parser.running_turn_by_cli());
+        // The exit takes the dropped inputs with the rest.
+        let (mut parser, _) = running();
+        parser.on_steer(&InputId::from("d")).unwrap();
+        feed(
+            &mut parser,
+            json!({"type": "command_lifecycle", "command_uuid": "d", "state": "cancelled"}),
+        );
+        assert_eq!(parser.take_dropped(), [InputId::from("d")]);
+        assert!(parser.take_dropped().is_empty());
+    }
+
+    /// One step of the property test of the steered inputs.
+    #[derive(Debug, Clone)]
+    enum SteerStep {
+        Prompt,
+        Steer(u8),
+        Started(u8),
+        Cancelled(u8),
+        Interrupt,
+        Reply(u8),
+        Result(u8),
+        Aborted(u8),
+        LostResult,
+        Init,
+        Exit,
+    }
+
+    fn steer_step() -> impl Strategy<Value = SteerStep> {
+        prop_oneof![
+            Just(SteerStep::Prompt),
+            (0u8..4).prop_map(SteerStep::Steer),
+            (0u8..4).prop_map(SteerStep::Started),
+            (0u8..4).prop_map(SteerStep::Cancelled),
+            Just(SteerStep::Interrupt),
+            (0u8..16).prop_map(SteerStep::Reply),
+            (0u8..16).prop_map(SteerStep::Result),
+            (0u8..16).prop_map(SteerStep::Aborted),
+            Just(SteerStep::LostResult),
+            Just(SteerStep::Init),
+            Just(SteerStep::Exit),
+        ]
+    }
+
+    /// The steered inputs `s<k>` of the bits of `mask`.
+    fn steers_of(mask: u8) -> Vec<String> {
+        (0..4)
+            .filter(|bit| mask & (1 << bit) != 0)
+            .map(|bit| format!("s{bit}"))
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Each steered input that the parser accepted ends exactly one time,
+        /// after any lines (design-m4 7.2): in the `inputs` of a
+        /// `TurnCompleted`, in an `InputsCancelled`, or at the exit (the
+        /// driver then ends the running turn with its inputs, the dropped
+        /// inputs with `InputsCancelled`, and the waiting ones with `Exited`).
+        /// An input that was never steered never ends.
+        #[test]
+        fn each_steered_input_ends_exactly_one_time(
+            steps in proptest::collection::vec(steer_step(), 0..40)
+        ) {
+            let mut parser = StreamParser::new();
+            let mut accepted: Vec<InputId> = Vec::new();
+            let mut ends: HashMap<InputId, usize> = HashMap::new();
+            let mut prompts = 0;
+            let mut interrupts = 0;
+            let count = |inputs: &[InputId], ends: &mut HashMap<InputId, usize>| {
+                for input in inputs {
+                    if input.as_str().starts_with('s') {
+                        *ends.entry(input.clone()).or_default() += 1;
+                    }
+                }
+            };
+            let exit = |parser: &mut StreamParser, ends: &mut HashMap<InputId, usize>| {
+                let mut gone = parser.take_dropped();
+                gone.extend(parser.running_inputs().iter().cloned());
+                gone.extend(parser.queued_inputs().iter().cloned());
+                for input in gone {
+                    if input.as_str().starts_with('s') {
+                        *ends.entry(input).or_default() += 1;
+                    }
+                }
+                parser.on_exit(None);
+            };
+            for step in steps.iter().chain(std::iter::once(&SteerStep::Exit)) {
+                let line = match step {
+                    SteerStep::Prompt => {
+                        prompts += 1;
+                        let id = InputId::from(format!("p{prompts}"));
+                        if parser.on_prompt(&id).is_ok() {
+                            Some(json!({"type": "command_lifecycle",
+                                "command_uuid": id.as_str(), "state": "started"}))
+                        } else {
+                            None
+                        }
+                    }
+                    SteerStep::Steer(k) => {
+                        let id = InputId::from(format!("s{k}"));
+                        if !accepted.contains(&id) && parser.on_steer(&id).is_ok() {
+                            accepted.push(id);
+                        }
+                        None
+                    }
+                    SteerStep::Started(k) => Some(json!({"type": "command_lifecycle",
+                        "command_uuid": format!("s{k}"), "state": "started"})),
+                    SteerStep::Cancelled(k) => Some(json!({"type": "command_lifecycle",
+                        "command_uuid": format!("s{k}"), "state": "cancelled"})),
+                    SteerStep::Interrupt => {
+                        interrupts += 1;
+                        parser.on_interrupt(&format!("int-{interrupts}"));
+                        None
+                    }
+                    SteerStep::Reply(mask) => Some(json!({"type": "control_response",
+                        "response": {"subtype": "success",
+                            "request_id": format!("int-{interrupts}"),
+                            "response": {"cancelled": steers_of(*mask)}}})),
+                    SteerStep::Result(mask) => {
+                        Some(result_line(json!({"user_message_uuids": steers_of(*mask)})))
+                    }
+                    SteerStep::Aborted(mask) => Some(result_line(json!({"is_error": true,
+                        "terminal_reason": "aborted_tools",
+                        "user_message_uuids": steers_of(*mask)}))),
+                    SteerStep::LostResult => Some(json!({"type": "result"})),
+                    SteerStep::Init => Some(json!({"type": "system", "subtype": "init",
+                        "session_id": "s"})),
+                    SteerStep::Exit => {
+                        exit(&mut parser, &mut ends);
+                        None
+                    }
+                };
+                if let Some(line) = line {
+                    for parsed in feed(&mut parser, line) {
+                        match parsed {
+                            Parsed::Event(DriverEvent::TurnCompleted { inputs, .. })
+                            | Parsed::Event(DriverEvent::InputsCancelled { inputs }) => {
+                                count(&inputs, &mut ends);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for input in &accepted {
+                prop_assert_eq!(ends.get(input).copied(), Some(1), "{:?}", input);
+            }
+            for input in ends.keys() {
+                prop_assert!(accepted.contains(input), "{:?} ended, never steered", input);
+            }
+        }
     }
 
     #[test]
@@ -4995,7 +5770,9 @@ mod tests {
                 Step::Steer(input) => {
                     let _ = parser.on_steer(&id(input));
                 }
-                Step::Cancel(input) => parser.on_cancelled(&[id(input)]),
+                Step::Cancel(input) => {
+                    parser.on_cancelled(&[id(input)]);
+                }
                 Step::EndCompaction => parser.end_compaction(),
                 Step::Exit => {
                     parser.on_exit(None);

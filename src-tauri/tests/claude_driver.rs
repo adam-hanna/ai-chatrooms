@@ -171,6 +171,18 @@ impl Rig {
         scenario: &str,
         capacity: usize,
     ) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
+        self.driver_on(factory, scenario, capacity, Route::Subscription)
+            .await
+    }
+
+    /// M4: a driver whose `DriverContext.route` is `route`.
+    async fn driver_on(
+        &self,
+        factory: Arc<dyn DriverFactory>,
+        scenario: &str,
+        capacity: usize,
+        route: Route,
+    ) -> (Box<dyn AgentDriver>, mpsc::Receiver<DriverEvent>) {
         let (events, receiver) = mpsc::channel(capacity);
         let driver = factory
             .create(DriverContext {
@@ -180,7 +192,7 @@ impl Rig {
                 spawner: Arc::clone(&self.manager) as _,
                 scratch_dir: self.scratch(),
                 events,
-                route: ai_chatrooms::model::Route::Subscription,
+                route,
             })
             .await
             .unwrap();
@@ -807,12 +819,12 @@ async fn start_sends_initialize_and_mcp_status_then_session_ready_one_time() {
     let models = models_from_initialize(&reply["response"]["response"]).unwrap();
     assert_eq!(driver.list_models().await.unwrap().models, models);
     let capabilities = driver.capabilities();
-    // The tested values of PRD 6.1, with `steer: false` in M3 (design-m3
-    // 5.1, decision 1). The factory gives the same value.
+    // The tested values of PRD 6.1, with `steer: true` from M4 (design-m4
+    // 7.2). The factory gives the same value.
     assert!(capabilities.resume && capabilities.reports_context_usage);
     assert!(capabilities.compact && capabilities.compact_keep && capabilities.permission_requests);
     assert!(capabilities.list_sessions && capabilities.set_model_live && capabilities.interrupt);
-    assert!(!capabilities.steer);
+    assert!(capabilities.steer);
     assert_eq!(
         new_factory(
             ai_chatrooms::catalog::builtin_entry(
@@ -1992,6 +2004,197 @@ async fn the_exit_ends_the_session_also_when_an_orphan_holds_stdout() {
     }
 }
 
+/// M4 (design-m4 6.3, 6.4): the API-key route on the fake. The start
+/// check accepts only the account of `ANTHROPIC_API_KEY`; the subscription
+/// login, no credential and another provider fail the route check (no
+/// credential is not a login error on this route). A session on the key
+/// sends `SessionReady { route: ApiKey }`, and a turn whose `system/init`
+/// shows no key (`apiKeySource: "none"`) fails and stops the process.
+#[tokio::test]
+async fn the_api_key_route_checks_the_start_and_each_turn() {
+    let rig = Rig::new().await;
+    let factory = || {
+        new_factory(
+            ai_chatrooms::catalog::builtin_entry(
+                ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+            )
+            .unwrap(),
+        )
+    };
+    for scenario in ["normal", "no_credential", "route_bedrock"] {
+        let (mut driver, mut events) = rig
+            .driver_on(factory(), scenario, EVENT_CHANNEL_CAPACITY, Route::ApiKey)
+            .await;
+        let error = driver.start(&cfg(&rig.work())).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DriverError::StartCheck {
+                    check: StartCheck::Route,
+                    ..
+                }
+            ),
+            "{scenario}: {error:?}"
+        );
+        assert!(!format!("{error} {error:?}").contains(EMAIL), "{scenario}");
+        assert!(rig.manager.live_children().is_empty(), "{scenario}");
+        assert_quiet(&mut events).await;
+        driver.shutdown().await.unwrap();
+    }
+    let (mut driver, mut events) = rig
+        .driver_on(
+            factory(),
+            "route_api_key",
+            EVENT_CHANNEL_CAPACITY,
+            Route::ApiKey,
+        )
+        .await;
+    let id = driver.start(&cfg(&rig.work())).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            session_id: id,
+            route: Route::ApiKey
+        }
+    );
+    // The recorded turn of the fake ran on the subscription login.
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_exited).await;
+    assert!(
+        got.iter().any(
+            |e| matches!(e, DriverEvent::Error { message, .. } if message.contains("API key"))
+        ),
+        "{got:?}"
+    );
+    assert!(
+        got.iter().any(|e| matches!(
+            e,
+            DriverEvent::TurnCompleted {
+                stop: StopReason::Failed,
+                ..
+            }
+        )),
+        "{got:?}"
+    );
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
+/// M4 (design-m4 5.2, 5.3, 5.4; P1-1 and P2-2 of the review of PR #343): the
+/// fallback list of the user file reaches the driver through
+/// `catalog::load` and `new_factory(entry)`. The fake CLI gives an
+/// `initialize` reply whose model list the parser cannot read
+/// (`bad_models`). `list_models` then gives the user list with
+/// `from_fallback: true`, with no session (the probe process) and in a
+/// session. `start` and `set_model` accept a model of that list. With no
+/// fallback list, the M3 errors stay.
+#[tokio::test]
+async fn the_fallback_list_of_the_user_file_reaches_the_driver() {
+    let rig = Rig::new().await;
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        data.path().join("providers.json"),
+        serde_json::json!({"schema": 1, "providers": {"claude": {"fallbackModels": [
+            {"id": "user-model", "displayName": "User model", "isDefault": true,
+                "effortLevels": ["low", "max"]},
+            {"id": "user-other", "displayName": "User other"}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let catalog = ai_chatrooms::catalog::load(data.path()).unwrap();
+    assert_eq!(
+        catalog.overlay,
+        ai_chatrooms::catalog::OverlayState::Applied
+    );
+    let entry = catalog
+        .entry(&ai_chatrooms::model::ProviderId::from(factory::PROVIDER_ID))
+        .unwrap()
+        .clone();
+    let ids: Vec<&str> = entry
+        .fallback_models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect();
+    assert_eq!(ids, ["user-model", "user-other"]);
+    let expected = ai_chatrooms::drivers::ModelList {
+        models: entry.fallback_models.clone(),
+        from_fallback: true,
+    };
+
+    // No session: the probe process.
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory(entry.clone()),
+            "bad_models",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    assert_eq!(driver.list_models().await.unwrap(), expected);
+    driver.shutdown().await.unwrap();
+    assert_quiet(&mut events).await;
+
+    // A session with a model and an effort of the fallback list.
+    let (mut driver, mut events) = rig
+        .driver_with(
+            new_factory(entry.clone()),
+            "bad_models",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    let mut config = cfg(&rig.work());
+    config.model = Some("user-model".to_owned());
+    config.effort = Some(Effort::Max);
+    let id = driver.start(&config).await.unwrap();
+    assert_eq!(
+        next(&mut events).await,
+        DriverEvent::SessionReady {
+            session_id: id,
+            route: Route::Subscription
+        }
+    );
+    assert_eq!(driver.list_models().await.unwrap(), expected);
+    // `set_model` checks against the same list: the current values pass
+    // (nothing to change), a model that is not in it does not.
+    driver
+        .set_model(Some("user-model"), Some(Effort::Max))
+        .await
+        .unwrap();
+    assert!(matches!(
+        driver.set_model(Some("opus"), Some(Effort::Max)).await,
+        Err(DriverError::InvalidConfig(_))
+    ));
+    driver.shutdown().await.unwrap();
+
+    // No fallback list: the list fails closed, and so does a start with a
+    // model.
+    let empty = ai_chatrooms::catalog::ProviderEntry {
+        fallback_models: Vec::new(),
+        ..entry
+    };
+    let (mut driver, _events) = rig
+        .driver_with(
+            new_factory(empty.clone()),
+            "bad_models",
+            EVENT_CHANNEL_CAPACITY,
+        )
+        .await;
+    assert!(matches!(
+        driver.list_models().await,
+        Err(DriverError::Protocol(_))
+    ));
+    driver.shutdown().await.unwrap();
+    let (mut driver, _events) = rig
+        .driver_with(new_factory(empty), "bad_models", EVENT_CHANNEL_CAPACITY)
+        .await;
+    assert!(matches!(
+        driver.start(&config).await,
+        Err(DriverError::Protocol(_))
+    ));
+    assert!(rig.manager.live_children().is_empty());
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_route_change_in_a_turn_fails_the_turn_and_stops_the_process() {
     let rig = Rig::new().await;
@@ -2185,15 +2388,16 @@ async fn after_a_dropped_call_only_shutdown_is_valid_and_it_stops_the_process() 
     assert_quiet(&mut events).await;
 }
 
-/// Steer stays unsupported in M3 (decision 1). An interrupt with no
-/// running turn sends nothing. A second start is refused.
+/// M4 (design-m4 7.2): a steer with no running turn is `NotSteerable`
+/// and writes nothing. An interrupt with no running turn sends nothing. A
+/// second start is refused.
 #[tokio::test]
-async fn steer_is_unsupported_an_idle_interrupt_sends_nothing_and_a_second_start_is_refused() {
+async fn an_idle_steer_and_an_idle_interrupt_send_nothing_and_a_second_start_is_refused() {
     let rig = Rig::new().await;
     let (mut driver, mut events, _id) = started(&rig, "normal").await;
     assert!(matches!(
         driver.steer(input("i1", "x")).await,
-        Err(DriverError::Unsupported(_))
+        Err(DriverError::NotSteerable(_))
     ));
     driver.interrupt().await.unwrap();
     assert!(matches!(
@@ -2204,7 +2408,7 @@ async fn steer_is_unsupported_an_idle_interrupt_sends_nothing_and_a_second_start
     assert!(
         !rig.stdin_lines()
             .iter()
-            .any(|line| line.contains("interrupt")),
+            .any(|line| line.contains("interrupt") || line.contains(r#""type":"user""#)),
         "{:?}",
         rig.stdin_lines()
     );
