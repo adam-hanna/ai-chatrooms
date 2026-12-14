@@ -600,7 +600,7 @@ Rules of `steer(input)`:
 - It returns after the write, with no wait for a reply of the CLI, as `interrupt` does (design-m3 5.1), so a dropped call cannot leave the input in an unknown state. It returns `NotSteerable` when the driver knows before the write that no turn can take it (no running turn, a step of the driver, a turn that is ending), and `Unsupported` when `capabilities().steer` is false. A refusal that comes later from the CLI (a Codex error result of `turn/steer`) is an `InputsCancelled` for that input.
 - Each input that `steer` accepted ends exactly one time: in the `inputs` of a `TurnCompleted` (the running turn, or on Claude Code the next turn), in an `InputsCancelled`, or with `Exited`.
 - A steered input "starts" when the CLI gives it to the model: Claude `command_lifecycle` `started` (or the `uuid` in `user_message_uuids` of a `result`; a later `cancelled` line does not undo the start, #315); Codex, the `userMessage` item of the input in the turn (its `clientId` is the input ID). For Codex this means that the thread holds the text: on codex-cli 0.177.4 the item comes milliseconds after the accept, and the model probably gets the text within about 1 s (#315, `docs/drivers.md`, "M4 live checks"). This is the "started" of PRD 7.4 (section 17, item 5).
-- `interrupt` cancels each steered input that did not start (PRD 6.1, AGENTS.md). The driver reports them with `InputsCancelled` before the `TurnCompleted` of the stopped turn.
+- `interrupt` cancels each steered input that did not start (PRD 6.1, AGENTS.md). The driver reports them with `InputsCancelled` before the `TurnCompleted` of the stopped turn. One exception (Claude, issue 2.2): when the interrupt reply or the `cancelled` line of a waiting steer comes after the `result` of the stopped turn, the `InputsCancelled` comes after that `TurnCompleted`. No recording shows this order. The input still ends one time; the machine takes row 15, then row 17 (7.6).
 - `Capabilities.steer` becomes `true` for both real drivers. `CapabilityView.steer` carries it to the UI.
 
 ### 7.3 What each CLI does
@@ -620,7 +620,9 @@ Rules of `steer(input)`:
 | The match of a steer to its item | `uuid` of the line, `command_lifecycle` | `clientId` of the `userMessage` item = `clientUserMessageId` of `turn/steer`. An item with `clientId: null` is not a steered input (the input of `turn/start`, or the M3 deny-reason steer, which sends no ID). | #315: tested on 0.177.4 |
 | Current CLI versions | 2.1.341: tested (#315) | 0.177.4: tested (#315) | `docs/drivers.md`, "M4 live checks" |
 
-The Claude parser has the steered inputs since M1 (`StreamParser::on_steer`, the fixtures `turn-control/steer-tool`, `steer-text`, `steer-priority-now`; `docs/design.md`, section 5.4). The Claude driver writes the line and calls `on_steer`; the M3 driver returns `Unsupported` today.
+The Claude parser has the steered inputs since M1 (`StreamParser::on_steer`, the fixtures `turn-control/steer-tool`, `steer-text`, `steer-priority-now`; `docs/design.md`, section 5.4). The Claude driver writes the line and calls `on_steer` (issue 2.2).
+
+Known limit of the Claude driver (issue 2.2): when the `started` line of a steer and the `result` line of its turn are both lost (the `result` too large to read, #170), the parser cannot read `user_message_uuids`, so the steer stays "held" although the model got it. The CLI never starts it again: the second time limit of "steer held" (7.6, row 22) returns it to `pending`, and the model gets it a second time. It needs two lost lines in one turn.
 
 ### 7.4 The hub
 
