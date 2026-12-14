@@ -24,8 +24,16 @@
 //
 // The app still runs the login-shell probe and the no-turn checks of each CLI
 // that it finds, as it does for a user. On a developer machine, add
-// `--isolated`: the app then gets a throwaway HOME and the probe is off
-// (AICHATROOMS_NO_LOGIN_SHELL=1), so it finds no CLI and runs none.
+// `--isolated`. The app then gets a throwaway HOME, the probe is off
+// (AICHATROOMS_NO_LOGIN_SHELL=1), and the override variable of each CLI of
+// the built-in catalog (`AICHATROOMS_CLI_<EXECUTABLE NAME>`, the rule of
+// `override_variable` in src-tauri/src/cli_env/discover.rs) names a path that
+// does not exist. A configured path that does not exist is an error, not a
+// fall-through to the fallback folders, so the app finds no CLI and runs none.
+//
+// The webview of the app still writes its data to the WebKit and Caches
+// folders of the bundle ID in ~/Library. AICHATROOMS_DATA_DIR and HOME do not
+// change them.
 //
 // The script deletes the temporary directory when the test passes. With
 // `--keep`, or when the test fails, it keeps the directory and prints its path.
@@ -76,6 +84,17 @@ function parseArgs(argv) {
     }
   }
   return options;
+}
+
+// The override variable of each CLI of the built-in catalog, as
+// `override_variable` in src-tauri/src/cli_env/discover.rs makes it.
+function cliOverrideVariables() {
+  const catalog = JSON.parse(readFileSync(join(root, "src-tauri", "providers.json"), "utf8"));
+  const names = Object.values(catalog.providers).map((provider) => provider.executableName);
+  if (names.length === 0 || names.some((name) => typeof name !== "string" || name === "")) {
+    fail("src-tauri/providers.json has no executable name for a provider");
+  }
+  return names.map((name) => `AICHATROOMS_CLI_${name.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`);
 }
 
 function defaultApp() {
@@ -217,6 +236,11 @@ async function main() {
     const home = join(dataDir, "home");
     mkdirSync(home);
     env.push(`HOME=${home}`, "AICHATROOMS_NO_LOGIN_SHELL=1");
+    // A path that does not exist: no CLI is found, and none runs.
+    const missing = join(dataDir, "no-cli");
+    for (const variable of cliOverrideVariables()) {
+      env.push(`${variable}=${missing}`);
+    }
   }
 
   let pids = [];

@@ -6,18 +6,20 @@ The specification is `docs/PRD Agent Rooms — a desktop app for multi-agent cha
 
 ## Install
 
-Version 1 runs on macOS on Apple silicon (M1 or later). The release is a DMG file on the [Releases](../../releases) page of this repository.
+Version 1 runs on macOS 15 (Sequoia) or later, on a Mac with Apple silicon (M1 or later). The release is a DMG file on the [Releases](../../releases) page of this repository.
 
 ### What you need
 
-- A Mac with Apple silicon.
+- macOS 15 or later on a Mac with Apple silicon.
 - At least one of the two agent CLIs, installed and logged in with your subscription:
   - Claude Code (`claude`). Log in with `claude auth login`, or start `claude` and type `/login`.
   - Codex (`codex`). Log in with `codex login`, and select "Sign in with ChatGPT".
 
-Agents run on your subscription login. The app does not need an API key, and it does not store a credential. By default, the app removes API-key variables (for example `ANTHROPIC_API_KEY`) from the environment of each agent, so that an agent cannot use a key by accident. If a provider has no subscription login, you can turn on "Use my API key when there is no subscription login" for that provider in Settings, Providers. It is off by default. The app then uses the key only while the provider has no subscription login. When the login comes back, the agents use the subscription again.
+Agents run on your subscription login. The app does not need an API key, and it does not store a credential. The app removes API-key variables (for example `ANTHROPIC_API_KEY`) from the environment of each agent, so that an agent cannot use a key by accident.
 
-The app finds each CLI in this order: the path that you choose in Settings, Providers ("Choose CLI…"), the `PATH` of your login shell, then `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. You do not have to start the app from a terminal.
+The app checks each CLI and its login when it starts. If you log in to a CLI while the app runs, quit the app and start it again.
+
+The app finds each CLI in this order: the `PATH` of your login shell, then `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. You do not have to start the app from a terminal.
 
 ### Install the app
 
@@ -53,10 +55,16 @@ Version 1 has no automatic update. To update, download the DMG of the new releas
 The app keeps its data in `~/Library/Application Support/dev.aichatrooms.app/`: the database (rooms, messages, transcripts) and the folder `logs/`.
 
 - The log file is `logs/aichatrooms.log`. At 10 MiB, the app starts a new file and keeps at most 5 files (`aichatrooms.log` to `aichatrooms.log.4`), thus at most about 50 MiB on disk.
-- The default log level is `info`. At this level, the log holds no message bodies and no tool inputs. It holds paths, for example the data directory and the path of each CLI, which hold your user name.
-- **At `RUST_LOG=debug`, the log files hold message bodies and tool inputs.** These can hold source code, secrets that an agent read, or other private text, up to about 50 MiB on disk. They stay on disk until newer lines replace them. To get a debug log, quit the app and start it from Terminal with `open -n --env RUST_LOG=debug "/Applications/AI Chatrooms.app"`. When you are done, quit the app and delete the folder `logs/`. Read a debug log before you share it.
+- The default log level is `info`. At this level, the log holds no message bodies and no tool inputs. It holds paths, for example the path of the data directory, which holds your user name. For each CLI, it holds whether the app found it, whether it is logged in, and whether it is usable.
+- **At `RUST_LOG=debug`, the log files hold private data.** They hold message bodies and tool inputs, which can hold source code, secrets that an agent read, or other private text. They can also hold the outputs of the CLIs that the app never logs at the default level: the e-mail address, the organization and the plan of your account, the content of your Claude settings files, and your Codex configuration with the arguments and variables of each MCP server (these can hold tokens). The files can grow to about 50 MiB on disk, and they stay on disk until newer lines replace them.
+- To get a debug log, quit the app. Then start it from Terminal with `/usr/bin/env -i /usr/bin/open -n --env RUST_LOG=debug "/Applications/AI Chatrooms.app"`. `env -i` keeps the variables of your Terminal session away from the app, so that the app gets the same environment as from Finder, plus `RUST_LOG`. When you are done, quit the app and delete the folder `logs/`. Read a debug log before you share it, and remove each private value.
 
-To remove the app, quit it, delete it from Applications, and delete `~/Library/Application Support/dev.aichatrooms.app/`. The git worktrees of the agents stay on disk until you remove them.
+To remove the app:
+
+1. Quit the app. Delete **AI Chatrooms** from Applications.
+2. Delete its data: `~/Library/Application Support/dev.aichatrooms.app/` (the database and the logs).
+3. Delete the data of its webview: `~/Library/WebKit/dev.aichatrooms.app/` and `~/Library/Caches/dev.aichatrooms.app/`.
+4. The worktrees of the agents stay in each repository that a room used, in `<repository>/.aichatrooms/worktrees/`, each with a branch `aichatrooms/<room>/<member>`. Merge or keep the work that you want first. Then, in that repository, remove each worktree with `git worktree remove <path>` and its branch with `git branch -D <branch>`, and delete the folder `.aichatrooms/`. Do not delete the repository itself.
 
 ## Build from source
 
@@ -68,7 +76,7 @@ pnpm release:mac     # the release build: app and DMG, Apple silicon, ad-hoc sig
 pnpm release:smoke --isolated      # optional: start the built app one time and stop it
 ```
 
-The bundles are in `src-tauri/target/aarch64-apple-darwin/release/bundle/`. A release build uses the real data directory above. `pnpm release:smoke` uses a temporary data directory, and `--isolated` keeps it from running your login shell and your CLIs. `AGENTS.md` gives the development commands (`pnpm dev:app`, `pnpm check`).
+The bundles are in `src-tauri/target/aarch64-apple-darwin/release/bundle/`. A release build uses the real data directory above. `pnpm release:smoke` uses a temporary data directory. With `--isolated`, the app also runs no login shell and finds no CLI, so no CLI runs. The webview of the app still uses the WebKit and Caches folders above. `AGENTS.md` gives the development commands (`pnpm dev:app`, `pnpm check`).
 
 ## License
 
