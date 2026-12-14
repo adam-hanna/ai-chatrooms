@@ -1116,6 +1116,10 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         }
         Err(error) => return fail(app, &instance_error(&dir, &error)),
     };
+    // The log file of this copy, in `<data dir>/logs/` (`docs/design-m4.md`,
+    // section 12). Only the first copy gets here: a second copy never writes
+    // to the file of the first copy.
+    crate::logging::attach_file(&dir);
     // The watchdog is this binary with `--watchdog` (`main.rs`).
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
@@ -1249,7 +1253,13 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
         return;
     };
     state.set_ready(core);
-    tracing::info!(schema_version = info.schema_version, "the core is ready");
+    // The smoke test of the release reads the pid from this line
+    // (`docs/design-m4.md`, section 11.3).
+    tracing::info!(
+        schema_version = info.schema_version,
+        pid = std::process::id(),
+        "the core is ready"
+    );
 
     if let Err(error) = events::emit_core_ready(app, &info) {
         tracing::error!(%error, "cannot send the core ready event");

@@ -36,6 +36,13 @@ pub const MAIN_WINDOW: &str = "main";
 /// Starts the app. Returns when the app exits.
 pub fn run() {
     logging::init();
+    // The first line of each start. It goes to the early buffer of the log
+    // file (`docs/design-m4.md`, section 12).
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        "the core starts"
+    );
 
     // The plugins of M4 (`docs/design-m4.md`, sections 6.5 and 10). Only
     // the core calls their commands: `capabilities/main.json` grants the

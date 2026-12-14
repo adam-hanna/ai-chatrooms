@@ -918,6 +918,28 @@ The release job starts the built app as the user would, with no shell environmen
   - The watchdog process (the same binary, `--watchdog`) never calls `attach_file`: it writes no log file. Its errors stay on its standard error.
 - The first lines of each start: "the core starts", with the app version and the pid (at `init`, into the buffer), and "data directory" with the path (`state::start`, exists). The line "the core is ready" holds the pid (section 11.3). These lines hold the home folder: a copy for a public place follows the scrub rule of 11.2.
 - No new dependency: `logging/rotate.rs` is about 150 lines with its tests, and the buffer about 60.
+- The contract that issue 1.2 built (`logging.rs`):
+
+  ```rust
+  pub const LOG_DIR: &str = "logs";
+  pub const LOG_FILE: &str = "aichatrooms.log";   // older files: aichatrooms.log.1 to .4
+  /// `data_dir` is the data directory; the file goes to `<data_dir>/logs/`.
+  pub fn attach_file(data_dir: &Path);
+  /// The sink of the file layer: the early buffer, then the rotating file.
+  /// `&FileLog` is the writer of the layer (one write for each event).
+  pub struct FileLog;
+  impl FileLog {
+      pub fn new() -> Self;                              // the limits above
+      pub fn with_limits(limits: FileLimits) -> Self;    // tests
+      pub fn attach(&self, data_dir: &Path) -> Attach;   // what `attach_file` does
+  }
+  pub struct FileLimits { pub file_bytes: u64, pub files: usize, pub early_lines: usize, pub early_bytes: usize }
+  pub enum Attach { Attached, Failed, Ignored }          // Ignored: a second call
+  /// Tests: only the file layer of `init`, with the filter of `rust_log`.
+  pub fn file_dispatch(rust_log: Option<&str>, file: Arc<FileLog>) -> Dispatch;
+  ```
+
+  `logging::capture` formats its lines with the same layer as the file (the default format with no colour codes), so each content test of a capture also holds for the file. A write error of the open file goes to standard error one time, directly (an event from the writer would come back to the file layer). When a rotation fails, the event still goes to the open file, and the next write tries the rotation again. The folder keeps its mode when it exists; a symbolic link in place of the folder or of the file is refused.
 
 ## 13. Carried-over bugs and #293
 

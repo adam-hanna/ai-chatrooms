@@ -19,29 +19,65 @@
 //!
 //! Tests that check what the core logs use [`capture`].
 //!
-//! Rotating log files in the app data directory (PRD 12, "Logs") are not set up
-//! yet. [`attach_file`] is the M4 contract of issue 1.2 (`docs/design-m4.md`,
-//! section 12); it does nothing until that issue fills it.
+//! # The log file (PRD 12, "Logs"; `docs/design-m4.md`, section 12)
+//!
+//! A second layer writes the same events to `<data dir>/logs/aichatrooms.log`
+//! (folder mode 0700, file mode 0600), with the same filter and no colour
+//! codes. Before a write would make the file larger than 10 MiB, the files
+//! rotate: at most 5 files, 50 MiB (`logging/rotate.rs`). Each event is one
+//! write to the file, with no buffer, so the last lines before a crash are
+//! on disk. The content rules above thus also apply to the file: at
+//! `RUST_LOG=debug` it holds message bodies and tool inputs.
+//!
+//! The data directory is known only in `state::start`, after [`init`]. Until
+//! [`attach_file`], the file layer keeps the lines in a small buffer in
+//! memory (at most 256 lines and 64 KiB; the oldest go first, and one line
+//! "<n> early lines were dropped" takes their place). `state::start` calls
+//! [`attach_file`] only after `instance::claim` gave `Claim::First`, so a
+//! second copy of the app never writes to the file of the first copy. The
+//! watchdog (`--watchdog`) calls neither [`init`] nor [`attach_file`].
+//!
+//! [`capture`] formats its lines with the same layer as the file, so each
+//! test that checks the content of a capture also checks the content of the
+//! file.
 
+mod rotate;
+
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tracing::Dispatch;
 use tracing::Metadata;
+use tracing::Subscriber;
 use tracing::dispatcher::DefaultGuard;
 use tracing::subscriber::NoSubscriber;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::filter::combinator::And;
 use tracing_subscriber::filter::{FilterExt, FilterFn, filter_fn};
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::{DefaultFields, Format, Writer};
+use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
+
+use self::rotate::RotatingFile;
 
 const DEFAULT_FILTER: &str = "info";
 
 /// The target prefix of the MCP library of the bus.
 const RMCP_TARGET: &str = "rmcp";
+
+/// The folder of the log files in the data directory.
+pub const LOG_DIR: &str = "logs";
+
+/// The name of the newest log file. The older files have the names
+/// `aichatrooms.log.1` (the newest of them) to `aichatrooms.log.4`.
+pub const LOG_FILE: &str = "aichatrooms.log";
 
 /// The filter of the log layer: the filter of `RUST_LOG` (an empty or a bad
 /// value gives the default), and a second filter that hides each `rmcp` line
@@ -66,26 +102,247 @@ fn log_filter<S>(rust_log: Option<&str>) -> LogFilter<S> {
         .and(filter_fn(cap))
 }
 
-/// Installs the global `tracing` subscriber. A second call has no effect.
+/// The format of the log file and of [`capture`]: the default format of
+/// `tracing-subscriber`, with no colour codes.
+fn plain_layer<S, W>(writer: W) -> tracing_subscriber::fmt::Layer<S, DefaultFields, Format, W>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'w> MakeWriter<'w> + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(writer)
+}
+
+/// The file log of the process. [`init`] gives it to the file layer, and
+/// [`attach_file`] gives it its folder.
+static FILE_LOG: LazyLock<Arc<FileLog>> = LazyLock::new(|| Arc::new(FileLog::new()));
+
+/// Installs the global `tracing` subscriber: one layer to standard error, one
+/// to the log file (see "The log file" above). A second call has no effect.
 pub fn init() {
-    let filter = log_filter(std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref());
+    let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
     // `try_init` fails only when a subscriber is already installed, for example
     // in tests. That is not an error.
     let _ = tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
-                .with_filter(filter),
+                .with_filter(log_filter(rust_log.as_deref())),
         )
+        .with(plain_layer(Arc::clone(&FILE_LOG)).with_filter(log_filter(rust_log.as_deref())))
         .try_init();
 }
 
-/// M4 (`docs/design-m4.md`, section 12): gives the file layer its folder,
-/// `<dir>`, after the data directory is known and `instance::claim` gave
-/// `Claim::First`. A second call does nothing. Issue 1.2 fills it; until then
-/// it does nothing, and the core logs only to standard error.
-pub fn attach_file(dir: &Path) {
-    let _ = dir;
+/// Gives the file layer of [`init`] its folder: `<data_dir>/logs/`
+/// (`docs/design-m4.md`, section 12). `state::start` calls it after the data
+/// directory is known and `instance::claim` gave `Claim::First`. It makes the
+/// folder, opens the file, writes the early lines, and from then on the file
+/// layer writes each line to the file. A second call does nothing. When the
+/// folder or the file cannot be made, the file layer stops, and standard
+/// error gets one warning.
+pub fn attach_file(data_dir: &Path) {
+    let _ = FILE_LOG.attach(data_dir);
+}
+
+/// A dispatcher with only the file layer of [`init`]: the filter of
+/// `rust_log` (the value of `RUST_LOG`), the format of the file, and `file`
+/// in place of the file log of the process. Tests use it with a temporary
+/// folder. Use it as a [`LogCapture::dispatch`]: set it as the default of
+/// the thread, then call `tracing::callsite::rebuild_interest_cache`.
+pub fn file_dispatch(rust_log: Option<&str>, file: Arc<FileLog>) -> Dispatch {
+    KEEPER.get_or_init(|| Dispatch::new(NoSubscriber::default()));
+    Dispatch::new(
+        tracing_subscriber::registry().with(plain_layer(file).with_filter(log_filter(rust_log))),
+    )
+}
+
+/// The limits of a [`FileLog`]. The default holds the values of
+/// `docs/design-m4.md`, section 12. Tests use smaller ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileLimits {
+    /// The largest size of one file in bytes. A larger event gets a file of
+    /// its own.
+    pub file_bytes: u64,
+    /// The count of files: the file and its older copies. At least 2.
+    pub files: usize,
+    /// The most lines that the early buffer keeps.
+    pub early_lines: usize,
+    /// The most bytes that the early buffer keeps.
+    pub early_bytes: usize,
+}
+
+impl Default for FileLimits {
+    fn default() -> Self {
+        Self {
+            file_bytes: 10 * 1024 * 1024,
+            files: 5,
+            early_lines: 256,
+            early_bytes: 64 * 1024,
+        }
+    }
+}
+
+/// What [`FileLog::attach`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attach {
+    /// The file is open. The early lines are in it.
+    Attached,
+    /// The folder or the file could not be made. The file log is off, and
+    /// standard error got one warning.
+    Failed,
+    /// An earlier call attached the file or failed. This call did nothing.
+    Ignored,
+}
+
+/// The sink of the file layer: the early buffer, then the rotating file.
+/// `&FileLog` is the writer of the layer: each write is one event.
+pub struct FileLog {
+    limits: FileLimits,
+    sink: Mutex<Sink>,
+}
+
+enum Sink {
+    Early(EarlyLines),
+    File { file: RotatingFile, reported: bool },
+    Off,
+}
+
+/// The lines before the file is known.
+#[derive(Default)]
+struct EarlyLines {
+    lines: VecDeque<Vec<u8>>,
+    bytes: usize,
+    dropped: u64,
+}
+
+impl EarlyLines {
+    fn push(&mut self, line: &[u8], limits: &FileLimits) {
+        self.lines.push_back(line.to_vec());
+        self.bytes = self.bytes.saturating_add(line.len());
+        while self.lines.len() > limits.early_lines || self.bytes > limits.early_bytes {
+            let Some(oldest) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(oldest.len());
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+}
+
+impl Default for FileLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileLog {
+    /// A file log with the limits of `docs/design-m4.md`, section 12.
+    pub fn new() -> Self {
+        Self::with_limits(FileLimits::default())
+    }
+
+    /// A file log with `limits`. It keeps the lines in memory until
+    /// [`FileLog::attach`].
+    pub fn with_limits(limits: FileLimits) -> Self {
+        Self {
+            limits,
+            sink: Mutex::new(Sink::Early(EarlyLines::default())),
+        }
+    }
+
+    fn sink(&self) -> MutexGuard<'_, Sink> {
+        self.sink.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Opens `<data_dir>/logs/aichatrooms.log` and writes the early lines to
+    /// it. Only the first call does something. See [`attach_file`].
+    pub fn attach(&self, data_dir: &Path) -> Attach {
+        let folder = data_dir.join(LOG_DIR);
+        let mut sink = self.sink();
+        let Sink::Early(early) = &mut *sink else {
+            return Attach::Ignored;
+        };
+        let early = std::mem::take(early);
+        match RotatingFile::open(&folder, LOG_FILE, self.limits.file_bytes, self.limits.files) {
+            Ok(mut file) => {
+                let mut result = Ok(());
+                if early.dropped > 0 {
+                    result = result.and(file.write(&dropped_line(early.dropped)));
+                }
+                for line in &early.lines {
+                    result = result.and(file.write(line));
+                }
+                let reported = result.is_err();
+                *sink = Sink::File { file, reported };
+                drop(sink);
+                if let Err(error) = result {
+                    report_write_error(&error);
+                }
+                Attach::Attached
+            }
+            Err(error) => {
+                *sink = Sink::Off;
+                // Free the lock first: the file layer gets this event too,
+                // and drops it.
+                drop(sink);
+                tracing::warn!(
+                    %error,
+                    folder = %folder.display(),
+                    "cannot open the log file; the app writes no log file in this run"
+                );
+                Attach::Failed
+            }
+        }
+    }
+
+    /// Takes one event of the file layer.
+    fn write_event(&self, bytes: &[u8]) {
+        let mut sink = self.sink();
+        match &mut *sink {
+            Sink::Early(early) => early.push(bytes, &self.limits),
+            Sink::File { file, reported } => {
+                if let Err(error) = file.write(bytes)
+                    && !*reported
+                {
+                    *reported = true;
+                    drop(sink);
+                    report_write_error(&error);
+                }
+            }
+            Sink::Off => {}
+        }
+    }
+}
+
+impl io::Write for &FileLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_event(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The line that takes the place of the early lines that the buffer
+/// dropped, in the format of the file layer.
+fn dropped_line(count: u64) -> Vec<u8> {
+    let mut time = String::new();
+    let _ = SystemTime.format_time(&mut Writer::new(&mut time));
+    format!(
+        "{time}  WARN {}: {count} early lines were dropped\n",
+        module_path!()
+    )
+    .into_bytes()
+}
+
+/// The first write error of the log file goes to standard error, directly:
+/// an event from the writer of the file layer would come back to it. The
+/// next errors are not shown.
+fn report_write_error(error: &io::Error) {
+    eprintln!("cannot write the log file: {error}. The next errors of the log file are not shown");
 }
 
 /// The log lines of one test, in memory. Drop it to stop the capture.
@@ -199,11 +456,11 @@ pub fn capture(level: tracing::Level) -> LogCapture {
     KEEPER.get_or_init(|| Dispatch::new(NoSubscriber::default()));
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let writer = Arc::clone(&buffer);
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_ansi(false)
-        .with_writer(move || BufferWriter(Arc::clone(&writer)))
-        .finish();
+    // The layer of the log file: each check of a capture also holds for the
+    // file.
+    let subscriber = tracing_subscriber::registry()
+        .with(plain_layer(move || BufferWriter(Arc::clone(&writer))))
+        .with(LevelFilter::from_level(level));
     // `Dispatch::new` registers the dispatcher, which computes the interest
     // of each call site again.
     let dispatch = Dispatch::new(subscriber);
