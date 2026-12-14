@@ -26,6 +26,7 @@ export const BUILT_IN_DEFAULTS: AgentDefaults = {
   moderatorPolicy: "restart",
   compactThreshold: 75,
   worktree: true,
+  roles: {},
 };
 
 /**

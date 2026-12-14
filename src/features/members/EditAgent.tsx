@@ -8,7 +8,7 @@ import { type FormEvent, type JSX, useCallback, useEffect, useId, useRef, useSta
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberView } from "../../bindings/MemberView";
-import type { ModelOption } from "../../bindings/ModelOption";
+import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
@@ -26,7 +26,7 @@ export type EditAgentProps = {
   providers: ProviderStatus[];
   repo: RepoInfo | null;
   roomHasModerator: boolean;
-  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   defaults: AgentDefaults | undefined;
   rules: RulesApi | undefined;
   /** The current settings of the agent (`get_member_settings`). Rejects with a `CoreError`. */

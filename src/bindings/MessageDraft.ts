@@ -14,4 +14,9 @@ to: Array<string>, body: string,
 /**
  * `None`: `message`.
  */
-kind: MessageKind | null, replyTo: number | null, };
+kind: MessageKind | null, replyTo: number | null, 
+/**
+ * M4: an urgent message (PRD F4; `docs/design-m4.md`, section 7). The
+ * bus tool `send` sets it from its argument `urgent`.
+ */
+urgent: boolean, };

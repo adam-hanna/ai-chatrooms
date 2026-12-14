@@ -2312,7 +2312,8 @@ impl Actor {
             | DriverEvent::PermissionClosed { .. }
             | DriverEvent::TurnCompleted { .. }
             | DriverEvent::Compacted { .. }
-            | DriverEvent::Exited { .. } => {
+            | DriverEvent::Exited { .. }
+            | DriverEvent::InputsCancelled { .. } => {
                 tracing::debug!(member = %self.id(), "an event that has no transcript row");
             }
         }
@@ -2465,10 +2466,13 @@ impl LaunchJob {
         let context = DriverContext {
             member: self.member.id.clone(),
             executable: ready.executable,
-            env: self.ctx.providers.env(),
+            // M4: the environment and the route of `ReadyProvider`, never
+            // `ProviderService::env()` (`docs/design-m4.md`, section 6.3).
+            env: ready.env,
             spawner: Arc::clone(&self.ctx.spawner),
             scratch_dir,
             events: sender,
+            route: ready.route,
         };
         match ready.factory.create(context).await {
             Ok(driver) => LaunchStep::Ready(Box::new(Prepared {
@@ -2730,6 +2734,7 @@ pub(crate) mod tests {
                 spawner,
                 scratch_dir: dir.path().join("scratch"),
                 events: sender,
+                route: crate::model::Route::Subscription,
             })
             .await
             .unwrap();
@@ -3054,5 +3059,43 @@ pub(crate) mod tests {
         assert!(clock.sleeps().is_empty());
         // A deadline that passed ends at once.
         clock.sleep_until(Duration::from_secs(1)).await;
+    }
+
+    /// M4: an environment that differs from `ProviderService::env()`, for the
+    /// tests of `docs/design-m4.md`, section 6.3 ("The supervisor builds
+    /// each `DriverContext` from `ReadyProvider`").
+    fn marked_env() -> Arc<crate::cli_env::AgentEnv> {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("AICHATROOMS_TEST_MARK".into(), "ready".into());
+        Arc::new(crate::cli_env::AgentEnv::from_vars(vars))
+    }
+
+    /// M4 (`docs/design-m4.md`, section 6.3): `LaunchJob::prepare` gives the
+    /// driver of a member the environment and the route of `ReadyProvider`,
+    /// not `ProviderService::env()`.
+    #[tokio::test]
+    async fn a_launch_gives_the_driver_the_environment_and_route_of_ready_provider() {
+        let (_dir, _hub, actor, fake) = test_actor().await;
+        let marked = marked_env();
+        actor
+            .ctx
+            .providers
+            .override_ready_env(Arc::clone(&marked), crate::model::Route::ApiKey);
+        let job = LaunchJob {
+            ctx: actor.ctx.clone(),
+            member: actor.member.clone(),
+            room: actor.room.clone(),
+            roster: actor.roster.clone(),
+            call: LaunchCall::Start,
+            deadline: Duration::from_secs(60),
+        };
+        assert!(matches!(job.prepare().await, LaunchStep::Ready(_)));
+        let creates = fake.creates(&actor.member.id);
+        // The first driver is the one of `test_actor`.
+        assert_eq!(creates.len(), 2);
+        let launched = &creates[1];
+        assert!(Arc::ptr_eq(&launched.env, &marked));
+        assert!(!Arc::ptr_eq(&launched.env, &actor.ctx.providers.env()));
+        assert_eq!(launched.route, crate::model::Route::ApiKey);
     }
 }

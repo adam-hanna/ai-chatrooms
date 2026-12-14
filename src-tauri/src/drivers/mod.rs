@@ -56,6 +56,13 @@
 //! - **`interrupt`** with no running turn returns `Ok` and sends nothing.
 //! - **`list_sessions(cwd)`** gives at most 50 sessions, newest first. The
 //!   supervisor filters the sessions of the app.
+//!
+//! M4 (`docs/design-m4.md`, sections 5.4, 6.3 and 7.2) moves the data facts
+//! of [`ProviderDescriptor`] to the catalog (`crate::catalog`), adds
+//! [`ProviderDescriptor::key_variables`] and [`DriverContext::route`],
+//! changes the return type of `list_models` to [`ModelList`], and adds
+//! [`DriverEvent::InputsCancelled`] and [`DriverError::NotSteerable`]. The
+//! rules of `steer` are in section 7.2 of that file.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -87,7 +94,9 @@ pub type DriverResult<T> = Result<T, DriverError>;
 #[async_trait]
 pub trait AgentDriver: Send {
     fn capabilities(&self) -> Capabilities;
-    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>>;
+    /// M4: the list with the mark of the fallback list (`docs/design-m4.md`,
+    /// section 5.4).
+    async fn list_models(&mut self) -> DriverResult<ModelList>;
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId>;
     async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()>;
     async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>>;
@@ -119,13 +128,13 @@ pub trait DriverFactory: Send + Sync {
     fn capabilities(&self) -> Capabilities;
 }
 
-/// The static facts about one provider. `cli_env` reads them: it knows no
-/// provider by name.
+/// The static code facts about one provider. `cli_env` reads them: it knows
+/// no provider by name. M4: the display name, the executable name and the
+/// login command are data of the catalog (`crate::catalog`,
+/// `docs/design-m4.md`, section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderDescriptor {
     pub id: ProviderId,
-    pub display_name: &'static str,
-    pub executable_name: &'static str,
     pub version_args: &'static [&'static str],
     pub help_args: &'static [&'static str],
     /// Each flag that the driver passes.
@@ -134,7 +143,10 @@ pub struct ProviderDescriptor {
     pub undeclared_flags: &'static [&'static str],
     /// `docs/drivers.md`, "Variables to remove".
     pub route_variables: &'static [&'static str],
-    pub login_command: &'static str,
+    /// M4: the route variables that carry an API key of this provider and
+    /// that the app keeps on the API-key route (`docs/design-m4.md`, section
+    /// 6.3). Each one is also in `route_variables`.
+    pub key_variables: &'static [&'static str],
 }
 
 /// What the factory gives the driver of one member.
@@ -142,7 +154,9 @@ pub struct DriverContext {
     pub member: MemberId,
     /// The full path of the CLI, from `cli_env`.
     pub executable: PathBuf,
-    /// The environment of agent processes (`docs/design.md`, section 6).
+    /// The environment of agent processes (`docs/design.md`, section 6). M4:
+    /// the supervisor takes it from `ReadyProvider`, never from
+    /// `ProviderService::env()` (`docs/design-m4.md`, section 6.3).
     pub env: Arc<AgentEnv>,
     /// Starts each child process (`docs/design.md`, section 4.5).
     pub spawner: Arc<dyn ProcessSpawner>,
@@ -151,6 +165,10 @@ pub struct DriverContext {
     pub scratch_dir: PathBuf,
     /// The sender of the event channel. The supervisor holds the receiver.
     pub events: mpsc::Sender<DriverEvent>,
+    /// M4: the route that `ProviderService::ready` chose. The positive route
+    /// check of the driver compares the route of the CLI with it
+    /// (`docs/design-m4.md`, sections 6.3 and 6.4).
+    pub route: Route,
 }
 
 impl fmt::Debug for DriverContext {
@@ -160,6 +178,7 @@ impl fmt::Debug for DriverContext {
             .field("executable", &self.executable)
             .field("env", &self.env)
             .field("scratch_dir", &self.scratch_dir)
+            .field("route", &self.route)
             .finish_non_exhaustive()
     }
 }
@@ -218,6 +237,7 @@ impl Capabilities {
             permission_requests: self.permission_requests,
             list_sessions: self.list_sessions,
             interrupt: self.interrupt,
+            steer: self.steer,
         }
     }
 }
@@ -231,6 +251,15 @@ pub struct ModelInfo {
     pub is_default: bool,
     /// Empty: the model has no effort setting.
     pub effort_levels: Vec<Effort>,
+}
+
+/// M4: the answer of `list_models` (`docs/design-m4.md`, section 7.2).
+/// `from_fallback`: the models come from the catalog, because the CLI list
+/// could not be read (section 5.2). Only the Claude driver sets it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelList {
+    pub models: Vec<ModelInfo>,
+    pub from_fallback: bool,
 }
 
 /// One session of `list_sessions` (M2).
@@ -356,6 +385,14 @@ pub enum DriverEvent {
     Exited {
         code: Option<i32>,
     },
+    /// M4: steered inputs that the CLI dropped or refused before the model
+    /// got them: the interrupt with `cancel_queued` (Claude), an error result
+    /// of `turn/steer`, or a steer with no `userMessage` item at the end of
+    /// its turn (Codex) (`docs/design-m4.md`, section 7.3). The supervisor
+    /// returns them to `pending` with no attempt.
+    InputsCancelled {
+        inputs: Vec<InputId>,
+    },
 }
 
 /// An error of a driver call.
@@ -395,6 +432,13 @@ pub enum DriverError {
     /// 9.3).
     #[error("the session is busy: {0}")]
     SessionBusy(String),
+    /// M4: the driver knows before the write that no turn can take the
+    /// steer: no running turn, a step of the driver (a compaction), or a turn
+    /// that is ending. Nothing reached the CLI. Not a failure of the member.
+    /// A refusal of the CLI after the write is `InputsCancelled`
+    /// (`docs/design-m4.md`, section 7.2).
+    #[error("no turn can take the steered input: {0}")]
+    NotSteerable(&'static str),
 }
 
 /// The checks that `start` and `resume` do before `SessionReady` (PRD 6.1).

@@ -45,6 +45,7 @@ const CREDENTIALS = {
   login_needed: "Login needed",
   api_key: "API key only",
   no_credential: "Not logged in",
+  other_credential: "Other credential",
   unknown: "Unknown",
 } satisfies Record<CredentialState, string>;
 

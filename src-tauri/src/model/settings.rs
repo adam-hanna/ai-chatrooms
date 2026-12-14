@@ -1,13 +1,15 @@
 //! The guardrail limits of a room and the hold of a member
 //! (`docs/design-m2.md`, section 3.2; PRD 7.5, PRD 8.1), and the settings of
 //! an agent and the defaults for new agents (`docs/design-m3.md`, section
-//! 3.2; PRD 11.6, 11.8).
+//! 3.2; PRD 11.6, 11.8), and the settings of M4 (`docs/design-m4.md`,
+//! section 3.1).
 
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ContextPolicy, Effort, HoldReason, PermissionPreset, UnixMillis};
+use super::{ContextPolicy, Effort, HoldReason, PermissionPreset, ProviderId, UnixMillis};
 
 /// The guardrail limits of one room (PRD 7.5): the column
 /// `rooms.settings_json`. Each field has a default, so an M1 row `{}` reads
@@ -162,7 +164,7 @@ impl Default for AgentSettings {
 /// The settings page, group "Defaults for new agents" (PRD 11.8, #52). The
 /// `app_meta` key [`AGENT_DEFAULTS_KEY`], as JSON. A missing key or field
 /// gives the default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgentDefaults {
@@ -173,6 +175,66 @@ pub struct AgentDefaults {
     /// The worktree toggle of a new agent (D10). Only when the room has a
     /// git repository.
     pub worktree: bool,
+    /// M4 (PRD 11.8, proposed): the default of each role preset of the agent
+    /// form. The key is a role preset name. Old JSON reads with an empty map.
+    #[serde(default)]
+    pub roles: BTreeMap<String, RoleDefault>,
+}
+
+/// The default of one role preset (`docs/design-m4.md`, section 3.1). Each
+/// `None` keeps the value that the form has with no default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct RoleDefault {
+    #[serde(default)]
+    pub provider: Option<ProviderId>,
+    /// An ID of `list_models`. The form drops it when the list lacks it.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<Effort>,
+}
+
+/// The settings page, group "Providers" (decision 1 of `docs/design-m4.md`,
+/// section 18). Absent or `false`: the provider never uses an API key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSettings {
+    #[serde(default)]
+    pub api_key_fallback: BTreeMap<ProviderId, bool>,
+}
+
+/// The settings page, group "Notifications" (decision 6 of
+/// `docs/design-m4.md`, section 18). The defaults are in `impl Default`.
+/// Old JSON reads with the default of each missing field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotificationSettings {
+    /// A member waits for an approval. Default `true`.
+    pub approval: bool,
+    /// A member is in `error`. Default `true`.
+    pub agent_error: bool,
+    /// A guardrail stopped work. Default `true`.
+    pub guardrail: bool,
+    /// No notice at all. Default `false`.
+    pub quiet: bool,
+    /// An agent moved to the API-key route (section 6.3). Default `true`.
+    pub api_key_route: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            approval: true,
+            agent_error: true,
+            guardrail: true,
+            quiet: false,
+            api_key_route: true,
+        }
+    }
 }
 
 impl Default for AgentDefaults {
@@ -184,6 +246,7 @@ impl Default for AgentDefaults {
             moderator_policy: ContextPolicy::Restart,
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
             worktree: true,
+            roles: BTreeMap::new(),
         }
     }
 }
@@ -244,9 +307,52 @@ mod tests {
             serde_json::to_value(AgentDefaults::default()).unwrap(),
             json!({
                 "permissionPreset": "edit_worktree", "workerPolicy": "compact",
-                "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": true
+                "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": true,
+                "roles": {}
             })
         );
+    }
+
+    #[test]
+    fn m3_agent_defaults_read_with_no_role_default() {
+        let m3 = json!({
+            "permissionPreset": "ask", "workerPolicy": "compact",
+            "moderatorPolicy": "restart", "compactThreshold": 80, "worktree": false
+        });
+        let defaults: AgentDefaults = serde_json::from_value(m3).unwrap();
+        assert!(defaults.roles.is_empty());
+        assert_eq!(defaults.compact_threshold, 80);
+        let with_role = json!({ "roles": { "reviewer": { "provider": "p", "effort": "high" } } });
+        let defaults: AgentDefaults = serde_json::from_value(with_role).unwrap();
+        assert_eq!(
+            defaults.roles["reviewer"],
+            RoleDefault {
+                provider: Some(ProviderId::from("p")),
+                model: None,
+                effort: Some(Effort::High),
+            }
+        );
+    }
+
+    #[test]
+    fn missing_provider_and_notification_settings_read_as_the_default() {
+        let providers: ProviderSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(providers, ProviderSettings::default());
+        assert!(providers.api_key_fallback.is_empty());
+        let notices: NotificationSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(notices, NotificationSettings::default());
+        assert_eq!(
+            serde_json::to_value(NotificationSettings::default()).unwrap(),
+            json!({ "approval": true, "agentError": true, "guardrail": true, "quiet": false,
+                    "apiKeyRoute": true })
+        );
+        // A value with no `apiKeyRoute` reads with the default `true`.
+        let old: NotificationSettings = serde_json::from_value(
+            json!({ "approval": false, "agentError": true, "guardrail": true, "quiet": true }),
+        )
+        .unwrap();
+        assert!(old.api_key_route);
+        assert!(!old.approval);
     }
 
     #[test]

@@ -17,7 +17,7 @@ export type PanelRoomProps = Omit<PanelProps, "members" | "providers" | "activit
 export const ROOM_PROPS: PanelRoomProps = {
   room: summary(),
   repo: null,
-  listModels: () => Promise.resolve([]),
+  listModels: () => Promise.resolve({ models: [], fromFallback: false }),
   // No answer: a test that checks a worktree gives its own call. An answer
   // after the render would change the state outside `act`.
   worktreeStatus: () => new Promise<never>(() => undefined),

@@ -47,7 +47,7 @@ use super::protocol::{
 use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey, UNLOAD_POLL};
 use crate::drivers::{
     AgentDriver, Capabilities, Decision, DriverError, DriverEvent, DriverResult, LaunchConfig,
-    ModelInfo, SessionSummary, StartCheck, TurnInput,
+    ModelInfo, ModelList, SessionSummary, StartCheck, TurnInput,
 };
 use crate::model::{Effort, MemberId, PermissionId, PermissionPreset, Route, SessionId, TurnId};
 
@@ -312,11 +312,16 @@ impl AgentDriver for CodexDriver {
         codex_capabilities()
     }
 
-    async fn list_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+    async fn list_models(&mut self) -> DriverResult<ModelList> {
         let server = self.begin("list_models")?;
         let result = list_models(&server, &self.options).await;
         self.in_call = false;
-        result
+        // M4: the Codex entry of the catalog has no fallback list
+        // (`docs/design-m4.md`, section 5.2).
+        result.map(|models| ModelList {
+            models,
+            from_fallback: false,
+        })
     }
 
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {

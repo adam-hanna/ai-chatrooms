@@ -17,7 +17,7 @@ import type { MemberId } from "../bindings/MemberId";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
-import type { ModelOption } from "../bindings/ModelOption";
+import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { PostReceipt } from "../bindings/PostReceipt";
@@ -262,9 +262,13 @@ export async function deleteWorktree(memberId: MemberId, force: boolean): Promis
   await call<null>(COMMANDS.deleteWorktree, { memberId, force });
 }
 
-/** Returns the models of a provider. With `refresh: true` the core reads them again. */
-export function listModels(provider: ProviderId, refresh: boolean): Promise<ModelOption[]> {
-  return call<ModelOption[]>(COMMANDS.listModels, { provider, refresh });
+/**
+ * Returns the models of a provider. With `refresh: true` the core reads them again.
+ * M4: `fromFallback` tells that the models come from the catalog of the app
+ * (docs/design-m4.md, section 5.4).
+ */
+export function listModels(provider: ProviderId, refresh: boolean): Promise<ModelOptions> {
+  return call<ModelOptions>(COMMANDS.listModels, { provider, refresh });
 }
 
 // M3 (docs/design-m3.md, section 13.1).

@@ -2,7 +2,7 @@
 
 The M3 live test (issue #285, `src-tauri/tests/live_m3.rs`) recorded this run on 12 December 2026 with codex-cli 0.177.4 (`codex app-server`) on a subscription login, with the model `gpt-5.6-luna` and the effort `low`. `docs/drivers.md`, "The M3 live test (#285)", gives the results.
 
-The version 0.177.4 is in `TESTED_VERSIONS` of `src/drivers/codex/parser.rs`. The parser tests replay this run (each turn ends one time, no parse error), and the test `the_fixtures_hold_no_personal_data` checks it. The other fixture kinds are recorded on 0.158.0 only.
+The version 0.177.4 is in `testedVersions` of the Codex entry of `src-tauri/providers.json`. The parser tests replay this run (each turn ends one time, no parse error), and the test `the_fixtures_hold_no_personal_data` checks it. The other fixture kinds are recorded on 0.158.0 only.
 
 Codex 0.177 starts a managed background service with its TUI. The service can hold a thread of the user after the TUI exits, and then `thread/resume` of that thread fails (#308). The run `app-server-m3-live/` has no adopted thread.
 

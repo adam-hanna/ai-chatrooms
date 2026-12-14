@@ -12,7 +12,7 @@ import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
-import type { ModelOption } from "../../bindings/ModelOption";
+import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
@@ -72,7 +72,7 @@ export function MembersPanel(props: {
   onRetry: (memberId: string) => Promise<void>;
   room: RoomSummary;
   repo: RepoInfo | null;
-  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
   onAddAgent: (member: NewMember) => Promise<void>;
   onRemove: (memberId: string) => Promise<void>;

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CatchUpKind, CompactionCause, ContextTrigger, MemberId, PauseReason, RestartReason, RoomEvent,
-    RoomId, Seq, UnixMillis,
+    RoomId, Route, Seq, UnixMillis,
 };
 
 /// The kind of a room event and its facts. The store writes the tag to
@@ -101,6 +101,13 @@ pub enum RoomEventKind {
     FullAutoNotice {
         members: Vec<MemberId>,
     },
+    // M4 (`docs/design-m4.md`, section 3.3).
+    /// A member started a session on another route than its last session
+    /// (section 6.3). The UI shows it; the notifier uses it (section 10).
+    RouteChanged {
+        member: MemberId,
+        route: Route,
+    },
 }
 
 impl RoomEventKind {
@@ -127,6 +134,7 @@ impl RoomEventKind {
             Self::RestartFailed { .. } => "restart_failed",
             Self::MemberEdited { .. } => "member_edited",
             Self::FullAutoNotice { .. } => "full_auto_notice",
+            Self::RouteChanged { .. } => "route_changed",
         }
     }
 }
@@ -214,7 +222,13 @@ mod tests {
             },
             RoomEventKind::RestartFailed { member: m.clone() },
             RoomEventKind::MemberEdited { member: m.clone() },
-            RoomEventKind::FullAutoNotice { members: vec![m] },
+            RoomEventKind::FullAutoNotice {
+                members: vec![m.clone()],
+            },
+            RoomEventKind::RouteChanged {
+                member: m,
+                route: Route::ApiKey,
+            },
         ]
     }
 

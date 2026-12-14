@@ -4118,7 +4118,17 @@ async fn m3_checks_c1_to_c9() {
     // login, no route variable) and the bus of the bus calls.
     let claude = match claude_model {
         Some(model) => {
-            let rig = Rig::new(claude::factory::new_factory(), CLAUDE_GROUPS, &[]).await;
+            let rig = Rig::new(
+                claude::factory::new_factory(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                ),
+                CLAUDE_GROUPS,
+                &[],
+            )
+            .await;
             check_model(&rig, "c3", &model).await;
             Some((rig, model))
         }
@@ -4126,7 +4136,17 @@ async fn m3_checks_c1_to_c9() {
     };
     let codex = match codex_model {
         Some(model) => {
-            let rig = Rig::new(codex::factory::new_factory(), CODEX_GROUPS, &[]).await;
+            let rig = Rig::new(
+                codex::factory::new_factory(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::codex::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                ),
+                CODEX_GROUPS,
+                &[],
+            )
+            .await;
             check_model(&rig, "c1", &model).await;
             Some((rig, model))
         }

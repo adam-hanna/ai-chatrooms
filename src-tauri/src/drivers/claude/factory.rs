@@ -1,6 +1,8 @@
 //! The factory of the Claude Code driver: `new_factory`, the
 //! `ProviderDescriptor` and the credential check (PRD 5 (d), (e); PRD 13;
-//! `docs/design.md`, sections 2.2 and 6).
+//! `docs/design.md`, sections 2.2 and 6). M4: the data facts (the names, the
+//! login command, the fallback models) come from the catalog entry that
+//! `new_factory` takes (`docs/design-m4.md`, section 5.4).
 
 use std::path::Path;
 use std::process::Stdio;
@@ -13,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::driver::{ClaudeDriver, Limits};
 use super::launch::FLAGS;
+use crate::catalog::ProviderEntry;
 use crate::cli_env::AgentEnv;
 use crate::drivers::{
     AgentDriver, Capabilities, CredentialState, DriverContext, DriverFactory, DriverResult,
@@ -23,10 +26,6 @@ use crate::process::{Graceful, IdentityCheck, StopTarget, platform, stop};
 
 /// The ID of the provider.
 pub const PROVIDER_ID: &str = "claude";
-
-/// The login command that the UI shows (`docs/drivers.md`, "Claude Code: how
-/// a user logs in").
-pub const LOGIN_COMMAND: &str = "claude auth login";
 
 /// The arguments of the credential check with no turn (`docs/drivers.md`,
 /// "Claude Code: login state with no turn").
@@ -83,12 +82,15 @@ pub const ROUTE_VARIABLES: &[&str] = &[
     "AWS_BEARER_TOKEN_BEDROCK",
 ];
 
+/// The route variables that carry an API key and that the app keeps on the
+/// API-key route (`docs/design-m4.md`, section 6.3). Empty until issue 3.2
+/// builds the route.
+pub const KEY_VARIABLES: &[&str] = &[];
+
 /// The descriptor of Claude Code. `cli_env` reads it.
 pub fn descriptor() -> ProviderDescriptor {
     ProviderDescriptor {
         id: ProviderId::from(PROVIDER_ID),
-        display_name: "Claude Code",
-        executable_name: "claude",
         version_args: &["--version"],
         // `required_flags` needs `help_args`: with no help text, each flag
         // counts as missing (PR #85).
@@ -96,26 +98,31 @@ pub fn descriptor() -> ProviderDescriptor {
         required_flags: FLAGS,
         undeclared_flags: UNDECLARED_FLAGS,
         route_variables: ROUTE_VARIABLES,
-        login_command: LOGIN_COMMAND,
+        key_variables: KEY_VARIABLES,
     }
 }
 
-/// Makes the factory of the Claude Code driver. `state.rs` calls it.
-pub fn new_factory() -> Arc<dyn DriverFactory> {
-    new_factory_with_limits(Limits::default())
+/// Makes the factory of the Claude Code driver with its catalog entry.
+/// `state.rs` calls it.
+pub fn new_factory(entry: ProviderEntry) -> Arc<dyn DriverFactory> {
+    new_factory_with_limits(entry, Limits::default())
 }
 
 /// The factory with other time limits, for example short limits in a test.
-pub fn new_factory_with_limits(limits: Limits) -> Arc<dyn DriverFactory> {
+pub fn new_factory_with_limits(entry: ProviderEntry, limits: Limits) -> Arc<dyn DriverFactory> {
     Arc::new(ClaudeFactory {
         descriptor: descriptor(),
         limits,
+        fallback_models: entry.fallback_models,
     })
 }
 
 struct ClaudeFactory {
     descriptor: ProviderDescriptor,
     limits: Limits,
+    /// The fallback model list of the catalog entry. Each driver gets a
+    /// copy (`docs/design-m4.md`, section 5.2).
+    fallback_models: Vec<crate::drivers::ModelInfo>,
 }
 
 #[async_trait]
@@ -147,7 +154,11 @@ impl DriverFactory for ClaudeFactory {
     }
 
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
-        Ok(Box::new(ClaudeDriver::new(ctx, self.limits.clone())))
+        Ok(Box::new(ClaudeDriver::new(
+            ctx,
+            self.limits.clone(),
+            self.fallback_models.clone(),
+        )))
     }
 }
 
@@ -321,6 +332,12 @@ mod tests {
         assert_eq!(descriptor.required_flags, FLAGS);
         assert!(!descriptor.help_args.is_empty());
         assert!(!descriptor.route_variables.contains(&"CLAUDE_CONFIG_DIR"));
-        assert!(!descriptor.login_command.is_empty());
+        for key in descriptor.key_variables {
+            assert!(descriptor.route_variables.contains(key), "{key}");
+        }
+        // M4: the login command is in the catalog entry.
+        let catalog = crate::catalog::builtin().unwrap();
+        let entry = catalog.entry(&descriptor.id).unwrap();
+        assert!(!entry.login_command.is_empty());
     }
 }

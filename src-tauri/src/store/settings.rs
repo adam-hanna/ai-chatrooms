@@ -89,6 +89,7 @@ mod tests {
             moderator_policy: ContextPolicy::Compact,
             compact_threshold: 60,
             worktree: false,
+            roles: Default::default(),
         };
         store.set_agent_defaults(&defaults).await.unwrap();
         assert_eq!(store.agent_defaults().await.unwrap(), defaults);

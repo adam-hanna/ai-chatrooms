@@ -419,7 +419,8 @@ impl EventQueue {
             DriverEvent::SessionReady { .. }
             | DriverEvent::Exited { .. }
             | DriverEvent::PermissionRequest(_)
-            | DriverEvent::PermissionClosed { .. } => Class::Keep,
+            | DriverEvent::PermissionClosed { .. }
+            | DriverEvent::InputsCancelled { .. } => Class::Keep,
             DriverEvent::TurnStarted { turn_id } => {
                 if queue.prompted.contains(turn_id) {
                     Class::Keep
@@ -852,6 +853,13 @@ pub fn event_memory(event: &DriverEvent) -> usize {
             } => {
                 turn_id.as_str().len()
                     + inputs.capacity() * std::mem::size_of::<InputId>()
+                    + inputs
+                        .iter()
+                        .map(|input| input.as_str().len())
+                        .sum::<usize>()
+            }
+            DriverEvent::InputsCancelled { inputs } => {
+                inputs.capacity() * std::mem::size_of::<InputId>()
                     + inputs
                         .iter()
                         .map(|input| input.as_str().len())

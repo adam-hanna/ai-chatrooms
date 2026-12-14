@@ -25,6 +25,9 @@ export function providerShortStatus(status: ProviderStatus): string {
       return "login needed";
     case "api_key":
       return "no subscription login";
+    // M4: a stub text until issue 4.3 (docs/design-m4.md, section 6.3).
+    case "other_credential":
+      return "no subscription login";
     case "unknown":
       return "login state unknown";
     case "subscription":
@@ -71,6 +74,12 @@ export function providerReasons(status: ProviderStatus): string[] | null {
       case "api_key":
         reasons.push(
           `The CLI has only an API key. This version needs the subscription login.${loginHint}`,
+        );
+        break;
+      // M4: a stub text until issue 4.3 (docs/design-m4.md, section 6.3).
+      case "other_credential":
+        reasons.push(
+          `The CLI uses a credential that the app does not use. Log in with your subscription.${loginHint}`,
         );
         break;
       case "unknown":

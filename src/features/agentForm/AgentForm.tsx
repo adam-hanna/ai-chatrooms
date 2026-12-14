@@ -7,6 +7,7 @@ import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { CatchUp } from "../../bindings/CatchUp";
 import type { Effort } from "../../bindings/Effort";
 import type { ModelOption } from "../../bindings/ModelOption";
+import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
@@ -50,7 +51,7 @@ export type AgentFormProps = {
   repo: RepoInfo | null;
   /** The toggle asks before it moves the role. */
   roomHasModerator: boolean;
-  listModels: (provider: string, refresh: boolean) => Promise<ModelOption[]>;
+  listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   /** Add agent only. */
   catchUp?:
     | { value: CatchUp; moderatorPresent: boolean; onChange: (c: CatchUp) => void }
@@ -167,8 +168,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
     const mine = request.current;
     setModels({ state: "loading", provider });
     latest.current.listModels(provider, refresh).then(
-      (list) => {
+      (answer) => {
         if (request.current !== mine) return;
+        const list = answer.models;
         setModels({ state: "loaded", provider, models: list });
         // An effort that the model does not have goes back to the default.
         // Edit keeps the stored effort: only a user action changes it.

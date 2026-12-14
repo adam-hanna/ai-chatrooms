@@ -116,7 +116,13 @@ const SPEC: NewRoom = {
   baseBranch: null,
   settings: DEFAULT_ROOM_SETTINGS,
 };
-const DRAFT: MessageDraft = { to: ["impl"], body: "hello", kind: null, replyTo: null };
+const DRAFT: MessageDraft = {
+  to: ["impl"],
+  body: "hello",
+  kind: null,
+  replyTo: null,
+  urgent: false,
+};
 
 test("each wrapper sends its command with the camelCase argument names of Tauri", async () => {
   const calls: { cmd: string; args: unknown }[] = [];
@@ -175,6 +181,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     moderatorPolicy: "restart",
     compactThreshold: 75,
     worktree: true,
+    roles: {},
   };
   await listApprovals();
   await answerApproval("a1", answer);
