@@ -1,103 +1,119 @@
 # M4 issue drafts
 
-These are the drafts of the M4 issues of `docs/design-m4.md`, section 19. The orchestrator opens them on GitHub after the owner answers section 18 of that file. Each issue names the design sections that it builds. The rules of `AGENTS.md` and of the coder base apply to each one. A draft overrides the body of an older GitHub issue with the same subject (#231, #307, #311, #33).
+These are the drafts of the M4 issues of `docs/design-m4.md`, section 19. The owner decided section 18 of that file on 13 and 14 December 2026, so the orchestrator can open them on GitHub. Each issue names the design sections that it builds. The rules of `AGENTS.md` and of the coder base apply to each one. A draft overrides the body of an older GitHub issue with the same subject (#231, #307, #311, #33).
 
 Common rules for each issue:
 
 - Read `AGENTS.md`, then the design sections in "Read first", then the files you own.
-- Edit only the files in "Owns". List any other file that you must edit at the top of the PR description, with the reason. A change of the wave 0 glue (`supervisor/machine/mod.rs`, `supervisor/actor/mod.rs`, `supervisor/manager.rs`, `hub/actor.rs`, `events.rs`, `command_list.rs`, `commands.rs`, `src/core/**`, `src/state/**`) waits for the orchestrator.
+- Edit only the files in "Owns". List any other file that you must edit at the top of the PR description, with the reason. A change of the wave 0 glue (`supervisor/machine/mod.rs`, `supervisor/actor/mod.rs`, `supervisor/manager.rs`, `supervisor/mod.rs`, `supervisor/models.rs`, `supervisor/sessions.rs`, `hub/actor.rs`, `hub/mod.rs`, `drivers/mod.rs`, `events.rs`, `command_list.rs`, `commands.rs`, `src/core/**`, `src/state/**`) waits for the orchestrator.
+- `tests/m1_scenario.rs`: each issue edits only its own `STUBS_M4_<issue>` line (the one shared file of a wave).
 - A contract change goes into `docs/design-m4.md` in the same PR (section 16 of that file).
 - Each test uses `FakeDriver`, a stand-in CLI or a stand-in panel. Never run the real `claude` or `codex` CLI unless the issue says "Live: yes" and the owner approved the run. Never read or write the real data directory or `~/Library/Application Support`.
 - No provider name in `hub/`, `supervisor/`, `bus_mcp/`, `store/`, `model/`, `worktree/`, `catalog/`, `notify/`, `export/`, `src/features/`, `src/state/`.
+- A result of an owner step or a live run goes into a public file only after the scrub of design-m4 11.2 (home folder, user name, host name, e-mail, plan values, IDs).
 - The PR says `Closes #N` and cites the PRD and design sections.
-
-If the owner chooses decision 0 (b) (a smaller M4), drop issues 3.3 and 5.3, drop the overlay part of 1.1, the delete part of 2.1 and 3.2, and the role and room defaults of 4.1 (4.1 becomes M).
 
 ---
 
 ## Wave 0
 
-### 0.1 M4 contracts: types, catalog skeleton, trait, commands, events, stubs, plugins
+### 0.1 M4 contracts: types, catalog skeleton, trait, `ModelList`, `ReadyProvider` into `DriverContext`, `forget_room`, commands, events, stubs, plugins
 
-- **Goal.** Put each M4 contract into the code with stubs, so that the issues of waves 1 to 5 fill only their own files. No M4 behaviour, except the parts named "for real" below.
-- **Read first.** design-m4 sections 2, 3, 4, 5.2, 5.4, 6.3, 7.2, 7.4, 7.6, 8.2, 14, 16; design-m3 section 15 ("Adjustments of the contracts issue", the pattern to copy).
+- **Goal.** Put each M4 contract into the code with stubs, so that the issues of waves 1 to 6 fill only their own files. No M4 behaviour, except the parts named "for real" below.
+- **Read first.** design-m4 sections 2, 3, 4, 5.2, 5.4, 6.3, 7.2, 7.4, 7.6 (the hook points), 8.2, 8.3, 12 (the `attach_file` signature), 14, 16; design-m3 section 15 ("Adjustments of the contracts issue", the pattern to copy).
 - **Contract.**
-  - `model/`: the types of design-m4 3.1 and 3.2 with ts-rs derives and `serde(default)` for each new field; `pnpm bindings`.
-  - `catalog/`: the types and `builtin()` and `load()` of 5.2 **for real**, with `src-tauri/providers.json` holding the facts that `ProviderDescriptor` holds today (names, executable names, login commands), `TESTED_VERSIONS` of both parsers (moved), the M3 texts of `providerText.ts` (moved, word for word), and an empty `fallbackModels`. The overlay reader of 5.3 is a stub that gives `OverlayState::Absent`. The parser tests that read `TESTED_VERSIONS` read the catalog.
-  - `drivers/mod.rs`: `ProviderDescriptor` without the data fields and with `key_variables` (empty in both drivers for now); `DriverContext.route`; `DriverEvent::InputsCancelled`; `DriverError::NotSteerable`. The factories take their `ProviderEntry`, and the Claude factory hands `fallback_models` to the driver constructor (a field, unused until 1.2). `cli_env` reads the names from the catalog. `FakeDriver` compiles with the new fields.
-  - `lib.rs`: load the catalog; register `tauri-plugin-dialog`, `tauri-plugin-opener` and `tauri-plugin-notification` (Rust side only; `capabilities/main.json` does not change). Add the three crates and the npm packages only if the Rust side needs them (it does not: no npm package). Check the current versions; keep each Tauri crate on the minor of `tauri` (the comment in `Cargo.toml`). Run `pnpm bundle` and the Linux build.
-  - `hub/`: `HubCommand::ClaimUrgent`, `DeleteRoom` with the dispatch in `actor.rs` and stubs in `hub/members.rs` (`NotImplemented`); `SupervisorLink::urgent`, `forget_room` (the supervisor handle forwards them; `forget_room` stub returns `Ok`).
-  - `supervisor/`: the hook files `machine/steer.rs` and `actor/steer.rs` with `SteerPart`, the inputs and effects of 7.6 (redacted `Debug`), the dispatch in `machine/mod.rs` and `actor/mod.rs`, `MemberCommand::Urgent`. Each hook is a stub that does nothing (the M3 behaviour: no steer). `Effect::DropHandoffNote` with a stub hook in `machine/session.rs`.
+  - `model/`: the types of design-m4 3.1, 3.2 and 3.4 with ts-rs derives and `serde(default)` for each new field (`ModelOptions`, `TurnEventKind::Steered`, `CredentialState::OtherCredential`, `RoomEventKind::RouteChanged`, `NotificationSettings.api_key_route`); `pnpm bindings`. The UI status text of `OtherCredential` is a stub text in `providerText.ts` until 4.3.
+  - `catalog/`: the types and `builtin()` and `load()` of 5.2 **for real**, with `src-tauri/providers.json` holding the facts that `ProviderDescriptor` holds today (names, executable names, login commands), `TESTED_VERSIONS` of both parsers (moved), the M3 texts of `providerText.ts` (moved, word for word), and an empty `fallbackModels`. The user file reader of 5.3 is a stub that gives `OverlayState::Absent`. The parser tests that read `TESTED_VERSIONS` read the catalog.
+  - `drivers/mod.rs`: `ProviderDescriptor` without the data fields and with `key_variables` (empty in both drivers for now); `DriverContext.route`; `ModelList` and the new return type of `AgentDriver::list_models` (design-m4 5.4, 7.2); `DriverEvent::InputsCancelled`; `DriverError::NotSteerable`. Both real drivers return `ModelList { from_fallback: false }`. The factories take their `ProviderEntry`, and the Claude factory hands `fallback_models` to the driver constructor (a field, unused until 2.2). `cli_env` reads the names from the catalog. `FakeDriver` compiles with the new fields, and `FakeProvider` gets two knobs for later tests: a scripted credential state and a scripted route of `SessionReady`.
+  - **`ReadyProvider` into `DriverContext`, for real** (design-m4 6.3, first rule): `ReadyProvider` gets `env: Arc<AgentEnv>` and `route: Route` (the stripped environment and `Subscription` until 3.2; `Debug` shows a count). The three places that build a `DriverContext` (`supervisor/actor/mod.rs` launch, `supervisor/models.rs` `read_models`, `supervisor/sessions.rs` `OpenDriver::new`) take `ready.env` and `ready.route`. A test proves that each of the three gets the environment of `ReadyProvider`, not `ProviderService::env()`.
+  - **The model list path, for real**: `supervisor/models.rs` (cache, task result, `ModelsReply`), `supervisor/mod.rs` and `manager.rs` (`list_models`) carry `ModelList`; `commands/providers.rs` returns `ModelOptions`.
+  - `lib.rs`: load the catalog; register `tauri-plugin-dialog`, `tauri-plugin-opener` and `tauri-plugin-notification` (Rust side only; `capabilities/main.json` does not change). No npm package. Check the current versions; keep each Tauri crate on the minor of `tauri` (the comment in `Cargo.toml`). Run `pnpm bundle` and the Linux build.
+  - `hub/`: `HubCommand::ClaimUrgent`, `DeleteRoom` with the dispatch in `actor.rs` and stubs in `hub/members.rs` (`NotImplemented`); `SupervisorLink::urgent` (the supervisor handle forwards it as `MemberCommand::Urgent`). No `forget_room` on the link (design-m4 8.3).
+  - `supervisor/`: the hook files `machine/steer.rs` and `actor/steer.rs` with `SteerPart`, the inputs and effects of 7.6 (redacted `Debug`); each hook call of the table "The hook points" of 7.6 in `machine/mod.rs` and `actor/mod.rs`, also `session::on_release_key_route`, `session::before_claim` and `session::on_session_ready` as stubs in `machine/session.rs`; `MemberCommand::Urgent` and `ReleaseKeyRoute { provider, reply }` in `on_m3_command` (the stub answers at once). Each hook is a stub that does nothing (the M3 behaviour: no steer). `Effect::DropHandoffNote` with a stub hook in `machine/session.rs`.
+  - **`SupervisorHandle::forget_room(room)`, for real** (design-m4 8.3, step 1), and the fan-out of **`SupervisorHandle::release_key_route(provider)`** (it sends the command to each actor and waits for each answer or actor exit; the machine part is 1.3). Tests: `forget_room` returns only after each actor of the room exited; an actor of another room still runs; `release_key_route` returns after each actor answered.
   - `store/`: each signature of 4.2 and 4.3 as a stub that returns `StoreError::NotImplemented`, except the settings keys of 4.3, which are **for real** (they are small and each later issue reads them).
-  - Commands of 14.1: `command_list.rs`, new areas `data.rs` and `notify.rs`, the changed `providers.rs`, `settings.rs`, `rooms.rs`. Each command is a thin call; the stubs return `NotImplemented`. `MessageDraft.urgent` reaches the hub (the hub ignores it until 2.1). `list_models` returns `ModelList` with `from_fallback: false`.
-  - `events.rs` and `src/core/events.ts`: `room://deleted`. `src/core/commands.ts`: each new command.
-  - `src/state/`: the controller calls of each new command, the reducer case of `room://deleted`, the provider settings, the notification settings, the room defaults and the data info in `UiState`. `src/features/settings/`: split `SettingsPage.tsx` into one file for each group of 14.3 (the M3 group moves with no change; the new groups render "not built yet").
+  - `logging.rs`: only the signature `pub fn attach_file(dir: &Path)` as a stub that does nothing (1.2 fills it).
+  - Commands of 14.1: `command_list.rs`, new areas `data.rs` and `notify.rs`, the changed `providers.rs`, `settings.rs`, `rooms.rs`. Each command is a thin call; the stubs return `NotImplemented`. `MessageDraft.urgent` reaches the hub (the hub ignores it until 2.1).
+  - `events.rs` and `src/core/events.ts`: `room://deleted`. `src/core/commands.ts`: each new command and the changed `list_models` result.
+  - `src/state/`: the controller calls of each new command, the reducer case of `room://deleted`, the provider settings, the notification settings, the room defaults and the data info in `UiState`. `src/features/settings/`: split `SettingsPage.tsx` into one file for each group of 14.3 (the M3 group moves with no change; the new groups render "not built yet"). The agent form reads `ModelOptions.models` (the read only, in `src/features/agentForm/` and its test).
   - `tests/architecture.rs`: no provider name in `catalog/`, `notify/`, `export/`; `store/hub.rs` may `DELETE` from the supervisor tables (only `delete_room`). `tests/m1_scenario.rs`: the stub list of each later issue in its own `const` (`STUBS_M4_<issue>`).
-  - The frontend test of design-m4 5.5 (provider names in `src/features/` and `src/state/`), with an allow list that names `providerText.ts` until issue 4.2 empties it.
-- **Owns.** `src-tauri/providers.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/src/{lib.rs,events.rs,command_list.rs,commands.rs}`, `model/**`, `catalog/**`, `cli_env/**` (the catalog names only), `store/{mod.rs,settings.rs}` and the signatures in `store/{hub.rs,read.rs,supervisor.rs}`, `drivers/mod.rs`, `drivers/{claude,codex}/{factory.rs,parser.rs}` (the descriptor and the `TESTED_VERSIONS` move only), `drivers/claude/driver.rs` (the constructor field only), `drivers/fake.rs` (fields only), `supervisor/**` (dispatch and stubs), `hub/{mod.rs,actor.rs,members.rs}`, `commands/**` (thin), `tests/architecture.rs`, `tests/m1_scenario.rs`, `src/core/**`, `src/state/**`, `src/features/settings/**` (the split), `src/bindings/**`, `docs/design-m4.md`.
+  - The frontend test of design-m4 5.5 (provider names in `src/features/` and `src/state/`), with an allow list that names `providerText.ts` until issue 4.3 empties it.
+- **Owns.** `src-tauri/providers.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/src/{lib.rs,events.rs,command_list.rs,commands.rs}`, `logging.rs` (the stub signature only), `model/**`, `catalog/**`, `cli_env/**` (the catalog names and the `ReadyProvider` fields only), `store/{mod.rs,settings.rs}` and the signatures in `store/{hub.rs,read.rs,supervisor.rs}`, `drivers/mod.rs`, `drivers/{claude,codex}/{factory.rs,parser.rs}` (the descriptor and the `TESTED_VERSIONS` move only), `drivers/{claude,codex}/driver.rs` (the `list_models` return type and the constructor field only), `drivers/fake.rs` and `drivers/fake/tests.rs` (fields and the two knobs), `supervisor/**` (dispatch, stubs, `forget_room`, the fan-out, the `DriverContext` and model list changes), `hub/{mod.rs,actor.rs,members.rs}`, `commands/**` (thin), `tests/architecture.rs`, `tests/m1_scenario.rs`, `src/core/**`, `src/state/**`, `src/features/settings/**` (the split), `src/features/agentForm/**` (the `ModelOptions` read and the `OtherCredential` stub text only), `src/bindings/**`, `docs/design-m4.md`.
 - **Do not touch.** `docs/drivers.md`, the PRD, `AGENTS.md`.
-- **Acceptance.** `pnpm check` passes; `pnpm bundle` passes; CI passes on Linux. Each M1 to M3 test passes with no change of its assertions. The bindings test sees one file for each new type. The catalog test: the built-in file parses, each factory has an entry and each entry a factory. The UI shows the same preset texts as before (a UI test compares them with the M3 texts). Each stub returns `NotImplemented` or the M3 behaviour.
-- **Depends on.** The owner's answers to design-m4 section 18.
-- **Wave 0, size L, high risk. Live: no.**
+- **Acceptance.** `pnpm check` passes; `pnpm bundle` passes; CI passes on Linux. Each M1 to M3 test passes with no change of its assertions. The bindings test sees one file for each new type. The catalog test: the built-in file parses, each factory has an entry and each entry a factory. The UI shows the same preset texts as before (a UI test compares them with the M3 texts). The tests of `forget_room`, `release_key_route` and the three `DriverContext` places pass. Each stub returns `NotImplemented` or the M3 behaviour.
+- **Depends on.** The decisions of design-m4 section 18 (done).
+- **Wave 0, size L (larger than an M3 L), high risk. Live: no.**
 
-### 0.2 Live checks L1 and L2 (steer)
+### 0.2 Live checks L1 and L2 (steer); the F0 bundle and its record
 
-- **Goal.** Replace each "not tested" of design-m4 7.3 that the steer code depends on with a tested answer, on the current CLI versions.
-- **Read first.** design-m4 7.2, 7.3, 15.3; `docs/drivers.md` "Turn control (#5)" (Steer, Interrupt while a user message waits), "Turn control (#10)" (`turn/steer`), "M3 live checks (#271)"; `tests/live_m3_checks.rs` (the pattern).
-- **Contract.** None. A result that differs from 7.3 goes into the PR description as a proposed design change.
-- **Build.** `tests/live_m4_checks.rs` with the groups `l1` and `l2` (the variable `AICHATROOMS_LIVE_M4_GROUPS`, the rules of `live_common::groups`), a turn cap of 7 and 1 compaction step. It writes the steer lines raw where the M3 drivers do not have `steer` yet.
-- **Owns.** `tests/live_m4_checks.rs`, `docs/drivers.md` (a new section "M4 live checks"), `tests/fixtures/claude-2.1.341/turn-control/**`, `tests/fixtures/codex-0.177.4/turn-control/**` (new recordings only, scrubbed).
-- **Do not touch.** Product code, the design files.
-- **Acceptance.** L1 records: the `command_lifecycle` lines and the `result` of a steer at a tool boundary; two steers in one turn; a held steer (new `system/init` with `user_message_uuids`); an interrupt with `cancel_queued` and a held steer (`cancelled`). L2 records: whether the `userMessage` item carries `clientUserMessageId`; two steers in one turn; a steer then `turn/interrupt` before the step ends (the `thread/read` items, and whether the next turn sees the text); the error of a steer during `thread/compact/start`. Each with the CLI version, the turn count and "Not tested" for what stays open. No process left; the CLI settings files unchanged; no personal data in the commit.
-- **Depends on.** The owner's approval of about 6 real turns and 1 compaction step.
-- **Wave 0, size M. Live: yes.**
+- **Goal.** Replace each "not tested" of design-m4 7.3 that the steer code depends on with a tested answer, on the current CLI versions. Build the spike bundle for the owner step F0 (0.4) and record its result.
+- **Read first.** design-m4 7.2, 7.3, 11.2 (F0 and the scrub), 13.2 (the P3 line), 15.3; `docs/drivers.md` "Turn control (#5)" (Steer, Interrupt while a user message waits), "Turn control (#10)" (`turn/steer`), "M3 live checks (#271)", "Agent CLIs from a Finder-launched app (#33)"; `spikes/README.md` "Run the Finder launch spike (#33)"; `tests/live_m3_checks.rs` (the pattern).
+- **Contract.** None. A result that differs from 7.3 goes into the PR description as a proposed design change. The L2 answer of "a steer, then an interrupt" picks the Codex branch of 7.3 ("kept" or "not kept"); write which one in the PR description.
+- **Build.**
+  - `tests/live_m4_checks.rs` with the groups `l1` and `l2` (the variable `AICHATROOMS_LIVE_M4_GROUPS`, the rules of `live_common::groups`), a turn cap of 7 and 1 compaction step. It writes the steer lines raw where the M3 drivers do not have `steer` yet. Leave room for a group `l5` (issue 3.2 adds it).
+  - The F0 bundle: in the worktree, run `finder/build-app.sh --label finder --turns none` in `spikes/` (the spike commands of `spikes/README.md`; the build runs no CLI). Give the owner the absolute path of `spikes/target/SpikeFinder.app` and the steps of design-m4 11.2 (F0). Do not start the bundle yourself.
+  - `docs/drivers.md`: a new section "M4 live checks" with L1, L2 and the F0 result (scrubbed); the #307 P3 line of design-m4 13.2.
+- **Owns.** `tests/live_m4_checks.rs`, `docs/drivers.md` (the new section, the F0 result in the #33 section, the #307 line), `tests/fixtures/claude-2.1.341/turn-control/**`, `tests/fixtures/codex-0.177.4/turn-control/**` (new recordings only, scrubbed).
+- **Do not touch.** Product code, the design files, the spike sources.
+- **Acceptance.** L1 records: the `command_lifecycle` lines and the `result` of a steer at a tool boundary; two steers in one turn; a held steer (new `system/init` with `user_message_uuids`); an interrupt with `cancel_queued` and a held steer (`cancelled`). L2 records: whether the `userMessage` item carries `clientUserMessageId`; two steers in one turn; a steer then `turn/interrupt` before the step ends (the `thread/read` items, and whether the next turn sees the text); the error of a steer during `thread/compact/start`. Each with the CLI version, the turn count and "Not tested" for what stays open. The F0 result is recorded, or the PR says that it waits for the owner and a follow-up commit adds it. No process left; the CLI settings files unchanged; no personal data in the commit.
+- **Depends on.** The owner's approval of about 6 real turns and 1 compaction step (decision 10).
+- **Wave 0, size M. Live: yes (about 6 turns).**
 
 ### 0.3 PRD, AGENTS.md and epic changes; the sort of #293
 
-- **Goal.** The PRD changes of design-m4 section 17 with the answers of section 18, the `AGENTS.md` lines for M4, the new text of epic #30, and the sort of #293.
-- **Read first.** design-m4 sections 1, 2, 13, 17, 18.
-- **Contract.** Each row of section 17. `AGENTS.md`: "Current state" (M3 complete, M4 design), `MACHINE_PROPERTY_CASES`, the new module rules (no provider name in `catalog/`, `notify/`, `export/`; no command takes a path from the UI to write or to run), the API-key opt-in rule replacing "An API key is the fallback only when …" with the decision 1 text, the live test commands of `live_m4_checks` and `live_m4`. `docs/drivers.md`: one line for #307 P3 (design-m4 13.2). Epic #30: the scope of section 1. #293: for each item of design-m4 13.3, check on `develop` that the "close" items are done; open one issue "Follow-ups after v1" in the next milestone with the "later" items; close #293 with a comment that lists where each item went.
-- **Owns.** The PRD, `AGENTS.md`, `docs/drivers.md` (the #307 line only), the GitHub text of #30, #293 and the new follow-up issue.
+- **Goal.** The PRD changes of design-m4 section 17 with the decisions of section 18, the `AGENTS.md` lines for M4, the new text of epic #30, and the sort of #293.
+- **Read first.** design-m4 sections 1, 2, 6.3, 8, 13, 17, 18.
+- **Contract.** Each row of section 17 (not row 17 until the owner decides decision 11). `AGENTS.md`: "Current state" (M3 complete, M4 design accepted), `MACHINE_PROPERTY_CASES`, the new module rules (no provider name in `catalog/`, `notify/`, `export/`; no command takes a path from the UI to write or to run; the hub never waits for the supervisor), the API-key rule of section 17 row 16 in place of "An API key is the fallback only when …", the live test commands of `live_m4_checks` and `live_m4`. Epic #30: the scope of section 1 and the "done when" of decision 9. #293: for each item of design-m4 13.3, check on `develop` that the "close" items are done (also the FakeDriver handoff-turn test); open one issue "Follow-ups after v1" in the next milestone with the "later" items and the two items of section 1 that move after v1; close #293 with a comment that lists where each item went.
+- **Owns.** The PRD, `AGENTS.md`, the GitHub text of #30, #293 and the new follow-up issue.
+- **Do not touch.** `docs/drivers.md` (0.2 owns it in wave 0).
 - **Acceptance.** The PRD test (the card text) passes. Each changed PRD section names its design section. The epic names no deferred item as M4 scope.
-- **Depends on.** The owner's answers to section 18.
+- **Depends on.** The decisions (done).
 - **Wave 0, size S. Live: no.**
+
+### 0.4 Owner step F0: the Finder double-click of the spike bundle (#33)
+
+- **Goal.** Get the Finder double-click evidence of #33 at the start of M4, at no turn cost (design-m4 11.2, F0).
+- **What the owner does.** Wait for the path from the agent of 0.2. In Finder, open the folder `spikes/target/` of that worktree and double-click `SpikeFinder` (built with `--turns none`). No window opens. Watch the screen for about 30 seconds; if macOS shows a prompt, write down its text and the program that it names before you answer it. Then send the lines of the newest log `spikes/logs/finder-finder-*.log` that `spikes/README.md` lists in step 4 (the parent program, the variable count, `PATH`, the terminal variable list, `probe 1`, `cases`, step 8). The agent scrubs them (design-m4 11.2).
+- **What settles what.** Pass (parent `/sbin/launchd`, about 13 variables, `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, no terminal variable, `probe 1: ok`, `authMethod="claude.ai"`, `Logged in using ChatGPT`, no `TIMEOUT`, no prompt): the double-click gives the same environment as the `env -i open` start of the spike, and the M1 rules of `cli_env` hold for a Finder start. The `docs/drivers.md` line "Not final: no run started with a double-click in Finder" becomes final for the spike bundle. The Gatekeeper and quarantine part stays for F1, and the window and data directory part for L3. Fail (another parent, a shell variable, a `PATH` of a shell, a failed probe, a prompt, a `TIMEOUT`): the orchestrator opens a bug in wave 1 with the scrubbed lines, and issue 3.2 must fix `cli_env` before it merges.
+- **Owns.** No file. 0.2 records the result.
+- **Wave 0, owner step, no turn, about 5 minutes.**
 
 ---
 
 ## Wave 1
 
-### 1.1 Provider catalog: `providers.json`, overlay, texts, version check
+### 1.1 Provider catalog: `providers.json`, the user file, texts, version check
 
-- **Goal.** Design-m4 section 5 complete: the user file, the fallback models, the texts in `ProviderStatus`, and `version_tested`.
-- **Read first.** design-m4 5, 6.2 (the version row), 14; PRD 6.3, 14; `docs/drivers.md` "The `initialize` control request and the model list".
-- **Contract.** `catalog::load` with the overlay rules of 5.3; `OverlayState` and `catalog_note`; the fallback model list of the Claude entry (the aliases of decision 4); `ModelList.from_fallback`; `version_tested`.
-- **Build.** `catalog/overlay.rs`; the fallback model list of the Claude entry in `providers.json`. In `cli_env/service.rs`: only the `version_tested`, `texts` and `catalog_note` fill of each status (one function; 2.2 owns the rest of the file in wave 2). The Claude driver uses the list in issue 1.2: wave 0 already hands the list from the factory to the driver.
+- **Goal.** Design-m4 section 5 complete: the user file for the Claude fallback list, the fallback models, the texts in `ProviderStatus`, and `version_tested`.
+- **Read first.** design-m4 5, 6.2 (the version row), 14, 18 (decision 4); PRD 6.3, 14; `docs/drivers.md` "The `initialize` control request and the model list".
+- **Contract.** `catalog::load` with the rules of 5.3 (only `fallbackModels` of a provider whose built-in entry has a list); `OverlayState` and `catalog_note`; the fallback model list of the Claude entry (the aliases that the CLI accepts with `--model`); `version_tested`.
+- **Build.** `catalog/overlay.rs`; the fallback model list of the Claude entry in `providers.json`. In `cli_env/service.rs`: only the `version_tested`, `texts` and `catalog_note` fill of each status (one function; 3.2 owns the rest of the file in wave 3).
 - **Owns.** `catalog/**`, `src-tauri/providers.json`, `cli_env/service.rs` (the fill function only), `tests/catalog.rs`.
-- **Do not touch.** Each file under `drivers/`, the route code (2.2).
-- **Acceptance.** Tests for each overlay rule of 5.3 (ignored with each reason, applied, absent; the app never writes the file: a test checks the size and mtime of a given file); `version_tested` for a tested, an untested and a missing version text; each text over the limit refused in the built-in file test; the overlay fallback list reaches the factory input.
+- **Do not touch.** Each file under `drivers/`, the route code (3.2).
+- **Acceptance.** Tests for each rule of 5.3 (ignored with each reason, also a Codex `fallbackModels`; applied; absent; the app never writes the file: a test checks the size and mtime of a given file); `version_tested` for a tested, an untested and a missing version text; each text over the limit refused in the built-in file test; the user fallback list reaches the factory input.
 - **Depends on.** 0.1.
 - **Wave 1, size M. Live: no.**
 
-### 1.2 Claude driver: steer and the route check
+### 1.2 Rotating log files (closes #231)
 
-- **Goal.** `steer` of the Claude driver (design-m4 7.2, 7.3) and the route check with `DriverContext.route` (6.4).
-- **Read first.** design-m4 6.4, 7.2, 7.3; design 5.4 (the Claude parser, the steered inputs, #195, #201); `docs/drivers.md` "Steer", "Interrupt while a user message waits", "M4 live checks" (0.2), "Subscription route details (#32)"; `docs/reference/vibe-code/claude-code.md`.
-- **Contract.** `steer` writes the user line with the input `uuid` (never `priority`), calls `StreamParser::on_steer`, and returns after the write. `NotSteerable` when no turn runs, during a slash command step, or when a turn is ending. `InputsCancelled` for each `cancelled` steered input. A held steer gets `TurnStarted` with a new ID. `Capabilities.steer: true`. The route check accepts `Route::ApiKey` only when `DriverContext.route` is `ApiKey`. `list_models` returns the fallback list of the catalog (`from_fallback: true`) when the `initialize` model list cannot be read (design-m4 5.2, 5.4).
-- **Owns.** `drivers/claude/**` except `factory.rs`, `tests/claude_driver.rs`, `tests/fixtures/claude-*/**` (replays only).
-- **Do not touch.** `drivers/mod.rs`, `docs/drivers.md` (new facts go into the PR description).
-- **Acceptance.** Replay tests from the 0.2 recordings and the M0 fixtures: a steer at a tool boundary (one `TurnCompleted` with both inputs); a held steer (a second turn); two steers; an interrupt with a held steer (`InputsCancelled`, then the stopped `TurnCompleted`); a steer with no running turn (`NotSteerable`, nothing written); a steer during `/compact` (`NotSteerable`). The route check: subscription expected and a key source seen fails; `ApiKey` expected and seen passes. A broken model list in the `initialize` reply gives the fallback list with `from_fallback: true`. No log of a steered text above debug.
-- **Depends on.** 0.1, 0.2.
-- **Wave 1, size M, high risk. Live: no.**
+- **Goal.** Design-m4 section 12.
+- **Read first.** design-m4 11.2 (the scrub), 11.3, 12; `logging.rs`; `data_dir.rs`; `state.rs` (`start`, `instance::claim`); PRD 12; `docs/reference/vibe-code/app.md` section 7.
+- **Contract.** `logging/rotate.rs`; the file layer with the early buffer in `logging.rs`; `logging::attach_file(dir)` called in `state::start` after `Claim::First`; the start line at `init` (version, pid); the ready line with the pid.
+- **Owns.** `logging.rs`, `logging/**`, `lib.rs` (the start line only), `state.rs` (the `attach_file` call and the ready line only), `tests/log_file.rs`.
+- **Do not touch.** Each other file of the core. `README.md` (3.3 writes the debug note).
+- **Acceptance.** Tests with a temporary folder: rotation at the limit; at most 5 files; the modes 0700 and 0600; the early lines reach the file at `attach_file`; the buffer limit and its "dropped" line; a second `attach_file` does nothing; a second copy (a failed claim) writes no file; a folder that cannot be made turns the layer off with one warning; the M1 capture tests (no environment value, bodies only at debug) also hold for the file content; the `rmcp` cap holds in the file. No new dependency.
+- **Depends on.** 0.1.
+- **Wave 1, size M. Live: no.**
 
-### 1.3 Codex driver: steer and the route check
+### 1.3 Supervisor: #307, #311, the key-route release and `RouteChanged` (closes #307, #311)
 
-- **Goal.** `steer` of the Codex driver (design-m4 7.2, 7.3) and the route check (6.4).
-- **Read first.** design-m4 6.4, 7.2, 7.3; design-m3 5.3 (the deny reason steer); design 5.5 (the thread parser, late turns); `docs/drivers.md` "`turn/steer`", "M4 live checks" (0.2).
-- **Contract.** `steer` sends `turn/steer` with `expectedTurnId` and (when L2 confirms it) `clientUserMessageId` = the input ID, and returns after the write (design-m4 7.2). With no known active turn, or a compaction turn of the driver, it returns `NotSteerable` and writes nothing. An error result (`no active turn`, `expected active turn id`, `activeTurnNotSteerable`) gives `InputsCancelled` for the input. A steered input is in `TurnCompleted.inputs` when its `userMessage` item came in the turn; else `InputsCancelled` before `turn/completed` is reported. The M3 deny-reason steer is never an input and never in `inputs`. `Capabilities.steer: true`. The route check accepts `account.type: "apiKey"` only with `Route::ApiKey`.
-- **Owns.** `drivers/codex/**` except `factory.rs`, `tests/codex_driver.rs`, `tests/fixtures/codex-*/**` (replays only).
-- **Do not touch.** `drivers/mod.rs`, `docs/drivers.md`.
-- **Acceptance.** Fixture tests: a steer taken in the turn; two steers; a steer then an interrupt (the L2 answer); each error of `turn/steer`; a deny reason and a steered input in one turn (the match keeps them apart); a steer on a late turn (design 5.5) is refused. A test reads each request: `turn/steer` always has `expectedTurnId`; never a second `turn/start` while a turn runs.
-- **Depends on.** 0.1, 0.2.
+- **Goal.** The fixes of design-m4 13.1 and 13.2, and the machine part of the API-key release of 6.3, before the steer work.
+- **Read first.** design-m4 6.3 (the release, `RouteChanged`), 7.6 (the hook points), 13.1, 13.2; design 4.2 (the machine, the termination property); design-m3 6.3, 6.4, 10.1 (the apply path), 15 (`ready_owed`).
+- **Contract.** `drop_handoff_note` and `DropHandoffNote`; `ready_owed` as a map; the #307 rows in `machine/context.rs` and `machine/session.rs`; `release_owed` with `session::on_release_key_route` and `session::before_claim` (no turn on the old driver; a `Claimed` batch after the flag goes back with no attempt; `DropDriver` before the claim); `session::on_session_ready` gives `RouteChanged` when the route differs from `Machine.route`; the actor answers `ReleaseKeyRoute` after the step.
+- **Owns.** `supervisor/machine/context.rs` (the #307 rows), `supervisor/machine/session.rs`, `supervisor/actor/session.rs`, `store/supervisor.rs` (`drop_handoff_note`), `tests/supervisor_key_route.rs`, `tests/m1_scenario.rs` (its stub list line only), `docs/design-m3.md` (the 6.4 order text of #311).
+- **Do not touch.** The wave 0 glue files, `machine/steer.rs`, `actor/steer.rs`.
+- **Acceptance.** One machine test for each row of 13.1 and 13.2 and for each case of `ReleaseKeyRoute` (idle, running, a claim in flight, another provider, the route already `Subscription`). With FakeDriver and the `FakeProvider` knobs: a Start fresh with no open session and a stop of the core before its first turn gives no handoff note at the next start (#311); a `TurnStarted` during a compaction step is a turn of the CLI (#307); after `release_key_route` returned, no turn starts on the old driver, also with a claim in flight; the first `SessionReady` on `ApiKey` and a later one on `Subscription` give `RouteChanged`. The termination property runs with `ReleaseKeyRoute`, and the property test of PR #305 no longer avoids the #307 input.
+- **Depends on.** 0.1.
 - **Wave 1, size M, high risk. Live: no.**
 
 ---
@@ -107,141 +123,157 @@ If the owner chooses decision 0 (b) (a smaller M4), drop issues 3.3 and 5.3, dro
 ### 2.1 Hub and store: urgent posts and claims, delete room, size limits
 
 - **Goal.** The hub side of design-m4 7.4 and 8.3, and the size limits of 13.3.
-- **Read first.** design-m4 4.2, 7.4, 8.3, 13.3; design 3.3 (claims); design-m2 5 (routing), 7.1 (revisions); PRD 7.2, 7.4, 7.5.
-- **Contract.** The urgent refusals; `SupervisorLink::urgent` after `wake`; `claim_urgent_deliveries` (only urgent, `pending`, the size limit, no turn limit, nothing in a paused room); the batch with no revision parts; `DeleteRoom` (closed only, `forget_room` first, one transaction, `room://deleted`); `delete_room` deletes each row of the room in each table, keeps open `child_processes` rows; the size limits in `validate.rs` and in the commands of the compaction keep text.
+- **Read first.** design-m4 4.2, 7.1, 7.4, 8.3, 13.3; design 3.3 (claims); design-m2 5 (routing), 7.1 (revisions); PRD 7.2, 7.4, 7.5.
+- **Contract.** The urgent refusals; `@all`; `SupervisorLink::urgent` after `wake`; `claim_urgent_deliveries` (only urgent, `pending`, the size limit, no turn limit, nothing in a paused room); the batch with no revision parts; `DeleteRoom` (closed only, one transaction, `room://deleted`; the hub calls no supervisor method); `delete_room` deletes each row of the room in each table, also the approvals and rules of its members, keeps open `child_processes` rows, and returns the member IDs and worktree paths; the size limits in `validate.rs` and in the commands of the compaction keep text.
 - **Owns.** `hub/routing.rs`, `hub/members.rs`, `hub/validate.rs`, `store/hub.rs`, `commands/rooms.rs`, `commands/context.rs` (the keep text limit only), `tests/hub_urgent.rs`, `tests/m1_scenario.rs` (its stub list line only).
-- **Do not touch.** `hub/actor.rs`, `supervisor/**`.
-- **Acceptance.** One test through the real hub for each refusal of 7.4; the urgent claim takes only urgent deliveries and leaves the others `pending`; a paused room gives nothing; `finish_revs` writes nothing for the batch; a delete of a running room is refused; after a delete no row of the room is left (a test counts each table); a second room is unchanged; each size limit at its limit and one over it.
+- **Do not touch.** `hub/actor.rs`, `supervisor/**`, `commands/data.rs` (4.1).
+- **Acceptance.** One test through the real hub for each refusal of 7.4; an urgent `@all`; the urgent claim takes only urgent deliveries and leaves the others `pending`; a paused room gives nothing; `finish_revs` writes nothing for the batch; one `FinishInputs` with a turn input and a steered input counts one turn; a delete of a running room is refused; after a delete no row of the room is left (a test counts each table); a second room is unchanged; each size limit at its limit and one over it.
 - **Depends on.** 0.1.
 - **Wave 2, size M. Live: no.**
 
-### 2.2 Provider detection and the API-key route
+### 2.2 Claude driver: steer, the route check, the fallback models
 
-- **Goal.** Design-m4 section 6: `source`, `route`, the route procedure with the opt-in, the keyed environment, the CLI path commands.
-- **Read first.** design-m4 6, 9 (the Providers row), 18 (decision 1); design 6; PRD 5 (b) to (e); `docs/drivers.md` "Credential states (owner requirement)", "Variables to remove", "Claude Code: a stray key and other route changes".
-- **Contract.** `ReadyProvider { env, route, … }`; `key_variables` of each factory (Claude: the three key variables; Codex: none); the four steps of 6.3; `ProviderSettings` read at each `ready` and `refresh`; `choose_cli_path` (the core opens the panel, checks the file, writes `cli.path.<id>`, refreshes) and `clear_cli_path`; `get_provider_settings`, `set_provider_settings`.
-- **Owns.** `cli_env/**`, `drivers/{claude,codex}/factory.rs`, `commands/providers.rs`, `tests/provider_route.rs`.
-- **Do not touch.** `drivers/mod.rs`, the driver files of 1.2 and 1.3.
-- **Acceptance.** Stand-in CLIs (shell scripts that print the status JSON of each case) for each branch of 6.3: subscription; login needed with the opt-in off (the error names the setting); the opt-in on with a key in the probe result (route `ApiKey`, the keyed environment holds only the key variables of that provider, the other provider's environment holds none); the opt-in on with no key (`NoCredential`); a stored Codex key. `Debug` of each environment holds no name and no value. A configured path that is not executable is refused. A test that no command accepts a path argument.
-- **Depends on.** 1.1 (the names and texts). Merge after 1.1: both edit `cli_env/service.rs` in different functions.
-- **Wave 2, size M, high risk (money). Live: no.**
+- **Goal.** `steer` of the Claude driver (design-m4 7.2, 7.3), the route checks with `DriverContext.route` (6.4), and the fallback model list (5.2).
+- **Read first.** design-m4 5.2, 5.4, 6.3 (the per-turn table), 6.4, 7.2, 7.3; design 5.4 (the Claude parser, the steered inputs, #195, #201); `docs/drivers.md` "Steer", "Interrupt while a user message waits", "M4 live checks" (0.2), "Subscription route (#32)" (signals 1 and 2); `docs/reference/vibe-code/claude-code.md`.
+- **Contract.** `steer` writes the user line with the input `uuid` (never `priority`), calls `StreamParser::on_steer`, and returns after the write. `NotSteerable` when no turn runs, in a turn of the CLI, during a slash command step, or when a turn is ending. `InputsCancelled` for each `cancelled` steered input. A held steer gets `TurnStarted` with a new ID. `Capabilities.steer: true`. The start check of 6.4 for both routes (`route_from_account` with the expected route). `InitInfo` gives `api_key_source` and `served_by_anthropic`, and `driver.rs` checks each turn against the route (6.3). `list_models` returns the fallback list of the factory (`from_fallback: true`) when the `initialize` model list cannot be read.
+- **Owns.** `drivers/claude/**` except `factory.rs`, `tests/claude_driver.rs`, `tests/fixtures/claude-*/**` (replays only).
+- **Do not touch.** `drivers/mod.rs`, `drivers/claude/factory.rs` (3.2), `docs/drivers.md` (new facts go into the PR description).
+- **Acceptance.** Replay tests from the 0.2 recordings and the M0 fixtures: a steer at a tool boundary (one `TurnCompleted` with both inputs); a held steer (a second turn); two steers; an interrupt with a held steer (`InputsCancelled`, then the stopped `TurnCompleted`); a steer with no running turn and in a turn of the CLI (`NotSteerable`, nothing written); a steer during `/compact` (`NotSteerable`). The route: each `account` row of `docs/drivers.md` signal 1 against each expected route (accepted only as 6.4 says: on `ApiKey` only `ANTHROPIC_API_KEY`; `apiKeyHelper`, `tokenSource: "none"`, a token source alone and `bedrock` refused); signal 2 of a turn on each route. A broken model list in the `initialize` reply gives the fallback list with `from_fallback: true`. No log of a steered text above debug.
+- **Depends on.** 0.1, 0.2.
+- **Wave 2, size M, high risk. Live: no.**
 
-### 2.3 Rotating log files (closes #231)
+### 2.3 Codex driver: steer and the route check
 
-- **Goal.** Design-m4 section 12.
-- **Read first.** design-m4 11.3, 12; `logging.rs`; `data_dir.rs`; PRD 12; `docs/reference/vibe-code/app.md` section 7.
-- **Contract.** `logging/rotate.rs`; the file layer in `logging.rs`; `run` resolves the data directory first; the start line and the ready line with the pid.
-- **Owns.** `logging.rs`, `logging/**`, `lib.rs` (the logging start only), `state.rs` (the ready line only).
-- **Do not touch.** Each other file of the core.
-- **Acceptance.** Tests with a temporary folder: rotation at the limit; at most 5 files; the modes 0700 and 0600; a folder that cannot be made turns the layer off with one warning; the M1 capture tests (no environment value, bodies only at debug) also hold for the file content; the `rmcp` cap holds in the file. No new dependency.
-- **Depends on.** 0.1.
-- **Wave 2, size M. Live: no.**
+- **Goal.** `steer` of the Codex driver (design-m4 7.2, 7.3) and the route check (6.4).
+- **Read first.** design-m4 6.4, 7.2, 7.3 (with the L2 branch); design-m3 5.3 (the deny reason steer); design 5.5 (the thread parser, late turns); `docs/drivers.md` "`turn/steer`", "M4 live checks" (0.2).
+- **Contract.** `steer` sends `turn/steer` with `expectedTurnId` and (when L2 confirms it) `clientUserMessageId` = the input ID, and returns after the write (design-m4 7.2). With no known active turn, or a compaction turn of the driver, it returns `NotSteerable` and writes nothing. An error result (`no active turn`, `expected active turn id`, `activeTurnNotSteerable`) gives `InputsCancelled` for the input. A steered input is in `TurnCompleted.inputs` when its `userMessage` item came in the turn. A steer that did not start before an interrupt follows the branch of 7.3 that L2 showed ("kept": in the `inputs` of the stopped turn; "not kept": `InputsCancelled` before `turn/completed`). The M3 deny-reason steer is never an input and never in `inputs`. `Capabilities.steer: true`. The start check accepts `account.type: "apiKey"` only with `Route::ApiKey` (today it always refuses it).
+- **Owns.** `drivers/codex/**` except `factory.rs`, `tests/codex_driver.rs`, `tests/fixtures/codex-*/**` (replays only).
+- **Do not touch.** `drivers/mod.rs`, `drivers/codex/factory.rs` (3.2), `docs/drivers.md`.
+- **Acceptance.** Fixture tests: a steer taken in the turn; two steers; a steer then an interrupt (the L2 branch); each error of `turn/steer`; a deny reason and a steered input in one turn (the match keeps them apart); a steer on a late turn (design 5.5) is refused. A test reads each request: `turn/steer` always has `expectedTurnId`; never a second `turn/start` while a turn runs. The route: `chatgpt` and `apiKey` against each expected route.
+- **Depends on.** 0.1, 0.2.
+- **Wave 2, size M, high risk. Live: no.**
 
 ---
 
 ## Wave 3
 
-### 3.1 Supervisor: steer, #307 and #311 (closes #307, #311)
+### 3.1 Supervisor: steer
 
-- **Goal.** The rows of design-m4 7.6, the transcript row of 7.7, the steer text of 7.5, and the fixes of 13.1 and 13.2.
-- **Read first.** design-m4 7, 13.1, 13.2; design 4.2 (the machine, the termination property, the redaction rule); design-m3 6.3, 10.2 (Stop turn); the PR descriptions of 1.2 and 1.3.
-- **Contract.** `SteerPart` and each row of 7.6; `actor::steer::{claim, steer, transcript}`; `render_steer_input` and `templates/steer_input.txt`; `drop_handoff_note` and `DropHandoffNote`; `ready_owed` as a map; the #307 rows in `machine/context.rs` and `machine/session.rs`.
-- **Owns.** `supervisor/machine/steer.rs`, `supervisor/actor/steer.rs`, `supervisor/machine/context.rs` (the #307 rows), `supervisor/machine/session.rs` (#307 apply rows, #311), `supervisor/actor/session.rs` (#311), `supervisor/turn_input.rs`, `templates/steer_input.txt`, `store/supervisor.rs` (`drop_handoff_note`), `drivers/fake.rs` and `drivers/fake/tests.rs` (the steer steps), `tests/supervisor_steer.rs`, `tests/m1_scenario.rs` (its stub list line only), `docs/design-m3.md` (the 6.4 order text of #311).
-- **Do not touch.** The wave 0 glue files.
-- **Acceptance.** One machine test for each row of 7.6, of 13.2 and of 13.1. With FakeDriver: a steer into a running turn (both inputs `done`); a held steer (a second turn, `BeginTurn` with the steered text); a steer refused at the end of a turn (`pending`, no attempt); an `Urgent` during a step, in `needs_approval` (the steer follows the answer), in a paused room (no claim); Stop turn with a held steer (`InputsCancelled`, `pending`, the next turn takes it); an exit with a steered input (the exit rules); a Start fresh with no open session and a stop of the core before its first turn gives no handoff note at the next start (#311); a `TurnStarted` during a compaction step is a turn of the CLI (#307). The termination property runs with the new inputs. The reference parser reads the steer text.
-- **Depends on.** 2.1; 1.2 and 1.3 for the driver facts.
+- **Goal.** The rows of design-m4 7.6, the transcript row of 7.7, and the steer text of 7.5.
+- **Read first.** design-m4 7 (all), 6.3 (the release and a held steer, 7.8); design 4.2 (the machine, the termination property, the redaction rule); design-m3 6.3, 10.2 (Stop turn); the PR descriptions of 2.2 and 2.3.
+- **Contract.** `SteerPart` and each row of 7.6 (rows 1 to 20, the order rule, the held-steer rule); `steer::{on_input, on_turn_completed, on_turn_started, after_step}`; `actor::steer::{claim, steer, transcript}`; `render_steer_input` and `templates/steer_input.txt`; the one `FinishInputs` for a turn and its steered inputs; the FakeDriver steer steps of design-m4 15.
+- **Owns.** `supervisor/machine/steer.rs`, `supervisor/actor/steer.rs`, `supervisor/turn_input.rs`, `templates/steer_input.txt`, `drivers/fake.rs` and `drivers/fake/tests.rs` (the steer steps), `tests/supervisor_steer.rs`, `tests/m1_scenario.rs` (its stub list line only).
+- **Do not touch.** The wave 0 glue files, the files of 1.3.
+- **Acceptance.** One machine test for each row of 7.6, and one for the order rule (a `TurnCompleted` in the event channel during a steer call). With FakeDriver: a steer into a running turn (both inputs `done`, one turn counted); a held steer (a second turn, `BeginTurn` with the steered text); a held steer while the room was paused during the turn (one more turn, then the hold); Stop turn with a held steer (`InputsCancelled`, `pending`, the next turn takes it); the removal of the member with a held steer (`failed`, no attempt); a steer refused at the end of a turn (`pending`, no attempt); an `Urgent` during a step, in `needs_approval` (the steer follows the answer), in a turn of the CLI (the next turn takes it), in a paused room (no claim); an exit with a steered input (the exit rules). The termination property runs with the new inputs. The reference parser reads the steer text.
+- **Depends on.** 2.1; 2.2 and 2.3 for the driver facts; 1.3 (the hooks of `session.rs` and the #307 rows next to the steer rows).
 - **Wave 3, size L, high risk. Live: no.**
 
-### 3.2 Export and the data commands
+### 3.2 Provider detection and the API-key route
 
-- **Goal.** Design-m4 section 8 (export, delete command glue) and the Data commands of 9.
-- **Read first.** design-m4 6.5, 8, 9 (Data row), 18 (decisions 5 and 7); PRD 11.8, 12; `docs/drivers.md` "Never log".
-- **Contract.** `room_export` (one read transaction); `export/{mod,markdown,json}.rs`; `export_room` with the Rust save panel and `export_room_to`; `delete_room` command → `HubHandle::delete_room`; `get_data_info`; `reveal_data_dir` with the Rust side of the opener plugin.
-- **Owns.** `export/**`, `store/read.rs` (`room_export` only), `commands/data.rs`, `tests/export.rs`.
-- **Do not touch.** `store/hub.rs` (2.1), `hub/**`.
-- **Acceptance.** Tests: each part of 8.1 in both formats; the JSON has no `tokenHash`, no session ID, no approval input, no transcript text (a test searches the output for each); the fence rule with a body that holds three and four backticks; the quoting of names; an empty room; a removed member; the atomic write (a failed write leaves no partial file); the file mode 0600. `export_room` with a cancelled panel returns `null` (a stand-in panel). No command takes a path.
-- **Depends on.** 2.1.
-- **Wave 3, size M. Live: no.**
+- **Goal.** Design-m4 section 6: `source`, `route`, the route procedure with the opt-in, the keyed environment, the credential mapping, the release calls, the CLI path commands; and the live check L5.
+- **Read first.** design-m4 6, 9 (the Providers row), 15.3 (L5), 18 (decisions 1, 3, 10); design 6; PRD 5 (b) to (e); `docs/drivers.md` "Credential states (owner requirement)", "Variables to remove", "Subscription route (#32)", "Claude Code: a stray key and other route changes".
+- **Contract.** `ReadyProvider { env, route, … }` filled by the four steps of 6.3; `key_variables` of each factory (Claude: `ANTHROPIC_API_KEY` only; Codex: none); `credential_from_status` with `OtherCredential` (6.3); `ProviderSettings` read at each `ready` and `refresh`; `set_provider_settings` calls `release_key_route` when an opt-in goes off and returns after it; `list_providers { refresh: true }` calls `release_key_route` for a provider whose login is back; the bounded "Check again" (a click during a check joins it); `choose_cli_path` (the core opens the panel, checks the file, writes `cli.path.<id>`, refreshes) and `clear_cli_path`; `get_provider_settings`.
+- **Build.** Also the group `l5` of `tests/live_m4_checks.rs` (design-m4 15.3, L5): it reads the key only from the environment of the run, never prints, logs or writes it or any environment value, uses new empty `CLAUDE_CONFIG_DIR` and `CODEX_HOME` folders, and deletes them after the run. The owner runs it.
+- **Owns.** `cli_env/**`, `drivers/{claude,codex}/factory.rs`, `commands/providers.rs`, `tests/provider_route.rs`, `tests/live_m4_checks.rs` (the group `l5`), `docs/drivers.md` (the L5 result in "M4 live checks").
+- **Do not touch.** `drivers/mod.rs`, the driver files of 2.2 and 2.3, the supervisor.
+- **Acceptance.** Stand-in CLIs (shell scripts that print the status JSON of each case) for each branch of 6.3: subscription; login needed with the opt-in off (the error names the setting); the opt-in on with a key in the probe result (route `ApiKey`, the keyed environment holds only `ANTHROPIC_API_KEY` of that provider, the other provider's environment holds none); the opt-in on with no key (`NoCredential`); `OtherCredential` (a helper, a token) refused also with the opt-in on; a stored Codex key. `Debug` of each environment holds no name and no value. The opt-in off calls the release and returns after it (a test with the supervisor of 0.1 and 1.3). A configured path that is not executable is refused. A test that no command accepts a path argument. **Merge condition: the owner ran L5**, and its result is in `docs/drivers.md`; if the signals differ from 6.3, the PR changes 6.3 and the driver checks first (with the orchestrator).
+- **Depends on.** 1.1 (the names and texts), 1.3 (the release), 2.2 and 2.3 (the route checks of the drivers). Merge after 1.1: both edit `cli_env/service.rs` in different functions.
+- **Wave 3, size M, high risk (money). Live: L5 by the owner (2 turns on the owner's key).**
 
-### 3.3 Notifications
+### 3.3 Release build, workflow and README install; owner step F1
 
-- **Goal.** Design-m4 section 10.
-- **Read first.** design-m4 10, 18 (decision 6); PRD 7.5, 11.8; `events.rs`.
-- **Contract.** `notify::Notifier` (an `EventSink` that passes each event on), `rules::decide` with its state, `desktop.rs` with the Rust side of the notification plugin and the focus check of the main window; the commands of the notify area.
-- **Owns.** `notify/**`, `commands/notify.rs`, `tests/notify.rs`, `lib.rs` (the wrap of the event sink only; coordinate with 2.3 in the PR text).
-- **Do not touch.** `events.rs`, `hub/**`, `supervisor/**`.
-- **Acceptance.** Tests of `rules::decide` for each trigger and each toggle; no notice while focused (except the test notice); the merge in 10 s; the text of each notice holds no body, path or input (a test posts a body with a marker text and searches each notice). The desktop call is behind a trait, and the tests use a recording stand-in.
-- **Depends on.** 0.1.
-- **Wave 3, size M. Live: no (L3 looks at a real notice).**
+- **Goal.** Design-m4 section 11.1 to 11.3, and the first Finder run of a release build (F1).
+- **Read first.** design-m4 11, 12, 18 (decisions 2 and 11); `docs/reference/vibe-code/app.md` sections 7 and 8, "Warnings"; `docs/drivers.md` "Agent CLIs from a Finder-launched app (#33)", "macOS permission prompts"; `.github/workflows/ci.yml`.
+- **Contract.** `pnpm release:mac`; `release.yml` (tag and `workflow_dispatch`; job permission `contents: write` only; each action pinned to a commit SHA; `check:ci`; build; ad-hoc signature, with the Developer ID path only when the secrets exist and never an empty secret exported; the smoke test of 11.3 with `SIGTERM` to the pid; a draft release with the DMG and `SHA256SUMS`); the version check of the tag; the README sections "Install" (with the ad-hoc first start, the folder prompts after an update, the debug log note).
+- **Owns.** `.github/workflows/release.yml`, `package.json` (scripts only), `src-tauri/tauri.conf.json` (the `bundle` section only), `README.md`, `scripts/release-smoke.mjs` (new).
+- **Do not touch.** `ci.yml` (it stays as it is), product code, `docs/drivers.md` (3.2 owns it in wave 3; F1 goes into the PR description and a comment on #33, and 6.1 copies it).
+- **Acceptance.** `workflow_dispatch` works only for a file on `develop`, so the PR adds a temporary `push` trigger for its own branch, runs the job one time (the DMG with an ad-hoc signature; the smoke test finds the ready line in the temporary data directory and leaves no process; the draft release has the two files), and removes the trigger in its last commit. Delete the test draft after the check. `pnpm bundle` and CI do not change. No signing secret is set. **F1 (owner step):** the owner downloads the DMG of the test draft in the browser, drags the app to Applications, double-clicks it, uses "Open Anyway", and sends the scrubbed lines "a provider is checked" and "data directory". A failure is a bug of this issue or of `cli_env`.
+- **Depends on.** 1.2 (the ready line in the log file).
+- **Wave 3, size M. Live: no. Owner: F1 (no turn, about 10 minutes).**
 
 ---
 
 ## Wave 4
 
-### 4.1 UI: the settings groups
+### 4.1 Export (full transcripts), the data commands and the delete command
 
-- **Goal.** The five groups of design-m4 9 and 14.3.
-- **Read first.** design-m4 6, 9, 10, 14.3, 18 (decisions 1, 3, 6); PRD 11.8; design-m3 12, 13.5.
-- **Contract.** The props of 14.3. Providers: each field of the row, "Check again", Choose CLI and Use automatic, the API-key toggle with the warning "Turns of this provider then use your API key and its billing when the subscription login is not found.", the probe warning, the catalog note. Defaults: the role defaults with the model and effort rules of 9. Rooms: the guardrail fields with the ranges of the room settings dialog. Notifications: four toggles and the test button. Data: the paths, Show in Finder, Export with the receipt path.
-- **Owns.** `src/features/settings/**`, `src/features/wizard/**` (the fill from the role and room defaults).
-- **Do not touch.** `src/state/**`, `src/core/**`.
-- **Acceptance.** Tests for each group: each field, save, the error text of each refused value, a provider in each status (not found, untested version, login needed, API key route, probe failed), the toggle sends the setting and shows the new statuses, the role default fills a new agent, a model that the list lacks falls back with the note, the export receipt. The provider name test passes.
-- **Depends on.** 2.2, 3.2, 3.3.
-- **Wave 4, size L. Live: no.**
-
-### 4.2 UI: Urgent toggle, transcript row, catalog texts, room actions, #293 UI items
-
-- **Goal.** The UI of design-m4 5.5, 7.1, 7.7, 8.3 and the UI items of 13.3.
-- **Read first.** design-m4 5.5, 7.1, 7.7, 8.3, 13.3, 14.3; design-m3 13.4, 13.5.
-- **Contract.** The Urgent toggle and its help (enabled only with a recipient, not `fyi`, a running room); the `steered` row of the drawer ("Urgent message", folded); the agent form texts from `ProviderStatus.texts` (empty `providerText.ts` of the three constants; remove its entry from the allow list of the provider name test); the `from_fallback` note of the model select; Export and Delete room in the room actions (Delete only for a closed room, the confirmation of 8.3 with the worktree paths); the bidi isolation of the working directory and of file paths in the tray; `settingsOf` keeps the prompt and the role as typed.
-- **Owns.** `src/features/{composer,transcript,agentForm,roomSettings,approvals}/**`.
-- **Do not touch.** `src/state/**`, `src/core/**`, `src/features/settings/**`.
-- **Acceptance.** Tests: the toggle in each state; the post carries `urgent`; the drawer row; the preset help of each provider from a fake status; the adopt note on the Existing session tab; the fallback note; Delete hidden for a running room and the confirmation text; the tray path with a bidi character shows isolated; the prompt with leading spaces is kept. The provider name test passes with an empty allow list.
-- **Depends on.** 3.1, 1.1.
+- **Goal.** Design-m4 section 8 (export, the warning, the delete command) and the Data commands of 9.
+- **Read first.** design-m4 4.2, 6.5, 8, 9 (Data row), 18 (decisions 5 and 7); PRD 11.8, 12; `docs/drivers.md` "Never log".
+- **Contract.** `room_export` (one read transaction) and `room_transcript_page`; `export/{mod,markdown,json}.rs` with the transcripts; `export_room` with the Rust save panel and `export_room_to`; `delete_room` command: `forget_room`, then `HubCommand::DeleteRoom`, then the scratch folders; `get_data_info`; `reveal_data_dir` with the Rust side of the opener plugin; the README paragraph "Export a room" with the warning of 8.2.
+- **Owns.** `export/**`, `store/read.rs` (`room_export`, `room_transcript_page` only), `commands/data.rs`, `tests/export.rs`, `README.md` (the Export paragraph only).
+- **Do not touch.** `store/hub.rs` (2.1), `hub/**`, `supervisor/**`.
+- **Acceptance.** Tests: each part of 8.1 in both formats, also the transcripts with each turn event kind; the output has no `tokenHash`, no session ID, no vendor session ID, no approval `input_json` (a test puts a marker text in each and searches the output); the fence rule with a body and a tool input that hold three and four backticks; the quoting of names; an empty room; a removed member; more turns than one page; the atomic write (a failed write leaves no partial file); the file mode 0600. `export_room` with a cancelled panel returns `null` (a stand-in panel). `delete_room` of a closed room removes the scratch folders and calls `forget_room` before the hub. No command takes a path.
+- **Depends on.** 2.1.
 - **Wave 4, size M. Live: no.**
 
-### 4.3 Release build, workflow and README install
+### 4.2 Notifications
 
-- **Goal.** Design-m4 section 11.
-- **Read first.** design-m4 11, 18 (decision 2); `docs/reference/vibe-code/app.md` sections 7 and 8, "Warnings"; `docs/drivers.md` "Agent CLIs from a Finder-launched app (#33)"; `.github/workflows/ci.yml`.
-- **Contract.** `pnpm release:mac`; `release.yml` (tag and manual; `check:ci`; build; optional signing by secrets, never an empty secret exported; the smoke test of 11.3; a draft release with the DMG and `SHA256SUMS`); the version check of the tag; the README "Install" section.
-- **Owns.** `.github/workflows/release.yml`, `package.json` (scripts only), `src-tauri/tauri.conf.json` (the `bundle` section only), `README.md`, `scripts/release-smoke.mjs` (new).
-- **Do not touch.** `ci.yml` (it stays as it is), product code.
-- **Acceptance.** A manual run of the workflow on the PR branch (`workflow_dispatch`) builds the DMG with an ad-hoc signature, the smoke test finds the ready line in the temporary data directory and leaves no process, and the draft release has the two files (delete the draft after the check). `pnpm bundle` and CI do not change. With no Apple secrets, no signing step runs.
-- **Depends on.** 2.3 (the ready line in the log file).
-- **Wave 4, size M. Live: no. Owner: the Apple secrets only with decision 2 (a).**
+- **Goal.** Design-m4 section 10.
+- **Read first.** design-m4 10, 6.3 (`RouteChanged`), 18 (decision 6); PRD 7.5, 11.8; `events.rs`.
+- **Contract.** `notify::Notifier` (an `EventSink` that passes each event on), `rules::decide` with its state, the name read from the `Store` in a task of the notifier, `desktop.rs` with the Rust side of the notification plugin and the focus check of the main window; the commands of the notify area; the five toggles.
+- **Owns.** `notify/**`, `commands/notify.rs`, `tests/notify.rs`, `lib.rs` (the wrap of the event sink only).
+- **Do not touch.** `events.rs`, `hub/**`, `supervisor/**`.
+- **Acceptance.** Tests of `rules::decide` for each trigger and each toggle (also `RouteChanged` to `ApiKey`); no notice while focused (except the test notice); the merge in 10 s; the names come from the store, and a deleted room gives no notice; the text of each notice holds no body, path or input (a test posts a body with a marker text and searches each notice); `emit` never waits for the store. The desktop call is behind a trait, and the tests use a recording stand-in.
+- **Depends on.** 0.1; 1.3 (`RouteChanged` events).
+- **Wave 4, size M. Live: no (L3 looks at a real notice).**
+
+### 4.3 UI: Urgent toggle, transcript row, catalog texts, role default fill, room actions, #293 UI items
+
+- **Goal.** The UI of design-m4 5.5, 6.3 (`RouteChanged` line, `OtherCredential` text), 7.1, 7.7, 8.2, 8.3, the role default fill of 9, and the UI items of 13.3.
+- **Read first.** design-m4 5.5, 6.3, 7.1, 7.7, 8.2, 8.3, 9, 13.3, 14.3; design-m3 13.4, 13.5.
+- **Contract.** The Urgent toggle and its help (enabled only with a recipient, not `fyi`, a running room); the `steered` row of the drawer ("Urgent message", folded); the agent form texts from `ProviderStatus.texts` (empty `providerText.ts` of the three constants; remove its entry from the allow list of the provider name test; the `OtherCredential` status text); the `fromFallback` note of the model select; the role default fill in `AgentForm` at the choice of a role preset (9); Export (with the warning of 8.2) and Delete room in the room actions (Delete only for a closed room, the confirmation of 8.3 with the worktree paths); the timeline line of `RouteChanged`; the bidi isolation of the working directory and of file paths in the tray; `settingsOf` keeps the prompt and the role as typed.
+- **Owns.** `src/features/{composer,transcript,agentForm,roomSettings,approvals,timeline}/**`.
+- **Do not touch.** `src/state/**`, `src/core/**`, `src/features/settings/**`, `src/features/wizard/**`, `src/features/members/**`.
+- **Acceptance.** Tests: the toggle in each state; the post carries `urgent`; the drawer row; the preset help of each provider from a fake status; the adopt note on the Existing session tab; the fallback note; the role default fills provider, model and effort, and a model that the list lacks falls back with the note; the export warning shows before the panel; Delete hidden for a running room and the confirmation text; the `RouteChanged` line; the tray path with a bidi character shows isolated; the prompt with leading spaces is kept. The provider name test passes with an empty allow list.
+- **Depends on.** 3.1, 1.1.
+- **Wave 4, size M. Live: no.**
 
 ---
 
 ## Wave 5
 
-### 5.1 M4 scenario test and property test
+### 5.1 UI: the settings groups and the room defaults of the wizard
+
+- **Goal.** The five groups of design-m4 9 and 14.3, and the guardrail fill of a new room.
+- **Read first.** design-m4 6, 8.2, 9, 10, 14.3, 18 (decisions 1, 3, 5, 6); PRD 11.8; design-m3 12, 13.5.
+- **Contract.** The props of 14.3. Providers: each field of the row, "Check again", Choose CLI and Use automatic, the API-key toggle with the warning "Turns of this provider then use your API key and its billing when the subscription login is not found. When you turn it off, each agent on the key stops at the end of its turn.", the probe warning, the catalog note, the hint to click "Check again" after a new login. Defaults: the role defaults with the model and effort rules of 9. Rooms: the guardrail fields with the ranges of the room settings dialog. Notifications: five toggles and the test button. Data: the paths, Show in Finder, Export with the warning and the receipt path. The wizard fills the guardrails of a new room from the room defaults.
+- **Owns.** `src/features/settings/**`, `src/features/wizard/**` (the room defaults fill only).
+- **Do not touch.** `src/state/**`, `src/core/**`, `src/features/agentForm/**` (4.3).
+- **Acceptance.** Tests for each group: each field, save, the error text of each refused value, a provider in each status (not found, untested version, login needed, other credential, API key route, probe failed), the toggle sends the setting and shows the new statuses, the role default editor, the room defaults reach a new room in the wizard, the export warning and receipt. The provider name test passes.
+- **Depends on.** 3.2, 4.1, 4.2.
+- **Wave 5, size L. Live: no.**
+
+### 5.2 M4 scenario test and property test
 
 - **Goal.** design-m4 15.1 with `FakeProvider`, the real core and the HTTP bus; the new operations of the property test.
 - **Read first.** design-m4 15, 15.1; `tests/m3_scenario.rs`; `tests/hub_property.rs`.
 - **Owns.** `tests/m4_scenario.rs`, `tests/hub_property.rs`, `tests/common/**`.
 - **Do not touch.** Each product file. A product bug found here goes to the issue that owns the file.
-- **Acceptance.** Each step of 15.1 passes and is deterministic (a short repeat run of 10 passes). The property test has the operations of the "Property test" row of section 15; each delivery ends `done` or `failed`; `seq` has no gap.
-- **Depends on.** 3.1, 3.2, 3.3.
+- **Acceptance.** Each step of 15.1 (1 to 7) passes and is deterministic (a short repeat run of 10 passes). The property test has the operations of the "Property test" row of section 15; each delivery ends `done` or `failed`; `seq` has no gap.
+- **Depends on.** 3.1, 3.2, 4.1, 4.2.
 - **Wave 5, size M. Live: no.**
 
-### 5.2 Live test of M4 and the Finder runs (closes #33)
+---
 
-- **Goal.** design-m4 15.2 with the real CLIs, and the owner runs L3 and L4 (and L6 with decision 2 (a)) of 15.3.
-- **Read first.** design-m4 11.2, 15.2 to 15.4; `tests/live_m3.rs`, `tests/live_common/`; `docs/drivers.md` "Agent CLIs from a Finder-launched app (#33)", "The M3 live test (#285)".
-- **Build.** `tests/live_m4.rs` (cap 8 turns). A scrub rule for the path of a throwaway folder in `system/init` and in `thread/list` (13.3). The owner instructions for L3 and L4 in `docs/drivers.md`: download the draft DMG, the double-click, what to look at, which log lines to copy (they hold no personal value), the Documents room.
-- **Owns.** `tests/live_m4.rs`, `tests/live_common/**`, `docs/drivers.md` (a section "The M4 live test" and the L3, L4, L6 results), `tests/fixtures/**` (new recordings only), the PRD lines of section 17 item 12 (the #33 state).
+## Wave 6
+
+### 6.1 Live test of M4 and the Finder runs L3, L4 (closes #33)
+
+- **Goal.** design-m4 15.2 with the real CLIs, and the owner runs L3 and L4 of 15.3.
+- **Read first.** design-m4 11.2 (F0, F1, the scrub), 15.2 to 15.4; `tests/live_m3.rs`, `tests/live_common/`; `docs/drivers.md` "Agent CLIs from a Finder-launched app (#33)", "The M3 live test (#285)", "M4 live checks".
+- **Build.** `tests/live_m4.rs` (cap 8 turns). A scrub rule for the path of a throwaway folder in `system/init` and in `thread/list` (13.3). The owner instructions for L3 and L4 in `docs/drivers.md`: download the draft DMG, the double-click, what to look at, which log lines to copy, the room in the Documents folder. The F1 result of 3.3 and the L3, L4 results, scrubbed.
+- **Owns.** `tests/live_m4.rs`, `tests/live_common/**`, `docs/drivers.md` (a section "The M4 live test", the F1, L3 and L4 results, the final #33 state), `tests/fixtures/**` (new recordings only), the PRD lines of section 17 item 12 (the #33 state).
 - **Do not touch.** Product code.
-- **Acceptance.** Without `AICHATROOMS_LIVE_TESTS=1` it prints "skipped". With it, each step of 15.2 passes within the cap; the output folder has `results.md` with the CLI versions and the turn count; fixtures of the Codex output kinds of 13.3 from a thread of the app. L3 and L4 results recorded from the owner's report. No process left; the CLI settings files unchanged; no bus token in a log or an argument.
-- **Depends on.** All earlier waves, the release draft of 4.3, the owner's approval and the owner steps.
-- **Wave 5, size M. Live: yes (about 6 turns, plus 3 turns in the owner steps).**
+- **Acceptance.** Without `AICHATROOMS_LIVE_TESTS=1` it prints "skipped". With it, each step of 15.2 passes within the cap, also the urgent message on both providers (decision 9); the output folder has `results.md` with the CLI versions and the turn count; fixtures of the Codex output kinds of 13.3 from a thread of the app. L3 (with the approval notification of decision 9) and L4 results recorded from the owner's report. No process left; the CLI settings files unchanged; no bus token in a log or an argument; no personal value in the commit.
+- **Depends on.** All earlier waves, a release draft of 3.3, the owner's approval and the owner steps (each at the time of the run).
+- **Wave 6, size M. Live: yes (about 6 turns, plus 3 turns in the owner steps).**
 
-### 5.3 PRD 12 review before the release
+### 6.2 PRD 12 review before the release
 
 - **Goal.** One review of the release candidate against PRD 12 and the "Rules the code must keep" of AGENTS.md, by a reviewer that did not write M4 code.
-- **Read first.** PRD 12; AGENTS.md "Rules the code must keep"; design-m4 2, 5.1, 6.5, 8.1, 10.1, 12.
-- **Check.** The CSP of the bundle and `capabilities/main.json` (no dialog, opener, notification or shell permission for the webview); no command that takes a path to write or run; markdown sanitizing (no raw HTML, no remote image, links with a confirmation); the log levels of bodies and tool inputs, also in the log file; the "Never log" outputs absent from the log file and the exports; the API-key route only with the opt-in; the catalog holds no flag and no route variable.
+- **Read first.** PRD 12; AGENTS.md "Rules the code must keep"; design-m4 2, 5.1, 6.3, 6.5, 8.1, 10.1, 11, 12.
+- **Check.** The CSP of the bundle and `capabilities/main.json` (no dialog, opener, notification or shell permission for the webview); no command that takes a path to write or run; markdown sanitizing (no raw HTML, no remote image, links with a confirmation); the log levels of bodies and tool inputs, also in the log file; the "Never log" outputs absent from the log file and the exports; the export warning; the API-key route only with the opt-in, the release when it goes off, and no key value in a log, a file or a status; the catalog holds no flag and no route variable; the release workflow permissions and pinned actions.
 - **Owns.** A review comment on the release PR, and issues for each finding. No code.
 - **Acceptance.** Each point has a result. Each P0 or P1 finding has an issue in M4.
 - **Depends on.** All.
-- **Wave 5, size S. Live: no.**
+- **Wave 6, size S. Live: no.**
