@@ -1,0 +1,214 @@
+name: Release
+
+# The release build of macOS (docs/design-m4.md, sections 11.1 and 11.3).
+#
+# A tag `v<version>` starts the job, and a person can start it by hand
+# (workflow_dispatch). GitHub shows "Run workflow" only for a workflow file on
+# the default branch. The job builds the app for Apple silicon, signs it, runs
+# the smoke test, and makes a DRAFT release with the DMG and SHA256SUMS. A
+# person installs the draft, and then publishes it. The job never publishes.
+#
+# Signing (decision 2 of docs/design-m4.md, section 18): ad hoc
+# (`signingIdentity: "-"` in src-tauri/tauri.conf.json). The ad-hoc signature
+# needs no secret. The job signs with a Developer ID and notarizes only when
+# all six APPLE_* secrets are set. No secret is set in v1. The job never
+# exports an empty secret: an empty APPLE_SIGNING_IDENTITY would replace "-".
+#
+# Rules for this file:
+# - Do not print the environment, a secret or a variable that holds one.
+# - Each action is pinned to a commit SHA, with its tag in a comment (the same
+#   versions as ci.yml). To update an action, resolve the new tag to its
+#   commit and change both.
+# - The job uses no cache. A release build starts from the lockfiles only.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# No permission for the workflow. The job gets only what it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS release (Apple silicon)
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      # The draft release and its files.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config. Only the release step gets it.
+          persist-credentials: false
+
+      # The version is `version` of src-tauri/Cargo.toml. tauri.conf.json has
+      # no `version` key, so Tauri reads it from Cargo. A tag must be
+      # `v<version>`.
+      - name: Read the version and check the tag
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $REF_NAME differs from the version v$version of src-tauri/Cargo.toml"
+            exit 1
+          fi
+          echo "Version $version, tag v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - run: pnpm install --frozen-lockfile
+
+      # The same checks as CI. No test runs the login shell of the runner
+      # (scripts/check.mjs sets AICHATROOMS_NO_LOGIN_SHELL=1).
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      # Developer ID only when all six secrets are set. Some but not all is an
+      # error. The step writes only "true" or "false", never a value.
+      - name: Choose the signature
+        id: signing
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set=0
+          missing=""
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -n "${!name}" ]; then
+              set=$((set + 1))
+            else
+              missing="$missing $name"
+            fi
+          done
+          if [ "$set" -eq 6 ]; then
+            echo "Signature: Developer ID, with notarization"
+            echo "developer_id=true" >> "$GITHUB_OUTPUT"
+          elif [ "$set" -eq 0 ]; then
+            echo "Signature: ad hoc"
+            echo "developer_id=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Set all six Developer ID secrets, or none. Not set:$missing"
+            exit 1
+          fi
+
+      - name: Build the release (ad-hoc signature)
+        if: steps.signing.outputs.developer_id == 'false'
+        run: pnpm release:mac
+
+      - name: Build the release (Developer ID signature, notarization)
+        if: steps.signing.outputs.developer_id == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm release:mac
+
+      - name: Find the bundles
+        id: bundle
+        shell: bash
+        run: |
+          base=src-tauri/target/aarch64-apple-darwin/release/bundle
+          product=$(node -p 'require("./src-tauri/tauri.conf.json").productName')
+          app="$base/macos/$product.app"
+          dmgs=("$base"/dmg/*.dmg)
+          if [ ! -d "$app" ] || [ "${#dmgs[@]}" -ne 1 ] || [ ! -f "${dmgs[0]}" ]; then
+            echo "::error::Expected one app and one DMG in $base"
+            exit 1
+          fi
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "dmg=${dmgs[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the signature
+        shell: bash
+        env:
+          APP: ${{ steps.bundle.outputs.app }}
+          DEVELOPER_ID: ${{ steps.signing.outputs.developer_id }}
+        run: |
+          codesign --verify --deep --strict "$APP"
+          details=$(codesign --display --verbose=2 "$APP" 2>&1)
+          printf '%s\n' "$details" | grep -E '^(Identifier=|Format=|CodeDirectory |Signature=|TeamIdentifier=)'
+          if [ "$DEVELOPER_ID" = false ] && ! printf '%s\n' "$details" | grep -q '^Signature=adhoc$'; then
+            echo "::error::The app has no ad-hoc signature"
+            exit 1
+          fi
+
+      # The smoke test starts the app as Finder does, with a temporary data
+      # directory, and stops it by its pid (scripts/release-smoke.mjs).
+      - name: Smoke test of the app
+        timeout-minutes: 3
+        env:
+          APP: ${{ steps.bundle.outputs.app }}
+        run: node scripts/release-smoke.mjs "$APP"
+
+      # GitHub changes a space in the name of a release file, so the DMG gets
+      # a name with no space. SHA256SUMS uses the same name.
+      - name: Make the release files
+        shell: bash
+        env:
+          DMG: ${{ steps.bundle.outputs.dmg }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p release-files
+          name="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          cp "$DMG" "release-files/$name"
+          (cd release-files && shasum -a 256 "$name" > SHA256SUMS)
+          cat release-files/SHA256SUMS
+
+      - name: Make the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DEVELOPER_ID: ${{ steps.signing.outputs.developer_id }}
+        run: |
+          if [ "$DEVELOPER_ID" = true ]; then
+            signature="a Developer ID signature, notarized"
+          else
+            signature="an ad-hoc signature. The first start needs \"Open Anyway\" (README, \"Install\")"
+          fi
+          notes="AI Chatrooms $VERSION for macOS on Apple silicon, with $signature.
+
+          Built from $GITHUB_SHA. Check the DMG with \`shasum -a 256 -c SHA256SUMS\`."
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "AI Chatrooms $VERSION" \
+            --notes "$notes" \
+            release-files/*.dmg release-files/SHA256SUMS
