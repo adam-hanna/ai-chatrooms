@@ -1224,6 +1224,7 @@ command_lifecycle completed   (the second message)
 - The driver of #76 (before #195) took the turn of the CLI as the turn of the message, and reported no event for the real turn of the message. That is the message loss of the review round 2 of PR #199.
 - The driver now starts the turn of a written message only at its `started` line (design 5.4). A `system/init` before that line is a turn of the CLI.
 - Not recorded: the CLI takes the written message into its own turn at a tool boundary. The steer of a tool turn ("Steer" above) shows that order for a message that the driver wrote while a turn ran. The driver handles it: `started` while that turn runs, or the `uuid` in `user_message_uuids` of its `result`, adds the message to that turn.
+- A turn of the CLI before the first turn of a resumed session (#307 P3, `docs/design-m4.md`, section 13.2): no recording shows a turn of the CLI right after a resume (Claude `--resume`, Codex `thread/resume`). Not tested. If one comes, the machine takes it as the first turn.
 
 #### Model and effort at launch
 
@@ -4339,3 +4340,67 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_M3_TEST_GROUPS=adopt,context \
 ```
 
 Its plan is room 1, adopt 4, context 4: 9 real turns, cap 10.
+
+## M4 live checks (#315)
+
+`src-tauri/tests/live_m4_checks.rs` holds the live checks L1 and L2 of `docs/design-m4.md`, section 15.3. Each check replaces a "not tested" of design-m4 7.3 that the steer code depends on, on the current CLI versions. The drivers on `develop` do not have `steer` yet (design-m4 7.2), so the checks talk the raw protocols, as the M3 checks do: Claude stream-json lines with the arguments of `launch::launch` of the driver (a new session, the preset Ask: `--permission-mode default` and `--permission-prompt-tool stdio`), and Codex app-server JSON-RPC with the parameters of `thread_start_params`, `approvalPolicy: "never"` and the `read-only` sandbox. A steer is a further user line with a `uuid` (Claude) or `turn/steer` (Codex).
+
+**Status: run one time on 14 December 2026** with claude 2.1.341 (`haiku`, effort `low`) and codex-cli 0.177.4 (`gpt-5.6-luna`, effort `low`), on the subscription login of each CLI, one run of each group (`AICHATROOMS_LIVE_M4_GROUPS=l1`, then `l2`). The two runs spent 6 of the 7 approved real turns and 1 of 1 compaction step: `l1` 3 turns (the third is the steer that the CLI held as a turn of its own), `l2` 3 turns and the compaction step. No turn was tried again. No CLI started a turn that the test did not plan. No process of the test was left, the settings files of the CLIs did not change, and the leak check found nothing. The Claude CLI changed `~/.claude.json` (its own state, at each start). The fixtures are `src-tauri/tests/fixtures/claude-2.1.341/turn-control/steer-l1/` (with `timeline.jsonl`, the order of the stdin and stdout lines) and `src-tauri/tests/fixtures/codex-0.177.4/turn-control/`. The copy step replaced the session ID and the thread ID with fixed values, and wrote `installationId` as zeros (`meta.json` of each).
+
+### Results: Claude Code 2.1.341 (L1)
+
+| Check | Answer |
+| --- | --- |
+| L1.1, a steer at a tool boundary | Turn A ran `python3 -c 'import time; time.sleep(8)'`, then `... sleep(9)` with the `Bash` tool (each `can_use_tool` request got an allow). The test wrote two steers 1.5 s after the `tool_use` line of command 1, while it ran. Each got `command_lifecycle` `queued` at once. After the `tool_result` of command 1, both got `started`, in the order of the write, before the next model request. The turn had one `system/init` (no new init for a steer). The model then ran command 2. The `result` of the turn (stopped by L1.3) has `user_message_uuids` [prompt, steer 1, steer 2]. This is the behaviour of 2.1.335 (#5). |
+| L1.2, two steers in one turn | Both steers of L1.1 went to the same boundary: two `queued` lines, then two `started` lines after the same `tool_result`, and one `result` that lists both. Not tested: two steers at two different boundaries of one turn. |
+| L1.3, an interrupt with `cancel_queued` and a waiting steer | The test wrote steer 3 1.5 s after the `tool_use` of command 2, and `{"subtype":"interrupt","cancel_queued":true}` 0.5 s after its `queued` line. The lines, in order: `command_lifecycle` `cancelled` for steer 3; the reply `{"cancelled":[<steer 3>],"still_queued":[]}`; the `tool_result` with `is_error: true` and the text "The user doesn't want to proceed with this tool use ..."; the user text `[Request interrupted by user for tool use]`; `cancelled` for steer 1 and steer 2 (they had `started`); `result` `error_during_execution`/`aborted_tools`/`is_error: true` with `user_message_uuids` [prompt, steer 1, steer 2]; `cancelled` for the prompt. No turn ran steer 3 later. **Each input of an interrupted turn ends with `cancelled`, also an input that started** (2.1.335 shows the same for the prompt, fixture `interrupt-queued`). Thus `cancelled` alone does not mean "dropped": a steer that the CLI dropped is a steer in the `cancelled` list of the interrupt reply, or a steer with `cancelled` and no earlier `started`. |
+| L1.4, a held steer | Turn B had no tool (a list of 30 lines). The test wrote steer 4 at the first text delta. The lines: `queued` at once; the first `result` (`user_message_uuids` [prompt B]), and its reply does not have the code word of the steer; `completed` for the prompt; `started` for steer 4; a new `system/init` with `user_message_uuids` [steer 4]; a second `result` with `user_message_uuids` [steer 4], whose reply has the code word; `completed` for steer 4. This is the row "A turn with no later tool boundary" of design-m4 7.3. |
+
+Other facts of L1:
+
+- The `Bash` tool of 2.1.341 runs as a task: `system/task_started` (`task_type: "local_bash"`, `is_backgrounded: false`, `tool_use_id`, `description`) when the command starts, and `system/task_notification` (`status: "completed"`, `duration_ms`) before its `tool_result`. No earlier fixture has these two kinds. The parser takes them as other `system` lines.
+- The `system/init` of 2.1.341 lists the capabilities of 2.1.335 with three more (`file_attachments_keep_existing_v1`, `rewind_replaces_restart_v1`, `draft_activity_no_model_request_v1`) and with no `silent_resend_files_v1`. Their effects are not tested. `interrupt_cancel_queued_v1` and `msg_lifecycle_v1` are still in the list.
+- Not tested on 2.1.341: a steer while a permission request waits, a steer in a turn that the CLI started by itself (#195). The supervisor does neither (design-m4 7.2).
+
+### Results: codex-cli 0.177.4 (L2)
+
+| Check | Answer |
+| --- | --- |
+| L2.1, `clientUserMessageId` | `turn/steer {threadId, expectedTurnId, input, clientUserMessageId}` is accepted with no `experimentalApi` capability. The reply is `{turnId}`. The `userMessage` item of the steer has `clientId` with the value of `clientUserMessageId` (`"l2-steer-1"`). The `userMessage` item of a `turn/start` with no such member has `clientId: null`. Thus the driver can match a steer to its item by `clientId`. |
+| L2.2, two steers in one turn | Turn D ran `sleep 6`, then `sleep 5`. The test sent two steers 1 ms apart, 1.5 s after the `item/started` of the first command. Each reply came in 1 ms. Each `userMessage` item (`item/started` and `item/completed`) came 2 to 5 ms after its reply, in the order of the steers, **while the command still ran**: the command completed 4.4 s later. A `reasoning` item started 0.7 s after the steers, also before the end of the command. The turn had one `turn/completed` (`completed`), and the reply has the code words of the two steers. |
+| L2.3, a steer, then `turn/interrupt` | Turn E ran `sleep 12`. The test sent a steer 1.5 s after the `item/started` of the command, and `turn/interrupt` 0.5 s after the steer. The steer reply came in 4 ms, its `userMessage` item 13 ms after the steer (before the interrupt), the interrupt reply `{}`, and `turn/completed` with `status: "interrupted"` 11 ms after the interrupt. `thread/read` with `includeTurns: true` after turn E and after turn F: turn E has the status `interrupted` and the `userMessage` items [prompt E, steer 3]. Turn F asked for the code word of steer 3, and the reply has it. **The text is kept: this picks the branch "kept" of design-m4 7.3.** The case of that row, a steer with no `userMessage` item before `turn/completed`, did not occur: on 0.177.4 the item comes milliseconds after the accept. That case is not tested. |
+| L2.4, a steer during `thread/compact/start` | The reply to `thread/compact/start` is `{}`, and `turn/started` of the compaction turn came 7 ms later. A `turn/steer` with the ID of that turn, sent at once, got the error `{"code":-32600,"message":"cannot steer a compact turn","data":{"message":"cannot steer a compact turn","codexErrorInfo":{"activeTurnNotSteerable":{"turnKind":"compact"}},"additionalDetails":null,"misalignment":null}}`. The compaction turn completed normally 5.3 s later. No turn started after it. |
+
+Other facts of L2:
+
+- **The `userMessage` item of a steer changed from 0.158.0.** On 0.158.0 (#10) the item came when the step in progress ended (the model request or the tool call). On 0.177.4 it comes at once after the accept, while a command runs. Thus on 0.177.4 the item tells that the thread took the text, not that the model request with the text started.
+- `thread/read` with `includeTurns: true` sends the notification `deprecationNotice` with the summary "Full-history hydration is deprecated for paginated threads; omit `includeTurns` or set it to `false`, then page with `thread/turns/list` and `thread/items/list`." The reply still holds the turns. The driver reads a thread with `includeTurns: false` (`thread_read_params`).
+- The `sleep 12` of turn E stayed alive after the interrupt: its `item/completed` (`status: "completed"`, with the turn ID of turn E) came 10 s later, during the compaction turn (#10).
+- New kinds for this version: `deprecationNotice`, and the `contextCompaction` items of `thread/compact/start`.
+
+### Differences from design-m4 7.3
+
+1. Claude: `command_lifecycle` `cancelled` comes for each input of an interrupted turn, also for a steer that started. The rule "the interrupt with `cancel_queued` gives `cancelled` for the input: `InputsCancelled`" must use the `cancelled` list of the interrupt reply, or `cancelled` with no earlier `started`. A started steer of an interrupted turn goes into the `inputs` of its `TurnCompleted`, as `user_message_uuids` of the `result` shows.
+2. Codex 0.177.4: the `userMessage` item of a steer comes at the accept, not at the end of the step in progress. Design-m4 7.2 counts this item as "started" (PRD 7.4). On 0.177.4 a steer thus starts at once, and an interrupt finds no unstarted Codex steer, except in the few milliseconds between the reply and the item.
+3. Codex, the branch of the row "The interrupt with a queued steer": **kept**. A steer with its item before `turn/completed` is in the thread and the next turn sees it: the driver puts it in the `inputs` of the `TurnCompleted` of the stopped turn. A steer with no item before `turn/completed` was not seen. The proposal: the driver treats it as not started (`InputsCancelled`, the rule of design-m4 7.2), so that a lost text goes again and is not lost.
+4. Codex: the row "The match of a steer to its item" is tested: `clientId` of the item is the `clientUserMessageId` of the steer. The match by order and text is not necessary on 0.177.4.
+5. Codex: the row "A compaction turn" is tested: the error has `codexErrorInfo.activeTurnNotSteerable.turnKind: "compact"` and the code -32600.
+
+### F0: the spike bundle of #33
+
+The agent of #315 built `spikes/target/SpikeFinder.app` on 14 December 2026 with `finder/build-app.sh --label finder --turns none` (no turn, no CLI started by the build). The owner step F0 (design-m4 11.2) waits for the owner. A follow-up commit adds its scrubbed result here and in "Agent CLIs from a Finder-launched app (#33)".
+
+### The run
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  AICHATROOMS_LIVE_M4_GROUPS=l1 \
+  pnpm --dir <worktree> test:rust --test live_m4_checks -- --nocapture --test-threads=1
+```
+
+- Without `AICHATROOMS_LIVE_TESTS=1`, the test prints "skipped" and starts no process. `AICHATROOMS_LIVE_M4_GROUPS` selects the groups (`l1`, `l2`; the rules of `live_common::groups`); with no variable, each group runs. The test reads the model variable of each chosen provider first, and fails before it starts a process when one is missing.
+- The test stops at 7 real turns and 1 compaction step for the run, and at the plan of each group (`l1` 3 turns; `l2` 3 turns and 1 compaction step). It counts each turn before it starts, a steer that Claude can hold as a turn of its own before the write, and a turn that a CLI starts by itself when it is seen. It tries nothing again.
+- Time limits: 25 minutes for the run, 12 minutes for each group, 240 s for each turn, 120 s for a held steer, 60 s for the end of a turn after a stop.
+- Each agent works in a new throwaway git repository below the temporary folder of the system. Each git command runs with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and `GIT_CEILING_DIRECTORIES`. Claude: the test allows only the two planned `Bash` commands; each other request gets a deny. Codex: `approvalPolicy: "never"` with the `read-only` sandbox; a request from the server gets a decline or an error.
+- Each Claude process has `--strict-mcp-config` and no `--bare`. Before the first Codex turn, the test checks that the model provider is `openai` and that only the bus MCP server started. Each process starts and stops through the process manager, and the end of the run checks that each process of the test is gone. The test never opens a file in `~/.claude`, `~/.claude.json` or `~/.codex`, and checks that the settings files of the CLIs have the same size and modification time at the end.
+- The results go to `src-tauri/target/tmp/live/live_m4_checks-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`): `results.md` (one `RESULT <check>:` line for each check, and a trace of each turn with no message body), `records/m4_checks/<group>/` (stdout, arguments, stdin, the timeline and stderr of each process, filtered and scrubbed) and `core-m4_checks.log`. The leak check reads each file at the end.

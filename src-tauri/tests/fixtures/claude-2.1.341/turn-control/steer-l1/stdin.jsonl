@@ -1,0 +1,9 @@
+{"type":"user","message":{"role":"user","content":"Use the Bash tool two times, one call after the other, never in parallel. First run exactly: `python3 -c 'import time; time.sleep(8)'`. When it ends, run exactly: `python3 -c 'import time; time.sleep(9)'`. Then reply with the word done and each code word that you got in an urgent note."},"uuid":"01a275df-bc99-772e-84bb-1ff5359288aa"}
+{"response":{"request_id":"5eafccf1-649f-4acf-8254-67cc89df9e37","response":{"behavior":"allow","updatedInput":{"command":"python3 -c 'import time; time.sleep(8)'","description":"Sleep 8 seconds"}},"subtype":"success"},"type":"control_response"}
+{"type":"user","message":{"role":"user","content":"Urgent note A: the code word is PINEAPPLE-12. Put it in your final reply. Continue with your steps."},"uuid":"01a275df-c8a4-733f-b3fc-376696486660"}
+{"type":"user","message":{"role":"user","content":"Urgent note B: the code word is MANGO-34. Put it in your final reply. Continue with your steps."},"uuid":"01a275df-c8a5-71da-a1cd-1806a0eec995"}
+{"response":{"request_id":"8bcd2463-836c-443a-bc67-ca8c06c241ef","response":{"behavior":"allow","updatedInput":{"command":"python3 -c 'import time; time.sleep(9)'","description":"Sleep 9 seconds"}},"subtype":"success"},"type":"control_response"}
+{"type":"user","message":{"role":"user","content":"Urgent note C: the code word is LIME-56. Put it in your final reply."},"uuid":"01a275df-ee2d-76b4-b8da-5adc29166f20"}
+{"type":"control_request","request_id":"l1-interrupt","request":{"subtype":"interrupt","cancel_queued":true}}
+{"type":"user","message":{"role":"user","content":"Write a numbered list of 30 short lines about rivers, one fact on each line. Use no tool."},"uuid":"01a275df-fc20-77b4-b1af-52f9016c6ef2"}
+{"type":"user","message":{"role":"user","content":"Urgent note D: the code word is KIWI-41. Reply with only that code word."},"uuid":"01a275df-fe5f-768c-ad94-caa0901a6c90"}
