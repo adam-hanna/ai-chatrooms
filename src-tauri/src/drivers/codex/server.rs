@@ -7766,7 +7766,13 @@ mod tests {
             json!("l2-steer-3"),
             "late-1",
         );
-        user_item(&replay.shared, thread, "turn-g", json!("l2-steer-3"), "late-2");
+        user_item(
+            &replay.shared,
+            thread,
+            "turn-g",
+            json!("l2-steer-3"),
+            "late-2",
+        );
         user_item(&replay.shared, thread, "turn-g", json!("steer-g"), "item-g");
         note(
             &replay.shared,
@@ -7831,7 +7837,14 @@ mod tests {
         written(&mut lines);
         take(&queue);
         let mut ids = Vec::new();
-        for name in ["no-turn", "wrong-turn", "compact", "started", "silent", "late-error"] {
+        for name in [
+            "no-turn",
+            "wrong-turn",
+            "compact",
+            "started",
+            "silent",
+            "late-error",
+        ] {
             server.steer(key, &steer_input(name)).unwrap();
             let sent = steer_lines(&mut lines);
             assert_eq!(sent.len(), 1);
@@ -7852,7 +7865,10 @@ mod tests {
         // nothing.
         error_answer(&shared, &ids[0], "no active turn to steer");
         user_item(&shared, "t", "v1", json!("started"), "u-started");
-        line(&shared, &json!({ "id": ids[4], "result": { "turnId": "v1" } }));
+        line(
+            &shared,
+            &json!({ "id": ids[4], "result": { "turnId": "v1" } }),
+        );
         assert_eq!(
             ends(&take(&queue)),
             [
@@ -7882,14 +7898,18 @@ mod tests {
             protocol::SteerRefusal::NotSteerable
         );
         for (message, kind) in [
-            ("no active turn to steer", protocol::SteerRefusal::NoActiveTurn),
+            (
+                "no active turn to steer",
+                protocol::SteerRefusal::NoActiveTurn,
+            ),
             (
                 "expected active turn id `a` but found `b`",
                 protocol::SteerRefusal::WrongTurn,
             ),
             ("something else", protocol::SteerRefusal::Other),
         ] {
-            let error = parsed(&json!({ "id": 1, "error": { "code": -32600, "message": message } }));
+            let error =
+                parsed(&json!({ "id": 1, "error": { "code": -32600, "message": message } }));
             assert_eq!(protocol::steer_refusal(&error), kind);
         }
     }

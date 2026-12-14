@@ -661,7 +661,10 @@ async fn a_steer_goes_into_the_running_turn_and_with_no_item_the_stop_cancels_it
     assert_eq!(harness.requests("turn/steer").len(), 1);
     let logs = capture.logs.text();
     assert!(logs.contains("Codex request sent"), "{logs}");
-    assert!(!logs.contains(STEER_SECRET), "the steered text is in the log");
+    assert!(
+        !logs.contains(STEER_SECRET),
+        "the steered text is in the log"
+    );
 }
 
 #[tokio::test]

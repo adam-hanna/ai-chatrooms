@@ -204,8 +204,7 @@ impl CodexDriver {
         let route = check_route(server, &self.options, self.route).await?;
         let models = list_models(server, &self.options).await?;
         check_model(cfg, &models)?;
-        let session = match open_checked_thread(server, self.key, cfg, resume, &self.options)
-            .await
+        let session = match open_checked_thread(server, self.key, cfg, resume, &self.options).await
         {
             Ok(session) => session,
             Err(error) => {
@@ -978,7 +977,10 @@ mod tests {
                 route_check(Err(RouteProblem::LoginNeeded), expected),
                 Err(DriverError::LoginNeeded(_))
             ));
-            for problem in [RouteProblem::OtherProvider, RouteProblem::UnknownAccountType] {
+            for problem in [
+                RouteProblem::OtherProvider,
+                RouteProblem::UnknownAccountType,
+            ] {
                 assert!(matches!(
                     route_check(Err(problem), expected),
                     Err(DriverError::StartCheck {
