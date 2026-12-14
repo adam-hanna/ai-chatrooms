@@ -2932,7 +2932,14 @@ async fn m4_checks_l1_l2() {
 
     let claude = match claude_model {
         Some(model) => {
-            let rig = Rig::new(claude::factory::new_factory(), CLAUDE_GROUPS, &[]).await;
+            let rig = Rig::new(
+                claude::factory::new_factory(
+                    ai_chatrooms::catalog::builtin_entry(claude::factory::PROVIDER_ID).unwrap(),
+                ),
+                CLAUDE_GROUPS,
+                &[],
+            )
+            .await;
             check_model(&rig, "l1", &model).await;
             Some((rig, model))
         }
@@ -2940,7 +2947,14 @@ async fn m4_checks_l1_l2() {
     };
     let codex = match codex_model {
         Some(model) => {
-            let rig = Rig::new(codex::factory::new_factory(), CODEX_GROUPS, &[]).await;
+            let rig = Rig::new(
+                codex::factory::new_factory(
+                    ai_chatrooms::catalog::builtin_entry(codex::factory::PROVIDER_ID).unwrap(),
+                ),
+                CODEX_GROUPS,
+                &[],
+            )
+            .await;
             check_model(&rig, "l2", &model).await;
             Some((rig, model))
         }
