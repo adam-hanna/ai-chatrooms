@@ -153,6 +153,20 @@ fn an_older_file_with_a_wider_mode_becomes_private() {
     assert_eq!(file_text(dir.path()), "old line\nnew line\n");
 }
 
+/// The app owns the folder of its logs: a wider mode becomes 0700 (PRD 12).
+#[test]
+fn a_folder_with_a_wider_mode_becomes_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = logs(dir.path());
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(FileLog::new().attach(dir.path()), Attach::Attached);
+    assert_eq!(
+        std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
 /// The lines before `attach` stay in memory, and reach the file at
 /// `attach`, in order, before the later lines.
 #[test]
@@ -199,10 +213,11 @@ fn the_early_buffer_keeps_256_lines_and_counts_the_rest() {
         "{}",
         lines[0]
     );
-    // The line has the time stamp of the other lines: the same length up to
-    // the level.
-    let prefix = |line: &str| line.find(" WARN ").or_else(|| line.find(" INFO ")).unwrap();
-    assert_eq!(prefix(lines[0]), prefix(lines[1]));
+    // The line has the time stamp of the newest dropped line: the format of
+    // the other lines, and no later than the next line.
+    let stamp = |line: &str| line.split(' ').next().unwrap().to_owned();
+    assert_eq!(stamp(lines[0]).len(), stamp(lines[1]).len());
+    assert!(stamp(lines[0]) <= stamp(lines[1]), "{text}");
     assert!(lines[1].ends_with("early line 44"), "{}", lines[1]);
     assert!(lines[256].ends_with("early line 299"), "{}", lines[256]);
 }
@@ -329,12 +344,15 @@ fn a_second_copy_writes_no_file() {
     callers.sort();
     assert_eq!(callers, ["logging.rs", "state.rs"]);
 
-    // A file log with no attach keeps its lines in memory only.
+    // A file log with no attach keeps its lines in memory only: they come
+    // out only at an attach.
     let dir = tempfile::tempdir().unwrap();
     let file = Arc::new(FileLog::new());
     let _guard = use_file(None, &file);
-    tracing::info!("a line of a second copy");
-    assert_eq!(names(dir.path()), Vec::<String>::new());
+    tracing::info!("a line in memory");
+    assert!(!logs(dir.path()).exists());
+    assert_eq!(file.attach(dir.path()), Attach::Attached);
+    assert!(file_text(dir.path()).contains("a line in memory"));
 }
 
 /// The filter of the file is the filter of standard error: `RUST_LOG`, the
@@ -519,6 +537,10 @@ const INIT_CHILD: &str = "AICHATROOMS_LOG_FILE_CHILD";
 fn init_writes_the_file_after_attach_file() {
     if let Some(dir) = std::env::var_os(INIT_CHILD) {
         logging::init();
+        // A span with a field: the standard error layer formats its fields
+        // with colour codes, the file layer with none.
+        let span = tracing::info_span!("member", name = "alpha");
+        let _entered = span.enter();
         tracing::info!("child line before attach");
         logging::attach_file(Path::new(&dir));
         tracing::info!("child line after attach");
@@ -539,7 +561,7 @@ fn init_writes_the_file_after_attach_file() {
         ])
         .env(INIT_CHILD, dir.path())
         .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1")
+        .env_remove("NO_COLOR")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -552,9 +574,12 @@ fn init_writes_the_file_after_attach_file() {
     assert!(!text.contains("child debug line"), "{text}");
     assert!(!text.contains("child rmcp info line"), "{text}");
     assert!(!text.contains('\u{1b}'), "no colour codes: {text:?}");
+    assert!(text.contains("member{name=\"alpha\"}: "), "{text}");
     assert!(!dir.path().join("second").exists());
     assert_eq!(names(&logs(dir.path())), [LOG_FILE]);
-    // Standard error gets the same lines.
+    // Standard error gets the same lines, with colour codes (the test
+    // proves that the file has none of them).
+    assert!(stderr.contains('\u{1b}'), "{stderr:?}");
     assert!(stderr.contains("child line before attach"), "{stderr}");
     assert!(stderr.contains("child line after attach"), "{stderr}");
 }

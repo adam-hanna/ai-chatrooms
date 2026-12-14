@@ -44,6 +44,7 @@
 mod rotate;
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -55,9 +56,11 @@ use tracing::dispatcher::DefaultGuard;
 use tracing::subscriber::NoSubscriber;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
+use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::filter::combinator::And;
 use tracing_subscriber::filter::{FilterExt, FilterFn, filter_fn};
+use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::{DefaultFields, Format, Writer};
 use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
@@ -102,14 +105,31 @@ fn log_filter<S>(rust_log: Option<&str>) -> LogFilter<S> {
         .and(filter_fn(cap))
 }
 
+/// The field format of the log file and of [`capture`]: the default one.
+///
+/// It is a type of its own for a reason. `tracing-subscriber` keeps the
+/// formatted fields of a span in the span, one value for each field format
+/// type, and the first layer that sees the span writes the value. With the
+/// type `DefaultFields`, the file would get the span fields of the standard
+/// error layer, with their colour codes.
+#[derive(Default)]
+struct PlainFields(DefaultFields);
+
+impl<'writer> FormatFields<'writer> for PlainFields {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'writer>, fields: R) -> fmt::Result {
+        self.0.format_fields(writer, fields)
+    }
+}
+
 /// The format of the log file and of [`capture`]: the default format of
-/// `tracing-subscriber`, with no colour codes.
-fn plain_layer<S, W>(writer: W) -> tracing_subscriber::fmt::Layer<S, DefaultFields, Format, W>
+/// `tracing-subscriber`, with no colour codes, also in span fields.
+fn plain_layer<S, W>(writer: W) -> tracing_subscriber::fmt::Layer<S, PlainFields, Format, W>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
     W: for<'w> MakeWriter<'w> + 'static,
 {
     tracing_subscriber::fmt::layer()
+        .fmt_fields(PlainFields::default())
         .with_ansi(false)
         .with_writer(writer)
 }
@@ -214,6 +234,9 @@ struct EarlyLines {
     lines: VecDeque<Vec<u8>>,
     bytes: usize,
     dropped: u64,
+    /// The time stamp of the newest dropped line, so that the "dropped"
+    /// line keeps the order of the times in the file.
+    dropped_time: Option<String>,
 }
 
 impl EarlyLines {
@@ -226,6 +249,7 @@ impl EarlyLines {
             };
             self.bytes = self.bytes.saturating_sub(oldest.len());
             self.dropped = self.dropped.saturating_add(1);
+            self.dropped_time = time_stamp(&oldest).or_else(|| self.dropped_time.take());
         }
     }
 }
@@ -268,7 +292,8 @@ impl FileLog {
             Ok(mut file) => {
                 let mut result = Ok(());
                 if early.dropped > 0 {
-                    result = result.and(file.write(&dropped_line(early.dropped)));
+                    result =
+                        result.and(file.write(&dropped_line(early.dropped, early.dropped_time)));
                 }
                 for line in &early.lines {
                     result = result.and(file.write(line));
@@ -328,14 +353,27 @@ impl io::Write for &FileLog {
 
 /// The line that takes the place of the early lines that the buffer
 /// dropped, in the format of the file layer.
-fn dropped_line(count: u64) -> Vec<u8> {
-    let mut time = String::new();
-    let _ = SystemTime.format_time(&mut Writer::new(&mut time));
+fn dropped_line(count: u64, time: Option<String>) -> Vec<u8> {
+    let time = time.unwrap_or_else(|| {
+        let mut now = String::new();
+        let _ = SystemTime.format_time(&mut Writer::new(&mut now));
+        now
+    });
     format!(
         "{time}  WARN {}: {count} early lines were dropped\n",
         module_path!()
     )
     .into_bytes()
+}
+
+/// The time stamp at the start of a line of the file layer: the first word,
+/// when it starts with a digit. `None` for a line with no time stamp.
+fn time_stamp(line: &[u8]) -> Option<String> {
+    let word = line.split(|byte| *byte == b' ').next()?;
+    if !word.first().is_some_and(u8::is_ascii_digit) || word.len() > 64 {
+        return None;
+    }
+    std::str::from_utf8(word).ok().map(str::to_owned)
 }
 
 /// The first write error of the log file goes to standard error, directly:
