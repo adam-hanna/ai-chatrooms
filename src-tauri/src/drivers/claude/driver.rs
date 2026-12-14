@@ -243,6 +243,21 @@ struct State {
     /// supervisor. It stays while the prompt waits for its turn (issue #201)
     /// and while that turn runs.
     wire_inputs: HashMap<InputId, InputId>,
+    /// M4: the `uuid` on stdin of each steered input, and the input of the
+    /// supervisor (`docs/design-m4.md`, section 7.2). An entry stays until
+    /// its input ends: in the `inputs` of a `TurnCompleted`, in an
+    /// `InputsCancelled`, or at the exit. A held steer keeps its entry over
+    /// the end of the turn, until its own turn ends.
+    steer_inputs: HashMap<InputId, InputId>,
+    /// M4: the driver wrote an `interrupt` (or a `DenyAndStop` answer) that
+    /// can still end a turn: the running turn, or the turn of a held steer.
+    /// A steer then gets `NotSteerable` (the turn is ending). The end of a
+    /// turn and a new prompt clear it.
+    interrupt_sent: bool,
+    /// M4: the route of the session (`DriverContext.route`). Each
+    /// `system/init` must show it (`docs/design-m4.md`, section 6.3). `None`
+    /// (a test state) checks the subscription route.
+    route: Option<Route>,
     /// An `Error` event that ends the running turn went out already.
     turn_error_sent: bool,
     /// The time of the last event of the running turn, or of its prompt.
@@ -359,6 +374,7 @@ impl State {
     /// 8.6 counts from the write.
     fn note_prompt(&mut self, input: InputId, wire: InputId) {
         self.stop_pending = false;
+        self.interrupt_sent = false;
         self.wire_inputs.clear();
         self.wire_inputs.insert(wire, input);
         self.last_event = Some(Instant::now());
@@ -383,6 +399,10 @@ impl State {
         if self.parser.written_prompt().is_none() {
             self.wire_inputs.clear();
         }
+        // Only a held steer still waits for its turn (M4).
+        let held = self.parser.queued_inputs();
+        self.steer_inputs.retain(|wire, _| held.contains(wire));
+        self.interrupt_sent = false;
         self.turn_error_sent = false;
         self.silence_warned = false;
         self.line_dropped = false;
@@ -459,16 +479,31 @@ impl State {
 
     /// The input of the supervisor for an input ID on stdin.
     fn input_of(&self, wire: InputId) -> InputId {
-        self.wire_inputs.get(&wire).cloned().unwrap_or(wire)
+        self.wire_inputs
+            .get(&wire)
+            .or_else(|| self.steer_inputs.get(&wire))
+            .cloned()
+            .unwrap_or(wire)
     }
 
-    /// The inputs of the running turn, as the supervisor names them.
-    fn running_inputs(&self) -> Vec<InputId> {
-        self.parser
-            .running_inputs()
-            .iter()
-            .map(|wire| self.input_of(wire.clone()))
-            .collect()
+    /// The input of the supervisor for an input that ends now (M4): a
+    /// steered input leaves the map, so that it ends one time.
+    fn end_input(&mut self, wire: InputId) -> InputId {
+        match self.steer_inputs.remove(&wire) {
+            Some(input) => input,
+            None => self.input_of(wire),
+        }
+    }
+
+    /// The `InputsCancelled` of steered inputs on stdin, with the inputs of
+    /// the supervisor (M4).
+    fn push_cancelled(&mut self, wires: Vec<InputId>) {
+        if wires.is_empty() {
+            return;
+        }
+        let inputs = wires.into_iter().map(|wire| self.end_input(wire)).collect();
+        tracing::debug!("claude: the CLI cancelled steered inputs that did not start");
+        self.push(DriverEvent::InputsCancelled { inputs });
     }
 }
 
@@ -653,6 +688,7 @@ impl Session {
                 stop: Some(stop_tx),
                 writer: Some(write_tx.clone()),
                 window_due: true,
+                route: Some(driver.route),
                 ..State::default()
             },
         ));
@@ -1258,6 +1294,12 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                     state.request_stop();
                 }
             }
+            // M4: steered inputs that the CLI dropped. A `command_lifecycle`
+            // or `control_response` line gives it, and such a line can come
+            // after a lost `result`: it does not disarm the lost-line timer.
+            Parsed::Event(DriverEvent::InputsCancelled { inputs }) => {
+                state.push_cancelled(inputs);
+            }
             Parsed::Event(DriverEvent::TurnCompleted {
                 turn_id,
                 stop,
@@ -1265,7 +1307,7 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
             }) => {
                 let inputs = inputs
                     .into_iter()
-                    .map(|wire| state.input_of(wire))
+                    .map(|wire| state.end_input(wire))
                     .collect();
                 let stop = verdict_of_turn(state, stop);
                 // A request of the turn ends with the turn (5.1).
@@ -1290,6 +1332,8 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                 if std::mem::take(&mut state.stop_pending) {
                     state.reader_requests += 1;
                     let request_id = format!("interrupt-at-start-{}", state.reader_requests);
+                    state.parser.on_interrupt(&request_id);
+                    state.interrupt_sent = true;
                     tracing::debug!("claude: the interrupt that waited for the start is written");
                     state.send_line(control_request(
                         &request_id,
@@ -1484,7 +1528,8 @@ fn on_context_usage(state: &mut State, outcome: Result<Value, ControlFailure>) {
 }
 
 /// The checks of each `system/init` (PR #91, notes for #66): the session ID,
-/// the route signal and the MCP servers, with the one list rule of the start
+/// the route signal (M4: of the route of the session) and the MCP servers,
+/// with the one list rule of the start
 /// check (#140). A failed check ends the turn: the driver sends an `Error`
 /// and stops the process, and the turn ends `Failed` ([`verdict_of_turn`]).
 /// The restart then runs the full start checks again.
@@ -1495,8 +1540,13 @@ fn check_init(state: &mut State, info: &InitInfo) {
         .is_some_and(|expected| *expected != info.session_id)
     {
         Some("The CLI reports a session ID that the driver did not open.")
-    } else if !info.route_signal_ok {
-        Some("The turn does not run on the subscription login (`system/init`).")
+    } else if !info.route_signal(state.route.unwrap_or(Route::Subscription)) {
+        // M4: signal 2 of each turn against the route of the session
+        // (`docs/design-m4.md`, section 6.3).
+        Some(match state.route {
+            Some(Route::ApiKey) => "The turn does not run on the API key (`system/init`).",
+            _ => "The turn does not run on the subscription login (`system/init`).",
+        })
     } else {
         // The one rule of the start check and of this check (#140):
         // `read_mcp_servers` read the list, and `split_mcp_servers` splits it.
@@ -1649,7 +1699,18 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
         }
         // The requests of the turn end with the process (5.1).
         state.close_requests();
-        let inputs = state.running_inputs();
+        // M4: the steered inputs that the CLI cancelled in this turn end
+        // before the turn, as at a `result`. A steered input that still
+        // waits ends with `Exited`.
+        let dropped = state.parser.take_dropped();
+        state.push_cancelled(dropped);
+        let inputs = state
+            .parser
+            .running_inputs()
+            .to_vec()
+            .into_iter()
+            .map(|wire| state.end_input(wire))
+            .collect();
         state.push(DriverEvent::TurnCompleted {
             turn_id,
             stop: StopReason::Failed,
@@ -1665,6 +1726,7 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
     }
     state.close_requests();
     let exited = state.parser.on_exit(code);
+    state.steer_inputs.clear();
     state.push(exited);
 }
 
@@ -1800,9 +1862,13 @@ pub struct ClaudeDriver {
     /// `RestartNeeded`.
     settings_unsure: bool,
     /// M4: the fallback model list of the catalog (`docs/design-m4.md`,
-    /// section 5.2). Issue 2.2 uses it when the `initialize` reply has no
-    /// model list that the parser can read.
+    /// section 5.2). The driver uses it only when the `initialize` reply has
+    /// no model list that the parser can read.
     fallback_models: Vec<ModelInfo>,
+    /// M4: the route that `ProviderService::ready` chose
+    /// (`DriverContext.route`). The start check and the check of each turn
+    /// compare the route of the CLI with it (`docs/design-m4.md`, 6.4).
+    route: Route,
 }
 
 impl std::fmt::Debug for ClaudeDriver {
@@ -1812,6 +1878,7 @@ impl std::fmt::Debug for ClaudeDriver {
             .field("opened", &self.opened)
             .field("closed", &self.closed)
             .field("fallback_models", &self.fallback_models.len())
+            .field("route", &self.route)
             .finish_non_exhaustive()
     }
 }
@@ -1841,6 +1908,7 @@ impl ClaudeDriver {
             effort: None,
             settings_unsure: false,
             fallback_models,
+            route: ctx.route,
         }
     }
 
@@ -1893,13 +1961,6 @@ impl ClaudeDriver {
             return Err(DriverError::Exited { code });
         }
         Ok(())
-    }
-
-    fn unsupported<T>(&mut self, what: &'static str) -> DriverResult<T> {
-        self.enter()?;
-        let result = self.check_alive().and(Err(DriverError::Unsupported(what)));
-        self.leave();
-        result
     }
 
     /// Removes the old launch directories of the member one time, before the
@@ -1985,9 +2046,9 @@ impl ClaudeDriver {
                 resume.as_ref(),
             )
             .await?;
-        let route = check_route(&reply)?;
+        let route = check_route(&reply, self.route)?;
         let models = models_from_initialize(&reply).map_err(|error| error.to_string());
-        check_model(&models, cfg)?;
+        check_model(&usable_models(&models, &self.fallback_models), cfg)?;
         self.models = Some(models);
 
         // 2. `mcp_status`: the bus is connected, and no other server runs.
@@ -2015,8 +2076,10 @@ impl ClaudeDriver {
     }
 
     /// The model list with no session: a short process that gets only the
-    /// `initialize` request. It opens no session and spends no turn.
-    async fn probe_models(&mut self) -> DriverResult<Vec<ModelInfo>> {
+    /// `initialize` request. It opens no session and spends no turn. The
+    /// outer error: no reply; the inner error: a reply whose model list the
+    /// parser cannot read (M4: the fallback list then applies).
+    async fn probe_models(&mut self) -> DriverResult<Result<Vec<ModelInfo>, String>> {
         let args = [
             "-p",
             "--input-format",
@@ -2051,10 +2114,7 @@ impl ClaudeDriver {
                     None,
                 )
                 .await
-                .and_then(|reply| {
-                    models_from_initialize(&reply)
-                        .map_err(|error| DriverError::Protocol(error.to_string()))
-                }),
+                .map(|reply| models_from_initialize(&reply).map_err(|error| error.to_string())),
             None => Err(DriverError::NoSession),
         };
         if let Some(session) = self.session.take() {
@@ -2064,7 +2124,7 @@ impl ClaudeDriver {
     }
 
     /// The session of a call of M3 that needs an idle process: no turn runs,
-    /// and no prompt waits for its turn (`docs/design-m3.md`, section 5.1:
+    /// no steered input is held (M4), and no prompt waits for its turn (`docs/design-m3.md`, section 5.1:
     /// `set_model` and `set_permission_preset` are called only while no turn
     /// runs).
     fn idle_session(&mut self) -> DriverResult<&mut Session> {
@@ -2080,7 +2140,11 @@ impl ClaudeDriver {
             if state.stop_requested {
                 return Err(DriverError::Exited { code: None });
             }
-            if state.parser.running_turn().is_some() || state.parser.written_prompt().is_some() {
+            // M4: a held steer is the next turn of the CLI (design-m4 7.3).
+            if state.parser.running_turn().is_some()
+                || state.parser.written_prompt().is_some()
+                || !state.parser.queued_inputs().is_empty()
+            {
                 return Err(DriverError::TurnRunning);
             }
         }
@@ -2109,7 +2173,13 @@ impl ClaudeDriver {
     /// `interrupt`: the control request with `cancel_queued: true` (#5). It
     /// returns after the write, and does not wait for the reply: the
     /// `TurnCompleted { Interrupted }` of the turn is the result (5.1). With
-    /// no running turn it sends nothing.
+    /// no running turn it sends nothing, with one exception (M4,
+    /// `docs/design-m4.md`, section 7.6, rows 18 and 21): a held steer waits
+    /// for its turn. Then the request goes out, so that the CLI drops the
+    /// steer (`InputsCancelled`) or stops its turn if that turn started.
+    ///
+    /// The reply lists the steered inputs that the CLI dropped: the parser
+    /// ends each one (`StreamParser::on_interrupt`).
     async fn interrupt_checked(&mut self) -> DriverResult<()> {
         self.check_alive()?;
         let limits = self.limits.clone();
@@ -2130,11 +2200,16 @@ impl ClaudeDriver {
                     // (#201): the reader sends the stop at the start.
                     state.stop_pending = true;
                     tracing::debug!(member = %self.member, "claude: the interrupt waits for the start of the turn");
-                } else {
-                    tracing::debug!(member = %self.member, "claude: an interrupt with no running turn sends nothing");
+                    return Ok(());
                 }
-                return Ok(());
+                if state.parser.queued_inputs().is_empty() {
+                    tracing::debug!(member = %self.member, "claude: an interrupt with no running turn sends nothing");
+                    return Ok(());
+                }
+                tracing::debug!(member = %self.member, "claude: an interrupt for a held steer is written");
             }
+            state.parser.on_interrupt(&request_id);
+            state.interrupt_sent = true;
             session.queue_line(control_request(
                 &request_id,
                 ControlBody::Interrupt {
@@ -2172,6 +2247,11 @@ impl ClaudeDriver {
             // writes nothing (5.1). A failed write asks the process to stop,
             // and the exit ends the turn.
             let open = state.requests.remove(position);
+            if matches!(decision, Decision::DenyAndStop) {
+                // The answer stops the turn (design-m3 10.2): no steer goes
+                // into it any more (M4).
+                state.interrupt_sent = true;
+            }
             if state.requests.is_empty() {
                 // The wait for the human does not count as silence.
                 state.last_event = Some(Instant::now());
@@ -2281,7 +2361,11 @@ impl ClaudeDriver {
             .models
             .clone()
             .unwrap_or_else(|| Err("no model list".to_owned()));
-        check_model_values(&models, model, effort)?;
+        check_model_values(
+            &usable_models(&models, &self.fallback_models),
+            model,
+            effort,
+        )?;
         let model_changed = model.is_some() && model != self.model.as_deref();
         let effort_changed = effort.is_some() && (effort != self.effort || model_changed);
         self.idle_session()?;
@@ -2392,6 +2476,85 @@ impl ClaudeDriver {
         Ok(())
     }
 
+    /// `steer` (`docs/design-m4.md`, sections 7.2 and 7.3): a further user
+    /// line with a `uuid` (never `priority`) while a delivery turn runs. The
+    /// CLI gives it to the running turn at the next tool boundary, or runs it
+    /// as the next turn. The parser records the input before the write, and
+    /// the line goes into the write queue in the same step, so a dropped call
+    /// loses neither. The call returns after the write, with no wait for the
+    /// CLI. The parser ends the input one time (`StreamParser::on_steer`).
+    ///
+    /// `NotSteerable`, with nothing written, when no turn can take the input:
+    /// no running turn (also a held steer that waits for its turn), a slash
+    /// command step of the driver, a turn that the CLI started by itself
+    /// (#195; not tested, design-m4 7.2), or a turn that is ending (an
+    /// interrupt or a `DenyAndStop` answer is written, a check of the turn
+    /// failed, a line of the turn is lost, or the process is going away).
+    ///
+    /// No log line holds the text.
+    async fn steer_checked(&mut self, input: TurnInput) -> DriverResult<()> {
+        self.check_alive()?;
+        let limits = self.limits.clone();
+        let Some(session) = self.session.as_ref() else {
+            return Err(DriverError::NoSession);
+        };
+        // The CLI runs an input that starts with `/` as a slash command, and
+        // no turn takes it: the designed refusal of a steer that reaches no
+        // turn (design-m4 7.6, row 11). The text of the supervisor starts
+        // with `[marker`, so this does not occur.
+        if input.text.trim_start().starts_with('/') {
+            tracing::debug!(member = %self.member, "claude: a steered input that starts with `/` is refused");
+            return Err(DriverError::NotSteerable(
+                "the text starts with `/`, which the CLI runs as a slash command",
+            ));
+        }
+        let wire = InputId::from(new_v4()?);
+        let line = user_message(&wire, &input.text);
+        let written = {
+            let mut state = session.shared.lock();
+            if !state.ready || state.closed {
+                return Err(DriverError::NoSession);
+            }
+            if let Some(code) = state.exited {
+                return Err(DriverError::Exited { code });
+            }
+            if let Some(info) = *session.exit.borrow() {
+                return Err(DriverError::Exited { code: info.code });
+            }
+            let refusal = if state.parser.command_pending() {
+                Some("a step of the driver runs")
+            } else if state.parser.running_turn().is_none() {
+                Some("no turn runs")
+            } else if state.parser.running_turn_by_cli() {
+                Some("the CLI started the turn by itself")
+            } else if state.stop_requested
+                || state.interrupt_sent
+                || state.turn_error_sent
+                || state.line_dropped
+            {
+                Some("the turn is ending")
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                tracing::debug!(member = %self.member, reason, "claude: a steer is refused");
+                return Err(DriverError::NotSteerable(reason));
+            }
+            state.parser.on_steer(&wire)?;
+            state.steer_inputs.insert(wire, input.id);
+            session.queue_line(line)
+        };
+        match session.wait_written(written, limits.write).await {
+            Ok(()) => {}
+            // The stdin pipe broke: the driver asked the process to stop, and
+            // its exit ends the input (design-m4 7.6, row 13).
+            Err(DriverError::Process(_)) => return Err(DriverError::Exited { code: None }),
+            Err(error) => return Err(error),
+        }
+        tracing::debug!(member = %self.member, "claude: a steered input is written");
+        Ok(())
+    }
+
     async fn prompt_checked(&mut self, input: TurnInput) -> DriverResult<TurnId> {
         self.check_alive()?;
         let Some(session) = self.session.as_ref() else {
@@ -2494,15 +2657,69 @@ impl ClaudeDriver {
     }
 }
 
-/// The route from `account` of the `initialize` reply (PRD 5 (d)).
-fn check_route(reply: &Value) -> DriverResult<Route> {
-    match route_from_account(reply.get("account").unwrap_or(&Value::Null)) {
+/// The route from `account` of the `initialize` reply (PRD 5 (d)), checked
+/// against `expected`, the route of `DriverContext` (`docs/design-m4.md`,
+/// section 6.4). No credential on the subscription route is a login that the
+/// user must make; on the API-key route the key did not reach the CLI, a
+/// failed route check.
+fn check_route(reply: &Value, expected: Route) -> DriverResult<Route> {
+    match route_from_account(reply.get("account").unwrap_or(&Value::Null), expected) {
         Ok(route) => Ok(route),
-        Err(RouteProblem::NoCredential) => Err(DriverError::LoginNeeded(LOGIN_MESSAGE.to_owned())),
+        Err(RouteProblem::NoCredential) if expected == Route::Subscription => {
+            Err(DriverError::LoginNeeded(LOGIN_MESSAGE.to_owned()))
+        }
         Err(problem) => Err(DriverError::StartCheck {
             check: StartCheck::Route,
             message: problem.to_string(),
         }),
+    }
+}
+
+/// The model list that the driver uses: the list of the `initialize` reply,
+/// or, when the parser cannot read it, the fallback list of the catalog
+/// (`docs/design-m4.md`, section 5.2). With no fallback list the error stays:
+/// the list fails closed, as in M1 to M3.
+fn usable_models(
+    models: &Result<Vec<ModelInfo>, String>,
+    fallback: &[ModelInfo],
+) -> Result<Vec<ModelInfo>, String> {
+    match models {
+        Ok(models) => Ok(models.clone()),
+        Err(_) if !fallback.is_empty() => Ok(fallback.to_vec()),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+/// The result of `list_models` for the list of an `initialize` reply:
+/// `from_fallback: true` when the fallback list of the catalog replaces a
+/// list that the parser cannot read. The log says so; it holds no model
+/// value and no text of the reply.
+fn model_list(
+    models: Result<Vec<ModelInfo>, String>,
+    fallback: &[ModelInfo],
+    member: &MemberId,
+) -> DriverResult<ModelList> {
+    match models {
+        Ok(models) => Ok(ModelList {
+            models,
+            from_fallback: false,
+        }),
+        Err(error) if !fallback.is_empty() => {
+            tracing::debug!(%error, "claude: the model list of the initialize reply");
+            tracing::info!(
+                %member,
+                count = fallback.len(),
+                "claude: the model list of the CLI cannot be read; the fallback list of the \
+                 catalog is in use"
+            );
+            Ok(ModelList {
+                models: fallback.to_vec(),
+                from_fallback: true,
+            })
+        }
+        Err(error) => Err(DriverError::Protocol(format!(
+            "the model list of the CLI cannot be read: {error}"
+        ))),
     }
 }
 
@@ -2624,13 +2841,14 @@ async fn check_bus(
 }
 
 /// The tested values of PRD 6.1 (`docs/drivers.md`, "Capabilities";
-/// `docs/design-m3.md`, section 5.1), with `steer: false` (decision 1) and
-/// `interrupt: true`. The factory gives the same value.
+/// `docs/design-m3.md`, section 5.1), with `interrupt: true`, and M4
+/// `steer: true` (`docs/design-m4.md`, section 7.2; #5, #315). The factory
+/// gives the same value.
 pub(crate) fn claude_capabilities() -> Capabilities {
     Capabilities {
         resume: true,
         list_sessions: true,
-        steer: false,
+        steer: true,
         compact: true,
         compact_keep: true,
         set_model_live: true,
@@ -2649,26 +2867,17 @@ impl AgentDriver for ClaudeDriver {
 
     async fn list_models(&mut self) -> DriverResult<ModelList> {
         self.enter()?;
-        let cached = match &self.models {
-            Some(Ok(models)) => Some(Ok(models.clone())),
-            Some(Err(error)) => Some(Err(DriverError::Protocol(format!(
-                "the model list of the CLI cannot be read: {error}"
-            )))),
-            None => None,
-        };
-        let result = match (self.check_alive(), cached) {
+        let result = match (self.check_alive(), self.models.clone()) {
             (Err(error), _) => Err(error),
-            (Ok(()), Some(result)) => result,
+            (Ok(()), Some(models)) => Ok(models),
             (Ok(()), None) if self.session.is_none() => self.probe_models().await,
             (Ok(()), None) => Err(DriverError::NoSession),
         };
         self.leave();
-        // M4: issue 2.2 gives the fallback list of the catalog here
-        // (`docs/design-m4.md`, section 5.2).
-        result.map(|models| ModelList {
-            models,
-            from_fallback: false,
-        })
+        // M4: the fallback list of the catalog replaces a list that the
+        // parser cannot read (`docs/design-m4.md`, section 5.2). A CLI that
+        // gives no reply is still an error.
+        result.and_then(|models| model_list(models, &self.fallback_models, &self.member))
     }
 
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
@@ -2709,8 +2918,10 @@ impl AgentDriver for ClaudeDriver {
         result
     }
 
-    async fn steer(&mut self, _input: TurnInput) -> DriverResult<()> {
-        self.unsupported("steer (M3)")
+    /// M4 (`docs/design-m4.md`, section 7.2): a side call, as `interrupt`.
+    async fn steer(&mut self, input: TurnInput) -> DriverResult<()> {
+        self.enter_side()?;
+        self.steer_checked(input).await
     }
 
     async fn interrupt(&mut self) -> DriverResult<()> {
@@ -4886,7 +5097,7 @@ mod tests {
             Capabilities {
                 resume: true,
                 list_sessions: true,
-                steer: false,
+                steer: true,
                 compact: true,
                 compact_keep: true,
                 set_model_live: true,
@@ -5062,5 +5273,799 @@ mod tests {
             )),
             "{events:?}"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // M4 (#322): steer, the route of each turn, the fallback models
+    // -----------------------------------------------------------------
+
+    /// The directory of the fixture `turn-control/steer-l1` (2.1.341, #315).
+    fn steer_l1_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude-2.1.341/turn-control/steer-l1")
+    }
+
+    fn fixture_lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The `uuid` of the one user line of `lines`.
+    fn user_uuid(lines: &[String]) -> String {
+        let users: Vec<Value> = lines
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|value| value["type"] == "user")
+            .collect();
+        let [user] = users.as_slice() else {
+            panic!("{lines:?}");
+        };
+        // Never `priority`: a steer waits for the next tool boundary.
+        assert!(user.get("priority").is_none(), "{user}");
+        user["uuid"].as_str().unwrap().to_owned()
+    }
+
+    /// The events of turns and of ended inputs, and each error.
+    fn turn_events(events: &[DriverEvent]) -> Vec<DriverEvent> {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    DriverEvent::TurnStarted { .. }
+                        | DriverEvent::TurnCompleted { .. }
+                        | DriverEvent::InputsCancelled { .. }
+                        | DriverEvent::Error { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The acceptance replay of `turn-control/steer-l1` through the driver,
+    /// in the recorded order of the stdin and stdout lines (`timeline.jsonl`).
+    /// The driver writes each prompt, steer, answer and interrupt itself; the
+    /// replay puts the IDs that the driver wrote in place of the recorded
+    /// ones. Turn A: one `InputsCancelled` for the waiting steer only, then
+    /// the stopped `TurnCompleted` with the prompt and the two started
+    /// steers, although each of them gets `cancelled`. Turn B: the held
+    /// steer runs as a turn with a new ID. No log line above debug holds a
+    /// steered text.
+    #[tokio::test(start_paused = true)]
+    async fn the_steer_l1_replay_through_the_driver() {
+        let logs = crate::logging::capture(tracing::Level::INFO);
+        let dir = steer_l1_dir();
+        let stdin: Vec<Value> = fixture_lines(&dir.join("stdin.jsonl"))
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let stdout = fixture_lines(&dir.join("stdout.jsonl"));
+        let timeline = fixture_lines(&dir.join("timeline.jsonl"));
+        let names = [
+            "prompt-a", "steer-1", "steer-2", "steer-3", "prompt-b", "steer-4",
+        ];
+        let mut rig = m3_rig(false);
+        let mut ids: Vec<(String, String)> = vec![(
+            "00000000-0000-7000-8000-000000000001".to_owned(),
+            SID.to_owned(),
+        )];
+        let mut users = 0;
+        let mut prompts = Vec::new();
+        let mut events = Vec::new();
+        for entry in &timeline {
+            let entry: Value = serde_json::from_str(entry).unwrap();
+            let index = usize::try_from(entry["line"].as_u64().unwrap() - 1).unwrap();
+            if entry["dir"] == "out" {
+                let mut line = stdout[index].clone();
+                for (recorded, ours) in &ids {
+                    line = line.replace(recorded.as_str(), ours.as_str());
+                }
+                rig.line(&line);
+                events.extend(rig.drain());
+                continue;
+            }
+            let value = &stdin[index];
+            match value["type"].as_str().unwrap() {
+                "user" => {
+                    let input = TurnInput {
+                        id: InputId::from(names[users]),
+                        text: value["message"]["content"].as_str().unwrap().to_owned(),
+                    };
+                    users += 1;
+                    let running = rig.shared.lock().parser.running_turn().is_some();
+                    let lines = if running {
+                        let (result, lines) =
+                            with_write(&mut rig.stdin, rig.driver.steer(input)).await;
+                        result.unwrap();
+                        lines
+                    } else {
+                        let (result, lines) =
+                            with_write(&mut rig.stdin, rig.driver.prompt(input)).await;
+                        prompts.push(result.unwrap());
+                        lines
+                    };
+                    ids.push((
+                        value["uuid"].as_str().unwrap().to_owned(),
+                        user_uuid(&lines),
+                    ));
+                }
+                "control_response" => {
+                    let id = value["response"]["request_id"].as_str().unwrap();
+                    let (result, lines) = with_write(
+                        &mut rig.stdin,
+                        rig.driver
+                            .answer_permission(PermissionId::from(id), Decision::Allow),
+                    )
+                    .await;
+                    result.unwrap();
+                    assert_eq!(lines.len(), 1, "{lines:?}");
+                }
+                "control_request" => {
+                    let (result, lines) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+                    result.unwrap();
+                    let [line] = lines.as_slice() else {
+                        panic!("{lines:?}");
+                    };
+                    let line: Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(line["request"]["cancel_queued"], true);
+                    ids.push((
+                        value["request_id"].as_str().unwrap().to_owned(),
+                        line["request_id"].as_str().unwrap().to_owned(),
+                    ));
+                }
+                other => panic!("stdin type {other}"),
+            }
+            events.extend(rig.drain());
+        }
+        assert_eq!(users, names.len());
+        let turns = turn_events(&events);
+        let input = |name: &str| InputId::from(name);
+        let [
+            DriverEvent::TurnStarted { turn_id: a },
+            _,
+            _,
+            DriverEvent::TurnStarted { turn_id: b },
+            _,
+            DriverEvent::TurnStarted { turn_id: c },
+            _,
+        ] = turns.as_slice()
+        else {
+            panic!("{turns:?}");
+        };
+        assert_eq!(*a, prompts[0]);
+        assert_eq!(*b, prompts[1]);
+        assert!(c != a && c != b, "the held steer gets a new turn ID");
+        assert_eq!(
+            turns,
+            [
+                DriverEvent::TurnStarted { turn_id: a.clone() },
+                DriverEvent::InputsCancelled {
+                    inputs: vec![input("steer-3")]
+                },
+                DriverEvent::TurnCompleted {
+                    turn_id: a.clone(),
+                    stop: StopReason::Interrupted,
+                    inputs: vec![input("prompt-a"), input("steer-1"), input("steer-2")],
+                },
+                DriverEvent::TurnStarted { turn_id: b.clone() },
+                DriverEvent::TurnCompleted {
+                    turn_id: b.clone(),
+                    stop: StopReason::Completed,
+                    inputs: vec![input("prompt-b")],
+                },
+                DriverEvent::TurnStarted { turn_id: c.clone() },
+                DriverEvent::TurnCompleted {
+                    turn_id: c.clone(),
+                    stop: StopReason::Completed,
+                    inputs: vec![input("steer-4")],
+                },
+            ]
+        );
+        {
+            let state = rig.shared.lock();
+            assert!(state.steer_inputs.is_empty());
+            assert!(state.parser.queued_inputs().is_empty());
+            assert!(!state.stop_requested);
+        }
+        let text = logs.text();
+        for secret in ["PINEAPPLE", "MANGO", "LIME", "KIWI", "Urgent note"] {
+            assert!(!text.contains(secret), "{secret} is in the log: {text}");
+        }
+    }
+
+    /// A steer that no turn can take: `NotSteerable`, and nothing reaches
+    /// stdin. No running turn, a turn of the CLI (#195), a slash command step
+    /// of the driver, a turn that is ending, and a held steer that waits for
+    /// its turn. After the exit: `Exited`.
+    #[tokio::test(start_paused = true)]
+    async fn a_steer_that_no_turn_can_take_writes_nothing() {
+        let steer = |id: &str| TurnInput {
+            id: InputId::from(id),
+            text: "urgent".to_owned(),
+        };
+        let mut rig = m3_rig(false);
+        let not_steerable = |result: DriverResult<()>| {
+            assert!(
+                matches!(result, Err(DriverError::NotSteerable(_))),
+                "{result:?}"
+            );
+        };
+        // No running turn.
+        not_steerable(rig.driver.steer(steer("s0")).await);
+        assert!(rig.written().is_empty());
+        // A turn that the CLI started by itself.
+        rig.line(&init_line());
+        assert!(rig.shared.lock().parser.running_turn_by_cli());
+        not_steerable(rig.driver.steer(steer("s1")).await);
+        assert!(rig.written().is_empty());
+        rig.line(&result_line());
+        rig.drain();
+        // A slash command step (`/compact`).
+        rig.shared.lock().parser.on_command();
+        not_steerable(rig.driver.steer(steer("s2")).await);
+        assert!(rig.written().is_empty());
+        rig.line(&result_line());
+        rig.drain();
+        // A delivery turn takes a steer; after the interrupt the turn is
+        // ending.
+        start_prompted_turn(&mut rig.shared.lock(), "input-2", "wire-2");
+        rig.line(&init_line());
+        let (result, lines) = with_write(&mut rig.stdin, rig.driver.steer(steer("s3"))).await;
+        result.unwrap();
+        let wire = user_uuid(&lines);
+        let (result, lines) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+        result.unwrap();
+        assert_eq!(lines.len(), 1);
+        not_steerable(rig.driver.steer(steer("s4")).await);
+        assert!(rig.written().is_empty());
+        // The turn ends with no `result` that lists the steer: the CLI holds
+        // it. No turn runs, so a steer is refused.
+        rig.line(&result_line());
+        let events = rig.drain();
+        assert!(
+            matches!(events.as_slice(), [DriverEvent::TurnCompleted { inputs, .. }]
+                if inputs == &[InputId::from("input-2")]),
+            "{events:?}"
+        );
+        not_steerable(rig.driver.steer(steer("s5")).await);
+        assert!(rig.written().is_empty());
+        // Stop turn while the steer is held: the interrupt goes out, and the
+        // `cancelled` line ends the steer at once.
+        let (result, lines) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+        result.unwrap();
+        assert!(lines[0].contains(r#""cancel_queued":true"#), "{lines:?}");
+        rig.line(&lifecycle_line(&wire, "cancelled"));
+        assert_eq!(
+            rig.drain(),
+            [DriverEvent::InputsCancelled {
+                inputs: vec![InputId::from("s3")]
+            }]
+        );
+        assert!(rig.shared.lock().steer_inputs.is_empty());
+        // Nothing waits now: an interrupt sends nothing.
+        let (result, lines) = with_write(&mut rig.stdin, rig.driver.interrupt()).await;
+        result.unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
+        // A text that the CLI would run as a slash command.
+        start_prompted_turn(&mut rig.shared.lock(), "input-3", "wire-3");
+        rig.line(&init_line());
+        let result = rig
+            .driver
+            .steer(TurnInput {
+                id: InputId::from("s6"),
+                text: "/compact".to_owned(),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DriverError::NotSteerable(_))),
+            "{result:?}"
+        );
+        assert!(rig.written().is_empty());
+        // The process is going away, then gone.
+        rig.shared.lock().request_stop();
+        not_steerable(rig.driver.steer(steer("s7")).await);
+        rig._exit.send_replace(Some(ExitInfo {
+            code: Some(2),
+            signal: None,
+        }));
+        let result = rig.driver.steer(steer("s8")).await;
+        assert!(
+            matches!(result, Err(DriverError::Exited { code: Some(2) })),
+            "{result:?}"
+        );
+        assert!(rig.written().is_empty());
+    }
+
+    /// A failed check of the turn, and a lost line, also end the turn: no
+    /// steer goes in.
+    #[tokio::test(start_paused = true)]
+    async fn a_steer_into_a_failing_turn_is_not_steerable() {
+        for mark in [0, 1] {
+            let mut rig = m3_rig(true);
+            {
+                let mut state = rig.shared.lock();
+                if mark == 0 {
+                    state.turn_error_sent = true;
+                } else {
+                    state.line_lost();
+                }
+            }
+            let result = rig
+                .driver
+                .steer(TurnInput {
+                    id: InputId::from("s"),
+                    text: "x".to_owned(),
+                })
+                .await;
+            assert!(
+                matches!(result, Err(DriverError::NotSteerable(_))),
+                "{result:?}"
+            );
+            assert!(rig.written().is_empty());
+        }
+    }
+
+    /// At an exit: a steer that the CLI cancelled in the turn ends with
+    /// `InputsCancelled` before the failed `TurnCompleted`; a started steer
+    /// is an input of that turn; a steer that waits ends with `Exited`. No
+    /// input ends two times.
+    #[tokio::test(start_paused = true)]
+    async fn the_exit_ends_each_steered_input_one_time() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        let mut wires = Vec::new();
+        for id in ["s1", "s2", "s3"] {
+            let (result, lines) = with_write(
+                &mut rig.stdin,
+                rig.driver.steer(TurnInput {
+                    id: InputId::from(id),
+                    text: format!("steer {id}"),
+                }),
+            )
+            .await;
+            result.unwrap();
+            wires.push(user_uuid(&lines));
+        }
+        rig.line(&lifecycle_line(&wires[0], "cancelled"));
+        rig.line(&lifecycle_line(&wires[2], "started"));
+        assert!(rig.drain().is_empty());
+        on_exit(&rig.shared, Some(1));
+        let events = turn_events(&rig.drain());
+        let ended: Vec<&DriverEvent> = events
+            .iter()
+            .filter(|event| !matches!(event, DriverEvent::Error { .. }))
+            .collect();
+        assert!(
+            matches!(
+                ended.as_slice(),
+                [
+                    DriverEvent::InputsCancelled { inputs: cancelled },
+                    DriverEvent::TurnCompleted {
+                        stop: StopReason::Failed,
+                        inputs,
+                        ..
+                    },
+                ] if cancelled == &[InputId::from("s1")]
+                    && inputs == &[InputId::from("input-1"), InputId::from("s3")]
+            ),
+            "{events:?}"
+        );
+        assert!(rig.shared.lock().steer_inputs.is_empty());
+    }
+
+    fn init_with_source(source: &str) -> String {
+        format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{SID}","apiKeySource":"{source}","served_by_anthropic":true,"mcp_servers":[{{"name":"room","status":"connected"}}],"capabilities":["msg_lifecycle_v1"]}}"#
+        )
+    }
+
+    /// Signal 2 of each turn against the route of the session
+    /// (`docs/design-m4.md`, section 6.3): a turn whose `system/init` does
+    /// not show the route fails, and the process stops.
+    #[tokio::test(start_paused = true)]
+    async fn each_turn_is_checked_against_the_route_of_the_session() {
+        let rows = [
+            (Route::Subscription, "none", None),
+            (
+                Route::Subscription,
+                "ANTHROPIC_API_KEY",
+                Some("subscription"),
+            ),
+            (Route::Subscription, "apiKeyHelper", Some("subscription")),
+            (Route::ApiKey, "ANTHROPIC_API_KEY", None),
+            (Route::ApiKey, "none", Some("API key")),
+            (Route::ApiKey, "apiKeyHelper", Some("API key")),
+        ];
+        for (route, source, problem) in rows {
+            let (events, mut receiver) = mpsc::channel(64);
+            let (stop, mut stops) = mpsc::channel(1);
+            let shared = Shared::new(
+                events,
+                State {
+                    ready: true,
+                    session_id: Some(SessionId::from(SID)),
+                    stop: Some(stop),
+                    route: Some(route),
+                    ..State::default()
+                },
+            );
+            start_prompted_turn(&mut shared.lock(), "input-1", "wire-1");
+            on_stdout_line(&shared, &init_with_source(source));
+            shared.flush().await;
+            let got: Vec<DriverEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+            match problem {
+                None => {
+                    assert!(shared.lock().init_seen, "{route:?} {source}");
+                    assert!(got.is_empty(), "{got:?}");
+                    assert!(stops.try_recv().is_err());
+                }
+                Some(text) => {
+                    assert!(
+                        matches!(got.as_slice(), [DriverEvent::Error { message, recoverable: false, .. }]
+                            if message.contains(text)),
+                        "{route:?} {source}: {got:?}"
+                    );
+                    assert!(stops.try_recv().is_ok(), "{route:?} {source}");
+                    // The turn ends failed at its `result`.
+                    on_stdout_line(&shared, &result_line());
+                    assert!(matches!(
+                        shared.lock().outbox.back(),
+                        Some((
+                            _,
+                            DriverEvent::TurnCompleted {
+                                stop: StopReason::Failed,
+                                ..
+                            }
+                        ))
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The start check of each route (`docs/design-m4.md`, section 6.4).
+    /// No credential is a login on the subscription route, and a failed route
+    /// check on the API-key route.
+    #[test]
+    fn the_start_check_of_each_route() {
+        let reply = |account: Value| serde_json::json!({ "account": account });
+        let subscription = reply(serde_json::json!({"apiProvider": "firstParty",
+            "email": "<email>", "subscriptionType": "<plan>"}));
+        let key = reply(serde_json::json!({"apiProvider": "firstParty",
+            "apiKeySource": "ANTHROPIC_API_KEY", "tokenSource": "claude.ai"}));
+        let none = reply(serde_json::json!({"apiProvider": "firstParty", "tokenSource": "none"}));
+        let helper = reply(serde_json::json!({"apiProvider": "firstParty",
+            "apiKeySource": "apiKeyHelper", "tokenSource": "apiKeyHelper"}));
+        let route_failed = |result: DriverResult<Route>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(DriverError::StartCheck {
+                        check: StartCheck::Route,
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+        };
+        assert_eq!(
+            check_route(&subscription, Route::Subscription).unwrap(),
+            Route::Subscription
+        );
+        route_failed(check_route(&subscription, Route::ApiKey));
+        assert_eq!(check_route(&key, Route::ApiKey).unwrap(), Route::ApiKey);
+        route_failed(check_route(&key, Route::Subscription));
+        route_failed(check_route(&helper, Route::ApiKey));
+        route_failed(check_route(&helper, Route::Subscription));
+        assert!(matches!(
+            check_route(&none, Route::Subscription),
+            Err(DriverError::LoginNeeded(_))
+        ));
+        route_failed(check_route(&none, Route::ApiKey));
+        // The text of a failure holds no account value.
+        let Err(error) = check_route(&subscription, Route::ApiKey) else {
+            unreachable!()
+        };
+        assert!(!format!("{error} {error:?}").contains("<email>"));
+    }
+
+    fn fallback() -> Vec<ModelInfo> {
+        vec![ModelInfo {
+            id: "fallback-a".to_owned(),
+            display_name: "Fallback A".to_owned(),
+            is_default: true,
+            effort_levels: vec![Effort::Low],
+        }]
+    }
+
+    /// A model list that the parser cannot read gives the fallback list of
+    /// the catalog with `from_fallback: true` (`docs/design-m4.md`, section
+    /// 5.2). With no fallback list the error stays. A readable list wins.
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_model_list_gives_the_fallback_list() {
+        let broken = models_from_initialize(&serde_json::json!({"models": "x"}))
+            .map_err(|error| error.to_string());
+        assert!(broken.is_err());
+        let member = MemberId::from("m");
+        assert_eq!(
+            model_list(broken.clone(), &fallback(), &member).unwrap(),
+            ModelList {
+                models: fallback(),
+                from_fallback: true
+            }
+        );
+        assert!(matches!(
+            model_list(broken.clone(), &[], &member),
+            Err(DriverError::Protocol(_))
+        ));
+        let read = vec![ModelInfo {
+            id: "cli-model".to_owned(),
+            ..fallback()[0].clone()
+        }];
+        assert_eq!(
+            model_list(Ok(read.clone()), &fallback(), &member).unwrap(),
+            ModelList {
+                models: read,
+                from_fallback: false
+            }
+        );
+        // The launch check and `set_model` accept a fallback model.
+        check_model_values(
+            &usable_models(&broken, &fallback()),
+            Some("fallback-a"),
+            Some(Effort::Low),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_model_values(&usable_models(&broken, &[]), Some("fallback-a"), None),
+            Err(DriverError::Protocol(_))
+        ));
+        // Through the driver: the list of the session.
+        let mut rig = m3_rig(false);
+        rig.driver.fallback_models = fallback();
+        rig.driver.models = Some(broken);
+        let list = rig.driver.list_models().await.unwrap();
+        assert!(list.from_fallback);
+        assert_eq!(list.models, fallback());
+        rig.driver.fallback_models = Vec::new();
+        assert!(matches!(
+            rig.driver.list_models().await,
+            Err(DriverError::Protocol(_))
+        ));
+    }
+
+    /// P2-1 of the review of PR #343: while a steer is held (the next turn of
+    /// the CLI), `compact`, `set_model` and `set_permission_preset` return
+    /// `TurnRunning` and write nothing, as `prompt` does.
+    #[tokio::test(start_paused = true)]
+    async fn the_calls_of_an_idle_process_refuse_while_a_steer_is_held() {
+        let mut rig = m3_rig(true);
+        let (result, _) = with_write(
+            &mut rig.stdin,
+            rig.driver.steer(TurnInput {
+                id: InputId::from("h"),
+                text: "urgent".to_owned(),
+            }),
+        )
+        .await;
+        result.unwrap();
+        rig.line(&result_line());
+        rig.drain();
+        assert_eq!(rig.shared.lock().parser.queued_inputs().len(), 1);
+        assert!(matches!(
+            rig.driver.compact(None).await,
+            Err(DriverError::TurnRunning)
+        ));
+        assert!(matches!(
+            rig.driver
+                .set_permission_preset(PermissionPreset::EditWorktree)
+                .await,
+            Err(DriverError::TurnRunning)
+        ));
+        rig.driver.models = Some(Ok(fallback()));
+        assert!(matches!(
+            rig.driver
+                .set_model(Some("fallback-a"), Some(Effort::Low))
+                .await,
+            Err(DriverError::TurnRunning)
+        ));
+        assert!(matches!(
+            rig.driver
+                .prompt(TurnInput {
+                    id: InputId::from("p"),
+                    text: "next".to_owned(),
+                })
+                .await,
+            Err(DriverError::TurnRunning)
+        ));
+        assert!(rig.written().is_empty());
+        assert!(!rig.shared.lock().parser.command_pending());
+    }
+
+    /// P3-4 of the review of PR #343: the accounting property of the parser,
+    /// through the driver state (the `uuid` map, `end_turn`, `on_exit`).
+    /// Each steer that the driver accepted ends exactly one time with the
+    /// input ID of the supervisor: in a `TurnCompleted`, in an
+    /// `InputsCancelled`, or at `Exited` (a steer that still waits).
+    mod steer_property {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        enum Step {
+            Prompt,
+            Steer(u8),
+            Started(u8),
+            Cancelled(u8),
+            Interrupt,
+            Reply(u8),
+            Result(u8),
+            Aborted(u8),
+            Exit,
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                Just(Step::Prompt),
+                (0u8..4).prop_map(Step::Steer),
+                (0u8..4).prop_map(Step::Started),
+                (0u8..4).prop_map(Step::Cancelled),
+                Just(Step::Interrupt),
+                (0u8..16).prop_map(Step::Reply),
+                (0u8..16).prop_map(Step::Result),
+                (0u8..16).prop_map(Step::Aborted),
+                Just(Step::Exit),
+            ]
+        }
+
+        fn steer_wire(k: u8) -> String {
+            format!("wire-s{k}")
+        }
+
+        fn wires(mask: u8) -> Vec<String> {
+            (0..4)
+                .filter(|bit| mask & (1 << bit) != 0)
+                .map(steer_wire)
+                .collect()
+        }
+
+        fn new_state() -> Shared {
+            let (events, _) = mpsc::channel(1);
+            Shared::new(
+                events,
+                State {
+                    ready: true,
+                    session_id: Some(SessionId::from(SID)),
+                    ..State::default()
+                },
+            )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn each_steer_ends_one_time_with_its_input(
+                steps in proptest::collection::vec(step(), 0..40)
+            ) {
+                let mut shared = new_state();
+                let mut accepted: Vec<InputId> = Vec::new();
+                let mut ends: HashMap<InputId, usize> = HashMap::new();
+                let mut prompts = 0;
+                let mut interrupts = 0;
+                let count = |events: Vec<DriverEvent>, ends: &mut HashMap<InputId, usize>| {
+                    for event in events {
+                        let inputs = match event {
+                            DriverEvent::TurnCompleted { inputs, .. }
+                            | DriverEvent::InputsCancelled { inputs } => inputs,
+                            _ => continue,
+                        };
+                        for input in inputs {
+                            prop_assert!(!input.as_str().starts_with("wire-"), "{input:?}");
+                            if input.as_str().starts_with("steer-") {
+                                *ends.entry(input).or_default() += 1;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                for step in steps.iter().chain(std::iter::once(&Step::Exit)) {
+                    let line = match step {
+                        Step::Prompt => {
+                            prompts += 1;
+                            let mut state = shared.lock();
+                            let wire = InputId::from(format!("wire-p{prompts}"));
+                            if state.parser.on_prompt(&wire).is_ok() {
+                                state.note_prompt(InputId::from(format!("p{prompts}")), wire.clone());
+                                Some(lifecycle_line(wire.as_str(), "started"))
+                            } else {
+                                None
+                            }
+                        }
+                        Step::Steer(k) => {
+                            // The checks and the record of `steer_checked`.
+                            let input = InputId::from(format!("steer-{k}"));
+                            let mut state = shared.lock();
+                            let steerable = state.parser.running_turn().is_some()
+                                && !state.parser.running_turn_by_cli()
+                                && !state.interrupt_sent;
+                            if steerable && !accepted.contains(&input) {
+                                let wire = InputId::from(steer_wire(*k));
+                                state.parser.on_steer(&wire).unwrap();
+                                state.steer_inputs.insert(wire, input.clone());
+                                accepted.push(input);
+                            }
+                            None
+                        }
+                        Step::Started(k) => Some(lifecycle_line(&steer_wire(*k), "started")),
+                        Step::Cancelled(k) => Some(lifecycle_line(&steer_wire(*k), "cancelled")),
+                        Step::Interrupt => {
+                            interrupts += 1;
+                            let mut state = shared.lock();
+                            state.parser.on_interrupt(&format!("int-{interrupts}"));
+                            state.interrupt_sent = true;
+                            None
+                        }
+                        Step::Reply(mask) => Some(serde_json::json!({"type": "control_response",
+                            "response": {"subtype": "success",
+                                "request_id": format!("int-{interrupts}"),
+                                "response": {"cancelled": wires(*mask)}}}).to_string()),
+                        Step::Result(mask) => Some(serde_json::json!({"type": "result",
+                            "subtype": "success", "is_error": false,
+                            "terminal_reason": "completed", "session_id": SID,
+                            "user_message_uuids": wires(*mask)}).to_string()),
+                        Step::Aborted(mask) => Some(serde_json::json!({"type": "result",
+                            "subtype": "error_during_execution", "is_error": true,
+                            "terminal_reason": "aborted_tools", "session_id": SID,
+                            "user_message_uuids": wires(*mask)}).to_string()),
+                        Step::Exit => {
+                            // A steer that waits ends with `Exited`.
+                            let waiting: Vec<InputId> = {
+                                let state = shared.lock();
+                                state
+                                    .parser
+                                    .queued_inputs()
+                                    .iter()
+                                    .map(|wire| state.input_of(wire.clone()))
+                                    .collect()
+                            };
+                            for input in waiting {
+                                *ends.entry(input).or_default() += 1;
+                            }
+                            on_exit(&shared, Some(1));
+                            let events = shared.lock().outbox.drain(..).map(|(_, e)| e).collect();
+                            count(events, &mut ends)?;
+                            prop_assert!(shared.lock().steer_inputs.is_empty());
+                            shared = new_state();
+                            None
+                        }
+                    };
+                    if let Some(line) = line {
+                        on_stdout_line(&shared, &line);
+                        // The turn needs its `system/init` for its checks.
+                        let needs_init = {
+                            let state = shared.lock();
+                            state.parser.running_turn().is_some() && !state.init_seen
+                        };
+                        if needs_init {
+                            on_stdout_line(&shared, &init_line());
+                        }
+                        let events = shared.lock().outbox.drain(..).map(|(_, e)| e).collect();
+                        count(events, &mut ends)?;
+                    }
+                }
+                for input in &accepted {
+                    prop_assert_eq!(ends.get(input).copied(), Some(1), "{:?}", input);
+                }
+                for input in ends.keys() {
+                    prop_assert!(accepted.contains(input), "{:?} ended, never steered", input);
+                }
+            }
+        }
     }
 }
