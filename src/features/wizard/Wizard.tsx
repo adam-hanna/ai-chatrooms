@@ -9,6 +9,7 @@ import type { NewAgent } from "../../bindings/NewAgent";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
@@ -57,6 +58,12 @@ export type WizardProps = {
    * before the first read: the wizard uses the built-in defaults.
    */
   defaults?: AgentDefaults | undefined;
+  /**
+   * M4 (docs/design-m4.md, sections 9 and 14.3): the defaults for new rooms,
+   * or `null` before the first read and after a failed read. Issue 5.1 fills
+   * the guardrails of a new room with them. Not used yet.
+   */
+  roomDefaults?: RoomSettings | null | undefined;
 };
 
 /** The wizard starts with this count of agents (one review and fix pair). */

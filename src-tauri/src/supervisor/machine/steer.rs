@@ -52,14 +52,21 @@ pub struct SteerPart {
     /// Accepted steered inputs that did not end.
     steered: BTreeSet<InputId>,
     /// "Steer held": a `TurnCompleted` ended with a steered input that the
-    /// CLI holds as its next turn. The deadline on the supervisor clock.
-    steer_held: Option<Duration>,
+    /// CLI holds as its next turn. The machine has no clock: the time limit
+    /// is a `WakeAt { at: None, after: start_limit }`, and the `Timer` after
+    /// it is the limit. Note: `WakeAt` is the one wake timer of the actor;
+    /// a new one replaces the timer of a hold.
+    steer_held: bool,
+    /// `Limits::start` of the supervisor (`MachineSetup::start_limit`).
+    start_limit: Duration,
 }
 
 impl SteerPart {
     pub(super) fn new(setup: &MachineSetup) -> Self {
-        let _ = setup;
-        Self::default()
+        Self {
+            start_limit: setup.start_limit,
+            ..Self::default()
+        }
     }
 }
 
@@ -71,6 +78,7 @@ impl fmt::Debug for SteerPart {
             .field("call", &self.call.as_ref().map(|id| SafeId(id.as_str())))
             .field("steered", &SafeIds(&steered))
             .field("steer_held", &self.steer_held)
+            .field("start_limit", &self.start_limit)
             .finish()
     }
 }

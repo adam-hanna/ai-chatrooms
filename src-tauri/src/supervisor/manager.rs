@@ -450,6 +450,12 @@ impl Manager {
     }
 
     fn start_actor(&mut self, member: MemberId) {
+        // M4 (`docs/design-m4.md`, section 8.3): no new actor on rows that
+        // go.
+        if self.forgetting(&member) {
+            tracing::debug!(member = %member, "the room of the member goes; no actor starts");
+            return;
+        }
         if self.actors.contains_key(&member) {
             if self.stopping.contains_key(&member) {
                 // Review of PR #239: a Reopen while the actor of the Close
@@ -749,6 +755,10 @@ impl Manager {
     }
 
     fn retry(&mut self, member: MemberId) -> Result<(), SupervisorError> {
+        // M4 (section 8.3): the room of the member goes.
+        if self.forgetting(&member) {
+            return Err(SupervisorError::UnknownMember(member));
+        }
         if let Some((link, _)) = self.actors.get(&member) {
             if !link.retry() {
                 // The task ended, and its end is not handled yet. After a
@@ -1534,6 +1544,145 @@ mod tests {
             "an aborted actor of the room gets no cleanup"
         );
         assert!(manager.tasks.is_empty());
+    }
+
+    /// A task of the member with this owner that ends when `done` gets a
+    /// value, as `start_cleanup` and `start_end_session` keep it.
+    fn fake_member_task(
+        manager: &mut Manager,
+        member: &MemberId,
+        owner: Owner,
+    ) -> oneshot::Sender<()> {
+        let (done, wait) = oneshot::channel::<()>();
+        let id = member.clone();
+        let cleanup = matches!(owner, Owner::Cleanup(_));
+        let handle = manager.tasks.spawn(async move {
+            let _ = wait.await;
+            if cleanup {
+                TaskEnd::Cleanup(id)
+            } else {
+                TaskEnd::SessionEnded(id)
+            }
+        });
+        manager.owners.insert(handle.id(), owner);
+        manager.member_tasks.insert(handle.id(), handle.clone());
+        manager.cleanups.push(handle);
+        done
+    }
+
+    /// Ends one task of the `JoinSet` and handles its end.
+    async fn end_one(manager: &mut Manager) {
+        let joined = manager.tasks.join_next_with_id().await.unwrap();
+        manager.on_task_end(joined);
+    }
+
+    /// Section 8.3: the waiter counts the cleanup and the end of a session
+    /// row of a member, not only its actor. While it waits, no Retry, no
+    /// `MemberAdded`, no stop and no end of a cleanup starts a new task of
+    /// the member.
+    #[tokio::test]
+    async fn forget_room_waits_for_each_kind_of_task_and_starts_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _clock) = m4_manager(&dir).await;
+        let member = MemberId::from("m");
+        manager.crashed.insert(
+            member.clone(),
+            Crashed {
+                cleanup_done: false,
+                restart_requested: false,
+            },
+        );
+        let cleanup = fake_member_task(&mut manager, &member, Owner::Cleanup(member.clone()));
+        let end = fake_member_task(&mut manager, &member, Owner::EndSession(member.clone()));
+        let (reply, mut answer) = oneshot::channel();
+        manager.forget_room(RoomId::from("room"), vec![member.clone()], reply);
+        assert!(answer.try_recv().is_err());
+        assert!(!manager.crashed[&member].restart_requested);
+        // The guard of `cleanup_ended`: a requested restart does not start
+        // an actor while the waiter is open.
+        manager.crashed.get_mut(&member).unwrap().restart_requested = true;
+
+        // No new task while the waiter is open.
+        assert!(matches!(
+            manager.retry(member.clone()),
+            Err(SupervisorError::UnknownMember(_))
+        ));
+        manager.start_actor(member.clone());
+        manager.stop_member(&member, true);
+        assert_eq!(manager.owners.len(), 2, "no new task");
+        assert!(!manager.actors.contains_key(&member));
+
+        cleanup.send(()).unwrap();
+        end_one(&mut manager).await;
+        assert!(
+            answer.try_recv().is_err(),
+            "the end of a session row still runs"
+        );
+        assert_eq!(
+            manager.owners.len(),
+            1,
+            "the end of the cleanup started nothing"
+        );
+        end.send(()).unwrap();
+        end_one(&mut manager).await;
+        assert!(answer.try_recv().unwrap().is_ok());
+        assert!(manager.crashed.is_empty());
+        assert!(manager.tasks.is_empty());
+    }
+
+    /// Section 8.3: an actor that ends after its `Shutdown` with a pending
+    /// start of the member gives no new actor and no end of a session row.
+    #[tokio::test]
+    async fn the_end_of_a_forgotten_actor_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _clock) = m4_manager(&dir).await;
+        let member = fake_actor(&mut manager, "m", Fake::Answers);
+        manager.stopping.insert(member.clone(), true);
+        let (reply, answer) = oneshot::channel();
+        manager.forget_room(RoomId::from("room"), vec![member.clone()], reply);
+        // A start that came during the stop of the actor.
+        manager.pending_starts.insert(member.clone());
+        until_answer(&mut manager, answer).await.unwrap();
+        assert!(
+            manager.owners.is_empty(),
+            "no end of a session row, no actor"
+        );
+        assert!(manager.pending_starts.is_empty());
+        assert!(manager.stopping.is_empty());
+    }
+
+    /// Section 8.3, through the loop of the manager: a second command gets
+    /// its answer while a `forget_room` waits, and the abort at
+    /// `Limits::shutdown` comes from the loop.
+    #[tokio::test]
+    async fn forget_room_through_the_handle_does_not_block_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, clock) = m4_manager(&dir).await;
+        let limit = manager.ctx.limits.shutdown;
+        let stuck = fake_actor(&mut manager, "stuck", Fake::Stuck);
+        let (handle, rx) = super::super::supervisor_channel();
+        let run = tokio::spawn(manager.run(rx));
+
+        let forget = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.forget_room(RoomId::from("room"), vec![stuck]).await })
+        };
+        // The second call: a room with no member answers at once.
+        handle
+            .forget_room(RoomId::from("other"), Vec::new())
+            .await
+            .unwrap();
+        assert!(!forget.is_finished());
+
+        clock.wait_for_sleep(|left| left == limit).await;
+        clock.advance(limit);
+        tokio::time::timeout(Duration::from_secs(10), forget)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(handle);
+        let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
     }
 
     /// Section 6.3: `release_key_route` returns after each actor answered.

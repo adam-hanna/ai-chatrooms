@@ -50,7 +50,7 @@ async function started() {
 }
 
 describe("the reads of the settings groups", () => {
-  test("the start does not read them; the settings page reads each one", async () => {
+  test("the start reads only the room defaults; the settings page reads each one", async () => {
     const { core, controller } = await started();
     const names = [
       "getProviderSettings",
@@ -58,13 +58,18 @@ describe("the reads of the settings groups", () => {
       "getNotificationSettings",
       "getDataInfo",
     ];
-    expect(core.log.filter((step) => names.includes(step))).toEqual([]);
+    // The wizard needs the room defaults (design-m4 9).
+    expect(core.log.filter((step) => names.includes(step))).toEqual(["getRoomDefaults"]);
     for (const read of SETTINGS_READS) {
-      expect(controller.getState()[read]).toBeNull();
+      expect(controller.getState()[read]).toEqual(
+        read === "roomDefaults" ? DEFAULT_ROOM_SETTINGS : null,
+      );
     }
     controller.openSettings();
     await flush();
-    expect(core.log.filter((step) => names.includes(step)).sort()).toEqual([...names].sort());
+    expect(core.log.filter((step) => names.includes(step)).sort()).toEqual(
+      [...names, "getRoomDefaults"].sort(),
+    );
     const state = controller.getState();
     expect(state.providerSettings).toEqual(PROVIDER_SETTINGS);
     expect(state.roomDefaults).toEqual(DEFAULT_ROOM_SETTINGS);
@@ -96,7 +101,7 @@ describe("the reads of the settings groups", () => {
 
   test("a resync reads them again only while the settings page shows", async () => {
     const { core, controller } = await started();
-    const count = () => core.log.filter((step) => step === "getRoomDefaults").length;
+    const count = () => core.log.filter((step) => step === "getDataInfo").length;
     void controller.resync();
     await flush();
     expect(count()).toBe(0);
@@ -108,12 +113,56 @@ describe("the reads of the settings groups", () => {
     expect(count()).toBe(2);
   });
 
+  test("each resync reads the room defaults, also with no settings page", async () => {
+    const { core, controller } = await started();
+    const count = () => core.log.filter((step) => step === "getRoomDefaults").length;
+    expect(count()).toBe(1);
+    void controller.resync();
+    await flush();
+    expect(count()).toBe(2);
+    controller.openSettings();
+    await flush();
+    expect(count()).toBe(3);
+    // On the settings page, one read of each part.
+    void controller.resync();
+    await flush();
+    expect(count()).toBe(4);
+  });
+
+  test("a failed read of the room defaults at the start goes to settingsErrors only", async () => {
+    const core = new FakeCore();
+    core.manual("getRoomDefaults");
+    const controller = createCoreController(core.api);
+    stops.push(controller.start());
+    core.listen();
+    await flush();
+    core.resolve("appInfo", INFO);
+    core.resolve("listProviders", [provider("a")]);
+    core.resolve("listRooms", [summary()]);
+    core.reject("getRoomDefaults", { kind: "database", message: "locked" });
+    await flush();
+    const state = controller.getState();
+    expect(state.roomDefaults).toBeNull();
+    expect(state.settingsErrors.roomDefaults).toEqual(new CoreError("database", "locked"));
+    for (const error of Object.values(state.readErrors)) {
+      expect(error).toBeNull();
+    }
+    // Reload reads it again.
+    const reload = controller.reload();
+    expect(core.calls("getRoomDefaults")).toHaveLength(1);
+    core.resolve("getRoomDefaults", DEFAULT_ROOM_SETTINGS);
+    await reload;
+    expect(controller.getState().roomDefaults).toEqual(DEFAULT_ROOM_SETTINGS);
+    expect(controller.getState().settingsErrors.roomDefaults).toBeNull();
+  });
+
   test("of two reads, the later one wins", async () => {
     const { core, controller } = await started();
     core.manual("getRoomDefaults");
     controller.openSettings();
     void controller.resync();
     await flush();
+    // The start read answered at once. The settings page and the resync wait.
     expect(core.calls("getRoomDefaults")).toHaveLength(2);
     const newer = { ...DEFAULT_ROOM_SETTINGS, depthCap: DEFAULT_ROOM_SETTINGS.depthCap + 1 };
     core.resolveAt("getRoomDefaults", 1, newer);
@@ -136,7 +185,8 @@ describe("the saves and the calls of M4", () => {
     expect(core.calls("setRoomDefaults")).toEqual([[rooms]]);
     core.resolve("setRoomDefaults", undefined);
     await saveRooms;
-    expect(reads("getRoomDefaults")).toBe(2);
+    // The start, the settings page and the save.
+    expect(reads("getRoomDefaults")).toBe(3);
 
     const notifications = { ...NOTIFICATION_SETTINGS, quiet: true };
     const saveNotifications = controller.saveNotificationSettings(notifications);
@@ -153,7 +203,8 @@ describe("the saves and the calls of M4", () => {
     const save = controller.saveRoomDefaults(DEFAULT_ROOM_SETTINGS);
     core.reject("setRoomDefaults", { kind: "invalid", message: "max hops out of range" });
     await expect(save).rejects.toEqual(new CoreError("invalid", "max hops out of range"));
-    expect(core.log.filter((step) => step === "getRoomDefaults")).toHaveLength(1);
+    // The start and the settings page.
+    expect(core.log.filter((step) => step === "getRoomDefaults")).toHaveLength(2);
   });
 
   test("the provider settings save replaces the statuses with its answer", async () => {

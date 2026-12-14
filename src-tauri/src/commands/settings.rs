@@ -91,7 +91,8 @@ pub async fn get_room_defaults(core: State<'_, CoreState>) -> Result<RoomSetting
     get_room_defaults_with(&*ready(&core, "get_room_defaults").await?).await
 }
 
-/// The body of [`get_room_defaults`].
+/// The body of [`get_room_defaults`]. A stored value out of the ranges of
+/// the room settings gives the default.
 ///
 /// # Errors
 ///
@@ -99,10 +100,19 @@ pub async fn get_room_defaults(core: State<'_, CoreState>) -> Result<RoomSetting
 pub async fn get_room_defaults_with(core: &Core) -> Result<RoomSettings, CommandError> {
     const COMMAND: &str = "get_room_defaults";
     tracing::debug!(command = COMMAND, "command");
-    core.store()
+    let stored = core
+        .store()
         .room_defaults()
         .await
-        .map_err(|error| store_error(COMMAND, error))
+        .map_err(|error| store_error(COMMAND, error))?;
+    // A stored value out of its range (an edit by hand) gives the default,
+    // as a value that does not parse (section 4.3), so that the wizard never
+    // gets a value that the hub refuses.
+    if let Err(error) = validate_settings(&stored) {
+        tracing::warn!(command = COMMAND, %error, "the stored room defaults are out of range; the defaults apply");
+        return Ok(RoomSettings::default());
+    }
+    Ok(stored)
 }
 
 /// M4: writes the defaults for new rooms.

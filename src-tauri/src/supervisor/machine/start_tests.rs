@@ -1009,3 +1009,41 @@ fn a_failed_interrupt_reaches_its_hook() {
         "{effects:?}"
     );
 }
+
+/// M4 (`docs/design-m4.md`, section 7.6), P3-3 of the review of PR #338:
+/// the `Debug` of the new inputs and effects holds no body, no name and no
+/// text of the driver.
+#[test]
+fn debug_of_the_m4_values_holds_no_text() {
+    let secret = "secret text";
+    let mut secret_batch = batch();
+    secret_batch.room_name = secret.to_owned();
+    secret_batch.recipient_name = secret.to_owned();
+    secret_batch.items[0].body = secret.to_owned();
+    secret_batch.items[0].from_name = secret.to_owned();
+    let values = [
+        format!("{:?}", Effect::Steer(input(1), secret_batch.clone())),
+        format!(
+            "{:?}",
+            Input::UrgentClaimed(input(1), Some(secret_batch.clone()))
+        ),
+        format!(
+            "{:?}",
+            Input::Steered(input(1), Err(DriverError::Protocol(secret.to_owned())))
+        ),
+        format!(
+            "{:?}",
+            Effect::SteerTranscript {
+                turn: crate::model::TurnId::from("t1"),
+                input: input(1),
+            }
+        ),
+        format!("{:?}", Effect::ClaimUrgent(input(1))),
+        format!("{:?}", Input::Urgent),
+        format!("{:?}", Input::ReleaseKeyRoute),
+        format!("{:?}", Effect::DropHandoffNote),
+    ];
+    for value in values {
+        assert!(!value.contains(secret), "{value}");
+    }
+}

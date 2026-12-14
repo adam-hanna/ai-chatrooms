@@ -1703,6 +1703,23 @@ fn the_m4_settings_commands_read_back_what_they_write() {
         harness.invoke("get_room_defaults", json!({})).unwrap(),
         written
     );
+    // A stored value out of its range (an edit by hand) reads as the
+    // default.
+    harness
+        .block_on(
+            harness
+                .core
+                .store()
+                .set_room_defaults(&ai_chatrooms::model::RoomSettings {
+                    depth_cap: 0,
+                    ..Default::default()
+                }),
+        )
+        .unwrap();
+    assert_eq!(
+        harness.invoke("get_room_defaults", json!({})).unwrap(),
+        defaults
+    );
 
     let mut notices = valid_args("set_notification_settings")["settings"].clone();
     notices["quiet"] = json!(true);

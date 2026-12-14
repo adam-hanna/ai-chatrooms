@@ -579,7 +579,10 @@ export function createCoreController(
     }
   }
 
-  /** Reads each M4 settings part (the settings page opens, a resync on that page). */
+  /**
+   * Reads each M4 settings part (the settings page opens, a resync on that
+   * page). The start and each other resync read only the room defaults.
+   */
   async function readSettings(): Promise<void> {
     await Promise.all(SETTINGS_READS.map((read) => readSettingsPart(read)));
   }
@@ -1165,6 +1168,10 @@ export function createCoreController(
     ];
     if (state.view === "settings") {
       all.push(readSettings());
+    } else {
+      // The wizard fills a new room with the room defaults, so they are read
+      // as the defaults for new agents are (docs/design-m4.md, section 9).
+      all.push(readSettingsPart("roomDefaults"));
     }
     if (state.activeRoomId !== null) {
       all.push(readPart("room"));
@@ -1251,6 +1258,10 @@ export function createCoreController(
         void readPart("rooms");
         void readPart("approvals");
         void readAgentDefaults();
+        // The wizard fills a new room with the room defaults (docs/design-m4.md,
+        // section 9). A failed read goes to `settingsErrors`, and only the
+        // settings page shows it.
+        void readSettingsPart("roomDefaults");
         // The members panel needs the template names (Save as template asks
         // before it replaces one), also before the wizard opens.
         void readTemplates();

@@ -51,12 +51,13 @@ const PROVIDER_FREE: &[&str] = &[
     "model",
     "worktree",
     "catalog",
+    "notify",
 ];
 
-/// M4: the provider-free directories that a later M4 issue makes: `notify`
-/// (issue 4.2) and `export` (issue 4.1). The check reads each one when it
-/// exists. When its issue merges, the directory moves to [`PROVIDER_FREE`].
-const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &["notify", "export"];
+/// M4: the provider-free directory that a later M4 issue makes: `export`
+/// (issue 4.1). The check reads it when it exists. When its issue merges,
+/// the directory moves to [`PROVIDER_FREE`].
+const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &["export"];
 
 /// The only file that writes the hub tables.
 const HUB_WRITER_FILE: &str = "store/hub.rs";

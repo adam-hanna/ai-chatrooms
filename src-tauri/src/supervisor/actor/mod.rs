@@ -814,6 +814,51 @@ struct Actor {
     release_replies: VecDeque<oneshot::Sender<()>>,
 }
 
+/// Answers a command that comes while no machine runs (the actor waits for
+/// Retry after a load error). Returns the commands that the loop handles
+/// itself: `Shutdown`, `Wake`, `Retry` and `Stop`.
+fn answer_with_no_machine(command: MemberCommand) -> Option<MemberCommand> {
+    match command {
+        // M3: no machine runs yet.
+        MemberCommand::Answer { reply, .. }
+        | MemberCommand::Context { reply, .. }
+        | MemberCommand::StopTurn { reply }
+        | MemberCommand::StartFresh { reply } => {
+            let _ = reply.send(Err(SupervisorError::NotRunning));
+            None
+        }
+        MemberCommand::RulesChanged | MemberCommand::Edited | MemberCommand::Urgent => None,
+        // M4 (`docs/design-m4.md`, section 6.3): no driver, no key route.
+        MemberCommand::ReleaseKeyRoute { reply, .. } => {
+            let _ = reply.send(());
+            None
+        }
+        command @ (MemberCommand::Shutdown { .. }
+        | MemberCommand::Wake
+        | MemberCommand::Retry
+        | MemberCommand::Stop { .. }) => Some(command),
+    }
+}
+
+/// The setup of the machine from the rows that the actor read
+/// (`docs/design-m3.md`, section 6.5; M4: `last_route` and `start_limit`,
+/// `docs/design-m4.md`, sections 6.3 and 7.6).
+fn machine_setup(
+    loaded: &Loaded,
+    capabilities: crate::drivers::Capabilities,
+    rules: Vec<crate::model::ApprovalRule>,
+    limits: &Limits,
+) -> MachineSetup {
+    MachineSetup {
+        facts: loaded.facts.clone(),
+        settings: loaded.member.agent_settings(),
+        capabilities,
+        rules,
+        last_route: loaded.member.status.route,
+        start_limit: limits.start,
+    }
+}
+
 /// Runs the actor of one member until `Shutdown`. The task holds `token` for
 /// its whole life, so that `Core::abort` waits for it.
 pub(crate) async fn run_actor(
@@ -846,33 +891,16 @@ pub(crate) async fn run_actor(
                     tracing::warn!(member = %member, %error, "cannot set the member status");
                 }
                 loop {
-                    match inbox.recv().await {
-                        None => return ActorExit::Stopped,
+                    let Some(command) = inbox.recv().await else {
+                        return ActorExit::Stopped;
+                    };
+                    match answer_with_no_machine(command) {
+                        None => {}
                         Some(MemberCommand::Shutdown { reply }) => {
                             let _ = reply.send(());
                             return ActorExit::Stopped;
                         }
-                        // M3: no machine runs yet.
-                        Some(
-                            MemberCommand::Answer { reply, .. }
-                            | MemberCommand::Context { reply, .. }
-                            | MemberCommand::StopTurn { reply }
-                            | MemberCommand::StartFresh { reply },
-                        ) => {
-                            let _ = reply.send(Err(SupervisorError::NotRunning));
-                        }
-                        Some(
-                            MemberCommand::RulesChanged
-                            | MemberCommand::Edited
-                            | MemberCommand::Urgent,
-                        ) => {}
-                        // M4 (section 6.3): no driver, no key route.
-                        Some(MemberCommand::ReleaseKeyRoute { reply, .. }) => {
-                            let _ = reply.send(());
-                        }
-                        Some(
-                            MemberCommand::Wake | MemberCommand::Retry | MemberCommand::Stop { .. },
-                        ) => {
+                        Some(_) => {
                             let inputs = signals.take();
                             // A stop wins over a Retry (review of PR #232):
                             // the actor has no driver and no input, so it
@@ -919,14 +947,8 @@ pub(crate) async fn run_actor(
         .as_ref()
         .and_then(|provider| ctx.providers.capabilities(provider))
         .unwrap_or_default();
-    let setup = MachineSetup {
-        facts: loaded.facts,
-        settings: loaded.member.agent_settings(),
-        capabilities,
-        rules: approval::rules(&ctx.store, &member).await,
-        // M4 (`docs/design-m4.md`, section 6.3).
-        last_route: loaded.member.status.route,
-    };
+    let rules = approval::rules(&ctx.store, &member).await;
+    let setup = machine_setup(&loaded, capabilities, rules, &ctx.limits);
     let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
     let actor = Actor {
         supervisor_store: ctx.store.supervisor(),
@@ -2997,6 +3019,104 @@ pub(crate) mod tests {
         // A repeat is a success.
         actor.perform(end("v1")).await;
         assert!(actor.ready.is_empty(), "no EffectFailed");
+    }
+
+    // ---- M4 (`docs/design-m4.md`, sections 6.3 and 7.6) ----
+
+    /// `Urgent` reaches the machine as `Input::Urgent`.
+    #[tokio::test]
+    async fn urgent_gives_the_input_urgent() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        actor.on_m3_command(MemberCommand::Urgent).await;
+        assert!(matches!(actor.ready.pop_front(), Some(Input::Urgent)));
+        assert!(actor.ready.is_empty());
+    }
+
+    /// `ReleaseKeyRoute` of another provider is answered at once and gives
+    /// no input. Of the provider of the member, it gives the input, and the
+    /// answer comes only after the step of that input.
+    #[tokio::test]
+    async fn release_key_route_is_answered_at_once_or_after_its_step() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let (reply, mut answer) = oneshot::channel();
+        actor
+            .on_m3_command(MemberCommand::ReleaseKeyRoute {
+                provider: ProviderId::from("other"),
+                reply,
+            })
+            .await;
+        assert!(answer.try_recv().is_ok(), "another provider: at once");
+        assert!(actor.ready.is_empty());
+
+        let (reply, mut answer) = oneshot::channel();
+        actor
+            .on_m3_command(MemberCommand::ReleaseKeyRoute {
+                provider: ProviderId::from("fake"),
+                reply,
+            })
+            .await;
+        assert!(answer.try_recv().is_err(), "no answer before the step");
+        let input = actor.ready.pop_front().unwrap();
+        assert!(matches!(input, Input::ReleaseKeyRoute));
+        actor.step(input).await;
+        assert!(answer.try_recv().is_ok(), "the answer after the step");
+    }
+
+    /// While no machine runs (the wait for Retry after a load error), the
+    /// actor answers `ReleaseKeyRoute`, ignores `Urgent`, and gives the
+    /// commands of the loop back.
+    #[test]
+    fn with_no_machine_release_is_answered_and_urgent_is_ignored() {
+        let (reply, mut answer) = oneshot::channel();
+        assert!(
+            answer_with_no_machine(MemberCommand::ReleaseKeyRoute {
+                provider: ProviderId::from("fake"),
+                reply,
+            })
+            .is_none()
+        );
+        assert!(answer.try_recv().is_ok());
+        assert!(answer_with_no_machine(MemberCommand::Urgent).is_none());
+        assert!(matches!(
+            answer_with_no_machine(MemberCommand::Retry),
+            Some(MemberCommand::Retry)
+        ));
+        let (reply, _answer) = oneshot::channel();
+        assert!(matches!(
+            answer_with_no_machine(MemberCommand::Shutdown { reply }),
+            Some(MemberCommand::Shutdown { .. })
+        ));
+    }
+
+    /// `MachineSetup.last_route` is the route of the stored member status,
+    /// and it becomes the route of the machine; `start_limit` is
+    /// `Limits::start`.
+    #[tokio::test]
+    async fn the_stored_route_and_the_start_limit_reach_the_machine() {
+        let (_dir, _hub, actor, _fake) = test_actor().await;
+        let mut member = actor.member.clone();
+        member.status.route = Some(crate::model::Route::ApiKey);
+        let loaded = Loaded {
+            member,
+            room: actor.room.clone(),
+            roster: Vec::new(),
+            session: None,
+            facts: StartFacts::default(),
+        };
+        let limits = Limits {
+            start: Duration::from_secs(77),
+            ..Limits::default()
+        };
+        let setup = machine_setup(
+            &loaded,
+            crate::drivers::Capabilities::default(),
+            Vec::new(),
+            &limits,
+        );
+        assert_eq!(setup.last_route, Some(crate::model::Route::ApiKey));
+        assert_eq!(setup.start_limit, Duration::from_secs(77));
+        let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
+        assert_eq!(machine.status().route, Some(crate::model::Route::ApiKey));
     }
 
     #[tokio::test]

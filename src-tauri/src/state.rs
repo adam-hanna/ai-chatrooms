@@ -41,6 +41,7 @@ use crate::instance::{
     self, Claim, FOCUS_FILE, FocusServer, InstanceError, InstanceLock, LOCK_FILE,
 };
 use crate::model::{MemberId, ProviderId};
+use crate::notify::{NoNotices, Notices};
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
@@ -100,6 +101,12 @@ pub struct Core {
     /// The focus server of the app (`instance::serve_focus`). `shutdown`
     /// closes it first, and `abort` stops its listener.
     focus: std::sync::Mutex<Option<FocusServer>>,
+    /// M4 (`docs/design-m4.md`, section 9): the data directory. `None` in
+    /// tests of the commands that do not give one.
+    data_dir: Option<PathBuf>,
+    /// M4 (section 10): the notices that a command sends itself. Issue 4.2
+    /// gives the real ones in `start`.
+    notices: Arc<dyn Notices>,
 }
 
 /// The work that `Core::abort` has not done yet.
@@ -178,6 +185,11 @@ pub struct CoreParts {
     /// The git runner of the worktrees (`docs/design-m2.md`, section 9).
     /// `None` in tests of the commands that do not give one.
     pub git: Option<Arc<Git>>,
+    /// M4 (`docs/design-m4.md`, section 9): the data directory. `None` in
+    /// tests of the commands that do not give one.
+    pub data_dir: Option<PathBuf>,
+    /// M4 (section 10): [`NoNotices`] until issue 4.2 gives the notifier.
+    pub notices: Arc<dyn Notices>,
     /// The tasks of the core: the hub task, the supervisor manager task, and
     /// each other task that the core starts. `Core::abort` aborts them. A task
     /// that starts tasks of its own keeps them in a `JoinSet` (the manager
@@ -214,8 +226,25 @@ impl CoreParts {
             bus: None,
             processes: None,
             git: None,
+            data_dir: None,
+            notices: Arc::new(NoNotices),
             tasks: Vec::new(),
         }
+    }
+
+    /// M4: adds the data directory (`docs/design-m4.md`, section 9).
+    #[must_use]
+    pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(data_dir.into());
+        self
+    }
+
+    /// M4: adds the notices (`docs/design-m4.md`, section 10). Issue 4.2
+    /// calls it in `start`.
+    #[must_use]
+    pub fn with_notices(mut self, notices: Arc<dyn Notices>) -> Self {
+        self.notices = notices;
+        self
     }
 
     /// Adds the bus server.
@@ -599,6 +628,7 @@ impl Core {
         .with_bus(Arc::clone(&bus))
         .with_processes(Arc::clone(&manager))
         .with_git(Arc::clone(&git))
+        .with_data_dir(data_dir)
         .with_task(hub_task);
         let deps = SupervisorDeps {
             store,
@@ -646,6 +676,8 @@ impl Core {
             shut_down: tokio::sync::Mutex::new(false),
             instance: std::sync::Mutex::new(None),
             focus: std::sync::Mutex::new(None),
+            data_dir: parts.data_dir,
+            notices: parts.notices,
         }
     }
 
@@ -916,6 +948,18 @@ impl Core {
     /// Returns the git runner of the worktrees, when the core has one.
     pub fn git(&self) -> Option<&Arc<Git>> {
         self.git.as_ref()
+    }
+
+    /// M4: the data directory (`docs/design-m4.md`, section 9). `None` in
+    /// tests of the commands that do not give one.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    /// M4: the notices that a command sends itself (`docs/design-m4.md`,
+    /// section 10).
+    pub fn notices(&self) -> &Arc<dyn Notices> {
+        &self.notices
     }
 
     /// Returns the process manager, when the core has one.

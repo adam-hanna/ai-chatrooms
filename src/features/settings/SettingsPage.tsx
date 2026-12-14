@@ -4,14 +4,16 @@
 // keeps each value. A change of a default does not change an agent or a room
 // that exists.
 
-import { type JSX, useEffect, useId, useRef } from "react";
+import { type JSX, type ReactNode, useEffect, useId, useRef } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import type { CoreError } from "../../core/errors";
 import { AgentDefaultsGroup } from "./AgentDefaultsGroup";
 import { DataGroup, type DataGroupProps } from "./DataGroup";
 import { NotificationsGroup, type NotificationsGroupProps } from "./NotificationsGroup";
 import { ProvidersGroup, type ProvidersGroupProps } from "./ProvidersGroup";
+import { ReadFailedGroup } from "./ReadFailedGroup";
 import { RoomDefaultsGroup, type RoomDefaultsGroupProps } from "./RoomDefaultsGroup";
 import "./settings.css";
 
@@ -29,6 +31,30 @@ export type SettingsPageProps = {
   roomDefaultsGroup?: RoomDefaultsGroupProps | null;
   notificationsGroup?: NotificationsGroupProps | null;
   dataGroup?: DataGroupProps | null;
+  /**
+   * The error of the last read of each M4 group, or `null`. A group whose
+   * read failed shows the error text in its place.
+   */
+  groupErrors?: GroupErrors;
+  /** Reads each failed group again (the Try again button of a failed read). */
+  onRetryRead?: () => Promise<void>;
+};
+
+/** The error of the last read of each M4 group, by the name of its prop. */
+export type GroupErrors = {
+  [Group in
+    | "providersGroup"
+    | "roomDefaultsGroup"
+    | "notificationsGroup"
+    | "dataGroup"]?: CoreError | null;
+};
+
+/** The heading of each M4 group in its failed read. */
+const GROUP_TITLES: { [Group in keyof GroupErrors]-?: string } = {
+  providersGroup: "Providers",
+  roomDefaultsGroup: "Defaults for new rooms",
+  notificationsGroup: "Notifications",
+  dataGroup: "Data",
 };
 
 const NO_PROVIDERS: ProviderStatus[] = [];
@@ -45,13 +71,38 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
     heading.current?.focus();
   }, []);
 
+  /** The failed read of a group, then the group when it has a value. */
+  function group(name: keyof GroupErrors, shown: ReactNode): ReactNode {
+    const error = props.groupErrors?.[name] ?? null;
+    const hasValue = props[name] != null;
+    return (
+      <>
+        {error !== null && (
+          <ReadFailedGroup
+            title={GROUP_TITLES[name]}
+            error={error}
+            stale={hasValue}
+            onRetry={props.onRetryRead}
+          />
+        )}
+        {hasValue && shown}
+      </>
+    );
+  }
+
   return (
     <section
       className="settings-page"
       aria-labelledby={`${id}-title`}
       onKeyDown={(event) => {
-        // As Close: also during a save. The save goes on in the core.
-        if (event.key === "Escape") {
+        // As in M3, Escape in a form of a group closes the page, as Close
+        // does: also during a save. The save goes on in the core. Escape on
+        // the heading or on the Close button does nothing.
+        if (
+          event.key === "Escape" &&
+          event.target instanceof Element &&
+          event.target.closest("form") !== null
+        ) {
           event.preventDefault();
           props.onClose();
         }
@@ -66,16 +117,25 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
         </button>
       </div>
       <div className="settings-groups">
-        {props.providersGroup != null && <ProvidersGroup {...props.providersGroup} />}
+        {group(
+          "providersGroup",
+          props.providersGroup != null && <ProvidersGroup {...props.providersGroup} />,
+        )}
         <AgentDefaultsGroup
           defaults={props.defaults}
           providers={props.providers ?? NO_PROVIDERS}
           loadModels={props.loadModels ?? noModels}
           onSave={props.onSave}
         />
-        {props.roomDefaultsGroup != null && <RoomDefaultsGroup {...props.roomDefaultsGroup} />}
-        {props.notificationsGroup != null && <NotificationsGroup {...props.notificationsGroup} />}
-        {props.dataGroup != null && <DataGroup {...props.dataGroup} />}
+        {group(
+          "roomDefaultsGroup",
+          props.roomDefaultsGroup != null && <RoomDefaultsGroup {...props.roomDefaultsGroup} />,
+        )}
+        {group(
+          "notificationsGroup",
+          props.notificationsGroup != null && <NotificationsGroup {...props.notificationsGroup} />,
+        )}
+        {group("dataGroup", props.dataGroup != null && <DataGroup {...props.dataGroup} />)}
       </div>
     </section>
   );

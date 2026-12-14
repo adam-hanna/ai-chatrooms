@@ -132,6 +132,13 @@ Common rules for each issue:
 - **Acceptance.** One machine test for each row of 13.1 and 13.2 and for each case of 6.3 (idle; running; a launch in flight with `SessionReady` on `ApiKey` and on `Subscription`; a claim in flight; a queued compaction or handoff at the end of the turn; the member state `held`; `error`; another provider; the route of the driver already `Subscription`). With FakeDriver and the `FakeProvider` knobs: a Start fresh with no open session and a stop of the core before its first turn gives no handoff note at the next start (#311); a `TurnStarted` during a compaction step is a turn of the CLI (#307); after `release_key_route` returned, no turn starts on the old driver, also with a claim in flight; the first `SessionReady` on `ApiKey` and a later one on `Subscription` give `RouteChanged`; a new member on `Subscription` and a restart of the actor give none. The termination property runs with `ReleaseKeyRoute`, and the property test of PR #305 no longer avoids the #307 input.
 - **Depends on.** 0.1a, 0.1b.
 - **Wave 1, size M, high risk. Live: no.**
+- **Notes from 0.1b (PR #338).**
+  - At `SessionReady` the launch call is still pending in the machine. The launch is complete only in `try_ready` (from `on_started`, `on_resumed` or `on_session_ready`, in each order). The glue calls `release_gate` there, before `PromptFirstTurn` and before `idle`. Do not rely on a gate in the `SessionReady` path.
+  - `release_gate` also runs at the first line of `advance`, before the checks of `Stopped` and of a pending call: the hook must check both. It runs in the `Claimed` arm for a non-empty batch of the open claim; the glue then sets `claim = None` and returns the batch with no attempt, but does not set `want_claim`.
+  - After `DropDriver` in `idle` the machine starts no driver by itself: a `Claimed` batch with no driver goes back. The hook must start the launch.
+  - `release_owed` is not in `SessionPart` yet: add it. Replace the test-only knob `SessionPart.test_gate` with the real flag, and keep the three tests `the_gate_runs_*` of `session.rs` (with the real input `ReleaseKeyRoute`).
+  - `MachineSetup.last_route` and `MachineSetup.start_limit` exist. The termination property and the model of PR #305 give `ReleaseKeyRoute` and answer `DropHandoffNote` with no store change: add the clear of the note to the model.
+  - Empty `STUBS_M4_320` when `drop_handoff_note` is built.
 
 ---
 
@@ -147,6 +154,13 @@ Common rules for each issue:
 - **Acceptance.** One test through the real hub for each refusal of 7.4; an urgent `@all`; the urgent claim takes only urgent deliveries and leaves the others `pending`; a paused room gives nothing; `finish_revs` writes nothing for the batch; one `FinishInputs` with a turn input and a steered input counts one turn; a delete of a running room is refused; after a delete no row of the room is left (a test counts each table); a second room is unchanged; each size limit at its limit and one over it.
 - **Depends on.** 0.1a, 0.1b.
 - **Wave 2, size M. Live: no.**
+- **Notes from 0.1b (PR #338).**
+  - `hub/routing.rs` sets `urgent: false` today. When it stores `urgent`, `post` calls `urgent` after `wake` with no other change. Acceptance: a test of an urgent post through the real hub (with routing) gives `wake`, then `urgent`, for each agent recipient and not for the human. Then remove the test-only `Hub.test_urgent` of `hub/actor.rs` and its test `post_of_an_urgent_message_gives_urgent_after_the_wakes` (ask the orchestrator: `hub/actor.rs` is wave 0 glue), or keep them if the orchestrator says so.
+  - `claim_urgent` returns `(Claim, Option<UiEvent>, After)`: give the `MemberChanged` event of the state before the claim for a batch, so that `answer_claim` can return a dropped claim. Put no entry in `input_revs` for the urgent input.
+  - `delete_room` of the hub must also clear the memory of the hub for the room (`last_turn_depths`, `slot_waiters`, `deadlines`, `input_revs`).
+  - `tests/architecture.rs` permits a `DELETE` of `turns`, `turn_events`, `sessions` and `approvals` only inside the function with the name `delete_room` in `store/hub.rs`. A helper function with another name fails the check.
+  - Empty `STUBS_M4_321` when both stubs are built.
+
 
 ### 2.2 Claude driver: steer, the route check, the fallback models
 
@@ -158,6 +172,8 @@ Common rules for each issue:
 - **Acceptance.** Replay tests from the 0.2 recordings and the M0 fixtures: a steer at a tool boundary (one `TurnCompleted` with both inputs); a held steer (a second turn); two steers; an interrupt with a held steer (`InputsCancelled`, then the stopped `TurnCompleted`); the replay of `turn-control/steer-l1` (2.1.341): `InputsCancelled` for the waiting steer only, and the two started steers in the `inputs` of the stopped `TurnCompleted`, although each gets `cancelled`; a steer with no running turn and in a turn of the CLI (`NotSteerable`, nothing written); a steer during `/compact` (`NotSteerable`). The route: each `account` row of `docs/drivers.md` signal 1 against each expected route (accepted only as 6.4 says: on `ApiKey` only `ANTHROPIC_API_KEY`; `apiKeyHelper`, `tokenSource: "none"`, a token source alone and `bedrock` refused); signal 2 of a turn on each route. A broken model list in the `initialize` reply gives the fallback list with `from_fallback: true`. No log of a steered text above debug.
 - **Depends on.** 0.1a, 0.1b, 0.2.
 - **Wave 2, size M, high risk. Live: no.**
+- **Notes from 0.1b (PR #338).** No change for the driver. `InputsCancelled` reaches `steer::on_input`, which only logs until 3.1.
+
 
 ### 2.3 Codex driver: steer and the route check
 
@@ -169,6 +185,8 @@ Common rules for each issue:
 - **Acceptance.** Fixture tests: a steer taken in the turn; two steers; a steer then an interrupt (the item before `turn/completed`: in the `inputs` of the stopped turn; no item: `InputsCancelled`; the replay of `codex-0.177.4/turn-control`); each error of `turn/steer`; a deny reason and a steered input in one turn (the match keeps them apart); a steer on a late turn (design 5.5) is refused. A test reads each request: `turn/steer` always has `expectedTurnId`; never a second `turn/start` while a turn runs. The route: `chatgpt` and `apiKey` against each expected route.
 - **Depends on.** 0.1a, 0.1b, 0.2.
 - **Wave 2, size M, high risk. Live: no.**
+- **Notes from 0.1b (PR #338).** No change for the driver. `InputsCancelled` reaches `steer::on_input`, which only logs until 3.1.
+
 
 ---
 
@@ -179,11 +197,18 @@ Common rules for each issue:
 - **Goal.** The rows of design-m4 7.6, the transcript row of 7.7, and the steer text of 7.5.
 - **Read first.** design-m4 7 (all), 6.3 (the release and a held steer, 7.8); design 4.2 (the machine, the termination property, the redaction rule); design-m3 6.3, 10.2 (Stop turn); the PR descriptions of 2.2 and 2.3; `docs/drivers.md`, "M4 live checks (#315)".
 - **Contract.** `SteerPart` and each row of 7.6 (rows 1 to 22 with 15a, the order rule, the held-steer rule, the time limit of `steer_held`, `want` cleared by `after_step`); `steer::{on_input, on_turn_completed, on_turn_started, after_step}`; `actor::steer::{claim, steer, transcript}`; `render_steer_input` and `templates/steer_input.txt`; the one `FinishInputs` for a turn and its steered inputs; the FakeDriver steer steps of design-m4 15.
-- **Owns.** `supervisor/machine/steer.rs`, `supervisor/actor/steer.rs`, `supervisor/turn_input.rs`, `templates/steer_input.txt`, `drivers/fake.rs` and `drivers/fake/tests.rs` (the steer steps), `tests/supervisor_steer.rs`, `tests/m1_scenario.rs` (its stub list line only).
+- **Owns.** `supervisor/machine/steer.rs`, `supervisor/actor/steer.rs`, the M4 answers in the test module of `supervisor/machine/mod.rs` (the arms of `ClaimUrgent` and `Steer` in `run_choices` and in the model of PR #305, and `m4_input`), `supervisor/turn_input.rs`, `templates/steer_input.txt`, `drivers/fake.rs` and `drivers/fake/tests.rs` (the steer steps), `tests/supervisor_steer.rs`, `tests/m1_scenario.rs` (its stub list line only).
 - **Do not touch.** The wave 0 glue files, the files of 1.3.
 - **Acceptance.** One machine test for each row of 7.6, and one for the order rule (a `TurnCompleted` in the event channel during a steer call). With FakeDriver: a steer into a running turn (both inputs `done`, one turn counted); a held steer (a second turn, `BeginTurn` with the steered text); a held steer while the room was paused during the turn (one more turn, then the hold); Stop turn with a held steer (`InputsCancelled`, `pending`, the next turn takes it); Stop turn with a steer that started (`done` with the inputs of the stopped turn: the Codex case of 7.6); a held steer with `release_owed` (no held turn, the input `pending`, `DropDriver`); a held steer that the CLI never starts (rows 21 and 22); an `Urgent` with `release_owed` (no steer); the removal of the member with a held steer (`failed`, no attempt); a steer refused at the end of a turn (`pending`, no attempt); an `Urgent` during a step, in `needs_approval` (the steer follows the answer), in a turn of the CLI (the next turn takes it), in a paused room (no claim); an exit with a steered input (the exit rules). The termination property runs with the new inputs. The reference parser reads the steer text.
 - **Depends on.** 2.1; 2.2 and 2.3 for the driver facts; 1.3 (the hooks of `session.rs` and the #307 rows next to the steer rows).
 - **Wave 3, size L, high risk. Live: no.**
+- **Notes from 0.1b (PR #338).**
+  - `SteerPart.start_limit` is `Limits::start` (from `MachineSetup.start_limit`). The machine has no clock: `steer_held` is a `bool`, and the limit is `WakeAt { at: None, after: start_limit }`. `WakeAt` is the one wake timer of the actor: a new one replaces the timer of a hold.
+  - `steer::on_turn_completed` runs only for a turn that the machine started and that `end_cli_turn` or `end_tentative_turn` did not end. Its `finish` is used only for a delivery turn (not a first turn, not a handoff turn). In the path "the `TurnCompleted` does not list its input", the glue finishes the steered inputs of `finish` as `done` with no turn ID, apart from the counted retry of the turn input.
+  - `after_step` also runs in the step in which the gate of 1.3 dropped the driver.
+  - `actor::steer::claim` answers `UrgentClaimed(None)` and `steer` answers `Steered(Err(Unsupported))` today.
+  - The termination property and the model of PR #305 in the test module of `machine/mod.rs` give `Urgent` and `InputsCancelled` and answer `ClaimUrgent` with no batch and `Steer` with `NotSteerable`. Add urgent batches, accepted steers, held steers and the timer of `steer_held` there (the M4 answers in "Owns").
+  - `STUBS_M4_324` stays empty.
 
 ### 3.2 Provider detection and the API-key route
 
@@ -196,6 +221,12 @@ Common rules for each issue:
 - **Acceptance.** Stand-in CLIs (shell scripts that print the status JSON of each case) for each branch of 6.3: subscription; login needed with the opt-in off (the error names the setting); the opt-in on with a key in the probe result (route `ApiKey`, the keyed environment holds only `ANTHROPIC_API_KEY` of that provider, the other provider's environment holds none); the opt-in on with no key (`NoCredential`); `OtherCredential` (a helper, a token) refused also with the opt-in on; a key from a Claude settings file (the stripped check gives `ApiKey`) refused also with the opt-in on and with no key variable; a stored Codex key with the opt-in on and off. `Debug` of each environment holds no name and no value. The opt-in off calls the release and returns after it (a test with the supervisor of 0.1b and 1.3). A configured path that is not executable is refused. A test that no command accepts a path argument. **Merge condition: the owner ran L5**, and its result is in `docs/drivers.md`; if the signals differ from 6.3, the PR changes 6.3 and the driver checks first (with the orchestrator).
 - **Depends on.** 1.1 (the names and texts), 1.3 (the release), 2.2 and 2.3 (the route checks of the drivers). Merge after 1.1: both edit `cli_env/service.rs` in different functions.
 - **Wave 3, size M, high risk (money). Live: L5 by the owner (2 turns on the owner's key).**
+- **Notes from 0.1b (PR #338).**
+  - `release_key_route` answers `SupervisorError::Timeout(n)`, the error kind `unavailable`: the command writes its own text (6.3).
+  - An actor that starts after the call gets no command. So write the setting before the call, and make `ready()` read it at each start.
+  - `get_provider_settings` is built; a stored value that does not parse reads as "off".
+  - A command that opens a panel can take an `AppHandle`. The tests of `ipc.rs` call each command only with a failed startup (`valid_args`).
+  - Empty `STUBS_M4_325` when the three stubs are built.
 
 ### 3.3 Release build, workflow and README install; owner step F1
 
@@ -222,17 +253,20 @@ Common rules for each issue:
 - **Acceptance.** Tests: each part of 8.1 in both formats, also the transcripts with each turn event kind; the output has no `tokenHash`, no session ID, no vendor session ID, no approval `input_json` (a test puts a marker text in each and searches the output); the fence rule with a body and a tool input that hold three and four backticks; the quoting of names; an empty room; a removed member; more turns than one page; the atomic write (a failed write leaves no partial file); the file mode 0600. `export_room` with a cancelled panel returns `null` (a stand-in panel). `delete_room` of a closed room removes the scratch folders and calls `forget_room` before the hub. No command takes a path.
 - **Depends on.** 2.1.
 - **Wave 4, size M. Live: no.**
+- **Notes from 0.1b (PR #338).** `Core::data_dir()` gives the data directory (`None` in tests of the commands that build a core with no data directory); the scratch folder of a member is `data_dir/SCRATCH_DIR/<member id>`. `forget_room` aborts a stuck actor at `Limits::shutdown`; its deliveries can stay `in_turn` until the next start of the app (8.3). Empty `STUBS_M4_327` when the stubs are built.
+
 
 ### 4.2 Notifications
 
 - **Goal.** Design-m4 section 10.
 - **Read first.** design-m4 10, 6.3 (`RouteChanged`), 18 (decision 6); PRD 7.5, 11.8; `events.rs`.
 - **Contract.** `notify::Notifier` (an `EventSink` that passes each event on), `rules::decide` with its state, the name read from the `Store` in a task of the notifier, `desktop.rs` with the Rust side of the notification plugin and the focus check of the main window; the commands of the notify area; the five toggles.
-- **Owns.** `notify/**`, `commands/notify.rs`, `tests/notify.rs`, `state.rs` (the wrap of the event sink only: `state::start` makes `TauriSink::new(app.clone())` and opens the `Store`).
+- **Owns.** `notify/**`, `commands/notify.rs`, `tests/notify.rs`, `state.rs` (the wrap of the event sink and the `with_notices` call only: `state::start` makes `TauriSink::new(app.clone())` and opens the `Store`).
 - **Do not touch.** `events.rs`, `hub/**`, `supervisor/**`.
 - **Acceptance.** Tests of `rules::decide` for each trigger and each toggle (also `RouteChanged` to `ApiKey`); no notice while focused (except the test notice); the merge in 10 s; the names come from the store, and a deleted room gives no notice; the text of each notice holds no body, path or input (a test posts a body with a marker text and searches each notice); `emit` never waits for the store. The desktop call is behind a trait, and the tests use a recording stand-in.
 - **Depends on.** 0.1a, 0.1b; 1.3 (`RouteChanged` events).
 - **Wave 4, size M. Live: no (L3 looks at a real notice).**
+- **Notes from 0.1b (PR #338).** `notify/mod.rs` exists with the trait `Notices` (`send_test`), `NoNotices` and `NotifyError`. `send_test_notification` calls `Core::notices()`. Build the notifier, and give it to the core with `CoreParts::with_notices` in `state::start` (one more line of `state.rs` next to the wrap of the event sink). `notify` is in `PROVIDER_FREE` of `tests/architecture.rs`. Empty `STUBS_M4_328` when the command is built.
 
 ### 4.3 UI: Urgent toggle, transcript row, catalog texts, role default fill, room actions, #293 UI items
 
@@ -244,6 +278,8 @@ Common rules for each issue:
 - **Acceptance.** Tests: the toggle in each state; the post carries `urgent`; the drawer row; the preset help of each provider from a fake status; the adopt note on the Existing session tab; the fallback note; the role default fills provider, model and effort, and a model that the list lacks falls back with the note; the export warning shows before the panel; Delete hidden for a running room and the confirmation text; the `RouteChanged` line; the tray path with a bidi character shows isolated; the prompt with leading spaces is kept. The provider name test passes with an empty allow list.
 - **Depends on.** 3.1, 1.1.
 - **Wave 4, size M. Live: no.**
+- **Notes from 0.1b (PR #338).** `src/features/roomSettings/RoomActions.tsx` is a stub that renders nothing. `RoomView` mounts it for each room state (also `closed`) with `room`, `members` (also removed ones), `onExport` and `onDelete`, wired to the controller (`RoomActionsProps`, design 14.3). `Composer` gets `roomRunning` (an optional prop now; make it required when you use it).
+
 
 ---
 
@@ -259,6 +295,7 @@ Common rules for each issue:
 - **Acceptance.** Tests for each group: each field, save, the error text of each refused value, a provider in each status (not found, untested version, login needed, other credential, API key route, probe failed), the toggle sends the setting and shows the new statuses, the role default editor, the room defaults reach a new room in the wizard, the export warning and receipt. The provider name test passes.
 - **Depends on.** 3.2, 4.1, 4.2.
 - **Wave 5, size L. Live: no.**
+- **Notes from 0.1b (PR #338).** The controller reads the room defaults at the start of the app and at each resync. `App.tsx` passes `roomDefaults` (`RoomSettings | null`) to the wizard as an optional prop. A failed read of a settings part shows `ReadFailedGroup` with a Try again button on the settings page.
 
 ### 5.2 M4 scenario test and property test
 
