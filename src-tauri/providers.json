@@ -6,7 +6,13 @@
       "executableName": "claude",
       "loginCommand": "claude auth login",
       "testedVersions": ["2.1.335", "2.1.341"],
-      "fallbackModels": [],
+      "fallbackModels": [
+        { "id": "default", "displayName": "Default (recommended)", "isDefault": true, "effortLevels": ["low", "medium", "high", "max"] },
+        { "id": "opus", "displayName": "Opus", "isDefault": false, "effortLevels": ["low", "medium", "high", "max"] },
+        { "id": "fable", "displayName": "Fable", "isDefault": false, "effortLevels": ["low", "medium", "high", "max"] },
+        { "id": "sonnet", "displayName": "Sonnet", "isDefault": false, "effortLevels": ["low", "medium", "high", "max"] },
+        { "id": "haiku", "displayName": "Haiku", "isDefault": false, "effortLevels": ["low", "medium", "high", "max"] }
+      ],
       "texts": {
         "presetHelp": {
           "ask": "Claude Code asks before each edit and each command.",
