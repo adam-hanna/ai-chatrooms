@@ -195,8 +195,10 @@ pub fn depth(sender: &Member, depths_of_input_messages: &[u32]) -> u32 {
 
 impl CheckedDraft {
     /// The message row to append, from this draft, its routing and its
-    /// depth. M1 has no urgent message and leaves `sent_in_turn` empty
-    /// (`docs/design.md`, section 4.1, step 3).
+    /// depth. It leaves `sent_in_turn` empty (`docs/design.md`, section 4.1,
+    /// step 3). M4: it keeps `urgent` of the draft (`docs/design-m4.md`,
+    /// section 7.4). An urgent message is routed as each message: rule 3,
+    /// because it always names a recipient.
     pub fn into_new_message(self, routing: &Routing, depth: u32) -> NewMessage {
         NewMessage {
             room_id: self.room().clone(),
@@ -205,7 +207,7 @@ impl CheckedDraft {
             kind: self.kind(),
             reply_to: self.reply_to(),
             depth,
-            urgent: false,
+            urgent: self.urgent(),
             routing_state: routing.routing_state,
             sent_in_turn: None,
             body: self.into_body(),
@@ -749,6 +751,47 @@ mod tests {
                 sent_in_turn: None,
             }
         );
+    }
+
+    // ----- M4: urgent messages (`docs/design-m4.md`, section 7.4) -----
+
+    fn urgent(to: &[&str]) -> MessageDraft {
+        MessageDraft {
+            urgent: true,
+            ..draft(to, "stop and read this")
+        }
+    }
+
+    #[test]
+    fn an_urgent_message_is_routed_by_rule_3_and_stored_urgent() {
+        let (checked, routing) = send_moderated("human", &urgent(&["impl"])).unwrap();
+        assert_eq!(
+            routing,
+            Routing {
+                recipients: ids(&["impl"]),
+                routing_state: RoutingState::Addressed,
+            }
+        );
+        let message = checked.into_new_message(&routing, 0);
+        assert!(message.urgent);
+        assert_eq!(message.to, ids(&["impl"]));
+    }
+
+    #[test]
+    fn an_urgent_message_to_all_reaches_each_agent_and_not_the_human() {
+        let (checked, routing) = send_moderated("human", &urgent(&[ALL_MEMBERS])).unwrap();
+        assert_eq!(routing.routing_state, RoutingState::Addressed);
+        assert_eq!(
+            routing.recipients,
+            ids(&["lead", "impl", "reviewer", "tester"])
+        );
+        assert!(checked.into_new_message(&routing, 0).urgent);
+    }
+
+    #[test]
+    fn a_normal_message_is_not_stored_urgent() {
+        let (checked, routing) = send("human", &draft(&["impl"], "b")).unwrap();
+        assert!(!checked.into_new_message(&routing, 0).urgent);
     }
 
     // ----- properties -----

@@ -31,6 +31,22 @@ const MAX_ECHOED_NAME_CHARS: usize = 48;
 /// The longest repository path that an error text repeats, in characters.
 const MAX_ECHOED_PATH_CHARS: usize = 200;
 
+/// The longest role of an agent, in characters (`docs/design-m4.md`,
+/// section 13.3). The role goes into the roster line of each agent.
+pub const MAX_ROLE_CHARS: usize = 200;
+
+/// The largest prompt of an agent, in bytes: the body limit (section 13.3).
+/// The prompt goes into the protocol card and into the `[you]` block.
+pub const MAX_PROMPT_BYTES: usize = MAX_BODY_BYTES;
+
+/// The largest brief of a room, in bytes: the body limit (section 13.3).
+/// The brief goes into the protocol card and into turn inputs.
+pub const MAX_BRIEF_BYTES: usize = MAX_BODY_BYTES;
+
+/// The largest "what to keep" text of a compaction, in bytes (section
+/// 13.3).
+pub const MAX_KEEP_BYTES: usize = 4 * 1024;
+
 /// A draft that passed each check of [`validate_draft`]. Only that function
 /// makes one.
 ///
@@ -45,6 +61,7 @@ pub struct CheckedDraft {
     body: String,
     reply_to: Option<Seq>,
     to: Vec<Addressee>,
+    urgent: bool,
 }
 
 /// One resolved member of the `to` of a [`CheckedDraft`].
@@ -103,6 +120,13 @@ impl CheckedDraft {
             .any(|member| member.kind == MemberKind::Human)
     }
 
+    /// True for an urgent message of the human (`docs/design-m4.md`,
+    /// section 7.4). [`validate_draft`] refused each urgent draft that
+    /// breaks a rule of that section.
+    pub fn urgent(&self) -> bool {
+        self.urgent
+    }
+
     pub(super) fn addressees(&self) -> &[Addressee] {
         &self.to
     }
@@ -126,9 +150,13 @@ impl CheckedDraft {
 ///   folds the case, ignores each hidden character, and takes each row of
 ///   blank characters as one space. It does not normalise (`docs/design.md`,
 ///   section 5.3). The error names the room that exists.
+/// - The brief has at most [`MAX_BRIEF_BYTES`] bytes (`docs/design-m4.md`,
+///   section 13.3).
 /// - The room has at least one agent.
 /// - Each agent name matches `[a-z0-9-]{1,24}`, is unique in the room, and is
-///   not `all` or `human`. Each agent has a provider.
+///   not `all` or `human`. The role of each agent has at most
+///   [`MAX_ROLE_CHARS`] characters, and its prompt at most
+///   [`MAX_PROMPT_BYTES`] bytes. Each agent has a provider.
 /// - The room has at most [`MAX_AGENTS`] agents, and at most one of them is
 ///   the moderator (`docs/design-m2.md`, section 10).
 /// - The settings are in their ranges ([`validate_settings`]).
@@ -145,12 +173,14 @@ impl CheckedDraft {
 /// gives the error.
 pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Result<(), HubError> {
     check_room_name(&spec.name, existing_room_names)?;
+    check_brief(&spec.brief).map_err(invalid_room)?;
     if spec.agents.is_empty() {
         return Err(invalid_room("add at least one agent"));
     }
     let mut names = HashSet::with_capacity(spec.agents.len());
     for agent in &spec.agents {
         check_agent_name(&agent.name)?;
+        check_agent_texts(Some(&agent.name), &agent.role, &agent.prompt).map_err(invalid_room)?;
         if !names.insert(agent.name.as_str()) {
             return Err(invalid_room(format!(
                 "two agents have the name \"{}\"; give each agent a different name",
@@ -247,8 +277,8 @@ pub fn validate_settings(settings: &RoomSettings) -> Result<(), HubError> {
 ///
 /// The rules, in this order:
 ///
-/// - The agent name follows the rules of [`validate_new_room`], and the
-///   agent has a provider.
+/// - The agent name, the role and the prompt follow the rules of
+///   [`validate_new_room`], and the agent has a provider.
 /// - No member of the room has the name, also no removed member
 ///   (`docs/design-m2.md`, section 15, decision 11).
 /// - The room has fewer than [`MAX_AGENTS`] active agents.
@@ -279,6 +309,7 @@ pub fn validate_new_member(
 ) -> Result<(), HubError> {
     let agent = &member.agent;
     check_agent_name(&agent.name)?;
+    check_agent_texts(Some(&agent.name), &agent.role, &agent.prompt).map_err(invalid_room)?;
     if agent.provider.as_str().trim().is_empty() {
         return Err(invalid_room(format!(
             "the agent \"{}\" has no provider; select a provider",
@@ -383,8 +414,9 @@ fn check_adoption(adopt: &AdoptSession, worktree: bool) -> Result<(), HubError> 
 /// Checks the settings of an Edit (`docs/design-m3.md`, section 10.1): the
 /// rules of the agent form. The threshold is in
 /// [`COMPACT_THRESHOLD_RANGE`], and a model is `None` (the default of the
-/// CLI) or a name with a visible character. The role and the prompt have
-/// no rule, as in the agent form of a new agent.
+/// CLI) or a name with a visible character. The size limits of the role
+/// and the prompt are [`check_edited_texts`]: they apply only to a text
+/// that the Edit changes.
 ///
 /// # Errors
 ///
@@ -448,7 +480,8 @@ pub fn compact_target<'a>(target: &str, roster: &'a [Member]) -> Result<&'a Memb
 /// than visible characters (`docs/design.md`, section 5.3); each name
 /// of `to` is a member or `all`, and only the human and an active moderator
 /// send to `all` (`docs/design-m2.md`, section 5.3); `reply_to`
-/// is a `seq` of the room.
+/// is a `seq` of the room; an urgent draft follows the rules of
+/// [`check_urgent`] (`docs/design-m4.md`, section 7.4).
 ///
 /// Each name of `to` loses one leading `@`. The match is exact: a name in
 /// another case or with a look-alike character is unknown. The sender's own
@@ -467,6 +500,8 @@ pub fn compact_target<'a>(target: &str, roster: &'a [Member]) -> Result<&'a Memb
 ///   `to`. The second lists the names of the members.
 /// - [`HubError::UnknownReplyTo`]: `reply_to` is less than 1 or greater than
 ///   the last `seq` of the room.
+/// - [`HubError::InvalidArguments`]: an urgent draft that [`check_urgent`]
+///   refuses.
 pub fn validate_draft(
     draft: &MessageDraft,
     room: &Room,
@@ -493,6 +528,9 @@ pub fn validate_draft(
             return Err(HubError::UnknownReplyTo(reply_to));
         }
     }
+    if draft.urgent {
+        check_urgent(sender, room, kind, &to)?;
+    }
     Ok(CheckedDraft {
         room: room.id.clone(),
         from: sender.id.clone(),
@@ -501,7 +539,111 @@ pub fn validate_draft(
         body: draft.body.clone(),
         reply_to: draft.reply_to,
         to,
+        urgent: draft.urgent,
     })
+}
+
+/// The rules of an urgent draft (`docs/design-m4.md`, sections 7.1 and
+/// 7.4), in this order: the sender is the human (the bus tool `send`
+/// never sends an urgent draft); the room is `running`; the kind is not
+/// `fyi`; `to` names at least one member other than the sender. Each
+/// refusal is [`HubError::InvalidArguments`] with a text for the composer.
+fn check_urgent(
+    sender: &Member,
+    room: &Room,
+    kind: MessageKind,
+    to: &[Addressee],
+) -> Result<(), HubError> {
+    let refuse = |text: &str| Err(HubError::InvalidArguments(text.to_owned()));
+    if sender.kind != MemberKind::Human {
+        return refuse("only the human can send an urgent message");
+    }
+    if room.state != RoomState::Running {
+        return refuse("an urgent message needs a running room; resume the room first");
+    }
+    if kind == MessageKind::Fyi {
+        return refuse("an fyi message cannot be urgent; select another kind");
+    }
+    if to.is_empty() {
+        return refuse("an urgent message needs a recipient");
+    }
+    Ok(())
+}
+
+/// The size limits of the role and the prompt of an agent
+/// (`docs/design-m4.md`, section 13.3). The error text names the field,
+/// the agent when `name` is given, and the limit.
+fn check_agent_texts(name: Option<&str>, role: &str, prompt: &str) -> Result<(), String> {
+    let of = name.map_or_else(String::new, |name| format!(" of \"{}\"", echo(name)));
+    let chars = role.chars().count();
+    if chars > MAX_ROLE_CHARS {
+        return Err(format!(
+            "the role{of} has {chars} characters; the limit is {MAX_ROLE_CHARS}"
+        ));
+    }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(format!(
+            "the prompt{of} has {} bytes; the limit is {MAX_PROMPT_BYTES} bytes",
+            prompt.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The size limits of an Edit (`docs/design-m4.md`, section 13.3): the role
+/// ([`MAX_ROLE_CHARS`]) and the prompt ([`MAX_PROMPT_BYTES`]), each only
+/// when the Edit changes it. A text from before M4 over a limit thus does
+/// not block a change of another setting.
+///
+/// # Errors
+///
+/// [`HubError::InvalidSettings`] with a text that names the field and the
+/// limit.
+pub fn check_edited_texts(old: &AgentSettings, new: &AgentSettings) -> Result<(), HubError> {
+    let role = if new.role == old.role {
+        ""
+    } else {
+        new.role.as_str()
+    };
+    let prompt = if new.prompt == old.prompt {
+        ""
+    } else {
+        new.prompt.as_str()
+    };
+    check_agent_texts(None, role, prompt).map_err(HubError::InvalidSettings)
+}
+
+/// The size limit of the brief of a room (`docs/design-m4.md`, section
+/// 13.3). `create_room` and `update_room` check it.
+///
+/// # Errors
+///
+/// A text that names the field and the limit.
+pub fn check_brief(brief: &str) -> Result<(), String> {
+    if brief.len() > MAX_BRIEF_BYTES {
+        return Err(format!(
+            "the brief has {} bytes; the limit is {MAX_BRIEF_BYTES} bytes",
+            brief.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The size limit of the "what to keep" text of a compaction
+/// (`docs/design-m4.md`, section 13.3). The command `compact_member`
+/// checks it before the supervisor gets the request.
+///
+/// # Errors
+///
+/// A text that names the field and the limit.
+pub fn check_keep_text(keep: &str) -> Result<(), String> {
+    if keep.len() > MAX_KEEP_BYTES {
+        return Err(format!(
+            "the keep text has {} bytes; the limit is {MAX_KEEP_BYTES} bytes",
+            keep.len()
+        ));
+    }
+    Ok(())
 }
 
 fn invalid_room(text: impl Into<String>) -> HubError {
@@ -3401,5 +3543,318 @@ mod m3_tests {
         let long = "x".repeat(200);
         let text = compact_target(&long, &roster).unwrap_err().to_string();
         assert!(text.len() < 120, "{text}");
+    }
+}
+
+#[cfg(test)]
+mod m4_tests {
+    //! The M4 checks: the urgent draft (`docs/design-m4.md`, section 7.4)
+    //! and the size limits of section 13.3.
+
+    use super::fixtures::*;
+    use super::*;
+    use crate::model::{
+        CatchUp, ContextPolicy, NewAgent, PermissionPreset, ProviderId, RoomSettings,
+    };
+
+    fn urgent(to: &[&str], kind: Option<MessageKind>) -> MessageDraft {
+        MessageDraft {
+            kind,
+            urgent: true,
+            ..draft(to, "read this now")
+        }
+    }
+
+    fn check_in(room: &Room, draft: &MessageDraft, sender: &str) -> Result<CheckedDraft, HubError> {
+        let roster = roster();
+        validate_draft(draft, room, &named(&roster, sender), &roster)
+    }
+
+    fn refusal(room: &Room, draft: &MessageDraft, sender: &str) -> String {
+        match check_in(room, draft, sender).unwrap_err() {
+            HubError::InvalidArguments(text) => text,
+            other => panic!("not InvalidArguments: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_urgent_draft_of_the_human_passes_in_a_running_room() {
+        for kind in [
+            None,
+            Some(MessageKind::Message),
+            Some(MessageKind::Task),
+            Some(MessageKind::Question),
+        ] {
+            let checked = check_in(&room(3), &urgent(&["impl"], kind), "human").unwrap();
+            assert!(checked.urgent(), "{kind:?}");
+            assert_eq!(checked.to(), [id("impl")]);
+        }
+        let checked = check_in(&room(3), &urgent(&[ALL_MEMBERS], None), "human").unwrap();
+        assert!(checked.urgent());
+        assert_eq!(checked.to(), [id("impl"), id("reviewer"), id("tester")]);
+        // A normal draft is not urgent.
+        assert!(
+            !check_in(&room(3), &draft(&["impl"], "b"), "human")
+                .unwrap()
+                .urgent()
+        );
+    }
+
+    #[test]
+    fn an_urgent_draft_with_no_recipient_is_refused() {
+        assert_eq!(
+            refusal(&room(3), &urgent(&[], None), "human"),
+            "an urgent message needs a recipient"
+        );
+        // The own name of the sender is ignored, so `to` is empty.
+        assert_eq!(
+            refusal(&room(3), &urgent(&["human"], None), "human"),
+            "an urgent message needs a recipient"
+        );
+    }
+
+    #[test]
+    fn an_urgent_fyi_is_refused() {
+        assert_eq!(
+            refusal(
+                &room(3),
+                &urgent(&["impl"], Some(MessageKind::Fyi)),
+                "human"
+            ),
+            "an fyi message cannot be urgent; select another kind"
+        );
+    }
+
+    #[test]
+    fn an_urgent_draft_in_a_room_that_is_not_running_is_refused() {
+        let mut paused = room(3);
+        paused.state = RoomState::Paused;
+        assert_eq!(
+            refusal(&paused, &urgent(&["impl"], None), "human"),
+            "an urgent message needs a running room; resume the room first"
+        );
+        // A normal draft in a paused room passes.
+        check_in(&paused, &draft(&["impl"], "b"), "human").unwrap();
+        // A closed room refuses each send first (rule 1).
+        let mut closed = room(3);
+        closed.state = RoomState::Closed;
+        assert!(matches!(
+            check_in(&closed, &urgent(&["impl"], None), "human").unwrap_err(),
+            HubError::RoomClosed
+        ));
+    }
+
+    #[test]
+    fn an_urgent_draft_of_an_agent_is_refused() {
+        assert_eq!(
+            refusal(&room(3), &urgent(&["reviewer"], None), "impl"),
+            "only the human can send an urgent message"
+        );
+    }
+
+    // ----- size limits (section 13.3) -----
+
+    fn new_agent(role: String, prompt: String) -> NewAgent {
+        NewAgent {
+            name: "impl".into(),
+            role,
+            provider: ProviderId::from("test-provider"),
+            model: None,
+            effort: None,
+            prompt,
+            is_moderator: false,
+            worktree: false,
+            permission_preset: PermissionPreset::FullAuto,
+            context_policy: None,
+            compact_threshold: None,
+        }
+    }
+
+    fn spec(brief: String, agent: NewAgent) -> NewRoom {
+        NewRoom {
+            name: "billing".into(),
+            brief,
+            repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
+            agents: vec![agent],
+            base_branch: None,
+            settings: RoomSettings::default(),
+        }
+    }
+
+    fn ok_agent() -> NewAgent {
+        new_agent("r".into(), "p".into())
+    }
+
+    /// A role at the limit, in characters: each `é` is two bytes, so a
+    /// byte count would refuse it.
+    fn role(chars: usize) -> String {
+        "é".repeat(chars)
+    }
+
+    fn joiner(agent: NewAgent) -> NewMember {
+        NewMember {
+            agent,
+            catch_up: CatchUp::default(),
+            adopt: None,
+        }
+    }
+
+    fn edit(role: String, prompt: String) -> AgentSettings {
+        AgentSettings {
+            role,
+            prompt,
+            model: None,
+            effort: None,
+            permission_preset: PermissionPreset::Ask,
+            context_policy: ContextPolicy::Compact,
+            compact_threshold: 75,
+        }
+    }
+
+    #[test]
+    fn the_role_has_at_most_200_characters_in_each_form() {
+        let at = role(MAX_ROLE_CHARS);
+        let over = role(MAX_ROLE_CHARS + 1);
+        validate_new_room(
+            &spec(String::new(), new_agent(at.clone(), String::new())),
+            &[],
+        )
+        .unwrap();
+        validate_new_member(
+            &joiner(new_agent(at.clone(), String::new())),
+            &room(0),
+            &roster()[1..],
+        )
+        .unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit(at, String::new())).unwrap();
+
+        let error = validate_new_room(
+            &spec(String::new(), new_agent(over.clone(), String::new())),
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "the role of \"impl\" has 201 characters; the limit is 200"
+        );
+        let error = validate_new_member(
+            &joiner(new_agent(over.clone(), String::new())),
+            &room(0),
+            &roster()[1..],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the role of \"impl\" has 201 characters; the limit is 200"
+        );
+        let error = check_edited_texts(
+            &AgentSettings::default(),
+            &edit(over.clone(), String::new()),
+        )
+        .unwrap_err();
+        assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "the role has 201 characters; the limit is 200"
+        );
+        // A stored role over the limit that the Edit does not change passes.
+        let stored = edit(over.clone(), String::new());
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                model: Some("another".into()),
+                ..stored.clone()
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_prompt_has_at_most_the_body_limit_in_each_form() {
+        let at = "p".repeat(MAX_PROMPT_BYTES);
+        let over = "p".repeat(MAX_PROMPT_BYTES + 1);
+        validate_new_room(&spec(String::new(), new_agent("r".into(), at.clone())), &[]).unwrap();
+        validate_new_member(
+            &joiner(new_agent("r".into(), at.clone())),
+            &room(0),
+            &roster()[1..],
+        )
+        .unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit("r".into(), at)).unwrap();
+
+        let text = format!(
+            "the prompt of \"impl\" has {} bytes; the limit is {MAX_PROMPT_BYTES} bytes",
+            MAX_PROMPT_BYTES + 1
+        );
+        let error = validate_new_room(
+            &spec(String::new(), new_agent("r".into(), over.clone())),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), text);
+        let error = validate_new_member(
+            &joiner(new_agent("r".into(), over.clone())),
+            &room(0),
+            &roster()[1..],
+        )
+        .unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        assert_eq!(error.to_string(), text);
+        let error = check_edited_texts(&AgentSettings::default(), &edit("r".into(), over.clone()))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the prompt has {} bytes; the limit is {MAX_PROMPT_BYTES} bytes",
+                MAX_PROMPT_BYTES + 1
+            )
+        );
+        // A stored prompt over the limit that the Edit does not change
+        // passes; a changed role is still checked.
+        let stored = edit("r".into(), over);
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                compact_threshold: 80,
+                ..stored.clone()
+            },
+        )
+        .unwrap();
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                role: role(MAX_ROLE_CHARS + 1),
+                ..stored.clone()
+            },
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn the_brief_has_at_most_the_body_limit() {
+        assert_eq!(MAX_BRIEF_BYTES, MAX_BODY_BYTES);
+        let at = "b".repeat(MAX_BRIEF_BYTES);
+        let over = "b".repeat(MAX_BRIEF_BYTES + 1);
+        check_brief(&at).unwrap();
+        validate_new_room(&spec(at, ok_agent()), &[]).unwrap();
+        let text = format!(
+            "the brief has {} bytes; the limit is {MAX_BRIEF_BYTES} bytes",
+            MAX_BRIEF_BYTES + 1
+        );
+        assert_eq!(check_brief(&over).unwrap_err(), text);
+        let error = validate_new_room(&spec(over, ok_agent()), &[]).unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        assert_eq!(error.to_string(), text);
+    }
+
+    #[test]
+    fn the_keep_text_has_at_most_4_kb() {
+        assert_eq!(MAX_KEEP_BYTES, 4096);
+        check_keep_text(&"k".repeat(MAX_KEEP_BYTES)).unwrap();
+        assert_eq!(
+            check_keep_text(&"k".repeat(MAX_KEEP_BYTES + 1)).unwrap_err(),
+            "the keep text has 4097 bytes; the limit is 4096 bytes"
+        );
     }
 }
