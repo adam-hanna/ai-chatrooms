@@ -109,7 +109,7 @@
 //! Provider names stay out of this file. The actor never reads a provider ID
 //! to make a decision.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -800,8 +800,11 @@ struct Actor {
     /// `MarkReady` found no open row: the `OpenSession` of this session
     /// failed and waits for its retry. The actor marks the row ready when
     /// that `OpenSession` succeeds (review of PR #289, P2-6). The end of the
-    /// row of this session clears it (issue #306).
-    ready_owed: Option<SessionId>,
+    /// row of this session clears it (issue #306). M4 (#311, review of PR
+    /// #310; `docs/design-m4.md`, section 13.1): one mark for each session
+    /// row, by its vendor ID, so that a late `MarkReady` of an old session
+    /// never writes over the mark of the current one.
+    ready_owed: HashSet<SessionId>,
     /// The state of each hook file of the actor (section 6.3). The issue of
     /// a hook file adds its fields to its own struct.
     approval_hooks: approval::ApprovalHooks,
@@ -980,7 +983,7 @@ pub(crate) async fn run_actor(
         stopping: false,
         command_replies: VecDeque::new(),
         card_revs: ContextRevs::default(),
-        ready_owed: None,
+        ready_owed: HashSet::new(),
         approval_hooks: approval::ApprovalHooks::default(),
         context_hooks: context::ContextHooks::default(),
         session_hooks: session::SessionHooks::default(),
@@ -1425,10 +1428,10 @@ impl Actor {
             } => match self.open_session(&vendor, route, origin).await {
                 Ok(row) => {
                     tracing::info!(member = %self.id(), origin = origin.as_str(), "the session is durable");
-                    let owed = self.ready_owed.as_ref() == Some(&vendor);
-                    self.session_row = Some((row, vendor));
+                    let owed = self.ready_owed.remove(&vendor);
+                    self.session_row = Some((row, vendor.clone()));
                     self.effect_ok("OpenSession");
-                    if owed && let Some(vendor) = self.ready_owed.take() {
+                    if owed {
                         self.mark_ready(vendor).await;
                     }
                 }
@@ -1572,7 +1575,7 @@ impl Actor {
             Ok(()) => self.effect_ok("MarkReady"),
             Err(StoreError::NotFound(_)) => {
                 tracing::debug!(member = %self.id(), "MarkReady waits for the open session row");
-                self.ready_owed = Some(vendor);
+                self.ready_owed.insert(vendor);
             }
             Err(error) => self.effect_failed(Effect::MarkReady { vendor }, &error),
         }
@@ -2082,9 +2085,7 @@ impl Actor {
 
     /// The row of `vendor` ends: a mark that it owes ends with it.
     fn forget_owed_mark(&mut self, vendor: &SessionId) {
-        if self.ready_owed.as_ref() == Some(vendor) {
-            self.ready_owed = None;
-        }
+        self.ready_owed.remove(vendor);
     }
 
     /// `OpenSession`: writes the row of the session. An open row of the same
@@ -2862,7 +2863,7 @@ pub(crate) mod tests {
             card_revs: ContextRevs::default(),
             steer_hooks: steer::SteerHooks::default(),
             release_replies: VecDeque::new(),
-            ready_owed: None,
+            ready_owed: HashSet::new(),
             approval_hooks: approval::ApprovalHooks::default(),
             context_hooks: context::ContextHooks::default(),
             session_hooks: session::SessionHooks::default(),
@@ -2885,12 +2886,15 @@ pub(crate) mod tests {
             .create_room(&actor.room, std::slice::from_ref(&actor.member))
             .await
             .unwrap();
+        let owed = |ids: &[&str]| -> HashSet<SessionId> {
+            ids.iter().map(|id| SessionId::from(*id)).collect()
+        };
         actor
             .perform(Effect::MarkReady {
                 vendor: SessionId::from("v1"),
             })
             .await;
-        assert_eq!(actor.ready_owed, Some(SessionId::from("v1")));
+        assert_eq!(actor.ready_owed, owed(&["v1"]));
         assert!(actor.ready.is_empty(), "no EffectFailed");
         // Issue #306: a late end of an older session keeps the owed mark.
         actor
@@ -2899,7 +2903,15 @@ pub(crate) mod tests {
                 keep_note: false,
             })
             .await;
-        assert_eq!(actor.ready_owed, Some(SessionId::from("v1")));
+        assert_eq!(actor.ready_owed, owed(&["v1"]));
+        // #311 (review of PR #310): a late `MarkReady` of an old session
+        // (its row is gone) adds its own mark and keeps the mark of `v1`.
+        actor
+            .perform(Effect::MarkReady {
+                vendor: SessionId::from("v0"),
+            })
+            .await;
+        assert_eq!(actor.ready_owed, owed(&["v0", "v1"]));
         actor
             .perform(Effect::OpenSession {
                 vendor: SessionId::from("v1"),
@@ -2907,13 +2919,21 @@ pub(crate) mod tests {
                 origin: SessionOrigin::Adopted,
             })
             .await;
-        assert_eq!(actor.ready_owed, None);
+        assert_eq!(actor.ready_owed, owed(&["v0"]));
         let facts = actor
             .supervisor_store
             .start_facts(&actor.member.id)
             .await
             .unwrap();
         assert!(facts.open_session.unwrap().ready);
+        // The end of the row of `v0` (sent again) ends its mark.
+        actor
+            .perform(Effect::EndSession {
+                vendor: SessionId::from("v0"),
+                keep_note: false,
+            })
+            .await;
+        assert!(actor.ready_owed.is_empty());
     }
 
     /// Review of PR #289, round 2, P2-C: `EndSessionWithNote` writes only
