@@ -1259,15 +1259,13 @@ impl Member {
     /// M4: the Codex turn that a steered input can go into now, else
     /// `NotSteerable` (`docs/design-m4.md`, section 7.2). Only the active turn
     /// of a `turn/start` of this driver takes a steer: not a turn that waits
-    /// for its `turn/started`, a compaction of the driver, a turn that Codex
-    /// started alone, a turn that ends (an interrupt went out), and never a
-    /// late or a stale turn (they are not the active turn of the parser).
+    /// for its `turn/started`, a turn that Codex started alone, a turn that
+    /// ends (an interrupt went out), and never a late or a stale turn (they
+    /// are not the active turn of the parser). A compaction of the driver
+    /// has no active turn: its turn is not a turn of the parser.
     fn steerable_turn(&self) -> Result<String, DriverError> {
         if self.opening || self.thread.is_none() {
             return Err(DriverError::NotSteerable("no running turn"));
-        }
-        if self.parser.is_compacting() {
-            return Err(DriverError::NotSteerable("a compaction of the driver runs"));
         }
         let Some(vendor) = self.parser.active_vendor_turn() else {
             return Err(DriverError::NotSteerable("no running turn"));
@@ -1408,6 +1406,9 @@ enum PendingKind {
     Steer {
         member: MemberKey,
         thread: SessionId,
+        /// The Codex turn of the steer. A late error answer cancels the
+        /// input only in that turn, never a later steer with the same ID.
+        vendor: String,
         input: InputId,
     },
 }
@@ -2493,13 +2494,14 @@ impl State {
 
     /// An error answer of the `turn/steer` of `input` (M4). The input gets
     /// `InputsCancelled` when it still waits for its item in the active turn
-    /// of the member `key` on `thread`. Else it already ended (its turn ended
-    /// first and cancelled it) or it started: nothing. Only the kind of the
-    /// error is logged.
+    /// of the member `key` on `thread`, and that turn is `vendor`, the turn of
+    /// the steer. Else it already ended (its turn ended first and cancelled
+    /// it) or it started: nothing. Only the kind of the error is logged.
     fn steer_refused(
         &mut self,
         key: MemberKey,
         thread: &SessionId,
+        vendor: &str,
         input: &InputId,
         error: &RpcError,
     ) {
@@ -2511,7 +2513,10 @@ impl State {
         let Some(member) = self.members.get_mut(&key) else {
             return;
         };
-        if member.thread.as_ref() != Some(thread) || !member.parser.steer_refused(input) {
+        if member.thread.as_ref() != Some(thread)
+            || member.parser.active_vendor_turn() != Some(vendor)
+            || !member.parser.steer_refused(input)
+        {
             return;
         }
         let interrupt = member.deliver(DriverEvent::InputsCancelled {
@@ -2994,10 +2999,11 @@ impl Shared {
             PendingKind::Steer {
                 member,
                 thread,
+                vendor,
                 input,
             } => {
                 if let Err(error) = &result {
-                    state.steer_refused(member, &thread, &input, error);
+                    state.steer_refused(member, &thread, &vendor, &input, error);
                 }
                 result.map(Answer::Value).map_err(Failure::Rpc)
             }
@@ -3773,6 +3779,11 @@ impl AppServer {
     /// time: in the `inputs` of the `TurnCompleted` of its turn, in an
     /// `InputsCancelled`, or (when the write fails) with the error of this
     /// call. The text of the input is never logged.
+    ///
+    /// Unlike an answer to an approval request, a steer does not check the
+    /// writer backlog (`MAX_WRITER_BACKLOG`): the parser bounds the steers
+    /// that wait in one turn (`parser::MAX_STEERED_INPUTS`), and each one is
+    /// a call of the supervisor.
     pub(crate) fn steer(&self, key: MemberKey, input: &TurnInput) -> DriverResult<()> {
         let (id, answer) = {
             let mut state = self.shared.lock();
@@ -3797,6 +3808,7 @@ impl AppServer {
                 kind: PendingKind::Steer {
                     member: key,
                     thread,
+                    vendor,
                     input: input.id.clone(),
                 },
                 reply,
@@ -8096,5 +8108,117 @@ mod tests {
             ["start", "cancelled unseen", "end Failed prompt,seen"]
         );
         assert!(matches!(events.last(), Some(DriverEvent::Exited { .. })));
+    }
+
+    /// Review of PR #344, P2: at most `MAX_STEERED_INPUTS` steers wait for
+    /// their item in one turn. The next one is `NotSteerable` and writes
+    /// nothing; after one item, one more is accepted.
+    #[test]
+    fn at_most_the_limit_of_steers_wait_in_one_turn() {
+        use crate::drivers::codex::parser::MAX_STEERED_INPUTS;
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, _queue) = member_on_t(&shared);
+        prompted_on(&shared, key, "t", "prompt", "v1");
+        for index in 0..MAX_STEERED_INPUTS {
+            server
+                .steer(key, &steer_input(&format!("s{index}")))
+                .unwrap();
+        }
+        assert_eq!(steer_lines(&mut lines).len(), MAX_STEERED_INPUTS);
+        assert!(matches!(
+            server.steer(key, &steer_input("over")),
+            Err(DriverError::NotSteerable(_))
+        ));
+        assert!(steer_lines(&mut lines).is_empty());
+        user_item(&shared, "t", "v1", json!("s0"), "u0");
+        server.steer(key, &steer_input("over")).unwrap();
+        assert_eq!(steer_lines(&mut lines).len(), 1);
+    }
+
+    /// Review of PR #344, P2: a turn that got `turn/interrupt` after an
+    /// overflow of the event queue is ending: a steer is `NotSteerable` and
+    /// writes nothing. The supervisor does not see that interrupt.
+    #[test]
+    fn a_steer_after_an_overflow_interrupt_is_not_steerable() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        // A queue of one event: the first text delta after `TurnStarted` is
+        // over the budget.
+        let small = queue(8 * 1024 * 1024, 1);
+        let key = {
+            let mut state = shared.lock();
+            let key = state.next_member;
+            state.next_member += 1;
+            state.members.insert(key, Member::new(Arc::clone(&small)));
+            state.bind_thread(key, &SessionId::from("t")).unwrap();
+            let member = state.members.get_mut(&key).unwrap();
+            member.opening = false;
+            member.queue.lock().hold_from = None;
+            key
+        };
+        prompted_on(&shared, key, "t", "prompt", "v1");
+        server.steer(key, &steer_input("before")).unwrap();
+        assert_eq!(steer_lines(&mut lines).len(), 1);
+        turn_delta(&shared, "v1", "over the budget");
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        assert!(matches!(
+            server.steer(key, &steer_input("after")),
+            Err(DriverError::NotSteerable(_))
+        ));
+        assert!(steer_lines(&mut lines).is_empty());
+    }
+
+    /// Review of PR #344, P3: a late error answer cancels its input only in
+    /// the turn and on the thread of its steer. The supervisor never steers
+    /// one input ID two times (design-m4 7.6, row 1); the driver does not
+    /// depend on that.
+    #[test]
+    fn a_late_error_cancels_only_the_steer_of_its_turn_and_thread() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue) = member_on_t(&shared);
+        prompted_on(&shared, key, "t", "p1", "v1");
+        server.steer(key, &steer_input("x")).unwrap();
+        let first = steer_lines(&mut lines)[0]["id"].clone();
+        turn_completed(&shared, "v1", "completed");
+        // The same input ID in the next turn: the late error of the first
+        // steer does not cancel it.
+        prompted_on(&shared, key, "t", "p2", "v2");
+        server.steer(key, &steer_input("x")).unwrap();
+        let second = steer_lines(&mut lines)[0]["id"].clone();
+        error_answer(&shared, &first, "no active turn to steer");
+        user_item(&shared, "t", "v2", json!("x"), "u2");
+        turn_completed(&shared, "v2", "completed");
+        assert_eq!(
+            ends(&take(&queue)),
+            [
+                "start",
+                "cancelled x",
+                "end Completed p1",
+                "start",
+                "end Completed p2,x"
+            ]
+        );
+        // The member opens the thread `t2`, and its turn there has the same
+        // Codex turn ID. The late error of the steer on `t` changes nothing
+        // on `t2`.
+        {
+            let mut state = shared.lock();
+            state.bind_thread(key, &SessionId::from("t2")).unwrap();
+            let member = state.members.get_mut(&key).unwrap();
+            member.opening = false;
+            member.queue.lock().hold_from = None;
+        }
+        prompted_on(&shared, key, "t2", "p3", "v2");
+        server.steer(key, &steer_input("x")).unwrap();
+        error_answer(&shared, &second, "no active turn to steer");
+        user_item(&shared, "t2", "v2", json!("x"), "u3");
+        note(
+            &shared,
+            "turn/completed",
+            &json!({ "threadId": "t2", "turn": { "id": "v2", "items": [], "status": "completed", "error": null } }),
+        );
+        assert_eq!(ends(&take(&queue)), ["start", "end Completed p3,x"]);
     }
 }
