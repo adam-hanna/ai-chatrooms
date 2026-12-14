@@ -297,6 +297,19 @@ impl HubWriter {
         member: &MemberId,
         input: &InputId,
     ) -> StoreResult<Vec<(Delivery, Message)>> {
+        self.claim_pending(member, input, false).await
+    }
+
+    /// The body of [`Self::claim_deliveries`] and of
+    /// [`Self::claim_urgent_deliveries`]. With `urgent_only`, the claim
+    /// sees only the deliveries of urgent messages: the size limit counts
+    /// only them, and each other delivery stays `pending`.
+    async fn claim_pending(
+        &mut self,
+        member: &MemberId,
+        input: &InputId,
+        urgent_only: bool,
+    ) -> StoreResult<Vec<(Delivery, Message)>> {
         let mut tx = rows::begin_write(&self.writer).await?;
         let facts: Option<(String, bool)> = sqlx::query_as(
             "SELECT r.state, m.removed_at IS NOT NULL FROM members m \
@@ -325,7 +338,7 @@ impl HubWriter {
                    SUM(octet_length(m.body)) OVER w AS total \
                  FROM deliveries d \
                    JOIN messages m ON m.room_id = d.room_id AND m.seq = d.seq \
-                 WHERE d.recipient = ?3 AND d.state = ?4 \
+                 WHERE d.recipient = ?3 AND d.state = ?4 AND (?6 = 0 OR m.urgent = 1) \
                  WINDOW w AS (ORDER BY d.room_id, d.seq ROWS UNBOUNDED PRECEDING)) \
                WHERE n = 1 OR total <= ?5) \
              RETURNING rowid",
@@ -335,6 +348,7 @@ impl HubWriter {
         .bind(member.as_str())
         .bind(DeliveryState::Pending.as_str())
         .bind(i64::try_from(MAX_TURN_INPUT_BYTES).unwrap_or(i64::MAX))
+        .bind(urgent_only)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -1587,39 +1601,134 @@ pub struct DeletedRoom {
     pub members: Vec<MemberId>,
 }
 
-/// The M4 writes (`docs/design-m4.md`, section 4.2). Issue 2.1 builds them;
-/// until then each one returns [`StoreError::NotImplemented`].
+/// The M4 writes (`docs/design-m4.md`, sections 4.2 and 8.3).
 impl HubWriter {
     /// Like [`Self::claim_deliveries`] (design 3.3, PRD 7.4 size limit), but
     /// only the `pending` deliveries of the member whose message has
     /// `urgent = 1`, in `seq` order. A paused or closed room, or a removed
     /// member, gives an empty list. The turn limits are not checked: a steer
-    /// starts no turn.
+    /// starts no turn. The size limit counts only the urgent deliveries.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::NotFound`] when the member does not exist.
     pub async fn claim_urgent_deliveries(
         &mut self,
         member: &MemberId,
         input: &InputId,
     ) -> StoreResult<Vec<(Delivery, Message)>> {
-        let _ = (member, input);
-        Err(StoreError::NotImplemented)
+        self.claim_pending(member, input, true).await
     }
 
     /// Deletes each row of a `closed` room in one transaction (section
-    /// 8.3). `InvalidState` for a room that is not closed. Returns the
+    /// 8.3). `Conflict` for a room that is not closed. Returns the
     /// worktree paths and the member IDs, for the confirmation text and the
     /// scratch folders. It is the one `DELETE` of supervisor tables outside
-    /// the supervisor writer (`tests/architecture.rs`).
+    /// the supervisor writer (`tests/architecture.rs`): keep each such
+    /// statement in the body of this function.
+    ///
+    /// The rows, children before parents (the foreign keys are on): the
+    /// turn events, the turns, the approvals (also the "Always allow" rules
+    /// of the members), the sessions, the deliveries, the routing decisions,
+    /// the room events, the messages, the `child_processes` rows of the
+    /// members that have an end time, the members (also the removed ones),
+    /// and the room. A `child_processes` row with no end time stays for the
+    /// startup sweep (section 8.3). One transaction: a crash or an error
+    /// leaves each row of the room.
+    ///
+    /// The write connection has `secure_delete = ON`, so the deleted
+    /// content is overwritten with zeros. After the commit, a WAL checkpoint
+    /// (`TRUNCATE`) moves the overwritten pages into the database file and
+    /// empties the WAL file, so that the old page copies go too. The
+    /// checkpoint is best effort: a failure or an incomplete checkpoint (an
+    /// open read) is logged and does not fail the delete.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// [`StoreError::NotFound`] for an unknown room, [`StoreError::Conflict`]
+    /// for a room that is not `closed`, else a [`StoreError`].
     pub async fn delete_room(&mut self, room: &RoomId) -> StoreResult<DeletedRoom> {
-        let _ = room;
-        Err(StoreError::NotImplemented)
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let state: Option<String> = sqlx::query_scalar("SELECT state FROM rooms WHERE id = ?")
+            .bind(room.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let state: RoomState = state
+            .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?
+            .parse()
+            .map_err(|error| StoreError::Corrupt(format!("rooms.state: {error}")))?;
+        if state != RoomState::Closed {
+            return Err(StoreError::Conflict(format!(
+                "room {room} is {}; only a closed room can be deleted",
+                state.as_str()
+            )));
+        }
+        let members: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id, worktree_path FROM members WHERE room_id = ? ORDER BY rowid",
+        )
+        .bind(room.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        // The members of the room (also the removed ones) give the rows of
+        // the tables that have no room ID.
+        let statements: [&'static str; 11] = [
+            "DELETE FROM turn_events WHERE turn_id IN (SELECT id FROM turns WHERE member_id IN \
+             (SELECT id FROM members WHERE room_id = ?1))",
+            "DELETE FROM turns WHERE member_id IN (SELECT id FROM members WHERE room_id = ?1)",
+            "DELETE FROM approvals WHERE room_id = ?1 \
+             OR member_id IN (SELECT id FROM members WHERE room_id = ?1)",
+            "DELETE FROM sessions WHERE member_id IN (SELECT id FROM members WHERE room_id = ?1)",
+            "DELETE FROM deliveries WHERE room_id = ?1",
+            "DELETE FROM routing_decisions WHERE room_id = ?1",
+            "DELETE FROM room_events WHERE room_id = ?1",
+            "DELETE FROM messages WHERE room_id = ?1",
+            "DELETE FROM child_processes WHERE ended_at IS NOT NULL \
+             AND owner IN (SELECT id FROM members WHERE room_id = ?1)",
+            "DELETE FROM members WHERE room_id = ?1",
+            "DELETE FROM rooms WHERE id = ?1",
+        ];
+        for statement in statements {
+            sqlx::query(statement)
+                .bind(room.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        self.checkpoint().await;
+
+        let mut deleted = DeletedRoom::default();
+        for (id, worktree) in members {
+            deleted.members.push(MemberId::from(id));
+            deleted
+                .worktrees
+                .extend(worktree.filter(|path| !path.is_empty()));
+        }
+        Ok(deleted)
+    }
+}
+
+impl HubWriter {
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` after a delete
+    /// ([`Self::delete_room`]). Best effort: it logs a failure or an
+    /// incomplete checkpoint and returns nothing.
+    async fn checkpoint(&self) {
+        let result: Result<(i64, i64, i64), sqlx::Error> =
+            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&self.writer)
+                .await;
+        match result {
+            Ok((0, _, _)) => {}
+            Ok((busy, log, done)) => tracing::warn!(
+                busy,
+                log,
+                done,
+                "the checkpoint after a room delete is not complete; old pages stay in the WAL file until the next checkpoint"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "the checkpoint after a room delete failed");
+            }
+        }
     }
 }
 
@@ -4966,5 +5075,598 @@ mod m3_tests {
                 .adopt_session,
             Some(SessionId::from("vendor"))
         );
+    }
+}
+
+#[cfg(test)]
+mod m4_tests {
+    //! The M4 writes (`docs/design-m4.md`, sections 4.2, 7.4 and 8.3): the
+    //! urgent claim and the delete of a closed room.
+
+    use std::collections::BTreeMap;
+
+    use super::super::Store;
+    use super::testing::{agent, draft, human, open, room, send};
+    use super::*;
+    use crate::model::{
+        EndReason, NewApproval, PermissionId, Route, SessionId, SessionOrigin, TurnEventKind,
+        TurnTrigger,
+    };
+    use crate::store::NewTurn;
+
+    /// Appends an urgent message from `from` to `to` with this body.
+    async fn send_urgent(
+        writer: &mut HubWriter,
+        room: &Room,
+        from: &Member,
+        to: &[&Member],
+        body: String,
+    ) -> Seq {
+        let recipients: Vec<MemberId> = to.iter().map(|member| member.id.clone()).collect();
+        let message = NewMessage {
+            urgent: true,
+            body,
+            ..draft(room, from, to)
+        };
+        writer
+            .append_message(&message, &recipients)
+            .await
+            .unwrap()
+            .seq
+    }
+
+    fn seqs(claimed: &[(Delivery, Message)]) -> Vec<Seq> {
+        claimed.iter().map(|(delivery, _)| delivery.seq).collect()
+    }
+
+    #[tokio::test]
+    async fn the_urgent_claim_takes_only_urgent_pending_deliveries_in_seq_order() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a) = (human(&alpha), agent(&alpha, "a"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        let normal = send(&mut writer, &alpha, &h, &[&a]).await;
+        let first = send_urgent(&mut writer, &alpha, &h, &[&a], "one".into()).await;
+        send(&mut writer, &alpha, &h, &[&a]).await;
+        let second = send_urgent(&mut writer, &alpha, &h, &[&a], "two".into()).await;
+
+        let input = InputId::from("steer-1");
+        let claimed = writer.claim_urgent_deliveries(&a.id, &input).await.unwrap();
+        assert_eq!(seqs(&claimed), [first, second]);
+        for (delivery, message) in &claimed {
+            assert_eq!(delivery.state, DeliveryState::InTurn);
+            assert_eq!(delivery.input_id.as_ref(), Some(&input));
+            assert!(message.urgent);
+        }
+        // The normal deliveries stay `pending` for the next turn.
+        let pending = store.pending_counts(&alpha.id).await.unwrap();
+        assert_eq!(pending, [(a.id.clone(), 2)]);
+        // A second urgent claim finds nothing; the normal claim takes the rest.
+        assert!(
+            writer
+                .claim_urgent_deliveries(&a.id, &InputId::from("steer-2"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let rest = writer
+            .claim_deliveries(&a.id, &InputId::from("turn-1"))
+            .await
+            .unwrap();
+        assert_eq!(seqs(&rest)[0], normal);
+        assert_eq!(rest.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_urgent_claim_keeps_the_size_limit_and_counts_only_urgent_bodies() {
+        let (_dir, _store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a) = (human(&alpha), agent(&alpha, "a"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        // A large normal body before the urgent ones does not count.
+        let mut normal = draft(&alpha, &h, &[&a]);
+        normal.body = "n".repeat(MAX_TURN_INPUT_BYTES);
+        writer
+            .append_message(&normal, std::slice::from_ref(&a.id))
+            .await
+            .unwrap();
+        let half = MAX_TURN_INPUT_BYTES / 2;
+        let one = send_urgent(&mut writer, &alpha, &h, &[&a], "u".repeat(half)).await;
+        let two = send_urgent(&mut writer, &alpha, &h, &[&a], "u".repeat(half)).await;
+        let three = send_urgent(&mut writer, &alpha, &h, &[&a], "u".into()).await;
+        let claimed = writer
+            .claim_urgent_deliveries(&a.id, &InputId::from("steer-1"))
+            .await
+            .unwrap();
+        // At the limit: the first two; one byte over: the third waits.
+        assert_eq!(seqs(&claimed), [one, two]);
+        let claimed = writer
+            .claim_urgent_deliveries(&a.id, &InputId::from("steer-2"))
+            .await
+            .unwrap();
+        assert_eq!(seqs(&claimed), [three]);
+    }
+
+    #[tokio::test]
+    async fn the_urgent_claim_gives_nothing_in_a_paused_room_or_to_a_removed_member() {
+        let (_dir, _store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a, b) = (human(&alpha), agent(&alpha, "a"), agent(&alpha, "b"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        send_urgent(&mut writer, &alpha, &h, &[&a, &b], "now".into()).await;
+        writer
+            .set_room_state(&alpha.id, RoomState::Paused, Some(PauseReason::Human))
+            .await
+            .unwrap();
+        let input = InputId::from("steer-1");
+        assert!(
+            writer
+                .claim_urgent_deliveries(&a.id, &input)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        writer
+            .set_room_state(&alpha.id, RoomState::Running, None)
+            .await
+            .unwrap();
+        writer.remove_member(&b.id, 5).await.unwrap();
+        assert!(
+            writer
+                .claim_urgent_deliveries(&b.id, &input)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            writer
+                .claim_urgent_deliveries(&a.id, &input)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let unknown = writer
+            .claim_urgent_deliveries(&MemberId::from("nobody"), &input)
+            .await
+            .unwrap_err();
+        assert!(matches!(unknown, StoreError::NotFound(_)), "{unknown:?}");
+    }
+
+    // ----- delete_room -----
+
+    /// The tables that hold no row of a room. Each other table must be in
+    /// [`count_query`], so that a new table fails the test until
+    /// `delete_room` handles it. The test does not see a new column that
+    /// points to a room or a member in a table of this list; add such a
+    /// table to `count_query`, not here.
+    const NOT_OF_A_ROOM: &[&str] = &["_sqlx_migrations", "app_meta", "templates"];
+
+    /// The count of the rows of one table that belong to a room, by the
+    /// room ID (`?1`), the JSON list of its member IDs (`?2`) and the JSON
+    /// list of its turn IDs (`?3`). Each query names each parameter, so
+    /// that one bind list fits each one.
+    fn count_query(table: &str) -> Option<&'static str> {
+        Some(match table {
+            "rooms" => "SELECT count(*) FROM rooms WHERE id = ?1 AND ?2 = ?2 AND ?3 = ?3",
+            "members" => {
+                "SELECT count(*) FROM members \
+                 WHERE (room_id = ?1 OR id IN (SELECT value FROM json_each(?2))) AND ?3 = ?3"
+            }
+            "messages" => {
+                "SELECT count(*) FROM messages WHERE room_id = ?1 AND ?2 = ?2 AND ?3 = ?3"
+            }
+            "deliveries" => {
+                "SELECT count(*) FROM deliveries \
+                 WHERE (room_id = ?1 OR recipient IN (SELECT value FROM json_each(?2))) \
+                 AND ?3 = ?3"
+            }
+            "routing_decisions" => {
+                "SELECT count(*) FROM routing_decisions WHERE room_id = ?1 AND ?2 = ?2 AND ?3 = ?3"
+            }
+            "room_events" => {
+                "SELECT count(*) FROM room_events WHERE room_id = ?1 AND ?2 = ?2 AND ?3 = ?3"
+            }
+            "sessions" => {
+                "SELECT count(*) FROM sessions \
+                 WHERE member_id IN (SELECT value FROM json_each(?2)) AND ?1 = ?1 AND ?3 = ?3"
+            }
+            "turns" => {
+                "SELECT count(*) FROM turns \
+                 WHERE member_id IN (SELECT value FROM json_each(?2)) AND ?1 = ?1 AND ?3 = ?3"
+            }
+            "turn_events" => {
+                "SELECT count(*) FROM turn_events \
+                 WHERE turn_id IN (SELECT value FROM json_each(?3)) AND ?1 = ?1 AND ?2 = ?2"
+            }
+            "approvals" => {
+                "SELECT count(*) FROM approvals \
+                 WHERE (room_id = ?1 OR member_id IN (SELECT value FROM json_each(?2))) \
+                 AND ?3 = ?3"
+            }
+            "child_processes" => {
+                "SELECT count(*) FROM child_processes \
+                 WHERE owner IN (SELECT value FROM json_each(?2)) AND ?1 = ?1 AND ?3 = ?3"
+            }
+            _ => return None,
+        })
+    }
+
+    /// The rows of a room and its members.
+    struct Seeded {
+        room: Room,
+        members: Vec<MemberId>,
+        turns: Vec<TurnId>,
+        /// The `child_processes` row with no end time.
+        open_child: String,
+        worktree: String,
+    }
+
+    /// The count of the rows of the room in each table of the database.
+    async fn counts(store: &Store, seeded: &Seeded) -> BTreeMap<String, i64> {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY name",
+        )
+        .fetch_all(&store.writer)
+        .await
+        .unwrap();
+        let members = serde_json::to_string(&seeded.members).unwrap();
+        let turns = serde_json::to_string(&seeded.turns).unwrap();
+        let mut counts = BTreeMap::new();
+        for table in tables {
+            if NOT_OF_A_ROOM.contains(&table.as_str()) {
+                continue;
+            }
+            let query = count_query(&table)
+                .unwrap_or_else(|| panic!("the table {table} is new: make delete_room delete its rows of the room, then add it here"));
+            let count: i64 = sqlx::query_scalar(query)
+                .bind(seeded.room.id.as_str())
+                .bind(&members)
+                .bind(&turns)
+                .fetch_one(&store.writer)
+                .await
+                .unwrap();
+            counts.insert(table, count);
+        }
+        counts
+    }
+
+    /// A room with a row in each table: a human, an agent with a worktree,
+    /// a removed agent, messages with deliveries (one `in_turn`), a reply
+    /// decision, a room event, sessions, turns, turn events, an open
+    /// request and an "Always allow" rule, and two `child_processes` rows
+    /// (one ended, one open).
+    async fn seed(store: &Store, writer: &mut HubWriter, name: &str) -> Seeded {
+        let mut row = room(name);
+        let h = human(&row);
+        let mut a = agent(&row, "a");
+        let worktree = format!("/work/{name}/a");
+        a.worktree_path = Some(worktree.clone());
+        a.branch = Some(format!("{name}/a"));
+        let b = agent(&row, "b");
+        writer
+            .create_room(&row, &[a.clone(), b.clone(), h.clone()])
+            .await
+            .unwrap();
+        send(writer, &row, &h, &[&a, &b]).await;
+        // An undecided message, and the reply of the human that decides it.
+        let mut asks = draft(&row, &a, &[]);
+        asks.routing_state = RoutingState::NeedsHuman;
+        let asked = writer.append_message(&asks, &[]).await.unwrap().seq;
+        let reply = NewMessage {
+            reply_to: Some(asked),
+            ..draft(&row, &h, &[&a])
+        };
+        let decision = RoutingDecision {
+            room_id: row.id.clone(),
+            seq: asked,
+            decided_by: h.id.clone(),
+            action: DecisionAction::Reply,
+            to: Vec::new(),
+            note: None,
+            decided_at: 3,
+        };
+        writer
+            .append_reply(&reply, std::slice::from_ref(&a.id), &decision)
+            .await
+            .unwrap();
+        send_urgent(writer, &row, &h, &[&a], "now".into()).await;
+        writer
+            .claim_deliveries(&a.id, &InputId::from(format!("{name}-input")))
+            .await
+            .unwrap();
+        writer
+            .append_room_event(&row.id, &RoomEventKind::BriefChanged, 4)
+            .await
+            .unwrap();
+
+        let supervisor = store.supervisor();
+        let mut turns = Vec::new();
+        for (member, vendor) in [(&a, "one"), (&b, "two")] {
+            let session = supervisor
+                .open_session(
+                    &member.id,
+                    &SessionId::from(format!("{name}-{vendor}")),
+                    SessionOrigin::Started,
+                    Route::Subscription,
+                )
+                .await
+                .unwrap();
+            let turn = TurnId::from(format!("{name}-turn-{vendor}"));
+            supervisor
+                .begin_turn(&NewTurn {
+                    id: turn.clone(),
+                    member: member.id.clone(),
+                    session,
+                    trigger: TurnTrigger::Delivery,
+                    input: "the input".into(),
+                })
+                .await
+                .unwrap();
+            supervisor
+                .append_turn_event(
+                    &turn,
+                    0,
+                    TurnEventKind::Text,
+                    &serde_json::json!({"text": "x"}),
+                )
+                .await
+                .unwrap();
+            turns.push(turn);
+        }
+        for permission in ["p-1", "p-2"] {
+            supervisor
+                .open_approval(&NewApproval {
+                    member_id: a.id.clone(),
+                    room_id: row.id.clone(),
+                    turn_id: Some(turns[0].clone()),
+                    permission_id: PermissionId::from(permission),
+                    tool: "Bash".into(),
+                    input_json: "{}".into(),
+                    match_key: "Bash:ls".into(),
+                    note: None,
+                })
+                .await
+                .unwrap();
+        }
+        let log = store.process_log();
+        let ended = log.record_spawning(a.id.as_str(), "m-1").await.unwrap();
+        log.record_ended(&ended, EndReason::Exited).await.unwrap();
+        let open_child = log.record_spawning(b.id.as_str(), "m-2").await.unwrap();
+
+        writer.remove_member(&b.id, 5).await.unwrap();
+        row = writer
+            .set_room_state(&row.id, RoomState::Closed, None)
+            .await
+            .unwrap();
+        Seeded {
+            room: row,
+            members: vec![a.id, b.id, h.id],
+            turns,
+            open_child,
+            worktree,
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_room_deletes_each_row_of_the_room_and_keeps_the_other_room() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = seed(&store, &mut writer, "alpha").await;
+        let beta = seed(&store, &mut writer, "beta").await;
+        // A rule (`remember = 1`) of the agent `a` of alpha.
+        let rule: String = sqlx::query_scalar(
+            "UPDATE approvals SET state = 'allowed', remember = 1 \
+             WHERE rowid = (SELECT min(rowid) FROM approvals WHERE room_id = ?) RETURNING id",
+        )
+        .bind(alpha.room.id.as_str())
+        .fetch_one(&store.writer)
+        .await
+        .unwrap();
+        assert!(!rule.is_empty());
+
+        let before = counts(&store, &alpha).await;
+        for (table, count) in &before {
+            assert!(*count > 0, "the seed has no row in {table}");
+        }
+        let beta_before = counts(&store, &beta).await;
+
+        let deleted = writer.delete_room(&alpha.room.id).await.unwrap();
+        assert_eq!(deleted.members, alpha.members);
+        assert_eq!(deleted.worktrees, std::slice::from_ref(&alpha.worktree));
+
+        let after = counts(&store, &alpha).await;
+        for (table, count) in &after {
+            // The open `child_processes` row stays for the startup sweep.
+            let expected = i64::from(table == "child_processes");
+            assert_eq!(*count, expected, "rows of the deleted room in {table}");
+        }
+        let open: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM child_processes WHERE ended_at IS NULL AND owner = ?",
+        )
+        .bind(alpha.members[1].as_str())
+        .fetch_all(&store.writer)
+        .await
+        .unwrap();
+        assert_eq!(open, std::slice::from_ref(&alpha.open_child));
+        // The other room is unchanged.
+        assert_eq!(counts(&store, &beta).await, beta_before);
+        assert!(store.room(&beta.room.id).await.unwrap().is_some());
+        assert!(store.room(&alpha.room.id).await.unwrap().is_none());
+        // The database is consistent.
+        let violations: Vec<(String,)> = sqlx::query_as("PRAGMA foreign_key_check")
+            .fetch_all(&store.writer)
+            .await
+            .unwrap();
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[tokio::test]
+    async fn delete_room_refuses_a_room_that_is_not_closed_and_changes_nothing() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = seed(&store, &mut writer, "alpha").await;
+        let before = counts(&store, &alpha).await;
+        for state in [RoomState::Running, RoomState::Paused] {
+            writer
+                .set_room_state(&alpha.room.id, state, None)
+                .await
+                .unwrap();
+            let error = writer.delete_room(&alpha.room.id).await.unwrap_err();
+            assert!(matches!(error, StoreError::Conflict(_)), "{error:?}");
+            assert_eq!(counts(&store, &alpha).await, before, "{state:?}");
+        }
+        let error = writer
+            .delete_room(&RoomId::from("nowhere"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    }
+
+    /// A room whose message body, turn input, turn event and approval input
+    /// hold `marker`. The room is closed.
+    async fn room_with_marker(
+        store: &Store,
+        writer: &mut HubWriter,
+        name: &str,
+        marker: &str,
+    ) -> Room {
+        let row = room(name);
+        let (h, a) = (human(&row), agent(&row, "a"));
+        writer
+            .create_room(&row, &[a.clone(), h.clone()])
+            .await
+            .unwrap();
+        let body = NewMessage {
+            body: marker.repeat(20),
+            ..draft(&row, &h, &[&a])
+        };
+        writer
+            .append_message(&body, std::slice::from_ref(&a.id))
+            .await
+            .unwrap();
+        let supervisor = store.supervisor();
+        let session = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from(format!("{name}-vendor")),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let turn = TurnId::from(format!("{name}-turn"));
+        supervisor
+            .begin_turn(&NewTurn {
+                id: turn.clone(),
+                member: a.id.clone(),
+                session,
+                trigger: TurnTrigger::Delivery,
+                input: marker.to_owned(),
+            })
+            .await
+            .unwrap();
+        supervisor
+            .append_turn_event(
+                &turn,
+                0,
+                TurnEventKind::Text,
+                &serde_json::json!({ "text": marker }),
+            )
+            .await
+            .unwrap();
+        supervisor
+            .open_approval(&NewApproval {
+                member_id: a.id.clone(),
+                room_id: row.id.clone(),
+                turn_id: Some(turn),
+                permission_id: PermissionId::from("p-1"),
+                tool: "Bash".into(),
+                input_json: serde_json::json!({ "command": marker }).to_string(),
+                match_key: "Bash:cat".into(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .set_room_state(&row.id, RoomState::Closed, None)
+            .await
+            .unwrap()
+    }
+
+    /// True when the file holds `marker`. A missing file holds nothing.
+    fn file_has(path: &std::path::Path, marker: &str) -> bool {
+        std::fs::read(path).is_ok_and(|bytes| {
+            bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        })
+    }
+
+    /// Design-m4 8.3: after a delete, the text of the room is in neither the
+    /// database file nor the WAL file (`secure_delete` and the checkpoint
+    /// of `delete_room`). The text of another room stays, so the search
+    /// works.
+    #[tokio::test]
+    async fn delete_room_leaves_no_text_of_the_room_in_the_files() {
+        let (dir, store, mut writer) = open().await;
+        // The write connection, which runs `delete_room`, deletes securely.
+        let secure: i64 = sqlx::query_scalar("PRAGMA secure_delete")
+            .fetch_one(&store.writer)
+            .await
+            .unwrap();
+        assert_eq!(secure, 1);
+
+        let gone = "MARKER-of-the-deleted-room-5d1e";
+        let kept = "MARKER-of-the-kept-room-9b72";
+        let alpha = room_with_marker(&store, &mut writer, "alpha", gone).await;
+        room_with_marker(&store, &mut writer, "beta", kept).await;
+        let database = dir.path().join(super::super::DATABASE_FILE);
+        let wal = dir
+            .path()
+            .join(format!("{}-wal", super::super::DATABASE_FILE));
+        // Before the delete, the text is in the files.
+        writer.checkpoint().await;
+        assert!(file_has(&database, gone));
+
+        writer.delete_room(&alpha.id).await.unwrap();
+        assert!(
+            !file_has(&database, gone),
+            "the database file holds the text"
+        );
+        assert!(!file_has(&wal, gone), "the WAL file holds the text");
+        assert!(file_has(&database, kept) || file_has(&wal, kept));
+    }
+
+    /// The delete is one transaction: a failed statement in it leaves each
+    /// row (the crash case: SQLite rolls back an open transaction at the
+    /// next open).
+    #[tokio::test]
+    async fn a_failed_delete_leaves_each_row() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = seed(&store, &mut writer, "alpha").await;
+        let before = counts(&store, &alpha).await;
+        // A trigger makes the last statement fail.
+        sqlx::query(
+            "CREATE TRIGGER keep_rooms BEFORE DELETE ON rooms \
+             BEGIN SELECT RAISE(ABORT, 'kept'); END",
+        )
+        .execute(&store.writer)
+        .await
+        .unwrap();
+        writer.delete_room(&alpha.room.id).await.unwrap_err();
+        sqlx::query("DROP TRIGGER keep_rooms")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        assert_eq!(counts(&store, &alpha).await, before);
     }
 }

@@ -7,8 +7,10 @@
 
 use tauri::State;
 
-use super::support::{ready, supervisor_error};
+use super::support::{hub_error, ready, supervisor_error};
 use crate::error::CommandError;
+use crate::hub::HubError;
+use crate::hub::validate::check_keep_text;
 use crate::model::{ContextRequest, ContextTrigger, MemberId};
 use crate::state::{Core, CoreState};
 
@@ -26,7 +28,10 @@ pub async fn compact_member(
     compact_member_with(&*ready(&core, "compact_member").await?, member_id, keep).await
 }
 
-/// The body of [`compact_member`].
+/// The body of [`compact_member`]. A keep text over
+/// [`crate::hub::validate::MAX_KEEP_BYTES`] gives `invalid` with a text that
+/// names the limit (`docs/design-m4.md`, section 13.3), and the supervisor
+/// gets no request.
 ///
 /// # Errors
 ///
@@ -38,6 +43,10 @@ pub async fn compact_member_with(
 ) -> Result<(), CommandError> {
     const COMMAND: &str = "compact_member";
     tracing::debug!(command = COMMAND, member = %member_id, "command");
+    if let Some(text) = keep.as_deref() {
+        check_keep_text(text)
+            .map_err(|error| hub_error(COMMAND, HubError::InvalidSettings(error)))?;
+    }
     core.supervisors()
         .context(
             member_id,
