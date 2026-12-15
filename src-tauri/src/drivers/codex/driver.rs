@@ -5,7 +5,10 @@
 //! `start` and `resume` do the checks of PRD 6.1 before `SessionReady`, in
 //! this order:
 //!
-//! 1. `account/read`: the route must be the subscription (#32).
+//! 1. `account/read`: the route must be the route of `DriverContext.route`
+//!    (#32; M4, `docs/design-m4.md`, section 6.4): `account.type: "chatgpt"`
+//!    for the subscription, `"apiKey"` (a key that `codex login
+//!    --with-api-key` stored) for the API-key route, and nothing else.
 //! 2. `model/list`: the model and the effort must be in the list (PRD 6.3).
 //! 3. `config/read {cwd}`: the names of the configured MCP servers (#9). The
 //!    driver reads only the names, and never logs the result.
@@ -24,8 +27,12 @@
 //! Edit in worktree, the approval requests and their answers, `interrupt`,
 //! `compact`, `set_model`, `set_permission_preset`, `list_sessions` and
 //! `describe_session`. The driver keeps the preset, the model and the effort
-//! ([`TurnSettings`]) and sends them on each `turn/start`. `steer` stays
-//! `Unsupported` (decision 1).
+//! ([`TurnSettings`]) and sends them on each `turn/start`.
+//!
+//! M4 (`docs/design-m4.md`, sections 7.2 and 7.3) adds `steer`:
+//! `turn/steer` with `expectedTurnId` and `clientUserMessageId` = the input
+//! ID, into the active turn of the driver only (`AppServer::steer`). The
+//! route check reads the route of the context.
 //!
 //! The driver never writes the configuration of Codex: it sends no write
 //! request of the configuration, and no answer carries a rule that Codex
@@ -108,6 +115,9 @@ pub struct CodexDriver {
     in_call: bool,
     /// A call future was dropped. Only `shutdown` is valid now.
     broken: bool,
+    /// M4: the route that `ProviderService::ready` chose. The start check
+    /// accepts only this route (`docs/design-m4.md`, section 6.4).
+    route: Route,
 }
 
 impl CodexDriver {
@@ -116,6 +126,7 @@ impl CodexDriver {
         server: Arc<AppServer>,
         handle: MemberHandle,
         options: CodexOptions,
+        route: Route,
     ) -> Self {
         Self {
             member,
@@ -127,6 +138,7 @@ impl CodexDriver {
             options,
             in_call: false,
             broken: false,
+            route,
         }
     }
 
@@ -189,7 +201,7 @@ impl CodexDriver {
         // The settings that need no request: the preset, the working
         // directory and the model name. M1 maps only Full auto.
         protocol::thread_start_params(cfg, &[])?;
-        check_route(server, &self.options).await?;
+        let route = check_route(server, &self.options, self.route).await?;
         let models = list_models(server, &self.options).await?;
         check_model(cfg, &models)?;
         let session = match open_checked_thread(server, self.key, cfg, resume, &self.options).await
@@ -204,7 +216,7 @@ impl CodexDriver {
             self.key,
             DriverEvent::SessionReady {
                 session_id: session.clone(),
-                route: Route::Subscription,
+                route,
             },
         )?;
         // `SessionReady` reaches the supervisor before the call returns: the
@@ -288,14 +300,15 @@ impl CodexDriver {
 }
 
 /// The tested values of PRD 6.1 (`docs/drivers.md`, "Capabilities";
-/// `docs/design-m3.md`, section 5.1). `steer` stays `false` in M3 (decision
-/// 1). `compact_keep` is `false`: `thread/compact/start` has no keep text
-/// (#11). The factory gives the same value.
+/// `docs/design-m3.md`, section 5.1). M4: `steer` is `true` (tested on
+/// codex-cli 0.177.4, #315; `docs/design-m4.md`, section 7.2).
+/// `compact_keep` is `false`: `thread/compact/start` has no keep text (#11).
+/// The factory gives the same value.
 pub(crate) fn codex_capabilities() -> Capabilities {
     Capabilities {
         resume: true,
         list_sessions: true,
-        steer: false,
+        steer: true,
         compact: true,
         compact_keep: false,
         set_model_live: true,
@@ -355,8 +368,14 @@ impl AgentDriver for CodexDriver {
         result
     }
 
-    async fn steer(&mut self, _input: TurnInput) -> DriverResult<()> {
-        Err(DriverError::Unsupported("steer (M3)"))
+    /// `turn/steer` into the running turn of the driver (`docs/design-m4.md`,
+    /// sections 7.2 and 7.3). Returns after the write, with no `.await`: the
+    /// call cannot be dropped in its middle. `NotSteerable` writes nothing.
+    async fn steer(&mut self, input: TurnInput) -> DriverResult<()> {
+        let server = self.begin("steer")?;
+        let result = server.steer(self.key, &input);
+        self.in_call = false;
+        result
     }
 
     /// Returns after the write, with no `.await`: the call cannot be dropped
@@ -471,7 +490,15 @@ impl Drop for CodexDriver {
 }
 
 /// The positive route check of PRD 5 (d) with no turn: `account/read` (#32).
-async fn check_route(server: &AppServer, options: &CodexOptions) -> DriverResult<()> {
+/// Only the `expected` route passes (`docs/design-m4.md`, section 6.4): the
+/// check fails closed. Codex reads no route signal in a turn (section 6.3),
+/// so this check runs at each start and each resume. The error texts hold no
+/// part of the result and of the environment.
+async fn check_route(
+    server: &AppServer,
+    options: &CodexOptions,
+    expected: Route,
+) -> DriverResult<Route> {
     // The result holds the e-mail address and the plan: never log it.
     let result = server
         .call(
@@ -481,14 +508,25 @@ async fn check_route(server: &AppServer, options: &CodexOptions) -> DriverResult
         )
         .await?
         .map_err(|error| failed_with_code("account/read", &error))?;
-    match protocol::route_from_account_read(&result) {
-        Ok(Route::Subscription) => Ok(()),
+    route_check(protocol::route_from_account_read(&result), expected)
+}
+
+/// The decision of [`check_route`] for the route that `account/read` gave.
+fn route_check(read: Result<Route, RouteProblem>, expected: Route) -> DriverResult<Route> {
+    match read {
+        Ok(route) if route == expected => Ok(route),
         Ok(Route::ApiKey) => Err(DriverError::StartCheck {
             check: StartCheck::Route,
             message: format!(
-                "Codex uses a stored API key. M1 runs each agent on the subscription login. \
-                 Run `{LOGIN_COMMAND}` in a terminal, then retry."
+                "Codex uses a stored API key, and the app runs this agent on the \
+                 subscription login. Run `{LOGIN_COMMAND}` in a terminal, then retry."
             ),
+        }),
+        Ok(Route::Subscription) => Err(DriverError::StartCheck {
+            check: StartCheck::Route,
+            message: "Codex uses the subscription login, and the app chose the API-key \
+                      route for this agent. Retry the agent."
+                .into(),
         }),
         Err(RouteProblem::LoginNeeded) => Err(DriverError::LoginNeeded(format!(
             "Codex has no login. Run `{LOGIN_COMMAND}` in a terminal, then retry."
@@ -600,9 +638,7 @@ async fn open_checked_thread(
     if thread.model_provider.as_deref() != Some(SUBSCRIPTION_PROVIDER) {
         return Err(DriverError::StartCheck {
             check: StartCheck::Route,
-            message: "the thread does not use the OpenAI model provider of the subscription \
-                      login"
-                .into(),
+            message: "the thread does not use the OpenAI model provider of the login".into(),
         });
     }
     check_servers(server, key, &thread.id, options).await?;
@@ -912,12 +948,61 @@ mod tests {
         ));
     }
 
+    /// M4 (design-m4 6.4): the start check accepts `chatgpt` only on the
+    /// subscription route and `apiKey` only on the API-key route, and fails
+    /// closed for each other answer on each route. No text holds a key or a
+    /// value of the environment: the check sees only the account type.
+    #[test]
+    fn the_route_check_accepts_only_the_expected_route() {
+        for expected in [Route::Subscription, Route::ApiKey] {
+            for read in [Route::Subscription, Route::ApiKey] {
+                let result = route_check(Ok(read), expected);
+                if read == expected {
+                    assert_eq!(result.unwrap(), expected);
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(
+                            error,
+                            DriverError::StartCheck {
+                                check: StartCheck::Route,
+                                ..
+                            }
+                        ),
+                        "{read:?} on {expected:?}: {error:?}"
+                    );
+                }
+            }
+            assert!(matches!(
+                route_check(Err(RouteProblem::LoginNeeded), expected),
+                Err(DriverError::LoginNeeded(_))
+            ));
+            for problem in [
+                RouteProblem::OtherProvider,
+                RouteProblem::UnknownAccountType,
+            ] {
+                assert!(matches!(
+                    route_check(Err(problem), expected),
+                    Err(DriverError::StartCheck {
+                        check: StartCheck::Route,
+                        ..
+                    })
+                ));
+            }
+            assert!(matches!(
+                route_check(Err(RouteProblem::Shape("x")), expected),
+                Err(DriverError::Protocol(_))
+            ));
+        }
+    }
+
     #[test]
     fn open_error_maps_the_tested_error_texts() {
         let id = SessionId::from("t-1");
         let error = |message: &str| RpcError {
             code: -32600,
             message: message.into(),
+            info: None,
         };
         assert!(matches!(
             open_error("thread/resume", error("no rollout found for thread id t-1"), Some(&id)),
@@ -971,7 +1056,8 @@ mod tests {
                 "thread/resume",
                 RpcError {
                     code: -32603,
-                    message: busy.into()
+                    message: busy.into(),
+                    info: None,
                 },
                 Some(&id)
             ),
