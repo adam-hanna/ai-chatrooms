@@ -316,13 +316,17 @@ async fn no_turn_starts_on_the_key_driver_after_the_release_returned() {
         // old driver, the machine gives its `FinishInputs` before the
         // `DropDriver` of the same step. So wait for the shutdown of the
         // driver of the key and for the launch after it.
-        eventually(&h.sink, &format!("round {round}: a shutdown and a new launch"), async || {
-            let calls = h.fake.calls(&member);
-            calls[before..]
-                .iter()
-                .position(|call| *call == FakeCall::Shutdown)
-                .is_some_and(|shutdown| calls[before + shutdown..].iter().any(is_launch))
-        })
+        eventually(
+            &h.sink,
+            &format!("round {round}: a shutdown and a new launch"),
+            async || {
+                let calls = h.fake.calls(&member);
+                calls[before..]
+                    .iter()
+                    .position(|call| *call == FakeCall::Shutdown)
+                    .is_some_and(|shutdown| calls[before + shutdown..].iter().any(is_launch))
+            },
+        )
         .await;
         let calls = h.fake.calls(&member);
         let shutdown = before
@@ -355,7 +359,12 @@ async fn no_turn_starts_on_the_key_driver_after_the_release_returned() {
             .iter()
             .position(|call| matches!(call, FakeCall::Prompt(text) if text.contains(&body)))
             .map(|index| before + index)
-            .unwrap_or_else(|| panic!("round {round}: the message did not run: {:?}", &calls[before..]));
+            .unwrap_or_else(|| {
+                panic!(
+                    "round {round}: the message did not run: {:?}",
+                    &calls[before..]
+                )
+            });
         assert!(
             ran < returned_at || ran > relaunch,
             "round {round}: {:?}",
@@ -482,7 +491,10 @@ async fn a_stop_of_the_core_during_the_first_turn_gives_no_second_route_changed(
     })
     .await;
     // The first turn did not end, and the stored route is the key.
-    assert_eq!(state_of(&core, &room, "worker").await, MemberState::Starting);
+    assert_eq!(
+        state_of(&core, &room, "worker").await,
+        MemberState::Starting
+    );
     let stored = core.store().member(&member).await.unwrap().unwrap();
     assert_eq!(stored.status.route, Some(Route::ApiKey));
     h.shut_down(&core).await;

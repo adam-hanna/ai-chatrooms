@@ -1820,9 +1820,9 @@ mod tests {
             let event_at = effects
                 .iter()
                 .position(|effect| matches!(effect, Effect::RoomEvent(_)));
-            let status_at = effects.iter().position(|effect| {
-                matches!(effect, Effect::SetStatus(status) if status.route == Some(route))
-            });
+            let status_at = effects.iter().position(
+                |effect| matches!(effect, Effect::SetStatus(status) if status.route == Some(route)),
+            );
             match event_at {
                 Some(event_at) => assert!(
                     status_at.is_some_and(|status_at| status_at > event_at),
@@ -1866,7 +1866,8 @@ mod tests {
         // In the first actor, the new launch on the subscription gives the
         // event and its status.
         let effects = step(&mut m, sub_ready("s3"));
-        assert!(has(&effects, |effect| *effect == route_changed(Route::Subscription)));
+        assert!(has(&effects, |effect| *effect
+            == route_changed(Route::Subscription)));
         assert!(
             has(&effects, |effect| matches!(
                 effect,
