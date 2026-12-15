@@ -29,8 +29,17 @@
 //! | --- | --- | --- |
 //! | `l1` | L1.1 to L1.4: Claude steer at a tool boundary, two steers in one turn, an interrupt with `cancel_queued` and a waiting steer, a steer held as the next turn | 3 |
 //! | `l2` | L2.1 to L2.4: Codex `clientUserMessageId`, two steers in one turn, a steer then `turn/interrupt` (kept or not kept), a steer during `thread/compact/start` | 3 and 1 compaction step |
+//! | `l5` | L5.1 to L5.4 (issue #325): the API-key route with the key of the owner: one Claude turn and one Codex turn on the key, the opt-in off, and a new Codex login in a running `codex app-server` (an owner step) | 2, on the API key of the owner |
 //!
-//! Issue 3.2 adds a group `l5` (the API-key route) to `GROUPS`.
+//! `l5` runs only when the variable names it, and alone. Its turns are paid
+//! by the API key of the owner. The keys come only from `ANTHROPIC_API_KEY`
+//! and `OPENAI_API_KEY` of the run. The test never prints, logs or writes a
+//! key: it gives the OpenAI key to `codex login --with-api-key` on stdin,
+//! with `CODEX_HOME` in a new empty folder, and it hides the subscription
+//! logins with `CLAUDE_CONFIG_DIR` and `CODEX_HOME` in new empty folders. At
+//! the end it deletes those folders and checks that no file of the run, of
+//! its output folder or of its log holds a part of a key. `docs/drivers.md`,
+//! "M4 live checks", gives the steps of the owner.
 //!
 //! `AICHATROOMS_LIVE_M4_GROUPS` selects the groups: a comma list of the names
 //! above (the rules of `live_common::groups`). With no variable, each group
@@ -85,12 +94,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ai_chatrooms::bus_mcp::SERVER_NAME;
+use ai_chatrooms::bus_mcp::{BusEndpoints as _, SERVER_NAME};
 use ai_chatrooms::drivers::claude::launch::{self as claude_launch, SessionArg};
 use ai_chatrooms::drivers::claude::protocol::{ControlBody, control_request, user_message};
 use ai_chatrooms::drivers::codex::protocol as codex_proto;
 use ai_chatrooms::drivers::{LaunchConfig, claude, codex};
-use ai_chatrooms::model::{Effort, InputId, PermissionPreset, ProviderInstall, SessionId};
+use ai_chatrooms::model::{
+    CredentialState, Effort, InputId, PermissionPreset, ProviderInstall, Route, SessionId,
+};
 use ai_chatrooms::process::{
     ChildControl, ChildSpec, GracefulSignal, ManagedChild, ProcessSpawner,
 };
@@ -123,11 +134,14 @@ const TURN_CAP: usize = 7;
 const COMPACTION_CAP: usize = 1;
 
 /// The groups, their checks, their plan of real turns and their plan of
-/// compaction steps, in the order of the run (design-m4 15.3). Issue 3.2
-/// adds `l5`.
+/// compaction steps, in the order of the run (design-m4 15.3). The turns of
+/// `l5` are on the API key of the owner, not on the subscription: `l5` runs
+/// only alone, only when [`GROUPS_VAR`] names it ([`run_groups`]), and its
+/// plan is [`L5_TURN_CAP`].
 const GROUPS: &[(&str, &[&str], usize, usize)] = &[
     ("l1", &["L1.1", "L1.2", "L1.3", "L1.4"], 3, 0),
     ("l2", &["L2.1", "L2.2", "L2.3", "L2.4"], 3, 1),
+    ("l5", &["L5.1", "L5.2", "L5.3", "L5.4"], L5_TURN_CAP, 0),
 ];
 
 /// The variable that selects the groups of a run (a comma list).
@@ -229,6 +243,21 @@ fn chosen_groups_os(value: Option<&std::ffi::OsStr>) -> Result<Vec<&'static str>
 /// [`chosen_groups_os`] of a text.
 fn chosen_groups(value: Option<&str>) -> Result<Vec<&'static str>, String> {
     chosen_groups_os(value.map(std::ffi::OsStr::new))
+}
+
+/// The groups of a run, with the rules of `l5`: with no variable, each
+/// group but `l5` runs; `l5` runs only when the variable names it, and then
+/// alone (its turns are on the key of the owner, and it needs an owner step).
+fn run_groups(value: Option<&std::ffi::OsStr>) -> Result<Vec<&'static str>, String> {
+    let mut groups = chosen_groups_os(value)?;
+    if value.is_none() {
+        groups.retain(|group| *group != "l5");
+    } else if groups.contains(&"l5") && groups.len() > 1 {
+        return Err(format!(
+            "the group l5 runs alone: set {GROUPS_VAR}=l5 (it spends the API key of the owner)"
+        ));
+    }
+    Ok(groups)
 }
 
 /// True when one of `groups` is in `of`.
@@ -1422,6 +1451,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let output = std::process::Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env_remove(L5_CLAUDE_KEY_VAR)
+        .env_remove(L5_CODEX_KEY_VAR)
         .envs(git_env())
         .stdin(std::process::Stdio::null())
         .output()
@@ -2516,13 +2547,15 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 
 type GroupFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
 
-/// The code of a group. A group with no code (a new name in `GROUPS`, for
-/// example `l5` before issue 3.2 adds its code) is an error, so that it never
-/// spends the plan of another group.
+/// The code of a group. A group with no code (a new name in `GROUPS`) is an
+/// error, so that it never spends the plan of another group. `l5` has its
+/// own code: it never runs the code of `l1` or `l2`.
 fn group_future<'a>(ctx: &'a Ctx, group: &str) -> GroupFuture<'a> {
     match group {
         "l1" => Box::pin(group_l1(ctx)),
         "l2" => Box::pin(group_l2(ctx)),
+        // Issue 3.2: the API-key route, with its own code, keys and cap.
+        "l5" => Box::pin(group_l5(ctx)),
         other => {
             let error = format!("the group {other} has no code in this test");
             Box::pin(async move { Err(error) })
@@ -2573,6 +2606,1009 @@ async fn run_group(ctx: &Ctx, group: &'static str) {
 }
 
 // ---------------------------------------------------------------------------
+// L5: the API-key route (issue #325)
+// ---------------------------------------------------------------------------
+
+/// The variable of the Anthropic key of L5. The owner exports it in the
+/// shell of the one run. The app keeps it for the Claude drivers only on the
+/// API-key route (design-m4 6.3).
+const L5_CLAUDE_KEY_VAR: &str = "ANTHROPIC_API_KEY";
+
+/// The variable of the OpenAI key of L5. The test gives it to `codex login
+/// --with-api-key` on stdin, with `CODEX_HOME` in a new empty folder. It is
+/// a Codex route variable, so no agent process gets it.
+const L5_CODEX_KEY_VAR: &str = "OPENAI_API_KEY";
+
+/// The hard stop of the real turns of L5: one turn of each CLI, on the key
+/// of the owner (design-m4 15.3). The plan of `l5` in [`GROUPS`] is this
+/// value, and `l5` runs alone.
+const L5_TURN_CAP: usize = 2;
+
+/// The longest wait for the owner step of L5.4 (`codex login` in the
+/// throwaway `CODEX_HOME`).
+const L5_LOGIN_WAIT: Duration = Duration::from_secs(8 * 60);
+
+/// The time between two checks of the Codex login during the owner step.
+const L5_LOGIN_POLL: Duration = Duration::from_secs(5);
+
+/// The longest wait for `codex login --with-api-key`.
+const L5_KEY_LOGIN_LIMIT: Duration = Duration::from_secs(60);
+
+/// The text of the one turn of each CLI.
+const L5_TURN_TEXT: &str = "Reply with only the word OK. Use no tool.";
+
+/// The keys of the run. `Debug` shows only the count. The values are never
+/// printed, logged or written by the test.
+struct Keys(Vec<String>);
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Keys({})", self.0.len())
+    }
+}
+
+/// The keys of the L5 run, for the leak check of the output folder at the
+/// end of the test.
+static L5_KEYS: OnceLock<Keys> = OnceLock::new();
+
+/// The value of a key variable of L5. The error names the variable, never a
+/// value.
+fn l5_key(var: &str, value: Option<std::ffi::OsString>) -> Result<String, String> {
+    let value = value
+        .and_then(|value| value.into_string().ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!("L5 needs {var}: export it in the shell of this one run (never in a file)")
+        })?;
+    if value.len() < 20 || value.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
+        return Err(format!("{var} does not look like an API key"));
+    }
+    Ok(value)
+}
+
+/// The parts of a key that the leak check looks for: the whole key and each
+/// part of 16 characters (a log can cut a value).
+fn key_parts(key: &str) -> Vec<&str> {
+    const PART: usize = 16;
+    let mut parts = vec![key];
+    if key.is_ascii() && key.len() > PART {
+        parts.extend((0..=key.len() - PART).map(|at| &key[at..at + PART]));
+    }
+    parts
+}
+
+/// The files below `root` that hold a part of a key: their paths, never the
+/// content. A link is not followed.
+fn files_with_keys(root: &Path, keys: &Keys) -> Vec<String> {
+    let parts: Vec<&str> = keys.0.iter().flat_map(|key| key_parts(key)).collect();
+    let mut hits = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                let text = std::fs::read(&path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
+                if parts.iter().any(|part| text.contains(part)) {
+                    hits.push(
+                        path.strip_prefix(root)
+                            .unwrap_or(&path)
+                            .display()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    hits.sort();
+    hits
+}
+
+/// The form of a JSON value with no value: each leaf becomes its type name.
+/// The results of L5 hold forms, so that no account fact goes in a file.
+fn shape(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), shape(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().take(1).map(shape).collect()),
+        Value::String(_) => json!("string"),
+        Value::Number(_) => json!("number"),
+        Value::Bool(_) => json!("bool"),
+        Value::Null => Value::Null,
+    }
+}
+
+/// A short text of a value of a field that names a source or a state (for
+/// example `apiKeySource`), never a free text: at most 40 characters of
+/// letters, digits, `_`, `-` and `.`.
+fn name_value(value: &Value) -> String {
+    match value {
+        Value::String(text)
+            if text.len() <= 40
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) =>
+        {
+            format!("{text:?}")
+        }
+        Value::String(_) => "a text".to_owned(),
+        Value::Null => "null".to_owned(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(_) => "a number".to_owned(),
+        Value::Object(_) | Value::Array(_) => "an object".to_owned(),
+    }
+}
+
+/// The facts of signal 1, signal 2, the `rate_limit_event` and the result of
+/// a recorded Claude turn (design-m4 15.3, L5).
+fn l5_claude_facts(lines: &[Value]) -> Vec<String> {
+    let mut facts = Vec::new();
+    for value in lines {
+        let account = &value["response"]["response"]["account"];
+        if value["type"] == "control_response" && account.is_object() {
+            let fields: Vec<String> = ["apiProvider", "apiKeySource", "tokenSource"]
+                .iter()
+                .map(|key| format!("{key} {}", name_value(&account[*key])))
+                .collect();
+            facts.push(format!(
+                "signal 1 (initialize account): {}; subscriptionType present: {}; keys {:?}",
+                fields.join(", "),
+                yes_no(account.get("subscriptionType").is_some()),
+                account
+                    .as_object()
+                    .map(|map| map.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            ));
+        }
+        if value["type"] == "system" && value["subtype"] == "init" {
+            facts.push(format!(
+                "signal 2 (system/init): apiKeySource {}, served_by_anthropic {}",
+                name_value(&value["apiKeySource"]),
+                name_value(&value["served_by_anthropic"])
+            ));
+        }
+        if value["type"] == "rate_limit_event" {
+            facts.push(format!(
+                "rate_limit_event: status {}; form {}",
+                name_value(&value["rate_limit_info"]["status"]),
+                shape(value)
+            ));
+        }
+        if value["type"] == "result" {
+            let usage: Vec<String> = value["modelUsage"]
+                .as_object()
+                .map(|models| {
+                    models
+                        .values()
+                        .map(|usage| {
+                            format!(
+                                "provider {}, costBasis {}",
+                                name_value(&usage["provider"]),
+                                name_value(&usage["costBasis"])
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            facts.push(format!(
+                "result: subtype {}, is_error {}, terminal_reason {}, total_cost_usd {}, \
+                 modelUsage [{}]",
+                name_value(&value["subtype"]),
+                name_value(&value["is_error"]),
+                name_value(&value["terminal_reason"]),
+                value["total_cost_usd"],
+                usage.join("; ")
+            ));
+        }
+    }
+    facts
+}
+
+/// The facts of the route check, the model provider, the rate-limit
+/// notifications and the result of a recorded Codex turn.
+fn l5_codex_facts(lines: &[Value]) -> Vec<String> {
+    let mut facts = Vec::new();
+    let mut limits = 0;
+    for value in lines {
+        let result = &value["result"];
+        if result.get("account").is_some() && result.get("requiresOpenaiAuth").is_some() {
+            facts.push(format!(
+                "signal 1 (account/read): {:?}; account type {}",
+                codex_proto::route_from_account_read(result),
+                name_value(&result["account"]["type"])
+            ));
+        }
+        if let Some(provider) = result["thread"]["modelProvider"]
+            .as_str()
+            .or_else(|| result["modelProvider"].as_str())
+        {
+            facts.push(format!(
+                "thread modelProvider {}",
+                name_value(&json!(provider))
+            ));
+        }
+        match value["method"].as_str() {
+            Some("account/rateLimits/updated") => {
+                limits += 1;
+                if limits == 1 {
+                    facts.push(format!(
+                        "account/rateLimits/updated form {}",
+                        shape(&value["params"])
+                    ));
+                }
+            }
+            Some("turn/completed") => facts.push(format!(
+                "turn/completed: status {}, error {}",
+                name_value(&value["params"]["turn"]["status"]),
+                shape(&value["params"]["turn"]["error"])
+            )),
+            Some("error") => facts.push(format!(
+                "error: codexErrorInfo {}, willRetry {}",
+                shape(&value["params"]["error"]["codexErrorInfo"]),
+                name_value(&value["params"]["willRetry"])
+            )),
+            _ => {}
+        }
+    }
+    facts.push(format!(
+        "account/rateLimits/updated notifications: {limits}"
+    ));
+    facts
+}
+
+/// What `l5_turn` gives: the route of `SessionReady`, the stop of the turn,
+/// the brief events, and the count of `TurnStarted`.
+struct L5Turn {
+    route: Route,
+    stop: Option<ai_chatrooms::drivers::StopReason>,
+    briefs: Vec<String>,
+    started: usize,
+}
+
+/// The parts of the L5 run: a store, a hub with one room, the bus, the
+/// provider service of the real CLIs with the login hidden, and the throwaway
+/// login folders. The drop stops each process and deletes the login folders,
+/// also when the group fails or its time limit ends.
+struct L5 {
+    login: Option<tempfile::TempDir>,
+    codex_home: PathBuf,
+    _data: tempfile::TempDir,
+    store: ai_chatrooms::store::Store,
+    manager: Arc<ai_chatrooms::process::ProcessManager>,
+    service: Arc<ai_chatrooms::cli_env::ProviderService>,
+    hub: ai_chatrooms::hub::HubHandle,
+    bus: Arc<ai_chatrooms::bus_mcp::BusServer>,
+    room: ai_chatrooms::model::RoomId,
+    members: BTreeMap<&'static str, ai_chatrooms::model::MemberId>,
+    work: PathBuf,
+    /// The real CLIs (for the commands that are not agents).
+    codex_cli: PathBuf,
+}
+
+impl Drop for L5 {
+    fn drop(&mut self) {
+        if !self.manager.live_children().is_empty() {
+            self.manager.stop_all_blocking(Duration::from_secs(3));
+        }
+        if let Some(login) = self.login.take() {
+            let path = login.path().to_path_buf();
+            if let Err(error) = login.close() {
+                eprintln!("LIVE l5: cannot delete the login folders: {error}");
+            }
+            if path.exists() {
+                eprintln!("LIVE l5: the login folders are still on the disk; delete them");
+            }
+        }
+    }
+}
+
+/// The settings of the opt-in of both providers.
+fn l5_settings(on: bool) -> ai_chatrooms::model::ProviderSettings {
+    ai_chatrooms::model::ProviderSettings {
+        api_key_fallback: [CLAUDE, CODEX]
+            .into_iter()
+            .map(|id| (ai_chatrooms::model::ProviderId::from(id), on))
+            .collect(),
+    }
+}
+
+impl L5 {
+    /// Makes the parts. The probe result is the environment of the test with
+    /// `CLAUDE_CONFIG_DIR` and `CODEX_HOME` in new empty folders: the
+    /// subscription logins of the owner are hidden (`docs/drivers.md`,
+    /// "macOS: where the login is").
+    async fn new(ctx: &Ctx) -> Result<Self, String> {
+        use ai_chatrooms::cli_env::{Probe, ProviderOptions, ProviderService, test_catalog};
+        use ai_chatrooms::model::{NewAgent, NewRoom, ProviderId};
+        let login = tempfile::Builder::new()
+            .prefix("aichatrooms-l5-login-")
+            .tempdir()
+            .map_err(|error| format!("cannot make the login folder: {error}"))?;
+        let claude_dir = login.path().join("claude-config");
+        let codex_home = login.path().join("codex-home");
+        for dir in [&claude_dir, &codex_home] {
+            ai_chatrooms::process::platform::create_private_dir_all(dir)
+                .map_err(|error| format!("cannot make a login folder: {error}"))?;
+        }
+        let data = tempfile::tempdir().map_err(|error| format!("a folder: {error}"))?;
+        let store =
+            ai_chatrooms::store::Store::open(&data.path().join(ai_chatrooms::store::DATABASE_FILE))
+                .await
+                .map_err(|error| format!("cannot open the store: {error}"))?;
+        let manager = ai_chatrooms::process::ProcessManager::without_watchdog(store.process_log());
+        let sink = Arc::new(live_common::Sink::default());
+        let catalog = test_catalog(&[]);
+        let claude_factory = claude::factory::new_factory(
+            ai_chatrooms::catalog::builtin_entry(CLAUDE)
+                .map_err(|error| format!("the catalog: {error}"))?,
+        );
+        let codex_factory = codex::factory::new_factory(
+            ai_chatrooms::catalog::builtin_entry(CODEX)
+                .map_err(|error| format!("the catalog: {error}"))?,
+        );
+        let claude_cli = live_common::real_cli(&claude_factory);
+        let codex_cli = live_common::real_cli(&codex_factory);
+        let records = ctx.record_dir("l5");
+        let probe = live_common::probe_env(&[
+            ("CLAUDE_CONFIG_DIR", &claude_dir.to_string_lossy()),
+            ("CODEX_HOME", &codex_home.to_string_lossy()),
+        ]);
+        let options = ProviderOptions {
+            probe: Probe::Given(probe),
+            cli_paths: BTreeMap::from([
+                (
+                    ProviderId::from(CLAUDE),
+                    recording_cli(&records, CLAUDE, &claude_cli),
+                ),
+                (
+                    ProviderId::from(CODEX),
+                    recording_cli(&records, CODEX, &codex_cli),
+                ),
+            ]),
+            check_cli: true,
+            catalog,
+        };
+        let service = ProviderService::start_with(
+            vec![claude_factory, codex_factory],
+            store.clone(),
+            Arc::clone(&sink) as Arc<dyn ai_chatrooms::events::EventSink>,
+            Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
+            options,
+        )
+        .await;
+        let writer = store
+            .take_hub_writer()
+            .map_err(|error| format!("the hub writer: {error}"))?;
+        let (hub, _hub_task) = ai_chatrooms::hub::spawn_hub(
+            writer,
+            store.clone(),
+            Arc::new(live_common::NoLink),
+            sink as Arc<dyn ai_chatrooms::events::EventSink>,
+        );
+        let work = ctx.dir("l5-work")?;
+        new_repo(&work)?;
+        let agents = [CLAUDE, CODEX]
+            .into_iter()
+            .map(|provider| NewAgent {
+                name: format!("l5-{provider}"),
+                role: "a test agent".to_owned(),
+                provider: ProviderId::from(provider),
+                model: None,
+                effort: None,
+                prompt: String::new(),
+                is_moderator: false,
+                worktree: false,
+                permission_preset: PermissionPreset::Ask,
+                context_policy: None,
+                compact_threshold: None,
+            })
+            .collect();
+        let snapshot = hub
+            .create_room(NewRoom {
+                name: "l5".to_owned(),
+                brief: "The live check L5.".to_owned(),
+                repo_path: work.to_string_lossy().into_owned(),
+                agents,
+                base_branch: None,
+                settings: Default::default(),
+            })
+            .await
+            .map_err(|error| format!("cannot make the room: {error}"))?;
+        let members = [CLAUDE, CODEX]
+            .into_iter()
+            .filter_map(|provider| {
+                snapshot
+                    .members
+                    .iter()
+                    .find(|member| member.name == format!("l5-{provider}"))
+                    .map(|member| (provider, member.id.clone()))
+            })
+            .collect();
+        let bus = ai_chatrooms::bus_mcp::BusServer::start(hub.clone(), store.clone())
+            .await
+            .map_err(|error| format!("cannot start the bus: {error}"))?;
+        Ok(Self {
+            login: Some(login),
+            codex_home,
+            _data: data,
+            store,
+            manager,
+            service,
+            hub,
+            bus,
+            room: snapshot.room.id,
+            members,
+            work,
+            codex_cli,
+        })
+    }
+
+    fn status(&self, provider: &str) -> Result<ai_chatrooms::model::ProviderStatus, String> {
+        self.service
+            .statuses()
+            .into_iter()
+            .find(|status| status.id.as_str() == provider)
+            .ok_or_else(|| format!("no status of {provider}"))
+    }
+
+    /// The facts of the statuses: credential, route, opt-in and usable.
+    fn statuses_text(&self) -> String {
+        self.service
+            .statuses()
+            .iter()
+            .map(|status| {
+                format!(
+                    "{}: credential {}, route {:?}, opt-in {}, usable {}",
+                    status.id,
+                    status.credential,
+                    status.route,
+                    status.api_key_fallback,
+                    status.usable
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// `codex login --with-api-key` with `CODEX_HOME` in the throwaway
+    /// folder. The key goes only on stdin. The output is never read into a
+    /// result: it can show a part of the key.
+    async fn codex_key_login(&self, key: &str) -> Result<(), String> {
+        let spec = ChildSpec {
+            owner: "live-m4-l5".to_owned(),
+            program: self.codex_cli.clone(),
+            args: ["login", "--with-api-key"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+            env: self.service.env(),
+            extra_env: Vec::new(),
+            cwd: self.work.clone(),
+            graceful: GracefulSignal::Term,
+        };
+        if self.service.env().get("CODEX_HOME") != Some(self.codex_home.as_os_str()) {
+            return Err("CODEX_HOME of the agent environment is not the throwaway folder".into());
+        }
+        let ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            mut control,
+        } = self
+            .manager
+            .spawn(spec)
+            .await
+            .map_err(|error| format!("cannot start codex login: {error}"))?;
+        let mut stdin = stdin;
+        let mut line = key.as_bytes().to_vec();
+        line.push(b'\n');
+        stdin
+            .write_all(&line)
+            .await
+            .map_err(|error| format!("cannot write to codex login: {error}"))?;
+        drop(stdin);
+        // Read and drop the output, so that the pipes do not fill.
+        let wait = async {
+            tokio::join!(drain(stdout), drain(stderr));
+            control.wait().await
+        };
+        match tokio::time::timeout(L5_KEY_LOGIN_LIMIT, wait).await {
+            Ok(exit) if exit.code == Some(0) => Ok(()),
+            Ok(exit) => Err(format!(
+                "codex login --with-api-key failed (exit code {:?})",
+                exit.code
+            )),
+            Err(_) => {
+                self.manager.stop_all(Duration::from_secs(3)).await;
+                Err("codex login --with-api-key did not end in time".to_owned())
+            }
+        }
+    }
+
+    /// One turn of `provider` on the route of `ready`, through the real
+    /// driver of the app. The meter counts the turn before it starts.
+    async fn turn(&self, ctx: &Ctx, provider: &'static str, model: &str) -> Result<L5Turn, String> {
+        use ai_chatrooms::drivers::{
+            DriverContext, DriverEvent, EVENT_CHANNEL_CAPACITY, TurnInput,
+        };
+        let id = ai_chatrooms::model::ProviderId::from(provider);
+        let ready = self
+            .service
+            .ready(&id)
+            .await
+            .map_err(|error| format!("{provider} is not ready: {error}"))?;
+        if ready.route != Route::ApiKey {
+            return Err(format!(
+                "{provider} is on the route {:?}, not the API key; no turn",
+                ready.route
+            ));
+        }
+        // Only Claude gets its key variable; no agent gets the OpenAI key.
+        if ready.env.get(L5_CLAUDE_KEY_VAR).is_some() != (provider == CLAUDE)
+            || ready.env.get(L5_CODEX_KEY_VAR).is_some()
+        {
+            return Err(format!(
+                "the environment of {provider} has the wrong key variables; no turn"
+            ));
+        }
+        let member = self.members.get(provider).ok_or("no member")?.clone();
+        let scratch_dir = ctx.dir(&format!("l5-{provider}-scratch"))?;
+        let (events_tx, mut events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let mut driver = ready
+            .factory
+            .create(DriverContext {
+                member: member.clone(),
+                executable: ready.executable.clone(),
+                env: Arc::clone(&ready.env),
+                spawner: Arc::clone(&self.manager) as Arc<dyn ProcessSpawner>,
+                scratch_dir,
+                events: events_tx,
+                route: ready.route,
+            })
+            .await
+            .map_err(|error| format!("cannot make the {provider} driver: {error}"))?;
+        let bus_url = self
+            .bus
+            .issue(&ai_chatrooms::bus_mcp::MemberRef {
+                member,
+                room: self.room.clone(),
+            })
+            .map_err(|error| format!("cannot issue a bus URL: {error}"))?;
+        let cfg = LaunchConfig {
+            launch_env: ai_chatrooms::model::LaunchEnv::Native,
+            cwd: self.work.clone(),
+            model: Some(model.to_owned()),
+            effort: Some(Effort::Low),
+            instructions: INSTRUCTIONS.to_owned(),
+            bus_url,
+            permission_preset: PermissionPreset::Ask,
+        };
+        let run = async {
+            driver
+                .start(&cfg)
+                .await
+                .map_err(|error| format!("the start of {provider} failed: {error}"))?;
+            let mut seen = Vec::new();
+            let route = loop {
+                let event = tokio::time::timeout(REPLY_LIMIT * 3, events.recv())
+                    .await
+                    .map_err(|_| "no SessionReady in time".to_owned())?
+                    .ok_or("the event channel closed")?;
+                if let DriverEvent::SessionReady { route, .. } = &event {
+                    break *route;
+                }
+                seen.push(live_common::brief(&event));
+            };
+            if route != Route::ApiKey {
+                return Err(format!(
+                    "SessionReady of {provider} has the route {route:?}; no turn"
+                ));
+            }
+            ctx.meter.take("l5")?;
+            driver
+                .prompt(TurnInput {
+                    id: InputId::new_v7(),
+                    text: L5_TURN_TEXT.to_owned(),
+                })
+                .await
+                .map_err(|error| format!("the prompt of {provider} failed: {error}"))?;
+            let deadline = Instant::now() + TURN_LIMIT;
+            let mut started = 0;
+            let mut stop = None;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let Ok(Some(event)) = tokio::time::timeout(left, events.recv()).await else {
+                    break;
+                };
+                if matches!(event, DriverEvent::TurnStarted { .. }) {
+                    started += 1;
+                }
+                seen.push(live_common::brief(&event));
+                if let DriverEvent::TurnCompleted { stop: reason, .. } = &event {
+                    stop = Some(*reason);
+                    break;
+                }
+                if matches!(event, DriverEvent::Exited { .. }) {
+                    break;
+                }
+            }
+            Ok(L5Turn {
+                route,
+                stop,
+                briefs: seen,
+                started,
+            })
+        };
+        let result = run.await;
+        if let Err(error) = driver.shutdown().await {
+            println!("LIVE l5: the shutdown of the {provider} driver failed: {error}");
+        }
+        result
+    }
+}
+
+/// Reads a pipe to its end and drops the bytes.
+async fn drain<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) {
+    let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+}
+
+/// A raw `codex app-server` for L5.4: one process that runs across the owner
+/// step, so that the test can ask it `account/read` before and after the new
+/// login. It reads only the route of each answer: `account/read` holds the
+/// e-mail address of the owner ("Never log").
+struct RawCodex {
+    stdin: ChildStdin,
+    rx: mpsc::UnboundedReceiver<Value>,
+    control: ChildControl,
+    next: u64,
+}
+
+impl RawCodex {
+    async fn start(l5: &L5) -> Result<Self, String> {
+        let spec = ChildSpec {
+            owner: "live-m4-l5".to_owned(),
+            program: l5.codex_cli.clone(),
+            args: ["app-server", "-c", "thread_unload_delay_secs=0"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+            env: l5.service.env(),
+            extra_env: git_env(),
+            cwd: l5.work.clone(),
+            graceful: GracefulSignal::Term,
+        };
+        let ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        } = l5
+            .manager
+            .spawn(spec)
+            .await
+            .map_err(|error| format!("cannot start codex app-server: {error}"))?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(value) = serde_json::from_str::<Value>(&line)
+                    && tx.send(value).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        // Read and drop stderr: it is never shown.
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+        let mut raw = Self {
+            stdin,
+            rx,
+            control,
+            next: 0,
+        };
+        let params =
+            codex_proto::initialize_params("aichatrooms-live-m4", env!("CARGO_PKG_VERSION"));
+        raw.call("initialize", params).await?;
+        raw.write(&codex_proto::notification("initialized", json!({})))
+            .await?;
+        Ok(raw)
+    }
+
+    async fn write(&mut self, line: &str) -> Result<(), String> {
+        let mut bytes = line.trim_end().as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|error| format!("cannot write to codex app-server: {error}"))
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next;
+        self.next += 1;
+        self.write(&codex_proto::request(id, method, params))
+            .await?;
+        let deadline = Instant::now() + REPLY_LIMIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let value = tokio::time::timeout(left, self.rx.recv())
+                .await
+                .map_err(|_| format!("no reply to {method} in {REPLY_LIMIT:?}"))?
+                .ok_or("codex app-server ended")?;
+            if value.get("method").is_none() && value["id"] == json!(id) {
+                return match value.get("error") {
+                    Some(error) => Err(format!("{method} error: {}", name_value(&error["code"]))),
+                    None => Ok(value["result"].clone()),
+                };
+            }
+        }
+    }
+
+    /// The route of `account/read` in this process.
+    async fn route(&mut self) -> Result<String, String> {
+        let result = self
+            .call("account/read", codex_proto::account_read_params())
+            .await?;
+        Ok(format!(
+            "{:?}",
+            codex_proto::route_from_account_read(&result)
+        ))
+    }
+
+    async fn stop(mut self) {
+        let _ = self.stdin.shutdown().await;
+        let exit = self.control.stop(Duration::from_secs(3)).await;
+        println!("LIVE l5: the raw codex app-server stopped: {exit:?}");
+    }
+}
+
+/// The live check L5 (design-m4 15.3): the API-key route with the key of the
+/// owner. The steps:
+///
+/// 1. The keys come only from `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` of the
+///    run. The logins of the owner are hidden: `CLAUDE_CONFIG_DIR` and
+///    `CODEX_HOME` are new empty folders. The test stores the OpenAI key in
+///    that `CODEX_HOME` with `codex login --with-api-key` (on stdin).
+/// 2. With the opt-in off (the default), no route: the start would fail.
+/// 3. The opt-in on: one Claude turn (L5.1) and one Codex turn (L5.2), each
+///    through the driver of the app, with its route check of each turn.
+/// 4. The opt-in off: each start fails with the login error and spends
+///    nothing (L5.3).
+/// 5. The owner step: `codex login` (the subscription) in the throwaway
+///    `CODEX_HOME` while a `codex app-server` that started on the key runs.
+///    Does its `account/read` show the new login (L5.4)? No turn.
+///
+/// At the end the login folders are deleted, and no file of the run holds a
+/// part of a key.
+async fn group_l5(ctx: &Ctx) -> Result<(), String> {
+    let keys = L5_KEYS.get().ok_or("the keys of L5 are not read")?;
+    let claude_model = model_of(CLAUDE);
+    let codex_model = model_of(CODEX);
+    let l5 = L5::new(ctx).await?;
+    let result = l5_steps(ctx, &l5, keys, &claude_model, &codex_model).await;
+    l5.manager.stop_all(Duration::from_secs(3)).await;
+    l5.bus.stop().await;
+    l5.hub.shutdown().await;
+    l5.store.close().await;
+    let login = l5.login.as_ref().map(|login| login.path().to_path_buf());
+    drop(l5);
+    if let Some(login) = login
+        && login.exists()
+    {
+        return Err("the throwaway login folders are still on the disk".to_owned());
+    }
+    let leaks = files_with_keys(&ctx.temp, keys);
+    ctx.fact(
+        "l5",
+        &format!(
+            "the login folders are deleted; files of the run with a part of a key: {}",
+            if leaks.is_empty() {
+                "none".to_owned()
+            } else {
+                format!("{leaks:?}")
+            }
+        ),
+    );
+    if !leaks.is_empty() {
+        return Err(format!("files of the run hold a part of a key: {leaks:?}"));
+    }
+    result
+}
+
+async fn l5_steps(
+    ctx: &Ctx,
+    l5: &L5,
+    keys: &Keys,
+    claude_model: &str,
+    codex_model: &str,
+) -> Result<(), String> {
+    let claude_id = ai_chatrooms::model::ProviderId::from(CLAUDE);
+    let codex_id = ai_chatrooms::model::ProviderId::from(CODEX);
+    // Step 1: the logins are hidden.
+    ctx.fact("l5", &format!("at the start: {}", l5.statuses_text()));
+    for provider in [CLAUDE, CODEX] {
+        let status = l5.status(provider)?;
+        if status.credential == CredentialState::Subscription {
+            return Err(format!(
+                "the subscription login of {provider} is not hidden; the group stops before \
+                 any turn"
+            ));
+        }
+        if !status.missing_flags.is_empty() {
+            return Err(format!(
+                "{provider} lacks flags: {:?}",
+                status.missing_flags
+            ));
+        }
+    }
+    let [_, openai_key] = keys.0.as_slice() else {
+        return Err("L5 needs two keys".to_owned());
+    };
+    l5.codex_key_login(openai_key).await?;
+    l5.service.refresh().await;
+    ctx.fact(
+        "l5",
+        &format!("after the Codex key login: {}", l5.statuses_text()),
+    );
+    if l5.status(CODEX)?.credential != CredentialState::ApiKey {
+        return Err("codex login status does not show the stored key".to_owned());
+    }
+
+    // Step 2: the opt-in is off.
+    for id in [&claude_id, &codex_id] {
+        match l5.service.ready(id).await {
+            Ok(ready) => {
+                return Err(format!(
+                    "{id} is ready on {:?} with the opt-in off; the group stops",
+                    ready.route
+                ));
+            }
+            Err(error) => ctx.fact("l5", &format!("{id}, opt-in off: {error}")),
+        }
+    }
+
+    // Step 3: the opt-in on, one turn of each CLI.
+    l5.store
+        .set_provider_settings(&l5_settings(true))
+        .await
+        .map_err(|error| format!("cannot write the settings: {error}"))?;
+    l5.service.refresh().await;
+    ctx.fact("l5", &format!("opt-in on: {}", l5.statuses_text()));
+    for (provider, check, model) in [(CLAUDE, "L5.1", claude_model), (CODEX, "L5.2", codex_model)] {
+        let before: BTreeSet<u32> = recordings(&ctx.record_dir("l5"))
+            .iter()
+            .map(|recording| recording.pid)
+            .collect();
+        let turn = l5.turn(ctx, provider, model).await;
+        let lines: Vec<Value> = recordings(&ctx.record_dir("l5"))
+            .into_iter()
+            .filter(|recording| recording.provider == provider && !before.contains(&recording.pid))
+            .flat_map(|recording| recording.lines)
+            .filter_map(|line| serde_json::from_str(&line).ok())
+            .collect();
+        let facts = if provider == CLAUDE {
+            l5_claude_facts(&lines)
+        } else {
+            l5_codex_facts(&lines)
+        };
+        ctx.trace(check, &facts);
+        let turn = turn?;
+        ctx.trace(&format!("{check} events"), &turn.briefs);
+        if turn.started > 1 {
+            return Err(format!(
+                "{provider} started {} turns for one prompt; the group stops",
+                turn.started
+            ));
+        }
+        ctx.answer(
+            check,
+            &format!(
+                "SessionReady route {:?}; the turn ended {:?}; the driver checked the route of \
+                 the start and of the turn (a failed check ends the turn as Failed); facts in \
+                 the trace",
+                turn.route, turn.stop
+            ),
+        );
+    }
+
+    // Step 4: the opt-in off. Each start fails and starts no agent process.
+    l5.store
+        .set_provider_settings(&l5_settings(false))
+        .await
+        .map_err(|error| format!("cannot write the settings: {error}"))?;
+    let live_before = l5.manager.live_children().len();
+    let mut refused = Vec::new();
+    for id in [&claude_id, &codex_id] {
+        match l5.service.ready(id).await {
+            Ok(ready) => {
+                return Err(format!(
+                    "{id} is ready on {:?} after the opt-in went off",
+                    ready.route
+                ));
+            }
+            Err(error) => refused.push(format!(
+                "{id}: {:?}, the text names the setting: {}",
+                error.member_error_kind(),
+                yes_no(error.to_string().contains("Use my API key"))
+            )),
+        }
+    }
+    let live_after = l5.manager.live_children().len();
+    ctx.answer(
+        "L5.3",
+        &format!(
+            "{}; agent processes before {live_before}, after {live_after}; real turns of the run \
+             {} (no turn after the opt-in went off)",
+            refused.join("; "),
+            ctx.meter.total()
+        ),
+    );
+
+    // Step 5: the owner step. No turn.
+    let mut raw = RawCodex::start(l5).await?;
+    let before = raw.route().await?;
+    println!(
+        "\nLIVE OWNER STEP (L5.4): in another terminal, run this command and log in with \
+         ChatGPT:\n\n    CODEX_HOME='{}' codex login\n\nThe test waits up to {} minutes. It \
+         spends no turn.\n",
+        l5.codex_home.display(),
+        L5_LOGIN_WAIT.as_secs() / 60
+    );
+    let deadline = Instant::now() + L5_LOGIN_WAIT;
+    let factory = codex::factory::new_factory(
+        ai_chatrooms::catalog::builtin_entry(CODEX)
+            .map_err(|error| format!("the catalog: {error}"))?,
+    );
+    let mut logged_in = false;
+    while Instant::now() < deadline {
+        let state = factory
+            .credential_state(&l5.codex_cli, &l5.service.env())
+            .await;
+        if state == CredentialState::Subscription {
+            logged_in = true;
+            break;
+        }
+        tokio::time::sleep(L5_LOGIN_POLL).await;
+    }
+    if !logged_in {
+        raw.stop().await;
+        return Err(format!(
+            "the owner step did not come in {} minutes",
+            L5_LOGIN_WAIT.as_secs() / 60
+        ));
+    }
+    let after = raw.route().await?;
+    raw.stop().await;
+    l5.service.refresh().await;
+    ctx.answer(
+        "L5.4",
+        &format!(
+            "account/read of the running app-server: before the login {before}, after the \
+             login {after}; a new process sees the subscription ({}). The factory starts a new \
+             shared process at a route change in either case (design-m4 6.3)",
+            l5.statuses_text()
+        ),
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------
 
@@ -2596,17 +3632,111 @@ fn fixture_lines(path: &str) -> Vec<Value> {
 fn m4_checks_0_the_helpers_with_no_process() {
     // The plan: at most 7 real turns and 1 compaction step for each group
     // together.
-    let turns: usize = GROUPS.iter().map(|(_, _, turns, _)| turns).sum();
+    // The subscription groups (not `l5`, which runs alone on the key).
+    let turns: usize = GROUPS
+        .iter()
+        .filter(|(group, ..)| *group != "l5")
+        .map(|(_, _, turns, _)| turns)
+        .sum();
     let compactions: usize = GROUPS.iter().map(|(_, _, _, c)| c).sum();
     assert!(turns <= TURN_CAP, "{turns}");
     assert!(compactions <= COMPACTION_CAP, "{compactions}");
+    assert_eq!(plan_of("l5"), (L5_TURN_CAP, 0));
+    assert_eq!(L5_TURN_CAP, 2);
     // The group filter.
-    assert_eq!(chosen_groups(None).unwrap(), vec!["l1", "l2"]);
+    assert_eq!(chosen_groups(None).unwrap(), vec!["l1", "l2", "l5"]);
     assert_eq!(chosen_groups(Some("l2")).unwrap(), vec!["l2"]);
     assert_eq!(chosen_groups(Some("l2,l1")).unwrap(), vec!["l1", "l2"]);
     assert!(chosen_groups(Some("")).is_err());
-    assert!(chosen_groups(Some("l5")).is_err());
     assert!(chosen_groups(Some("L1")).is_err());
+    // `l5` runs only when it is named, and alone.
+    let run = |value: Option<&str>| run_groups(value.map(std::ffi::OsStr::new));
+    assert_eq!(run(None).unwrap(), vec!["l1", "l2"]);
+    assert_eq!(run(Some("l5")).unwrap(), vec!["l5"]);
+    assert_eq!(run(Some("l1,l2")).unwrap(), vec!["l1", "l2"]);
+    assert!(run(Some("l1,l5")).is_err());
+    assert!(run(Some("l5,l2")).is_err());
+    assert!(!uses(&["l5"], CLAUDE_GROUPS) && !uses(&["l5"], CODEX_GROUPS));
+
+    // L5: the keys come only from their variables; an error names the
+    // variable and never a value.
+    let fake = "sk-INVALID-l5-test-key-0123456789";
+    assert_eq!(l5_key("K", Some(fake.into())).unwrap(), fake);
+    assert_eq!(
+        l5_key("K", Some(format!("  {fake}\n").into())).unwrap(),
+        fake
+    );
+    for bad in [
+        None,
+        Some(""),
+        Some("short"),
+        Some("sk-INVALID with space 0123"),
+    ] {
+        let error = l5_key("K", bad.map(Into::into)).unwrap_err();
+        assert!(error.contains('K'), "{error}");
+        assert!(!error.contains("INVALID"), "{error}");
+    }
+    let keys = Keys(vec![fake.to_owned()]);
+    assert_eq!(format!("{keys:?}"), "Keys(1)");
+    assert_eq!(key_parts(fake).len(), fake.len() - 16 + 2);
+    // The leak check finds a whole key and a part of one, in a sub-folder.
+    let scan = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(scan.path().join("a/b")).unwrap();
+    std::fs::write(scan.path().join("clean.txt"), "nothing").unwrap();
+    assert!(files_with_keys(scan.path(), &keys).is_empty());
+    std::fs::write(scan.path().join("a/b/cut.log"), &fake[5..25]).unwrap();
+    std::fs::write(scan.path().join("a/whole.json"), fake).unwrap();
+    assert_eq!(
+        files_with_keys(scan.path(), &keys),
+        vec!["a/b/cut.log".to_owned(), "a/whole.json".to_owned()]
+    );
+    // The facts of L5 hold names and forms, never an account fact.
+    let lines = [
+        json!({"type": "control_response", "response": {"response": {"account": {
+            "apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+            "tokenSource": "claude.ai", "email": "fake.person@example.com"}}}}),
+        json!({"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY",
+            "served_by_anthropic": true}),
+        json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed",
+            "resetsAt": 1797000000, "organization": "fake-org-1234"}}),
+        json!({"type": "result", "subtype": "success", "is_error": false,
+            "terminal_reason": "completed", "total_cost_usd": 0.0012,
+            "modelUsage": {"m": {"provider": "firstParty", "costBasis": "list"}}}),
+    ];
+    let facts = l5_claude_facts(&lines).join("\n");
+    for fact in [
+        "apiKeySource \"ANTHROPIC_API_KEY\"",
+        "subscriptionType present: no",
+        "served_by_anthropic true",
+        "status \"allowed\"",
+        "terminal_reason \"completed\"",
+        "costBasis \"list\"",
+    ] {
+        assert!(facts.contains(fact), "{fact}: {facts}");
+    }
+    for secret in ["fake.person", "fake-org-1234", "1797000000"] {
+        assert!(!facts.contains(secret), "{secret}: {facts}");
+    }
+    let lines = [
+        json!({"id": 1, "result": {"account": {"type": "apiKey"}, "requiresOpenaiAuth": true}}),
+        json!({"id": 2, "result": {"thread": {"id": "t", "modelProvider": "openai"}}}),
+        json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "primary": {"usedPercent": 3, "resetsAt": 1797000000}, "planType": "PLAN"}}}),
+        json!({"method": "turn/completed", "params": {"turn": {"status": "completed",
+            "error": null}}}),
+    ];
+    let facts = l5_codex_facts(&lines).join("\n");
+    for fact in [
+        "Ok(ApiKey)",
+        "modelProvider \"openai\"",
+        "status \"completed\"",
+        "notifications: 1",
+    ] {
+        assert!(facts.contains(fact), "{fact}: {facts}");
+    }
+    for secret in ["PLAN", "1797000000"] {
+        assert!(!facts.contains(secret), "{secret}: {facts}");
+    }
     assert!(uses(&["l1"], CLAUDE_GROUPS) && !uses(&["l1"], CODEX_GROUPS));
     assert!(uses(&["l2"], CODEX_GROUPS) && !uses(&["l2"], CLAUDE_GROUPS));
     for (group, checks, ..) in GROUPS {
@@ -2904,8 +4034,21 @@ async fn m4_checks_l1_l2() {
     if !live(TEST) {
         return;
     }
-    let groups = chosen_groups_os(std::env::var_os(GROUPS_VAR).as_deref())
+    let groups = run_groups(std::env::var_os(GROUPS_VAR).as_deref())
         .unwrap_or_else(|error| panic!("{error}"));
+    if groups.contains(&"l5") {
+        // Before any process: the keys of the owner and the models. The
+        // test never prints a key; an error names only the variable.
+        let keys = [L5_CLAUDE_KEY_VAR, L5_CODEX_KEY_VAR].map(|var| {
+            l5_key(var, std::env::var_os(var)).unwrap_or_else(|error| panic!("{error}"))
+        });
+        let _ = (model_of(CLAUDE), model_of(CODEX));
+        let _ = L5_KEYS.set(Keys(keys.into()));
+        println!(
+            "LIVE {TEST}: the group l5 spends at most {L5_TURN_CAP} real turns on the API keys \
+             of the owner, and needs the owner for one step"
+        );
+    }
     println!(
         "LIVE {TEST}: the groups {groups:?}, at most {TURN_CAP} real turns and {COMPACTION_CAP} \
          compaction step"
@@ -2974,10 +4117,14 @@ async fn m4_checks_l1_l2() {
     result(
         &format!("{TEST_DIR} CLIs"),
         &format!(
-            "versions {versions:?}; models: {}; effort low; the subscription login, no route \
-             variable; the groups {groups:?}; the cap {TURN_CAP} real turns and \
-             {COMPACTION_CAP} compaction step",
-            models.join(", ")
+            "versions {versions:?}; models: {}; effort low; {}; the groups {groups:?}; the cap \
+             {TURN_CAP} real turns and {COMPACTION_CAP} compaction step",
+            models.join(", "),
+            if groups.contains(&"l5") {
+                "l5: the API-key route with the logins of the owner hidden, at most 2 turns"
+            } else {
+                "the subscription login, no route variable"
+            }
         ),
     );
 
@@ -3071,6 +4218,21 @@ async fn m4_checks_l1_l2() {
         leaks.is_empty(),
         "the output folder holds data to remove: {leaks:?}"
     );
+    if let Some(keys) = L5_KEYS.get() {
+        let hits = files_with_keys(live_common::record::out_dir(), keys);
+        result(
+            &format!("{TEST_DIR} keys of l5"),
+            &if hits.is_empty() {
+                "no file of the output folder holds a part of a key".to_owned()
+            } else {
+                format!("files with a part of a key: {hits:?}")
+            },
+        );
+        assert!(
+            hits.is_empty(),
+            "the output folder holds a part of a key: {hits:?}"
+        );
+    }
     settings.assert_same();
     result(
         &format!("{TEST_DIR} settings files"),

@@ -1,0 +1,948 @@
+//! Provider detection and the API-key route (issue #325; `docs/design-m4.md`,
+//! sections 6.2 and 6.3; PRD 5 (b) to (e); decision 1).
+//!
+//! No test runs a real CLI and no test reads a real login or settings file.
+//! The CLIs are stand-in shell scripts that print the status output of each
+//! case (`claude auth status --json`), or the fake Codex CLI of
+//! `tests/fake_cli/codex` (`codex login status`, `codex app-server`). Each
+//! key is an obviously fake value.
+//!
+//! The groups:
+//!
+//! - The route procedure with the real factories and stand-in CLIs: each
+//!   branch of section 6.3, the keyed environment of one provider only, and
+//!   no key in a log, a status, an event or a `Debug` output.
+//! - The shared Codex process: one process for each route.
+//! - The commands with the real core and `FakeProvider`: the opt-in goes
+//!   off (the setting first, then the release, then the answer), "Check
+//!   again" when the login is back, the CLI path commands with a stand-in
+//!   panel, and no command that takes a path.
+
+mod common;
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use ai_chatrooms::cli_env::{
+    AgentEnv, Probe, ProviderError, ProviderOptions, ProviderService, test_catalog,
+};
+use ai_chatrooms::commands::{
+    choose_cli_path_with, clear_cli_path_with, create_room_with, get_provider_settings_with,
+    get_room_with, list_providers_with, post_message_with, set_provider_settings_with,
+};
+use ai_chatrooms::drivers::codex::factory::{CodexOptions, new_factory_with};
+use ai_chatrooms::drivers::fake::{
+    FakeCall, FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn,
+};
+use ai_chatrooms::drivers::{DriverContext, DriverEvent, DriverFactory};
+use ai_chatrooms::error::ErrorKind;
+use ai_chatrooms::events::{EventSink, UiEvent};
+use ai_chatrooms::logging::{self, LogCapture};
+use ai_chatrooms::model::{
+    CredentialState, DeliveryState, MemberErrorKind, MemberId, MemberState, MessageDraft, NewAgent,
+    NewRoom, PermissionPreset, ProviderId, ProviderSettings, RoomEventKind, RoomId, RoomSettings,
+    Route,
+};
+use ai_chatrooms::process::{ProcessManager, ProcessSpawner};
+use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
+use ai_chatrooms::store::{DATABASE_FILE, Store};
+use common::{Sink, WAIT, eventually};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+
+/// An obviously fake Anthropic key.
+const FAKE_KEY: &str = "sk-ant-INVALID-test-key-325-0000";
+/// An obviously fake token of a variable that the app does not support.
+const FAKE_TOKEN: &str = "sk-ant-INVALID-test-token-325-1111";
+/// An obviously fake OpenAI key.
+const FAKE_OPENAI_KEY: &str = "sk-INVALID-openai-test-key-325-2222";
+
+const CLAUDE: &str = ai_chatrooms::drivers::claude::factory::PROVIDER_ID;
+const CODEX: &str = ai_chatrooms::drivers::codex::factory::PROVIDER_ID;
+
+// ---------------------------------------------------------------------------
+// The route procedure with stand-in CLIs
+// ---------------------------------------------------------------------------
+
+/// The stand-in of `claude auth status --json`. `FAKE_CLAUDE_CASE` selects
+/// the login: `sub` (the subscription), `none` (no login), `helper` (an
+/// `apiKeyHelper`), `token` (an OAuth token), `file` (a key in `env` of a
+/// settings file: the same source as the environment). A key in
+/// `ANTHROPIC_API_KEY` wins over a login, as the CLI does.
+const CLAUDE_STANDIN: &str = r#"#!/bin/sh
+[ "$1 $2" = "auth status" ] || exit 2
+case "${FAKE_CLAUDE_CASE:-none}" in
+helper) printf '%s\n' '{"loggedIn":true,"authMethod":"api_key_helper","apiKeySource":"apiKeyHelper"}'; exit 0 ;;
+token) printf '%s\n' '{"loggedIn":true,"authMethod":"oauth_token"}'; exit 0 ;;
+file) printf '%s\n' '{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}'; exit 0 ;;
+esac
+if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+  printf '%s\n' '{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}'
+  exit 0
+fi
+case "${FAKE_CLAUDE_CASE:-none}" in
+sub) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"<plan>"}'; exit 0 ;;
+*) printf '%s\n' '{"loggedIn":false,"authMethod":"none"}'; exit 1 ;;
+esac
+"#;
+
+fn fake_codex() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fake_cli")
+        .join("codex")
+        .join("codex")
+}
+
+fn write_script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A provider service with the real Claude and Codex factories and the
+/// stand-in CLIs. `opt_in` is written before the start.
+struct Standins {
+    dir: TempDir,
+    service: Arc<ProviderService>,
+    store: Store,
+    sink: Arc<Sink>,
+}
+
+impl Standins {
+    async fn start(
+        claude_case: &str,
+        codex_login: &str,
+        with_keys: bool,
+        opt_in: &[(&str, bool)],
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude-standin");
+        write_script(&claude, CLAUDE_STANDIN);
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        store
+            .set_provider_settings(&settings(opt_in))
+            .await
+            .unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let mut env = BTreeMap::from([
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("HOME"), dir.path().as_os_str().to_owned()),
+            (
+                OsString::from("FAKE_CLAUDE_CASE"),
+                OsString::from(claude_case),
+            ),
+            (
+                OsString::from("FAKE_CODEX_LOGIN"),
+                OsString::from(codex_login),
+            ),
+            (
+                OsString::from("FAKE_CODEX_DIR"),
+                dir.path().as_os_str().to_owned(),
+            ),
+        ]);
+        if with_keys {
+            for (name, value) in [
+                ("ANTHROPIC_API_KEY", FAKE_KEY),
+                ("ANTHROPIC_AUTH_TOKEN", FAKE_TOKEN),
+                ("CLAUDE_CODE_OAUTH_TOKEN", FAKE_TOKEN),
+                ("OPENAI_API_KEY", FAKE_OPENAI_KEY),
+                ("CODEX_API_KEY", FAKE_OPENAI_KEY),
+            ] {
+                env.insert(OsString::from(name), OsString::from(value));
+            }
+        }
+        let catalog = test_catalog(&[]);
+        let factories: Vec<Arc<dyn DriverFactory>> = vec![
+            ai_chatrooms::drivers::claude::factory::new_factory(
+                catalog.entry(&ProviderId::from(CLAUDE)).unwrap().clone(),
+            ),
+            new_factory_with(
+                catalog.entry(&ProviderId::from(CODEX)).unwrap().clone(),
+                CodexOptions::default(),
+            ),
+        ];
+        let options = ProviderOptions {
+            probe: Probe::Given(env),
+            cli_paths: BTreeMap::from([
+                (ProviderId::from(CLAUDE), claude),
+                (ProviderId::from(CODEX), fake_codex()),
+            ]),
+            check_cli: false,
+            catalog,
+        };
+        let sink = Arc::new(Sink::default());
+        let service = ProviderService::start_with(
+            factories,
+            store.clone(),
+            sink.clone() as Arc<dyn EventSink>,
+            manager as Arc<dyn ProcessSpawner>,
+            options,
+        )
+        .await;
+        Self {
+            dir,
+            service,
+            store,
+            sink,
+        }
+    }
+}
+
+fn settings(opt_in: &[(&str, bool)]) -> ProviderSettings {
+    ProviderSettings {
+        api_key_fallback: opt_in
+            .iter()
+            .map(|(id, on)| (ProviderId::from(*id), *on))
+            .collect(),
+    }
+}
+
+/// Each name of the environment.
+fn names(env: &AgentEnv) -> Vec<String> {
+    env.iter()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The route variables of both providers that the environment holds.
+fn route_variables_in(env: &AgentEnv) -> Vec<&'static str> {
+    [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+    ]
+    .into_iter()
+    .filter(|name| env.get(name).is_some())
+    .collect()
+}
+
+fn credential_of(error: &ProviderError) -> Option<CredentialState> {
+    match error {
+        ProviderError::NoSubscription { credential, .. } => Some(*credential),
+        ProviderError::LoginNeeded { .. } => Some(CredentialState::LoginNeeded),
+        _ => None,
+    }
+}
+
+/// `logging::capture(TRACE)` with a second registered dispatcher, so that a
+/// call site that another test thread hit first is not lost (the method of
+/// `cli_env::probe::tests::capture_trace`, PR #85).
+struct TraceCapture {
+    logs: LogCapture,
+    _second: tracing::Dispatch,
+}
+
+fn capture_trace() -> TraceCapture {
+    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let logs = logging::capture(tracing::Level::TRACE);
+    tracing::callsite::rebuild_interest_cache();
+    TraceCapture {
+        logs,
+        _second: second,
+    }
+}
+
+/// Design-m4 6.3: the subscription needs no key; with the opt-in off a
+/// missing login is an error that names the setting, and no key is used.
+#[tokio::test]
+async fn with_the_opt_in_off_no_key_reaches_an_agent() {
+    // The subscription, with keys in the probe result: they are removed.
+    let s = Standins::start("sub", "chatgpt", true, &[]).await;
+    let claude = s.service.ready(&ProviderId::from(CLAUDE)).await.unwrap();
+    assert_eq!(claude.route, Route::Subscription);
+    assert_eq!(route_variables_in(&claude.env), Vec::<&str>::new());
+    let codex = s.service.ready(&ProviderId::from(CODEX)).await.unwrap();
+    assert_eq!(codex.route, Route::Subscription);
+    assert_eq!(route_variables_in(&codex.env), Vec::<&str>::new());
+
+    // No login, a key in the environment, and the opt-in off: the login
+    // error, with the name and the login command of the catalog.
+    let s = Standins::start("none", "none", true, &[]).await;
+    let error = s
+        .service
+        .ready(&ProviderId::from(CLAUDE))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ProviderError::LoginNeeded { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.member_error_kind(), MemberErrorKind::LoginNeeded);
+    assert_eq!(
+        error.to_string(),
+        "Claude Code has no subscription login. Run `claude auth login`, or turn on 'Use my \
+         API key' in Settings, Providers."
+    );
+    let error = s.service.ready(&ProviderId::from(CODEX)).await.unwrap_err();
+    assert!(error.to_string().contains("Run `codex login`"), "{error}");
+    let statuses = s.service.statuses();
+    for status in &statuses {
+        assert_eq!(status.route, None, "{}", status.id);
+        assert!(!status.usable, "{}", status.id);
+        assert!(!status.api_key_fallback, "{}", status.id);
+        assert_eq!(
+            status.credential,
+            CredentialState::LoginNeeded,
+            "{}",
+            status.id
+        );
+    }
+}
+
+/// Design-m4 6.3, step 5: with the opt-in on and a key in the probe result,
+/// Claude Code runs on the key with the keyed environment. The keyed
+/// environment holds only `ANTHROPIC_API_KEY` of the route variables, and
+/// only the Claude drivers get it. No key is in a log, a status, an event or
+/// a `Debug` output.
+#[tokio::test]
+async fn the_opt_in_with_a_key_gives_the_key_route_to_its_provider_only() {
+    let capture = capture_trace();
+    let s = Standins::start("none", "chatgpt", true, &[(CLAUDE, true), (CODEX, true)]).await;
+    let claude = s.service.ready(&ProviderId::from(CLAUDE)).await.unwrap();
+    assert_eq!(claude.route, Route::ApiKey);
+    assert_eq!(route_variables_in(&claude.env), ["ANTHROPIC_API_KEY"]);
+    assert_eq!(
+        claude.env.get("ANTHROPIC_API_KEY"),
+        Some(std::ffi::OsStr::new(FAKE_KEY))
+    );
+    // The other names are the names of the shared environment.
+    let mut shared = names(&s.service.env());
+    shared.push("ANTHROPIC_API_KEY".to_owned());
+    shared.sort();
+    assert_eq!(names(&claude.env), shared);
+    // The shared environment and the other provider hold no key.
+    assert_eq!(route_variables_in(&s.service.env()), Vec::<&str>::new());
+    let codex = s.service.ready(&ProviderId::from(CODEX)).await.unwrap();
+    assert_eq!(codex.route, Route::Subscription);
+    assert_eq!(route_variables_in(&codex.env), Vec::<&str>::new());
+
+    let statuses = s.service.refresh().await;
+    let status = statuses
+        .iter()
+        .find(|status| status.id.as_str() == CLAUDE)
+        .unwrap();
+    assert_eq!(status.credential, CredentialState::LoginNeeded);
+    assert_eq!(status.route, Some(Route::ApiKey));
+    assert!(status.api_key_fallback && status.usable);
+
+    // No key anywhere the user or a log can see.
+    let logs = capture.logs.text();
+    assert!(logs.contains("a provider is checked"), "{logs}");
+    let checked: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("a provider is checked"))
+        .collect();
+    assert!(
+        checked
+            .iter()
+            .all(|line| line.contains("source=") && line.contains("override")),
+        "{checked:?}"
+    );
+    let json = serde_json::to_string(&statuses).unwrap();
+    let outputs = [
+        logs,
+        json,
+        format!("{claude:?} {codex:?} {:?}", s.service),
+        format!("{:?}", s.sink.events()),
+    ];
+    for output in &outputs {
+        for secret in [FAKE_KEY, FAKE_TOKEN, FAKE_OPENAI_KEY] {
+            assert!(!output.contains(secret), "a key leaked: {output}");
+        }
+        assert!(!output.contains("ANTHROPIC_API_KEY="), "{output}");
+    }
+    let debug = format!("{claude:?}");
+    assert!(debug.contains("variables"), "{debug}");
+    assert!(!debug.contains("ANTHROPIC"), "{debug}");
+    drop(s.dir);
+}
+
+/// Design-m4 6.3, step 5: with the opt-in on and no key variable in the
+/// probe result: "no login and no API key".
+#[tokio::test]
+async fn the_opt_in_with_no_key_is_no_credential() {
+    let s = Standins::start("none", "none", false, &[(CLAUDE, true), (CODEX, true)]).await;
+    for id in [CLAUDE, CODEX] {
+        let error = s.service.ready(&ProviderId::from(id)).await.unwrap_err();
+        assert_eq!(
+            credential_of(&error),
+            Some(CredentialState::NoCredential),
+            "{id}"
+        );
+        assert!(
+            error.to_string().contains("has no login and no API key"),
+            "{error}"
+        );
+        assert_eq!(error.member_error_kind(), MemberErrorKind::LoginNeeded);
+    }
+    // A Codex key in the environment is no route: `codex app-server`
+    // ignores it (#32).
+    let s = Standins::start("none", "none", true, &[(CODEX, true)]).await;
+    let error = s.service.ready(&ProviderId::from(CODEX)).await.unwrap_err();
+    assert_eq!(credential_of(&error), Some(CredentialState::NoCredential));
+}
+
+/// Design-m4 6.3, steps 2 and 3: a helper, a token and a key of a settings
+/// file are `OtherCredential`, refused also with the opt-in on, also with a
+/// key variable in the environment.
+#[tokio::test]
+async fn another_credential_is_refused_also_with_the_opt_in_on() {
+    for case in ["helper", "token", "file"] {
+        for with_keys in [false, true] {
+            for opt_in in [false, true] {
+                let s = Standins::start(case, "chatgpt", with_keys, &[(CLAUDE, opt_in)]).await;
+                let error = s
+                    .service
+                    .ready(&ProviderId::from(CLAUDE))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    credential_of(&error),
+                    Some(CredentialState::OtherCredential),
+                    "{case} keys={with_keys} opt_in={opt_in}"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("uses a credential that the app does not use"),
+                    "{error}"
+                );
+                let status = &s.service.statuses()[0];
+                assert_eq!(
+                    status.credential,
+                    CredentialState::OtherCredential,
+                    "{case}"
+                );
+                assert_eq!(status.route, None);
+                assert!(!status.usable);
+            }
+        }
+    }
+}
+
+/// Design-m4 6.3, step 3: a key that `codex login --with-api-key` stored is
+/// the key route only with the opt-in on. Off, the text names the setting.
+#[tokio::test]
+async fn a_stored_codex_key_needs_the_opt_in() {
+    let s = Standins::start("sub", "apikey", false, &[]).await;
+    let error = s.service.ready(&ProviderId::from(CODEX)).await.unwrap_err();
+    assert_eq!(credential_of(&error), Some(CredentialState::ApiKey));
+    assert!(error.to_string().contains("'Use my API key'"), "{error}");
+    let status = s
+        .service
+        .statuses()
+        .into_iter()
+        .find(|status| status.id.as_str() == CODEX)
+        .unwrap();
+    assert_eq!(status.credential, CredentialState::ApiKey);
+    assert_eq!(status.route, None);
+
+    // The opt-in goes on: `ready` reads it at the call, with no refresh.
+    s.store
+        .set_provider_settings(&settings(&[(CODEX, true)]))
+        .await
+        .unwrap();
+    let codex = s.service.ready(&ProviderId::from(CODEX)).await.unwrap();
+    assert_eq!(codex.route, Route::ApiKey);
+    assert!(Arc::ptr_eq(&codex.env, &s.service.env()));
+    // Claude is not touched by the opt-in of Codex.
+    let claude = s.service.ready(&ProviderId::from(CLAUDE)).await.unwrap();
+    assert_eq!(claude.route, Route::Subscription);
+}
+
+// ---------------------------------------------------------------------------
+// The shared Codex process: one process for each route
+// ---------------------------------------------------------------------------
+
+/// Design-m4 6.3, "The login comes back": a driver of another route gets a
+/// new shared process, so that the new process reads the changed login. A
+/// driver of the same route joins the running process.
+#[tokio::test]
+async fn the_shared_codex_process_serves_one_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+    let manager = ProcessManager::without_watchdog(store.process_log());
+    let env = Arc::new(AgentEnv::from_vars(BTreeMap::from([
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (
+            OsString::from("FAKE_CODEX_DIR"),
+            dir.path().as_os_str().to_owned(),
+        ),
+    ])));
+    let factory = new_factory_with(
+        test_catalog(&[])
+            .entry(&ProviderId::from(CODEX))
+            .unwrap()
+            .clone(),
+        CodexOptions {
+            request_timeout: Duration::from_secs(10),
+            thread_timeout: Duration::from_secs(10),
+            stop_grace: Duration::from_millis(500),
+            credential_timeout: Duration::from_secs(10),
+            ..CodexOptions::default()
+        },
+    );
+    let scratch = dir.path().join("scratch");
+    let context = |route: Route, n: usize| {
+        let (events, receiver) = mpsc::channel::<DriverEvent>(64);
+        let scratch_dir = scratch.join(format!("m{n}"));
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let ctx = DriverContext {
+            member: MemberId::new_v7(),
+            executable: fake_codex(),
+            env: Arc::clone(&env),
+            spawner: Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
+            scratch_dir,
+            events,
+            route,
+        };
+        (ctx, receiver)
+    };
+    let (ctx, _a_events) = context(Route::ApiKey, 0);
+    let mut a = factory.create(ctx).await.unwrap();
+    let key_pid = factory.server_pid().await.unwrap();
+    let (ctx, _b_events) = context(Route::ApiKey, 1);
+    let mut b = factory.create(ctx).await.unwrap();
+    assert_eq!(factory.server_pid().await, Some(key_pid));
+    // The login comes back: a driver on the subscription gets a new process.
+    let (ctx, _c_events) = context(Route::Subscription, 2);
+    let mut c = factory.create(ctx).await.unwrap();
+    let sub_pid = factory.server_pid().await.unwrap();
+    assert_ne!(sub_pid, key_pid);
+    let (ctx, _d_events) = context(Route::Subscription, 3);
+    let mut d = factory.create(ctx).await.unwrap();
+    assert_eq!(factory.server_pid().await, Some(sub_pid));
+    for driver in [&mut a, &mut b, &mut c, &mut d] {
+        driver.shutdown().await.unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !manager.live_children().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a Codex process is left"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(factory.live_tasks(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The commands with the real core and `FakeProvider`
+// ---------------------------------------------------------------------------
+
+const PROVIDER: &str = "fake";
+
+struct Harness {
+    _dir: TempDir,
+    data: PathBuf,
+    repo: PathBuf,
+    sink: Arc<Sink>,
+    fake: FakeControl,
+    provider: Arc<FakeProvider>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let (provider, fake) = FakeProvider::new(PROVIDER);
+        Self {
+            _dir: dir,
+            data,
+            repo,
+            sink: Arc::new(Sink::default()),
+            fake,
+            provider,
+        }
+    }
+
+    async fn start(&self) -> Core {
+        let config = CoreConfig::new(
+            "test",
+            "0",
+            &self.data,
+            vec![self.provider.clone() as Arc<dyn DriverFactory>],
+            self.sink.clone() as Arc<dyn EventSink>,
+            ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from(PROVIDER)]),
+        );
+        let core = Core::start_with(config).await.unwrap();
+        self.fake.hold_core_token(core.weak_token());
+        core
+    }
+
+    async fn room(&self, core: &Core) -> (RoomId, MemberId) {
+        let spec = NewRoom {
+            name: "key route".to_owned(),
+            brief: "The brief.".to_owned(),
+            repo_path: self.repo.to_string_lossy().into_owned(),
+            agents: vec![NewAgent {
+                name: "worker".to_owned(),
+                role: "the worker".to_owned(),
+                provider: ProviderId::from(PROVIDER),
+                model: None,
+                effort: None,
+                prompt: "agent-prompt-of-worker.".to_owned(),
+                is_moderator: false,
+                worktree: false,
+                permission_preset: PermissionPreset::EditWorktree,
+                context_policy: None,
+                compact_threshold: None,
+            }],
+            base_branch: None,
+            settings: RoomSettings::default(),
+        };
+        let snapshot = create_room_with(core, spec).await.unwrap();
+        let ids: HashMap<String, MemberId> = snapshot
+            .members
+            .iter()
+            .map(|member| (member.name.clone(), member.id.clone()))
+            .collect();
+        let room = snapshot.room.id;
+        wait_state(&self.sink, core, &room, MemberState::Idle).await;
+        (room, ids["worker"].clone())
+    }
+
+    async fn shut_down(&self, core: &Core) {
+        tokio::time::timeout(
+            CORE_SHUTDOWN_LIMIT + Duration::from_secs(1),
+            core.shutdown(),
+        )
+        .await
+        .expect("the shutdown returns in its limit");
+        tokio::time::timeout(WAIT, core.abort())
+            .await
+            .expect("no task of the core is left after the shutdown");
+        assert_eq!(self.fake.live_tasks(), 0);
+        assert_eq!(self.fake.violations(), Vec::<String>::new());
+    }
+}
+
+async fn worker(core: &Core, room: &RoomId) -> ai_chatrooms::model::MemberView {
+    get_room_with(core, room.clone())
+        .await
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|member| member.name == "worker")
+        .unwrap()
+}
+
+async fn wait_state(sink: &Sink, core: &Core, room: &RoomId, state: MemberState) {
+    eventually(sink, &format!("the worker is {state:?}"), async || {
+        worker(core, room).await.state == state
+    })
+    .await;
+}
+
+async fn post(core: &Core, room: &RoomId, body: &str) -> i64 {
+    let draft = MessageDraft {
+        to: vec!["worker".to_owned()],
+        body: body.to_owned(),
+        kind: None,
+        reply_to: None,
+        urgent: false,
+    };
+    post_message_with(core, room.clone(), draft)
+        .await
+        .unwrap()
+        .seq
+}
+
+fn prompts(fake: &FakeControl, member: &MemberId) -> usize {
+    fake.calls(member)
+        .iter()
+        .filter(|call| matches!(call, FakeCall::Prompt(_)))
+        .count()
+}
+
+fn route_changes(sink: &Sink, member: &MemberId) -> Vec<Route> {
+    sink.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            UiEvent::RoomEvent(view) => match view.kind {
+                RoomEventKind::RouteChanged {
+                    member: about,
+                    route,
+                } if about == *member => Some(route),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Design-m4 6.3, "The command": the opt-in goes off while a turn runs on
+/// the key and a delivery waits. The command writes the setting first,
+/// releases, and returns while the turn still runs (it was paid before).
+/// The turn ends; no turn starts on the key driver after it; the new launch
+/// reads the setting and gives the error that names the setting; the
+/// delivery stays `pending`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_the_opt_in_off_ends_the_key_route_after_the_running_turn() {
+    let h = Harness::new();
+    // A stored key and no subscription login (the Codex form: the fake has
+    // no key variables).
+    h.fake.set_credential_state(CredentialState::ApiKey);
+    h.fake.set_ready_route(Some(Route::ApiKey));
+    h.fake.default_script(FakeScript {
+        turns: vec![FakeTurn::new(vec![FakeStep::Wait("hold".to_owned())])],
+        ..FakeScript::default()
+    });
+    let core = h.start().await;
+    assert!(!core.providers().statuses()[0].usable);
+    let statuses = set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+        .await
+        .unwrap();
+    assert_eq!(statuses[0].route, Some(Route::ApiKey));
+    assert!(statuses[0].usable && statuses[0].api_key_fallback);
+    assert_eq!(
+        get_provider_settings_with(&core).await.unwrap(),
+        settings(&[(PROVIDER, true)])
+    );
+
+    let (room, member) = h.room(&core).await;
+    assert_eq!(h.fake.creates(&member).last().unwrap().route, Route::ApiKey);
+    assert_eq!(route_changes(&h.sink, &member), [Route::ApiKey]);
+    // A turn runs on the key.
+    post(&core, &room, "the long task").await;
+    wait_state(&h.sink, &core, &room, MemberState::Running).await;
+    let before = prompts(&h.fake, &member);
+
+    // The command returns while the turn runs: it does not wait for it.
+    let statuses = tokio::time::timeout(
+        WAIT,
+        set_provider_settings_with(&core, settings(&[(PROVIDER, false)])),
+    )
+    .await
+    .expect("the command returns while the turn runs")
+    .unwrap();
+    assert_eq!(statuses[0].route, None);
+    assert!(!statuses[0].api_key_fallback && !statuses[0].usable);
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(PROVIDER, false)])
+    );
+    assert_eq!(worker(&core, &room).await.state, MemberState::Running);
+    // A delivery waits.
+    let waiting = post(&core, &room, "the next task").await;
+
+    h.fake.release("hold");
+    eventually(&h.sink, "the key driver is shut down", async || {
+        h.fake.calls(&member).contains(&FakeCall::Shutdown)
+    })
+    .await;
+    wait_state(&h.sink, &core, &room, MemberState::Error).await;
+    let error = worker(&core, &room).await.error.unwrap();
+    assert!(
+        error.message.contains("'Use my API key'"),
+        "{}",
+        error.message
+    );
+    // No turn started after the one that ran at the command.
+    assert_eq!(prompts(&h.fake, &member), before);
+    let deliveries = core.store().deliveries(&room, waiting).await.unwrap();
+    assert!(
+        deliveries
+            .iter()
+            .all(|delivery| delivery.state == DeliveryState::Pending),
+        "{deliveries:?}"
+    );
+    h.shut_down(&core).await;
+}
+
+/// Design-m4 6.3: with the member idle on the key, the command returns
+/// after the key driver is gone (the answer of the actor waits for the
+/// shutdown of its driver).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_the_opt_in_off_returns_after_an_idle_key_driver_is_gone() {
+    let h = Harness::new();
+    h.fake.set_credential_state(CredentialState::ApiKey);
+    h.fake.set_ready_route(Some(Route::ApiKey));
+    let core = h.start().await;
+    set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+        .await
+        .unwrap();
+    let (room, member) = h.room(&core).await;
+    let before = prompts(&h.fake, &member);
+    set_provider_settings_with(&core, settings(&[(PROVIDER, false)]))
+        .await
+        .unwrap();
+    assert!(h.fake.calls(&member).contains(&FakeCall::Shutdown));
+    wait_state(&h.sink, &core, &room, MemberState::Error).await;
+    post(&core, &room, "a task").await;
+    // The member stays in error: no turn, no new driver on the key.
+    assert_eq!(prompts(&h.fake, &member), before);
+    assert!(
+        h.fake
+            .creates(&member)
+            .iter()
+            .all(|create| create.route == Route::ApiKey)
+    );
+    assert_eq!(h.fake.creates(&member).len(), 1);
+    // A write that keeps the opt-in off releases nothing again and works.
+    set_provider_settings_with(&core, settings(&[]))
+        .await
+        .unwrap();
+    h.shut_down(&core).await;
+}
+
+/// Design-m4 6.3, "The login comes back": "Check again" sees the
+/// subscription and releases the key route. The member moves back by the
+/// same path, with `RouteChanged(Subscription)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_again_moves_the_member_back_when_the_login_is_back() {
+    let h = Harness::new();
+    h.fake.set_credential_state(CredentialState::ApiKey);
+    h.fake.set_ready_route(Some(Route::ApiKey));
+    let core = h.start().await;
+    set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+        .await
+        .unwrap();
+    let (room, member) = h.room(&core).await;
+    assert_eq!(route_changes(&h.sink, &member), [Route::ApiKey]);
+
+    // The user logs in again.
+    h.fake.set_credential_state(CredentialState::Subscription);
+    h.fake.set_ready_route(Some(Route::Subscription));
+    let statuses = list_providers_with(&core, true).await.unwrap();
+    assert_eq!(statuses[0].credential, CredentialState::Subscription);
+    assert_eq!(statuses[0].route, Some(Route::Subscription));
+    eventually(
+        &h.sink,
+        "the member is back on the subscription",
+        async || route_changes(&h.sink, &member) == [Route::ApiKey, Route::Subscription],
+    )
+    .await;
+    assert!(h.fake.calls(&member).contains(&FakeCall::Shutdown));
+    assert_eq!(
+        h.fake.creates(&member).last().unwrap().route,
+        Route::Subscription
+    );
+    wait_state(&h.sink, &core, &room, MemberState::Idle).await;
+    assert_eq!(worker(&core, &room).await.route, Some(Route::Subscription));
+
+    // A second "Check again" does not touch the subscription driver.
+    let creates = h.fake.creates(&member).len();
+    list_providers_with(&core, true).await.unwrap();
+    assert_eq!(h.fake.creates(&member).len(), creates);
+    h.shut_down(&core).await;
+}
+
+/// Design-m4 6.2 and 6.5: `choose_cli_path` opens the panel of the core (a
+/// stand-in here), checks the chosen file, and writes the setting.
+/// `clear_cli_path` removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_path_commands_check_the_chosen_file() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let key = format!("cli.path.{PROVIDER}");
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("fake-cli");
+    write_script(&cli, "#!/bin/sh\nexit 0\n");
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, "text").unwrap();
+
+    // A cancel writes nothing.
+    let chosen = choose_cli_path_with(&core, ProviderId::from(PROVIDER), || None)
+        .await
+        .unwrap();
+    assert_eq!(chosen, None);
+    assert_eq!(core.store().setting(&key).await.unwrap(), None);
+
+    // A file that is not executable is refused.
+    let refused = plain.clone();
+    let error = choose_cli_path_with(&core, ProviderId::from(PROVIDER), move || Some(refused))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(core.store().setting(&key).await.unwrap(), None);
+
+    // An unknown provider: the panel does not open.
+    let opened = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&opened);
+    let error = choose_cli_path_with(&core, ProviderId::from("unknown"), move || {
+        flag.store(true, Ordering::SeqCst);
+        None
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    assert!(!opened.load(Ordering::SeqCst));
+
+    // An executable file is written.
+    let chosen_cli = cli.clone();
+    let chosen = choose_cli_path_with(&core, ProviderId::from(PROVIDER), move || Some(chosen_cli))
+        .await
+        .unwrap();
+    assert_eq!(chosen.as_deref(), cli.to_str());
+    assert_eq!(
+        core.store().setting(&key).await.unwrap().as_deref(),
+        cli.to_str()
+    );
+    clear_cli_path_with(&core, ProviderId::from(PROVIDER))
+        .await
+        .unwrap();
+    assert_eq!(core.store().setting(&key).await.unwrap(), None);
+    assert_eq!(
+        clear_cli_path_with(&core, ProviderId::from("unknown"))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
+    h.shut_down(&core).await;
+}
+
+/// Design-m4 2 and 6.5: no Tauri command takes a path from the UI. The test
+/// reads each command of `src/commands/` and checks its arguments.
+#[test]
+fn no_command_takes_a_path() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+    let mut commands = 0;
+    let mut found: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for part in text.split("#[tauri::command]").skip(1) {
+            commands += 1;
+            let signature = part.split('{').next().unwrap();
+            let args = signature
+                .split_once('(')
+                .map(|(_, rest)| rest)
+                .unwrap()
+                .rsplit_once("->")
+                .map_or(signature, |(args, _)| args);
+            for arg in args.split(',') {
+                let arg = arg.trim();
+                let Some((name, ty)) = arg.split_once(':') else {
+                    continue;
+                };
+                let (name, ty) = (name.trim(), ty.trim());
+                if name.to_lowercase().contains("path")
+                    || ty.contains("Path")
+                    || ty.contains("OsString")
+                {
+                    found.push(format!("{}: {arg}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(commands >= 30, "the test read {commands} commands");
+    // `inspect_repo` (M2) reads the repository folder of a new room: the
+    // core neither writes that path as a file nor starts it as a program.
+    found.retain(|hit| !hit.ends_with("worktrees.rs: path: String"));
+    assert_eq!(found, Vec::<String>::new(), "a command takes a path");
+}

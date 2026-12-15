@@ -5435,6 +5435,7 @@ mod tests {
             (
                 ProviderError::LoginNeeded {
                     provider: provider.clone(),
+                    name: "P".to_owned(),
                     login_command: "p login".to_owned(),
                 },
                 MemberErrorKind::LoginNeeded,
@@ -6041,10 +6042,13 @@ mod tests {
                 },
                 ProviderError::LoginNeeded {
                     provider: provider.clone(),
+                    name: token.to_owned(),
                     login_command: token.to_owned(),
                 },
                 ProviderError::NoSubscription {
                     provider,
+                    name: token.to_owned(),
+                    login_command: token.to_owned(),
                     credential: CredentialState::ApiKey,
                 },
             ]

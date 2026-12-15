@@ -4406,3 +4406,45 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 - Each agent works in a new throwaway git repository below the temporary folder of the system. Each git command runs with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and `GIT_CEILING_DIRECTORIES`. Claude: the test allows only the two planned `Bash` commands; each other request gets a deny. Codex: `approvalPolicy: "never"` with the `read-only` sandbox; a request from the server gets a decline or an error.
 - Each Claude process has `--strict-mcp-config` and no `--bare`. Before the first Codex turn, the test checks that the model provider is `openai` and that only the bus MCP server started. Each process starts and stops through the process manager, and the end of the run checks that each process of the test is gone. The test never opens a file in `~/.claude`, `~/.claude.json` or `~/.codex`, and checks that the settings files of the CLIs have the same size and modification time at the end.
 - The results go to `src-tauri/target/tmp/live/live_m4_checks-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`): `results.md` (one `RESULT <check>:` line for each check, and a trace of each turn with no message body), `records/m4_checks/<group>/` (stdout, arguments, stdin, the timeline and stderr of each process, filtered and scrubbed) and `core-m4_checks.log`. The leak check reads each file at the end.
+
+### L5: the API-key route (#325)
+
+**Status: not run.** L5 is a merge condition of issue #325 (design-m4 15.3). The owner runs it, with the owner's own API keys. Its 2 turns are paid by those keys, not by the subscription. A follow-up commit adds the scrubbed result here. If the signals differ from design-m4 6.3, the PR of #325 changes 6.3 and the driver checks before the merge.
+
+The group `l5` of `src-tauri/tests/live_m4_checks.rs`:
+
+| Check | What it records |
+| --- | --- |
+| L5.1, Claude Code on `ANTHROPIC_API_KEY` | The route procedure of the app gives `ApiKey` with the keyed environment of Claude (only `ANTHROPIC_API_KEY` of the route variables). One turn through `ClaudeDriver` with its start check and its check of each turn. Signal 1 (the `account` of `initialize`: `apiProvider`, `apiKeySource`, `tokenSource`, and whether `subscriptionType` is there), signal 2 (`apiKeySource` and `served_by_anthropic` of `system/init`), the form of `rate_limit_event` (keys and types, and `status`), and the `result` (`subtype`, `is_error`, `terminal_reason`, `total_cost_usd`, `provider` and `costBasis` of `modelUsage`). |
+| L5.2, Codex on a stored key | `codex login --with-api-key` in the throwaway `CODEX_HOME`, then the route `ApiKey` with the stripped environment. One turn through `CodexDriver`. The route of `account/read`, `modelProvider` of the thread, the form of `account/rateLimits/updated`, and `turn/completed` (or an `error` with its `codexErrorInfo`). |
+| L5.3, the opt-in off | After the setting goes off, `ProviderService::ready` of each provider fails with the login error that names the setting. No agent process starts and no turn runs. |
+| L5.4, a new Codex login in a running `codex app-server` | A raw `codex app-server` starts on the stored key. The owner runs `codex login` (ChatGPT) in the same throwaway `CODEX_HOME`. The test asks `account/read` in the running process before and after. No turn. The factory starts a new shared process at each route change, whatever the answer (design-m4 6.3); the answer tells whether that restart is necessary. |
+
+Safety rules of `l5`, in addition to the rules of the run below:
+
+- `l5` runs only when `AICHATROOMS_LIVE_M4_GROUPS` names it, and alone (`l5` with another group is an error). With no variable, `l1` and `l2` run, and `l5` does not.
+- The keys come only from `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` of the one run. The test reads them before any process starts. It never prints, logs or writes a key; an error names only the variable. The OpenAI key goes only on stdin of `codex login --with-api-key`. No agent process gets the OpenAI key (a Codex route variable), and only the Claude drivers get the Anthropic key.
+- The logins of the owner are hidden: `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are new empty folders below the temporary folder of the system. The group stops before any turn when a subscription login shows. The test never reads or changes `~/.claude`, `~/.claude.json`, `~/.codex` or the Keychain.
+- A hard stop at 2 real turns (the plan of `l5`), one for each CLI, through the turn meter of the run. A CLI that starts a second turn stops the group.
+- At the end the test stops each process, deletes the throwaway login folders (also when the group fails), and checks that no file of the run, of its log or of the output folder holds the key or a part of 16 characters of it.
+
+The steps of the owner:
+
+1. Open a new terminal. Export the two keys for this one shell, with no echo and no shell history:
+
+   ```sh
+   read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+   read -rs OPENAI_API_KEY && export OPENAI_API_KEY
+   ```
+
+2. Run the group (use the cheapest model of each provider):
+
+   ```sh
+   AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+     AICHATROOMS_LIVE_M4_GROUPS=l5 \
+     pnpm --dir <worktree> test:rust --test live_m4_checks -- --nocapture --test-threads=1
+   ```
+
+3. When the test prints `LIVE OWNER STEP (L5.4)`, run the printed command `CODEX_HOME='<folder>' codex login` in a second terminal, and log in with ChatGPT. The test waits up to 8 minutes and spends no turn in this step.
+4. After the run, close the terminal of step 1 (or `unset ANTHROPIC_API_KEY OPENAI_API_KEY`). The test already deleted the throwaway login folders.
+5. Send `results.md` of the output folder. The orchestrator scrubs it (design-m4 11.2) before it goes into this file.

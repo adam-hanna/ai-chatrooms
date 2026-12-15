@@ -1212,7 +1212,7 @@ const STUBS_M4_321: &[&str] = &[];
 const STUBS_M4_324: &[&str] = &[];
 
 /// Issue #325 (3.2): the provider commands.
-const STUBS_M4_325: &[&str] = &["commands/providers.rs"];
+const STUBS_M4_325: &[&str] = &[];
 
 /// Issue #327 (4.1): the export reads and the data commands.
 const STUBS_M4_327: &[&str] = &["store/read.rs", "commands/data.rs"];

@@ -284,18 +284,60 @@ pub enum ProviderError {
         provider: ProviderId,
         flags: Vec<String>,
     },
-    #[error("{provider} needs a login: run {login_command}")]
+    /// No subscription login, and the user did not turn on "Use my API key"
+    /// for the provider (`docs/design-m4.md`, section 6.3, step 4). `name`
+    /// and `login_command` come from the catalog.
+    #[error("{}", login_needed_text(name, login_command))]
     LoginNeeded {
         provider: ProviderId,
+        name: String,
         login_command: String,
     },
-    /// M1 starts an agent only on the subscription login (`docs/design.md`,
-    /// section 2.2).
-    #[error("{provider} is not on the subscription login (credential state: {credential})")]
+    /// The route procedure of `docs/design-m4.md`, section 6.3, refused the
+    /// credential of the CLI: `Unknown`, `OtherCredential` (steps 2 and 3),
+    /// a stored key with the opt-in off (`ApiKey`, step 3), or no login and
+    /// no key with the opt-in on (`NoCredential`, step 5).
+    #[error("{}", no_subscription_text(name, login_command, *credential))]
     NoSubscription {
         provider: ProviderId,
+        name: String,
+        login_command: String,
         credential: CredentialState,
     },
+}
+
+/// The name of the setting of decision 1, as the settings page shows it.
+pub const API_KEY_SETTING: &str = "Use my API key";
+
+/// The text of [`ProviderError::LoginNeeded`] (`docs/design-m4.md`, section
+/// 6.3, step 4). It names the setting.
+fn login_needed_text(name: &str, login_command: &str) -> String {
+    format!(
+        "{name} has no subscription login. Run `{login_command}`, or turn on \
+         '{API_KEY_SETTING}' in Settings, Providers."
+    )
+}
+
+/// The text of [`ProviderError::NoSubscription`] for each credential state.
+fn no_subscription_text(name: &str, login_command: &str, credential: CredentialState) -> String {
+    match credential {
+        CredentialState::OtherCredential => format!(
+            "{name} uses a credential that the app does not use (an API key helper, a token or \
+             a cloud provider). Log in with your subscription."
+        ),
+        // A stored key with the opt-in off: the same text as step 4.
+        CredentialState::ApiKey | CredentialState::LoginNeeded => {
+            login_needed_text(name, login_command)
+        }
+        CredentialState::NoCredential => format!(
+            "{name} has no login and no API key. Run `{login_command}`. A key that you export in \
+             your shell needs a restart of the app."
+        ),
+        CredentialState::Unknown | CredentialState::Subscription => format!(
+            "The app cannot read the login state of {name}. Run `{login_command}` in a \
+             terminal, then retry."
+        ),
+    }
 }
 
 impl ProviderError {
@@ -327,11 +369,12 @@ pub struct ReadyProvider {
     pub factory: Arc<dyn DriverFactory>,
     /// The full path of the CLI.
     pub executable: PathBuf,
-    /// The environment of the drivers of this provider. Until issue 3.2 it
-    /// is the shared stripped environment. `Debug` shows only its count.
+    /// The environment of the drivers of this provider: the shared stripped
+    /// environment, or on the API-key route of a provider with
+    /// `key_variables` the keyed environment of that provider (the stripped
+    /// one plus its key variables). `Debug` shows only its count.
     pub env: Arc<AgentEnv>,
-    /// The route that the procedure of section 6.3 chose. Until issue 3.2
-    /// it is always `Subscription`.
+    /// The route that the procedure of section 6.3 chose.
     pub route: Route,
 }
 
@@ -444,6 +487,7 @@ mod tests {
             (
                 ProviderError::LoginNeeded {
                     provider: p.clone(),
+                    name: "P CLI".into(),
                     login_command: "x login".into(),
                 },
                 MemberErrorKind::LoginNeeded,
@@ -451,6 +495,8 @@ mod tests {
             (
                 ProviderError::NoSubscription {
                     provider: p.clone(),
+                    name: "P CLI".into(),
+                    login_command: "x login".into(),
                     credential: CredentialState::NoCredential,
                 },
                 MemberErrorKind::LoginNeeded,
@@ -458,6 +504,8 @@ mod tests {
             (
                 ProviderError::NoSubscription {
                     provider: p,
+                    name: "P CLI".into(),
+                    login_command: "x login".into(),
                     credential: CredentialState::ApiKey,
                 },
                 MemberErrorKind::Other,
@@ -466,5 +514,42 @@ mod tests {
         for (error, kind) in cases {
             assert_eq!(error.member_error_kind(), kind, "{error}");
         }
+    }
+
+    /// `docs/design-m4.md`, section 6.3: the texts name the provider and the
+    /// login command of the catalog. The text of a missing login names the
+    /// setting "Use my API key"; the text of another credential does not
+    /// offer the key.
+    #[test]
+    fn each_route_error_has_its_own_text() {
+        let error = |credential| ProviderError::NoSubscription {
+            provider: ProviderId::from("p"),
+            name: "P CLI".into(),
+            login_command: "p login".into(),
+            credential,
+        };
+        let login = ProviderError::LoginNeeded {
+            provider: ProviderId::from("p"),
+            name: "P CLI".into(),
+            login_command: "p login".into(),
+        }
+        .to_string();
+        assert_eq!(
+            login,
+            "P CLI has no subscription login. Run `p login`, or turn on 'Use my API key' in \
+             Settings, Providers."
+        );
+        // A stored key with the opt-in off: the same text.
+        assert_eq!(error(CredentialState::ApiKey).to_string(), login);
+        let other = error(CredentialState::OtherCredential).to_string();
+        assert!(other.starts_with("P CLI uses a credential that the app does not use"));
+        assert!(!other.contains(API_KEY_SETTING), "{other}");
+        let none = error(CredentialState::NoCredential).to_string();
+        assert!(
+            none.starts_with("P CLI has no login and no API key. Run `p login`."),
+            "{none}"
+        );
+        let unknown = error(CredentialState::Unknown).to_string();
+        assert!(unknown.contains("P CLI") && unknown.contains("`p login`"));
     }
 }
