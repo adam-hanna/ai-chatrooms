@@ -448,7 +448,7 @@ impl EventQueue {
             DriverEvent::Usage { .. } => Class::Usage,
             DriverEvent::Compacted { .. } => Class::Compacted,
             DriverEvent::Error {
-                kind: ErrorKind::LoginNeeded,
+                kind: ErrorKind::LoginNeeded | ErrorKind::ApiKeyRefused,
                 ..
             } => Class::Login,
             DriverEvent::Error {
@@ -3332,9 +3332,13 @@ impl AppServer {
     }
 
     /// Adds a driver. Its events go to `events` through a forwarder task.
+    /// M4: `route` is the route of the driver; on the API-key route its
+    /// parser reads a quota refusal as a refusal of the key
+    /// (`ThreadParser::set_key_route`).
     pub(crate) fn add_member(
         &self,
         events: mpsc::Sender<DriverEvent>,
+        route: crate::model::Route,
     ) -> DriverResult<MemberHandle> {
         let queue = Arc::new(EventQueue::new(
             &self.shared.options,
@@ -3347,7 +3351,11 @@ impl AppServer {
             }
             let key = state.next_member;
             state.next_member += 1;
-            state.members.insert(key, Member::new(Arc::clone(&queue)));
+            let mut member = Member::new(Arc::clone(&queue));
+            member
+                .parser
+                .set_key_route(route == crate::model::Route::ApiKey);
+            state.members.insert(key, member);
             key
         };
         let forwarder = self.shared.tasks.spawn(forward(Arc::clone(&queue), events));

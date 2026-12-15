@@ -243,6 +243,10 @@ export function errorHint(kind: MemberErrorKind): string {
       // #308 (docs/design-m3.md, section 9.3): another process of the CLI
       // still has the session open. The message of the core names the CLI.
       return "The CLI still has this session open. Close it there, wait some minutes, then click Retry.";
+    case "api_key_refused":
+      // #371: the message of the core says the cause (no credit, or a key
+      // that the provider refused) and names the provider.
+      return "Add credit at the provider, store a valid key, or log in with your subscription. Then click Retry. To stop using the key, turn off Use my API key in Settings, Providers.";
     case "other":
       return "Click Retry to try again.";
     default:

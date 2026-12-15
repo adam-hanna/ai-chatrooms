@@ -217,7 +217,7 @@ impl DriverFactory for CodexFactory {
 
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
         let server = self.server(&ctx).await?;
-        let handle = server.add_member(ctx.events.clone())?;
+        let handle = server.add_member(ctx.events.clone(), ctx.route)?;
         tracing::debug!(member = %ctx.member, pid = server.pid(), "a Codex driver joins the process");
         Ok(Box::new(CodexDriver::new(
             ctx.member,

@@ -4423,7 +4423,37 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 
 ### L5: the API-key route (#325)
 
-**Status: not run.** L5 is a merge condition of issue #325 (design-m4 15.3). The owner runs it, with the owner's own API keys. Its 2 turns are paid by those keys, not by the subscription. A follow-up commit adds the scrubbed result here. If the signals differ from design-m4 6.3, the PR of #325 changes 6.3 and the driver checks before the merge.
+**Status: partly proven.** L5 is a merge condition of issue #325 (design-m4 15.3). The orchestrator ran it two times on 15 December 2026 with the keys of the owner (Claude Code 2.1.341, codex-cli 0.177.4, models `haiku` and `gpt-5.6-luna`). Both keys were valid. Both accounts had no credit, so no paid turn completed. A successful paid turn is **not proven**. L5.4 is **not answered**: the owner was not at the machine for the ChatGPT login.
+
+- Run 1 (`906775a`): 0 turns. The app read the Codex state `unknown` after `codex login --with-api-key`: 0.177.4 changed the text of `codex login status` (see "Codex: login state with no turn"). Fixed in `c1bc7a3`.
+- Run 2 (`c1bc7a3`): 2 of 2 turns spent, both failed on the account with no credit.
+
+The scrubbed results of run 2:
+
+| Check | Result |
+| --- | --- |
+| The logins of the owner are hidden | At the start: Claude Code `login_needed`, Codex `login_needed`; both opt-ins off. `~/.claude.json` did not change. |
+| Codex key login | `auth.json` is a file in the throwaway `CODEX_HOME`. `codex login status`: exit 0, shape "API key configured - <x> \| Authentication is checked when you send a request." The app reads `api_key`. |
+| Opt-in off | Both `ready` calls fail with the text that names the setting. |
+| Opt-in on | Both providers: route `ApiKey`, usable. |
+| L5.1, Claude Code, route signals (**proven live**) | Signal 1 (`initialize` `account`): `apiProvider "firstParty"`, `apiKeySource "ANTHROPIC_API_KEY"`, `tokenSource "none"`, no `subscriptionType`. Signal 2 (`system/init`): `apiKeySource "ANTHROPIC_API_KEY"`, `served_by_anthropic true`. `SessionReady { route: ApiKey }`. |
+| L5.1, the turn | An assistant line with `error: "billing_error"`, `api_error_status: 400`, `api_error_type: "invalid_request_error"`, `is_api_error_message: true`, text "Credit balance is too low"; then `result` with `subtype: "success"`, `is_error: true`, `terminal_reason: "api_error"`, `total_cost_usd: 0`, `modelUsage: {}`. No `rate_limit_event`. A direct API request with the same key: HTTP 400 "Your credit balance is too low to access the Anthropic API". The driver gave `Error(Other)` (fixed by #371, below). |
+| L5.2, Codex, route signals (**proven live**) | `account/read`: `account.type "apiKey"`. The thread: `modelProvider "openai"`. `SessionReady { route: ApiKey }`. |
+| L5.2, the turn | `thread/status/changed` `systemError`, then `error` with `codexErrorInfo: "usageLimitExceeded"`, `willRetry: false`, message "Quota exceeded. Check your plan and billing details.", and `turn/completed` `status: "failed"` with the same error. 0 `account/rateLimits/updated`. A direct API request with the same key: HTTP 429 `insufficient_quota` (`credit_balance_exhausted`). The driver gave `Error(RateLimited { resets_at: None })` (fixed by #371, below). |
+| L5.3, the opt-in off | Claude Code `LoginNeeded`, Codex `Other` (now `LoginNeeded`, below); both texts name the setting; 0 agent processes after; no turn after the opt-in went off. |
+| L5.4 | Not answered: the owner step did not come in 6 minutes. |
+| Clean-up and leaks | `codex logout` exit 0; the login folders are deleted; no file of the data folder, of the run or of the output folder holds a part of a key. |
+
+**How each CLI reports a refused key or an account with no credit (#371).** On the API-key route the driver gives `ErrorKind::ApiKeyRefused` with a text of the app (design-m4 6.3, "As built"):
+
+| CLI | No credit (valid key) | Refused key (invalid or revoked) |
+| --- | --- | --- |
+| Claude Code 2.1.341 | Tested live (above). The `result` text "Credit balance is too low". Fixture: `tests/fixtures/claude-2.1.341/api-key-refused/lines.jsonl` (IDs zeroed). | Spike #32 with a bogus key: `api_error_status: 401`, "Invalid API key · Fix external API key". Not tested live with a key that was valid and then revoked. |
+| codex-cli 0.177.4 | Tested live (above). `usageLimitExceeded` on the key route. Fixture: `tests/fixtures/codex-0.177.4/api-key-refused/lines.jsonl` (IDs zeroed). The CLI does not show the HTTP status or `insufficient_quota`, so the driver cannot tell "no credit" from another quota limit of the account: the text says "no credit or quota left". | HTTP 401 in `codexErrorInfo` (spike #32: `codex exec` with a bogus key; the text holds a masked key, so the app shows its own text). Not tested live on `codex app-server` with a stored key. |
+
+On the subscription route nothing changes: a Codex `usageLimitExceeded` is the plan limit (`RateLimited`), and a Claude "credit" text stays `Other` (#217).
+
+The next run needs accounts with credit (the owner added credit after run 2) to prove a successful paid turn: signal 2 of a paid turn, `rate_limit_event`, `total_cost_usd`, `modelUsage` and `account/rateLimits/updated` on the key route. L5.4 needs the owner at the machine.
 
 The group `l5` of `src-tauri/tests/live_m4_checks.rs`:
 

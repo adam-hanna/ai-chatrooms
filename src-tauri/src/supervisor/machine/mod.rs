@@ -3315,13 +3315,20 @@ impl Machine {
                 }
             }
             DriverEvent::Error {
-                kind: ErrorKind::LoginNeeded,
+                kind: kind @ (ErrorKind::LoginNeeded | ErrorKind::ApiKeyRefused),
                 ref message,
                 ..
             } => {
+                // #371: a refused API key stops the member as a login error
+                // does, with its own kind. The text comes from the driver.
+                let member_kind = if kind == ErrorKind::ApiKeyRefused {
+                    MemberErrorKind::ApiKeyRefused
+                } else {
+                    MemberErrorKind::LoginNeeded
+                };
                 let message = message.clone();
                 self.transcript(event, out);
-                self.enter_error(MemberErrorKind::LoginNeeded, message, false, out);
+                self.enter_error(member_kind, message, false, out);
             }
             DriverEvent::Error {
                 kind: ErrorKind::OutputLost,

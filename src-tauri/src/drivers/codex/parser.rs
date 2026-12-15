@@ -173,6 +173,10 @@ pub struct StaleTurn {
 ///    `turn/started` comes, send `turn/interrupt` for it too.
 pub struct ThreadParser {
     next_turn_id: TurnIdSource,
+    /// M4: the thread runs on the API-key route (`docs/design-m4.md`,
+    /// section 6.3). Then `usageLimitExceeded` is a refusal of the key, not
+    /// a limit that a wait ends ([`ThreadParser::key_refusal`]).
+    key_route: bool,
     /// A turn that `turn/start` returned and that has no `turn/started` yet.
     expected: Option<Turn>,
     /// The turn between `turn/started` and `turn/completed`.
@@ -260,10 +264,51 @@ impl ThreadParser {
         Self::with_turn_ids(Box::new(TurnId::new_v7))
     }
 
+    /// M4: tells the parser that its thread runs on the API-key route.
+    pub fn set_key_route(&mut self, on: bool) {
+        self.key_route = on;
+    }
+
+    /// M4 (#371), the API-key route: the final errors that are a refusal of
+    /// the key, with the text of the event. `None` on the subscription route
+    /// and for each other error.
+    ///
+    /// - No credit (the L5 run of 15 December 2026, codex-cli 0.177.4,
+    ///   tested live): `usageLimitExceeded` with "Quota exceeded. Check your
+    ///   plan and billing details.". A direct API request with the same valid
+    ///   key gave HTTP 429 `insufficient_quota` (`credit_balance_exhausted`);
+    ///   the CLI shows only the variant and this text. On the subscription
+    ///   route the same variant is the plan limit (`RateLimited`).
+    /// - A refused key: HTTP 401 in `codexErrorInfo` or the variant
+    ///   `unauthorized`. With a stored key, the server refused that key. Not
+    ///   tested live on `codex app-server` with a stored key; spike #32 saw
+    ///   "401 Unauthorized: Incorrect API key provided: <masked key> ...
+    ///   invalid_api_key" from `codex exec`. The vendor text can hold a
+    ///   masked part of the key, so the event gets only the text of the app.
+    fn key_refusal(
+        &self,
+        info: Option<&Value>,
+        recoverable: bool,
+        message: &str,
+    ) -> Option<String> {
+        if !self.key_route || recoverable {
+            return None;
+        }
+        let info = info?;
+        if is_variant(info, "usageLimitExceeded") {
+            Some(no_credit_text(message))
+        } else if has_status(info, 401) || is_variant(info, "unauthorized") {
+            Some(KEY_REFUSED_TEXT.to_owned())
+        } else {
+            None
+        }
+    }
+
     /// A parser that takes each turn ID from `next_turn_id`.
     pub fn with_turn_ids(next_turn_id: TurnIdSource) -> Self {
         Self {
             next_turn_id,
+            key_route: false,
             expected: None,
             active: None,
             open_tools: HashMap::new(),
@@ -771,8 +816,13 @@ impl ThreadParser {
                 .and_then(Value::as_str)
                 .map_or_else(|| "the turn failed".to_owned(), redact_bus_url);
             if active.final_error.as_deref() != Some(message.as_str()) {
+                let info = error.get("codexErrorInfo");
+                let (kind, message) = match self.key_refusal(info, false, &message) {
+                    Some(text) => (ErrorKind::ApiKeyRefused, text),
+                    None => (error_kind(info, &message, false), message),
+                };
                 events.push(DriverEvent::Error {
-                    kind: error_kind(error.get("codexErrorInfo"), &message, false),
+                    kind,
                     message,
                     recoverable: false,
                 });
@@ -1079,9 +1129,15 @@ impl ThreadParser {
             .and_then(Value::as_bool)
             .ok_or(ProtocolError::shape(WHAT, "no `willRetry`"))?;
         let message = redact_bus_url(message);
-        let kind = error_kind(error.get("codexErrorInfo"), &message, recoverable);
+        let info = error.get("codexErrorInfo");
+        // The text that the event shows; `message` (the text of the vendor)
+        // stays the mark of `final_error`, which `turn/completed` compares.
+        let (kind, shown) = match self.key_refusal(info, recoverable, &message) {
+            Some(text) => (ErrorKind::ApiKeyRefused, text),
+            None => (error_kind(info, &message, recoverable), message.clone()),
+        };
         let turn = params.get("turnId").and_then(Value::as_str);
-        if kind != ErrorKind::LoginNeeded
+        if !kind.is_credential()
             && let Compaction::Running { vendor, error, .. } = &mut self.compaction
             && turn.is_none_or(|turn| turn == vendor)
         {
@@ -1092,7 +1148,7 @@ impl ThreadParser {
             }
             return Ok(Vec::new());
         }
-        if kind != ErrorKind::LoginNeeded
+        if !kind.is_credential()
             && turn.is_some_and(|turn| self.is_ended(turn) || self.is_stale(turn))
         {
             // An error of a turn that ended: it does not go to the next turn.
@@ -1112,7 +1168,7 @@ impl ThreadParser {
         }
         Ok(vec![DriverEvent::Error {
             kind,
-            message,
+            message: shown,
             recoverable,
         }])
     }
@@ -1226,6 +1282,25 @@ fn error_kind(info: Option<&Value>, message: &str, recoverable: bool) -> ErrorKi
         ErrorKind::Other
     }
 }
+
+/// M4 (#371): the text of an API key that the server accepted, on an account
+/// with no credit or quota ([`ThreadParser::key_refusal`]). `vendor` is the
+/// text of the CLI ("Quota exceeded. Check your plan and billing details.").
+fn no_credit_text(vendor: &str) -> String {
+    format!(
+        "The OpenAI API accepted your API key, but its account has no credit or quota left \
+         ({}). Add credit to that account, or log in with your ChatGPT subscription (`codex \
+         login`), then click Retry. A wait does not help. To stop using the key, turn off 'Use \
+         my API key' in Settings, Providers.",
+        vendor.trim().trim_end_matches('.')
+    )
+}
+
+/// M4 (#371): the text of an API key that the server refused (HTTP 401).
+const KEY_REFUSED_TEXT: &str = "The OpenAI API refused your API key (HTTP 401): the key is not \
+    valid, or it was revoked. Store a valid key with `codex login --with-api-key`, or log in with \
+    your ChatGPT subscription (`codex login`), then click Retry. To stop using the key, turn off \
+    'Use my API key' in Settings, Providers.";
 
 /// `{"httpConnectionFailed": {"httpStatusCode": 401}}` and the other variants
 /// with an `httpStatusCode` member.
@@ -2887,6 +2962,142 @@ mod tests {
                 "{info}: {events:?}"
             );
         }
+    }
+
+    /// M4, the L5 run of 15 December 2026 (codex-cli 0.177.4, the recorded
+    /// lines of `codex-0.177.4/api-key-refused/lines.jsonl`, IDs zeroed): an
+    /// API key whose account has no quota gives `usageLimitExceeded` with
+    /// "Quota exceeded. Check your plan and billing details.". On the
+    /// API-key route it is `LoginNeeded` with the text of the key, one time
+    /// (the `turn/completed` error repeats it). On the subscription route it
+    /// stays `RateLimited`.
+    #[test]
+    fn a_quota_refusal_on_the_key_route_is_a_refusal_of_the_key() {
+        const ZERO: &str = "00000000-0000-0000-0000-000000000000";
+        let path = fixtures_root().join("codex-0.177.4/api-key-refused/lines.jsonl");
+        let lines: Vec<Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        for key_route in [true, false] {
+            let mut parser = counter_parser();
+            parser.set_key_route(key_route);
+            parser
+                .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": ZERO } }))
+                .unwrap();
+            parser
+                .on_notification("turn/started", &started(ZERO))
+                .unwrap();
+            let mut events = Vec::new();
+            for line in &lines {
+                events.extend(
+                    parser
+                        .on_notification(line["method"].as_str().unwrap(), &line["params"])
+                        .unwrap(),
+                );
+            }
+            let errors: Vec<&DriverEvent> = events
+                .iter()
+                .filter(|event| matches!(event, DriverEvent::Error { .. }))
+                .collect();
+            assert_eq!(errors.len(), 1, "{key_route}: {events:?}");
+            let DriverEvent::Error {
+                kind,
+                message,
+                recoverable,
+            } = errors[0]
+            else {
+                unreachable!()
+            };
+            assert!(!recoverable);
+            if key_route {
+                assert_eq!(*kind, ErrorKind::ApiKeyRefused);
+                assert_eq!(
+                    message,
+                    "The OpenAI API accepted your API key, but its account has no credit or quota \
+                     left (Quota exceeded. Check your plan and billing details). Add credit to \
+                     that account, or log in with your ChatGPT subscription (`codex login`), then \
+                     click Retry. A wait does not help. To stop using the key, turn off 'Use my \
+                     API key' in Settings, Providers."
+                );
+            } else {
+                assert_eq!(*kind, ErrorKind::RateLimited { resets_at: None });
+            }
+            assert!(matches!(
+                events.last(),
+                Some(DriverEvent::TurnCompleted {
+                    stop: StopReason::Failed,
+                    ..
+                })
+            ));
+        }
+        // A limit in a retry stays `Other` also on the key route.
+        let mut parser = running();
+        parser.set_key_route(true);
+        let retry = json!({ "threadId": "t", "turnId": "v1", "willRetry": true,
+            "error": { "message": "m", "codexErrorInfo": "usageLimitExceeded" } });
+        assert!(matches!(
+            &parser.on_notification("error", &retry).unwrap()[..],
+            [DriverEvent::Error {
+                kind: ErrorKind::Other,
+                recoverable: true,
+                ..
+            }]
+        ));
+        // A refused key (HTTP 401; the spike #32 text of `codex exec`, with a
+        // fake masked key): on the key route the text of the app only, never
+        // the vendor text with its masked key; on the subscription route the
+        // login error of M1.
+        let refused = |key_route: bool| {
+            let mut parser = running();
+            parser.set_key_route(key_route);
+            let error = json!({ "threadId": "t", "turnId": "v1", "willRetry": false,
+                "error": { "message": "unexpected status 401 Unauthorized: Incorrect API key \
+                    provided: sk-INVAL*******e-32. auth error code: invalid_api_key",
+                    "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": 401 } } } });
+            parser.on_notification("error", &error).unwrap()
+        };
+        let events = refused(true);
+        let [
+            DriverEvent::Error {
+                kind,
+                message,
+                recoverable: false,
+            },
+        ] = &events[..]
+        else {
+            panic!("{events:?}")
+        };
+        assert_eq!(*kind, ErrorKind::ApiKeyRefused);
+        assert!(
+            message.starts_with("The OpenAI API refused your API key (HTTP 401)"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("sk-") && !message.contains("***"),
+            "{message}"
+        );
+        assert!(matches!(
+            &refused(false)[..],
+            [DriverEvent::Error {
+                kind: ErrorKind::LoginNeeded,
+                ..
+            }]
+        ));
+        // A rate limit (not a quota) stays `RateLimited` on the key route.
+        let mut parser = running();
+        parser.set_key_route(true);
+        let limit = json!({ "threadId": "t", "turnId": "v1", "willRetry": false,
+            "error": { "message": "m", "codexErrorInfo": "rateLimitExceeded" } });
+        assert!(matches!(
+            &parser.on_notification("error", &limit).unwrap()[..],
+            [DriverEvent::Error {
+                kind: ErrorKind::RateLimited { .. },
+                ..
+            }]
+        ));
     }
 
     /// #217: a limit in a retry is not final, and a limit error of a turn

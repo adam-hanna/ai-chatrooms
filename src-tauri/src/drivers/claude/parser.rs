@@ -123,6 +123,25 @@ const NOT_LIMIT_TEXTS: &[&str] = &[
     "prompt is too long",
 ];
 
+/// M4 (#371), the API-key route: the texts of a failed `result` that say that
+/// the API accepted the key and its account cannot pay. Tested live (the L5
+/// run of 15 December 2026, Claude Code 2.1.341): an assistant line with
+/// `error: "billing_error"`, HTTP 400, and the `result` "Credit balance is
+/// too low"; a direct API request with the same valid key gave HTTP 400
+/// "Your credit balance is too low to access the Anthropic API". Lower case,
+/// at any place in the text.
+const NO_CREDIT_TEXTS: &[&str] = &["credit balance is too low"];
+
+/// M4 (#371), the API-key route: the start of the `result` of a key that the
+/// API refused. Spike #32 (a bogus `ANTHROPIC_API_KEY`): an assistant line
+/// with `error: "authentication_failed"`, then `api_error_status: 401` and
+/// "Invalid API key · Fix external API key". Not tested live with a key that
+/// was valid and then revoked.
+const KEY_REFUSED_TEXTS: &[&str] = &["Invalid API key"];
+
+/// The HTTP status of a refused credential, in `api_error_status`.
+const STATUS_UNAUTHORIZED: u64 = 401;
+
 /// The texts that name the reset of a plan window (#237, review round 2 of
 /// PR #235). The vendor page (`code.claude.com/docs/en/errors`, "You've hit
 /// your monthly spend limit") says: when a plan window ran out, the
@@ -589,11 +608,23 @@ pub struct StreamParser {
     /// reset time in unix milliseconds. A later event that permits requests
     /// clears it, and each `result` takes it.
     limit: Option<Option<UnixMillis>>,
+    /// M4: the session runs on the API-key route (`docs/design-m4.md`,
+    /// section 6.3). Then no credit and a refused key are a refusal of the
+    /// key ([`key_refusal`]).
+    key_route: bool,
 }
 
 impl StreamParser {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// M4: a parser of a session on `route`.
+    pub fn for_route(route: crate::model::Route) -> Self {
+        Self {
+            key_route: route == crate::model::Route::ApiKey,
+            ..Self::default()
+        }
     }
 
     /// The session ID of the last `system/init`.
@@ -1329,7 +1360,11 @@ impl StreamParser {
         let stop = if reason.is_some_and(|reason| INTERRUPT_REASONS.contains(&reason)) {
             StopReason::Interrupted
         } else if result.is_error {
-            out.push(Parsed::Event(error_of_failed_turn(&result, limit)));
+            out.push(Parsed::Event(error_of_failed_turn(
+                &result,
+                limit,
+                self.key_route,
+            )));
             StopReason::Failed
         } else if reason == Some("completed") {
             StopReason::Completed
@@ -1638,8 +1673,25 @@ fn reset_in_text(text: &str) -> Option<UnixMillis> {
 /// `api_error_status` 429, or for a limit text ([`LIMIT_TEXTS`]); else
 /// `Other`. The reset time comes from the `rate_limit_event`, else from the
 /// text.
-fn error_of_failed_turn(result: &TurnResult, limit: Option<Option<UnixMillis>>) -> DriverEvent {
+///
+/// M4 (#371): on the API-key route (`key_route`), no credit and a refused
+/// key are `ApiKeyRefused` with the text of the app ([`key_refusal`]). The
+/// member stops, its messages wait, and the text tells the user what to do.
+/// On the subscription route a "credit" text stays `Other` (#217: it is not
+/// a limit).
+fn error_of_failed_turn(
+    result: &TurnResult,
+    limit: Option<Option<UnixMillis>>,
+    key_route: bool,
+) -> DriverEvent {
     let text = result.result.as_deref().unwrap_or_default();
+    if key_route && let Some(message) = key_refusal(result, text) {
+        return DriverEvent::Error {
+            message,
+            kind: ErrorKind::ApiKeyRefused,
+            recoverable: false,
+        };
+    }
     // The texts of the vendor are at the start of `result`.
     let kind = if LOGIN_TEXTS
         .iter()
@@ -1671,6 +1723,32 @@ fn error_of_failed_turn(result: &TurnResult, limit: Option<Option<UnixMillis>>) 
         kind,
         recoverable: false,
     }
+}
+
+/// M4 (#371): the text of a refusal of the API key on the API-key route, or
+/// `None` for each other failed turn ([`NO_CREDIT_TEXTS`],
+/// [`KEY_REFUSED_TEXTS`]).
+fn key_refusal(result: &TurnResult, text: &str) -> Option<String> {
+    if names_any(text, NO_CREDIT_TEXTS) {
+        return Some(format!(
+            "The Anthropic API accepted your API key, but its account has no credit ({}). Add \
+             credit to that account, or log in with your Claude subscription (`claude auth \
+             login`), then click Retry. A wait does not help. To stop using the key, turn off \
+             'Use my API key' in Settings, Providers.",
+            truncate(text.trim().trim_end_matches('.'), MAX_ERROR_BYTES)
+        ));
+    }
+    let refused = result.api_error_status == Some(STATUS_UNAUTHORIZED)
+        || KEY_REFUSED_TEXTS
+            .iter()
+            .any(|start| text.trim_start().starts_with(start));
+    refused.then(|| {
+        "The Anthropic API refused your API key (HTTP 401): the key is not valid, or it was \
+         revoked. Export a valid ANTHROPIC_API_KEY in your login shell and restart the app, or \
+         log in with your Claude subscription (`claude auth login`), then click Retry. To stop \
+         using the key, turn off 'Use my API key' in Settings, Providers."
+            .to_owned()
+    })
 }
 
 /// True when `text` holds one of `texts` (lower case; a typographic
@@ -2388,6 +2466,111 @@ mod tests {
     fn text_delta(text: &str) -> Value {
         json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
             "delta": {"type": "text_delta", "text": text}}, "parent_tool_use_id": null})
+    }
+
+    /// M4, the L5 run of 15 December 2026 (Claude Code 2.1.341, the recorded
+    /// lines of `claude-2.1.341/api-key-refused/lines.jsonl`, IDs zeroed): an
+    /// API key whose account has no credit gives an assistant line with
+    /// `error: "billing_error"` (HTTP 400) and the `result` "Credit balance
+    /// is too low" with `terminal_reason: "api_error"`. On the API-key route
+    /// it is `LoginNeeded` with the text of the key; on the subscription
+    /// route it stays `Other` (#217: "credit" is not a limit).
+    #[test]
+    fn a_credit_refusal_on_the_key_route_is_a_refusal_of_the_key() {
+        let path = fixtures_root().join("claude-2.1.341/api-key-refused/lines.jsonl");
+        let lines: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        for route in [
+            crate::model::Route::ApiKey,
+            crate::model::Route::Subscription,
+        ] {
+            let mut parser = StreamParser::for_route(route);
+            parser.on_prompt_started(&InputId::from("in-1")).unwrap();
+            let parsed: Vec<Parsed> = lines.iter().flat_map(|line| parser.on_line(line)).collect();
+            assert!(
+                !parsed.iter().any(|item| matches!(item, Parsed::Invalid(_))),
+                "{parsed:?}"
+            );
+            let errors: Vec<(&ErrorKind, &String)> = parsed
+                .iter()
+                .filter_map(|item| match item {
+                    Parsed::Event(DriverEvent::Error { kind, message, .. }) => {
+                        Some((kind, message))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(errors.len(), 1, "{route:?}: {parsed:?}");
+            let (kind, message) = errors[0];
+            if route == crate::model::Route::ApiKey {
+                assert_eq!(*kind, ErrorKind::ApiKeyRefused);
+                assert_eq!(
+                    message,
+                    "The Anthropic API accepted your API key, but its account has no credit \
+                     (Credit balance is too low). Add credit to that account, or log in with your \
+                     Claude subscription (`claude auth login`), then click Retry. A wait does not \
+                     help. To stop using the key, turn off 'Use my API key' in Settings, Providers."
+                );
+            } else {
+                assert_eq!(*kind, ErrorKind::Other);
+                assert_eq!(message, "Credit balance is too low");
+            }
+            assert!(parsed.iter().any(|item| matches!(
+                item,
+                Parsed::Event(DriverEvent::TurnCompleted {
+                    stop: StopReason::Failed,
+                    ..
+                })
+            )));
+        }
+    }
+
+    /// M4 (#371): a key that the API refused, on the API-key route (the
+    /// lines of spike #32 with a bogus `ANTHROPIC_API_KEY`): `ApiKeyRefused`
+    /// with the text of the app. On the subscription route it stays `Other`.
+    #[test]
+    fn a_refused_key_on_the_key_route_is_a_refusal_of_the_key() {
+        let refused = result_line(json!({"is_error": true, "terminal_reason": "api_error",
+            "api_error_status": 401, "result": "Invalid API key · Fix external API key"}));
+        let assistant = json!({"type": "assistant", "error": "authentication_failed",
+            "message": {"model": "<synthetic>", "role": "assistant",
+                "content": [{"type": "text", "text": "Invalid API key · Fix external API key"}]},
+            "parent_tool_use_id": null});
+        for route in [
+            crate::model::Route::ApiKey,
+            crate::model::Route::Subscription,
+        ] {
+            let mut parser = StreamParser::for_route(route);
+            parser.on_prompt_started(&InputId::from("in-1")).unwrap();
+            let mut parsed = feed(&mut parser, assistant.clone());
+            parsed.extend(feed(&mut parser, refused.clone()));
+            let kinds: Vec<(&ErrorKind, &String)> = parsed
+                .iter()
+                .filter_map(|item| match item {
+                    Parsed::Event(DriverEvent::Error { kind, message, .. }) => {
+                        Some((kind, message))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(kinds.len(), 1, "{route:?}: {parsed:?}");
+            if route == crate::model::Route::ApiKey {
+                assert_eq!(*kinds[0].0, ErrorKind::ApiKeyRefused);
+                assert!(
+                    kinds[0]
+                        .1
+                        .starts_with("The Anthropic API refused your API key (HTTP 401)"),
+                    "{}",
+                    kinds[0].1
+                );
+            } else {
+                assert_eq!(*kinds[0].0, ErrorKind::Other);
+            }
+        }
     }
 
     // ---------------------------------------------------------------------

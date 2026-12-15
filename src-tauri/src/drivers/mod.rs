@@ -323,6 +323,22 @@ pub enum ErrorKind {
     RateLimited {
         resets_at: Option<UnixMillis>,
     },
+    /// M4 (#371): on the API-key route, the provider refused the key (an
+    /// invalid or revoked key), or it accepted the key and its account
+    /// cannot pay (no credit, no quota). A wait does not help. The driver
+    /// fills `message` with the cause that the CLI output shows, and never
+    /// with a part of the key. Always `recoverable: false`. The member stops
+    /// with `MemberErrorKind::ApiKeyRefused`, and its messages wait.
+    ApiKeyRefused,
+}
+
+impl ErrorKind {
+    /// M4 (#371): an error of the credential of the session (a login or the
+    /// API key), not of one turn. It belongs to the session: it also counts
+    /// after the end of its turn.
+    pub fn is_credential(&self) -> bool {
+        matches!(self, Self::LoginNeeded | Self::ApiKeyRefused)
+    }
 }
 
 /// An event of a driver, in the order in which the CLI produced it.

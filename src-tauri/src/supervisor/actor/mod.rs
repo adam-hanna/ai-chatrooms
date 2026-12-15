@@ -2377,6 +2377,7 @@ impl Actor {
                     ErrorKind::OutputLost => "output_lost",
                     ErrorKind::Other => "other",
                     ErrorKind::RateLimited { .. } => "rate_limited",
+                    ErrorKind::ApiKeyRefused => "api_key_refused",
                 };
                 let payload = json!({
                     "message": message,
