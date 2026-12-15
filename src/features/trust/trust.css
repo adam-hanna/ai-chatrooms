@@ -1,0 +1,58 @@
+/*
+ * The trust of the settings of a repository (issue #370). It uses the tokens
+ * on :root and the classes hint, muted and field-error of src/styles.css.
+ * Each class here starts with "repo-trust".
+ */
+
+.repo-trust {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.repo-trust h3 {
+  font-size: 0.93rem;
+  margin: 0;
+}
+
+.repo-trust p {
+  margin: 0;
+}
+
+.repo-trust-files {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
+}
+
+.repo-trust-switch {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+
+.repo-trust-text {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+
+/* The quiet indicator of a room whose repository is not trusted: muted
+   text, no badge. */
+.repo-trust-indicator {
+  color: var(--color-muted);
+  font-size: 0.86rem;
+}
+
+/* The text of the indicator for a screen reader only. */
+.repo-trust-indicator .repo-trust-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

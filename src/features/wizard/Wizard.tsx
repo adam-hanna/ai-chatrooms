@@ -20,6 +20,7 @@ import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningB
 import { SETTINGS_LIMITS } from "../roomSettings/limits";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
 import { TemplateList } from "../templates/TemplateList";
+import { RepoTrustPanel } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
 import {
   type AgentDraft,
@@ -602,6 +603,13 @@ export function Wizard(props: WizardProps): JSX.Element {
                 <RepoState check={repoCheck} repoPath={repoPath} />
               </div>
             </div>
+            {/* Issue #370: after a check, the trust of the settings of the
+                repository (docs/design-m4.md, section 20.6). */}
+            {repoCheck?.state === "done" && repoCheck.path === repoPath && (
+              <div className="wizard-field">
+                <RepoTrustPanel path={repoCheck.path} api={api} existing={false} />
+              </div>
+            )}
             {repo?.isGit === true && (
               <div className="wizard-field">
                 <label htmlFor={`${id}-base-branch`}>Base branch</label>

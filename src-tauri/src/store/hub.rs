@@ -5260,7 +5260,8 @@ mod m4_tests {
     /// `delete_room` handles it. The test does not see a new column that
     /// points to a room or a member in a table of this list; add such a
     /// table to `count_query`, not here.
-    const NOT_OF_A_ROOM: &[&str] = &["_sqlx_migrations", "app_meta", "templates"];
+    // `trusted_repos` (issue #370): a record of a repository, not of a room.
+    const NOT_OF_A_ROOM: &[&str] = &["_sqlx_migrations", "app_meta", "templates", "trusted_repos"];
 
     /// The count of the rows of one table that belong to a room, by the
     /// room ID (`?1`), the JSON list of its member IDs (`?2`) and the JSON

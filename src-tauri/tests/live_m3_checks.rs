@@ -1299,8 +1299,12 @@ impl Ctx {
     ) -> Result<Value, String> {
         let cwd_params = codex_proto::config_read_params(cwd).map_err(|e| e.to_string())?;
         let read = p.call("config/read", cwd_params, REPLY_LIMIT).await?;
-        let isolation =
-            codex_proto::mcp_isolation_from_config_read(&read, cwd).map_err(|e| e.to_string())?;
+        let isolation = codex_proto::mcp_isolation_from_config_read(
+            &read,
+            cwd,
+            ai_chatrooms::model::RepoTrust::Trusted,
+        )
+        .map_err(|e| e.to_string())?;
         let (rig, model) = self.codex()?;
         let cfg = self.launch_config(rig, member, cwd, model);
         let params = codex_thread_params(&cfg, &isolation, approval, sandbox)?;
@@ -3553,6 +3557,7 @@ fn m3_checks_0_the_helpers_with_no_process() {
         instructions: INSTRUCTIONS.to_owned(),
         bus_url: ai_chatrooms::drivers::BusUrl::new(format!("http://127.0.0.1:1/mcp/{token}")),
         permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+        repo_trust: ai_chatrooms::model::RepoTrust::Trusted,
     };
     let fake_server = "acme-private-crm";
     let params = codex_thread_params(

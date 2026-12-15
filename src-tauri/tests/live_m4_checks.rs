@@ -1246,8 +1246,12 @@ impl Ctx {
                 REPLY_LIMIT,
             )
             .await?;
-        let isolation =
-            codex_proto::mcp_isolation_from_config_read(&read, cwd).map_err(|e| e.to_string())?;
+        let isolation = codex_proto::mcp_isolation_from_config_read(
+            &read,
+            cwd,
+            ai_chatrooms::model::RepoTrust::Trusted,
+        )
+        .map_err(|e| e.to_string())?;
         let (rig, model) = self.codex()?;
         let cfg = self.launch_config(rig, member, cwd, model, PermissionPreset::FullAuto);
         let mut params =

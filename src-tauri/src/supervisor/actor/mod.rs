@@ -145,8 +145,8 @@ use crate::hub::{Claim, HubHandle, ItemRouting, RosterEntry, TurnItem};
 use crate::model::{
     ActivityEvent, ActivityKind, CatchUpKind, ContextRevs, FirstTurnKind, HoldReason, InputId,
     Member, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
-    ProviderId, Room, Route, SessionId, SessionOrigin, SessionRowId, StopReason, TurnEventKind,
-    TurnId, TurnTrigger, UnixMillis,
+    ProviderId, RepoTrust, Room, Route, SessionId, SessionOrigin, SessionRowId, StopReason,
+    TurnEventKind, TurnId, TurnTrigger, UnixMillis,
 };
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
@@ -158,6 +158,7 @@ pub mod approval;
 pub mod context;
 pub mod session;
 pub mod steer;
+use crate::worktree::trust::trust_root;
 use crate::worktree::{Git, WorktreeError, WorktreePlan};
 
 /// The time limit of `start` and `resume`, with the readiness check and the
@@ -2609,6 +2610,9 @@ impl LaunchJob {
             return fail(DriverError::Process(ProcessError::Io(error)));
         }
         let (instructions, card_revs) = render_instructions(&self.room, &self.member, &self.roster);
+        // Issue #370: the record of the app, read again at each launch, so a
+        // change applies at the next start or resume.
+        let repo_trust = launch_trust(&self.ctx.store, &self.room, &self.member).await;
         let cfg = LaunchConfig {
             launch_env: self.member.launch_env,
             cwd: PathBuf::from(cwd),
@@ -2619,6 +2623,7 @@ impl LaunchJob {
             // Issue #361: a row with no preset gets "Edit in worktree",
             // never Full auto (PRD 6.4).
             permission_preset: self.member.launch_preset(),
+            repo_trust,
         };
         let (sender, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let context = DriverContext {
@@ -2642,6 +2647,38 @@ impl LaunchJob {
                 deadline: self.deadline,
             })),
             Err(error) => fail(error),
+        }
+    }
+}
+
+/// The trust of the repository of a member at a launch (issue #370;
+/// `docs/design-m4.md`, section 20.2). The folder is the repository path of
+/// the room for an agent with a worktree (the worktrees of the app belong to
+/// the repository of the room), else the working directory of the member (an
+/// adopted session works in its own folder). The record key is the root of
+/// that folder ([`trust_root`]). No folder, no root, a root that is not text,
+/// no record or a store error: not trusted.
+pub(crate) async fn launch_trust(store: &Store, room: &Room, member: &Member) -> RepoTrust {
+    let folder = if member.worktree_path.is_some() {
+        room.repo_path.clone()
+    } else {
+        member.cwd.clone().or_else(|| room.repo_path.clone())
+    };
+    let Some(folder) = folder else {
+        return RepoTrust::NotTrusted;
+    };
+    let root = tokio::task::spawn_blocking(move || trust_root(std::path::Path::new(&folder)))
+        .await
+        .ok()
+        .flatten();
+    let Some(root) = root.as_deref().and_then(std::path::Path::to_str) else {
+        return RepoTrust::NotTrusted;
+    };
+    match store.repo_trusted(root).await {
+        Ok(trusted) => RepoTrust::from_trusted(trusted),
+        Err(error) => {
+            tracing::warn!(member = %member.id, %error, "the trust record could not be read; the repository is not trusted");
+            RepoTrust::NotTrusted
         }
     }
 }
@@ -3410,5 +3447,103 @@ pub(crate) mod tests {
             // The agent form shows the preset that the launch uses.
             assert_eq!(member.agent_settings().permission_preset, launched);
         }
+    }
+
+    /// Issue #370: the folder of the trust of a launch. An agent with a
+    /// worktree uses the repository of the room, never its worktree (which
+    /// has its own `.git` file). An agent with no worktree uses its own
+    /// folder (an adopted session) and the root of that folder. No record, a
+    /// folder that does not exist, or no folder: not trusted.
+    #[tokio::test]
+    async fn the_trust_of_a_launch_is_the_record_of_the_root_of_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let store = Store::open(&real.join("db")).await.unwrap();
+        let repo = real.join("repo");
+        let worktree = repo.join(".aichatrooms/worktrees/r/a");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: x").unwrap();
+        let other = real.join("other");
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        let text = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+        let room = Room {
+            id: crate::model::RoomId::from("room"),
+            name: "room".into(),
+            brief: String::new(),
+            repo_path: Some(text(&repo)),
+            state: crate::model::RoomState::Running,
+            next_seq: 1,
+            created_at: 0,
+            base_branch: None,
+            settings: Default::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
+        };
+        let agent = |cwd: Option<String>, worktree_path: Option<String>| Member {
+            id: MemberId::from("member"),
+            room_id: room.id.clone(),
+            name: "a".into(),
+            kind: MemberKind::Agent,
+            role: String::new(),
+            is_moderator: false,
+            provider: Some(ProviderId::from("fake")),
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            permission_preset: Some(PermissionPreset::Ask),
+            launch_env: crate::model::LaunchEnv::Native,
+            cwd,
+            status: MemberStatus::new(MemberState::Idle),
+            joined_seq: 0,
+            removed_at: None,
+            worktree_path,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
+            context_policy: crate::model::ContextPolicy::Compact,
+            compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
+        };
+        let in_worktree = agent(Some(text(&worktree)), Some(text(&worktree)));
+        let in_repo = agent(Some(text(&repo.join("src"))), None);
+        let adopted = agent(Some(text(&other.join("sub"))), None);
+        let no_folder = agent(None, None);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let trust = |member: &Member| {
+            let (store, room, member) = (store.clone(), room.clone(), member.clone());
+            async move { launch_trust(&store, &room, &member).await }
+        };
+        // No record: nothing is trusted.
+        for member in [&in_worktree, &in_repo, &adopted, &no_folder] {
+            assert_eq!(trust(member).await, RepoTrust::NotTrusted);
+        }
+        // The record of the repository: its worktrees and its folders are
+        // trusted, the folder of the adopted session is not. With no folder
+        // of its own, the member gets the repository of the room.
+        store.set_repo_trust(&text(&repo), true).await.unwrap();
+        assert_eq!(trust(&in_worktree).await, RepoTrust::Trusted);
+        assert_eq!(trust(&in_repo).await, RepoTrust::Trusted);
+        assert_eq!(trust(&no_folder).await, RepoTrust::Trusted);
+        assert_eq!(trust(&adopted).await, RepoTrust::NotTrusted);
+        // A record of the worktree itself does not count; one of the folder
+        // of the adopted session (no `.git`: the folder is its own root) does.
+        store.set_repo_trust(&text(&repo), false).await.unwrap();
+        store.set_repo_trust(&text(&worktree), true).await.unwrap();
+        assert_eq!(trust(&in_worktree).await, RepoTrust::NotTrusted);
+        store
+            .set_repo_trust(&text(&other.join("sub")), true)
+            .await
+            .unwrap();
+        assert_eq!(trust(&adopted).await, RepoTrust::Trusted);
+        // A folder that is gone is not trusted.
+        std::fs::remove_dir_all(other.join("sub")).unwrap();
+        assert_eq!(trust(&adopted).await, RepoTrust::NotTrusted);
     }
 }

@@ -3068,7 +3068,7 @@ This covers a member with a worktree (the worktree is the project root, because 
 - A folder spelling: Codex reports the `.codex` folder from the working directory as the driver sent it (normalized, not canonical). The driver compares the two paths as `Path` values. For the trust, Codex looks up the canonical spelling of a folder first and the spelling of the request second.
 - The driver always turns off the servers of the layer of the working directory, because the thread `config` trusts that folder. In two cases the thread does not load that layer: a managed configuration gives the folder a trust level (Codex merges the managed configuration after the thread `config` when it computes the trust), or the user's configuration has a trust entry for the canonical spelling of a working directory that the app sends with another spelling (for example through a symbolic link). Codex then refuses the open with "invalid transport", the driver reads again one time, and the second refusal fails the start with `InvalidConfig` and a text that names these two causes. No server starts. Not tested live.
 
-**Other settings of a project layer** (from the same source; not tested live). This is not a full list. Issue #370 reviews the settings of a project layer that can change what an agent can do with no request.
+**Other settings of a project layer** (from the same source; not tested live). This is not a full list. Since #370 each row applies only to a repository that the user trusts in the app. For a repository that is not trusted, no project layer loads ("Repository trust (#370)" below).
 
 | Setting in `.codex/config.toml` of a project | State |
 | --- | --- |
@@ -3078,11 +3078,25 @@ This covers a member with a worktree (the worktree is the project root, because 
 | `approval_policy`, `sandbox_mode`, `sandbox_workspace_write` | The driver sends `approvalPolicy` and `sandbox` on each open and `approvalPolicy` and `sandboxPolicy` on each `turn/start`. `approval_policy = "untrusted"` in any layer fails the open ("no longer supported"). |
 | Hooks | A hook of a project layer runs only when the user layer holds a trust hash for that hook (`codex-rs/hooks/src/engine/discovery.rs`, `config_rules.rs`). A project layer cannot set the hash. |
 | `approvals_reviewer` | The driver sends `approvalsReviewer: "user"` on each `thread/start`, `thread/resume` and `turn/start` (`ThreadStartParams`, `ThreadResumeParams`, `TurnStartParams`). The parameter comes before the configuration layers. The `thread/start` and `thread/resume` results report the reviewer of the thread (`approvalsReviewer`). Another value fails the start with `InvalidConfig`. A managed requirement that does not allow `user` fails the open. Not tested live. |
-| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. A rule applies to the commands of the agent. A command that an allow rule matches gets no approval request, and Codex runs it outside the sandbox (`core/src/exec_policy.rs`). Under review in #370. |
-| `shell_environment_policy` | It sets the environment of each command of the agent. This includes a command that the user accepts, which runs with no sandbox (PRD 12, "Allow once is wide on Codex"). Under review in #370. |
+| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. A rule applies to the commands of the agent. A command that an allow rule matches gets no approval request, and Codex runs it outside the sandbox (`core/src/exec_policy.rs`). Since #370 only for a repository that the user trusts: the rules come from the enabled layers only. |
+| `shell_environment_policy` | It sets the environment of each command of the agent. This includes a command that the user accepts, which runs with no sandbox (PRD 12, "Allow once is wide on Codex"). Since #370 only for a repository that the user trusts. |
 | `plugins` | A project layer can turn an installed plugin on or off. The MCP servers of a plugin are in no `mcp_servers` table, so the driver cannot turn them off by name. The check after the start is the only barrier. Not tested. |
 | Not checked | `permissions` and `default_permissions` (permission profiles) against the `sandbox` of the open, `allow_login_shell`, `features.*` other than `apps`. The driver sends `sandboxPolicy` on each `turn/start`. |
 | Skills with MCP dependencies | Codex installs them only for a first-party client name. The client name of the app is `aichatrooms`. |
+
+### Repository trust (#370)
+
+The owner decided on 2026-12-15 that the user decides the trust of the settings of each repository in the app; the default is "not trusted" (`docs/design-m4.md`, section 20). The driver gets `LaunchConfig.repo_trust` on each start and resume. Each row below is from the vendor documentation or source (section 20.3 of the design names each source). **Not tested live** (live checks T1 to T4, section 20.8).
+
+| CLI | Not trusted | Trusted | Source |
+| --- | --- | --- | --- |
+| Claude Code | `--setting-sources user` on each start and resume, each preset. No project or local settings file, no project `CLAUDE.md`, `CLAUDE.local.md`, rules, skills, commands or subagents. The user settings stay, with their deny rules. | No `--setting-sources` (as before). | CLI reference, settings, permissions ("What runs before you trust a folder"), Agent SDK `settingSources`, memory; M0 spike above (`--setting-sources user`: no project `CLAUDE.md`, user skills kept, bus connected). |
+| Claude Code, instructions | The instruction file of the app ends with a note: read `CLAUDE.md`, `.claude/CLAUDE.md` and `AGENTS.md` with the file tools. | No note. | — |
+| Codex | `projects.<folder>.trust_level = "untrusted"` in the thread `config` for the working directory, each folder above it (request spelling and real spelling), and each project layer folder of `config/read`. No project layer loads: no `.codex/config.toml`, rules, hooks, project `shell_environment_policy`; no project `AGENTS.md`; no shell snapshot. No write to `~/.codex/config.toml` on any preset. | As before #370: the working directory `trusted` (#194), each other project folder with its trust of the read (#368). | codex-cli 0.177.4: `config/src/loader/mod.rs`, `ProjectTrustContext::decision_for_dir`, `normalized_project_trust_keys`, `core/src/exec_policy.rs`, `core/src/agents_md.rs`, the trust write of `thread_processor.rs` (only with no level). |
+| Codex, MCP isolation | Disabled names: the servers of each layer that is on and is not a project layer, and the names of `config.mcp_servers` that no project layer defines (a disabled entry for a server that no loaded layer defines fails the open). The check after the start stays. | As in "Project layers (#368)" above. | As above. |
+| Codex, instructions | `developerInstructions` ends with a note: read `AGENTS.md` and `AGENTS.override.md` of the root and of each folder down to the working folder with the file tools. | No note. | — |
+
+What stays on each trust: the skills of a Codex repository (`.agents/skills/`) load whatever the trust. A managed configuration of either CLI can set a trust or settings that the app does not see. Neither is tested.
 
 ### Loaded threads (#205)
 

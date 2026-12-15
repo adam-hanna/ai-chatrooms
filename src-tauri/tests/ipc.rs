@@ -1010,6 +1010,9 @@ fn valid_args(command: &str) -> Value {
         "set_room_defaults" => json!({ "settings": {
             "depthCap": 8, "turnsPerAgentPerHour": 30, "concurrentTurns": 2, "turnBudget": null,
             "duplicateWindowSecs": 60, "routingTimeoutSecs": 120 } }),
+        // Issue #370.
+        "get_repo_trust" => json!({ "path": "/repo" }),
+        "set_repo_trust" => json!({ "path": "/repo", "trusted": false }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }

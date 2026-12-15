@@ -829,6 +829,7 @@ impl Rig {
             instructions: instructions.to_owned(),
             bus_url: self.bus_url(member),
             permission_preset: PermissionPreset::FullAuto,
+            repo_trust: ai_chatrooms::model::RepoTrust::Trusted,
         }
     }
 

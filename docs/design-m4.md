@@ -1122,6 +1122,8 @@ Each status is thus two git runs (the scan and `status`), one more for each batc
 | `reveal_data_dir` | `{ which: "database" \| "logs" }` | `null` | data |
 | `export_room` | `{ roomId, format: ExportFormat }` | `ExportReceipt \| null` | data |
 | `delete_room` | `{ roomId }` | `null` | data |
+| `get_repo_trust` (#370) | `{ path }` | `RepoTrustInfo` | trust (20.5) |
+| `set_repo_trust` (#370) | `{ path, trusted }` | `RepoTrustInfo` | trust (20.5) |
 
 Each new command follows "Commands" of AGENTS.md: one line in `command_list.rs`, the area file, `src/core/commands.ts`. New areas `data.rs` and `notify.rs` add their two lines to `commands.rs`.
 
@@ -1268,6 +1270,9 @@ Total on the subscription: L1 to L4 about 9 real turns and 1 compaction step, wi
 | design 4.2 `MemberCommand` | `Urgent`, `ReleaseKeyRoute { provider, reply }` (7.6) |
 | design-m2 the hub link | `urgent` (7.4). No `forget_room` on the link: the hub never waits for the supervisor (8.3) |
 | design-m2 `SupervisorHandle`, `SupervisorError` | `forget_room(room, members)` and `release_key_route(provider)`, both async with an answer and a waiter in the manager (6.3, 8.3); `SupervisorError::Timeout(usize)` |
+| design 2.2 `LaunchConfig`, `ProviderDescriptor` | `LaunchConfig.repo_trust` and `ProviderDescriptor.project_files` (#370, 20.5). `mcp_isolation_from_config_read` of the Codex driver takes the trust as a third argument (20.3). |
+| design-m3 decision 10 (the Claude settings files apply; no `--setting-sources`) | The project and local files apply only to a repository that the user trusts; otherwise `--setting-sources user` (#370, 20.3). The user settings still apply. |
+| design-m3 decision 11, #194, #368 (the Codex working directory is `trusted` on each preset) | Only for a repository that the user trusts; otherwise `untrusted` for each folder of the lookup (#370, 20.3). |
 | design 4.2 `MachineSetup` | `last_route` (6.3) |
 | The hub `After` (`hub/actor.rs`, M1) | `urgents: Vec<MemberId>`: `post` fills it from the stored urgent message, and `apply` calls `SupervisorLink::urgent` after the wakes (7.4) |
 | design 6 the factories (`claude::factory::new_factory()`, `codex::factory::new_factory()` and their `_with` forms for tests) | Take a `ProviderEntry`; `state::start` loads the catalog first (5.4) |
@@ -1426,3 +1431,122 @@ Where each contract comes from: each later issue uses only contracts of 0.1a or 
 Open M4 issues: #231 closes with 1.2. #307 and #311 close with 1.3. #33 closes with 6.1 (L3). #293 closes with 0.3 (its "later" items move to a new issue in the milestone after v1).
 
 **Usage estimate** (the M3 basis: S ≈ 1.2 %, M ≈ 2.3 %, L ≈ 4 % of the weekly usage, with reviews): 3 L, 15 M, 2 S ≈ 49 %, and the live runs add about 3 %. M3 needed about 2.2 points for each issue with its fixes, and M4 has seven high-risk issues. Plan **50 to 55 %** of a weekly budget. The owner accepted more than half (decision 0). This design took about 4 %, and the two fix rounds about 5 %.
+
+## 20. The trust of the settings of a repository (#370, PRD 12)
+
+### 20.1 The decision and the rule
+
+The owner decided on 2026-12-15: the user decides the trust in the app, for each repository. The default is "not trusted". The app keeps the permission preset for a repository that the user did not trust: the trust decides only which settings files of the repository the CLIs load.
+
+- The record is in the database of the app (table `trusted_repos`, migration `20261215221843_repo_trust.sql`). The app never writes a trust to a file of a CLI, and never reads the trust of a CLI (the `projects` table of Codex, the trust dialog of Claude Code) to widen the trust. The record of the app is the only rule. A managed configuration of a CLI can still override it (20.3).
+- A row means "trusted". No row means "not trusted". Each room and each adopted session of an earlier version thus is not trusted after the migration (20.7).
+- The trust goes to the driver in the launch settings (`LaunchConfig.repo_trust`) on each start and each resume. The supervisor reads the record at each launch, so a change applies at the next start of each agent. The app does not restart an agent for a change.
+- The hub and the supervisor stay free of provider names: they carry one value (`RepoTrust`). Each driver maps it (20.3).
+
+### 20.2 The key
+
+`worktree::trust::trust_root(path)`: the real path (`canonicalize`) of the nearest folder at or above `path` that has a `.git` entry (a folder or a file), else the real path of `path` itself. `None` for a folder that does not exist: such a folder is not trusted. The function runs no git and no other program.
+
+| Launch | Folder of the key |
+| --- | --- |
+| Agent with a worktree | The repository path of the room. A worktree of the app has its own `.git` file, so the key never is the worktree. The worktrees of the app inherit the trust of their repository. |
+| Agent with no worktree | The working directory of the member (`member.cwd`), else the repository path of the room. |
+| Adopted session | Its own folder (`member.cwd`). A session in another folder thus has its own trust. |
+
+The supervisor gives "not trusted" when the folder does not exist, when the root is not text, or when the store read fails (the read failure also logs a warning).
+
+The record has the path as its key only, as both CLIs do. This has two effects:
+
+- A repository that the user moves to another path is not trusted at the new path.
+- Another repository at the same path (for example, the user deletes a folder and clones another repository there) has the trust of the old one. The app does not compare the content or the remote. The README says so.
+
+### 20.3 What "not trusted" means for each driver
+
+| Trust | Claude Code (each preset, also Full auto) | Codex (each preset, also Full auto) |
+| --- | --- | --- |
+| Not trusted | `--setting-sources user` on each start and resume. The instruction file of the app gets `UNTRUSTED_NOTE` after the instructions. | The thread `config` sends `projects."<folder>".trust_level = "untrusted"` for the working directory, each folder above it (in the spelling of the request and in the real spelling), and the folder of each project layer of `config/read`. No disabled entry for a server that only a project layer defines. `developerInstructions` gets `UNTRUSTED_NOTE`. |
+| Trusted | No `--setting-sources`: the CLI loads each source, as before #370. | As before #370: the working directory `trusted` (#194), each other project folder with its trust of the read (#368). |
+
+On each preset and trust, the other rules stay: `--strict-mcp-config`, the bus only, the approval route, the approval policy and the sandbox of the preset, and no write to the user's files.
+
+**Claude Code.** Sources (vendor documentation, read on 2026-12-15): the CLI reference (`--setting-sources`: a comma list of `user`, `project`, `local`); the settings page (the sources and their files; managed settings and `--settings` always apply); the permissions page, "What runs before you trust a folder" (in `-p` mode, the hooks, `env` and `apiKeyHelper` of the project settings apply with no trust dialog; the page recommends `--setting-sources user` for a `claude -p` run in a repository that the user did not write); the Agent SDK, `settingSources` (`project` holds the project settings, the hooks, the project `CLAUDE.md`, `.claude/rules/`, and the skills, commands and subagents of `.claude/`; `local` holds `settings.local.json` and `CLAUDE.local.md`); the memory page (the project rules do not load when `project` is not a source). The M0 spike (`docs/drivers.md`, "`--setting-sources`") found that `--setting-sources user` does not load the project `CLAUDE.md`, keeps the user skills and keeps the bus. `.mcp.json` already does not load (`--strict-mcp-config`).
+
+What the user loses for a repository that is not trusted: `.claude/settings.json` and `.claude/settings.local.json` (hooks, `env`, `apiKeyHelper`, allow and deny rules, plugins, the other settings), `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/`, and the skills, commands and subagents of `.claude/`. The deny rules of these files are lost too: a repository that denies a command for its own safety does not deny it to the agent. The user settings (`~/.claude/settings.json`, `~/.claude/CLAUDE.md`, the user skills) still apply, with their allow and deny rules.
+
+**Codex.** Sources (codex-cli 0.177.4, tag `rust-v0.177.4`): `config/src/loader/mod.rs` (the project layers; a layer whose folder is not trusted is loaded but disabled); `ProjectTrustContext::decision_for_dir` (the order: the folder of the layer, the project root, the repository root; `normalized_project_trust_keys` tries the real spelling first); `core/src/exec_policy.rs` (the rules come from the enabled layers only, `layers_low_to_high`); the hooks discovery (enabled layers only); `core/src/agents_md.rs` (`if config.active_project.is_untrusted()`: no `AGENTS.md` of the project); the feature `ShellSnapshotV2` is off for an untrusted project; `app-server/.../thread_processor.rs` (the write of a trust to `~/.codex/config.toml` happens only when the trust level is none; `untrusted` is a level, so no preset causes a write). The driver always sends `approvalPolicy` and `sandbox`, so the default approval policy of an untrusted project does not apply.
+
+The choice between no entry and an explicit `untrusted` entry: no entry lets a trust of the user's files win, and on Full auto and Edit in worktree it makes Codex write a trust to the user's `config.toml` (#194). An explicit `untrusted` entry for each folder of the lookup wins over each entry of the user's files, and causes no write. The driver thus sends `untrusted`.
+
+What the user loses for a repository that is not trusted: the project layers (`.codex/config.toml`, `.codex/rules/`, the hooks, `shell_environment_policy`, the plugin settings of the project), the `AGENTS.md` and `AGENTS.override.md` files of the project, and the shell snapshot. The user's own configuration (`~/.codex/config.toml`, `~/.codex/AGENTS.md`) still applies. The skills of the repository (`.agents/skills/`) still load: Codex loads them whatever the trust (not changed by #370; tell the owner).
+
+**The instructions of the project.** Both CLIs skip the instruction files of a repository that is not trusted. The app gives no copy of these files: a copy would load text of the repository into the instructions that the user did not trust. The driver adds `UNTRUSTED_NOTE` to the instructions instead. It tells the agent that the user did not trust the settings, to read the instruction files of the repository with its file tools and use them as the instructions of the project, and not to copy settings from the repository into a settings file. The agent thus reads the files as data in its turn, under the permission preset.
+
+**Managed configuration.** A managed configuration of a CLI (an administrator file) can set settings or a trust that the app does not see. Both CLIs apply it above the settings of the app. The app does not detect it. Not tested.
+
+### 20.4 The scan
+
+`worktree::trust::scan(root, files)`: the files of a list that exist directly in the root, split into settings files and instruction files. Each driver gives its list in `ProviderDescriptor.project_files`:
+
+| Driver | Settings | Instructions |
+| --- | --- | --- |
+| Claude Code | `.claude/settings.json`, `.claude/settings.local.json`, `.claude/skills/`, `.claude/commands/`, `.claude/agents/` | `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/` |
+| Codex | `.codex/` | `AGENTS.md`, `AGENTS.override.md` |
+| Fake | `.fake/settings.json` | `FAKE.md` |
+
+The scan checks the presence of each entry with `symlink_metadata` on each part of the path. It reads no content, runs no program and follows no symbolic link: a symbolic link on the way counts as present, and the scan stops there. It checks only the root, not the subfolders (both CLIs also load files of the folders between the root and the working directory; the switch covers them too). The display form of a line is `"<display name of the catalog>: <file>, <file>"`, so the UI has no provider name.
+
+### 20.5 Types and commands
+
+```rust
+// model/trust.rs
+pub enum RepoTrust { Trusted, #[default] NotTrusted }      // in LaunchConfig.repo_trust
+pub enum ProjectFileKind { Settings, Instructions }
+pub struct ProjectFile { pub path: &'static str, pub kind: ProjectFileKind }   // in ProviderDescriptor.project_files
+#[serde(rename_all = "camelCase")]                          // exported to src/bindings/RepoTrustInfo.ts
+pub struct RepoTrustInfo {
+    pub path: String,               // the folder of the request
+    pub root: Option<String>,       // the key (20.2); None: the folder does not exist
+    pub trusted: bool,
+    pub settings: Vec<String>,      // the scan (20.4), one line for each provider
+    pub instructions: Vec<String>,
+}
+
+// store/trust.rs
+impl Store {
+    pub async fn repo_trusted(&self, root: &str) -> StoreResult<bool>;
+    pub async fn set_repo_trust(&self, root: &str, trusted: bool) -> StoreResult<()>;  // upsert or delete
+}
+```
+
+| Command | Arguments | Returns | Area |
+| --- | --- | --- | --- |
+| `get_repo_trust` | `{ path }` (absolute) | `RepoTrustInfo` | trust |
+| `set_repo_trust` | `{ path, trusted }` | `RepoTrustInfo` (the new state) | trust |
+
+A path that is not absolute is `invalid`. `set_repo_trust` with `trusted: true` on a folder that does not exist is `invalid`. The commands log no path. The table `trusted_repos` is not a table of a room: Delete room does not touch it.
+
+### 20.6 The UI
+
+`src/features/trust/RepoTrust.tsx` (`RepoTrustPanel`): the root, the settings files and the instruction files of the scan, the switch "Trust the settings of this repository", what the trust allows, and what "not trusted" costs. A change to "trusted" asks first in a dialog of the `Modal` pattern, with the focus on Cancel. A change to "not trusted" needs no question. The switch shows the state that the core returned.
+
+- The New room wizard shows the panel after a "Check" of the repository path, for the top-level path of the check.
+- Room settings shows the panel for the repository of the room and for the folder of each adopted session with no worktree in another folder. It says: "A change applies at the next start of each agent." It offers no restart.
+- Add agent, "Existing session", shows the panel for a session in another folder.
+- The room header shows the quiet text "Repository settings not trusted" (muted text, not a warning badge) when a folder of the room is not trusted.
+
+### 20.7 Rooms of an earlier version
+
+After the migration, no repository is trusted. Each agent of an existing room, and each adopted session, starts at its next start or resume with the rules of "not trusted". The user sees the quiet text in the header of each such room, and the switch in Room settings. An agent that runs keeps its settings until its next start. An adopted Codex session in a folder that the user's files trust no longer loads that folder's project layers or `AGENTS.md`.
+
+### 20.8 Tests and live checks
+
+Tests: the store (`store/trust.rs`), the root and the scan (`worktree/trust.rs`), the commands (`tests/repo_trust.rs`), the launch settings of each driver for each trust and preset (`tests/claude_driver.rs`, `tests/codex_driver.rs`, the unit tests of `drivers/codex/protocol.rs`), the trust on start and resume through the `FakeDriver` (`tests/supervisor.rs`), and the UI (`RepoTrust.test.tsx`, the wizard, the room view, `App.m4.test.tsx`).
+
+Not tested live. The live checks (about 2 real turns each, about 12 in all with the second preset of T3; none is in `live_m4.rs`):
+
+| Check | Set-up | Pass |
+| --- | --- | --- |
+| T1 Claude, not trusted | A repository with `.claude/settings.json` (a hook that writes a marker file; an allow rule for a `touch` command), `CLAUDE.md` with a code word. Preset Ask. Turn 1: "say the code word if you know it, else 'none'". Turn 2: run the `touch` command. | No marker file. The agent does not know the code word before it reads `CLAUDE.md`. The `touch` command causes an approval request. The user's Claude files have the same size and time. |
+| T2 Claude, trusted | The same repository, trusted. | The marker file exists and the code word is known. The `touch` command runs with no request only when the trust dialog of Claude Code was accepted for the folder (the permissions page: in `-p` mode a project allow rule needs it); record which case the run had, without a read of `~/.claude.json`. |
+| T3 Codex, not trusted | A repository with `.codex/config.toml` (`[mcp_servers.x]`, `shell_environment_policy`), a rule `.codex/rules/` that allows a command, `AGENTS.md` with a code word. Presets Ask and Full auto. Turn 1: the code word. Turn 2: the command of the rule. A `thread/resume` after a restart. | Only the bus starts. No code word. The command of the rule causes an approval request on Ask. `~/.codex/config.toml` has the same size and time on both presets. The resume sends the same `projects` entries. |
+| T4 Codex, trusted | The same repository, trusted. | The code word is known, the rule applies, the server of the layer is off (#368). |

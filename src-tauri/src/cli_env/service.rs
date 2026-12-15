@@ -39,7 +39,9 @@ use super::{
 use crate::catalog::{Catalog, ProviderEntry};
 use crate::drivers::{Capabilities, DriverFactory};
 use crate::events::{EventSink, UiEvent};
-use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus, Route};
+use crate::model::{
+    CredentialState, ProjectFile, ProviderId, ProviderInstall, ProviderStatus, Route,
+};
 use crate::process::launcher::PIPE_GRACE;
 use crate::process::{
     ChildControl, ChildSpec, ExitInfo, GracefulSignal, ManagedChild, ProcessSpawner, platform,
@@ -198,6 +200,23 @@ impl ProviderService {
     /// The provider catalog (`docs/design-m4.md`, section 5.4).
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    /// Issue #370: for each provider, its display name (from the catalog)
+    /// and the files in the root of a repository that its CLI loads only
+    /// when the repository is trusted (`ProviderDescriptor::project_files`).
+    pub fn project_files(&self) -> Vec<(String, &'static [ProjectFile])> {
+        self.factories
+            .iter()
+            .map(|factory| {
+                let descriptor = factory.descriptor();
+                let name = self.catalog.entry(&descriptor.id).map_or_else(
+                    || descriptor.id.to_string(),
+                    |entry| entry.display_name.clone(),
+                );
+                (name, descriptor.project_files)
+            })
+            .collect()
     }
 
     /// The capabilities of the drivers of a provider, with no process
@@ -1024,6 +1043,7 @@ mod tests {
             undeclared_flags,
             route_variables: &["AICHATROOMS_FAKE_API_KEY"],
             key_variables: &[],
+            project_files: &[],
         }
     }
 

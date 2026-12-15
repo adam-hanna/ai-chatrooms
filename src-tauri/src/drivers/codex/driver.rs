@@ -696,7 +696,7 @@ async fn open_thread(
                 )
                 .await?
                 .map_err(|error| failed_with_code("config/read", &error))?;
-            protocol::mcp_isolation_from_config_read(&config, &cfg.cwd)?
+            protocol::mcp_isolation_from_config_read(&config, &cfg.cwd, cfg.repo_trust)?
         };
         let (method, params) = match resume {
             None => (
@@ -946,6 +946,7 @@ mod tests {
             instructions: String::new(),
             bus_url: BusUrl::new("http://127.0.0.1:1/mcp/t".into()),
             permission_preset: PermissionPreset::FullAuto,
+            repo_trust: crate::model::RepoTrust::Trusted,
         }
     }
 

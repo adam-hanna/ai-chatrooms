@@ -31,6 +31,7 @@ import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RepoInfo } from "../bindings/RepoInfo";
+import type { RepoTrustInfo } from "../bindings/RepoTrustInfo";
 import type { RoomAction } from "../bindings/RoomAction";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomPatch } from "../bindings/RoomPatch";
@@ -103,6 +104,8 @@ type Calls = {
   deleteTemplate: [id: string];
   roomTemplate: [roomId: string];
   inspectRepo: [path: string];
+  getRepoTrust: [path: string];
+  setRepoTrust: [path: string, trusted: boolean];
   worktreeStatus: [memberId: string];
   deleteWorktree: [memberId: string, force: boolean];
   listModels: [provider: string, refresh: boolean];
@@ -160,6 +163,8 @@ type Results = {
   deleteTemplate: undefined;
   roomTemplate: NewRoom;
   inspectRepo: RepoInfo;
+  getRepoTrust: RepoTrustInfo;
+  setRepoTrust: RepoTrustInfo;
   worktreeStatus: WorktreeStatus;
   deleteWorktree: undefined;
   listModels: ModelOptions;
@@ -244,6 +249,8 @@ export class FakeCore {
     deleteTemplate: [],
     roomTemplate: [],
     inspectRepo: [],
+    getRepoTrust: [],
+    setRepoTrust: [],
     worktreeStatus: [],
     deleteWorktree: [],
     listModels: [],
@@ -311,6 +318,8 @@ export class FakeCore {
     deleteTemplate: (id) => this.call("deleteTemplate", id),
     roomTemplate: (roomId) => this.call("roomTemplate", roomId),
     inspectRepo: (path) => this.call("inspectRepo", path),
+    getRepoTrust: (path) => this.call("getRepoTrust", path),
+    setRepoTrust: (path, trusted) => this.call("setRepoTrust", path, trusted),
     worktreeStatus: (memberId) => this.call("worktreeStatus", memberId),
     deleteWorktree: (memberId, force) => this.call("deleteWorktree", memberId, force),
     listModels: (provider, refresh) => this.call("listModels", provider, refresh),

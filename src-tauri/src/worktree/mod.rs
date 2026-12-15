@@ -9,6 +9,8 @@
 //!   (issue #360): the module documentation of `git.rs` has the table.
 //! - `plan.rs`: the names of a worktree. It is pure and runs no git, so the
 //!   hub may import it.
+//! - `trust.rs`: the root rule and the file scan of the trust of a
+//!   repository (issue #370). It runs no git and follows no symbolic link.
 //!
 //! The module builds paths with `std::path` only. It knows nothing about the
 //! hub, the drivers or a provider. No git output goes to a log above debug
@@ -28,6 +30,7 @@ mod git;
 mod plan;
 #[cfg(test)]
 mod tests;
+pub mod trust;
 
 pub use plan::{WorktreePlan, plan, room_slug};
 

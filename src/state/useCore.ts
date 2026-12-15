@@ -21,6 +21,7 @@ import {
   getMemberSettings,
   getNotificationSettings,
   getProviderSettings,
+  getRepoTrust,
   getRoom,
   getRoomDefaults,
   getTemplate,
@@ -48,6 +49,7 @@ import {
   setAgentDefaults,
   setNotificationSettings,
   setProviderSettings,
+  setRepoTrust,
   setRoomDefaults,
   setRoomState,
   startFresh,
@@ -118,6 +120,9 @@ export const coreApi: CoreApi = {
   revealDataDir,
   exportRoom,
   deleteRoom,
+  // Issue #370 (docs/design-m4.md, section 20.5).
+  getRepoTrust,
+  setRepoTrust,
 };
 
 /**

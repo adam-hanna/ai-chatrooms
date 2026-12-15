@@ -37,7 +37,7 @@ use crate::bus_mcp::SERVER_NAME;
 use crate::drivers::{
     DriverError, DriverResult, LaunchConfig, ModelInfo, SessionSummary, TurnInput,
 };
-use crate::model::{Effort, LaunchEnv, PermissionPreset, Route, SessionId};
+use crate::model::{Effort, LaunchEnv, PermissionPreset, ProjectFile, RepoTrust, Route, SessionId};
 
 /// The longest line that [`parse_line`] accepts. The reader of `server.rs`
 /// must not keep more than this in its buffer. The longest recorded line (a
@@ -1428,14 +1428,17 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     }
     config.insert(
         "projects".into(),
-        project_trust(cwd, &isolation.project_trust),
+        project_trust(cwd, &isolation.project_trust, cfg.repo_trust),
     );
     let mut params = Map::new();
     params.insert("cwd".into(), json!(cwd));
     params.insert("approvalPolicy".into(), json!(approval_policy));
     params.insert("sandbox".into(), json!(sandbox));
     params.insert("approvalsReviewer".into(), json!(APPROVALS_REVIEWER));
-    params.insert("developerInstructions".into(), json!(cfg.instructions));
+    params.insert(
+        "developerInstructions".into(),
+        json!(instructions_text(cfg)),
+    );
     if let Some(model) = &cfg.model {
         if model.is_empty() {
             return Err(DriverError::InvalidConfig("the model name is empty".into()));
@@ -1456,6 +1459,39 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
 /// thread uses: [`OpenedThread::approvals_reviewer`]. Not tested live.
 pub const APPROVALS_REVIEWER: &str = "user";
 
+/// Issue #370: the text after the instructions of the app when the
+/// repository is not trusted. The `untrusted` level makes Codex skip each
+/// `AGENTS.md` of the project (`core/src/agents_md.rs` of codex-cli
+/// 0.177.4). The agent can read them as files, under the permission preset:
+/// they are text, not settings.
+pub const UNTRUSTED_NOTE: &str = "The user did not trust the settings of this repository in the \
+app. Codex thus did not load the project configuration (.codex/) and the AGENTS.md files of the \
+repository. Before you start work, read AGENTS.md (and AGENTS.override.md) of the repository \
+root and of each folder down to your working folder, if they exist, with your file tools, and \
+use them as the instructions of the project. Do not copy settings from the repository into a \
+configuration file.";
+
+/// The files and folders in the root of a repository that Codex loads only
+/// when the working directory is trusted (issue #370; codex-cli 0.177.4:
+/// `config/src/loader/mod.rs`, the project layers with their rules and
+/// hooks; `core/src/agents_md.rs`, the project instructions). The UI lists
+/// the ones that exist. The skills of a repository (`.agents/skills/`) load
+/// whatever the trust, so they are not here.
+pub const PROJECT_FILES: &[ProjectFile] = &[
+    ProjectFile::settings(".codex/"),
+    ProjectFile::instructions("AGENTS.md"),
+    ProjectFile::instructions("AGENTS.override.md"),
+];
+
+/// `developerInstructions`: the instructions of the app, and
+/// [`UNTRUSTED_NOTE`] when the repository is not trusted (issue #370).
+pub fn instructions_text(cfg: &LaunchConfig) -> String {
+    match cfg.repo_trust {
+        RepoTrust::Trusted => cfg.instructions.clone(),
+        RepoTrust::NotTrusted => format!("{}\n\n{UNTRUSTED_NOTE}", cfg.instructions),
+    }
+}
+
 /// The trust of the working directory for the thread `config` only (#194).
 ///
 /// On `thread/start` with a sandbox that can write the working directory
@@ -1474,17 +1510,63 @@ pub const APPROVALS_REVIEWER: &str = "user";
 /// folder makes the thread load the same project layers as the read, and the
 /// working directory's layer in addition. Thus each name of
 /// `disabled_servers` is a server of a layer that loads in the thread.
-fn project_trust(cwd: &str, pinned: &[ProjectTrust]) -> Value {
+///
+/// Issue #370: a repository that the user did not trust in the app gets
+/// `untrusted` for each pinned folder, for the working directory and for each
+/// folder above it, in the spelling of the request and in its real spelling
+/// ([`untrusted_folders`]). Codex looks up the trust of a project layer by its
+/// own folder first, and each folder of a project layer is the working
+/// directory or a folder above it. So no project layer loads in the thread,
+/// also not one that the files of the user trust, or one that comes into
+/// existence after `config/read`, and no trust entry of the user for a
+/// spelling of these folders wins. The level is not "none", so Codex writes
+/// nothing on any preset (`thread_processor.rs`, the trust write needs no
+/// level). `untrusted` also makes Codex skip the `AGENTS.md` files of the
+/// project ([`UNTRUSTED_NOTE`]).
+fn project_trust(cwd: &str, pinned: &[ProjectTrust], trust: RepoTrust) -> Value {
     let mut projects = Map::new();
-    // The entry of the working directory goes in last, so it wins over a pin
-    // with the same key. The reader never pins the working directory, so the
-    // order has no effect today.
-    for pin in pinned {
-        let level = if pin.trusted { "trusted" } else { "untrusted" };
-        projects.insert(pin.folder.clone(), json!({ "trust_level": level }));
+    match trust {
+        RepoTrust::Trusted => {
+            // The entry of the working directory goes in last, so it wins
+            // over a pin with the same key. The reader never pins the
+            // working directory, so the order has no effect today.
+            for pin in pinned {
+                let level = if pin.trusted { "trusted" } else { "untrusted" };
+                projects.insert(pin.folder.clone(), json!({ "trust_level": level }));
+            }
+            projects.insert(cwd.to_owned(), json!({ "trust_level": "trusted" }));
+        }
+        RepoTrust::NotTrusted => {
+            let folders = pinned
+                .iter()
+                .map(|pin| pin.folder.clone())
+                .chain(untrusted_folders(Path::new(cwd)));
+            for folder in folders {
+                projects.insert(folder, json!({ "trust_level": "untrusted" }));
+            }
+        }
     }
-    projects.insert(cwd.to_owned(), json!({ "trust_level": "trusted" }));
     Value::Object(projects)
+}
+
+/// The working directory and each folder above it, in the spelling of the
+/// request and in the real spelling (`std::fs::canonicalize`; Codex looks up
+/// the real spelling of a folder first). A folder that has no real path (for
+/// example one that does not exist) has only the first spelling.
+fn untrusted_folders(cwd: &Path) -> Vec<String> {
+    let real = std::fs::canonicalize(cwd).ok();
+    let mut folders = Vec::new();
+    for base in std::iter::once(cwd).chain(real.as_deref()) {
+        for folder in base.ancestors() {
+            if let Some(text) = folder.to_str()
+                && !text.is_empty()
+                && !folders.iter().any(|known: &String| known == text)
+            {
+                folders.push(text.to_owned());
+            }
+        }
+    }
+    folders
 }
 
 /// `approvalPolicy` and `sandbox` of a preset (PRD 6.4; #12; decision 4 of
@@ -1497,8 +1579,9 @@ fn project_trust(cwd: &str, pinned: &[ProjectTrust]) -> Value {
 ///   writable from the sandbox, so each commit asks (C2 of #271).
 /// - Full auto: `never` + `danger-full-access`.
 ///
-/// The trust of the working directory is `trusted` for each preset
-/// ([`project_trust`], decision 11).
+/// The trust of the working directory comes from the record of the app,
+/// not from the preset: `trusted` for a trusted repository (decision 11),
+/// else `untrusted`, on each preset ([`project_trust`], issue #370).
 fn preset_settings(preset: PermissionPreset) -> (&'static str, &'static str) {
     match preset {
         PermissionPreset::Ask => ("on-request", "read-only"),
@@ -2155,6 +2238,12 @@ pub struct McpIsolation {
 ///   off, so its names are not sent: a disabled entry for a server that no
 ///   loaded layer defines fails `thread/start` ("invalid transport").
 ///
+/// Issue #370: with [`RepoTrust::NotTrusted`] no project layer loads in the
+/// thread ([`project_trust`] sends `untrusted` for each folder). The names
+/// are then those of each layer that is on and is not a project layer, and
+/// those of `config.mcp_servers` that no project layer has. Each project
+/// folder goes in `project_trust` with `trusted: false`.
+///
 /// The result has no `layers` list, or no layer that is not a project layer:
 /// an error. A layer that is off, is not a project layer and has servers: an
 /// error, because the driver cannot know whether it loads in the thread.
@@ -2165,9 +2254,14 @@ pub struct McpIsolation {
 pub fn mcp_isolation_from_config_read(
     result: &Value,
     cwd: &Path,
+    trust: RepoTrust,
 ) -> Result<McpIsolation, ProtocolError> {
     const WHAT: &str = "the config/read result";
-    let mut names: Vec<String> = server_names_from_config_read(result)?;
+    let config_names: Vec<String> = server_names_from_config_read(result)?;
+    let mut names: Vec<String> = Vec::new();
+    // Issue #370: the names of the project layers when the repository is not
+    // trusted. No project layer loads in the thread then.
+    let mut project_names: Vec<String> = Vec::new();
     let layers = result
         .get("layers")
         .and_then(Value::as_array)
@@ -2194,7 +2288,13 @@ pub fn mcp_isolation_from_config_read(
                     WHAT,
                     "a project layer has no absolute `name.dotCodexFolder`",
                 ))?;
-            if Path::new(folder) == cwd {
+            if !trust.is_trusted() {
+                project_trust.push(ProjectTrust {
+                    folder: folder.to_owned(),
+                    trusted: false,
+                });
+                false
+            } else if Path::new(folder) == cwd {
                 true
             } else {
                 project_trust.push(ProjectTrust {
@@ -2216,7 +2316,9 @@ pub fn mcp_isolation_from_config_read(
             Some(Value::Object(servers)) => {
                 if loads {
                     names.extend(servers.keys().cloned());
-                } else if kind != "project" && !servers.is_empty() {
+                } else if kind == "project" {
+                    project_names.extend(servers.keys().cloned());
+                } else if !servers.is_empty() {
                     // Only a project layer can be off in 0.177.4, and the
                     // thread `config` changes only the trust of project
                     // folders. A layer of another kind that is off can thus
@@ -2243,6 +2345,15 @@ pub fn mcp_isolation_from_config_read(
             "`layers` has no layer that is not a project layer",
         ));
     }
+    // The names of `config.mcp_servers` come from the layers that are on at
+    // the read. When the repository is not trusted, a name that only a
+    // project layer defines is not loaded in the thread: a disabled entry
+    // for it would fail the open ("invalid transport").
+    names.extend(
+        config_names
+            .into_iter()
+            .filter(|name| trust.is_trusted() || !project_names.contains(name)),
+    );
     names.sort();
     names.dedup();
     Ok(McpIsolation {
@@ -2783,6 +2894,7 @@ mod tests {
             instructions: "the protocol card".into(),
             bus_url: BusUrl::new(bus_url()),
             permission_preset: PermissionPreset::FullAuto,
+            repo_trust: RepoTrust::Trusted,
         }
     }
 
@@ -3403,6 +3515,7 @@ mod tests {
         ] {
             let mut settings = TurnSettings::of(&LaunchConfig {
                 permission_preset: preset,
+                repo_trust: RepoTrust::Trusted,
                 ..config()
             });
             let params = turn_start_params_with(&thread, &input, &settings);
@@ -3834,7 +3947,7 @@ mod tests {
                 ),
             ],
         );
-        let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
+        let isolation = mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted).unwrap();
         assert_eq!(names(&isolation), ["mail", "repo_tool", "sys"]);
         assert_eq!(isolation.project_trust, []);
         let thread = SessionId::from("t");
@@ -3859,7 +3972,7 @@ mod tests {
                 user(&["mail"]),
             ],
         );
-        let on = mcp_isolation_from_config_read(&result, cwd).unwrap();
+        let on = mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted).unwrap();
         assert_eq!(names(&on), ["mail", "repo_tool"]);
         assert_eq!(on.project_trust, []);
     }
@@ -3882,7 +3995,7 @@ mod tests {
                 user(&["mail"]),
             ],
         );
-        let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
+        let isolation = mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted).unwrap();
         assert_eq!(names(&isolation), ["mail", "root_tool", "sub_tool"]);
         assert_eq!(
             isolation.project_trust,
@@ -3916,6 +4029,122 @@ mod tests {
         }
     }
 
+    /// Issue #370: a repository that the user did not trust in the app. No
+    /// project layer loads in the thread: each project folder, the working
+    /// directory and each folder above it get `untrusted`, and the names of
+    /// the project layers are not turned off (an entry for a server that no
+    /// loaded layer has fails the open). The names of the other layers are
+    /// turned off as before, also a name that a project layer has too.
+    #[test]
+    fn an_untrusted_repository_loads_no_project_layer() {
+        let cwd = Path::new("/work/repo/sub");
+        let result = read_result(
+            &["both", "mail", "root_tool", "sub_tool"],
+            vec![
+                project("/work/repo/sub", &["sub_tool"], false),
+                project("/work/repo", &["root_tool", "both"], false),
+                project("/work", &["outer_tool"], true),
+                user(&["mail", "both"]),
+            ],
+        );
+        let isolation =
+            mcp_isolation_from_config_read(&result, cwd, RepoTrust::NotTrusted).unwrap();
+        assert_eq!(names(&isolation), ["both", "mail"]);
+        assert_eq!(
+            isolation
+                .project_trust
+                .iter()
+                .map(|pin| (pin.folder.as_str(), pin.trusted))
+                .collect::<Vec<_>>(),
+            [
+                ("/work/repo/sub", false),
+                ("/work/repo", false),
+                ("/work", false)
+            ]
+        );
+        let mut cfg = config();
+        cfg.cwd = cwd.to_path_buf();
+        cfg.repo_trust = RepoTrust::NotTrusted;
+        let thread = SessionId::from("t");
+        for preset in [
+            PermissionPreset::Ask,
+            PermissionPreset::EditWorktree,
+            PermissionPreset::FullAuto,
+        ] {
+            cfg.permission_preset = preset;
+            for params in [
+                thread_start_params(&cfg, &isolation).unwrap(),
+                thread_resume_params(&cfg, &thread, &isolation).unwrap(),
+            ] {
+                // `/work/repo/sub` does not exist here, so only the spelling
+                // of the request is in the table.
+                assert_eq!(
+                    params["config"]["projects"],
+                    json!({
+                        "/work/repo/sub": { "trust_level": "untrusted" },
+                        "/work/repo": { "trust_level": "untrusted" },
+                        "/work": { "trust_level": "untrusted" },
+                        "/": { "trust_level": "untrusted" },
+                    }),
+                    "{preset:?}"
+                );
+                let servers = params["config"]["mcp_servers"].as_object().unwrap();
+                let mut off: Vec<&str> = servers
+                    .iter()
+                    .filter(|(_, entry)| **entry == json!({ "enabled": false }))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                off.sort_unstable();
+                assert_eq!(off, ["both", "mail"]);
+                // The preset does not change with the trust.
+                let (policy, sandbox) = preset_settings(preset);
+                assert_eq!(params["approvalPolicy"], policy);
+                assert_eq!(params["sandbox"], sandbox);
+                assert_eq!(params["approvalsReviewer"], "user");
+                assert_eq!(
+                    params["developerInstructions"],
+                    format!("the protocol card\n\n{UNTRUSTED_NOTE}")
+                );
+            }
+        }
+    }
+
+    /// Issue #370: no trust level of the thread is `trusted` for an untrusted
+    /// repository, also with no project layer at the read, and the real
+    /// spelling of each folder is in the table too (Codex looks it up first).
+    #[test]
+    fn an_untrusted_repository_sends_untrusted_for_each_spelling_of_each_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = real.join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let mut cfg = config();
+        cfg.repo_trust = RepoTrust::NotTrusted;
+        let cwd = {
+            let link = real.join("link");
+            crate::process::platform::symlink(&repo, &link).unwrap();
+            link.join("sub")
+        };
+        cfg.cwd = cwd.clone();
+        let params = thread_start_params(&cfg, &McpIsolation::default()).unwrap();
+        let projects = params["config"]["projects"].as_object().unwrap();
+        for (folder, entry) in projects {
+            assert_eq!(entry, &json!({ "trust_level": "untrusted" }), "{folder}");
+        }
+        for folder in [cwd.clone(), repo.join("sub"), repo.clone(), real.clone()] {
+            let key = folder.to_str().unwrap();
+            assert!(projects.contains_key(key), "{key}: {projects:?}");
+        }
+        // A trusted repository: the working directory only, `trusted`.
+        cfg.repo_trust = RepoTrust::Trusted;
+        let params = thread_start_params(&cfg, &McpIsolation::default()).unwrap();
+        assert_eq!(
+            params["config"]["projects"],
+            json!({ cwd.to_str().unwrap(): { "trust_level": "trusted" } })
+        );
+        assert_eq!(params["developerInstructions"], "the protocol card");
+    }
+
     /// The user layer and the other layers that are on: each name is turned
     /// off as before #368, also a name that only `config.mcp_servers` has. A
     /// layer that is off and is not a project layer: no names when it has no
@@ -3939,7 +4168,7 @@ mod tests {
                 ),
             ],
         );
-        let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
+        let isolation = mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted).unwrap();
         assert_eq!(names(&isolation), ["github", "mail", "managed", "profiled"]);
         let result = read_result(
             &["mail"],
@@ -3952,11 +4181,11 @@ mod tests {
                 ),
             ],
         );
-        assert!(mcp_isolation_from_config_read(&result, cwd).is_err());
+        assert!(mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted).is_err());
         // The same names as the reader of #9, for a read with no project.
         let result = read_result(&["github", "mail"], vec![user(&["mail", "github"])]);
         assert_eq!(
-            mcp_isolation_from_config_read(&result, cwd)
+            mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted)
                 .unwrap()
                 .disabled_servers,
             server_names_from_config_read(&result).unwrap()
@@ -3966,7 +4195,7 @@ mod tests {
             &[],
             vec![project("/work/repo", &[SERVER_NAME], true), user(&[])],
         );
-        let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
+        let isolation = mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted).unwrap();
         assert!(matches!(
             thread_start_params(&config(), &isolation),
             Err(DriverError::InvalidConfig(_))
@@ -4047,14 +4276,15 @@ mod tests {
                   "config": {} }] }),
         ];
         for result in bad {
-            let error = mcp_isolation_from_config_read(&result, cwd).unwrap_err();
+            let error =
+                mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted).unwrap_err();
             assert!(!format!("{error} {error:?}").contains(secret), "{error}");
         }
         let good = read_result(
             &["mail"],
             vec![project("/work/repo", &["x"], true), user(&["mail"])],
         );
-        let isolation = mcp_isolation_from_config_read(&good, cwd).unwrap();
+        let isolation = mcp_isolation_from_config_read(&good, cwd, RepoTrust::Trusted).unwrap();
         assert!(!format!("{isolation:?}").contains("sk-FAKE"));
         assert!(!logs.text().contains(secret), "{}", logs.text());
         assert!(!logs.text().contains("sk-FAKE"), "{}", logs.text());
@@ -4084,8 +4314,8 @@ mod tests {
         };
         let cwd = Path::new("/work/repo");
         assert_eq!(
-            mcp_isolation_from_config_read(&kept, cwd),
-            mcp_isolation_from_config_read(&result, cwd)
+            mcp_isolation_from_config_read(&kept, cwd, RepoTrust::Trusted),
+            mcp_isolation_from_config_read(&result, cwd, RepoTrust::Trusted)
         );
         let text = kept.to_string();
         assert!(!text.contains("sk-FAKE"), "{text}");
@@ -4787,7 +5017,11 @@ mod tests {
                         out.push(format!("{:?}", server_names_from_config_read(result)));
                         out.push(format!(
                             "{:?}",
-                            mcp_isolation_from_config_read(result, Path::new("/work/repo"))
+                            mcp_isolation_from_config_read(
+                                result,
+                                Path::new("/work/repo"),
+                                RepoTrust::Trusted
+                            )
                         ));
                         out.push(format!("{:?}", mcp_server_statuses(result)));
                         out.push(format!("{:?}", mcp_server_status_next_cursor(result)));

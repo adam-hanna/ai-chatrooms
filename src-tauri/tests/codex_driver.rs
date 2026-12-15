@@ -168,6 +168,7 @@ impl Harness {
             instructions: "the protocol card of the room".into(),
             bus_url: BusUrl::new(bus_url()),
             permission_preset: PermissionPreset::FullAuto,
+            repo_trust: ai_chatrooms::model::RepoTrust::Trusted,
         }
     }
 
@@ -1212,6 +1213,88 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
         harness.requests("turn/start")[0]["params"]["approvalsReviewer"],
         "user"
     );
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// Issue #370: a repository that the user did not trust in the app. On
+/// `thread/start` and `thread/resume` each project folder, the working
+/// directory and each folder above it are `untrusted`, so no project layer
+/// loads and no server of a project layer starts; the driver sends no
+/// disabled entry for them (the fake refuses one for a layer that does not
+/// load). The user servers stay off, the preset is the same, and the
+/// instructions end with the note.
+#[tokio::test]
+async fn an_untrusted_repository_opens_each_thread_with_no_project_layer() {
+    let harness = Harness::new(&[
+        ("FAKE_CODEX_PROJECT_SERVER", "repo_tool"),
+        ("FAKE_CODEX_PARENT_SERVER", "parent_tool"),
+    ])
+    .await;
+    let mut cfg = harness.config();
+    cfg.repo_trust = ai_chatrooms::model::RepoTrust::NotTrusted;
+    cfg.permission_preset = PermissionPreset::EditWorktree;
+    let (mut driver, mut events) = harness.driver().await;
+    let session = driver.start(&cfg).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+    let (mut driver, _events) = harness.driver().await;
+    driver.resume(&cfg, &session).await.unwrap();
+
+    let cwd = cfg.cwd.to_str().unwrap();
+    let parent = cfg.cwd.parent().unwrap().to_str().unwrap();
+    let opens = [
+        &harness.requests("thread/start")[0]["params"],
+        &harness.requests("thread/resume")[0]["params"],
+    ];
+    for params in opens {
+        let config = &params["config"];
+        assert_eq!(
+            config["mcp_servers"],
+            json!({
+                "room": {
+                    "url": bus_url(),
+                    "required": true,
+                    "default_tools_approval_mode": "approve",
+                },
+                "github": { "enabled": false },
+                "mail": { "enabled": false },
+            }),
+            "{params}"
+        );
+        let projects = config["projects"].as_object().unwrap();
+        for folder in [cwd, parent, "/"] {
+            assert_eq!(
+                projects[folder],
+                json!({ "trust_level": "untrusted" }),
+                "{folder}: {params}"
+            );
+        }
+        assert!(
+            projects
+                .values()
+                .all(|entry| *entry == json!({ "trust_level": "untrusted" })),
+            "{params}"
+        );
+        assert_eq!(params["approvalPolicy"], "on-request");
+        assert_eq!(params["sandbox"], "workspace-write");
+        assert_eq!(params["approvalsReviewer"], "user");
+        let instructions = params["developerInstructions"].as_str().unwrap();
+        assert!(
+            instructions.starts_with(&cfg.instructions),
+            "{instructions}"
+        );
+        assert!(
+            instructions.ends_with(ai_chatrooms::drivers::codex::protocol::UNTRUSTED_NOTE),
+            "{instructions}"
+        );
+    }
+    // Only the bus started: the check passed on each open.
+    assert_eq!(harness.requests("mcpServerStatus/list").len(), 2);
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }

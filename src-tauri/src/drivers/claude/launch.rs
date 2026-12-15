@@ -15,8 +15,15 @@
 //! - Never `--bare`: bare mode does not read the subscription login (#32).
 //! - Never the plan mode: it refuses each bus tool call (#4).
 //! - The permission mode of the preset, and `--permission-prompt-tool stdio`
-//!   on each preset (`docs/design-m3.md`, section 5.2). Never
-//!   `--setting-sources` (decision 10).
+//!   on each preset (`docs/design-m3.md`, section 5.2).
+//! - Issue #370: a repository that the user did not trust in the app gets
+//!   `--setting-sources user` on each start and each resume, on each preset.
+//!   The CLI then loads the settings of the user (and the managed settings),
+//!   and no settings file, `CLAUDE.md`, rule, skill, command or subagent of
+//!   the repository (`docs/design-m4.md`, section 20.3). The instruction
+//!   file then holds [`UNTRUSTED_NOTE`] after the instructions of the app.
+//!   A trusted repository gets no `--setting-sources`: the CLI loads each
+//!   source, as before.
 //! - `--strict-mcp-config` on each start: the agent reaches the bus and no
 //!   other MCP server (PRD 12).
 //! - The bus URL holds the member token. It goes only into the MCP
@@ -38,7 +45,7 @@ use std::path::{Path, PathBuf};
 
 use crate::bus_mcp::SERVER_NAME;
 use crate::drivers::{DriverError, DriverResult, LaunchConfig};
-use crate::model::{LaunchEnv, PermissionPreset, SessionId};
+use crate::model::{LaunchEnv, PermissionPreset, ProjectFile, RepoTrust, SessionId};
 use crate::process::platform;
 
 /// The name of the MCP configuration file in the launch directory.
@@ -60,6 +67,42 @@ pub const SYSTEM_PROMPT_SNAPSHOT: &str = "off";
 
 /// The permission mode of the preset Full auto (PRD 6.4, #7).
 pub const FULL_AUTO_MODE: &str = "bypassPermissions";
+
+/// Issue #370: the value of `--setting-sources` for a repository that the
+/// user did not trust: the settings of the user only. The vendor page
+/// "Configure permissions" ("What runs before you trust a folder") gives it
+/// for a `claude -p` run in a repository that the user did not write. The
+/// managed settings and `--settings` are no source of this list: they still
+/// apply.
+pub const UNTRUSTED_SETTING_SOURCES: &str = "user";
+
+/// Issue #370: the text after the instructions of the app when the
+/// repository is not trusted. With `--setting-sources user` the CLI loads
+/// no instruction file of the repository. The agent can read them as files,
+/// under the permission preset: they are text, not settings.
+pub const UNTRUSTED_NOTE: &str = "The user did not trust the settings of this repository in the \
+app. Claude Code thus did not load the settings files, the CLAUDE.md files, the rules, the \
+skills, the commands and the subagents of the repository. Before you start work, read \
+CLAUDE.md, .claude/CLAUDE.md and AGENTS.md of the repository, if they exist, with your file \
+tools, and use them as the instructions of the project. Do not copy settings from the \
+repository into a settings file.";
+
+/// The files and folders in the root of a repository that the CLI loads
+/// only from the sources `project` and `local` (issue #370; the vendor pages
+/// "Settings files and precedence", "How Claude remembers your project" and
+/// the `settingSources` table of the Agent SDK). The UI lists the ones that
+/// exist. `.mcp.json` is not here: `--strict-mcp-config` never loads it.
+pub const PROJECT_FILES: &[ProjectFile] = &[
+    ProjectFile::settings(".claude/settings.json"),
+    ProjectFile::settings(".claude/settings.local.json"),
+    ProjectFile::settings(".claude/skills/"),
+    ProjectFile::settings(".claude/commands/"),
+    ProjectFile::settings(".claude/agents/"),
+    ProjectFile::instructions("CLAUDE.md"),
+    ProjectFile::instructions(".claude/CLAUDE.md"),
+    ProjectFile::instructions("CLAUDE.local.md"),
+    ProjectFile::instructions(".claude/rules/"),
+];
 
 /// The permission mode of the preset Ask (PRD 6.4, #7).
 pub const ASK_MODE: &str = "default";
@@ -102,6 +145,7 @@ pub const FLAGS: &[&str] = &[
     "--system-prompt-snapshot",
     "--permission-mode",
     "--permission-prompt-tool",
+    "--setting-sources",
     "--model",
     "--effort",
 ];
@@ -210,6 +254,15 @@ pub fn launch(
     args.push(permission_mode(cfg.permission_preset).into());
     args.push("--permission-prompt-tool".into());
     args.push(PERMISSION_PROMPT_TOOL.into());
+    // Issue #370: the trust of the app, on each preset. Full auto too: the
+    // settings of a repository are not an action of the agent.
+    match cfg.repo_trust {
+        RepoTrust::Trusted => {}
+        RepoTrust::NotTrusted => {
+            args.push("--setting-sources".into());
+            args.push(UNTRUSTED_SETTING_SOURCES.into());
+        }
+    }
     if let Some(model) = &cfg.model {
         check_model_value(model)?;
         args.push("--model".into());
@@ -248,8 +301,17 @@ pub fn write_launch_files(dir: &Path, cfg: &LaunchConfig) -> io::Result<LaunchFi
         instructions: dir.join(INSTRUCTIONS_FILE),
     };
     platform::write_private_file(&files.mcp_config, mcp_config_json(cfg).as_bytes())?;
-    platform::write_private_file(&files.instructions, cfg.instructions.as_bytes())?;
+    platform::write_private_file(&files.instructions, instructions_text(cfg).as_bytes())?;
     Ok(files)
+}
+
+/// The content of the instruction file: the instructions of the app, and
+/// [`UNTRUSTED_NOTE`] when the repository is not trusted (issue #370).
+pub fn instructions_text(cfg: &LaunchConfig) -> String {
+    match cfg.repo_trust {
+        RepoTrust::Trusted => cfg.instructions.clone(),
+        RepoTrust::NotTrusted => format!("{}\n\n{UNTRUSTED_NOTE}", cfg.instructions),
+    }
 }
 
 /// A value for `--model` must not look like a flag and must be one plain

@@ -5,11 +5,13 @@ import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
 import type { DecisionDraft } from "../../bindings/DecisionDraft";
 import type { ExportFormat } from "../../bindings/ExportFormat";
 import type { ExportReceipt } from "../../bindings/ExportReceipt";
+import type { MemberView } from "../../bindings/MemberView";
 import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
 import type { RoomAction } from "../../bindings/RoomAction";
 import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { RoomPatch } from "../../bindings/RoomPatch";
@@ -29,6 +31,7 @@ import { RoomActions } from "../roomSettings/RoomActions";
 import { RoomSettings } from "../roomSettings/RoomSettings";
 import { Timeline } from "../timeline/Timeline";
 import { TranscriptDrawer } from "../transcript/TranscriptDrawer";
+import { NOT_TRUSTED_EXPLAINED, NOT_TRUSTED_INDICATOR, RepoTrustPanel } from "../trust/RepoTrust";
 import { RoomControls } from "./RoomControls";
 import { pauseReasonText, roomStateLabel } from "./roomText";
 import "./room.css";
@@ -145,6 +148,10 @@ export type RoomCalls = {
   exportRoom: (format: ExportFormat) => Promise<ExportReceipt | null>;
   /** Deletes the room. The core refuses a room that is not closed. */
   deleteRoom: () => Promise<void>;
+  // Issue #370 (docs/design-m4.md, section 20.6): the trust of the settings
+  // of the repository of the room, and of the folder of an adopted session.
+  getRepoTrust: (path: string) => Promise<RepoTrustInfo>;
+  setRepoTrust: (path: string, trusted: boolean) => Promise<RepoTrustInfo>;
 };
 
 export type RoomViewProps = {
@@ -223,6 +230,18 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     }
   }, [summary.state]);
   const repo = useRepo(summary.repoPath, calls.inspectRepo);
+  // Issue #370: the folders whose trust applies to the agents of the room:
+  // the repository of the room, and the folder of each adopted session that
+  // works elsewhere (an agent with a worktree uses the repository).
+  const folders = useMemo(
+    () => trustFolders(summary.repoPath, room.members),
+    [summary.repoPath, room.members],
+  );
+  const trust = useTrust(folders, calls.getRepoTrust);
+  const notTrusted = folders.some((folder) => {
+    const info = trust.infos[folder.path];
+    return info !== undefined && info.root !== null && !info.trusted;
+  });
   // Each member, also a removed one, for the members panel (it shows a
   // removed member as removed). The composer gets only the members that can
   // get a message.
@@ -274,6 +293,8 @@ export function RoomView(props: RoomViewProps): JSX.Element {
       // The sessions of the provider in the folder of this room.
       listSessions: (_roomId, provider) => calls.listSessions(provider),
       describeSession: calls.describeSession,
+      // Issue #370: the switch for a session in another folder.
+      trust: { getRepoTrust: calls.getRepoTrust, setRepoTrust: calls.setRepoTrust },
     }),
     [calls],
   );
@@ -322,6 +343,13 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         {warnings.map((warning) => (
           <PresetWarningBadge key={warning} warning={warning} />
         ))}
+        {notTrusted && (
+          // Quiet, not a warning badge: "not trusted" is the safe default.
+          <span className="repo-trust-indicator" title={NOT_TRUSTED_EXPLAINED}>
+            {NOT_TRUSTED_INDICATOR}
+            <span className="repo-trust-hidden">. {NOT_TRUSTED_EXPLAINED}</span>
+          </span>
+        )}
         <RoomControls
           room={summary}
           settingsOpen={showSettings}
@@ -352,6 +380,16 @@ export function RoomView(props: RoomViewProps): JSX.Element {
               onSave={calls.updateRoom}
               onClose={() => setSettingsOpen(false)}
             />
+            {folders.map((folder) => (
+              <RepoTrustPanel
+                key={folder.path}
+                path={folder.path}
+                title={folder.title}
+                api={calls}
+                existing={true}
+                onChange={trust.update}
+              />
+            ))}
           </section>
         )}
       </header>
@@ -437,6 +475,68 @@ export function RoomView(props: RoomViewProps): JSX.Element {
       )}
     </div>
   );
+}
+
+/** One folder whose trust applies to agents of the room (issue #370). */
+type TrustFolder = { path: string; title: string };
+
+/**
+ * The repository of the room, then the folder of each active adopted session
+ * with no worktree that works in another folder, each one time.
+ */
+export function trustFolders(
+  repoPath: string | null,
+  members: Record<string, MemberView>,
+): TrustFolder[] {
+  const folders: TrustFolder[] = [];
+  if (repoPath !== null) {
+    folders.push({ path: repoPath, title: "Settings of the repository" });
+  }
+  const others = new Map<string, string[]>();
+  for (const member of Object.values(members)) {
+    if (isRemoved(member) || !member.adopted || member.worktreePath !== null) continue;
+    if (member.cwd === null || member.cwd === repoPath) continue;
+    others.set(member.cwd, [...(others.get(member.cwd) ?? []), member.name]);
+  }
+  for (const [path, names] of [...others].sort(([a], [b]) => a.localeCompare(b))) {
+    folders.push({ path, title: `Settings of the folder of ${names.sort().join(", ")}` });
+  }
+  return folders;
+}
+
+/**
+ * The trust of each folder, read with `get_repo_trust` when the list of
+ * folders changes. `update` takes the state that a change gave. A failed read
+ * leaves the folder out: the room then shows no indicator for it, and Room
+ * settings shows the error.
+ */
+function useTrust(
+  folders: TrustFolder[],
+  getRepoTrust: (path: string) => Promise<RepoTrustInfo>,
+): { infos: Record<string, RepoTrustInfo>; update: (info: RepoTrustInfo) => void } {
+  const [infos, setInfos] = useState<Record<string, RepoTrustInfo>>({});
+  const read = useRef(getRepoTrust);
+  read.current = getRepoTrust;
+  const key = folders.map((folder) => folder.path).join("\u0000");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` names the folders; `read` is the latest call.
+  useEffect(() => {
+    let current = true;
+    for (const folder of folders) {
+      read.current(folder.path).then(
+        (info) => {
+          if (current) setInfos((known) => ({ ...known, [folder.path]: info }));
+        },
+        () => undefined,
+      );
+    }
+    return () => {
+      current = false;
+    };
+  }, [key]);
+  const update = useCallback((info: RepoTrustInfo) => {
+    setInfos((known) => ({ ...known, [info.path]: info }));
+  }, []);
+  return { infos, update };
 }
 
 /**

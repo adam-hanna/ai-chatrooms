@@ -31,7 +31,7 @@ use ai_chatrooms::drivers::{
     TurnInput,
 };
 use ai_chatrooms::model::{
-    Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId, TurnId,
+    Effort, InputId, LaunchEnv, MemberId, PermissionPreset, RepoTrust, Route, SessionId, TurnId,
 };
 use ai_chatrooms::process::platform::{self, IdentityCheck};
 use ai_chatrooms::process::{
@@ -86,6 +86,7 @@ fn cfg(cwd: &Path) -> LaunchConfig {
         instructions: INSTRUCTIONS.to_owned(),
         bus_url: BusUrl::new(bus_url()),
         permission_preset: PermissionPreset::FullAuto,
+        repo_trust: RepoTrust::Trusted,
     }
 }
 
@@ -439,6 +440,24 @@ fn launch_gives_the_exact_arguments_of_a_start_and_of_a_resume() {
             &["--model", "model-x", "--effort", "max"]
         )
     );
+
+    // Issue #370: an untrusted repository, after the permission flags.
+    config.repo_trust = RepoTrust::NotTrusted;
+    let resume = launch::launch(&config, SessionArg::Resume(&id), &files()).unwrap();
+    assert_eq!(
+        strings(&resume.args),
+        expected(
+            ["--resume", SESSION],
+            &[
+                "--setting-sources",
+                "user",
+                "--model",
+                "model-x",
+                "--effort",
+                "max"
+            ]
+        )
+    );
 }
 
 #[test]
@@ -468,7 +487,8 @@ fn launch_never_passes_bare_plan_the_url_or_the_instructions() {
 /// M3 (`docs/design-m3.md`, section 5.2): the mode of each preset, with
 /// `--permission-prompt-tool stdio`, `--allowedTools mcp__room` and
 /// `--strict-mcp-config` on each preset, on a start and on a resume. Never
-/// `--bare`, `plan` or `--setting-sources`.
+/// `--bare` or `plan`. A trusted repository (the `cfg` of these tests) gets
+/// no `--setting-sources` (issue #370).
 #[test]
 fn launch_maps_each_preset_to_its_mode_and_the_stdio_route() {
     let id = SessionId::from(SESSION);
@@ -508,6 +528,73 @@ fn launch_maps_each_preset_to_its_mode_and_the_stdio_route() {
             }
         }
     }
+}
+
+/// Issue #370: a repository that the user did not trust gets
+/// `--setting-sources user` on each preset, on a start and on a resume, and
+/// the instruction file ends with the note. A trusted repository gets no
+/// `--setting-sources` and the instructions of the app only. The trust never
+/// changes the mode of the preset.
+#[test]
+fn launch_maps_the_trust_of_the_repository_on_each_preset() {
+    let id = SessionId::from(SESSION);
+    let mut config = cfg(Path::new("/repo"));
+    config.instructions = "the card".to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    for trust in [RepoTrust::Trusted, RepoTrust::NotTrusted] {
+        config.repo_trust = trust;
+        for preset in [
+            PermissionPreset::Ask,
+            PermissionPreset::EditWorktree,
+            PermissionPreset::FullAuto,
+        ] {
+            config.permission_preset = preset;
+            for session in [SessionArg::New(&id), SessionArg::Resume(&id)] {
+                let args = strings(&launch::launch(&config, session, &files()).unwrap().args);
+                let sources: Vec<usize> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, arg)| arg.starts_with("--setting-sources"))
+                    .map(|(at, _)| at)
+                    .collect();
+                match trust {
+                    RepoTrust::Trusted => assert_eq!(sources, [] as [usize; 0], "{args:?}"),
+                    RepoTrust::NotTrusted => {
+                        assert_eq!(sources.len(), 1, "{args:?}");
+                        assert_eq!(args[sources[0]], "--setting-sources");
+                        assert_eq!(args[sources[0] + 1], "user", "{args:?}");
+                    }
+                }
+                let at = args
+                    .iter()
+                    .position(|arg| arg == "--permission-mode")
+                    .unwrap();
+                assert_eq!(args[at + 1], launch::permission_mode(preset));
+                assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
+                assert!(!args.iter().any(|arg| arg == "--bare"));
+            }
+        }
+        let launch_dir = dir.path().join(format!("{trust:?}"));
+        let written = write_launch_files(&launch_dir, &config).unwrap();
+        let text = std::fs::read_to_string(&written.instructions).unwrap();
+        match trust {
+            RepoTrust::Trusted => assert_eq!(text, "the card"),
+            RepoTrust::NotTrusted => {
+                assert_eq!(text, format!("the card\n\n{}", launch::UNTRUSTED_NOTE));
+            }
+        }
+    }
+    // The flag is in the flag check of `cli_env`, and in the recorded help.
+    assert!(
+        factory::descriptor()
+            .required_flags
+            .contains(&"--setting-sources")
+    );
+    let help = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_cli/claude/help-2.1.335.txt"),
+    )
+    .unwrap();
+    assert!(help.contains("--setting-sources <sources>"));
 }
 
 #[test]
@@ -567,10 +654,13 @@ fn the_required_flags_are_the_flags_that_launch_passes() {
     config.model = Some("model-x".to_owned());
     config.effort = Some(Effort::High);
     let mut passed: Vec<String> = Vec::new();
-    for session in [SessionArg::New(&id), SessionArg::Resume(&id)] {
-        for arg in strings(&launch::launch(&config, session, &files()).unwrap().args) {
-            if arg.starts_with('-') && !passed.contains(&arg) {
-                passed.push(arg);
+    for trust in [RepoTrust::Trusted, RepoTrust::NotTrusted] {
+        config.repo_trust = trust;
+        for session in [SessionArg::New(&id), SessionArg::Resume(&id)] {
+            for arg in strings(&launch::launch(&config, session, &files()).unwrap().args) {
+                if arg.starts_with('-') && !passed.contains(&arg) {
+                    passed.push(arg);
+                }
             }
         }
     }

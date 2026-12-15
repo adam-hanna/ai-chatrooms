@@ -4,6 +4,7 @@ import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { ModelOption } from "../../bindings/ModelOption";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
 import type { RoomTemplate } from "../../bindings/RoomTemplate";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
@@ -11,6 +12,7 @@ import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
+import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
 import { MAX_AGENTS } from "./draft";
 import { Wizard, type WizardProps } from "./Wizard";
@@ -101,7 +103,19 @@ function makeApi(change: Partial<WizardApi> = {}) {
           Promise.resolve({ id: "t2", name, agentCount: spec.agents.length, brief: spec.brief })),
     ),
     deleteTemplate: vi.fn(change.deleteTemplate ?? (() => Promise.resolve())),
+    getRepoTrust: vi.fn(
+      change.getRepoTrust ?? ((path: string) => Promise.resolve(trustInfo(path, false))),
+    ),
+    setRepoTrust: vi.fn(
+      change.setRepoTrust ??
+        ((path: string, trusted: boolean) => Promise.resolve(trustInfo(path, trusted))),
+    ),
   };
+}
+
+/** The answer of `get_repo_trust` for a repository with no settings files. */
+function trustInfo(path: string, trusted: boolean): RepoTrustInfo {
+  return { path, root: path, trusted, settings: [], instructions: [] };
 }
 
 function renderWizard(props: Partial<WizardProps> & { api?: ReturnType<typeof makeApi> } = {}) {
@@ -264,6 +278,32 @@ describe("a new room from scratch", () => {
     // The git state is of the new path: the worktree toggle stays enabled.
     const toggle = within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" });
     expect((toggle as HTMLInputElement).disabled).toBe(false);
+  });
+
+  test("issue #370: after the check, the trust of the repository shows, with no note about a restart", async () => {
+    const api = makeApi({
+      inspectRepo: () => Promise.resolve(repoInfo({ path: "/repo/src" })),
+      getRepoTrust: (path) =>
+        Promise.resolve({
+          path,
+          root: "/repo",
+          trusted: false,
+          settings: ["Alpha: .alpha/settings.json"],
+          instructions: [],
+        }),
+    });
+    renderWizard({ api });
+    await settle();
+    await fillRoom("/repo/src");
+    // The panel reads the top-level path of the check.
+    expect(api.getRepoTrust).toHaveBeenLastCalledWith("/repo");
+    const trust = screen.getByRole("checkbox", { name: TRUST_LABEL }) as HTMLInputElement;
+    expect(trust.checked).toBe(false);
+    expect(screen.getByText("Alpha: .alpha/settings.json")).toBeTruthy();
+    expect(screen.queryByText(APPLIES_AT_START)).toBeNull();
+    await settle(() => fireEvent.click(trust));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Trust" })));
+    expect(api.setRepoTrust).toHaveBeenCalledWith("/repo", true);
   });
 
   test("a dirty main checkout shows a warning", async () => {

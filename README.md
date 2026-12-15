@@ -55,6 +55,16 @@ When the working directory of an agent is in Documents, Desktop or Downloads, in
 
 The answer belongs to the signature of the app. An ad-hoc signature is different for each build. Thus after each update, macOS can ask again for each protected folder.
 
+### Settings of a repository
+
+A repository can hold settings files for the CLIs, for example `.claude/settings.json` or `.codex/config.toml`, and instruction files such as `CLAUDE.md` or `AGENTS.md`. Settings files can run programs on your computer and let an agent act with no approval request, also on the presets Ask and Edit in worktree. You decide in the app, for each repository, if the agents load them. The default is not trusted.
+
+- **Not trusted.** The CLIs load your own settings, and no settings file or instruction file of the repository. The app tells each agent to read the instruction files with its file tools. The permission preset applies as before.
+- **Trusted.** The CLIs load the settings files and the instruction files of the repository. Only the bus MCP server starts, as on each preset.
+- The switch **Trust the settings of this repository** is in the New room wizard after **Check**, in **Room settings**, and in Add agent for a session in another folder. The wizard lists the settings files that it found. A change applies at the next start of each agent. A room on a repository that is not trusted shows "Repository settings not trusted" in its header.
+- The app keeps the trust in its own database, never in the files of a CLI, and does not use the trust that you gave in a CLI. The key is the path of the repository root. If you move a repository, trust it again at the new path. If you replace a repository with another one at the same path, the new one has the old trust: turn it off first.
+- Rooms of an earlier version start as not trusted.
+
 ### Git in the worktrees
 
 The app runs git in the worktrees of the agents with no hook, no `core.fsmonitor` program and no filter program of the repository.

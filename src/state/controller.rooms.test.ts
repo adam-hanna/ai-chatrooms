@@ -816,6 +816,8 @@ async function runSwitches(
     revealDataDir: unused,
     exportRoom: unused,
     deleteRoom: unused,
+    getRepoTrust: unused,
+    setRepoTrust: unused,
   };
 
   /** The core sends an event, or loses it (with a resync later) when `lossy`. */

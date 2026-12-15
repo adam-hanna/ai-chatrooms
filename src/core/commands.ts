@@ -29,6 +29,7 @@ import type { ProviderId } from "../bindings/ProviderId";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RepoInfo } from "../bindings/RepoInfo";
+import type { RepoTrustInfo } from "../bindings/RepoTrustInfo";
 import type { RoomAction } from "../bindings/RoomAction";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomId } from "../bindings/RoomId";
@@ -72,6 +73,7 @@ export const COMMANDS = {
   getMemberSettings: "get_member_settings",
   getNotificationSettings: "get_notification_settings",
   getProviderSettings: "get_provider_settings",
+  getRepoTrust: "get_repo_trust",
   getRoom: "get_room",
   getRoomDefaults: "get_room_defaults",
   getTemplate: "get_template",
@@ -99,6 +101,7 @@ export const COMMANDS = {
   setAgentDefaults: "set_agent_defaults",
   setNotificationSettings: "set_notification_settings",
   setProviderSettings: "set_provider_settings",
+  setRepoTrust: "set_repo_trust",
   setRoomDefaults: "set_room_defaults",
   setRoomState: "set_room_state",
   startFresh: "start_fresh",
@@ -266,6 +269,22 @@ export function roomTemplate(roomId: RoomId): Promise<NewRoom> {
 /** Returns the git state of a folder, for the New room wizard. */
 export function inspectRepo(path: string): Promise<RepoInfo> {
   return call<RepoInfo>(COMMANDS.inspectRepo, { path });
+}
+
+/**
+ * Returns the trust of the settings of the repository that holds a folder,
+ * and the files of it that the CLIs load only when it is trusted (issue #370).
+ */
+export function getRepoTrust(path: string): Promise<RepoTrustInfo> {
+  return call<RepoTrustInfo>(COMMANDS.getRepoTrust, { path });
+}
+
+/**
+ * Writes the trust of the settings of the repository that holds a folder.
+ * The agents get it at their next start (issue #370).
+ */
+export function setRepoTrust(path: string, trusted: boolean): Promise<RepoTrustInfo> {
+  return call<RepoTrustInfo>(COMMANDS.setRepoTrust, { path, trusted });
 }
 
 /** Returns the branch, the commits ahead and the dirty flag of the worktree of a member. */

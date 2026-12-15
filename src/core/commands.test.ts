@@ -31,6 +31,7 @@ import {
   getMemberSettings,
   getNotificationSettings,
   getProviderSettings,
+  getRepoTrust,
   getRoom,
   getRoomDefaults,
   getTemplate,
@@ -58,6 +59,7 @@ import {
   setAgentDefaults,
   setNotificationSettings,
   setProviderSettings,
+  setRepoTrust,
   setRoomDefaults,
   setRoomState,
   startFresh,
@@ -233,6 +235,9 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await revealDataDir("logs");
   await exportRoom("r1", "markdown");
   await deleteRoom("r1");
+  // Issue #370.
+  await getRepoTrust("/repo");
+  await setRepoTrust("/repo", true);
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -288,6 +293,8 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "reveal_data_dir", args: { which: "logs" } },
     { cmd: "export_room", args: { roomId: "r1", format: "markdown" } },
     { cmd: "delete_room", args: { roomId: "r1" } },
+    { cmd: "get_repo_trust", args: { path: "/repo" } },
+    { cmd: "set_repo_trust", args: { path: "/repo", trusted: true } },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

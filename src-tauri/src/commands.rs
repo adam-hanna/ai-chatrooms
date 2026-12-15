@@ -60,6 +60,8 @@ mod templates;
 pub use templates::*;
 mod transcript;
 pub use transcript::*;
+mod trust;
+pub use trust::*;
 mod worktrees;
 pub use worktrees::*;
 

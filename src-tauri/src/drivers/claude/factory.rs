@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::driver::{ClaudeDriver, Limits};
-use super::launch::FLAGS;
+use super::launch::{FLAGS, PROJECT_FILES};
 use crate::catalog::ProviderEntry;
 use crate::cli_env::AgentEnv;
 use crate::cli_env::service::run_check;
@@ -94,6 +94,7 @@ pub fn descriptor() -> ProviderDescriptor {
         undeclared_flags: UNDECLARED_FLAGS,
         route_variables: ROUTE_VARIABLES,
         key_variables: KEY_VARIABLES,
+        project_files: PROJECT_FILES,
     }
 }
 

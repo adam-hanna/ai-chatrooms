@@ -75,9 +75,9 @@ use tokio::sync::mpsc;
 use crate::cli_env::AgentEnv;
 use crate::model::{
     CapabilityView, Effort, InputId, LaunchEnv, MemberId, PermissionId, PermissionPreset,
-    ProviderId, Route, SessionId, TurnId, UnixMillis,
+    ProjectFile, ProviderId, Route, SessionId, TurnId, UnixMillis,
 };
-pub use crate::model::{CompactionCause, CredentialState, StopReason};
+pub use crate::model::{CompactionCause, CredentialState, RepoTrust, StopReason};
 use crate::process::{ProcessError, ProcessSpawner};
 
 pub mod claude;
@@ -154,6 +154,11 @@ pub struct ProviderDescriptor {
     /// that the app keeps on the API-key route (`docs/design-m4.md`, section
     /// 6.3). Each one is also in `route_variables`.
     pub key_variables: &'static [&'static str],
+    /// Issue #370: the files and folders in the root of a repository that
+    /// the CLI loads only when the repository is trusted
+    /// ([`LaunchConfig::repo_trust`]). The core checks only that they exist,
+    /// for the UI (`docs/design-m4.md`, section 20.4).
+    pub project_files: &'static [ProjectFile],
 }
 
 /// What the factory gives the driver of one member.
@@ -205,6 +210,10 @@ pub struct LaunchConfig {
     /// Holds the member token.
     pub bus_url: BusUrl,
     pub permission_preset: PermissionPreset,
+    /// Issue #370: whether the CLI loads the settings files of the
+    /// repository. The supervisor reads the record of the app at each launch
+    /// (`docs/design-m4.md`, section 20.3).
+    pub repo_trust: RepoTrust,
 }
 
 /// One turn input. The supervisor makes the ID.
@@ -523,6 +532,7 @@ mod tests {
             instructions: String::new(),
             bus_url: BusUrl::new(URL.to_owned()),
             permission_preset: PermissionPreset::FullAuto,
+            repo_trust: RepoTrust::NotTrusted,
         };
         let text = format!("{cfg:?}");
         assert!(!text.contains("0123456789abcdef"), "{text}");
