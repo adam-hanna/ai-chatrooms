@@ -16,7 +16,11 @@
 //! key, or a new subscription login) is read by a new process. The old
 //! process serves its drivers until the last one is gone. Whether a running
 //! `codex app-server` reads a changed login by itself is not tested (live
-//! check L5).
+//! check L5.4), so the app does not depend on it: a process that reported a
+//! login problem (a login error or a refused key in a turn, or an
+//! `account/read` that does not match the route of the app's own check) is
+//! not given to a new driver. The next `create` (a Retry) starts a new
+//! process, which reads the current login at its start.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -109,13 +113,14 @@ impl CodexFactory {
     }
 
     /// The pid of the process that the next `create` uses, if one runs.
+    /// A process with a login problem is not used again.
     pub async fn server_pid(&self) -> Option<u32> {
         self.server
             .lock()
             .await
             .0
             .upgrade()
-            .filter(|server| server.is_usable())
+            .filter(|server| server.is_usable() && !server.login_stale())
             .map(|server| server.pid())
     }
 
@@ -126,17 +131,23 @@ impl CodexFactory {
         let server = {
             let mut slot = self.server.lock().await;
             let running = slot.0.upgrade().filter(|server| server.is_usable());
-            if let Some(server) = &running
-                && slot.1 != ctx.route
-            {
-                tracing::info!(
-                    pid = server.pid(),
-                    from = slot.1.as_str(),
-                    to = ctx.route.as_str(),
-                    "the route of Codex changed; a new shared process starts for the new route"
-                );
+            if let Some(server) = &running {
+                if slot.1 != ctx.route {
+                    tracing::info!(
+                        pid = server.pid(),
+                        from = slot.1.as_str(),
+                        to = ctx.route.as_str(),
+                        "the route of Codex changed; a new shared process starts for the new route"
+                    );
+                } else if server.login_stale() {
+                    tracing::info!(
+                        pid = server.pid(),
+                        "the shared Codex process reported a login problem; a new process \
+                         reads the current login"
+                    );
+                }
             }
-            match running.filter(|_| slot.1 == ctx.route) {
+            match running.filter(|server| slot.1 == ctx.route && !server.login_stale()) {
                 Some(server) => server,
                 None => {
                     let spec = ChildSpec {
