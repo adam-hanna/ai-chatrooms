@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
-    compact_member_with, create_room_with, get_room_with, post_message_with, start_fresh_with,
+    compact_member_with, create_room_with, get_room_with, post_message_with, set_room_state_with,
+    start_fresh_with,
 };
 use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeScript, FakeStart, FakeStep, FakeTurn,
@@ -29,8 +30,8 @@ use ai_chatrooms::drivers::{CompactionCause, DriverEvent, DriverFactory, StopRea
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
     DeliveryState, MemberId, MemberState, MessageDraft, NewAgent, NewRoom, PermissionPreset,
-    ProviderId, RoomEventKind, RoomId, RoomSettings, Route, SessionOrigin, TurnId, TurnState,
-    TurnTrigger,
+    ProviderId, RoomAction, RoomEventKind, RoomId, RoomSettings, Route, SessionOrigin, TurnId,
+    TurnState, TurnTrigger,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
 use common::{Sink, WAIT, eventually};
@@ -505,6 +506,36 @@ async fn a_stop_of_the_core_during_the_first_turn_gives_no_second_route_changed(
     wait_launches(&h.sink, &h.fake, &member, 2).await;
     wait_state(&h.sink, &core, &room, "worker", MemberState::Idle).await;
     let seq = post(&core, &room, "worker", "after the restart").await;
+    wait_done(&h.sink, &core, &room, seq, &member).await;
+    assert_eq!(route_changes(&h.sink, &member), vec![Route::ApiKey]);
+    h.shut_down(&core).await;
+}
+
+/// Issue #347: a member on the key, a Close and a Reopen of its room. The
+/// Reopen keeps the stored route, so the new actor gives no second "now
+/// uses your API key".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_and_a_reopen_give_no_second_route_changed() {
+    let h = Harness::new();
+    h.fake.set_ready_route(Some(Route::ApiKey));
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, vec![agent("worker")]).await;
+    let member = ids["worker"].clone();
+    eventually(&h.sink, "the event of the key", async || {
+        route_changes(&h.sink, &member) == vec![Route::ApiKey]
+    })
+    .await;
+
+    set_room_state_with(&core, room.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    wait_state(&h.sink, &core, &room, "worker", MemberState::Stopped).await;
+    set_room_state_with(&core, room.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    wait_launches(&h.sink, &h.fake, &member, 2).await;
+    wait_state(&h.sink, &core, &room, "worker", MemberState::Idle).await;
+    let seq = post(&core, &room, "worker", "after the reopen").await;
     wait_done(&h.sink, &core, &room, seq, &member).await;
     assert_eq!(route_changes(&h.sink, &member), vec![Route::ApiKey]);
     h.shut_down(&core).await;

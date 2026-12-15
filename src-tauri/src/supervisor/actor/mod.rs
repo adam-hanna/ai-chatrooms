@@ -882,12 +882,22 @@ pub(crate) async fn run_actor(
             }
             Err(error) => {
                 tracing::warn!(member = %member, %error, "cannot read the member; the actor waits for Retry");
+                // Each status keeps the stored route (issue #347). When the
+                // row cannot be read, the hub cannot write the status also.
+                let route = ctx
+                    .store
+                    .member(&member)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row.status.route);
                 let status = MemberStatus {
                     state: MemberState::Error,
                     error: Some(MemberError {
                         kind: MemberErrorKind::Other,
                         message: "the database cannot be read now; click Retry".to_owned(),
                     }),
+                    route,
                     ..MemberStatus::new(MemberState::Error)
                 };
                 if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await {
@@ -914,7 +924,10 @@ pub(crate) async fn run_actor(
                                 .any(|input| matches!(input, Input::Stop { .. }))
                             {
                                 tracing::info!(member = %member, "a stop before the member was read; the actor ends");
-                                let status = MemberStatus::new(MemberState::Stopped);
+                                let status = MemberStatus {
+                                    route,
+                                    ..MemberStatus::new(MemberState::Stopped)
+                                };
                                 if let Err(error) =
                                     ctx.hub.set_member_status(member.clone(), status).await
                                 {
@@ -934,7 +947,10 @@ pub(crate) async fn run_actor(
     if loaded.member.status.state != MemberState::Starting {
         // After a stop by a panic the stored state is `error`. The machine
         // starts in `starting` and does not send it (design 4.2).
-        let status = MemberStatus::new(MemberState::Starting);
+        let status = MemberStatus {
+            route: loaded.member.status.route,
+            ..MemberStatus::new(MemberState::Starting)
+        };
         if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await {
             tracing::warn!(member = %member, %error, "cannot set the status starting");
         }
