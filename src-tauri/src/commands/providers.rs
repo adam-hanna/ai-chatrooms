@@ -316,9 +316,13 @@ pub async fn set_provider_settings(
 ///    member with no driver or with a driver on the subscription.
 /// 3. Refresh the statuses and return them.
 ///
-/// A release that does not end in `Limits::start` gives the error "The
-/// setting is off. <n> agents did not confirm in time; …". The setting is
-/// still off, and each command stays in the inbox of its actor.
+/// A release that does not end in `Limits::start` gives an `unavailable`
+/// error: "The settings are saved. <n> agents did not confirm in time that
+/// they stopped using the API key of <providers> ('Use my API key' is off
+/// for them); …". It names only the providers whose release was late, so it
+/// is true also when the same save turned another provider on (the review
+/// of PR #354). The settings stay saved, and each command stays in the
+/// inbox of its actor.
 ///
 /// # Errors
 ///
@@ -333,83 +337,129 @@ pub async fn set_provider_settings_with(
         .set_provider_settings(&settings)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
-    let off: Vec<ProviderId> = core
+    let off: Vec<(ProviderId, String)> = core
         .providers()
         .statuses()
         .into_iter()
-        .map(|status| status.id)
-        .filter(|provider| {
+        .filter(|status| {
             !settings
                 .api_key_fallback
-                .get(provider)
+                .get(&status.id)
                 .copied()
                 .unwrap_or(false)
         })
+        .map(|status| (status.id, status.display_name))
         .collect();
-    let releases = off.into_iter().map(|provider| async move {
+    let releases = off.into_iter().map(|(provider, name)| async move {
         tracing::debug!(
             provider = %provider,
             "the API-key opt-in of a provider is off; its key route is released"
         );
-        core.supervisors().release_key_route(provider).await
+        (name, core.supervisors().release_key_route(provider).await)
     });
-    // Each release goes to each actor, so one stuck actor is late in each
-    // of them: the largest count is the lower bound (P3-2).
-    let mut late = 0;
-    let mut late_releases = 0;
-    for result in futures::future::join_all(releases).await {
+    let mut late = Vec::new();
+    for (name, result) in futures::future::join_all(releases).await {
         match result {
             Ok(()) => {}
-            Err(SupervisorError::Timeout(count)) => {
-                late = late.max(count);
-                late_releases += 1;
-            }
+            Err(SupervisorError::Timeout(count)) => late.push((name, count)),
             Err(error) => return Err(supervisor_error(COMMAND, error)),
         }
     }
     let statuses = core.providers().refresh_now().await;
-    if late > 0 {
+    if let Some(text) = release_timeout_text(&late) {
         tracing::warn!(
             command = COMMAND,
-            agents = late,
+            providers = late.len(),
             "agents did not confirm the release of the key route in time"
         );
-        return Err(CommandError::new(
-            ErrorKind::Unavailable,
-            release_timeout_text(late, late_releases > 1),
-        ));
+        return Err(CommandError::new(ErrorKind::Unavailable, text));
     }
     Ok(statuses)
 }
 
-/// The text of a release that did not end in time (section 6.3). With more
-/// than one late release, `count` is the largest count: the same agent can
-/// be late in each release, so the text says "at least".
-fn release_timeout_text(count: usize, at_least: bool) -> String {
-    let agents = if count == 1 { "agent" } else { "agents" };
-    let count = if at_least {
+/// The text of the releases that did not end in time (section 6.3), or
+/// `None` when each one ended. `late` holds the display name of each
+/// provider whose release was late, with its count of late agents. The text
+/// says that the settings are saved, and names only those providers: each
+/// one is off in the saved settings, so the text is true also when the same
+/// save turned another provider on. Each release goes to each actor, so one
+/// stuck actor is late in each release: with more than one late release the
+/// count is the largest one, and the text says "At least".
+fn release_timeout_text(late: &[(String, usize)]) -> Option<String> {
+    let count = late.iter().map(|(_, count)| *count).max()?;
+    let names: Vec<&str> = late.iter().map(|(name, _)| name.as_str()).collect();
+    let names = match names.as_slice() {
+        [] => return None,
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    };
+    let (agents, they) = if count == 1 {
+        ("agent", "it")
+    } else {
+        ("agents", "they")
+    };
+    let count = if late.len() > 1 {
         format!("At least {count}")
     } else {
         count.to_string()
     };
-    format!(
-        "The setting is off. {count} {agents} did not confirm in time; each one drops its key \
-         process when it reads the command."
-    )
+    Some(format!(
+        "The settings are saved. {count} {agents} did not confirm in time that {they} stopped \
+         using the API key of {names} ('Use my API key' is off for {names}). Each one drops \
+         its key process when it reads the command."
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Each release ended: no error.
     #[test]
-    fn the_release_timeout_has_its_own_text() {
+    fn no_late_release_gives_no_text() {
+        assert_eq!(release_timeout_text(&[]), None);
+    }
+
+    /// The save turned one provider off, and its release was late.
+    #[test]
+    fn a_late_release_of_the_provider_that_went_off() {
         assert_eq!(
-            release_timeout_text(2, false),
-            "The setting is off. 2 agents did not confirm in time; each one drops its key \
-             process when it reads the command."
+            release_timeout_text(&[("Claude Code".to_owned(), 2)]).unwrap(),
+            "The settings are saved. 2 agents did not confirm in time that they stopped using \
+             the API key of Claude Code ('Use my API key' is off for Claude Code). Each one \
+             drops its key process when it reads the command."
         );
-        assert!(release_timeout_text(1, false).contains(" 1 agent did not"));
-        assert!(release_timeout_text(1, true).contains("off. At least 1 agent did not"));
+        let one = release_timeout_text(&[("Claude Code".to_owned(), 1)]).unwrap();
+        assert!(
+            one.contains(" 1 agent did not confirm in time that it stopped"),
+            "{one}"
+        );
+    }
+
+    /// The review of PR #354: the save turned Claude Code ON, and the late
+    /// release is the one of Codex, which stayed off. The text names Codex
+    /// only, and never says that the changed setting is off.
+    #[test]
+    fn a_save_that_turns_a_provider_on_names_only_the_late_provider() {
+        // Only the providers that are off in the saved settings are
+        // released, so Claude Code (on) is never in `late`.
+        let text = release_timeout_text(&[("Codex".to_owned(), 1)]).unwrap();
+        assert!(text.starts_with("The settings are saved."), "{text}");
+        assert!(text.contains("the API key of Codex"), "{text}");
+        assert!(text.contains("is off for Codex"), "{text}");
+        assert!(!text.contains("Claude"), "{text}");
+        assert!(!text.contains("The setting is off"), "{text}");
+    }
+
+    /// Two late releases: the largest count, "At least", and both names.
+    #[test]
+    fn two_late_releases_say_at_least() {
+        let text = release_timeout_text(&[("Claude Code".to_owned(), 1), ("Codex".to_owned(), 2)])
+            .unwrap();
+        assert!(
+            text.contains("saved. At least 2 agents did not confirm"),
+            "{text}"
+        );
+        assert!(text.contains("API key of Claude Code and Codex"), "{text}");
     }
 }

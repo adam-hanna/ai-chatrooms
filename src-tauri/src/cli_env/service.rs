@@ -681,13 +681,18 @@ impl ProviderService {
                 status,
             };
         };
-        let (located, run_cli) = self.locate(&descriptor.id, &entry.executable_name).await;
+        let (located, run_cli, configured) =
+            self.locate(&descriptor.id, &entry.executable_name).await;
         let location = match located {
             Err(DiscoverError::NotFound) => Location::NotFound,
             Err(DiscoverError::ConfiguredPathMissing(path)) => {
                 status.install = ProviderInstall::ConfiguredPathMissing {
                     path: path.display().to_string(),
                 };
+                // The UI tells the user which one named the missing file:
+                // the override variable or the setting (the review of
+                // PR #354).
+                status.source = configured.map(cli_source);
                 Location::ConfiguredPathMissing(path)
             }
             Ok(Discovered { path, found_by }) => {
@@ -755,11 +760,14 @@ impl ProviderService {
     /// Finds the CLI of a provider. The second value tells if the CLI must be
     /// run: it is `false` for a path of `cli_paths` when `check_cli` is
     /// `false`.
+    /// The third value is the source of a configured path (the override or
+    /// the setting), also when that path is missing; `None` with no
+    /// configured path.
     async fn locate(
         &self,
         provider: &ProviderId,
         executable_name: &str,
-    ) -> (Result<Discovered, DiscoverError>, bool) {
+    ) -> (Result<Discovered, DiscoverError>, bool, Option<FoundBy>) {
         let path_var = self.env.get("PATH");
         let home = self.env.get("HOME").map(PathBuf::from).unwrap_or_default();
         if let Some(path) = self.cli_paths.get(provider) {
@@ -768,10 +776,10 @@ impl ProviderService {
                     path: path.clone(),
                     found_by: FoundBy::Override,
                 };
-                return (Ok(found), false);
+                return (Ok(found), false, Some(FoundBy::Override));
             }
             let found = discover(executable_name, Some(path), None, path_var, &home);
-            return (found, true);
+            return (found, true, Some(FoundBy::Override));
         }
         let variable = self
             .env
@@ -783,6 +791,13 @@ impl ProviderService {
             Some(_) => None,
             None => self.setting(provider).await,
         };
+        let configured = if variable.is_some() {
+            Some(FoundBy::Override)
+        } else if setting.is_some() {
+            Some(FoundBy::Setting)
+        } else {
+            None
+        };
         let found = discover(
             executable_name,
             variable.as_deref(),
@@ -790,7 +805,7 @@ impl ProviderService {
             path_var,
             &home,
         );
-        (found, true)
+        (found, true, configured)
     }
 
     /// The setting `cli.path.<provider id>`. A store error is logged and
@@ -1710,6 +1725,48 @@ mod tests {
                 path: missing.display().to_string()
             }
         );
+        // The status names the source of the missing file (the review of
+        // PR #354).
+        assert_eq!(service.statuses()[0].source, Some(CliSource::Override));
+    }
+
+    /// A setting `cli.path.<id>` that names no file is
+    /// `ConfiguredPathMissing` with the source `setting`, so that the UI can
+    /// tell it apart from an override variable (the review of PR #354).
+    #[tokio::test]
+    async fn a_missing_file_of_the_setting_has_the_source_setting() {
+        let fixture = Fixture::new().await;
+        let missing = fixture.path("gone/any-name");
+        fixture
+            .store
+            .set_setting_text("cli.path.p", missing.to_str().unwrap())
+            .await
+            .unwrap();
+        let (provider, _) = fake(fixture.descriptor("p", "aichatrooms-absent-cli-354", &[], &[]));
+        let options = ProviderOptions {
+            probe: Probe::Given(fixture.env(&["empty"], &[])),
+            cli_paths: BTreeMap::new(),
+            check_cli: true,
+            catalog: Catalog::default(),
+        };
+        let service = fixture.start(vec![provider], options).await;
+        let status = service.statuses().remove(0);
+        assert_eq!(
+            status.install,
+            ProviderInstall::ConfiguredPathMissing {
+                path: missing.display().to_string()
+            }
+        );
+        assert_eq!(status.source, Some(CliSource::Setting));
+        assert!(!status.usable);
+        // With no configured path, a CLI that is not found has no source.
+        service
+            .clear_cli_path(&ProviderId::from("p"))
+            .await
+            .unwrap();
+        let status = service.statuses().remove(0);
+        assert_eq!(status.install, ProviderInstall::NotFound);
+        assert_eq!(status.source, None);
     }
 
     #[tokio::test]
