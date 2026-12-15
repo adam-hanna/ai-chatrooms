@@ -236,6 +236,11 @@ Common rules for each issue:
   - Never use one input ID for two steers. Make a new ID for each claim, as row 1 says. (The driver cancels a late error only in the turn and on the thread of its steer, but do not depend on that.)
   - `NotSteerable` has more causes than the contract text: a turn with no `turn/started` yet, a turn of the CLI, a turn that got `turn/interrupt` (also from a queue overflow, which the supervisor does not see), a repeated input ID, more than 64 waiting steers.
   - `steer` returns `Exited` in two cases: the write failed (no event for the input, row 13), and the process already ended (the `Exited` event is already in the queue). It can also return `Protocol` (a call after a dropped call, after shutdown, or a member that left). Rows 10 to 13 of 7.6 name no row for `Protocol`: the machine needs one (return the input with no attempt). See the note under the table of 7.6.
+- **Notes from 1.3 (PR #341).**
+  - The gate checks `call`, `launch`, `turn` and `cli_turn` only. It does not know `SteerPart`. With "steer held" it drops the driver: give the `FinishInputs` of the held input before that (row 15a), and make "can steer" false with `SessionPart::release_owed()`.
+  - A `ClaimUrgent` can be in flight when the gate drops the driver at the end of a turn. Its `UrgentClaimed` then comes in `starting`: return the batch with no attempt (row 9), and never give `Steer` there.
+  - `steer::after_step` also runs in the step of the gate. It must give no `ClaimUrgent` in `starting`.
+  - After #307 a member can be `compacting` or `running` with `cli_turn` set and no `turn`. That is row 3 (no steer).
 
 ### 3.2 Provider detection and the API-key route
 
@@ -266,6 +271,13 @@ Common rules for each issue:
 - **Notes from 3.3 (PR #345).**
   - Add `source` (the source of the path: configured, override variable, probe `PATH`, fallback list) to the INFO line "a provider is checked" in `cli_env/service.rs`. Do not add the path at the info level: it stays in the DEBUG line "the CLI of a provider is found". Then F1 (if it runs after this merge) and L3 can show the source of the path from a Finder start (#33).
   - The README section "Install" describes only what is built. When this issue builds the API-key opt-in, add its paragraph to "What you need" in `README.md` (a glue change; list it at the top of the PR): the setting is off by default; the app uses the key only while the provider has no subscription login; after a new login the agents go back to the subscription only at a refresh, that is, after "Check again" in Settings, Providers or a restart of the app (6.3, "The login comes back"). Also add the configured CLI path ("Choose CLI…") to the discovery order of the README.
+- **Notes from 1.3 (PR #341).**
+  - The new launch of the gate calls `ProviderService::ready` in the same step as the drop, before the command refreshes the statuses. So `ready` must read `api_key_fallback` at the time of the call, and the command must write the setting before it calls `release_key_route`. If `ready` uses a route from before the write, the member comes back on the key with no flag, and the machine cannot see it.
+  - The answer of an actor waits for the shutdown of its old driver (the limit `driver_shutdown`). The limit of the fan-out is `Limits::start`. A slow shutdown can thus give `Timeout(n)` although the driver goes.
+  - When the command returns, a turn that started before it can still run on the key. That member drops its driver at the end of the turn. The statuses that the command returns can still show it.
+  - With the opt-in off, the new launch gives `ProviderFailed`: the member is in `error` (login needed or no subscription), its deliveries stay `pending`, and its status keeps the route `ApiKey` until the next `SessionReady`.
+  - The release at each refresh for a provider on `Subscription` does not touch a driver on `Subscription`. A launch in flight gets the flag and clears it at `SessionReady { Subscription }` with no drop.
+  - A release during a launch that comes on the key gives `RouteChanged(ApiKey)`, then `RouteChanged(Subscription)` at the new launch, also when the key driver ran no turn (design-m4 6.3). A test of 3.2 sees both events.
 
 ### 3.3 Release build, workflow and README install; owner step F1
 

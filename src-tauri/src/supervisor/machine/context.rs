@@ -455,7 +455,71 @@ impl Machine {
             Some((trigger, keep)) => self.compact_ended(trigger, keep, &result, out),
             None => Self::log(out, "CompactDone with no compaction step"),
         }
-        self.become_idle(out);
+        self.step_ended(out);
+    }
+
+    /// M4, #307 (`docs/design-m4.md`, section 13.2): a `TurnStarted` that
+    /// the machine did not ask for, during a compaction step or the write of
+    /// the handoff note (no turn of the machine runs), is a turn of the CLI:
+    /// `BeginTurn` with no input. The step keeps its flag and its state
+    /// (`compacting`), and ends by its own result. At its `TurnCompleted`
+    /// the M1 rows of a turn of the CLI apply (`end_cli_turn`). During the
+    /// handoff request turn the M1 rows of issue #195 apply, as for each
+    /// prompt. `mod.rs` calls it at each `TurnStarted`, after the steer rows;
+    /// `true`: the hook took the turn.
+    pub(super) fn on_step_turn_started(&mut self, turn_id: &TurnId, out: &mut Vec<Effect>) -> bool {
+        if self.context.step.is_none()
+            || self.state != MemberState::Compacting
+            || self.turn.is_some()
+            || self.cli_turn.is_some()
+        {
+            return false;
+        }
+        Self::log(
+            out,
+            format!(
+                "TurnStarted {} during a context step: a turn that the CLI started",
+                super::SafeId(turn_id.as_str())
+            ),
+        );
+        self.open_cli_turn(turn_id.clone(), out);
+        true
+    }
+
+    /// The end of a compaction or handoff step (#307): `idle` (or `held`)
+    /// as before, but `running` while a turn of the CLI that began in the
+    /// step still runs. The end of that turn makes the member `idle`, with
+    /// the claim (`end_cli_turn`).
+    fn step_ended(&mut self, out: &mut Vec<Effect>) {
+        if self.cli_turn.is_none() {
+            self.after_turn(out);
+            return;
+        }
+        Self::log(out, "the step ended; a turn of the CLI still runs");
+        if self.state != MemberState::Running {
+            self.state = MemberState::Running;
+            self.hold = None;
+            self.set_status(out);
+        }
+    }
+
+    /// #307: the handoff note is written, and the driver goes for the new
+    /// session. A turn of the CLI that began in the step ends with it, as
+    /// at a stop (`Interrupted`).
+    fn end_step_cli_turn(&mut self, out: &mut Vec<Effect>) {
+        let Some(id) = self.cli_turn.take() else {
+            return;
+        };
+        Self::log(
+            out,
+            "the turn of the CLI ends with the driver of the old session",
+        );
+        self.close_approvals(out);
+        out.push(Effect::EndTurn {
+            turn: id.clone(),
+            stop: StopReason::Interrupted,
+        });
+        self.last_turn = Some(id);
     }
 
     /// The end of a compaction step, in each state.
@@ -498,7 +562,7 @@ impl Machine {
         let _ = turn;
         if !matches!(self.context.step, Some(Step::Handoff { .. })) {
             Self::log(out, "a handoff turn ended with no handoff step");
-            self.after_turn(out);
+            self.step_ended(out);
             return;
         }
         if stop == StopReason::Completed && visible(&text) {
@@ -516,7 +580,7 @@ impl Machine {
             ),
         );
         self.handoff_failed(out);
-        self.after_turn(out);
+        self.step_ended(out);
     }
 
     /// Step 4: the restart failed, and the old session stays.
@@ -575,6 +639,7 @@ impl Machine {
             }
         };
         Self::log(out, "the handoff note is written; the new session starts");
+        self.end_step_cli_turn(out);
         out.push(Effect::RoomEvent(RoomEventKind::Restarted {
             member: no_member(),
             reason: RestartReason::Handoff,
@@ -609,7 +674,7 @@ impl Machine {
         );
         self.handoff_failed(out);
         if self.state == MemberState::Compacting {
-            self.after_turn(out);
+            self.step_ended(out);
         }
     }
 
@@ -1871,6 +1936,183 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::PromptHandoff(_)))
         );
+    }
+
+    // ---- #307 (`docs/design-m4.md`, section 13.2) ----
+
+    /// A member in the compaction step of a request of the human.
+    fn compacting() -> Machine {
+        let mut m = quiet();
+        let effects = main(step(&mut m, human_compact(None)));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Compact(_))));
+        assert_eq!(m.state(), MemberState::Compacting);
+        m
+    }
+
+    fn begin_cli(turn: &str) -> Effect {
+        Effect::BeginTurn {
+            turn: TurnId::from(turn),
+            input: None,
+        }
+    }
+
+    fn statuses(effects: &[Effect]) -> Vec<MemberState> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::SetStatus(status) => Some(status.state),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A `TurnStarted` during a compaction step is a turn of the CLI: its
+    /// row begins with no input, the step keeps its state, and the turn
+    /// ends by the M1 rows of a turn of the CLI.
+    #[test]
+    fn a_turn_of_the_cli_during_a_compaction_is_a_turn_of_the_cli() {
+        let mut m = compacting();
+        assert_eq!(main(step(&mut m, started("c1"))), vec![begin_cli("c1")]);
+        assert_eq!(m.state(), MemberState::Compacting);
+        assert!(m.context.step_runs());
+        // A second `TurnStarted` while it runs is not a second turn.
+        assert!(main(step(&mut m, started("c2"))).is_empty());
+        let effects = main(step(
+            &mut m,
+            completed("c1", StopReason::Completed, Vec::new()),
+        ));
+        assert_eq!(
+            effects,
+            vec![Effect::EndTurn {
+                turn: TurnId::from("c1"),
+                stop: StopReason::Completed,
+            }]
+        );
+        assert_eq!(m.state(), MemberState::Compacting);
+        // The step ends by its own result: `idle`, then the claim.
+        let effects = main(step(&mut m, Input::CompactDone(Ok(()))));
+        assert_eq!(statuses(&effects), vec![MemberState::Idle]);
+        assert_eq!(effects.last(), Some(&Effect::Claim(id(2))));
+    }
+
+    /// The compaction ends while the turn of the CLI runs: the member is
+    /// `running` with no claim, and the end of that turn makes it `idle`.
+    #[test]
+    fn a_compaction_that_ends_during_a_turn_of_the_cli_waits_for_its_end() {
+        let mut m = compacting();
+        step(&mut m, started("c1"));
+        let effects = main(step(&mut m, Input::CompactDone(Ok(()))));
+        assert_eq!(statuses(&effects), vec![MemberState::Running]);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Claim(_))));
+        assert!(!m.context.step_runs());
+        // A wake while the turn runs claims at its end.
+        assert!(main(step(&mut m, Input::Wake)).is_empty());
+        let effects = main(step(
+            &mut m,
+            completed("c1", StopReason::Completed, Vec::new()),
+        ));
+        assert_eq!(
+            effects[0],
+            Effect::EndTurn {
+                turn: TurnId::from("c1"),
+                stop: StopReason::Completed,
+            }
+        );
+        assert_eq!(statuses(&effects), vec![MemberState::Idle]);
+        assert_eq!(effects.last(), Some(&Effect::Claim(id(2))));
+    }
+
+    /// A member whose handoff turn completed with a note: the write of the
+    /// note is pending (`EndSessionWithNote`).
+    fn writing_the_note() -> Machine {
+        let mut m = quiet();
+        step(
+            &mut m,
+            context(ContextRequest::Restart, ContextTrigger::Human),
+        );
+        step(&mut m, Input::Prompted(id(2), Ok(TurnId::from("h1"))));
+        step(&mut m, started("h1"));
+        step(
+            &mut m,
+            driver(DriverEvent::TextDelta {
+                text: "the note".to_owned(),
+            }),
+        );
+        let effects = main(step(
+            &mut m,
+            completed("h1", StopReason::Completed, Vec::new()),
+        ));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::EndSessionWithNote { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Compacting);
+        m
+    }
+
+    /// A turn of the CLI during the write of the handoff note: it ends with
+    /// the driver of the old session, before the drop, as at a stop.
+    #[test]
+    fn a_turn_of_the_cli_during_the_handoff_write_ends_with_the_old_driver() {
+        let mut m = writing_the_note();
+        assert_eq!(main(step(&mut m, started("c1"))), vec![begin_cli("c1")]);
+        let effects = main(step(&mut m, Input::HandoffEnded(Ok(()))));
+        let end = effects
+            .iter()
+            .position(|e| {
+                *e == Effect::EndTurn {
+                    turn: TurnId::from("c1"),
+                    stop: StopReason::Interrupted,
+                }
+            })
+            .unwrap_or_else(|| panic!("no end of the turn in {effects:?}"));
+        let drop = effects
+            .iter()
+            .position(|e| *e == Effect::DropDriver)
+            .unwrap_or_else(|| panic!("no DropDriver in {effects:?}"));
+        assert!(end < drop, "{effects:?}");
+        assert_eq!(effects.last(), Some(&Effect::Start));
+        assert!(m.cli_turn.is_none());
+    }
+
+    /// The write of the note fails while a turn of the CLI runs: the old
+    /// session stays, and the member is `running` until the end of that
+    /// turn.
+    #[test]
+    fn a_failed_handoff_write_during_a_turn_of_the_cli_waits_for_its_end() {
+        let mut m = writing_the_note();
+        step(&mut m, started("c1"));
+        let effects = main(step(
+            &mut m,
+            Input::HandoffEnded(Err(StoreError::Corrupt("locked".to_owned()))),
+        ));
+        assert_eq!(statuses(&effects), vec![MemberState::Running]);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Claim(_))));
+        let effects = main(step(
+            &mut m,
+            completed("c1", StopReason::Completed, Vec::new()),
+        ));
+        assert_eq!(statuses(&effects), vec![MemberState::Idle]);
+        assert_eq!(effects.last(), Some(&Effect::Claim(id(3))));
+    }
+
+    /// An exit during the step ends the turn of the CLI with the step.
+    #[test]
+    fn an_exit_during_the_step_ends_the_turn_of_the_cli() {
+        let mut m = compacting();
+        step(&mut m, started("c1"));
+        step(&mut m, driver(DriverEvent::Exited { code: Some(1) }));
+        let effects = main(step(&mut m, Input::CompactDone(Ok(()))));
+        assert!(
+            effects.contains(&Effect::EndTurn {
+                turn: TurnId::from("c1"),
+                stop: StopReason::Failed,
+            }),
+            "{effects:?}"
+        );
+        assert!(m.cli_turn.is_none());
     }
 
     #[test]

@@ -1201,7 +1201,7 @@ const M4_STUB_FILES: &[&[&str]] = &[
 ];
 
 /// Issue #320 (1.3): `drop_handoff_note`.
-const STUBS_M4_320: &[&str] = &["store/supervisor.rs"];
+const STUBS_M4_320: &[&str] = &[];
 
 /// Issue #321 (2.1): the urgent claim and Delete room of the hub and the
 /// store.

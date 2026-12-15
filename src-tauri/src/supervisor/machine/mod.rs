@@ -2644,6 +2644,11 @@ impl Machine {
         if steer::on_turn_started(self, &turn_id, out) {
             return;
         }
+        // #307 (`docs/design-m4.md`, section 13.2): a turn of the CLI during
+        // a compaction or handoff step (`context.rs`).
+        if self.on_step_turn_started(&turn_id, out) {
+            return;
+        }
         if self.turn.is_none()
             && self.cli_turn.is_none()
             && matches!(self.state, MemberState::Idle | MemberState::Held)
@@ -8518,6 +8523,14 @@ mod tests {
                     match pending {
                         Call::Launch { resume } => {
                             let id = format!("s{counter}");
+                            // M4 (`docs/design-m4.md`, section 6.3): with the
+                            // M4 inputs, a launch can come on the API key, so
+                            // that `ReleaseKeyRoute` drops a driver.
+                            let route = if setup.m4_inputs > 0 && choice & 0x40 != 0 {
+                                Route::ApiKey
+                            } else {
+                                ROUTE
+                            };
                             let result = match choice % 5 {
                                 0 => Err(DriverError::Exited { code: None }),
                                 1 => Err(DriverError::UnknownSession(id.clone())),
@@ -8530,13 +8543,16 @@ mod tests {
                                     let open = m.open_session().cloned().unwrap_or(session(&id));
                                     inputs.push(Input::Driver(DriverEvent::SessionReady {
                                         session_id: open,
-                                        route: ROUTE,
+                                        route,
                                     }));
                                 }
                                 (true, Err(error)) => inputs.push(Input::Resumed(Err(error))),
                                 (false, Ok(())) => {
                                     inputs.push(Input::Started(Ok(session(&id))));
-                                    inputs.push(ready(&id));
+                                    inputs.push(Input::Driver(DriverEvent::SessionReady {
+                                        session_id: session(&id),
+                                        route,
+                                    }));
                                 }
                                 (false, Err(error)) => inputs.push(Input::Started(Err(error))),
                             }
@@ -8976,7 +8992,7 @@ mod tests {
             /// `MarkReady` found no open row: the actor marks the row of
             /// this session when its `OpenSession` succeeds. The end of the
             /// row of this session clears it (issue #306).
-            ready_owed: Option<SessionId>,
+            ready_owed: HashSet<SessionId>,
             /// #306: the `EndSession` of this step keeps the handoff note:
             /// `UnknownSession` on the resume of a handoff session that was
             /// not ready (design-m3 6.5).
@@ -8990,6 +9006,32 @@ mod tests {
             /// `UnknownSession` from the kind that the resume had. Start
             /// fresh replaces it.
             expect_first: Option<FirstTurnKind>,
+            // M4 (`docs/design-m4.md`, sections 6.3 and 13.1).
+            /// The route of the last `SetStatus`: the stored member status,
+            /// which a new actor reads as `MachineSetup.last_route`.
+            status_route: Option<Route>,
+            /// The route of the `SessionReady` of the live driver, or of the
+            /// launch in flight.
+            driver_route: Option<Route>,
+            /// `ReleaseKeyRoute` came while the live driver, or the launch in
+            /// flight, could be on the API key. Until that driver is gone, no
+            /// turn and no step may start on it (the money guarantee of 6.3).
+            key_released: bool,
+            /// `Machine.route` before the input of this step, for the check
+            /// of `RouteChanged`.
+            route_before: Option<Route>,
+            /// The route of the last `RouteChanged` of the member, over each
+            /// crash (review of PR #341, P2-1): a restart of the app never
+            /// gives the same event again.
+            event_route: Option<Route>,
+            /// #307: the turn that the CLI started by itself, whose
+            /// `TurnStarted` the machine got and whose `TurnCompleted` it did
+            /// not get. No turn and no step may start while it runs.
+            own_seen: Option<TurnId>,
+            /// #311: a Start fresh ran, and each of its session writes
+            /// succeeded. Until a new handoff writes a note, no first turn
+            /// `Handoff` may come, also after a crash.
+            fresh_guard: bool,
         }
 
         /// #286: the kind of the first turn that the store facts give at a
@@ -9134,8 +9176,15 @@ mod tests {
                     rate_limited: false,
                     rate_step: false,
                     timer: false,
-                    ready_owed: None,
+                    ready_owed: HashSet::new(),
                     keep_note_step: false,
+                    status_route: None,
+                    driver_route: None,
+                    key_released: false,
+                    route_before: None,
+                    event_route: None,
+                    own_seen: None,
+                    fresh_guard: false,
                     crashes: 0,
                     expect_first,
                     store_row: store_session.clone(),
@@ -9269,9 +9318,23 @@ mod tests {
                 if self.stopped {
                     return;
                 }
+                // M4 (review of PR #341, P2-1): the stored status holds the
+                // route of the last `SessionReady`, so that the new actor
+                // (`MachineSetup.last_route`) knows it. A stored `None` with
+                // `Subscription` in the machine gives no event either.
+                assert!(
+                    self.status_route == self.m.route
+                        || (self.status_route.is_none()
+                            && self.m.route == Some(Route::Subscription)),
+                    "the stored route {:?} differs from the route of the machine at a crash: {:?}",
+                    self.status_route,
+                    self.m
+                );
                 if self.pending == Some(Pending::EndHandoff) && commit {
                     self.store_row = None;
                     self.ended_note = self.pending_note.take();
+                    // #311: a new handoff note is in the store.
+                    self.fresh_guard = false;
                 }
                 self.pending_note = None;
                 // `recover`: the hub has each claimed input again.
@@ -9309,9 +9372,12 @@ mod tests {
                 self.fresh_asked = false;
                 self.rate_limited = false;
                 self.timer = false;
-                self.ready_owed = None;
+                self.ready_owed.clear();
                 self.applying = None;
                 self.resume_target = None;
+                self.driver_route = None;
+                self.key_released = false;
+                self.own_seen = None;
                 self.crashes += 1;
                 let facts = self.start_facts();
                 self.expect_first = expected_first(&facts);
@@ -9323,7 +9389,9 @@ mod tests {
                         settings: self.settings.clone(),
                         capabilities: self.setup.capabilities(),
                         rules: self.store_rules.clone(),
-                        last_route: None,
+                        // M4: a restart of the actor reads the route of the
+                        // stored status, so it gives no `RouteChanged` again.
+                        last_route: self.status_route,
                         ..MachineSetup::default()
                     },
                     counter_after(self.crashes),
@@ -9520,6 +9588,20 @@ mod tests {
                 }
                 let is_turn_started =
                     matches!(input, Input::Driver(DriverEvent::TurnStarted { .. }));
+                // #307: the turn of the CLI that the machine knows of.
+                match &input {
+                    Input::Driver(DriverEvent::TurnStarted { turn_id })
+                        if self.own_turn.as_ref() == Some(turn_id) =>
+                    {
+                        self.own_seen = Some(turn_id.clone());
+                    }
+                    Input::Driver(DriverEvent::TurnCompleted { turn_id, .. })
+                        if self.own_seen.as_ref() == Some(turn_id) =>
+                    {
+                        self.own_seen = None;
+                    }
+                    _ => {}
+                }
                 // #286: a rate-limited turn ends with no counted attempt.
                 self.rate_step = false;
                 match &input {
@@ -9601,7 +9683,11 @@ mod tests {
                 if ends_call && !self.stopped {
                     self.pending = None;
                     match &input {
-                        Input::ProviderFailed(_) => self.driver_live = false,
+                        Input::ProviderFailed(_) => {
+                            self.driver_live = false;
+                            self.driver_route = None;
+                            self.key_released = false;
+                        }
                         Input::Started(Ok(id)) => {
                             self.driver_ready = true;
                             self.started_session = Some(id.clone());
@@ -9612,6 +9698,8 @@ mod tests {
                             self.store_session = None;
                             self.store_row = None;
                             self.ended_note = self.pending_note.take();
+                            // #311: a new handoff note is in the store.
+                            self.fresh_guard = false;
                         }
                         Input::HandoffEnded(Err(_)) => self.pending_note = None,
                         // #286: the process has the values of the Edit.
@@ -9645,6 +9733,32 @@ mod tests {
                     .resume_kind
                     .filter(|kind| *kind != FirstTurnKind::Adopted);
                 self.keep_note_step = unknown && carry == Some(FirstTurnKind::Handoff);
+                // M4 (`docs/design-m4.md`, section 6.3): the route of the
+                // driver, and the release of the API-key route.
+                self.route_before = self.m.route;
+                match &input {
+                    Input::Driver(DriverEvent::SessionReady { route, .. })
+                        if !matches!(self.m.state(), MemberState::Error | MemberState::Stopped)
+                            && self
+                                .m
+                                .launch
+                                .as_ref()
+                                .is_some_and(|launch| launch.ready.is_none()) =>
+                    {
+                        self.driver_route = Some(*route);
+                        if *route == Route::Subscription {
+                            self.key_released = false;
+                        }
+                    }
+                    Input::ReleaseKeyRoute
+                        if !was_stopped
+                            && self.driver_live
+                            && self.driver_route != Some(Route::Subscription) =>
+                    {
+                        self.key_released = true;
+                    }
+                    _ => {}
+                }
                 let effects = step(&mut self.m, input);
                 if was_stopped {
                     for effect in &effects {
@@ -9749,11 +9863,31 @@ mod tests {
                         self.pending
                     );
                 }
+                // M4 (`docs/design-m4.md`, section 6.3): after
+                // `ReleaseKeyRoute`, no turn and no step starts on a driver
+                // that can be on the API key.
                 if matches!(
                     effect,
-                    Effect::Compact(_) | Effect::PromptHandoff(_) | Effect::Apply { .. }
+                    Effect::PromptFirstTurn(..)
+                        | Effect::Prompt(..)
+                        | Effect::Compact(_)
+                        | Effect::PromptHandoff(_)
+                        | Effect::Apply { .. }
+                        | Effect::Steer(..)
                 ) {
-                    self.defer_own_turn();
+                    assert!(
+                        !self.key_released,
+                        "{effect:?} on a driver of the API key after ReleaseKeyRoute: {:?}",
+                        self.m
+                    );
+                    // #307: also a turn of the CLI that began during a step
+                    // keeps the member busy until its end.
+                    assert!(
+                        self.own_seen.is_none(),
+                        "{effect:?} while the turn {:?} of the CLI runs: {:?}",
+                        self.own_seen,
+                        self.m
+                    );
                 }
                 if matches!(effect, Effect::PromptFirstTurn(..) | Effect::Prompt(..)) {
                     assert!(
@@ -9792,6 +9926,10 @@ mod tests {
                         self.turn_event_since_launch = false;
                         self.driver_live = true;
                         self.driver_ready = false;
+                        // M4: the new launch checks its route again.
+                        self.driver_route = None;
+                        self.key_released = false;
+                        self.own_seen = None;
                         self.cli_turn = None;
                         self.waiting = None;
                         self.own_turn = None;
@@ -9813,6 +9951,14 @@ mod tests {
                                     );
                                 }
                                 if *kind == FirstTurnKind::Handoff {
+                                    // #311: a Start fresh never gets an old
+                                    // note, also after a crash, when its
+                                    // session writes succeeded.
+                                    assert!(
+                                        !self.fresh_guard,
+                                        "a handoff first turn after a Start fresh: {:?}",
+                                        self.m
+                                    );
                                     assert!(
                                         self.note_owed(),
                                         "a handoff first turn, and the store has no note for it: {:?}",
@@ -10019,10 +10165,8 @@ mod tests {
                         } else if self.store_row.as_ref() != Some(vendor) {
                             self.store_row = Some(vendor.clone());
                             self.store_origin = *origin;
-                            self.store_ready = self.ready_owed.as_ref() == Some(vendor);
-                            if self.store_ready {
-                                self.ready_owed = None;
-                            }
+                            // #311: one owed mark for each session row.
+                            self.store_ready = self.ready_owed.remove(vendor);
                             self.any_row = true;
                         }
                     }
@@ -10046,6 +10190,9 @@ mod tests {
                     Effect::DropDriver => {
                         self.driver_live = false;
                         self.driver_ready = false;
+                        self.driver_route = None;
+                        self.key_released = false;
+                        self.own_seen = None;
                         self.cli_turn = None;
                         self.waiting = None;
                         self.own_turn = None;
@@ -10063,14 +10210,15 @@ mod tests {
                         }
                         // The actor: the owed mark of the session ends with
                         // its row.
-                        if self.ready_owed.as_ref() == Some(vendor) {
-                            self.ready_owed = None;
-                        }
+                        self.ready_owed.remove(vendor);
                         // The store (`end_open_session`): only the open row
                         // of `vendor` ends, so a late end never ends a newer
                         // row (the second case of #306).
                         if self.session_fail {
                             self.must_fail.push(effect.clone());
+                            // #311: a failed session write is the window of
+                            // a double fault (a crash before its retry).
+                            self.fresh_guard = false;
                         } else if self.store_row.as_ref() == Some(vendor) {
                             self.store_row = None;
                             if !keep_note {
@@ -10084,6 +10232,8 @@ mod tests {
                     Effect::ShutdownDriver => {
                         assert!(last, "ShutdownDriver is not the last effect");
                         self.stopped = true;
+                        self.key_released = false;
+                        self.own_seen = None;
                         self.pending = None;
                         self.driver_live = false;
                         self.cli_turn = None;
@@ -10091,7 +10241,9 @@ mod tests {
                         self.own_turn = None;
                         self.queue.clear();
                     }
-                    Effect::SetStatus(_) | Effect::Log(_) => {}
+                    // M4: the stored status holds the route.
+                    Effect::SetStatus(status) => self.status_route = status.route,
+                    Effect::Log(_) => {}
                     // #286: a hold of the hub or a rate limit.
                     Effect::WakeAt { .. } => self.timer = true,
                     // The inputs of this test hold no stop: the machine
@@ -10116,8 +10268,33 @@ mod tests {
                         ));
                     }
                     Effect::SteerTranscript { .. } => {}
-                    // #311: issue 1.3 clears the note of the store here.
-                    Effect::DropHandoffNote => {}
+                    // #311 (`docs/design-m4.md`, section 13.1): the store
+                    // clears the note that waits for the next start
+                    // (`drop_handoff_note`, the rule of `start_facts`).
+                    Effect::DropHandoffNote => {
+                        // Review of PR #341, P3-1: the actor writes the new
+                        // note inside `EndSessionWithNote`, so a drop while
+                        // that write is pending would clear the new note.
+                        assert!(
+                            self.pending != Some(Pending::EndHandoff),
+                            "DropHandoffNote during the write of a handoff note: {:?}",
+                            self.m
+                        );
+                        assert!(
+                            self.m.start_kind == FirstTurnKind::StartFresh
+                                || self.m.resume_kind == Some(FirstTurnKind::StartFresh),
+                            "DropHandoffNote with no Start fresh: {:?}",
+                            self.m
+                        );
+                        if self.session_fail {
+                            self.must_fail.push(effect.clone());
+                            self.fresh_guard = false;
+                        } else if self.store_row.is_none()
+                            || (self.store_origin == SessionOrigin::Restarted && !self.store_ready)
+                        {
+                            self.ended_note = None;
+                        }
+                    }
                     // Issue #278: requests, answers and Stop turn.
                     Effect::OpenApproval(new) => self.opened.push(new.permission_id.clone()),
                     Effect::AnswerPermission {
@@ -10173,9 +10350,7 @@ mod tests {
                     }
                     Effect::EndSessionWithNote { vendor, note } => {
                         assert_eq!(Some(vendor), self.store_session.as_ref());
-                        if self.ready_owed.as_ref() == Some(vendor) {
-                            self.ready_owed = None;
-                        }
+                        self.ready_owed.remove(vendor);
                         self.pending = Some(Pending::EndHandoff);
                         self.pending_note = Some(note.clone());
                     }
@@ -10186,6 +10361,26 @@ mod tests {
                             ..
                         } => {
                             assert!(std::mem::take(&mut self.fresh_asked), "{effect:?}");
+                            // #311: the writes of this Start fresh came in
+                            // this step, before the event.
+                            self.fresh_guard = !self.session_fail;
+                        }
+                        // M4 (section 6.3): a `SessionReady` on another
+                        // route than the last session, not `None` to
+                        // `Subscription`.
+                        RoomEventKind::RouteChanged { route, .. } => {
+                            assert_ne!(self.route_before, Some(*route), "{effect:?}");
+                            assert_ne!(
+                                self.event_route,
+                                Some(*route),
+                                "a RouteChanged repeats the last one: {:?}",
+                                self.m
+                            );
+                            self.event_route = Some(*route);
+                            assert!(
+                                self.route_before.is_some() || *route != Route::Subscription,
+                                "{effect:?} for a new member on the subscription"
+                            );
                         }
                         // #279: a compaction of the provider can come in
                         // each state.
@@ -10210,7 +10405,7 @@ mod tests {
                         if self.store_row.as_ref() == Some(vendor) {
                             self.store_ready = true;
                         } else {
-                            self.ready_owed = Some(vendor.clone());
+                            self.ready_owed.insert(vendor.clone());
                         }
                     }
                     Effect::MeasureCompaction(_) | Effect::ResetSeen => {}
@@ -10553,23 +10748,24 @@ mod tests {
             /// the CLI. The prompt of a
             /// delivery can be pending: the driver has not taken it yet.
             fn start_own_turn(&mut self) {
+                // #307: also during a step (a compaction, the write of the
+                // handoff note, an apply), for example when a background task
+                // of the agent ends during `/compact`.
                 let prompt_ok = match &self.pending {
-                    None => true,
+                    None | Some(Pending::Compact | Pending::EndHandoff | Pending::Apply) => true,
                     Some(Pending::Prompt(_)) => !self.first_prompt,
-                    Some(
-                        Pending::Launch { .. }
-                        | Pending::Compact
-                        | Pending::EndHandoff
-                        | Pending::Apply,
-                    ) => false,
+                    Some(Pending::Launch { .. }) => false,
                 };
                 // A background task of the agent needs a turn that ran: the
                 // session is durable. #286: as for each first turn, the world
                 // starts no turn of the CLI before the first turn of a
                 // resumed session that is not ready (adopted, handoff, Start
                 // fresh). The machine takes a turn that begins there as its
-                // first turn: issue #307 tracks it. Remove this avoidance
-                // with the fix of #307.
+                // first turn. This is the P3 case of #307: no recording
+                // shows a turn of the CLI right after a resume, and the
+                // decision is a line in `docs/drivers.md`, not a fix
+                // (`docs/design-m4.md`, section 13.2). The P2 case (a turn
+                // of the CLI during a step) is fixed, and the world gives it.
                 let resume_first =
                     self.m.state() == MemberState::Starting && self.m.resume_kind.is_some();
                 if !self.driver_live
@@ -10587,23 +10783,6 @@ mod tests {
                 self.own_turns.insert(turn_id.clone());
                 self.own_turn = Some(turn_id.clone());
                 self.queue.push_back(DriverEvent::TurnStarted { turn_id });
-            }
-
-            /// #286: a step of the machine (a compaction, the handoff turn,
-            /// an apply) starts while the `TurnStarted` of a turn of the CLI
-            /// is still on its way. The world lets that turn start after the
-            /// step: the machine ignores a `TurnStarted` in a step, and a
-            /// later input that the CLI takes into that turn would be lost.
-            /// Issue #307 tracks it. Remove this avoidance with its fix.
-            fn defer_own_turn(&mut self) {
-                let Some(turn_id) = self.own_turn.clone() else {
-                    return;
-                };
-                let queued = |event: &DriverEvent| matches!(event, DriverEvent::TurnStarted { turn_id: id } if *id == turn_id);
-                if self.queue.iter().any(queued) {
-                    self.queue.retain(|event| !queued(event));
-                    self.own_turn = None;
-                }
             }
 
             /// #286: issue #195 as one action, so that it is likely at the
@@ -10742,9 +10921,17 @@ mod tests {
                         } else {
                             session(&self.next("s"))
                         };
+                        // M4 (`docs/design-m4.md`, section 6.3): a launch can
+                        // come on the API key. Bit 7 picks it, so the choices
+                        // of the regressions keep their route.
+                        let route = if choice & 0x80 != 0 {
+                            Route::ApiKey
+                        } else {
+                            ROUTE
+                        };
                         let ready = DriverEvent::SessionReady {
                             session_id: id.clone(),
-                            route: ROUTE,
+                            route,
                         };
                         if event_first {
                             self.give(Input::Driver(ready));
