@@ -4606,7 +4606,7 @@ One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and
 
 **L3: a room with both CLIs, the approval notice, the export.**
 
-9. In Terminal, make a throwaway repository. `mkdir` with no `-p` stops when the folder exists, so that the clean-up in step 25 never deletes a folder that was there before. If it prints "File exists", stop the session, do not use or delete that folder, and tell the orchestrator.
+9. In Terminal, make a throwaway repository. `mkdir` with no `-p` stops when the folder exists, so that the clean-up in step 26 never deletes a folder that was there before. If it prints "File exists", stop the session, do not use or delete that folder, and tell the orchestrator.
 
    ```sh
    mkdir /tmp/aichatrooms-l3 && cd /tmp/aichatrooms-l3 && git init -q && echo l3 > README.md && git add README.md && git commit -qm init && pwd
@@ -4661,7 +4661,7 @@ The results go into this section and into "Agent CLIs from a Finder-launched app
 
 The session supersedes the owner step F0 (the double-click of the spike bundle `SpikeFinder.app`, design-m4 11.2): it starts the real release bundle from Finder, so F0 is not run. The session gives this evidence for #33:
 
-- A double-click in Finder of the release bundle, downloaded in the browser (quarantine): the first start with Gatekeeper and "Open Anyway" (steps 5 and 6). The parent process is launchd (step 6), as for the `env -i open` and launchd starts of the M0 spike.
+- A double-click in Finder of the release bundle, downloaded in the browser (quarantine): the first start with Gatekeeper and "Open Anyway" (step 5). The parent process is launchd (step 6), as for the `env -i open` and launchd starts of the M0 spike.
 - The release data directory (the log line "data directory").
 - The login-shell probe from a Finder start (the log line "the login-shell probe is complete": the shell, the count of variables and the time).
 - For each CLI from a Finder start: `install`, `source` of the path, `credential=subscription`, `route` and `usable` (the log line "a provider is checked", and the Providers group, step 7).
