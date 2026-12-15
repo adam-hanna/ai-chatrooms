@@ -158,6 +158,13 @@ const RUN_LIMIT: Duration = Duration::from_secs(25 * 60);
 /// The longest time of one group.
 const GROUP_LIMIT: Duration = Duration::from_secs(12 * 60);
 
+/// The longest time of the group `l5`. It holds the key login (1 minute),
+/// two session starts, two turns of at most `TURN_LIMIT` each and the owner
+/// step (`L5_LOGIN_WAIT`). `l5` runs alone, so it is below `RUN_LIMIT`. A
+/// time limit does not skip the leak check: the main test scans the files
+/// of the run after the groups.
+const L5_GROUP_LIMIT: Duration = Duration::from_secs(22 * 60);
+
 /// The longest wait for the reply to one request of the test.
 const REPLY_LIMIT: Duration = Duration::from_secs(30);
 
@@ -2579,7 +2586,11 @@ async fn run_group(ctx: &Ctx, group: &'static str) {
             "LIVE group {group}: start ({} turns spent)",
             ctx.meter.total()
         );
-        let limit = left.min(GROUP_LIMIT);
+        let limit = left.min(if group == "l5" {
+            L5_GROUP_LIMIT
+        } else {
+            GROUP_LIMIT
+        });
         let run = AssertUnwindSafe(group_future(ctx, group)).catch_unwind();
         match tokio::time::timeout(limit, run).await {
             Err(_) => Some(format!(
@@ -2626,7 +2637,7 @@ const L5_TURN_CAP: usize = 2;
 
 /// The longest wait for the owner step of L5.4 (`codex login` in the
 /// throwaway `CODEX_HOME`).
-const L5_LOGIN_WAIT: Duration = Duration::from_secs(8 * 60);
+const L5_LOGIN_WAIT: Duration = Duration::from_secs(6 * 60);
 
 /// The time between two checks of the Codex login during the owner step.
 const L5_LOGIN_POLL: Duration = Duration::from_secs(5);
@@ -2885,7 +2896,10 @@ struct L5Turn {
 struct L5 {
     login: Option<tempfile::TempDir>,
     codex_home: PathBuf,
-    _data: tempfile::TempDir,
+    /// The data folder of the run (the database, its WAL files). It is below
+    /// the folder of the run, so that the leak check of the main test reads
+    /// it, also after a time limit.
+    data: PathBuf,
     store: ai_chatrooms::store::Store,
     manager: Arc<ai_chatrooms::process::ProcessManager>,
     service: Arc<ai_chatrooms::cli_env::ProviderService>,
@@ -2943,9 +2957,9 @@ impl L5 {
             ai_chatrooms::process::platform::create_private_dir_all(dir)
                 .map_err(|error| format!("cannot make a login folder: {error}"))?;
         }
-        let data = tempfile::tempdir().map_err(|error| format!("a folder: {error}"))?;
+        let data = ctx.dir("l5-data")?;
         let store =
-            ai_chatrooms::store::Store::open(&data.path().join(ai_chatrooms::store::DATABASE_FILE))
+            ai_chatrooms::store::Store::open(&data.join(ai_chatrooms::store::DATABASE_FILE))
                 .await
                 .map_err(|error| format!("cannot open the store: {error}"))?;
         let manager = ai_chatrooms::process::ProcessManager::without_watchdog(store.process_log());
@@ -3043,7 +3057,7 @@ impl L5 {
         Ok(Self {
             login: Some(login),
             codex_home,
-            _data: data,
+            data,
             store,
             manager,
             service,
@@ -3274,6 +3288,9 @@ struct RawCodex {
     rx: mpsc::UnboundedReceiver<Value>,
     control: ChildControl,
     next: u64,
+    /// The method names of the notifications that the process sent, with a
+    /// count (for example `account/updated`). Names only, never a value.
+    methods: BTreeMap<String, usize>,
 }
 
 impl RawCodex {
@@ -3321,6 +3338,7 @@ impl RawCodex {
             rx,
             control,
             next: 0,
+            methods: BTreeMap::new(),
         };
         let params =
             codex_proto::initialize_params("aichatrooms-live-m4", env!("CARGO_PKG_VERSION"));
@@ -3351,12 +3369,29 @@ impl RawCodex {
                 .await
                 .map_err(|_| format!("no reply to {method} in {REPLY_LIMIT:?}"))?
                 .ok_or("codex app-server ended")?;
+            self.note(&value);
             if value.get("method").is_none() && value["id"] == json!(id) {
                 return match value.get("error") {
                     Some(error) => Err(format!("{method} error: {}", name_value(&error["code"]))),
                     None => Ok(value["result"].clone()),
                 };
             }
+        }
+    }
+
+    /// Counts the method name of a notification.
+    fn note(&mut self, value: &Value) {
+        if value.get("id").is_none()
+            && let Some(method) = value.get("method").and_then(Value::as_str)
+        {
+            *self.methods.entry(method.to_owned()).or_default() += 1;
+        }
+    }
+
+    /// Reads each line that came and counts its notification name.
+    fn drain(&mut self) {
+        while let Ok(value) = self.rx.try_recv() {
+            self.note(&value);
         }
     }
 
@@ -3401,13 +3436,45 @@ async fn group_l5(ctx: &Ctx) -> Result<(), String> {
     let claude_model = model_of(CLAUDE);
     let codex_model = model_of(CODEX);
     let l5 = L5::new(ctx).await?;
+    // The versions of the CLIs, for the L5 record (no rig runs with `l5`).
+    let versions: BTreeMap<String, String> = l5
+        .service
+        .statuses()
+        .into_iter()
+        .filter_map(|status| match status.install {
+            ProviderInstall::Installed { version, .. } => {
+                Some((status.id.to_string(), version_number(&version)))
+            }
+            _ => None,
+        })
+        .collect();
+    ctx.fact("l5", &format!("the CLI versions: {versions:?}"));
+    ctx.shared.versions.lock().unwrap().extend(versions);
     let result = l5_steps(ctx, &l5, keys, &claude_model, &codex_model).await;
     l5.manager.stop_all(Duration::from_secs(3)).await;
     l5.bus.stop().await;
     l5.hub.shutdown().await;
     l5.store.close().await;
+    // The data folder of the run: the database and its WAL files, closed.
+    let data_leaks = files_with_keys(&l5.data, keys);
+    ctx.fact(
+        "l5",
+        &format!(
+            "files of the data folder (database, WAL) with a part of a key: {}",
+            if data_leaks.is_empty() {
+                "none".to_owned()
+            } else {
+                format!("{data_leaks:?}")
+            }
+        ),
+    );
     let login = l5.login.as_ref().map(|login| login.path().to_path_buf());
     drop(l5);
+    if !data_leaks.is_empty() {
+        return Err(format!(
+            "the database of the run holds a part of a key: {data_leaks:?}"
+        ));
+    }
     if let Some(login) = login
         && login.exists()
     {
@@ -3584,6 +3651,7 @@ async fn l5_steps(
             logged_in = true;
             break;
         }
+        raw.drain();
         tokio::time::sleep(L5_LOGIN_POLL).await;
     }
     if !logged_in {
@@ -3593,15 +3661,27 @@ async fn l5_steps(
             L5_LOGIN_WAIT.as_secs() / 60
         ));
     }
+    // Give the process time to send a notification of the change.
+    tokio::time::sleep(SETTLE).await;
+    raw.drain();
     let after = raw.route().await?;
+    raw.drain();
+    let methods = raw.methods.clone();
     raw.stop().await;
     l5.service.refresh().await;
+    let reads_by_itself = before != after;
     ctx.answer(
         "L5.4",
         &format!(
             "account/read of the running app-server: before the login {before}, after the \
-             login {after}; a new process sees the subscription ({}). The factory starts a new \
-             shared process at a route change in either case (design-m4 6.3)",
+             login {after}; the running process reads a changed login by itself: {}; \
+             `account/updated` came: {}; the notifications of the process: {methods:?}; a new \
+             process sees the subscription ({}). The factory starts a new shared process at a \
+             route change in either case (design-m4 6.3). When the running process reads the \
+             change, the open item of design-m4 6.3 applies: the Codex driver must react to \
+             `account/updated`",
+            yes_no(reads_by_itself),
+            yes_no(methods.contains_key("account/updated")),
             l5.statuses_text()
         ),
     );
@@ -4167,6 +4247,11 @@ async fn m4_checks_l1_l2() {
         }
     }
     result(&format!("{TEST_DIR} turns"), &ctx.meter.summary());
+    // L5: each file of the run (the data folder, the work folder, the
+    // records), also after a time limit of the group. The login folder is
+    // not below it: it holds the stored key by design, and the group deletes
+    // it.
+    let run_key_hits = L5_KEYS.get().map(|keys| files_with_keys(temp.path(), keys));
 
     let Ctx { claude, codex, .. } = ctx;
     if let Some((rig, _)) = claude {
@@ -4218,6 +4303,21 @@ async fn m4_checks_l1_l2() {
         leaks.is_empty(),
         "the output folder holds data to remove: {leaks:?}"
     );
+    if let Some(hits) = run_key_hits {
+        result(
+            &format!("{TEST_DIR} keys of l5 in the files of the run"),
+            &if hits.is_empty() {
+                "no file of the run (database, WAL, work folder, records) holds a part of a key"
+                    .to_owned()
+            } else {
+                format!("files with a part of a key: {hits:?}")
+            },
+        );
+        assert!(
+            hits.is_empty(),
+            "the files of the run hold a part of a key: {hits:?}"
+        );
+    }
     if let Some(keys) = L5_KEYS.get() {
         let hits = files_with_keys(live_common::record::out_dir(), keys);
         result(

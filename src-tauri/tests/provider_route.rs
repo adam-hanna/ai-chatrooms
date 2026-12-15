@@ -789,10 +789,44 @@ async fn turning_the_opt_in_off_returns_after_an_idle_key_driver_is_gone() {
             .all(|create| create.route == Route::ApiKey)
     );
     assert_eq!(h.fake.creates(&member).len(), 1);
-    // A write that keeps the opt-in off releases nothing again and works.
+    // A write that keeps the opt-in off releases again (no driver is on the
+    // key now, so it ends at once) and works.
     set_provider_settings_with(&core, settings(&[]))
         .await
         .unwrap();
+    h.shut_down(&core).await;
+}
+
+/// Review of PR #349, P2-1: the command releases each provider that is off
+/// in the new settings, also when the stored value was off before. A retry
+/// after `Timeout(n)`, or a second "off" while the first one waits, thus
+/// returns only after the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_off_waits_for_the_release() {
+    let h = Harness::new();
+    h.fake.set_credential_state(CredentialState::ApiKey);
+    h.fake.set_ready_route(Some(Route::ApiKey));
+    let core = h.start().await;
+    set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+        .await
+        .unwrap();
+    let (_room, member) = h.room(&core).await;
+    assert_eq!(h.fake.creates(&member).last().unwrap().route, Route::ApiKey);
+    // A first "off" wrote the setting, and its release did not end (a
+    // timeout, or it still waits).
+    core.store()
+        .set_provider_settings(&settings(&[(PROVIDER, false)]))
+        .await
+        .unwrap();
+    assert!(!h.fake.calls(&member).contains(&FakeCall::Shutdown));
+    // The second "off" sees "off" before and after, and still releases.
+    set_provider_settings_with(&core, settings(&[(PROVIDER, false)]))
+        .await
+        .unwrap();
+    assert!(
+        h.fake.calls(&member).contains(&FakeCall::Shutdown),
+        "the command returned before the key driver was gone"
+    );
     h.shut_down(&core).await;
 }
 
@@ -879,6 +913,34 @@ async fn the_cli_path_commands_check_the_chosen_file() {
     assert_eq!(error.kind, ErrorKind::NotFound);
     assert!(!opened.load(Ordering::SeqCst));
 
+    // One panel at a time: a second click while a panel is open opens no
+    // second panel (review of PR #349, P3-4).
+    let (open_tx, open_rx) = std::sync::mpsc::channel::<()>();
+    let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+    let first = choose_cli_path_with(&core, ProviderId::from(PROVIDER), move || {
+        open_tx.send(()).unwrap();
+        close_rx.recv().unwrap();
+        None
+    });
+    let second = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&second);
+    let click = async {
+        tokio::task::spawn_blocking(move || open_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let result = choose_cli_path_with(&core, ProviderId::from(PROVIDER), move || {
+            flag.store(true, Ordering::SeqCst);
+            None
+        })
+        .await;
+        close_tx.send(()).unwrap();
+        result
+    };
+    let (first, error) = tokio::join!(first, click);
+    assert_eq!(first.unwrap(), None);
+    assert_eq!(error.unwrap_err().kind, ErrorKind::Invalid);
+    assert!(!second.load(Ordering::SeqCst), "a second panel opened");
+
     // An executable file is written.
     let chosen_cli = cli.clone();
     let chosen = choose_cli_path_with(&core, ProviderId::from(PROVIDER), move || Some(chosen_cli))
@@ -945,4 +1007,199 @@ fn no_command_takes_a_path() {
     // core neither writes that path as a file nor starts it as a program.
     found.retain(|hit| !hit.ends_with("worktrees.rs: path: String"));
     assert_eq!(found, Vec::<String>::new(), "a command takes a path");
+}
+
+// ---------------------------------------------------------------------------
+// The attack tests of the review of PR #349 (P1-1). Each one passed
+// against the PR; they stay as tests of the process level.
+// ---------------------------------------------------------------------------
+
+const ATK_STANDIN: &str = r#"#!/bin/sh
+[ -n "${ANTHROPIC_API_KEY:-}" ] && : > "$HOME/saw-key"
+[ -n "${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${OPENAI_API_KEY:-}${CODEX_API_KEY:-}" ] && : > "$HOME/saw-other"
+[ "$1 $2" = "auth status" ] || exit 2
+if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+  printf '%s\n' '{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}'
+  exit 0
+fi
+case "${FAKE_CLAUDE_CASE:-none}" in
+sub) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"<plan>"}'; exit 0 ;;
+*) printf '%s\n' '{"loggedIn":false,"authMethod":"none"}'; exit 1 ;;
+esac
+"#;
+
+async fn atk_start(case: &str, stored: Option<&str>) -> (TempDir, Arc<ProviderService>, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude-standin");
+    write_script(&claude, ATK_STANDIN);
+    let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+    if let Some(text) = stored {
+        store
+            .set_setting_text("settings.providers", text)
+            .await
+            .unwrap();
+    }
+    let manager = ProcessManager::without_watchdog(store.process_log());
+    let mut env = BTreeMap::from([
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (OsString::from("HOME"), dir.path().as_os_str().to_owned()),
+        (OsString::from("FAKE_CLAUDE_CASE"), OsString::from(case)),
+        (OsString::from("FAKE_CODEX_LOGIN"), OsString::from("none")),
+        (
+            OsString::from("FAKE_CODEX_DIR"),
+            dir.path().as_os_str().to_owned(),
+        ),
+    ]);
+    for (name, value) in [
+        ("ANTHROPIC_API_KEY", FAKE_KEY),
+        ("ANTHROPIC_AUTH_TOKEN", FAKE_TOKEN),
+        ("CLAUDE_CODE_OAUTH_TOKEN", FAKE_TOKEN),
+        ("OPENAI_API_KEY", FAKE_OPENAI_KEY),
+        ("CODEX_API_KEY", FAKE_OPENAI_KEY),
+    ] {
+        env.insert(OsString::from(name), OsString::from(value));
+    }
+    let catalog = test_catalog(&[]);
+    let factories: Vec<Arc<dyn DriverFactory>> = vec![
+        ai_chatrooms::drivers::claude::factory::new_factory(
+            catalog.entry(&ProviderId::from(CLAUDE)).unwrap().clone(),
+        ),
+        new_factory_with(
+            catalog.entry(&ProviderId::from(CODEX)).unwrap().clone(),
+            CodexOptions::default(),
+        ),
+    ];
+    let options = ProviderOptions {
+        probe: Probe::Given(env),
+        cli_paths: BTreeMap::from([
+            (ProviderId::from(CLAUDE), claude),
+            (ProviderId::from(CODEX), fake_codex()),
+        ]),
+        check_cli: false,
+        catalog,
+    };
+    let service = ProviderService::start_with(
+        factories,
+        store.clone(),
+        Arc::new(Sink::default()) as Arc<dyn EventSink>,
+        manager as Arc<dyn ProcessSpawner>,
+        options,
+    )
+    .await;
+    (dir, service, store)
+}
+
+#[tokio::test]
+async fn atk_default_off_no_process_sees_the_key() {
+    for stored in [
+        None,
+        Some("{}"),
+        Some("not json"),
+        Some(r#"{"apiKeyFallback":{"claude":"true"}}"#),
+        Some(r#"{"apiKeyFallback":{"claude":1}}"#),
+        Some(r#"{"apiKeyFallback":{"Claude":true}}"#),
+        Some(r#"{"api_key_fallback":{"claude":true}}"#),
+        Some(r#"{"apiKeyFallback":{"claude":false,"codex":true}}"#),
+        Some(r#"{"apiKeyFallback":true}"#),
+        Some(r#"[true]"#),
+    ] {
+        let (dir, service, _store) = atk_start("none", stored).await;
+        let error = service.ready(&ProviderId::from(CLAUDE)).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::LoginNeeded { .. }),
+            "{stored:?} {error:?}"
+        );
+        service.refresh().await;
+        service.refresh_now().await;
+        let _ = service.ready(&ProviderId::from(CLAUDE)).await;
+        assert!(
+            !dir.path().join("saw-key").exists(),
+            "{stored:?}: a process saw the key"
+        );
+        assert!(!dir.path().join("saw-other").exists(), "{stored:?}");
+        let status = &service.statuses()[0];
+        assert_eq!(status.route, None, "{stored:?}");
+        assert!(!status.api_key_fallback && !status.usable, "{stored:?}");
+    }
+}
+
+#[tokio::test]
+async fn atk_opt_in_on_subscription_wins_and_off_again() {
+    let on = r#"{"apiKeyFallback":{"claude":true}}"#;
+    // The subscription wins: no keyed check runs.
+    let (dir, service, _store) = atk_start("sub", Some(on)).await;
+    let ready = service.ready(&ProviderId::from(CLAUDE)).await.unwrap();
+    assert_eq!(ready.route, Route::Subscription);
+    assert_eq!(route_variables_in(&ready.env), Vec::<&str>::new());
+    service.refresh().await;
+    assert!(!dir.path().join("saw-key").exists());
+    assert!(!dir.path().join("saw-other").exists());
+
+    // No login: the key route; only the key variable.
+    let (dir, service, store) = atk_start("none", Some(on)).await;
+    let ready = service.ready(&ProviderId::from(CLAUDE)).await.unwrap();
+    assert_eq!(ready.route, Route::ApiKey);
+    assert!(dir.path().join("saw-key").exists());
+    assert!(!dir.path().join("saw-other").exists());
+    // The database holds no key.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(FAKE_KEY), "{} holds the key", path.display());
+            assert!(
+                !text.contains(&FAKE_KEY[4..20]),
+                "{} holds a part",
+                path.display()
+            );
+        }
+    }
+    // Off again: no process sees the key from now on.
+    std::fs::remove_file(dir.path().join("saw-key")).unwrap();
+    store
+        .set_provider_settings(&settings(&[(CLAUDE, false)]))
+        .await
+        .unwrap();
+    let error = service.ready(&ProviderId::from(CLAUDE)).await.unwrap_err();
+    assert!(
+        matches!(error, ProviderError::LoginNeeded { .. }),
+        "{error:?}"
+    );
+    service.refresh().await;
+    assert!(!dir.path().join("saw-key").exists());
+}
+
+/// The app stops between the write of the setting and the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn atk_a_stop_between_the_write_and_the_release() {
+    let h = Harness::new();
+    h.fake.set_credential_state(CredentialState::ApiKey);
+    h.fake.set_ready_route(Some(Route::ApiKey));
+    let core = h.start().await;
+    set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+        .await
+        .unwrap();
+    let (room, member) = h.room(&core).await;
+    assert_eq!(h.fake.creates(&member).last().unwrap().route, Route::ApiKey);
+    let creates = h.fake.creates(&member).len();
+    let before = prompts(&h.fake, &member);
+    // Only the write.
+    core.store()
+        .set_provider_settings(&settings(&[(PROVIDER, false)]))
+        .await
+        .unwrap();
+    h.shut_down(&core).await;
+    drop(core);
+    let core = h.start().await;
+    assert_eq!(core.providers().statuses()[0].route, None);
+    post(&core, &room, "a task after the restart").await;
+    wait_state(&h.sink, &core, &room, MemberState::Error).await;
+    assert_eq!(
+        h.fake.creates(&member).len(),
+        creates,
+        "a driver started after the restart"
+    );
+    assert_eq!(prompts(&h.fake, &member), before);
+    h.shut_down(&core).await;
 }

@@ -3314,6 +3314,8 @@ The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable
 
 ##### Credential states (owner requirement)
 
+M4 changes this rule (design-m4 6.3, decision 1): the rows "No subscription login, API key present" apply only when the user turned on "Use my API key" for that provider (off by default), Claude Code uses only `ANTHROPIC_API_KEY`, and the app refuses an API key helper, a token, a cloud provider and a key of a Claude settings file. Design-m4 6.3 gives the exact route procedure.
+
 Claude Code:
 
 | State | How the driver detects it | What the app tells the user |
@@ -3338,7 +3340,7 @@ For a login that expires while a room runs: the driver maps the login errors abo
 
 ##### Variables to remove
 
-The app removes these variables from each agent process. The one exception is the state "No subscription login, API key present" in "Credential states": the app then keeps the variables of that provider.
+The app removes these variables from each agent process. The one exception is the state "No subscription login, API key present" in "Credential states": the app then keeps the variables of that provider. From M4, the exception applies only with "Use my API key" on for that provider, and the app keeps only the `key_variables` of the catalog (for Claude Code `ANTHROPIC_API_KEY`, for Codex none); design-m4 6.3 gives the rule.
 
 | Variable | Provider | Status | Reason |
 | --- | --- | --- | --- |
@@ -4418,7 +4420,7 @@ The group `l5` of `src-tauri/tests/live_m4_checks.rs`:
 | L5.1, Claude Code on `ANTHROPIC_API_KEY` | The route procedure of the app gives `ApiKey` with the keyed environment of Claude (only `ANTHROPIC_API_KEY` of the route variables). One turn through `ClaudeDriver` with its start check and its check of each turn. Signal 1 (the `account` of `initialize`: `apiProvider`, `apiKeySource`, `tokenSource`, and whether `subscriptionType` is there), signal 2 (`apiKeySource` and `served_by_anthropic` of `system/init`), the form of `rate_limit_event` (keys and types, and `status`), and the `result` (`subtype`, `is_error`, `terminal_reason`, `total_cost_usd`, `provider` and `costBasis` of `modelUsage`). |
 | L5.2, Codex on a stored key | `codex login --with-api-key` in the throwaway `CODEX_HOME`, then the route `ApiKey` with the stripped environment. One turn through `CodexDriver`. The route of `account/read`, `modelProvider` of the thread, the form of `account/rateLimits/updated`, and `turn/completed` (or an `error` with its `codexErrorInfo`). |
 | L5.3, the opt-in off | After the setting goes off, `ProviderService::ready` of each provider fails with the login error that names the setting. No agent process starts and no turn runs. |
-| L5.4, a new Codex login in a running `codex app-server` | A raw `codex app-server` starts on the stored key. The owner runs `codex login` (ChatGPT) in the same throwaway `CODEX_HOME`. The test asks `account/read` in the running process before and after. No turn. The factory starts a new shared process at each route change, whatever the answer (design-m4 6.3); the answer tells whether that restart is necessary. |
+| L5.4, a new Codex login in a running `codex app-server` | A raw `codex app-server` starts on the stored key. The owner runs `codex login` (ChatGPT) in the same throwaway `CODEX_HOME`. The test asks `account/read` in the running process before and after, and counts the method names of the notifications of the process (for example `account/updated`). No turn. The factory starts a new shared process at each route change, whatever the answer (design-m4 6.3). The answer decides the open item of design-m4 6.3: see "The observation that decides L5.4" below. |
 
 Safety rules of `l5`, in addition to the rules of the run below:
 
@@ -4426,7 +4428,9 @@ Safety rules of `l5`, in addition to the rules of the run below:
 - The keys come only from `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` of the one run. The test reads them before any process starts. It never prints, logs or writes a key; an error names only the variable. The OpenAI key goes only on stdin of `codex login --with-api-key`. No agent process gets the OpenAI key (a Codex route variable), and only the Claude drivers get the Anthropic key.
 - The logins of the owner are hidden: `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are new empty folders below the temporary folder of the system. The group stops before any turn when a subscription login shows. The test never reads or changes `~/.claude`, `~/.claude.json`, `~/.codex` or the Keychain.
 - A hard stop at 2 real turns (the plan of `l5`), one for each CLI, through the turn meter of the run. A CLI that starts a second turn stops the group.
-- At the end the test stops each process, deletes the throwaway login folders (also when the group fails), and checks that no file of the run, of its log or of the output folder holds the key or a part of 16 characters of it.
+- At the end the test stops each process, closes the store, and deletes the throwaway login folders (also when the group fails). It checks that no file of the data folder (the database and its WAL files) holds the key or a part of 16 characters of it. After the groups, also after a time limit of the group, the main test does the same check on each file of the run (the data folder, the work folder, the records) and of the output folder (the results and the log). The login folder is not checked: it holds the stored Codex key by design.
+- `git init` and `hostname` of the live helpers run with both key variables removed.
+- The time limit of the group `l5` is 22 minutes: the key login (1 minute), two session starts, two turns of at most 4 minutes and the owner step (at most 6 minutes).
 
 The steps of the owner:
 
@@ -4445,6 +4449,13 @@ The steps of the owner:
      pnpm --dir <worktree> test:rust --test live_m4_checks -- --nocapture --test-threads=1
    ```
 
-3. When the test prints `LIVE OWNER STEP (L5.4)`, run the printed command `CODEX_HOME='<folder>' codex login` in a second terminal, and log in with ChatGPT. The test waits up to 8 minutes and spends no turn in this step.
+3. When the test prints `LIVE OWNER STEP (L5.4)`, run the printed command `CODEX_HOME='<folder>' codex login` in a second terminal, and log in with ChatGPT. The test waits up to 6 minutes and spends no turn in this step. Do not open the second terminal from the terminal of step 1: the second terminal must not have the keys.
 4. After the run, close the terminal of step 1 (or `unset ANTHROPIC_API_KEY OPENAI_API_KEY`). The test already deleted the throwaway login folders.
 5. Send `results.md` of the output folder. The orchestrator scrubs it (design-m4 11.2) before it goes into this file.
+
+The observation that decides L5.4. Read the line `RESULT L5.4` in `results.md`:
+
+- "the running process reads a changed login by itself: no" (`account/read` gives the same route before and after the login): a running `codex app-server` keeps the login of its start. The restart of the shared process at a route change is necessary, and the open item of design-m4 6.3 is closed with no change.
+- "the running process reads a changed login by itself: yes" (the route before is `Some(ApiKey)` and after is `Some(Subscription)`): a running `codex app-server` reads a changed login with no restart. Then the open item of design-m4 6.3 applies. A `codex login --with-api-key` while members run on the subscription with the opt-in off would bill the key with no check until the next start. The Codex driver must then react to the account change (`account/updated`, if "`account/updated` came: yes") with a route check or a stop. A later issue builds it before M4 closes.
+
+L5.4 tests the change from a key to ChatGPT. The case of the open item is the opposite change (ChatGPT to a key). The test assumes that the CLI reads both changes in the same way.

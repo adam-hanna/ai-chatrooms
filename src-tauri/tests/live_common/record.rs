@@ -407,7 +407,10 @@ impl Scrubber {
                 }
             }
             let mut host = Vec::new();
+            // No API key of a live run reaches a helper process.
             if let Ok(output) = std::process::Command::new("hostname")
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove("OPENAI_API_KEY")
                 .stdin(std::process::Stdio::null())
                 .output()
             {

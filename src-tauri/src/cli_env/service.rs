@@ -92,6 +92,9 @@ pub struct ProviderService {
     refresh_lock: tokio::sync::Mutex<()>,
     /// The count of refreshes that ended.
     refreshes: AtomicU64,
+    /// Held while the file panel of "Choose CLI…" is open: one panel at a
+    /// time (the review of PR #349, P3-4).
+    panel: tokio::sync::Mutex<()>,
     store: Store,
     events: Arc<dyn EventSink>,
     /// The spawner of the core: each CLI run is a recorded child.
@@ -191,6 +194,7 @@ impl ProviderService {
             keyed,
             refresh_lock: tokio::sync::Mutex::new(()),
             refreshes: AtomicU64::new(0),
+            panel: tokio::sync::Mutex::new(()),
             store,
             events,
             spawner,
@@ -228,12 +232,20 @@ impl ProviderService {
         let seen = self.refreshes.load(Ordering::SeqCst);
         let _one = self.refresh_lock.lock().await;
         if join && self.refreshes.load(Ordering::SeqCst) != seen {
-            // A refresh ended while this call waited: it ran after the click.
+            // A refresh ended while this call waited. It started before
+            // this call (`docs/design-m4.md`, section 6.2): a click directly
+            // after a new login can thus get the result of the old login.
             return self.statuses();
         }
         let statuses = self.run_refresh().await;
         self.refreshes.fetch_add(1, Ordering::SeqCst);
         statuses
+    }
+
+    /// The right to open the file panel of "Choose CLI…". `None` while a
+    /// panel is open: a second click opens no second panel.
+    pub fn panel(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.panel.try_lock().ok()
     }
 
     /// The test hook of the join: the count of refreshes that ended.
@@ -1916,7 +1928,14 @@ mod tests {
         stripped: Mutex<CredentialState>,
         keyed: CredentialState,
         seen: Mutex<Vec<bool>>,
+        /// For each check: true when the environment had a test key
+        /// variable of any provider (`KEY_A` or `KEY_B`).
+        any_key: Mutex<Vec<bool>>,
         gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// When set, the keyed check turns the opt-in of this provider off
+        /// in this store before it returns: the user clicks "off" while the
+        /// check runs.
+        turn_off: Option<Store>,
     }
 
     #[async_trait]
@@ -1935,7 +1954,14 @@ mod tests {
                 .iter()
                 .any(|name| env.get(name).is_some());
             self.seen.lock().unwrap().push(has_key);
+            self.any_key
+                .lock()
+                .unwrap()
+                .push(env.get(KEY_A).is_some() || env.get(KEY_B).is_some());
             if has_key {
+                if let Some(store) = &self.turn_off {
+                    opt_in(store, &[(self.descriptor.id.as_str(), false)]).await;
+                }
                 self.keyed
             } else {
                 *self.stripped.lock().unwrap()
@@ -1970,7 +1996,9 @@ mod tests {
             stripped: Mutex::new(stripped),
             keyed,
             seen: Mutex::new(Vec::new()),
+            any_key: Mutex::new(Vec::new()),
             gate: None,
+            turn_off: None,
         })
     }
 
@@ -2202,6 +2230,133 @@ mod tests {
         );
     }
 
+    /// Step 5 gives the keyed check of a provider only the key of that
+    /// provider (review of PR #349, P1-1): a provider with no key in the
+    /// probe result never gets the keyed environment of another provider.
+    #[tokio::test]
+    async fn a_key_never_reaches_the_check_of_another_provider() {
+        let fixture = Fixture::new().await;
+        // "a" sorts first: a lookup that takes any keyed environment gives
+        // the one of "a" to "b".
+        let a = route_factory(
+            "a",
+            &[KEY_A],
+            CredentialState::LoginNeeded,
+            CredentialState::ApiKey,
+        );
+        let b = route_factory(
+            "b",
+            &[KEY_B],
+            CredentialState::LoginNeeded,
+            CredentialState::ApiKey,
+        );
+        let ids = [ProviderId::from("a"), ProviderId::from("b")];
+        let env = BTreeMap::from([(OsString::from(KEY_A), OsString::from(FAKE_KEY))]);
+        let factories: Vec<Arc<dyn DriverFactory>> = vec![a.clone(), b.clone()];
+        let service = fixture
+            .start(factories, ProviderOptions::for_fake_providers(env, &ids))
+            .await;
+        opt_in(&fixture.store, &[("a", true), ("b", true)]).await;
+        service.refresh().await;
+        let error = service.ready(&ids[1]).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ProviderError::NoSubscription {
+                    credential: CredentialState::NoCredential,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(service.ready(&ids[0]).await.unwrap().route, Route::ApiKey);
+        let b_seen = b.any_key.lock().unwrap().clone();
+        assert!(!b_seen.is_empty());
+        assert!(b_seen.iter().all(|key| !key), "b saw a key: {b_seen:?}");
+        assert!(a.any_key.lock().unwrap().iter().any(|key| *key));
+    }
+
+    /// A store that cannot read the settings reads as "each opt-in off"
+    /// (review of PR #349, P1-1): `ready` refuses the key route and runs no
+    /// keyed check.
+    #[tokio::test]
+    async fn a_store_read_error_reads_as_off() {
+        let fixture = Fixture::new().await;
+        let factory = route_factory(
+            "p",
+            &[KEY_A],
+            CredentialState::LoginNeeded,
+            CredentialState::ApiKey,
+        );
+        let id = ProviderId::from("p");
+        let env = BTreeMap::from([(OsString::from(KEY_A), OsString::from(FAKE_KEY))]);
+        let service = fixture
+            .start(
+                vec![factory.clone()],
+                ProviderOptions::for_fake_providers(env, std::slice::from_ref(&id)),
+            )
+            .await;
+        opt_in(&fixture.store, &[("p", true)]).await;
+        // The opt-in is on: the key route.
+        assert_eq!(service.ready(&id).await.unwrap().route, Route::ApiKey);
+        let keyed_checks =
+            |factory: &RouteFactory| factory.seen.lock().unwrap().iter().filter(|k| **k).count();
+        let before = keyed_checks(&factory);
+        // Each read of the store now fails.
+        fixture.store.close().await;
+        assert!(fixture.store.provider_settings().await.is_err());
+        let error = service.ready(&id).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::LoginNeeded { .. }),
+            "{error:?}"
+        );
+        assert_eq!(keyed_checks(&factory), before, "a keyed check ran");
+        let status = service.statuses().remove(0);
+        assert_eq!(status.route, None);
+        assert!(!status.api_key_fallback);
+        assert!(!status.usable);
+    }
+
+    /// `ready` reads the opt-in again after the checks (review of PR #349,
+    /// P1-1): when the user turns it off while the keyed check runs, the
+    /// key route is refused.
+    #[tokio::test]
+    async fn ready_reads_the_opt_in_again_after_the_checks() {
+        let fixture = Fixture::new().await;
+        let mut descriptor = descriptor("p", &[], &[]);
+        descriptor.route_variables = &[KEY_A];
+        descriptor.key_variables = &[KEY_A];
+        let factory = Arc::new(RouteFactory {
+            descriptor,
+            stripped: Mutex::new(CredentialState::LoginNeeded),
+            keyed: CredentialState::ApiKey,
+            seen: Mutex::new(Vec::new()),
+            any_key: Mutex::new(Vec::new()),
+            gate: None,
+            turn_off: Some(fixture.store.clone()),
+        });
+        let id = ProviderId::from("p");
+        let env = BTreeMap::from([(OsString::from(KEY_A), OsString::from(FAKE_KEY))]);
+        let service = fixture
+            .start(
+                vec![factory.clone()],
+                ProviderOptions::for_fake_providers(env, std::slice::from_ref(&id)),
+            )
+            .await;
+        opt_in(&fixture.store, &[("p", true)]).await;
+        let error = service.ready(&id).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::LoginNeeded { .. }),
+            "{error:?}"
+        );
+        // The keyed check ran: the opt-in was on at the first read.
+        assert!(factory.seen.lock().unwrap().iter().any(|k| *k));
+        let status = service.statuses().remove(0);
+        assert_eq!(status.route, None);
+        assert!(!status.api_key_fallback);
+        assert!(!status.usable);
+    }
+
     /// "Check again" (`docs/design-m4.md`, section 6.2): a refresh while a
     /// refresh runs joins it and runs no second check. `refresh_now` never
     /// joins.
@@ -2217,7 +2372,9 @@ mod tests {
             stripped: Mutex::new(CredentialState::Subscription),
             keyed: CredentialState::ApiKey,
             seen: Mutex::new(Vec::new()),
+            any_key: Mutex::new(Vec::new()),
             gate: Some(Arc::clone(&gate)),
+            turn_off: None,
         });
         let service = fixture
             .start(

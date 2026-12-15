@@ -173,7 +173,7 @@ fn pick_file<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 /// # Errors
 ///
 /// Returns a [`CommandError`]: `not_found` for an unknown provider, `invalid`
-/// for a file that is not executable.
+/// for a file that is not executable or while a panel is open.
 pub async fn choose_cli_path_with<F>(
     core: &Core,
     provider: ProviderId,
@@ -190,6 +190,14 @@ where
             CliPathError::UnknownProvider(provider),
         ));
     }
+    // One panel at a time. The override variable of a provider still wins
+    // over the chosen file: the status then shows `source: override`.
+    let Some(_panel) = core.providers().panel() else {
+        return Err(CommandError::new(
+            ErrorKind::Invalid,
+            "A file panel is already open.",
+        ));
+    };
     let chosen = tokio::task::spawn_blocking(panel).await.map_err(|error| {
         tracing::warn!(command = COMMAND, %error, "the file panel failed");
         CommandError::new(ErrorKind::Internal, "the file panel failed")
@@ -276,8 +284,8 @@ pub async fn get_provider_settings_with(core: &Core) -> Result<ProviderSettings,
         .map_err(|error| store_error(COMMAND, error))
 }
 
-/// M4: writes the provider settings. When an opt-in goes off, it calls
-/// `SupervisorHandle::release_key_route` and returns after it (section
+/// M4: writes the provider settings. For each provider that is off, it
+/// calls `SupervisorHandle::release_key_route` and returns after it (section
 /// 6.3). Returns the statuses after a refresh.
 ///
 /// # Errors
@@ -297,11 +305,15 @@ pub async fn set_provider_settings(
 /// 1. Write the setting. From now on each `ProviderService::ready` reads the
 ///    new value, so an actor that starts or launches again after this step
 ///    never gets the key.
-/// 2. For each provider whose opt-in went off, call `release_key_route` and
-///    wait for it. When it returns, no turn, compaction, handoff turn or
-///    apply step starts on the key. A turn that started before it ends as
-///    normal (it was already paid), and its member drops the driver at its
-///    end.
+/// 2. For each provider that is off in the new settings, call
+///    `release_key_route` and wait for it (the review of PR #349, P2-1: also
+///    when the stored value was off before, so that a retry after a
+///    timeout, or a second "off" while the first one waits, returns only
+///    after a release). The calls run at the same time. When they return,
+///    no turn, compaction, handoff turn or apply step starts on the key. A
+///    turn that started before it ends as normal (it was already paid), and
+///    its member drops the driver at its end. A release does nothing to a
+///    member with no driver or with a driver on the subscription.
 /// 3. Refresh the statuses and return them.
 ///
 /// A release that does not end in `Limits::start` gives the error "The
@@ -317,37 +329,41 @@ pub async fn set_provider_settings_with(
 ) -> Result<Vec<ProviderStatus>, CommandError> {
     const COMMAND: &str = "set_provider_settings";
     tracing::debug!(command = COMMAND, "command");
-    // A failed read counts as "each opt-in was on": each provider that is
-    // off now gets the release.
-    let before = core.store().provider_settings().await.ok();
     core.store()
         .set_provider_settings(&settings)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
-    let is_on = |settings: &ProviderSettings, provider: &ProviderId| {
-        settings
-            .api_key_fallback
-            .get(provider)
-            .copied()
-            .unwrap_or(false)
-    };
-    let turned_off: Vec<ProviderId> = core
+    let off: Vec<ProviderId> = core
         .providers()
         .statuses()
         .into_iter()
         .map(|status| status.id)
-        .filter(|provider| !is_on(&settings, provider))
-        .filter(|provider| before.as_ref().is_none_or(|before| is_on(before, provider)))
+        .filter(|provider| {
+            !settings
+                .api_key_fallback
+                .get(provider)
+                .copied()
+                .unwrap_or(false)
+        })
         .collect();
-    let mut late = 0;
-    for provider in turned_off {
-        tracing::info!(
+    let releases = off.into_iter().map(|provider| async move {
+        tracing::debug!(
             provider = %provider,
             "the API-key opt-in of a provider is off; its key route is released"
         );
-        match core.supervisors().release_key_route(provider).await {
+        core.supervisors().release_key_route(provider).await
+    });
+    // Each release goes to each actor, so one stuck actor is late in each
+    // of them: the largest count is the lower bound (P3-2).
+    let mut late = 0;
+    let mut late_releases = 0;
+    for result in futures::future::join_all(releases).await {
+        match result {
             Ok(()) => {}
-            Err(SupervisorError::Timeout(count)) => late += count,
+            Err(SupervisorError::Timeout(count)) => {
+                late = late.max(count);
+                late_releases += 1;
+            }
             Err(error) => return Err(supervisor_error(COMMAND, error)),
         }
     }
@@ -360,15 +376,22 @@ pub async fn set_provider_settings_with(
         );
         return Err(CommandError::new(
             ErrorKind::Unavailable,
-            release_timeout_text(late),
+            release_timeout_text(late, late_releases > 1),
         ));
     }
     Ok(statuses)
 }
 
-/// The text of a release that did not end in time (section 6.3).
-fn release_timeout_text(count: usize) -> String {
+/// The text of a release that did not end in time (section 6.3). With more
+/// than one late release, `count` is the largest count: the same agent can
+/// be late in each release, so the text says "at least".
+fn release_timeout_text(count: usize, at_least: bool) -> String {
     let agents = if count == 1 { "agent" } else { "agents" };
+    let count = if at_least {
+        format!("At least {count}")
+    } else {
+        count.to_string()
+    };
     format!(
         "The setting is off. {count} {agents} did not confirm in time; each one drops its key \
          process when it reads the command."
@@ -382,10 +405,11 @@ mod tests {
     #[test]
     fn the_release_timeout_has_its_own_text() {
         assert_eq!(
-            release_timeout_text(2),
+            release_timeout_text(2, false),
             "The setting is off. 2 agents did not confirm in time; each one drops its key \
              process when it reads the command."
         );
-        assert!(release_timeout_text(1).contains(" 1 agent did not"));
+        assert!(release_timeout_text(1, false).contains(" 1 agent did not"));
+        assert!(release_timeout_text(1, true).contains("off. At least 1 agent did not"));
     }
 }
