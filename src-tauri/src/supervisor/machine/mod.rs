@@ -8369,6 +8369,10 @@ mod tests {
             wakes: usize,
             /// `Retry { count_attempt: true }` finishes.
             counted_attempts: usize,
+            /// M4: the `Urgent` inputs of the run.
+            urgents: usize,
+            /// M4: the `Timer` inputs of a held steer (rows 21 and 22).
+            steer_timers: usize,
             /// The state at the end of the run.
             final_state: Option<MemberState>,
             ended: bool,
@@ -8401,7 +8405,15 @@ mod tests {
         /// Runs the machine with a driver that does what `choices` says, in a
         /// cycle, and no input of the user.
         fn run_choices(setup: Setup, choices: &[u8]) -> Outcome {
-            let mut m = Machine::new(setup.with_session.then(|| session("s0")), counter());
+            let mut machine_setup =
+                MachineSetup::with_session(setup.with_session.then(|| session("s0")));
+            if setup.m4_inputs > 0 {
+                // M4 (issue 3.1): the driver can steer; it can interrupt in
+                // half of the runs (rows 21 and 22).
+                machine_setup.capabilities.steer = true;
+                machine_setup.capabilities.interrupt = choices[0].is_multiple_of(2);
+            }
+            let mut m = Machine::with_setup(machine_setup, counter());
             let mut hub = Hub {
                 pending: (1..=setup.deliveries).map(|seq| (seq, 0)).collect(),
                 in_turn: HashMap::new(),
@@ -8413,6 +8425,12 @@ mod tests {
             let mut claim: Option<InputId> = None;
             let mut cli_turn: Option<(InputId, TurnId)> = None;
             let mut wake_armed = false;
+            // M4 (issue 3.1): the steered inputs that the running turn took,
+            // the steered inputs that the CLI holds as its next turn, and
+            // the timer of a held steer.
+            let mut steered: Vec<InputId> = Vec::new();
+            let mut held: Vec<InputId> = Vec::new();
+            let mut steer_wake = false;
             let mut inputs: Vec<Input> = vec![Input::Begin];
             let mut counter = 0;
             let mut next = 0;
@@ -8421,6 +8439,13 @@ mod tests {
             for _ in 0..20_000 {
                 if let Some(input) = inputs.pop() {
                     given += 1;
+                    if matches!(input, Input::Urgent) {
+                        // M4: an urgent message adds one pending delivery.
+                        outcome.urgents += 1;
+                        let seq = setup.deliveries + i64::try_from(outcome.urgents).unwrap_or(0);
+                        hub.pending.insert(seq, 0);
+                    }
+                    let side_choice = choices[(given + next) % choices.len()];
                     for effect in step(&mut m, input) {
                         match effect {
                             Effect::Start | Effect::Resume(_) => {
@@ -8429,6 +8454,8 @@ mod tests {
                                     resume: matches!(effect, Effect::Resume(_)),
                                 });
                                 cli_turn = None;
+                                steered.clear();
+                                held.clear();
                             }
                             Effect::PromptFirstTurn(id, _) | Effect::Prompt(id, ..) => {
                                 outcome.launches += 1;
@@ -8453,26 +8480,100 @@ mod tests {
                                 }
                                 hub.finish(&finished, result);
                             }
-                            Effect::DropDriver => cli_turn = None,
+                            Effect::DropDriver => {
+                                cli_turn = None;
+                                steered.clear();
+                                held.clear();
+                            }
                             Effect::StopDriver => {
                                 call = None;
                                 cli_turn = None;
                                 wake_armed = false;
+                                steered.clear();
+                                held.clear();
                             }
                             Effect::WakeAt { at, after } => {
                                 assert!(at.is_some() || after >= RATE_LIMIT_BACKOFF_FIRST);
-                                wake_armed = true;
+                                if m.steer.steer_held() {
+                                    steer_wake = true;
+                                } else {
+                                    wake_armed = true;
+                                }
                             }
-                            // M4: the hub has no urgent delivery in this run,
-                            // and the driver refuses each steer.
+                            // M4 (issue 3.1): the hub gives each pending
+                            // delivery to two urgent claims of three.
                             Effect::ClaimUrgent(id) => {
-                                inputs.insert(0, Input::UrgentClaimed(id, None));
+                                let batch = if side_choice.is_multiple_of(3) {
+                                    None
+                                } else {
+                                    hub.take(&id)
+                                };
+                                inputs.insert(0, Input::UrgentClaimed(id, batch));
                             }
-                            Effect::Steer(id, _) => {
-                                inputs.insert(
+                            // The driver takes, holds or cancels the steer,
+                            // or refuses it, or its process goes.
+                            Effect::Steer(id, _) => match side_choice % 7 {
+                                _ if cli_turn.is_none() => inputs.insert(
                                     0,
                                     Input::Steered(id, Err(DriverError::NotSteerable("no turn"))),
-                                );
+                                ),
+                                0 | 1 => {
+                                    steered.push(id.clone());
+                                    inputs.insert(0, Input::Steered(id, Ok(())));
+                                }
+                                2 => {
+                                    held.push(id.clone());
+                                    inputs.insert(0, Input::Steered(id, Ok(())));
+                                }
+                                3 => {
+                                    inputs.insert(0, Input::Steered(id.clone(), Ok(())));
+                                    inputs.insert(
+                                        0,
+                                        Input::Driver(DriverEvent::InputsCancelled {
+                                            inputs: vec![id],
+                                        }),
+                                    );
+                                }
+                                4 => inputs.insert(
+                                    0,
+                                    Input::Steered(id, Err(DriverError::NotSteerable("refused"))),
+                                ),
+                                5 => {
+                                    inputs.insert(
+                                        0,
+                                        Input::Steered(id, Err(DriverError::Exited { code: None })),
+                                    );
+                                    cli_turn = None;
+                                    steered.clear();
+                                    held.clear();
+                                }
+                                _ => {
+                                    // The line can be written; the driver
+                                    // stops the process.
+                                    inputs.insert(
+                                        0,
+                                        Input::Steered(
+                                            id,
+                                            Err(DriverError::Timeout(Duration::from_secs(2))),
+                                        ),
+                                    );
+                                    inputs.insert(0, exited());
+                                    cli_turn = None;
+                                    steered.clear();
+                                    held.clear();
+                                }
+                            },
+                            // The interrupt cancels each held input that did
+                            // not start, in half of the cases (rows 18, 21).
+                            Effect::Interrupt => {
+                                if !held.is_empty() && side_choice.is_multiple_of(2) {
+                                    inputs.insert(
+                                        0,
+                                        Input::Driver(DriverEvent::InputsCancelled {
+                                            inputs: std::mem::take(&mut held),
+                                        }),
+                                    );
+                                }
                             }
                             _ => {}
                         }
@@ -8587,34 +8688,50 @@ mod tests {
                         Answer::Held(hold) => Input::ClaimHeld(id, hold),
                     });
                 } else if let Some((input, turn_id)) = cli_turn.take() {
+                    // M4: the turn lists the inputs that it took.
+                    let mut listed = vec![input];
+                    listed.append(&mut steered);
                     match choice % 5 {
-                        0 => inputs.push(exited()),
-                        1 => inputs.push(completed(
-                            turn_id.as_str(),
-                            StopReason::Failed,
-                            vec![input],
-                        )),
+                        0 => {
+                            held.clear();
+                            inputs.push(exited());
+                        }
+                        1 => inputs.push(completed(turn_id.as_str(), StopReason::Failed, listed)),
                         2 => inputs.push(completed(
                             turn_id.as_str(),
                             StopReason::Interrupted,
-                            vec![input],
+                            listed,
                         )),
-                        3 => inputs.push(completed(
-                            turn_id.as_str(),
-                            StopReason::Completed,
-                            vec![input],
-                        )),
+                        3 => inputs.push(completed(turn_id.as_str(), StopReason::Completed, listed)),
                         _ => {
                             // A rate limit: the error, then the failed end.
                             // The reset time can be in the past.
-                            inputs.push(completed(
-                                turn_id.as_str(),
-                                StopReason::Failed,
-                                vec![input],
-                            ));
+                            inputs.push(completed(turn_id.as_str(), StopReason::Failed, listed));
                             inputs.push(rate_limited(choice.is_multiple_of(2).then_some(1)));
                         }
                     }
+                } else if m.steer.steer_held()
+                    && steer_wake
+                    && (held.is_empty()
+                        || choice.is_multiple_of(3)
+                        || (outcome.steer_timers % 2 == 1 && choice % 3 == 1))
+                {
+                    // M4: the time limit of the held steer (rows 21, 22).
+                    // After an interrupt, the CLI starts the held turn
+                    // (row 16) in one case of three.
+                    steer_wake = false;
+                    outcome.steer_timers += 1;
+                    inputs.push(Input::Timer);
+                } else if !held.is_empty() {
+                    // M4: the CLI runs the held inputs as its next turn
+                    // (row 16).
+                    let turn_id = turn(&format!("t{counter}"));
+                    let mut waiting = std::mem::take(&mut held);
+                    let first = waiting.remove(0);
+                    steered = waiting;
+                    cli_turn = Some((first, turn_id.clone()));
+                    steer_wake = false;
+                    inputs.push(Input::Driver(DriverEvent::TurnStarted { turn_id }));
                 } else if m.state() == MemberState::Held && wake_armed {
                     // The time of the hold came.
                     wake_armed = false;
@@ -8652,7 +8769,7 @@ mod tests {
             let per_progress = 2 * (as_usize(MAX_RESTARTS_WITHOUT_PROGRESS) + 1);
             let turns_per_delivery =
                 as_usize(MAX_DELIVERY_ATTEMPTS) + as_usize(RATE_LIMITS_BEFORE_ERROR) + 2;
-            let bound = (usize::try_from(setup.deliveries).unwrap_or(0) + 1)
+            let bound = (usize::try_from(setup.deliveries).unwrap_or(0) + outcome.urgents + 1)
                 * turns_per_delivery
                 * (per_progress + 1);
             prop_assert!(
@@ -8665,11 +8782,18 @@ mod tests {
             // at most one claim for each `Wake` or `Timer`, and each other
             // claim follows a launch or a turn. The holds bound the timers
             // and the wakes of a hold with no time.
+            // M4 (issue 3.1): an `Urgent` claims at most as a `Wake` does,
+            // and the end of a held steer's turn or of its cancel claims
+            // once.
             prop_assert!(
-                outcome.claims <= outcome.launches + outcome.timers + outcome.wakes + 1,
+                outcome.claims
+                    <= outcome.launches + outcome.timers + outcome.wakes + 2 * outcome.urgents + 1,
                 "{:?}",
                 outcome
             );
+            // Each held steer comes from one `Urgent` and has at most two
+            // time limits (rows 21 and 22).
+            prop_assert!(outcome.steer_timers <= 2 * outcome.urgents, "{:?}", outcome);
             prop_assert!(outcome.wakes <= as_usize(setup.holds), "{:?}", outcome);
             prop_assert!(
                 outcome.timers <= as_usize(setup.holds) + outcome.launches,
@@ -8834,6 +8958,9 @@ mod tests {
                     compact: self.0 & 0x01 == 0,
                     compact_keep: self.0 & 0x02 == 0,
                     interrupt: self.0 & 0x04 == 0,
+                    // M4 (issue 3.1): each case can steer; only `Urgent`
+                    // (action 30) uses it.
+                    steer: true,
                     ..Capabilities::default()
                 }
             }
@@ -8950,9 +9077,28 @@ mod tests {
             /// #279: a compaction or handoff step ran before the input of
             /// this step.
             step_before: bool,
-            /// M4: the answers of the side calls `ClaimUrgent` and `Steer`
-            /// that the world did not give yet.
+            /// M4: the answers of the side call `ClaimUrgent` that the world
+            /// gives late.
             side: Vec<Input>,
+            // M4 (issue 3.1; `docs/design-m4.md`, sections 7.3 and 7.6).
+            /// The answers of `ClaimUrgent` and `Steer`. The actor gives them
+            /// right after the step of the effect, before each later driver
+            /// event (the order rule of section 7.6).
+            steer_now: VecDeque<Input>,
+            /// The steered inputs that the running turn of the CLI took: its
+            /// `TurnCompleted` lists them.
+            steered: Vec<InputId>,
+            /// The steered inputs that the CLI holds as its next turn
+            /// (row 15). An interrupt cancels them.
+            held: Vec<InputId>,
+            /// The ID of each `ClaimUrgent`.
+            urgent: HashSet<InputId>,
+            /// The choice of the last action: what the hub and the driver do
+            /// with an urgent claim and a steer.
+            steer_plan: u8,
+            /// The machine gave `WakeAt` for a held steer, and no `Timer`
+            /// came yet.
+            steer_timer: bool,
             // #286: the M3 operations and a crash of the core.
             /// The setup of the case.
             setup: Setup,
@@ -9225,13 +9371,64 @@ mod tests {
                     fresh_asked: false,
                     step_before: false,
                     side: Vec::new(),
+                    steer_now: VecDeque::new(),
+                    steered: Vec::new(),
+                    held: Vec::new(),
+                    urgent: HashSet::new(),
+                    steer_plan: 0,
+                    steer_timer: false,
                 }
+            }
+
+            /// M4: the inputs that the `TurnCompleted` of the turn of `id`
+            /// lists: `id` and each steered input that the turn took.
+            fn listed(&mut self, id: InputId) -> Vec<InputId> {
+                let mut inputs = vec![id];
+                inputs.append(&mut self.steered);
+                inputs
+            }
+
+            /// M4 (row 16): the CLI starts the turn of the held steered
+            /// inputs after the end of the turn that held them.
+            fn start_held_turn(&mut self) -> bool {
+                if !self.driver_live
+                    || self.held.is_empty()
+                    || self.cli_turn.is_some()
+                    || self.own_turn.is_some()
+                {
+                    return false;
+                }
+                let turn_id = turn(&self.next("t"));
+                let first = self.held.remove(0);
+                self.steered = std::mem::take(&mut self.held);
+                self.cli_turn = Some((first, turn_id.clone()));
+                self.queue.push_back(DriverEvent::TurnStarted { turn_id });
+                true
+            }
+
+            /// M4 (rows 21 and 22): the time limit of a held steer.
+            fn steer_timer_fires(&mut self) -> bool {
+                if !self.steer_timer || !self.m.steer.steer_held() {
+                    return false;
+                }
+                self.steer_timer = false;
+                self.give(Input::Timer);
+                true
             }
 
             /// Issue #278: the CLI ends the turn that runs as `Interrupted`
             /// (an `Interrupt`, or a `DenyAndStop` answer).
             fn interrupt_turn(&mut self) {
+                // M4 (rows 18 and 21): the interrupt cancels each held
+                // steered input that did not start, before the end of the
+                // stopped turn.
+                if !self.held.is_empty() && self.driver_live {
+                    self.queue.push_back(DriverEvent::InputsCancelled {
+                        inputs: std::mem::take(&mut self.held),
+                    });
+                }
                 if let Some((id, turn_id)) = self.cli_turn.take() {
+                    let inputs = self.listed(id);
                     // #286: a CLI can also end a stopped turn `Failed`
                     // (design-m3 10.2). The count of IDs picks the reason.
                     let stop = if self.counter.is_multiple_of(2) {
@@ -9242,7 +9439,7 @@ mod tests {
                     self.queue.push_back(DriverEvent::TurnCompleted {
                         turn_id,
                         stop,
-                        inputs: vec![id],
+                        inputs,
                     });
                 } else if let Some(turn_id) = self.own_turn.take() {
                     self.queue.push_back(DriverEvent::TurnCompleted {
@@ -9362,6 +9559,8 @@ mod tests {
                 self.driver_ready = false;
                 self.driver_exited = false;
                 self.cli_turn = None;
+                self.steered.clear();
+                self.held.clear();
                 self.waiting = None;
                 self.own_turn = None;
                 self.queue.clear();
@@ -9378,6 +9577,11 @@ mod tests {
                 self.driver_route = None;
                 self.key_released = false;
                 self.own_seen = None;
+                // M4: the answers of the side calls of the old actor are
+                // lost with it.
+                self.side.clear();
+                self.steer_now.clear();
+                self.steer_timer = false;
                 self.crashes += 1;
                 let facts = self.start_facts();
                 self.expect_first = expected_first(&facts);
@@ -9487,10 +9691,11 @@ mod tests {
                         },
                         recoverable: false,
                     });
+                    let inputs = self.listed(id);
                     self.queue.push_back(DriverEvent::TurnCompleted {
                         turn_id,
                         stop: StopReason::Failed,
-                        inputs: vec![id],
+                        inputs,
                     });
                 }
             }
@@ -9619,14 +9824,18 @@ mod tests {
                         }
                     }
                     Input::Edited(settings) => self.settings = settings.clone(),
-                    Input::Timer => self.timer = false,
+                    Input::Timer => {
+                        self.timer = false;
+                        self.steer_timer = false;
+                    }
                     _ => {}
                 }
                 self.completed_inputs = match &input {
                     Input::Driver(DriverEvent::TurnCompleted { inputs, .. }) => inputs.clone(),
                     _ => Vec::new(),
                 };
-                if let Input::Claimed(id, Some(batch)) = &input
+                if let Input::Claimed(id, Some(batch)) | Input::UrgentClaimed(id, Some(batch)) =
+                    &input
                     && !batch.items.is_empty()
                     && !self.stopped
                 {
@@ -9810,6 +10019,10 @@ mod tests {
                     assert_eq!(effects.last(), Some(&Effect::ShutdownDriver));
                 }
                 self.check_approvals();
+                // M4: the result of a steer comes before the next input.
+                while let Some(answer) = self.steer_now.pop_front() {
+                    self.give(answer);
+                }
             }
 
             /// Issue #278 (review round 1 of PR #297, P1-1): with no turn,
@@ -9821,7 +10034,12 @@ mod tests {
                     return;
                 }
                 if self.m.turn.is_none() && self.m.cli_turn.is_none() {
-                    assert!(!self.m.stop_asked(), "a stop with no turn: {:?}", self.m);
+                    // M4 (row 18): Stop turn stops a held steer too.
+                    assert!(
+                        !self.m.stop_asked() || self.m.steer.steer_held(),
+                        "a stop with no turn: {:?}",
+                        self.m
+                    );
                     assert_ne!(
                         self.m.state(),
                         MemberState::NeedsApproval,
@@ -9889,6 +10107,25 @@ mod tests {
                         self.m
                     );
                 }
+                // M4 (section 7.6): while the CLI holds a steered input as
+                // its next turn, no call that needs no turn goes to it. (A
+                // second steer can go: the turn that holds the first one can
+                // still run, and else the driver refuses it.)
+                if matches!(
+                    effect,
+                    Effect::PromptFirstTurn(..)
+                        | Effect::Prompt(..)
+                        | Effect::Compact(_)
+                        | Effect::PromptHandoff(_)
+                        | Effect::Apply { .. }
+                ) {
+                    assert!(
+                        self.held.is_empty(),
+                        "{effect:?} while the CLI holds {:?}: {:?}",
+                        self.held,
+                        self.m
+                    );
+                }
                 if matches!(effect, Effect::PromptFirstTurn(..) | Effect::Prompt(..)) {
                     assert!(
                         !self.driver_exited,
@@ -9931,6 +10168,8 @@ mod tests {
                         self.key_released = false;
                         self.own_seen = None;
                         self.cli_turn = None;
+                        self.steered.clear();
+                        self.held.clear();
                         self.waiting = None;
                         self.own_turn = None;
                         self.queue.clear();
@@ -10000,7 +10239,9 @@ mod tests {
                     }
                     Effect::Claim(id) => {
                         assert!(
-                            !self.claims.contains(id) && !self.claimed.contains(id),
+                            !self.claims.contains(id)
+                                && !self.claimed.contains(id)
+                                && !self.urgent.contains(id),
                             "a claim ID was used again"
                         );
                         self.claims.push(id.clone());
@@ -10069,6 +10310,23 @@ mod tests {
                             assert_eq!(*n, 1, "{id} is finished two times");
                             if cause == Cause::Failure {
                                 // The same finish again, after a failure.
+                                continue;
+                            }
+                            // M4 (section 7.6): an urgent input that no
+                            // `TurnCompleted` lists did not run: it goes back
+                            // with no attempt and no turn ID, from any input.
+                            if self.urgent.contains(id) && !self.completed_inputs.contains(id) {
+                                assert_eq!(
+                                    (turn, outcome),
+                                    (
+                                        &None,
+                                        &InputOutcome::Retry {
+                                            count_attempt: false
+                                        }
+                                    ),
+                                    "the urgent input {id} that did not run: {:?}",
+                                    self.m
+                                );
                                 continue;
                             }
                             match outcome {
@@ -10170,8 +10428,13 @@ mod tests {
                             self.any_row = true;
                         }
                     }
-                    Effect::BeginTurn { turn, .. } => {
+                    Effect::BeginTurn { turn, input } => {
                         assert!(turn_started);
+                        // M4 (row 16): the turn of a held steer is the turn
+                        // of its input; the M1 rules of a turn apply to it.
+                        if let Some(id) = input {
+                            self.urgent.remove(id);
+                        }
                         assert!(self.begun.insert(turn.clone()), "{turn} began two times");
                     }
                     Effect::EndTurn { turn, .. } => {
@@ -10194,6 +10457,8 @@ mod tests {
                         self.key_released = false;
                         self.own_seen = None;
                         self.cli_turn = None;
+                        self.steered.clear();
+                        self.held.clear();
                         self.waiting = None;
                         self.own_turn = None;
                         self.queue.clear();
@@ -10237,6 +10502,8 @@ mod tests {
                         self.pending = None;
                         self.driver_live = false;
                         self.cli_turn = None;
+                        self.steered.clear();
+                        self.held.clear();
                         self.waiting = None;
                         self.own_turn = None;
                         self.queue.clear();
@@ -10245,6 +10512,8 @@ mod tests {
                     Effect::SetStatus(status) => self.status_route = status.route,
                     Effect::Log(_) => {}
                     // #286: a hold of the hub or a rate limit.
+                    // M4: the time limit of a held steer (row 15).
+                    Effect::WakeAt { .. } if self.m.steer.steer_held() => self.steer_timer = true,
                     Effect::WakeAt { .. } => self.timer = true,
                     // The inputs of this test hold no stop: the machine
                     // gives no such effect.
@@ -10254,20 +10523,75 @@ mod tests {
                     // M3: the commands of this test get the reply of a stub
                     // (`docs/design-m3.md`, section 6.3).
                     Effect::Reply(_) => {}
-                    // M4 (`docs/design-m4.md`, section 7.6): the hub of this
-                    // world has no urgent delivery, and the driver refuses
-                    // each steer. Issue 3.1 adds urgent batches, accepted
-                    // steers and held steers to this model.
+                    // M4 (`docs/design-m4.md`, section 7.6; issue 3.1): the
+                    // hub gives an urgent batch to two claims of three. Each
+                    // claim has a new ID, and only a running member claims.
                     Effect::ClaimUrgent(id) => {
-                        self.side.push(Input::UrgentClaimed(id.clone(), None));
+                        assert!(
+                            self.urgent.insert(id.clone())
+                                && !self.claims.contains(id)
+                                && !self.claimed.contains(id),
+                            "an urgent claim ID was used again"
+                        );
+                        assert_eq!(self.m.state(), MemberState::Running, "{:?}", self.m);
+                        // The actor waits for the hub in the effect, so the
+                        // answer comes before the next input. One answer of
+                        // three comes later (an order that the actor does
+                        // not give, to test rows 8 and 9 in more states).
+                        let batch = (!self.steer_plan.is_multiple_of(3)).then(batch);
+                        let answer = Input::UrgentClaimed(id.clone(), batch);
+                        if self.steer_plan % 3 == 2 && self.steer_plan & 0x40 != 0 {
+                            self.side.push(answer);
+                        } else {
+                            self.steer_now.push_back(answer);
+                        }
                     }
+                    // The driver takes the steer into the running turn,
+                    // holds it as the next turn, cancels it, refuses it, or
+                    // stops its process (a timeout of the write).
                     Effect::Steer(id, _) => {
-                        self.side.push(Input::Steered(
-                            id.clone(),
-                            Err(DriverError::NotSteerable("no turn")),
-                        ));
+                        assert!(self.pending.is_none(), "{effect:?} with a pending call");
+                        assert!(self.claimed.contains(id), "{id} was not claimed");
+                        // The bits above the sub-action of action 30.
+                        let plan = (self.steer_plan >> 3) % 6;
+                        let answer = if self.cli_turn.is_none() {
+                            Err(DriverError::NotSteerable("no turn"))
+                        } else {
+                            match plan {
+                                0 | 1 => {
+                                    self.prompted.insert(id.clone());
+                                    self.steered.push(id.clone());
+                                    Ok(())
+                                }
+                                2 => {
+                                    self.prompted.insert(id.clone());
+                                    self.held.push(id.clone());
+                                    Ok(())
+                                }
+                                3 => {
+                                    self.queue.push_back(DriverEvent::InputsCancelled {
+                                        inputs: vec![id.clone()],
+                                    });
+                                    Ok(())
+                                }
+                                4 => Err(DriverError::NotSteerable("refused")),
+                                _ => {
+                                    self.prompted.insert(id.clone());
+                                    self.cli_turn = None;
+                                    self.waiting = None;
+                                    self.own_turn = None;
+                                    self.steered.clear();
+                                    self.held.clear();
+                                    self.queue.push_back(DriverEvent::Exited { code: None });
+                                    Err(DriverError::Timeout(Duration::from_secs(2)))
+                                }
+                            }
+                        };
+                        self.steer_now.push_back(Input::Steered(id.clone(), answer));
                     }
-                    Effect::SteerTranscript { .. } => {}
+                    Effect::SteerTranscript { turn, .. } => {
+                        assert!(self.begun.contains(turn), "{effect:?}");
+                    }
                     // #311 (`docs/design-m4.md`, section 13.1): the store
                     // clears the note that waits for the next start
                     // (`drop_handoff_note`, the rule of `start_facts`).
@@ -10508,10 +10832,11 @@ mod tests {
                         continue;
                     }
                     if let Some((id, turn_id)) = self.cli_turn.take() {
+                        let inputs = self.listed(id);
                         self.queue.push_back(DriverEvent::TurnCompleted {
                             turn_id,
                             stop: StopReason::Completed,
-                            inputs: vec![id],
+                            inputs,
                         });
                         continue;
                     }
@@ -10521,6 +10846,10 @@ mod tests {
                             stop: StopReason::Completed,
                             inputs: Vec::new(),
                         });
+                        continue;
+                    }
+                    // M4: the CLI runs a held steer, or its limit passes.
+                    if self.start_held_turn() || self.steer_timer_fires() {
                         continue;
                     }
                     if self.start_waiting_turn() {
@@ -10580,6 +10909,7 @@ mod tests {
 
             fn act(&mut self, action: u8, choice: u8) {
                 let pick = usize::from(choice);
+                self.steer_plan = choice;
                 match action % ACTIONS {
                     0 => self.give(Input::Wake),
                     1 => self.give(Input::Retry),
@@ -10600,6 +10930,8 @@ mod tests {
                     10 => {
                         if self.driver_live {
                             self.cli_turn = None;
+                            self.steered.clear();
+                            self.held.clear();
                             self.waiting = None;
                             self.own_turn = None;
                             self.queue.push_back(DriverEvent::Exited {
@@ -10614,10 +10946,11 @@ mod tests {
                                 StopReason::Interrupted,
                                 StopReason::Failed,
                             ][pick % 3];
+                            let inputs = self.listed(id);
                             self.queue.push_back(DriverEvent::TurnCompleted {
                                 turn_id,
                                 stop,
-                                inputs: vec![id],
+                                inputs,
                             });
                         }
                     }
@@ -10706,14 +11039,27 @@ mod tests {
                     28 => self.human_or_store(choice),
                     29 => self.own_turn_during_prompt(choice),
                     // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
-                    30 => match choice % 4 {
-                        0 => self.give(Input::Urgent),
+                    30 => match choice % 8 {
+                        0 | 4 => self.give(Input::Urgent),
                         1 => self.give(Input::ReleaseKeyRoute),
                         2 => {
                             if self.driver_live {
+                                // Issue 3.1: the CLI cancels its held inputs,
+                                // or names no input.
+                                let inputs = if choice & 0x10 != 0 {
+                                    std::mem::take(&mut self.held)
+                                } else {
+                                    Vec::new()
+                                };
                                 self.queue
-                                    .push_back(DriverEvent::InputsCancelled { inputs: Vec::new() });
+                                    .push_back(DriverEvent::InputsCancelled { inputs });
                             }
+                        }
+                        5 => {
+                            self.start_held_turn();
+                        }
+                        6 => {
+                            self.steer_timer_fires();
                         }
                         _ => {
                             if !self.side.is_empty() {
@@ -10740,6 +11086,35 @@ mod tests {
                             self.give(Input::Driver(event));
                         }
                     }
+                }
+            }
+
+            /// M4 (issue 3.1): the actions of [`World::act`] with a weight
+            /// that makes running delivery turns, urgent messages, steers,
+            /// held steers and their stops likely. The world and its checks
+            /// are the same.
+            fn steer_act(&mut self, action: u8, choice: u8) {
+                match action % 20 {
+                    // Action 30: `Urgent` (choices 0 and 4), the release of
+                    // the API-key route, `InputsCancelled`, the start of a
+                    // held turn, the time limit of a held steer.
+                    0..=3 => self.act(30, choice),
+                    4 | 5 => self.act(4, choice),
+                    6 | 7 => self.act(7, choice),
+                    8 | 9 => self.act(2, choice),
+                    10 => self.act(11, choice),
+                    // Stop turn, and the other commands of M3.
+                    11 => self.give(m3_input(choice)),
+                    12 => self.act(21, choice),
+                    13 if choice.is_multiple_of(4) => self.act(10, choice),
+                    14 => self.act(23, choice),
+                    15 => self.act(22, choice),
+                    16 => self.act(16, choice),
+                    17 => self.act(26, choice),
+                    18 if choice.is_multiple_of(16) => self.act(25, choice),
+                    // A text, a tool call, a usage, an error of the CLI.
+                    19 if choice % 6 != 0 || choice.is_multiple_of(5) => self.act(12, choice),
+                    _ => self.act(7, choice),
                 }
             }
 
@@ -10776,6 +11151,8 @@ mod tests {
                     || !prompt_ok
                     || self.cli_turn.is_some()
                     || self.own_turn.is_some()
+                    // M4 (row 16): a held steer is the next turn of the CLI.
+                    || !self.held.is_empty()
                 {
                     return;
                 }
@@ -11004,6 +11381,8 @@ mod tests {
                         // comes before the `Exited` event.
                         let turn_id = turn(&self.next("t"));
                         self.cli_turn = None;
+                        self.steered.clear();
+                        self.held.clear();
                         self.waiting = None;
                         self.give(Input::Driver(DriverEvent::TurnStarted {
                             turn_id: turn_id.clone(),
@@ -11190,6 +11569,38 @@ mod tests {
                 prop_assert_eq!(world.m.state(), MemberState::Stopped);
             }
 
+            /// M4 (issue 3.1): the rules of the first property, and the
+            /// liveness of the second, with the actions of
+            /// [`World::steer_act`]: urgent messages into running turns,
+            /// steers that the driver takes, holds, cancels or refuses, held
+            /// turns, Stop turn, exits, crashes and the release of the
+            /// API-key route.
+            #[test]
+            fn the_steer_rows_keep_the_rules_and_the_liveness(
+                with_session in any::<bool>(),
+                setup in any::<u8>(),
+                actions in proptest::collection::vec((any::<u8>(), any::<u8>()), 0..120),
+                failures in proptest::collection::vec(any::<u8>(), 0..20),
+                settle in any::<bool>(),
+            ) {
+                let mut world = World::with(with_session, Setup(setup));
+                world.give(Input::Begin);
+                for (action, choice) in actions {
+                    world.steer_act(action, choice);
+                }
+                if settle {
+                    world.settle(&failures);
+                    prop_assert_eq!(world.m.state(), MemberState::Idle);
+                    prop_assert!(!world.m.steer.steer_held() && world.held.is_empty());
+                    prop_assert!(world.m.approval.is_empty() && !world.m.stop_asked());
+                }
+                world.finish();
+                for id in &world.claimed {
+                    prop_assert_eq!(world.finished.get(id).copied(), Some(1), "{} is lost", id);
+                }
+                prop_assert_eq!(world.m.state(), MemberState::Stopped);
+            }
+
             /// Without the inputs that break the driver contract: from each
             /// reached state, a driver and a hub that work bring the member
             /// back to `idle` (liveness), and each turn that began also ends.
@@ -11217,6 +11628,8 @@ mod tests {
                 // #286: no step stays: no request, no stop, no queued or
                 // running context step, and no Edit that waits.
                 prop_assert!(world.m.approval.is_empty() && !world.m.stop_asked());
+                // M4: no steer is held, and the CLI holds none.
+                prop_assert!(!world.m.steer.steer_held() && world.held.is_empty());
                 prop_assert!(!world.m.context.step_runs());
                 prop_assert_eq!(&world.process, &process_values(&world.settings));
                 // A handoff note reached a new session that completed its

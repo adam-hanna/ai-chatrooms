@@ -73,6 +73,19 @@
 //!   route decides, also when it differs from `DriverContext::route`.
 //! - [`FakeControl::creates`] gives the environment and the route of the
 //!   `DriverContext` of each `create`.
+//! - [`FakeScript::steers`] scripts each `steer` (issue 3.1; section 7.3):
+//!   [`FakeSteer::Take`] (the running turn takes the input, as Codex and a
+//!   Claude steer at a tool boundary do), [`FakeSteer::Hold`] (the CLI holds
+//!   the input as its next turn, as Claude does with no later tool
+//!   boundary), [`FakeSteer::Cancel`] (`InputsCancelled` at once, as an
+//!   error result of Codex), and [`FakeSteer::Fail`] (`steer` returns an
+//!   error and writes nothing). `steer` with no running turn, in a turn of
+//!   the CLI, or while a steer is held returns `NotSteerable`.
+//!   `interrupt` cancels each held input that did not start
+//!   (`InputsCancelled` before the `TurnCompleted` of the stopped turn, or
+//!   alone after it); a taken input is in the `inputs` of the stopped turn.
+//!   While a steer is held, `prompt` returns `TurnRunning`, and `compact`,
+//!   `set_model` and `set_permission_preset` are violations.
 //!
 //! A break of the contract by the supervisor is a **violation**: `prompt`
 //! while a turn of a prompt runs (it also panics, as design 9 says), a call after a call
@@ -199,6 +212,53 @@ pub struct FakeScript {
     /// `DriverError::UnknownSession`. The order continues over a new driver
     /// of the same member.
     pub calls: Vec<FakeStep>,
+    /// M4: used in order, one for each `steer` that reaches a running turn
+    /// of a prompt. The order continues over a new driver of the same
+    /// member.
+    pub steers: Vec<FakeSteer>,
+    /// M4: what each `steer` does when `steers` is used up.
+    pub steer: FakeSteer,
+}
+
+/// M4: what the fake does with one `steer` (`docs/design-m4.md`, sections
+/// 7.3 and 15). The design calls these the steps `TakeSteer`, `HoldSteer`,
+/// `CancelSteer` and `SteerResult`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FakeSteer {
+    /// The running turn takes the input: its `TurnCompleted` lists it, also
+    /// when an interrupt stops it (the input started).
+    Take,
+    /// The CLI holds the input as its next turn (Claude, row 15 of 7.6): the
+    /// running turn ends with no such input, then a new turn with a new ID
+    /// starts, runs `steps`, and lists the held input. With `gate`, the new
+    /// turn waits for [`FakeControl::release`] of that gate before its
+    /// `TurnStarted` (a CLI that does not start it: rows 21 and 22). An
+    /// interrupt before that start cancels the input (`InputsCancelled`).
+    /// Two held inputs share one turn, with the steps of the first.
+    Hold {
+        gate: Option<String>,
+        steps: Vec<FakeStep>,
+    },
+    /// The CLI refuses the input after the write: `InputsCancelled` at once
+    /// (an error result of Codex).
+    Cancel,
+    /// `steer` returns this error. `Exited` and `Timeout` also end the
+    /// process (`Exited`), as the drivers do.
+    Fail(FakeSteerError),
+}
+
+/// M4: an error of [`FakeSteer::Fail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeSteerError {
+    /// `DriverError::NotSteerable`: nothing was written.
+    NotSteerable,
+    /// `DriverError::Protocol`.
+    Protocol,
+    /// `DriverError::Timeout`: the line waits in the write queue; the
+    /// driver stops the process (`Exited`).
+    Timeout,
+    /// `DriverError::Exited`: the write failed; the process exits.
+    Exited,
 }
 
 impl Default for FakeScript {
@@ -217,6 +277,8 @@ impl Default for FakeScript {
             turns: Vec::new(),
             then: FakeTurn::default(),
             calls: Vec::new(),
+            steers: Vec::new(),
+            steer: FakeSteer::Take,
         }
     }
 }
@@ -782,7 +844,8 @@ async fn cli_turn_task(
     let turn_id = TurnId::new_v7();
     let started = live
         .send_with(|state| {
-            if !state.alive() || state.turn.is_some() {
+            // M4: a held steer is the next turn of the CLI.
+            if !state.alive() || state.turn.is_some() || !state.held_waiting.is_empty() {
                 return None;
             }
             state.turn = Some(RunningTurn {
@@ -790,6 +853,7 @@ async fn cli_turn_task(
                 inputs: Vec::new(),
                 task: Some(handle),
                 cli: true,
+                held: Vec::new(),
             });
             Some(DriverEvent::TurnStarted {
                 turn_id: turn_id.clone(),
@@ -1013,6 +1077,7 @@ struct ScriptRun {
     next_start: usize,
     next_resume: usize,
     next_turn: usize,
+    next_steer: usize,
     /// The steps of [`FakeScript::calls`] that no call took yet.
     calls: Vec<FakeStep>,
 }
@@ -1025,6 +1090,7 @@ impl ScriptRun {
             next_start: 0,
             next_resume: 0,
             next_turn: 0,
+            next_steer: 0,
             calls,
         }
     }
@@ -1064,6 +1130,14 @@ impl ScriptRun {
 
     fn next_turn(&mut self) -> FakeTurn {
         next_of(&self.script.turns, &mut self.next_turn, &self.script.then)
+    }
+
+    fn next_steer(&mut self) -> FakeSteer {
+        next_of(
+            &self.script.steers,
+            &mut self.next_steer,
+            &self.script.steer,
+        )
     }
 
     /// The route of `SessionReady` after a resume.
@@ -1138,6 +1212,10 @@ struct LiveState {
     tasks: Vec<AbortHandle>,
     /// M3: the requests that wait for an answer, in order.
     permissions: Vec<OpenPermission>,
+    /// M4: the held steered inputs whose turn did not start yet, and the
+    /// task that starts it.
+    held_waiting: Vec<InputId>,
+    held_task: Option<AbortHandle>,
 }
 
 /// A permission request that waits for its answer.
@@ -1176,6 +1254,11 @@ impl LiveState {
         }
         self.exited = Some(code);
         self.permissions.clear();
+        // M4: `Exited` ends each held input; no turn starts for them.
+        self.held_waiting.clear();
+        if let Some(task) = self.held_task.take() {
+            task.abort();
+        }
         if let Some(running) = self.turn.take()
             && Some(&running.id) != own_turn
             && let Some(task) = running.task
@@ -1191,6 +1274,8 @@ impl LiveState {
         self.closed = true;
         self.turn = None;
         self.permissions.clear();
+        self.held_waiting.clear();
+        self.held_task = None;
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -1222,6 +1307,16 @@ struct RunningTurn {
     task: Option<AbortHandle>,
     /// A turn that the CLI started by itself ([`FakeControl::cli_turn`]).
     cli: bool,
+    /// M4: the steered inputs that the CLI holds as its next turn, with the
+    /// gate and the steps of that turn ([`FakeSteer::Hold`]).
+    held: Vec<(InputId, Option<String>, Vec<FakeStep>)>,
+}
+
+/// M4: the turn of held steered inputs that starts after the turn that
+/// held them ([`FakeSteer::Hold`]).
+struct HeldTurn {
+    gate: Option<String>,
+    steps: Vec<FakeStep>,
 }
 
 /// Which events a send permits.
@@ -1339,28 +1434,88 @@ impl Live {
         {}
     }
 
-    /// Ends the turn `turn` with `stop`, if it still runs. Returns `false`
-    /// when an interrupt, an exit or the drop ended it first.
-    async fn complete(&self, turn: &TurnId, stop: StopReason) -> bool {
+    /// Ends the turn `turn` with `stop`, if it still runs. Returns `None`
+    /// when an interrupt, an exit or the drop ended it first, else the turn
+    /// of the held steered inputs that starts next (M4), if any.
+    async fn complete(&self, turn: &TurnId, stop: StopReason) -> Option<Option<HeldTurn>> {
         self.close_permissions(SendGate::Turn(turn)).await;
-        self.send_with(|state| {
-            if !SendGate::Turn(turn).permits(state) {
-                return None;
-            }
-            let running = state.turn.take()?;
-            Some(DriverEvent::TurnCompleted {
-                turn_id: running.id,
-                stop,
-                inputs: running.inputs,
+        let mut next = None;
+        let sent = self
+            .send_with(|state| {
+                if !SendGate::Turn(turn).permits(state) {
+                    return None;
+                }
+                let running = state.turn.take()?;
+                // M4: the held inputs wait for their own turn, which the
+                // same task starts.
+                let mut held = running.held.into_iter();
+                if let Some((input, gate, steps)) = held.next() {
+                    state.held_waiting.push(input);
+                    state.held_waiting.extend(held.map(|(input, ..)| input));
+                    state.held_task.clone_from(&running.task);
+                    next = Some(HeldTurn { gate, steps });
+                }
+                Some(DriverEvent::TurnCompleted {
+                    turn_id: running.id,
+                    stop,
+                    inputs: running.inputs,
+                })
             })
-        })
-        .await
+            .await;
+        sent.then_some(next)
+    }
+
+    /// M4: starts the turn of the held steered inputs, when they still wait
+    /// (no interrupt cancelled them) and no turn runs: `TurnStarted` with a
+    /// new ID. Returns its ID.
+    async fn start_held(&self) -> Option<TurnId> {
+        let turn_id = TurnId::new_v7();
+        let started = self
+            .send_with(|state| {
+                if !state.alive() || state.turn.is_some() || state.held_waiting.is_empty() {
+                    return None;
+                }
+                let inputs = std::mem::take(&mut state.held_waiting);
+                let task = state.held_task.take();
+                state.turn = Some(RunningTurn {
+                    id: turn_id.clone(),
+                    inputs,
+                    task,
+                    cli: false,
+                    held: Vec::new(),
+                });
+                Some(DriverEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                })
+            })
+            .await;
+        started.then_some(turn_id)
     }
 
     /// Ends the running turn with `Interrupted`. Nothing occurs with no turn.
     /// Each open request of the turn gets `PermissionClosed` first.
+    ///
+    /// M4: each held steered input that did not start is cancelled
+    /// (`InputsCancelled`) first, as the interrupt with `cancel_queued` of
+    /// the Claude driver does: the held inputs of the running turn, and the
+    /// held inputs whose turn did not start yet (then with no running
+    /// turn).
     async fn interrupt(&self) {
         self.close_permissions(SendGate::Driver).await;
+        self.send_with(|state| {
+            if !state.alive() {
+                return None;
+            }
+            let mut inputs: Vec<InputId> = std::mem::take(&mut state.held_waiting);
+            if let Some(task) = state.held_task.take() {
+                task.abort();
+            }
+            if let Some(running) = state.turn.as_mut() {
+                inputs.extend(running.held.drain(..).map(|(input, ..)| input));
+            }
+            (!inputs.is_empty()).then_some(DriverEvent::InputsCancelled { inputs })
+        })
+        .await;
         self.send_with(|state| {
             if !state.alive() {
                 return None;
@@ -1670,6 +1825,15 @@ impl FakeDriver {
             // input does not take a turn of the script.
             return Err(DriverError::TurnRunning);
         }
+        if !self.live.lock().held_waiting.is_empty() {
+            // M4 (`docs/design-m4.md`, section 7.6): a held steer is the
+            // next turn of the CLI. The Claude driver refuses a prompt then.
+            self.shared.violation(
+                &self.member,
+                "prompt while a steer is held (the supervisor waits for its turn)".to_owned(),
+            );
+            return Err(DriverError::TurnRunning);
+        }
         let turn = {
             let mut state = self.shared.lock();
             let run = state.script_run(&self.member, "");
@@ -1699,6 +1863,7 @@ impl FakeDriver {
             inputs: vec![input.id],
             task: None,
             cli: false,
+            held: Vec::new(),
         });
         let gate = SendGate::Turn(&turn_id);
         self.live
@@ -1755,6 +1920,68 @@ impl FakeDriver {
     }
 }
 
+/// M4: `steer` (`docs/design-m4.md`, sections 7.2 and 7.3).
+impl FakeDriver {
+    async fn do_steer(&mut self, input: TurnInput) -> DriverResult<()> {
+        self.check_alive()?;
+        self.check_capability(|caps| caps.steer, "steer", false)?;
+        {
+            let state = self.live.lock();
+            match state.turn.as_ref() {
+                None => return Err(DriverError::NotSteerable("no turn runs")),
+                Some(running) if running.cli => {
+                    return Err(DriverError::NotSteerable("a turn of the CLI runs"));
+                }
+                Some(_) => {}
+            }
+        }
+        let plan = self.shared.lock().script_run(&self.member, "").next_steer();
+        match plan {
+            FakeSteer::Take | FakeSteer::Hold { .. } => {
+                let mut state = self.live.lock();
+                let Some(running) = state.turn.as_mut() else {
+                    return Err(DriverError::NotSteerable("no turn runs"));
+                };
+                match plan {
+                    FakeSteer::Hold { gate, steps } => running.held.push((input.id, gate, steps)),
+                    _ => running.inputs.push(input.id),
+                }
+                Ok(())
+            }
+            FakeSteer::Cancel => {
+                self.live
+                    .send(
+                        SendGate::Driver,
+                        DriverEvent::InputsCancelled {
+                            inputs: vec![input.id],
+                        },
+                    )
+                    .await;
+                Ok(())
+            }
+            FakeSteer::Fail(error) => Err(self.steer_failure(error).await),
+        }
+    }
+
+    /// The error of [`FakeSteer::Fail`]. `Exited` and `Timeout` end the
+    /// process, as the drivers do.
+    async fn steer_failure(&mut self, error: FakeSteerError) -> DriverError {
+        match error {
+            FakeSteerError::NotSteerable => DriverError::NotSteerable("the fake refuses the steer"),
+            FakeSteerError::Protocol => DriverError::Protocol("the fake steer failed".to_owned()),
+            FakeSteerError::Timeout => {
+                self.live.exit_now(None, None).await;
+                DriverError::Timeout(Duration::from_secs(2))
+            }
+            FakeSteerError::Exited => {
+                self.live.exit_now(None, None).await;
+                self.saw_exited = true;
+                DriverError::Exited { code: None }
+            }
+        }
+    }
+}
+
 /// The M3 calls that are not turns (`docs/design-m3.md`, section 5.1).
 impl FakeDriver {
     /// A violation when a turn runs: the supervisor calls `what` only while
@@ -1782,10 +2009,18 @@ impl FakeDriver {
     }
 
     fn check_no_turn(&self, what: &str) {
-        let running = self.live.lock().turn.is_some();
+        let (running, held) = {
+            let state = self.live.lock();
+            (state.turn.is_some(), !state.held_waiting.is_empty())
+        };
         if running {
             self.shared
                 .violation(&self.member, format!("{what} while a turn runs"));
+        }
+        if held {
+            // M4: a held steer is the next turn of the CLI.
+            self.shared
+                .violation(&self.member, format!("{what} while a steer is held"));
         }
     }
 
@@ -1989,16 +2224,7 @@ impl AgentDriver for FakeDriver {
 
     async fn steer(&mut self, input: TurnInput) -> DriverResult<()> {
         self.enter(FakeCall::Steer(input.text.clone()));
-        let result = self
-            .check_alive()
-            .and_then(|()| self.check_capability(|caps| caps.steer, "steer", false))
-            .and_then(|()| match self.live.lock().turn.as_mut() {
-                Some(running) => {
-                    running.inputs.push(input.id);
-                    Ok(())
-                }
-                None => Err(DriverError::Protocol("no turn runs".to_owned())),
-            });
+        let result = self.do_steer(input).await;
         self.leave();
         result
     }
@@ -2095,6 +2321,38 @@ async fn run_turn(
     if go.await.is_err() {
         return;
     }
+    let mut turn_id = turn_id;
+    let mut steps = steps;
+    // M4: a turn that held steered inputs runs their turn next, in this task.
+    while let Some(held) =
+        run_turn_steps(&shared, &live, &member, bus_url.as_ref(), &turn_id, steps).await
+    {
+        if let Some(gate) = &held.gate {
+            wait_for(&shared, gate).await;
+        }
+        let Some(next) = live.start_held().await else {
+            return;
+        };
+        turn_id = next;
+        steps = held.steps;
+    }
+}
+
+/// The steps of one turn, its end, and the `Event` steps after `End`.
+/// Returns the turn of the held steered inputs that starts next (M4).
+async fn run_turn_steps(
+    shared: &Arc<Shared>,
+    live: &Arc<Live>,
+    member: &MemberId,
+    bus_url: Option<&BusUrl>,
+    turn_id: &TurnId,
+    steps: Vec<FakeStep>,
+) -> Option<HeldTurn> {
+    let shared = Arc::clone(shared);
+    let live = Arc::clone(live);
+    let member = member.clone();
+    let bus_url = bus_url.cloned();
+    let turn_id = turn_id.clone();
     let gate = SendGate::Turn(&turn_id);
     let mut steps = steps.into_iter().enumerate();
     let mut stop = StopReason::Completed;
@@ -2249,7 +2507,7 @@ async fn run_turn(
             }
             FakeStep::Exit(code) => {
                 live.exit_now(code, Some(&turn_id)).await;
-                return;
+                return None;
             }
             FakeStep::End(reason) => {
                 stop = reason;
@@ -2257,18 +2515,16 @@ async fn run_turn(
             }
         };
         if !sent {
-            return;
+            return None;
         }
     }
-    if !live.complete(&turn_id, stop).await {
-        return;
-    }
+    let held = live.complete(&turn_id, stop).await?;
     // The steps after `End`: only `Event` steps run.
     for (index, step) in steps {
         match step {
             FakeStep::Event(event) => {
                 if !live.send(SendGate::Driver, event).await {
-                    return;
+                    return None;
                 }
             }
             other => shared.violation(
@@ -2277,6 +2533,7 @@ async fn run_turn(
             ),
         }
     }
+    held
 }
 
 /// One bus tool call of a turn.

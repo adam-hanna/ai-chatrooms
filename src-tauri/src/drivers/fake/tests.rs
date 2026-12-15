@@ -620,6 +620,191 @@ async fn interrupt_ends_the_turn_with_interrupted_and_its_steered_inputs() {
     assert!(h.control.violations().is_empty());
 }
 
+/// M4 (`docs/design-m4.md`, section 15): the script of each steer.
+fn steers(steps: Vec<FakeStep>, steers: Vec<FakeSteer>) -> FakeScript {
+    FakeScript {
+        steers,
+        ..turn(steps)
+    }
+}
+
+#[tokio::test]
+async fn a_held_steer_runs_as_the_next_turn_with_a_new_id() {
+    let mut h = harness(steers(
+        vec![FakeStep::Wait("gate".into())],
+        vec![FakeSteer::Hold {
+            gate: None,
+            steps: vec![FakeStep::Text("held".into())],
+        }],
+    ))
+    .await;
+    started(&mut h).await;
+    let first = input("one");
+    let steered = input("urgent");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::TurnStarted {
+            turn_id: turn.clone()
+        }
+    );
+    h.driver.steer(steered.clone()).await.unwrap();
+    h.control.release("gate");
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::TurnCompleted {
+            turn_id: turn.clone(),
+            stop: StopReason::Completed,
+            inputs: vec![first.id],
+        }
+    );
+    let DriverEvent::TurnStarted { turn_id: held } = next(&mut h.events).await else {
+        panic!("the held turn starts");
+    };
+    assert_ne!(held, turn);
+    assert_eq!(
+        until_end(&mut h.events).await,
+        vec![
+            DriverEvent::TextDelta {
+                text: "held".into()
+            },
+            DriverEvent::TurnCompleted {
+                turn_id: held,
+                stop: StopReason::Completed,
+                inputs: vec![steered.id],
+            },
+        ]
+    );
+    // The next steer takes the default: the running turn takes it.
+    h.driver.prompt(input("two")).await.unwrap();
+    assert!(h.control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn an_interrupt_cancels_a_held_steer_that_did_not_start() {
+    let mut h = harness(steers(
+        vec![FakeStep::Wait("gate".into())],
+        vec![FakeSteer::Hold {
+            gate: Some("held".into()),
+            steps: Vec::new(),
+        }],
+    ))
+    .await;
+    started(&mut h).await;
+    let first = input("one");
+    let steered = input("urgent");
+    h.driver.prompt(first.clone()).await.unwrap();
+    next(&mut h.events).await;
+    h.driver.steer(steered.clone()).await.unwrap();
+    h.control.release("gate");
+    let events = until_end(&mut h.events).await;
+    assert!(matches!(events.last(), Some(DriverEvent::TurnCompleted { inputs, .. }) if *inputs == vec![first.id.clone()]));
+    // While the steer is held: no steer, and a prompt is refused.
+    assert!(matches!(
+        h.driver.steer(input("again")).await,
+        Err(DriverError::NotSteerable(_))
+    ));
+    assert!(matches!(
+        h.driver.prompt(input("two")).await,
+        Err(DriverError::TurnRunning)
+    ));
+    assert_eq!(h.control.violations().len(), 1);
+    h.driver.interrupt().await.unwrap();
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::InputsCancelled {
+            inputs: vec![steered.id]
+        }
+    );
+    // The gate of the held turn no longer starts a turn.
+    h.control.release("held");
+    assert!(nothing_waits(&mut h.events).await);
+    h.driver.prompt(input("three")).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupt_cancels_the_held_steer_and_keeps_the_taken_one() {
+    let mut h = harness(steers(
+        vec![FakeStep::Wait("gate".into())],
+        vec![
+            FakeSteer::Take,
+            FakeSteer::Hold {
+                gate: None,
+                steps: Vec::new(),
+            },
+        ],
+    ))
+    .await;
+    started(&mut h).await;
+    let first = input("one");
+    let taken = input("taken");
+    let held = input("held");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    next(&mut h.events).await;
+    h.driver.steer(taken.clone()).await.unwrap();
+    h.driver.steer(held.clone()).await.unwrap();
+    h.driver.interrupt().await.unwrap();
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::InputsCancelled {
+            inputs: vec![held.id]
+        }
+    );
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::TurnCompleted {
+            turn_id: turn,
+            stop: StopReason::Interrupted,
+            inputs: vec![first.id, taken.id],
+        }
+    );
+    assert!(nothing_waits(&mut h.events).await);
+}
+
+#[tokio::test]
+async fn a_cancelled_steer_gives_inputs_cancelled_and_a_failed_steer_an_error() {
+    let mut h = harness(steers(
+        vec![FakeStep::Wait("gate".into())],
+        vec![
+            FakeSteer::Cancel,
+            FakeSteer::Fail(FakeSteerError::NotSteerable),
+            FakeSteer::Fail(FakeSteerError::Exited),
+        ],
+    ))
+    .await;
+    started(&mut h).await;
+    // No turn runs: nothing is written.
+    assert!(matches!(
+        h.driver.steer(input("early")).await,
+        Err(DriverError::NotSteerable(_))
+    ));
+    let first = input("one");
+    let cancelled = input("cancelled");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    next(&mut h.events).await;
+    h.driver.steer(cancelled.clone()).await.unwrap();
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::InputsCancelled {
+            inputs: vec![cancelled.id]
+        }
+    );
+    assert!(matches!(
+        h.driver.steer(input("refused")).await,
+        Err(DriverError::NotSteerable(_))
+    ));
+    assert!(matches!(
+        h.driver.steer(input("gone")).await,
+        Err(DriverError::Exited { .. })
+    ));
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::Exited { code: None }
+    );
+    let _ = turn;
+    assert!(h.control.violations().is_empty());
+}
+
 #[tokio::test]
 async fn calls_lists_each_call_and_launches_each_config() {
     let mut h = harness(FakeScript::default()).await;

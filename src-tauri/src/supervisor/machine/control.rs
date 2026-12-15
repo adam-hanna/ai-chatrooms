@@ -50,7 +50,11 @@ impl ControlPart {
 impl Machine {
     /// `Input::StopTurn`.
     pub(super) fn on_stop_turn(&mut self, out: &mut Vec<Effect>) {
-        let turn_runs = self.turn.is_some() || self.cli_turn.is_some();
+        // M4 (`docs/design-m4.md`, section 7.6, row 18): a steer that the
+        // CLI holds as its next turn is a turn to stop. The interrupt
+        // cancels it (`InputsCancelled`), or stops its turn.
+        let turn_runs =
+            self.turn.is_some() || self.cli_turn.is_some() || self.steer.steer_held();
         let stoppable = matches!(
             self.state,
             MemberState::Running | MemberState::NeedsApproval
