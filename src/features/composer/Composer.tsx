@@ -110,6 +110,14 @@ export const SEND_TIMEOUT_TEXT =
  * not name the agent yet, and moves the focus to the text box. A request
  * that comes while a send runs waits until the send ends, so that it does
  * not change the text that is sent.
+ *
+ * M4, the Urgent toggle (docs/design-m4.md, sections 7.1 and 14.3): it is
+ * enabled only when the room is running, the kind is not `fyi`, and the
+ * "To" line names at least one recipient (a message for the moderator to
+ * route has none). The hub checks the same rules and refuses an urgent post
+ * with a text, which shows as each error of a send. A send carries
+ * `urgent` only while the toggle is on and enabled. A send with no error
+ * turns it off.
  */
 export function Composer(props: {
   members: MemberView[];
@@ -118,9 +126,9 @@ export function Composer(props: {
   mention?: { name: string; key: number } | null | undefined;
   /**
    * M4 (docs/design-m4.md, sections 7.1 and 14.3): `true` when the room is
-   * `running`. Issue 4.3 uses it for the Urgent toggle. Not used yet.
+   * `running`. The Urgent toggle needs it.
    */
-  roomRunning?: boolean | undefined;
+  roomRunning: boolean;
 }): JSX.Element {
   const { members, disabled, onSend } = props;
   const id = useId();
@@ -134,11 +142,14 @@ export function Composer(props: {
     notice: `${id}-notice`,
     hint: `${id}-hint`,
     error: `${id}-error`,
+    urgent: `${id}-urgent`,
+    urgentHelp: `${id}-urgent-help`,
     option: (index: number) => `${id}-name-${index}`,
   };
 
   const [text, setText] = useState("");
   const [kind, setKind] = useState<HumanKind>("message");
+  const [urgentOn, setUrgentOn] = useState(false);
   const [caret, setCaret] = useState(0);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -201,6 +212,9 @@ export function Composer(props: {
   const toModerator = noRecipient && !stored && moderator !== null;
   const canSend =
     !disabled && !sending && !empty && !checking && (stored || !noRecipient || toModerator);
+  // The rules of the Urgent toggle (section 7.1). The hub is the authority.
+  const urgentBlock = urgentBlockText(props.roomRunning && !disabled, stored, noRecipient);
+  const urgent = urgentOn && urgentBlock === null;
 
   useEffect(() => {
     textNow.current = text;
@@ -283,7 +297,7 @@ export function Composer(props: {
       body: text,
       kind,
       replyTo: null,
-      urgent: false,
+      urgent,
     };
     let late = false;
     timer.current = setTimeout(() => {
@@ -305,6 +319,7 @@ export function Composer(props: {
         setText("");
         setCaret(0);
         setKind("message");
+        setUrgentOn(false);
         setClosedAt(null);
       }
       if (current()) {
@@ -496,6 +511,9 @@ export function Composer(props: {
           {hint}
         </p>
       )}
+      <p id={ids.urgentHelp} className="hint composer-urgent-help">
+        {urgentBlock ?? URGENT_HELP}
+      </p>
       <div className="composer-actions">
         <label className="composer-kind" htmlFor={ids.kind}>
           <span>Kind</span>
@@ -517,6 +535,17 @@ export function Composer(props: {
             ))}
           </select>
         </label>
+        <label className="composer-urgent" htmlFor={ids.urgent}>
+          <input
+            id={ids.urgent}
+            type="checkbox"
+            checked={urgent}
+            disabled={sending || urgentBlock !== null}
+            aria-describedby={ids.urgentHelp}
+            onChange={(event) => setUrgentOn(event.target.checked)}
+          />
+          <span>Urgent</span>
+        </label>
         <p id={ids.keys} className="hint composer-keys">
           Enter sends. Shift+Enter adds a line.
         </p>
@@ -536,6 +565,33 @@ export function Composer(props: {
       </div>
     </form>
   );
+}
+
+/**
+ * The help of the Urgent toggle (section 7.1). The owner chose a text that
+ * is true for each CLI: one CLI takes the message at once, the other at the
+ * next tool call or as the next turn, and Stop turn does not always cancel a
+ * message that the CLI took.
+ */
+export const URGENT_HELP =
+  "A working agent gets an urgent message during its current turn, when its CLI can take it, or else in its next turn. An urgent message does not stop the work. To stop the work, use Stop turn before you send.";
+
+/** Why the Urgent toggle is off, or `null` when the message can be urgent. */
+export function urgentBlockText(
+  roomRunning: boolean,
+  stored: boolean,
+  noRecipient: boolean,
+): string | null {
+  if (!roomRunning) {
+    return "An urgent message needs a running room.";
+  }
+  if (stored) {
+    return "An FYI cannot be urgent. Select another kind.";
+  }
+  if (noRecipient) {
+    return "An urgent message needs a recipient. Name an agent with @, or use @all.";
+  }
+  return null;
 }
 
 /** The "To" line: who gets the message. */

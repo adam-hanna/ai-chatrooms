@@ -60,8 +60,10 @@ export type WizardProps = {
   defaults?: AgentDefaults | undefined;
   /**
    * M4 (docs/design-m4.md, sections 9 and 14.3): the defaults for new rooms,
-   * or `null` before the first read and after a failed read. Issue 5.1 fills
-   * the guardrails of a new room with them. Not used yet.
+   * or `null` before the first read and after a failed read. They fill the
+   * guardrails of the new room. With `null`, the wizard uses the built-in
+   * values, and the defaults fill the guardrails when they arrive, until the
+   * user changes a guardrail or applies a template.
    */
   roomDefaults?: RoomSettings | null | undefined;
 };
@@ -147,6 +149,7 @@ export function Wizard(props: WizardProps): JSX.Element {
   };
   const [draft, setDraft] = useState<WizardDraft>(() => ({
     ...emptyDraft(),
+    ...(props.roomDefaults != null ? { settings: settingsDraft(props.roomDefaults) } : {}),
     agents: Array.from({ length: START_AGENTS }, (_, index) => ({
       key: newKey(),
       agent: emptyAgent(defaultProvider(providers, index), defaults),
@@ -211,6 +214,16 @@ export function Wizard(props: WizardProps): JSX.Element {
   const repo = repoCheck?.state === "done" && repoCheck.path === repoPath ? repoCheck.info : null;
   const hasGit = useRef(false);
   hasGit.current = repo?.isGit === true;
+
+  // The room defaults can arrive after the wizard. They fill the guardrails
+  // until the user changes one or applies a template (docs/design-m4.md,
+  // section 9).
+  const guardrailsChosen = useRef(false);
+  const roomDefaults = props.roomDefaults ?? null;
+  useEffect(() => {
+    if (roomDefaults === null || guardrailsChosen.current) return;
+    setDraft((current) => ({ ...current, settings: settingsDraft(roomDefaults) }));
+  }, [roomDefaults]);
 
   // The defaults can arrive after the wizard (the read of the core is slow
   // or failed first). They fill each field that nobody chose.
@@ -356,6 +369,7 @@ export function Wizard(props: WizardProps): JSX.Element {
   async function applyTemplate(templateId: string): Promise<void> {
     const template = await api.getTemplate(templateId);
     const spec = template.spec;
+    guardrailsChosen.current = true;
     setDraft({
       name: spec.name,
       brief: spec.brief,
@@ -676,7 +690,12 @@ export function Wizard(props: WizardProps): JSX.Element {
               onToggle={(event) => setGuardrailsOpen(event.currentTarget.open)}
             >
               <summary>Change the guardrails</summary>
-              <p className="hint">The defaults suit most rooms. You can change them later.</p>
+              <p className="hint">
+                {roomDefaults !== null
+                  ? "The values come from Settings, Defaults for new rooms."
+                  : "The app has not read the defaults for new rooms, so these are the built-in values."}{" "}
+                Change them for this room here, or later in the room settings.
+              </p>
               <div className="wizard-grid">
                 {SETTING_FIELDS.map((field) => {
                   const error = errors.settings[field.key];
@@ -698,6 +717,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                         aria-describedby={`${fieldId}-hint${error !== undefined ? ` ${fieldId}-error` : ""}`}
                         onChange={(event) => {
                           const value = event.target.value;
+                          guardrailsChosen.current = true;
                           setDraft((current) => ({
                             ...current,
                             settings: { ...current.settings, [field.key]: value },

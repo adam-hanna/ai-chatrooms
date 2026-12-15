@@ -119,8 +119,15 @@ pub trait AgentDriver: Send {
 #[async_trait]
 pub trait DriverFactory: Send + Sync {
     fn descriptor(&self) -> &ProviderDescriptor;
-    /// The no-turn check of PRD 5 (d). `env` has no route variable.
-    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState;
+    /// The no-turn check of PRD 5 (d). `env` has no route variable. Issue
+    /// #361: the check starts its CLI through `spawner`, as a recorded child
+    /// of `process/` (`cli_env::service::run_check`).
+    async fn credential_state(
+        &self,
+        executable: &Path,
+        env: &AgentEnv,
+        spawner: &dyn ProcessSpawner,
+    ) -> CredentialState;
     /// Makes the driver of one member. It starts no session.
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>>;
     /// M3: the capabilities of each driver of this factory, with no process

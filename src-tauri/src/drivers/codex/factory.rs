@@ -11,7 +11,6 @@
 //! also stops it.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -22,12 +21,13 @@ pub use super::server::CodexOptions;
 use super::server::{AppServer, TaskCounter};
 use crate::catalog::ProviderEntry;
 use crate::cli_env::AgentEnv;
+use crate::cli_env::service::run_check;
 use crate::drivers::{
     AgentDriver, Capabilities, CredentialState, DriverContext, DriverFactory, DriverResult,
     ProviderDescriptor,
 };
 use crate::model::ProviderId;
-use crate::process::{ChildSpec, GracefulSignal};
+use crate::process::{ChildSpec, GracefulSignal, ProcessSpawner};
 
 /// The ID of the provider.
 pub const PROVIDER_ID: &str = "codex";
@@ -162,32 +162,33 @@ impl DriverFactory for CodexFactory {
     /// `codex login status`, with a limit (`docs/drivers.md`, "Codex: login
     /// state with no turn"). The output can hold a part of an API key: it is
     /// never logged.
-    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState {
-        let mut command = tokio::process::Command::new(executable);
-        command
-            .args(["login", "status"])
-            .env_clear()
-            .envs(env.iter())
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let output =
-            match tokio::time::timeout(self.options.credential_timeout, command.output()).await {
-                Ok(Ok(output)) => output,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "cannot run the Codex login status");
-                    return CredentialState::Unknown;
-                }
-                Err(_) => {
-                    tracing::warn!("the Codex login status did not end in time");
-                    return CredentialState::Unknown;
-                }
-            };
+    async fn credential_state(
+        &self,
+        executable: &Path,
+        env: &AgentEnv,
+        spawner: &dyn ProcessSpawner,
+    ) -> CredentialState {
+        // Issue #361: a recorded child of `process/`, in `/`, with the stop
+        // procedure after the limit.
+        let run = run_check(
+            spawner,
+            &self.descriptor.id,
+            executable,
+            &["login", "status"],
+            env,
+            self.options.credential_timeout,
+        )
+        .await;
+        let output = match run {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::warn!(%error, "the Codex login status failed");
+                return CredentialState::Unknown;
+            }
+        };
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
-        let state = login_state(output.status.code(), &text);
+        let state = login_state(output.exit.code, &text);
         tracing::debug!(state = state.as_str(), "the Codex credential state");
         state
     }

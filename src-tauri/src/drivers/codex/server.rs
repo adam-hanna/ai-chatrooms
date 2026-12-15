@@ -2666,6 +2666,17 @@ enum HandshakeFailure {
     Refused(String),
 }
 
+impl HandshakeFailure {
+    /// The kind of the failure, with no text of the CLI.
+    fn kind(&self) -> &'static str {
+        match self {
+            HandshakeFailure::Timeout(_) => "timeout",
+            HandshakeFailure::Exited(_) => "exited",
+            HandshakeFailure::Refused(_) => "refused",
+        }
+    }
+}
+
 impl From<HandshakeFailure> for DriverError {
     fn from(failure: HandshakeFailure) -> Self {
         match failure {
@@ -4061,7 +4072,14 @@ async fn handshake(shared: Arc<Shared>) {
     match &result {
         Ok(()) => tracing::debug!("the Codex app-server is initialized"),
         Err(failure) => {
-            tracing::warn!(?failure, "the Codex app-server handshake failed");
+            // Issue #361 (F19 of the review): the text of the CLI can hold a
+            // path or a line of its configuration. Only the kind goes above
+            // debug.
+            tracing::warn!(
+                kind = failure.kind(),
+                "the Codex app-server handshake failed"
+            );
+            tracing::debug!(?failure, "the Codex app-server handshake failed");
             shared.stop.send_replace(true);
         }
     }

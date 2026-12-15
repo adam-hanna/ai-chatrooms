@@ -326,7 +326,7 @@ describe("the composer with a worker", () => {
     const runner = manualRunner();
     setParseRunner(runner);
     const onSend = vi.fn(() => Promise.resolve());
-    render(<Composer members={[HUMAN, impl]} disabled={false} onSend={onSend} />);
+    render(<Composer members={[HUMAN, impl]} disabled={false} roomRunning onSend={onSend} />);
     fireEvent.change(textBox(), { target: { value: "@impl go" } });
     expect(screen.getByText(CHECKING_TEXT)).not.toBeNull();
     const send = screen.getByRole("button", { name: "Send" });
@@ -342,7 +342,7 @@ describe("the composer with a worker", () => {
     const runner = manualRunner();
     setParseRunner(runner);
     const onSend = vi.fn((_draft: { to: string[] }) => Promise.resolve());
-    render(<Composer members={[HUMAN, impl]} disabled={false} onSend={onSend} />);
+    render(<Composer members={[HUMAN, impl]} disabled={false} roomRunning onSend={onSend} />);
     fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "fyi" } });
     fireEvent.change(textBox(), { target: { value: "@impl status" } });
     expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
@@ -357,7 +357,14 @@ describe("the composer with a worker", () => {
   test("typing while a parse runs makes no queue: only the newest text parses next", async () => {
     const runner = manualRunner();
     setParseRunner(runner);
-    render(<Composer members={[HUMAN, impl]} disabled={false} onSend={() => Promise.resolve()} />);
+    render(
+      <Composer
+        members={[HUMAN, impl]}
+        disabled={false}
+        roomRunning
+        onSend={() => Promise.resolve()}
+      />,
+    );
     for (const value of ["@i", "@im", "@imp", "@impl", "@impl x"]) {
       act(() => {
         fireEvent.change(textBox(), { target: { value } });
@@ -405,7 +412,7 @@ describe("a worker that cannot load (round 4 P0 1)", () => {
     const { made, runner } = failingRunner();
     setParseRunner(runner);
     const onSend = vi.fn((_draft: { to: string[] }) => Promise.resolve());
-    render(<Composer members={[HUMAN, impl]} disabled={false} onSend={onSend} />);
+    render(<Composer members={[HUMAN, impl]} disabled={false} roomRunning onSend={onSend} />);
     const box = screen.getByLabelText("Message");
     for (const value of ["@impl", "@impl go", "@impl go now"]) {
       await settle(() => {

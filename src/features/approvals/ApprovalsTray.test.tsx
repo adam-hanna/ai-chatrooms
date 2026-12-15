@@ -7,7 +7,12 @@ import type { ApprovalView } from "../../bindings/ApprovalView";
 import { CoreError } from "../../core/errors";
 import { approval, deferred, member, ROOM_ID, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { ApprovalsTray, type ApprovalsTrayProps } from "./ApprovalsTray";
+import {
+  ALWAYS_ALLOW_ANY_FOLDER_HINT,
+  ALWAYS_ALLOW_COMMAND_HINT,
+  ApprovalsTray,
+  type ApprovalsTrayProps,
+} from "./ApprovalsTray";
 
 failOnConsoleErrors();
 
@@ -94,11 +99,42 @@ describe("the button and the fields", () => {
     expect(note?.textContent).toBe("Warning: After Allow, this command runs with no sandbox.");
     // The exact action that Always allow matches (decision 5).
     expect(request.textContent).toContain(
-      "Always allow lets impl use commandExecution again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason of a Codex command.",
+      "Always allow lets impl use commandExecution again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command.",
     );
     expect(within(request).getByRole("region", { name: "Exact input" }).textContent).toBe(
       JSON.stringify({ command: "touch x", cwd: "/work/repo", reason: "needed" }),
     );
+  });
+
+  // Issue #361 (PRD 12, F7 and F17 of the review): the hint of Always allow
+  // for a command says that the rule does not check the files that the
+  // command runs, and, with no working directory in the input, that the
+  // rule also matches in another folder.
+  test("the hint of Always allow for a command names the files and the folder", () => {
+    setup([
+      approval("a"),
+      approval("b", {
+        createdAt: 101,
+        tool: "commandExecution",
+        input: JSON.stringify({ command: "echo b", cwd: "/work/repo" }),
+      }),
+      approval("c", {
+        createdAt: 102,
+        tool: "fileChange",
+        input: JSON.stringify({ changes: [{ path: "/w/echo c", diff: "+x\n" }] }),
+      }),
+    ]);
+    openTray();
+    const noFolder = item("a").textContent ?? "";
+    expect(noFolder).toContain(ALWAYS_ALLOW_COMMAND_HINT);
+    expect(noFolder).toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
+    const folder = item("b").textContent ?? "";
+    expect(folder).toContain(ALWAYS_ALLOW_COMMAND_HINT);
+    expect(folder).not.toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
+    const files = item("c").textContent ?? "";
+    expect(files).toContain("Always allow lets");
+    expect(files).not.toContain(ALWAYS_ALLOW_COMMAND_HINT);
+    expect(ALWAYS_ALLOW_COMMAND_HINT).toContain("files that the command runs");
   });
 
   test("a file change shows its paths with their diffs", () => {

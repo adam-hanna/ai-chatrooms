@@ -361,13 +361,16 @@ impl Drop for Tracked {
     }
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
+fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap()
-        .block_on(future)
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    runtime().block_on(future)
 }
 
 fn identity_of(pid: u32) -> ProcessIdentity {
@@ -2058,15 +2061,41 @@ async fn start_agent_with_a_detached_member(
     (child, leader, member)
 }
 
+/// Runs `test` with a store in a new database and a manager that has no
+/// descendant recorder, on a new runtime.
+///
+/// The manager is built outside of the runtime, so its recorder task does not
+/// start (`ProcessManager::without_watchdog`). The tests of an unrecorded
+/// group member need this. With a recorder, a member is unrecorded only by
+/// timing: the first run of the recorder comes when its task first runs on a
+/// worker. When that run comes some milliseconds late (a loaded host), it can
+/// fall between the live entry of the agent and the exit of the subshell. It
+/// then sees the member as a descendant and records it (issue #358). The
+/// member then gets the signal of the recorded descendants, and the test does
+/// not show the group signal. With no recorder, no row has a descendant, so
+/// each member is unrecorded by construction.
+fn with_no_recorder<F, Fut>(test: F)
+where
+    F: FnOnce(PathBuf, Arc<ProcessManager>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DATABASE_FILE);
+    let runtime = runtime();
+    let store = runtime.block_on(Store::open(&db)).unwrap();
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let manager = ProcessManager::without_watchdog(store.process_log());
+    runtime.block_on(async move {
+        test(db, manager).await;
+        drop(store);
+    });
+}
+
 /// The member is not recorded: only the group signal of `wait` (through the
 /// handle that is not reaped) can stop it.
 fn wait_stops_an_unrecorded_group_member_of_an_agent_that_exits_by_itself() {
     let mut tracked = Tracked::default();
-    block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join(DATABASE_FILE);
-        let store = Store::open(&db).await.unwrap();
-        let manager = ProcessManager::without_watchdog(store.process_log());
+    with_no_recorder(|db, manager| async move {
         let (mut child, leader, member) =
             start_agent_with_a_detached_member(&manager, &mut tracked).await;
         child.stdin.write_all(b"\n").await.unwrap();
@@ -2083,12 +2112,8 @@ fn wait_stops_an_unrecorded_group_member_of_an_agent_that_exits_by_itself() {
 /// The same for a drop of the control after the agent exited by itself.
 fn a_drop_stops_an_unrecorded_group_member_of_an_agent_that_exited() {
     let mut tracked = Tracked::default();
-    block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join(DATABASE_FILE);
-        let store = Store::open(&db).await.unwrap();
-        let manager = ProcessManager::without_watchdog(store.process_log());
-        let (mut child, leader, _member) =
+    with_no_recorder(|db, manager| async move {
+        let (mut child, leader, member) =
             start_agent_with_a_detached_member(&manager, &mut tracked).await;
         child.stdin.write_all(b"\n").await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2098,6 +2123,10 @@ fn a_drop_stops_an_unrecorded_group_member_of_an_agent_that_exited() {
         }
         drop(child.control);
         assert_drop_cleaned(&manager, leader.pid, &mut tracked, "drop");
+        assert!(
+            !row_of(&db, leader.pid).await.descendants.contains(&member),
+            "the member was recorded: the test does not show the group signal"
+        );
     });
 }
 

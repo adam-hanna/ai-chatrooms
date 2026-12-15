@@ -94,6 +94,7 @@
 .transcript-tool,
 .transcript-permission,
 .transcript-error,
+.transcript-steered,
 .transcript-other {
   padding: var(--space-1) var(--space-2);
   border-inline-start: 3px solid var(--color-border);
@@ -108,6 +109,11 @@
 
 .transcript-permission {
   border-inline-start-color: var(--color-warning-border);
+}
+
+/* M4: an urgent message that the CLI took into the turn. */
+.transcript-steered {
+  border-inline-start-color: var(--color-accent);
 }
 
 .transcript-error {

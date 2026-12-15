@@ -20,7 +20,7 @@ type Mention = { name: string; key: number } | null;
 
 function renderComposer(onSend: (draft: MessageDraft) => Promise<void> = () => Promise.resolve()) {
   const element = (mention: Mention) => (
-    <Composer members={MEMBERS} disabled={false} onSend={onSend} mention={mention} />
+    <Composer members={MEMBERS} disabled={false} roomRunning onSend={onSend} mention={mention} />
   );
   const view = render(element(null));
   return { ...view, mention: (next: Mention) => view.rerender(element(next)) };
