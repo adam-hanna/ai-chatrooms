@@ -727,8 +727,8 @@ impl Store {
 
 /// The timeline part of an export (`docs/design-m4.md`, sections 4.2 and
 /// 8.1), as one read transaction saw it. The export writes only the fields
-/// of section 8.1: never a token hash, a session ID or `status_json`.
-/// Issue 4.1 can change the fields with section 8.1.
+/// of section 8.1: never a token hash, a session ID or `status_json`
+/// (`export/`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomExport {
     pub room: Room,
@@ -744,26 +744,97 @@ pub struct RoomExport {
 
 /// One turn of a transcript of an export (section 8.1): the turn row (the
 /// member, the trigger, the state, the stored input with no marker, the
-/// token counts, the times) and its turn events in `idx` order. Issue 4.1
-/// can change the fields with section 8.1.
+/// token counts, the times) and its turn events in `idx` order. The export
+/// writes only the fields of section 8.1: never the session row ID.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnExport {
     pub turn: TurnRow,
     pub events: Vec<TurnEventRow>,
 }
 
-/// The M4 reads (`docs/design-m4.md`, section 4.2). Issue 4.1 builds them;
-/// until then each one returns [`StoreError::NotImplemented`].
+/// The turns of a room after a position (member join order, turn start
+/// time, turn ID), for [`Store::room_transcript_page`]. `?2` to `?5` is the
+/// position of the last turn of the page before (all `NULL`: the first
+/// page).
+const EXPORT_TURNS: &str = "SELECT t.id, t.member_id, t.session_id, t.trigger, t.state, \
+       t.input, t.context_tokens, t.context_window, t.input_tokens, t.output_tokens, \
+       t.started_at, t.ended_at \
+     FROM turns t JOIN members m ON m.id = t.member_id \
+     WHERE m.room_id = ?1 \
+       AND (?2 IS NULL OR (m.joined_seq, m.rowid, t.started_at, t.id) > (?2, ?3, ?4, ?5)) \
+     ORDER BY m.joined_seq, m.rowid, t.started_at, t.id LIMIT ?6";
+
+/// The sort position of one turn of a room ([`EXPORT_TURNS`]).
+const EXPORT_TURN_POSITION: &str = "SELECT m.joined_seq, m.rowid, t.started_at, t.id \
+     FROM turns t JOIN members m ON m.id = t.member_id WHERE t.id = ?1 AND m.room_id = ?2";
+
+/// The M4 reads (`docs/design-m4.md`, section 4.2): the room export.
 impl Store {
     /// The timeline part (section 8.1) in one read transaction: room,
     /// members (no token hash), messages, routing decisions, room events.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::NotFound`] for an unknown room, else a
+    /// [`StoreError`].
     pub async fn room_export(&self, room: &RoomId) -> StoreResult<RoomExport> {
-        let _ = room;
-        Err(StoreError::NotImplemented)
+        let mut tx = self.reader.begin().await?;
+        let row = sqlx::query(ROOM_BY_ID)
+            .bind(room.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound(format!("room {room}")));
+        };
+        let found = rows::room_from_row(&row)?;
+        let members = sqlx::query(MEMBERS_OF_ROOM)
+            .bind(room.as_str())
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(rows::member_from_row)
+            .collect::<StoreResult<Vec<_>>>()?;
+        let messages = sqlx::query(concat!(
+            "SELECT ",
+            message_columns!(),
+            " FROM messages m WHERE m.room_id = ? ORDER BY m.seq"
+        ))
+        .bind(room.as_str())
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(rows::message_from_row)
+        .collect::<StoreResult<Vec<_>>>()?;
+        let decisions = sqlx::query(concat!(
+            "SELECT ",
+            decision_columns!(),
+            " FROM routing_decisions WHERE room_id = ? ORDER BY seq"
+        ))
+        .bind(room.as_str())
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(rows::decision_from_row)
+        .collect::<StoreResult<Vec<_>>>()?;
+        let events = sqlx::query(concat!(
+            "SELECT ",
+            room_event_columns!(),
+            " FROM room_events WHERE room_id = ? ORDER BY id"
+        ))
+        .bind(room.as_str())
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(rows::room_event_from_row)
+        .collect::<StoreResult<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(RoomExport {
+            room: found,
+            members,
+            messages,
+            decisions,
+            events,
+        })
     }
 
     /// The transcripts (decision 5), one page at a time, so that a large
@@ -774,15 +845,63 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns [`StoreError::NotFound`] when `after` is not a turn of a
+    /// member of the room, else a [`StoreError`].
     pub async fn room_transcript_page(
         &self,
         room: &RoomId,
         after: Option<&TurnId>,
         limit: u32,
     ) -> StoreResult<Vec<TurnExport>> {
-        let _ = (room, after, limit);
-        Err(StoreError::NotImplemented)
+        let mut tx = self.reader.begin().await?;
+        let position: Option<(Seq, i64, UnixMillis, String)> =
+            match after {
+                None => None,
+                Some(turn) => {
+                    let position = sqlx::query_as(EXPORT_TURN_POSITION)
+                        .bind(turn.as_str())
+                        .bind(room.as_str())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    Some(position.ok_or_else(|| {
+                        StoreError::NotFound(format!("turn {turn} of room {room}"))
+                    })?)
+                }
+            };
+        let (seq, rowid, started_at, id) = match position {
+            Some((seq, rowid, started_at, id)) => {
+                (Some(seq), Some(rowid), Some(started_at), Some(id))
+            }
+            None => (None, None, None, None),
+        };
+        let turns = sqlx::query(EXPORT_TURNS)
+            .bind(room.as_str())
+            .bind(seq)
+            .bind(rowid)
+            .bind(started_at)
+            .bind(id)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(super::supervisor::turn_from_row)
+            .collect::<StoreResult<Vec<_>>>()?;
+        let mut page = Vec::with_capacity(turns.len());
+        for turn in turns {
+            let events = sqlx::query(
+                "SELECT turn_id, idx, type, payload_json FROM turn_events \
+                 WHERE turn_id = ? ORDER BY idx",
+            )
+            .bind(turn.id.as_str())
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(super::supervisor::turn_event_from_row)
+            .collect::<StoreResult<Vec<_>>>()?;
+            page.push(TurnExport { turn, events });
+        }
+        tx.commit().await?;
+        Ok(page)
     }
 }
 
@@ -2372,5 +2491,196 @@ mod m3_tests {
             ni(writer.measure_compaction(&a.id, 1).await.err().as_ref()),
         ];
         assert_eq!(results, [false; 17]);
+    }
+}
+
+/// The export reads (`docs/design-m4.md`, section 4.2; issue 4.1).
+#[cfg(test)]
+mod m4_tests {
+    use serde_json::json;
+
+    use super::super::NewTurn;
+    use super::super::hub::testing::{agent, human, room, send};
+    use super::*;
+    use crate::model::{RoomEventKind, Route, SessionOrigin, TurnEventKind, TurnTrigger};
+
+    /// Writes `count` turns of the member in a new session, each with
+    /// `index` + 1 events. Returns their IDs.
+    async fn turns(store: &Store, member: &MemberId, count: usize) -> Vec<TurnId> {
+        let supervisor = store.supervisor();
+        let session = supervisor
+            .open_session(
+                member,
+                &SessionId::new_v7(),
+                SessionOrigin::Started,
+                Route::Subscription,
+            )
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for index in 0..count {
+            let id = TurnId::new_v7();
+            supervisor
+                .begin_turn(&NewTurn {
+                    id: id.clone(),
+                    member: member.clone(),
+                    session: session.clone(),
+                    trigger: TurnTrigger::Delivery,
+                    input: format!("turn {index}"),
+                })
+                .await
+                .unwrap();
+            for idx in 0..=index {
+                let idx = u32::try_from(idx).unwrap();
+                supervisor
+                    .append_turn_event(&id, idx, TurnEventKind::Text, &json!({ "idx": idx }))
+                    .await
+                    .unwrap();
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    async fn store_with_a_still_clock() -> (tempfile::TempDir, Store) {
+        // A clock that does not move: each turn has the same `started_at`,
+        // so the turn ID decides the order in a member.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_with_clock(
+            &dir.path().join(super::super::DATABASE_FILE),
+            std::sync::Arc::new(crate::clock::ManualClock::new(1_000)),
+        )
+        .await
+        .unwrap();
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn room_export_reads_each_timeline_part_of_one_room() {
+        let (_dir, store) = store_with_a_still_clock().await;
+        let mut writer = store.take_hub_writer().unwrap();
+        let (alpha, beta) = (room("alpha"), room("beta"));
+        let h = human(&alpha);
+        let (a, b) = (agent(&alpha, "a"), agent(&alpha, "b"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let (other, other_human) = (agent(&beta, "c"), human(&beta));
+        writer
+            .create_room(&beta, &[other_human.clone(), other.clone()])
+            .await
+            .unwrap();
+        send(&mut writer, &alpha, &h, &[&a]).await;
+        send(&mut writer, &alpha, &h, &[&a, &b]).await;
+        send(&mut writer, &beta, &other_human, &[&other]).await;
+        writer
+            .append_room_event(&alpha.id, &RoomEventKind::Closed, 5)
+            .await
+            .unwrap();
+        writer.remove_member(&b.id, 7).await.unwrap();
+
+        let export = store.room_export(&alpha.id).await.unwrap();
+        assert_eq!(export.room, store.room(&alpha.id).await.unwrap().unwrap());
+        assert_eq!(export.members, store.members(&alpha.id).await.unwrap());
+        assert!(
+            export
+                .members
+                .iter()
+                .any(|member| member.id == b.id && member.removed_at.is_some())
+        );
+        assert_eq!(
+            export.messages,
+            store.messages(&alpha.id, Some(0), 100, None).await.unwrap()
+        );
+        assert_eq!(export.messages.len(), 2);
+        assert_eq!(
+            export.events,
+            store.room_events(&alpha.id, None, 100).await.unwrap()
+        );
+        assert!(export.decisions.is_empty());
+        assert!(matches!(
+            store.room_export(&RoomId::from("none")).await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn room_transcript_page_gives_each_turn_of_the_room_one_time_in_order() {
+        let (_dir, store) = store_with_a_still_clock().await;
+        let mut writer = store.take_hub_writer().unwrap();
+        let (alpha, beta) = (room("alpha"), room("beta"));
+        let (a, b, c) = (agent(&alpha, "a"), agent(&alpha, "b"), agent(&alpha, "c"));
+        // `b` is written first, so it comes first in the join order.
+        writer
+            .create_room(&alpha, &[human(&alpha), b.clone(), a.clone(), c.clone()])
+            .await
+            .unwrap();
+        let other = agent(&beta, "d");
+        writer
+            .create_room(&beta, &[human(&beta), other.clone()])
+            .await
+            .unwrap();
+        let mut of_a = turns(&store, &a.id, 3).await;
+        let mut of_b = turns(&store, &b.id, 4).await;
+        turns(&store, &other.id, 2).await;
+        of_a.sort();
+        of_b.sort();
+        let order: Vec<MemberId> = store
+            .members(&alpha.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|member| member.id)
+            .collect();
+        let mut expected = Vec::new();
+        for member in &order {
+            if *member == a.id {
+                expected.extend(of_a.clone());
+            } else if *member == b.id {
+                expected.extend(of_b.clone());
+            }
+        }
+
+        let mut read = Vec::new();
+        let mut after: Option<TurnId> = None;
+        loop {
+            let page = store
+                .room_transcript_page(&alpha.id, after.as_ref(), 2)
+                .await
+                .unwrap();
+            assert!(page.len() <= 2);
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.turn.id.clone());
+            read.extend(page);
+        }
+        let ids: Vec<TurnId> = read.iter().map(|turn| turn.turn.id.clone()).collect();
+        assert_eq!(ids, expected, "join order, then the turn order, no gap");
+        let supervisor = store.supervisor();
+        for turn in &read {
+            assert_eq!(
+                turn.events,
+                supervisor.turn_events(&turn.turn.id).await.unwrap()
+            );
+        }
+        assert_eq!(read.len(), 7);
+
+        // An empty room, and a position that is not a turn of the room.
+        assert!(
+            store
+                .room_transcript_page(&RoomId::from("none"), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let of_other = supervisor.turns_of(&other.id).await.unwrap();
+        for wrong in [TurnId::from("none"), of_other[0].id.clone()] {
+            assert!(matches!(
+                store.room_transcript_page(&alpha.id, Some(&wrong), 2).await,
+                Err(StoreError::NotFound(_))
+            ));
+        }
     }
 }

@@ -50,6 +50,22 @@ The answer belongs to the signature of the app. An ad-hoc signature is different
 
 Version 1 has no automatic update. To update, download the DMG of the new release and drag the app to Applications again. Replace the old copy. The first start of the new copy needs the steps of "The first start" again, and macOS can ask again for folder access.
 
+### Export a room
+
+Use **Export** in the actions of a room, or **Export room** in Settings, group "Data". Select Markdown or JSON. The app then opens a save panel, and you choose the file there. The app writes the file so that only your user account can read it (mode 0600). When the write fails, no partial file stays.
+
+**The export holds the full transcripts of the agents: file contents, command output, paths and branch names. It can hold secrets, for example keys in a file that an agent read. Check it before you share it.**
+
+An export holds the room and its settings, the members, each message, each routing decision and room event, and the transcript of each agent: each turn with its input, the text of the agent, each tool call with its input, each tool result, each error, each permission answer and each urgent message. It never holds a member token, a session ID, an environment variable, or the input of a permission request in the approvals tray (the tool call in the transcript holds the same tool input).
+
+You can delete a room only when it is closed. The delete removes the messages, the transcripts, the approvals (also the "Always allow" rules of its agents) and the other rows of the room from the database, and the scratch folder of each agent. SQLite writes zeros over the deleted content, and the app then empties the `-wal` file of the database. This step is best effort: when a read runs at the same time, old copies stay in the `-wal` file until a later checkpoint, at the latest when the app quits. The delete does not remove:
+
+- the worktrees of the agents and their branches (they stay on disk; "To remove the app" below tells how to remove them),
+- the files that you exported,
+- backups of the data folder (for example Time Machine), and copies that the file system keeps after an overwrite,
+- the log files (at `RUST_LOG=debug` they hold message bodies and tool inputs),
+- the session files of the CLIs (`~/.claude`, `~/.codex`), which the app never writes.
+
 ### Your data and the log files
 
 The app keeps its data in `~/Library/Application Support/dev.aichatrooms.app/`: the database (rooms, messages, transcripts) and the folder `logs/`.
