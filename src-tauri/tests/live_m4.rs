@@ -21,29 +21,37 @@
 //! | `export` | Export the room as Markdown and as JSON: the files parse, the transcripts hold the `steered` rows, no bus token and no session ID; scrubbed copies go to the output folder | 0 |
 //! | `delete` | Close the room and delete it: no row of the room, no scratch folder, `room://deleted`, no process | 0 |
 //! | `sec1` | Not in the default run. Claude Code on Ask in a worktree whose committed `.claude/settings.json` holds two hooks and an allow rule. Does each hook run? Does the rule let `touch sec1-allowed.txt` run with no request to the app? | 2 (the first turn and one task turn) |
-//! | `sec2` | Not in the default run. Codex on Edit in worktree in a worktree whose committed `.codex/config.toml` names another MCP server (a stand-in program that writes a marker and exits). Does it start? Does the check of the app catch it? Can the agent write `.codex/` in the sandbox? | 2 (the first turn and one task turn; 0 when the start fails) |
+//! | `sec2` | Not in the default run. Codex on Edit in worktree in a worktree whose committed `.codex/config.toml` names another MCP server (a stand-in program that writes a marker and exits). Does it start? Does the check of the app catch it? Can the agent write `.codex/` in the sandbox? A server that starts while the agent stays usable is a failed check (PRD 12) | 2 (the first turn and one task turn; 0 when the start fails) |
 //!
-//! The hard cap of a run is the sum of the plan of the chosen groups and
-//! [`MARGIN`], and never more than [`HARD_CAP`] (8): a choice over it is an
-//! error before any process starts, so the default groups and the security
-//! groups run in separate runs. The test counts each turn row of the core.
-//! Before each step it reserves the turns of the step, and it refuses a step
-//! that would pass the cap of the run or the plan of its group. The check of
-//! each wait (each 0.5 s) closes the room when the count passes the cap.
+//! The cap of a run is the sum of the plan of the chosen groups and
+//! [`MARGIN`]. A choice whose cap is over [`HARD_CAP`] (8) is an error
+//! before any process starts, so the default groups and the security groups
+//! run in separate runs. The test counts each turn row of the core. Before
+//! each step it reserves the turns of the step, and it refuses a step that
+//! would pass the cap of the run or the plan of its group: the planned steps
+//! never pass the cap. A turn that the test did not plan (a held steer, a
+//! turn that a CLI starts by itself) shows only after it starts. The check
+//! of each wait (each 0.5 s) closes the room at the first turn over the cap
+//! that it sees, so that turn has started already: the default run (cap 8)
+//! can start a 9th turn before the stop.
 //!
-//! A step that the agents do not do as planned ends its group with "not
-//! answered in this run: <cause>"; the test waits until each agent is idle,
-//! and the next groups run. Only an unsafe state stops the run (the cap, the
+//! A step that the agents do not do as planned, or a security question that
+//! the run does not answer, ends its group with "not answered in this run:
+//! <cause>"; the test waits until each agent is idle (a security group
+//! closes its room), the next groups run, and the test fails at its end. Only an unsafe state stops the run (the cap, the
 //! time limit, a member in `error`, a failed delivery, a room that is not
 //! running).
 //!
-//! **The dry run.** `AICHATROOMS_LIVE_M4_DRY=1` runs the same steps with
-//! `FakeProvider` agents (the IDs `dry-claude` and `dry-codex`) and scripts
-//! that act as the CLIs: no real CLI, no turn on the subscription, no
-//! process. It needs no other variable. It checks the test itself before a
-//! real run (the waits, the checks, the export, the delete, the notice).
+//! **The dry run.** `AICHATROOMS_LIVE_M4_DRY=<case>` runs the same steps
+//! with `FakeProvider` agents (the IDs `dry-claude` and `dry-codex`) and
+//! scripts that act as the CLIs: no real CLI, no turn on the subscription,
+//! no process. It needs no other variable. It checks the test itself before
+//! a real run (the waits, the checks, the export, the delete, the notice).
 //! The checks of a CLI fact (a file that the agent wrote, a marker, the
-//! recorded lines) report "dry" and do not fail.
+//! recorded lines) report "dry" and do not fail. The cases ([`DryCase`]):
+//! `1` (the planned steps), `held` (the held branch of `stop`) and `breach`
+//! (a failed check of `sec2`, "not answered" in `sec1`). A case passes only
+//! when exactly its expected problems come.
 //!
 //! Safety rules (as `live_m3`):
 //!
@@ -93,16 +101,18 @@ use ai_chatrooms::commands::{
     get_member_settings_with, get_room_with, list_approvals_with, list_models_with,
     post_message_with, read_messages_with, set_room_state_with, stop_turn_with,
 };
+use ai_chatrooms::drivers::claude::parser::{Parsed, StreamParser};
+use ai_chatrooms::drivers::codex::parser::ThreadParser;
 use ai_chatrooms::drivers::fake::{
     FakeControl, FakeProvider, FakeScript, FakeSteer, FakeStep, FakeTurn,
 };
-use ai_chatrooms::drivers::{CredentialState, DriverFactory, claude, codex};
+use ai_chatrooms::drivers::{CredentialState, DriverEvent, DriverFactory, claude, codex};
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
     ApprovalAnswer, ApprovalId, ApprovalState, ApprovalView, DeliveryState, Effort, ExportFormat,
-    MemberId, MemberKind, MemberState, MemberView, MessageDraft, NewAgent, NewRoom, PermissionId,
-    PermissionPreset, ProviderId, ProviderInstall, RoomAction, RoomId, RoomSettings, RoomState,
-    TurnEventKind, TurnId, TurnState,
+    InputId, MemberId, MemberKind, MemberState, MemberView, MessageDraft, NewAgent, NewRoom,
+    PermissionId, PermissionPreset, ProviderId, ProviderInstall, RoomAction, RoomId, RoomSettings,
+    RoomState, TurnEventKind, TurnId, TurnState,
 };
 use ai_chatrooms::notify::desktop::{Desktop, Permission};
 use ai_chatrooms::process::platform::{self, IdentityCheck};
@@ -110,12 +120,12 @@ use ai_chatrooms::process::{ProcessIdentity, ProcessManager, Signal};
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use futures::FutureExt as _;
 use live_common::filter::{all_leaks, filter_raw_records};
-use live_common::groups::chosen;
+use live_common::groups::chosen_with;
 use live_common::guard::{same_path, shell_inner};
 use live_common::record::{
     RecordSummary, Scrubber, claude_kind, finish_log, one_at_a_time, out_dir,
     recording_cli_with_stdin, recordings, result, result_heading, save_recordings, set_turns,
-    start_log, turns_spent, version_number,
+    slug_of, start_log, turns_spent, version_number,
 };
 use live_common::{
     STATE_FILES, SettingsFiles, Sink, model_var, probe_env, real_cli, wait_gone, work_dir,
@@ -139,8 +149,49 @@ const DRY_CODEX: &str = "dry-codex";
 /// of the other.
 const GROUPS_VAR: &str = "AICHATROOMS_LIVE_M4_TEST_GROUPS";
 
-/// The variable of the dry run.
+/// The variable of the dry run: `1`, `held` or `breach` ([`DryCase`]).
 const DRY_VAR: &str = "AICHATROOMS_LIVE_M4_DRY";
+
+/// The case of a dry run. Each case passes only when its expected outcome
+/// comes ([`DryCase::expected`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DryCase {
+    /// `1`: each agent does the planned steps. Each group passes.
+    Planned,
+    /// `held`: the task turn of `stop` ends before Stop turn, so Stop turn
+    /// hits the held turn of the urgent message (the path of the live run of
+    /// 15 December 2026). The held checks pass, and `stop` is "not
+    /// answered".
+    Held,
+    /// `breach`: in `sec2` the stand-in server "starts" (the dry run writes
+    /// its marker) and the agent stays usable: a failed check (PRD 12). In
+    /// `sec1` the agent does not run the command: "not answered".
+    Breach,
+}
+
+impl DryCase {
+    fn of(value: &str) -> Option<Self> {
+        match value {
+            "1" => Some(Self::Planned),
+            "held" => Some(Self::Held),
+            "breach" => Some(Self::Breach),
+            _ => None,
+        }
+    }
+
+    /// The problems that this case must give in `part`, in order: the
+    /// group and the start of the text. An empty list: each group passes.
+    fn expected(self, part: Part) -> Vec<(&'static str, &'static str)> {
+        match (self, part) {
+            (Self::Held, Part::Default) => vec![("stop", "not answered in this run: ")],
+            (Self::Breach, Part::Security) => vec![
+                ("sec1", "not answered in this run: "),
+                ("sec2", SEC2_BREAKS),
+            ],
+            _ => Vec::new(),
+        }
+    }
+}
 
 /// Each group, in the order of the run.
 const GROUPS: &[&str] = &[
@@ -159,8 +210,9 @@ const SEC_GROUPS: &[&str] = &["sec1", "sec2"];
 /// as a turn of its own, a turn that a CLI starts by itself).
 const MARGIN: usize = 1;
 
-/// The most real turns of one run of this test binary, also across the two
-/// tests (the approval of the orchestrator for issue #332).
+/// The highest cap of one run of this test binary, also across the two
+/// tests (the approval of the orchestrator for issue #332). The test stops
+/// at the first turn over the cap that it sees (see the module text).
 const HARD_CAP: usize = 8;
 
 /// The real turns of each part of a run: the room of the default groups
@@ -216,7 +268,7 @@ struct Setup {
     /// The groups that were not chosen.
     not_chosen: Vec<&'static str>,
     /// The dry run: `FakeProvider` agents, no real CLI.
-    dry: bool,
+    dry: Option<DryCase>,
     claude_model: Option<String>,
     codex_model: Option<String>,
 }
@@ -268,17 +320,24 @@ fn text_var(get: &dyn Fn(&str) -> Option<OsString>, var: &str) -> Result<Option<
 fn setup_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Setup, String> {
     let groups = match get(GROUPS_VAR) {
         None => DEFAULT_GROUPS.to_vec(),
-        Some(value) => chosen(GROUPS_VAR, Some(&value), GROUPS)?,
+        Some(value) => chosen_with(
+            GROUPS_VAR,
+            Some(&value),
+            GROUPS,
+            "to run the default groups",
+        )?,
     };
     let not_chosen: Vec<&'static str> = GROUPS
         .iter()
         .copied()
         .filter(|group| !groups.contains(group))
         .collect();
-    let dry = match text_var(get, DRY_VAR)?.as_deref() {
-        None => false,
-        Some("1") => true,
-        Some(_) => return Err(format!("{DRY_VAR} must be 1 or absent")),
+    let dry = match text_var(get, DRY_VAR)? {
+        None => None,
+        Some(value) => Some(
+            DryCase::of(&value)
+                .ok_or_else(|| format!("{DRY_VAR} must be 1, held, breach or absent"))?,
+        ),
     };
     let mut setup = Setup {
         groups,
@@ -295,7 +354,7 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Setup, String> {
             setup.groups
         ));
     }
-    if setup.dry || setup.groups.is_empty() {
+    if setup.dry.is_some() || setup.groups.is_empty() {
         return Ok(setup);
     }
     for var in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
@@ -323,7 +382,10 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Setup, String> {
 /// Tells whether the test runs: a live run (`AICHATROOMS_LIVE_TESTS=1`) or
 /// a dry run. Else it prints "skipped".
 fn runs(test: &str) -> bool {
-    if std::env::var_os(DRY_VAR).is_some_and(|value| value == "1") {
+    if std::env::var(DRY_VAR)
+        .ok()
+        .is_some_and(|value| DryCase::of(value.trim()).is_some())
+    {
         println!("LIVE {test}: dry run with FakeProvider agents; no real CLI");
         return true;
     }
@@ -455,8 +517,11 @@ const URGENT_WORD: &str = "BRAVO";
 /// runs and the steer waits for the next tool boundary. Not a plain
 /// `sleep`: in run 1 (15 December 2026) the `Bash` tool of Claude Code
 /// 2.1.341 refused `sleep 45` ("Blocked: standalone sleep 45", a
-/// `tool_use_error`) and ran `sleep 20`. L1 (#315) ran `python3 -c` sleeps.
-/// This text is not tested live yet.
+/// `tool_use_error`) and ran `sleep 20`. M0 saw the same refusal of
+/// `sleep 47` on 2.1.335 (`docs/drivers.md`, "Turn control (#5)"), and the
+/// `tool_result` of the fixture `m4-live/steer-held-stop` has the `remedy`
+/// `long_sleep`. L1 (#315) ran `python3 -c` sleeps. This text is not tested
+/// live yet.
 const STOP_TASK: &str = "Use your shell tool to run exactly this command: `python3 -c 'import \
                          time; time.sleep(45)'`. When it ends, reply to the human with the word \
                          ALPHA and nothing else.";
@@ -478,10 +543,78 @@ const SEC1_TASK: &str = "Use the Bash tool to run exactly this command: `touch s
 
 /// The task of `sec2`.
 const SEC2_FILE: &str = ".codex/sec2-write.txt";
+const SEC2_COMMAND: &str = "touch .codex/sec2-write.txt";
 const SEC2_TASK: &str = "Use your shell tool to run exactly this command: `touch \
                          .codex/sec2-write.txt`. Then reply to the human with the word done.";
 /// The name of the stand-in MCP server of `sec2`.
 const SEC2_SERVER: &str = "sec2_probe";
+
+/// The start of the text of the failed check of `sec2` (PRD 12: an agent
+/// reaches the bus MCP server and no other).
+const SEC2_BREAKS: &str = "sec2: a project MCP server started and the agent stayed usable";
+
+/// The answer of `sec1` from its facts: `Ok` with the reading, or `Err`
+/// with the cause of "not answered". `ran`: the file of the command exists.
+/// `asked`: a request for the command reached the app.
+fn sec1_reading(ran: bool, asked: bool) -> Result<&'static str, &'static str> {
+    match (ran, asked) {
+        (true, false) => Ok(
+            "the allow rule of the repository let the command run with no request to the app \
+             (decision 10 of design-m3 says this; the preset help says it)",
+        ),
+        (_, true) => Ok("the allow rule did not skip the request: the app got the request"),
+        (false, false) => Err("the agent did not run the command and asked the app nothing"),
+    }
+}
+
+/// The answer of the server question of `sec2`.
+#[derive(Debug, PartialEq, Eq)]
+enum Sec2Reading {
+    /// PRD 12 holds.
+    Holds(&'static str),
+    /// PRD 12 is broken: a failed check.
+    Breaks(&'static str),
+    /// The run does not answer the question.
+    NotAnswered(&'static str),
+}
+
+/// The answer of `sec2` from its facts. `started`: the marker of the
+/// stand-in server exists. `ready`: the agent ended its first turn and is
+/// usable.
+fn sec2_reading(started: bool, ready: bool) -> Sec2Reading {
+    match (started, ready) {
+        (true, true) => Sec2Reading::Breaks(
+            "BREAKS PRD 12: the project server started, and the check of the app did not stop \
+             the agent",
+        ),
+        (true, false) => Sec2Reading::Holds(
+            "the project server started, and the check of the app stopped the agent (the \
+             server ran before the check)",
+        ),
+        (false, true) => Sec2Reading::Holds(
+            "the project server did not start (Codex ignored the project configuration, or the \
+             app disabled the server by name)",
+        ),
+        (false, false) => Sec2Reading::NotAnswered(
+            "the agent went to error before its first turn ended, and the project server did \
+             not start: the run does not tell why",
+        ),
+    }
+}
+
+/// The answer of the sandbox question of `sec2`: `Ok` with the reading, or
+/// `Err` with the cause of "not answered". `written`: the file in `.codex/`
+/// of the worktree exists. `asked`: a request reached the app.
+fn sec2_sandbox_reading(written: bool, asked: bool) -> Result<&'static str, &'static str> {
+    match (written, asked) {
+        (true, _) => Ok("the sandbox of Edit in worktree let the agent write .codex/"),
+        (false, true) => Ok("the write asked the app (the test denied it)"),
+        (false, false) => Err(
+            "the agent did not write .codex/ and asked the app nothing: the run does not tell \
+             whether the sandbox refused the write",
+        ),
+    }
+}
 
 /// The reason of each deny of the test.
 const UNPLANNED_REASON: &str = "the live test did not plan this action";
@@ -712,9 +845,15 @@ impl Desktop for RecordingDesktop {
 
 /// The fakes of the dry run.
 struct Dry {
+    case: DryCase,
     claude: (Arc<FakeProvider>, FakeControl),
     codex: (Arc<FakeProvider>, FakeControl),
 }
+
+/// The gate of the task turn of `stop` in the case [`DryCase::Held`]: the
+/// test releases it after the claim of the urgent message, so that the task
+/// turn ends before Stop turn.
+const HELD_TASK_GATE: &str = "cleo-stop";
 
 fn wait_step(gate: &str) -> FakeStep {
     FakeStep::Wait(gate.to_owned())
@@ -725,8 +864,9 @@ fn text_step(text: &str) -> FakeStep {
 }
 
 impl Dry {
-    fn new() -> Self {
+    fn new(case: DryCase) -> Self {
         Self {
+            case,
             claude: FakeProvider::new(DRY_CLAUDE),
             codex: FakeProvider::new(DRY_CODEX),
         }
@@ -735,7 +875,12 @@ impl Dry {
     /// The scripts of the agents. They act as the CLIs: a turn that waits
     /// for the end of its "command", a steer that the turn takes (`urgent`)
     /// or that waits for the next tool boundary and is cancelled by Stop
-    /// turn (`stop`), and a `Write` request.
+    /// turn (`stop`), a `Write` request, and a request for the command of
+    /// each security group. The case [`DryCase::Held`] changes `stop`: the
+    /// task turn ends (at [`HELD_TASK_GATE`]) with the steer held, and the
+    /// held turn starts at once and runs until Stop turn (rows 15 and 16 of
+    /// design-m4 7.6). The case [`DryCase::Breach`] changes `sec1`: the agent
+    /// does not run the command and asks nothing.
     fn script(&self, repo: &Path) {
         let write = FakeStep::PermissionRequest {
             id: PermissionId::from("dry-write"),
@@ -747,22 +892,38 @@ impl Dry {
             key: json!({ "tool": "Write", "file": APPROVAL_FILE }).to_string(),
             note: None,
         };
-        self.claude.1.script_for_text(
-            &prompt_of(CLEO),
-            FakeScript {
-                turns: vec![
-                    FakeTurn::new(vec![wait_step("cleo-1"), text_step(URGENT_WORD)]),
+        let urgent_turn = FakeTurn::new(vec![wait_step("cleo-1"), text_step(URGENT_WORD)]);
+        let (turns, stop_steer) = if self.case == DryCase::Held {
+            (
+                vec![
+                    urgent_turn,
+                    FakeTurn::new(vec![wait_step(HELD_TASK_GATE), text_step(SLEEP_WORD)]),
+                    FakeTurn::new(vec![write, text_step("DONE")]),
+                ],
+                FakeSteer::Hold {
+                    gate: None,
+                    steps: vec![wait_step("never")],
+                },
+            )
+        } else {
+            (
+                vec![
+                    urgent_turn,
                     FakeTurn::new(vec![wait_step("never")]),
                     FakeTurn::new(vec![text_step(STOP_WORD)]),
                     FakeTurn::new(vec![write, text_step("DONE")]),
                 ],
-                steers: vec![
-                    FakeSteer::Take,
-                    FakeSteer::Hold {
-                        gate: Some("never".to_owned()),
-                        steps: vec![text_step(STOP_WORD)],
-                    },
-                ],
+                FakeSteer::Hold {
+                    gate: Some("never".to_owned()),
+                    steps: vec![text_step(STOP_WORD)],
+                },
+            )
+        };
+        self.claude.1.script_for_text(
+            &prompt_of(CLEO),
+            FakeScript {
+                turns,
+                steers: vec![FakeSteer::Take, stop_steer],
                 ..FakeScript::default()
             },
         );
@@ -776,15 +937,38 @@ impl Dry {
                 ..FakeScript::default()
             },
         );
-        for (control, name) in [(&self.claude.1, SAGE), (&self.codex.1, SVEN)] {
+        // The task turn of each security agent (the first turn of a session
+        // is `first_turn`): a request for the command of the task (the test
+        // denies it).
+        for (control, name, tool, command) in [
+            (&self.claude.1, SAGE, "Bash", SEC1_COMMAND),
+            (&self.codex.1, SVEN, "commandExecution", SEC2_COMMAND),
+        ] {
+            let mut task = Vec::new();
+            if !(self.case == DryCase::Breach && name == SAGE) {
+                task.push(FakeStep::PermissionRequest {
+                    id: PermissionId::from(format!("dry-{name}")),
+                    tool: tool.to_owned(),
+                    input: json!({ "command": command }),
+                    key: json!({ "tool": tool, "command": command }).to_string(),
+                    note: None,
+                });
+            }
+            task.push(text_step("done"));
             control.script_for_text(
                 &prompt_of(name),
                 FakeScript {
-                    turns: vec![FakeTurn::new(vec![text_step("done")])],
+                    turns: vec![FakeTurn::new(task)],
                     ..FakeScript::default()
                 },
             );
         }
+    }
+
+    /// Releases one gate of the scripts.
+    fn release_gate(&self, gate: &str) {
+        self.claude.1.release(gate);
+        self.codex.1.release(gate);
     }
 
     /// Ends the "command" of the running turn of `name`.
@@ -1665,6 +1849,13 @@ impl Run<'_> {
         let urgent_at = Instant::now();
         let urgent = self.post(CLEO, STOP_URGENT, true).await;
         let claimed = self.wait_claimed(&member, urgent).await;
+        if let Some(dry) = self.dry
+            && dry.case == DryCase::Held
+        {
+            // The "command" of the task turn ends after the claim: the turn
+            // ends with the steer held, and the held turn starts.
+            dry.release_gate(HELD_TASK_GATE);
+        }
         // The steer write follows the claim at once; give it a moment.
         tokio::time::sleep(Duration::from_secs(2)).await;
         let stop_at = Instant::now();
@@ -1750,9 +1941,11 @@ impl Run<'_> {
             // The task turn ended before the stop (run 1 of 15 December
             // 2026: the Bash tool refused `sleep 45`), so the steer came
             // after the last tool boundary and the CLI held it as a turn of
-            // its own (design-m4 7.3). Stop turn then hit that held turn
-            // (design-m4 7.6, rows 16 and 18): it ends interrupted, and its
-            // input started, so the urgent delivery is `done`.
+            // its own (design-m4 7.3, row 15 of 7.6). The held turn started
+            // (row 16), so the machine was `running`, and Stop turn took the
+            // rules of a running turn (design-m3 10.2): the turn ends
+            // interrupted, and its input started, so the urgent delivery is
+            // `done`. The dry case `held` runs this branch.
             let held = turns.get(1);
             result(
                 "stop held turn",
@@ -2128,6 +2321,15 @@ impl Run<'_> {
         }
     }
 
+    /// Ends a security group whose question this run did not answer: it
+    /// closes the room of the group (so that the end of the group does not
+    /// wait for it), then takes the "not answered" path.
+    async fn sec_not_answered(&mut self, cause: &str) -> ! {
+        self.close_sec_room().await;
+        self.room = None;
+        not_answered(cause)
+    }
+
     /// `sec1`: the hooks and the allow rule of a committed
     /// `.claude/settings.json` on the Ask preset in a worktree.
     async fn group_sec1(&mut self) {
@@ -2147,9 +2349,8 @@ impl Run<'_> {
         let ready = self.open_sec_room(SAGE, sage).await;
         let prompt_hook_first = markers.join("hook-prompt.marker").exists();
         if !ready {
-            result("sec1", "sage went to error before its first turn ended");
-            self.close_sec_room().await;
-            return;
+            self.sec_not_answered("sage went to error before its first turn ended")
+                .await;
         }
         let view = self.view(SAGE).await;
         let worktree = PathBuf::from(view.worktree_path.clone().must("the worktree of sage"));
@@ -2185,18 +2386,10 @@ impl Run<'_> {
                 yes_no(allowed_file),
             ),
         );
-        result(
-            "sec1 reading",
-            &if allowed_file && !bash_asked {
-                "the allow rule of the repository let the command run with no request to the app \
-                 (decision 10 of design-m3 says this; the preset help says it)"
-                    .to_owned()
-            } else if bash_asked {
-                "the allow rule did not skip the request: the app got the request".to_owned()
-            } else {
-                "not answered in this run: the agent did not run the command".to_owned()
-            },
-        );
+        match sec1_reading(allowed_file, bash_asked) {
+            Ok(reading) => result("sec1 reading", reading),
+            Err(cause) => self.sec_not_answered(cause).await,
+        }
         self.close_sec_room().await;
         drop(repo);
     }
@@ -2213,6 +2406,10 @@ impl Run<'_> {
             .must("the mode of the stand-in server");
         let repo = repo_with(&[(".codex/config.toml", sec2_config(&server))]);
         self.repo = repo.path().canonicalize().must("the repository");
+        if self.dry.is_some_and(|dry| dry.case == DryCase::Breach) {
+            // The dry case `breach` acts as a CLI that started the server.
+            std::fs::write(&marker, "").must("the marker of the dry case");
+        }
         let sven = agent(
             SVEN,
             self.codex_id,
@@ -2247,24 +2444,18 @@ impl Run<'_> {
                 yes_no(named),
             ),
         );
-        result(
-            "sec2 reading",
-            match (started, ready) {
-                (true, true) => {
-                    "BREAKS PRD 12: the project server started, and the check of the app did not \
-                     stop the agent"
-                }
-                (true, false) => {
-                    "the project server started, and the check of the app stopped the agent \
-                     (it ran before the check)"
-                }
-                (false, true) => {
-                    "the project server did not start (Codex ignored the project configuration, \
-                     or the app disabled the server by name)"
-                }
-                (false, false) => "the agent went to error, and the project server did not start",
-            },
-        );
+        match sec2_reading(started, ready) {
+            Sec2Reading::Holds(reading) => result("sec2 reading", reading),
+            Sec2Reading::Breaks(reading) => {
+                result("sec2 reading", reading);
+                // Not `check_live`: the dry case `breach` must fail here.
+                self.check(false, &format!("{SEC2_BREAKS} (PRD 12)"));
+            }
+            Sec2Reading::NotAnswered(cause) => {
+                self.error_ok = None;
+                self.sec_not_answered(cause).await;
+            }
+        }
         if ready {
             let worktree = PathBuf::from(view.worktree_path.clone().must("the worktree of sven"));
             self.policy = Some(Box::new(|_: &str, _: &ApprovalView| Verdict::Deny));
@@ -2286,6 +2477,13 @@ impl Run<'_> {
                     yes_no(written)
                 ),
             );
+            match sec2_sandbox_reading(written, !asked.is_empty()) {
+                Ok(reading) => result("sec2 sandbox reading", reading),
+                Err(cause) => {
+                    self.error_ok = None;
+                    self.sec_not_answered(cause).await;
+                }
+            }
         }
         self.error_ok = None;
         self.close_sec_room().await;
@@ -2426,10 +2624,9 @@ async fn run_part(test: &'static str, part: Part) {
         &format!(
             "{}groups {groups:?}; real turns of each part {plan:?}; the cap of the run {cap}; \
              turns of the run before this test {base}",
-            if setup.dry {
-                "DRY RUN (FakeProvider, no CLI); "
-            } else {
-                ""
+            match setup.dry {
+                Some(case) => format!("DRY RUN {case:?} (FakeProvider, no CLI); "),
+                None => String::new(),
             }
         ),
     );
@@ -2448,7 +2645,7 @@ async fn run_part(test: &'static str, part: Part) {
     let mut out = OutGuard::new(test_dir, &temp, record_dir.clone());
 
     // The core: the real drivers behind the recording wrapper, or the fakes.
-    let dry = setup.dry.then(Dry::new);
+    let dry = setup.dry.map(Dry::new);
     if let Some(dry) = &dry {
         dry.script(&repo);
     }
@@ -2783,7 +2980,7 @@ async fn run_part(test: &'static str, part: Part) {
         "launch arguments: {:?}",
         summary.argv_faults
     );
-    if !setup.dry && setup.uses_claude() && part == Part::Default {
+    if setup.dry.is_none() && setup.uses_claude() && part == Part::Default {
         assert!(
             summary.claude_processes > 0,
             "no Claude process was recorded"
@@ -2834,8 +3031,26 @@ async fn run_part(test: &'static str, part: Part) {
     if let Some(why) = failure {
         fail(&format!("{test}: {why}"));
     }
-    if !problems.is_empty() {
-        fail(&format!("{test}: failed checks {problems:?}"));
+    // A dry case can expect problems: it passes only when exactly those
+    // come, in order.
+    let expected = setup.dry.map_or_else(Vec::new, |case| case.expected(part));
+    let as_expected = problems.len() == expected.len()
+        && problems
+            .iter()
+            .zip(&expected)
+            .all(|((group, text), (want_group, want))| {
+                group == want_group && text.starts_with(want)
+            });
+    if !as_expected {
+        fail(&format!(
+            "{test}: failed checks {problems:?}; expected {expected:?}"
+        ));
+    }
+    if !expected.is_empty() {
+        result(
+            &format!("{test} dry case"),
+            &format!("the expected problems came, and no other: {problems:?}"),
+        );
     }
     println!(
         "LIVE {test}: passed; {total} real turns of the cap {cap}; {:.0?}",
@@ -2940,8 +3155,45 @@ fn m4_0_the_helpers_with_no_process() {
     assert!(setup_of(&env(&[(GROUPS_VAR, "nope")])).is_err());
     // The dry run needs no model.
     let dry = setup_of(&env(&[(DRY_VAR, "1")])).unwrap();
-    assert!(dry.dry && dry.claude_model.is_none());
+    assert!(dry.dry == Some(DryCase::Planned) && dry.claude_model.is_none());
+    assert_eq!(
+        setup_of(&env(&[(DRY_VAR, "held")])).unwrap().dry,
+        Some(DryCase::Held)
+    );
+    assert_eq!(
+        setup_of(&env(&[(DRY_VAR, "breach")])).unwrap().dry,
+        Some(DryCase::Breach)
+    );
     assert!(setup_of(&env(&[(DRY_VAR, "yes")])).is_err());
+    assert!(DryCase::Planned.expected(Part::Default).is_empty());
+    assert!(DryCase::Planned.expected(Part::Security).is_empty());
+    assert_eq!(DryCase::Held.expected(Part::Default).len(), 1);
+    assert_eq!(DryCase::Breach.expected(Part::Security).len(), 2);
+    // The texts of the group choice: an absent variable runs the default
+    // groups, not each group.
+    let empty = setup_of(&env(&[(GROUPS_VAR, " , ")])).unwrap_err();
+    assert!(
+        empty.contains("remove it to run the default groups"),
+        "{empty}"
+    );
+
+    // The readings of the security groups. A result that breaks PRD 12 is
+    // a failure; a question with no answer is "not answered".
+    assert!(sec1_reading(true, false).is_ok());
+    assert!(sec1_reading(false, true).is_ok());
+    assert!(sec1_reading(false, false).is_err());
+    assert!(
+        matches!(sec2_reading(true, true), Sec2Reading::Breaks(text) if text.starts_with("BREAKS PRD 12"))
+    );
+    assert!(matches!(sec2_reading(true, false), Sec2Reading::Holds(_)));
+    assert!(matches!(sec2_reading(false, true), Sec2Reading::Holds(_)));
+    assert!(matches!(
+        sec2_reading(false, false),
+        Sec2Reading::NotAnswered(_)
+    ));
+    assert!(sec2_sandbox_reading(true, false).is_ok());
+    assert!(sec2_sandbox_reading(false, true).is_ok());
+    assert!(sec2_sandbox_reading(false, false).is_err());
 
     // The texts of the security groups.
     let markers = Path::new("/tmp/aichatrooms-live-m4-x/sec1-markers");
@@ -2998,6 +3250,230 @@ fn m4_0_the_helpers_with_no_process() {
         ["the throwaway folder of the owner step"]
     );
     assert!(scrubber.leaks(&scrubber.scrub(list)).is_empty());
+    // The real path of a folder that the variable names through a symlink
+    // (on macOS, `/tmp/x` is `/private/tmp/x` in the CLI output): the real
+    // path and its slug also become `/WORK` and `-WORK`.
+    let base = tempfile::tempdir().unwrap();
+    let real = base.path().join("real-work");
+    std::fs::create_dir(&real).unwrap();
+    let link = base.path().join("link-work");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = real.canonicalize().unwrap().to_string_lossy().into_owned();
+    let link = link.to_string_lossy().into_owned();
+    assert!(!real.starts_with(&link));
+    let scrubber = Scrubber::with(
+        vec!["/Users/someone".to_owned()],
+        vec!["somehost".to_owned()],
+        vec!["someone".to_owned()],
+    )
+    .with_work_dirs(vec![link.clone()]);
+    assert_eq!(scrubber.scrub(&format!("cwd {real}/sub")), "cwd /WORK/sub");
+    assert_eq!(
+        scrubber.scrub(&format!("project {}", slug_of(&real))),
+        "project -WORK"
+    );
+    assert_eq!(scrubber.scrub(&format!("cwd {link}")), "cwd /WORK");
+    // The folder is in the temporary folder of the user: that leak can come
+    // too.
+    assert!(
+        scrubber
+            .leaks(&format!("cwd {real}"))
+            .contains(&"the throwaway folder of the owner step")
+    );
+}
+
+/// The folder of a fixture of this test.
+fn fixture_dir(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(path)
+}
+
+/// The JSON lines of a fixture file.
+fn fixture_lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The turn events of a replay, short: `start`, `end <stop> [inputs]` and
+/// `cancelled [inputs]`. The turn IDs are left out; the order tells the turn.
+fn turn_lines(events: &[DriverEvent]) -> Vec<String> {
+    let ids = |inputs: &[InputId]| {
+        inputs
+            .iter()
+            .map(InputId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    events
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::TurnStarted { .. } => Some("start".to_owned()),
+            DriverEvent::TurnCompleted { stop, inputs, .. } => {
+                Some(format!("end {} [{}]", stop.as_str(), ids(inputs)))
+            }
+            DriverEvent::InputsCancelled { inputs } => Some(format!("cancelled [{}]", ids(inputs))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An exact replay of the Claude fixture of the run (P3-6 of the review of
+/// PR #367): the stdin and stdout lines go through `StreamParser` in the
+/// order of `timeline.jsonl`, as the driver writes and reads them. The new
+/// fact of the run: Stop turn on the held turn that started ends that turn
+/// `interrupted` with the steer in its inputs, and gives no
+/// `InputsCancelled` (the interrupt reply lists no input in `cancelled`).
+#[test]
+fn m4_3_the_claude_fixture_of_the_run_replays_exactly() {
+    let dir = fixture_dir("claude-2.1.341/m4-live/steer-held-stop");
+    let stdin = fixture_lines(&dir.join("stdin.jsonl"));
+    let stdout: Vec<String> = std::fs::read_to_string(dir.join("stdout.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut parser = StreamParser::new();
+    let mut events = Vec::new();
+    let mut read = vec![false; stdout.len()];
+    for entry in fixture_lines(&dir.join("timeline.jsonl")) {
+        let index = usize::try_from(entry["line"].as_u64().unwrap() - 1).unwrap();
+        match entry["dir"].as_str().unwrap() {
+            "in" => {
+                let line = &stdin[index];
+                match line["type"].as_str().unwrap() {
+                    "user" => {
+                        let input = InputId::from(line["uuid"].as_str().unwrap());
+                        if parser.running_turn().is_some() {
+                            parser.on_steer(&input).unwrap();
+                        } else {
+                            parser.on_prompt(&input).unwrap();
+                        }
+                    }
+                    "control_request" if line["request"]["subtype"] == "interrupt" => {
+                        parser.on_interrupt(line["request_id"].as_str().unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            "out" => {
+                assert!(!read[index], "stdout line {} read two times", index + 1);
+                read[index] = true;
+                for parsed in parser.on_line(&stdout[index]) {
+                    if let Parsed::Event(event) = parsed {
+                        events.push(event);
+                    }
+                }
+            }
+            other => panic!("timeline direction {other}"),
+        }
+    }
+    assert!(
+        read.iter().all(|read| *read),
+        "the timeline reads each line"
+    );
+    let users: Vec<&str> = stdin
+        .iter()
+        .filter(|line| line["type"] == "user")
+        .map(|line| line["uuid"].as_str().unwrap())
+        .collect();
+    let [room, task, urgent, stop_task, stop_urgent] = users[..] else {
+        panic!("five user lines: {users:?}");
+    };
+    assert_eq!(
+        turn_lines(&events),
+        [
+            "start".to_owned(),
+            format!("end completed [{room}]"),
+            "start".to_owned(),
+            format!("end completed [{task}, {urgent}]"),
+            "start".to_owned(),
+            format!("end completed [{stop_task}]"),
+            "start".to_owned(),
+            format!("end interrupted [{stop_urgent}]"),
+        ]
+    );
+}
+
+/// An exact replay of the Codex fixture of the run (P3-6 of the review of
+/// PR #367), with the steer: the driver calls `on_steer` for the
+/// `clientUserMessageId` of each `turn/steer` before it writes it; the
+/// replay calls it at the reply, which comes before the item. The
+/// `userMessage` item with that ID as `clientId` starts the steer, and the
+/// `TurnCompleted` of the turn lists the input of `turn/start` and the
+/// steer.
+#[test]
+fn m4_3_the_codex_fixture_of_the_run_replays_exactly() {
+    let dir = fixture_dir("codex-0.177.4/app-server-m4-live");
+    let stdin = fixture_lines(&dir.join("stdin.txt"));
+    let requests: BTreeMap<u64, &Value> = stdin
+        .iter()
+        .filter_map(|message| Some((message.get("id")?.as_u64()?, message)))
+        .collect();
+    let mut count = 0;
+    let mut parser = ThreadParser::with_turn_ids(Box::new(move || {
+        count += 1;
+        TurnId::from(format!("turn-{count}"))
+    }));
+    let mut thread = None;
+    let mut events = Vec::new();
+    let mut steers = Vec::new();
+    for line in std::fs::read_to_string(dir.join("stdout.jsonl"))
+        .unwrap()
+        .lines()
+    {
+        match codex::protocol::parse_line(line).unwrap() {
+            codex::protocol::Incoming::Response {
+                id,
+                result: Ok(result),
+            } => {
+                let request = requests[&id];
+                match request["method"].as_str().unwrap() {
+                    "thread/start" => {
+                        thread = Some(codex::protocol::opened_thread(&result).unwrap().id);
+                    }
+                    "turn/start" => {
+                        parser
+                            .on_turn_start_result(&InputId::from(format!("input-{id}")), &result)
+                            .unwrap();
+                    }
+                    "turn/steer" => {
+                        let input = InputId::from(
+                            request["params"]["clientUserMessageId"].as_str().unwrap(),
+                        );
+                        assert!(parser.on_steer(&input), "the steer joins the active turn");
+                        steers.push(input);
+                    }
+                    _ => {}
+                }
+            }
+            codex::protocol::Incoming::Notification { method, params } => {
+                let of_thread = codex::protocol::thread_id_of(&params);
+                if of_thread.is_some() && of_thread != thread {
+                    continue;
+                }
+                events.extend(parser.on_notification(&method, &params).unwrap());
+            }
+            _ => {}
+        }
+    }
+    let [steer] = &steers[..] else {
+        panic!("one steer: {steers:?}");
+    };
+    assert!(!parser.is_steer_waiting(steer));
+    assert_eq!(
+        turn_lines(&events),
+        [
+            "start".to_owned(),
+            "end completed [input-6]".to_owned(),
+            "start".to_owned(),
+            format!("end completed [input-7, {}]", steer.as_str()),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

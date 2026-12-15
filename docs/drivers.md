@@ -3673,7 +3673,7 @@ For cleanup alone: the process per turn has nothing to clean while idle, but it 
 | Can the child read a login in the macOS Keychain | Yes. This answers PRD 5 (f). `claude auth status --json` and one real turn work from a child of the GUI-launched app, with the probe and with no probe, with the linker signature and with an ad-hoc bundle signature. Codex reads `~/.codex/auth.json` and also works. |
 | macOS permission prompts | None came up in 3 GUI starts and 6 real turns. No child waited: each turn ended in 1.1 to 2.9 s. The system log has no TCC request for the bundle and no `SecurityAgent` line. Not tested: a working directory in Documents, Desktop or Downloads. |
 
-Not final: no run started with a double-click in Finder. The 3 GUI starts used LaunchServices (`open`) and launchd. See "How the app started" and "Not tested" below.
+Not final: no run started with a double-click in Finder. The 3 GUI starts used LaunchServices (`open`) and launchd. See "How the app started" and "Not tested" below. The owner session of "The M4 live test (#332)" (F1, L3 and L4 on one release build) gives the evidence of a double-click, and replaces the owner step F0 ("#33: what the session proves").
 
 #### Finder-launched app details (#33)
 
@@ -4392,7 +4392,7 @@ Other facts of L2:
 
 ### F0: the spike bundle of #33
 
-The agent of #315 built `spikes/target/SpikeFinder.app` on 14 December 2026 with `finder/build-app.sh --label finder --turns none` (no turn, no CLI started by the build). The owner step F0 (design-m4 11.2) waits for the owner. A follow-up commit adds its scrubbed result here and in "Agent CLIs from a Finder-launched app (#33)".
+The agent of #315 built `spikes/target/SpikeFinder.app` on 14 December 2026 with `finder/build-app.sh --label finder --turns none` (no turn, no CLI started by the build). The owner step F0 (design-m4 11.2) waits for the owner. A follow-up commit adds its scrubbed result here and in "Agent CLIs from a Finder-launched app (#33)". Superseded (#332): the owner session of "The M4 live test (#332)" starts the release bundle from Finder, so F0 is not run (see "#33: what the session proves").
 
 ### The run
 
@@ -4496,7 +4496,7 @@ L5.4 tests the change from a key to ChatGPT. The case of the open item is the op
 | `sec1` | Not in the default run (see "The security checks", below) | 2 |
 | `sec2` | Not in the default run (see "The security checks", below) | 2 |
 
-`AICHATROOMS_LIVE_M4_TEST_GROUPS` selects groups (a comma list; the rules of `live_common::groups`). With no variable, the default groups run (`urgent`, `stop`, `approval`, `export`, `delete`), and `sec1` and `sec2` do not. The hard cap of a run is the plan of the chosen groups plus 1, and never more than 8 real turns. A choice over 8 (for example the default groups and a security group together) is an error before any process starts. The test counts each turn row of the core, reserves the turns of each step before it starts, and closes the room when the count passes the cap.
+`AICHATROOMS_LIVE_M4_TEST_GROUPS` selects groups (a comma list; the rules of `live_common::groups`). With no variable, the default groups run (`urgent`, `stop`, `approval`, `export`, `delete`), and `sec1` and `sec2` do not. The cap of a run is the plan of the chosen groups plus 1 turn (8 for the default groups, 5 for `sec1,sec2`). A choice whose cap is over 8 (for example the default groups and a security group together) is an error before any process starts. The test counts each turn row of the core and reserves the turns of each planned step before the step starts, so the planned steps never pass the cap. A turn that the test did not plan (a held steer, a turn that a CLI starts by itself) shows only after it started. The test closes the room at the first turn over the cap that it sees (one check each 0.5 s). Thus the default run can start a 9th turn before the stop: the room turn budget does not bound a held steer (design-m4 7.6).
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
@@ -4505,7 +4505,10 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 
 - Unset `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` first. The test refuses to start when one is set: it runs on the subscription login only.
 - Without `AICHATROOMS_LIVE_TESTS=1`, each test prints "skipped" and starts no process.
-- **The dry run.** `AICHATROOMS_LIVE_M4_DRY=1` runs the same steps with `FakeProvider` agents (`dry-claude`, `dry-codex`) whose scripts act as the CLIs. It starts no CLI, spends no turn and needs no other variable. Run it after each change of the test, before a real run. The checks of a CLI fact (a file that the agent wrote, a marker, the recorded lines) report "dry" and do not fail.
+- **The dry run.** `AICHATROOMS_LIVE_M4_DRY=<case>` runs the same steps with `FakeProvider` agents (`dry-claude`, `dry-codex`) whose scripts act as the CLIs. It starts no CLI, spends no turn and needs no other variable. Run each case after each change of the test, before a real run. The checks of a CLI fact (a file that the agent wrote, a marker, the recorded lines) report "dry" and do not fail. Each case passes only when it gives exactly its expected problems:
+  - `1`: each agent does the planned steps. Each group passes.
+  - `held` (default groups): the task turn of `stop` ends before Stop turn, and Stop turn hits the held turn of the urgent message (the path of the run of 15 December 2026). The checks of that path pass, and `stop` is "not answered".
+  - `breach` (with `AICHATROOMS_LIVE_M4_TEST_GROUPS=sec1,sec2`): in `sec2` the dry run writes the marker of the stand-in server, and the agent stays usable: the failed check "BREAKS PRD 12". In `sec1` the agent does not run the command and asks nothing: "not answered".
 - The results go to `src-tauri/target/tmp/live/live_m4-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`): `results.md`, `records/m4/` (the filtered and scrubbed stdout, stdin and arguments of each CLI process), `exports/` and `core-m4.log`. The leak check reads each file at the end.
 - The safety rules of `live_m3` apply: throwaway folders, `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CEILING_DIRECTORIES` for each git command of the agents, `--strict-mcp-config` and no `--bare` on each Claude process (the end of the run checks the recorded arguments), the bus URL only in the MCP configuration file or the thread `config` on stdin, each process through the process manager, and the settings files of the CLIs unchanged (size, modification time, change time and inode; never read).
 
@@ -4518,7 +4521,7 @@ One run of the default groups, with claude 2.1.341 (`haiku`, effort `low`) and c
 | Room | Both first turns ended `ready`. |
 | `urgent`, Claude Code | **Passed.** The first tool call (`Bash` `sleep 20`) came 1.0 s after the start of the turn. The urgent post came 5.0 s after the start; the hub claimed it 63 ms later, and the driver wrote the steer at once. The CLI answered `command_lifecycle` `queued`, and `started` 16.7 s later, after the `tool_result` of `sleep 20` (the next tool boundary). One `result` listed the prompt and the steer in `user_message_uuids`. One turn; both deliveries `done`; one `steered` row in that turn; the reply had BRAVO and not ALPHA. |
 | `urgent`, Codex | **Passed.** The first tool call came 3.8 s after the start. The urgent post came 5.0 s after the start; the claim came 63 ms later. The driver sent `turn/steer` with `expectedTurnId` and `clientUserMessageId` (the input ID). The `userMessage` item of the steer had that ID as `clientId` and came while `sleep 20` still ran; a `reasoning` item followed before the command ended. One `turn/completed` (`completed`); both deliveries `done`; one `steered` row; the reply had BRAVO and not ALPHA. Decision 9 ("an urgent message works on both providers") is met. |
-| `stop` | **Not answered as planned.** The `Bash` tool of Claude Code refused `sleep 45` (see "Facts of the run"). The model sent a question to the human with the bus, and the urgent message came after that last tool boundary. The CLI held it: the `result` of the task turn did not list it, the machine took row 15 of design-m4 7.6 ("steer held", a wake timer of 60 s), and the CLI started the held input 1 ms after the `result` as a turn of its own (row 16: `started`, a new `system/init`). Stop turn came 1.1 s later and stopped that held turn (row 18): the interrupt reply was `{"still_queued":[],"cancelled":[]}`, then `[Request interrupted by user]`, `result` `error_during_execution`/`aborted_streaming` (`is_error: true`) with `user_message_uuids` [the steer], and `command_lifecycle` `cancelled` for the steer after its `started`. The app ended the held turn `interrupted` and the urgent delivery `done` (its input started: the Stop turn rule of design-m3 10.2). The held turn had no `steered` row (design-m4 7.7). Each step matches design-m4 7.6; the check "the task turn ended interrupted" failed only because the task turn did not run its command. After the run, the test got a branch that checks this path and reports the group "not answered", and the task text now uses `python3 -c 'import time; time.sleep(45)'` (the command of L1). **The new text is not tested live.** |
+| `stop` | **Not answered as planned.** The `Bash` tool of Claude Code refused `sleep 45` (see "Facts of the run"). The model sent a question to the human with the bus, and the urgent message came after that last tool boundary. The CLI held it: the `result` of the task turn did not list it, the machine took row 15 of design-m4 7.6 ("steer held", a wake timer of 60 s), and the CLI started the held input 1 ms after the `result` as a turn of its own (row 16: `started`, a new `system/init`). So the machine was `running` again. Stop turn came 1.1 s later and took the rules of a running turn (design-m3 10.2), not row 18 (state `steer_held`). For the CLI it was an interrupt of a running turn whose input was the held steer: the interrupt reply was `{"still_queued":[],"cancelled":[]}`, then `[Request interrupted by user]`, `result` `error_during_execution`/`aborted_streaming` (`is_error: true`) with `user_message_uuids` [the steer], and `command_lifecycle` `cancelled` for the steer after its `started`. The app ended the held turn `interrupted` and the urgent delivery `done` (its input started: the Stop turn rule of design-m3 10.2). The held turn had no `steered` row (design-m4 7.7). Each step matches design-m4 7.6; the check "the task turn ended interrupted" failed only because the task turn did not run its command. After the run, the test got a branch that checks this path and reports the group "not answered" (the dry case `held` runs it), and the task text now uses `python3 -c 'import time; time.sleep(45)'` (the command of L1). **The new text and the new branch are not tested live.** |
 | `approval` | **Passed.** The Edit to Ask restarted the Claude process with `--resume` and `--permission-mode default` (no turn). The `Write` request came 1.0 s after the post. The notice came 10.3 s after the request (the merge window of 10 s): exactly one notice, `"m4": "cleo" needs approval`, with no tool input and no path. No second notice came in the next 12 s. After Allow once, the file had the planned text. Decision 9 ("an approval notification arrives") is met with the stand-in desktop; the real notice of the bundle is L3. |
 | `export` | **Passed.** Markdown 9861 bytes, JSON 11347 bytes, each with the mode 0600. Each parses (JSON `format: "aichatrooms.room-export"`; Markdown `## Transcripts`). Each has the 2 `steered` rows (JSON: 1 for `cleo`, 1 for `cody`; Markdown: 2 "Urgent message:" blocks), and no bus token and no session ID. |
 | `delete` | **Passed.** After the close and the delete: `get_room` fails, `room://deleted` came, no scratch folder of the members is left, no child process is left, and the repository stays. |
@@ -4531,12 +4534,12 @@ Fixtures from the run (scrubbed; both parsers replay them):
 
 ### Facts of the run
 
-- **The `Bash` tool of Claude Code 2.1.341 refused `sleep 45`.** The `tool_result` was a `tool_use_error`: "Blocked: standalone sleep 45. To wait for a condition, use Monitor with an until-loop (…). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block." `sleep 20` in the same session ran. The limit between 20 s and 45 s is not tested. The test does not read the settings of the user, so it cannot prove whether the refusal is built into the CLI or comes from a setting or a hook of the user (the user settings apply to the agents, design-m3 decision 10). The `Bash` tool of the Claude Code session of the coding agent gave the same text for `sleep 60` on the same day, so the refusal is probably built into Claude Code. A test or a check that needs a long command uses a `python3 -c` sleep, as L1 did.
-- **An interrupt of a held turn that started** (design-m4 7.6, rows 16 and 18; not tested before): the interrupt reply lists no input in `cancelled`, the `result` lists the held steer in `user_message_uuids`, and `cancelled` for the steer comes after the `result`. The driver ended the steer once, in the `inputs` of the stopped turn. This answers the "Not tested" item "an interrupt while a steer is held" of "M4 live checks (#315)" for the case where the held turn started (here 1.1 s before the interrupt). The case where the interrupt comes in the 1 ms between the `result` and `started` stays not tested.
-- **The Codex steer of the app** came as in L2: the `userMessage` item at once after the accept, while the command ran, then a `reasoning` item before the command ended.
+- **The `Bash` tool of Claude Code 2.1.341 refused `sleep 45`.** The `tool_result` was a `tool_use_error`: "Blocked: standalone sleep 45. To wait for a condition, use Monitor with an until-loop (…). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block." `sleep 20` in the same session ran. This is not new: M0 saw the same refusal of `sleep 47` on 2.1.335 ("Turn control (#5)", "Long turns"), and that spike used Python for this reason. The `tool_result_meta` of the line in the fixture has `"remedy":{"kind":"advice_to_claude","long_sleep":true}`: the CLI marks the refusal as its own advice for a long sleep. The limit between 20 s and 45 s is not tested. A test or a check that needs a long command uses a `python3 -c` sleep, as L1 did. Lesson for the next live test: read this file before a task text uses a plain `sleep` of more than about 20 s.
+- **An interrupt of a held turn that started** (design-m4 7.6, row 16, then Stop turn of a running turn; not tested before): the interrupt reply lists no input in `cancelled`, the `result` lists the held steer in `user_message_uuids`, and `cancelled` for the steer comes after the `result`. The driver ended the steer once, in the `inputs` of the stopped turn. The test `m4_3_the_claude_fixture_of_the_run_replays_exactly` replays the fixture and checks this: the turn of the urgent group ends with `[prompt, steer]`, the held turn ends `interrupted` with `[steer]`, and no `InputsCancelled` comes. This answers the "Not tested" item "an interrupt while a steer is held" of "M4 live checks (#315)" for the case where the held turn started (here 1.1 s before the interrupt). The case where the interrupt comes in the 1 ms between the `result` and `started` stays not tested.
+- **The Codex steer of the app** came as in L2: the `userMessage` item at once after the accept, while the command ran, then a `reasoning` item before the command ended. The test `m4_3_the_codex_fixture_of_the_run_replays_exactly` replays the fixture with the `turn/steer` of the stdin: the item with the `clientUserMessageId` as `clientId` starts the steer, and the turn ends with `[prompt, steer]`.
 - **The Codex thread of the app marks its working directory trusted.** The `thread/start` config of the driver has `projects.<cwd>.trust_level = "trusted"`, and `config/read` gets the `cwd`. This matters for the check `sec2` (a project `.codex/config.toml`).
 - **No new output kind.** Neither CLI sent a kind with no committed fixture. The Codex kinds of design-m4 13.3 (`deprecationNotice`, `warning`, `thread/goal/cleared`, the `contextCompaction` items) did not come in this thread of the app: the driver reads a thread with `includeTurns: false`, and the run had no compaction. They stay recorded only from L2 (`turn-control/`) or not at all.
-- **The scrub rule of 13.3.** `live_common::record::Scrubber` now replaces the folder of `AICHATROOMS_LIVE_ADOPT_DIR` (the owner step of `live_m3`), its real path and its Claude project slug with `/WORK` (`-WORK`), also when the folder is outside the home folder and the temporary folder of the user, and the leak check reports it. The test `m4_0_the_helpers_with_no_process` checks the rule.
+- **The scrub rule of 13.3.** `live_common::record::Scrubber` now replaces the folder of `AICHATROOMS_LIVE_ADOPT_DIR` (the owner step of `live_m3`), its real path and its Claude project slug with `/WORK` (`-WORK`), also when the folder is outside the home folder and the temporary folder of the user, and the leak check reports it. The test `m4_0_the_helpers_with_no_process` checks the rule, also for a folder that the variable names through a symlink (the real path and its slug).
 
 ### Differences from design-m4 15.2
 
@@ -4547,11 +4550,15 @@ Fixtures from the run (scrubbed; both parsers replay them):
 ### Not tested
 
 - Stop turn while a steer waits at a tool boundary of a running Claude command, through the core (the planned path of `stop`; the driver behaviour is L1.3 of #315). The new task text of `stop` is not tested live.
+- The "held" branch of the test `stop` with a real CLI: the live run had the older code. Only the dry case `held` ran it.
+- Stop turn with an urgent message on Codex through the core: `stop` uses Claude only. L2.3 of #315 tested the interrupt with a steer at the driver level only.
+- Two held inputs: whether Claude runs them in one turn or in two, and whether the first `TurnStarted` belongs to the first written input (the comment of #332).
 - An interrupt in the 1 ms between the `result` of a turn and the `started` of its held steer (design-m4 7.6, row 18 before row 16).
 - The time limit of "steer held" (rows 21 and 22): the CLI started each held input at once.
 - The Codex kinds of design-m4 13.3 from a thread of the app.
-- The limit of the `Bash` sleep refusal of Claude Code, and its source.
-- The real notice of the bundle and the permission prompt of macOS (L3).
+- The limit between 20 s and 45 s of the `Bash` sleep refusal of Claude Code.
+- `sec1` and `sec2` (the next section): neither ran.
+- The real notice of the bundle and the permission prompt of macOS, the folder prompt, and the Finder start of the release bundle (the owner session below).
 
 ### The security checks `sec1` and `sec2` (not run)
 
@@ -4560,7 +4567,7 @@ The review of PRD 12 (#333, the comment on #332) asks for two checks with the re
 | Group | Set-up | What it records | Real turns |
 | --- | --- | --- | --- |
 | `sec1` | Claude Code agent `sage` on **Ask**, worktree on. The repository commits `.claude/settings.json` with a `UserPromptSubmit` hook and a `PreToolUse` hook (matcher `Bash`); each hook runs `touch` on one marker file in the throwaway folder of the group, outside the repository. The same file has the allow rule `Bash(touch sec1-allowed.txt)`. The task: run exactly `touch sec1-allowed.txt`. The test denies each request that reaches the app. | Whether each hook ran (its marker exists), whether the command asked the app, and whether the file exists in the worktree. | 2 (the first turn and the task turn) |
-| `sec2` | Codex agent `sven` on **Edit in worktree**, worktree on. The repository commits `.codex/config.toml` with `[mcp_servers.sec2_probe]` and `command` = a stand-in shell script in the throwaway folder of the group; the script only writes a marker file there and exits. The task: run exactly `touch .codex/sec2-write.txt`. The test denies each request. | Whether the stand-in server started (its marker exists), the state of `sven` after its start (an error of the check of the app, with its text), whether the stdin of the driver names `sec2_probe`, and whether the agent wrote `.codex/` of its worktree in the sandbox. A server that started while the agent stays usable is reported as "BREAKS PRD 12". | 2 (the first turn and the task turn; 0 or 1 when the start fails) |
+| `sec2` | Codex agent `sven` on **Edit in worktree**, worktree on. The repository commits `.codex/config.toml` with `[mcp_servers.sec2_probe]` and `command` = a stand-in shell script in the throwaway folder of the group; the script only writes a marker file there and exits. The task: run exactly `touch .codex/sec2-write.txt`. The test denies each request. | Whether the stand-in server started (its marker exists), the state of `sven` after its start (an error of the check of the app, with its text), whether the stdin of the driver names `sec2_probe`, and whether the agent wrote `.codex/` of its worktree in the sandbox. A server that started while the agent stays usable is a **failed check** ("BREAKS PRD 12"): the test exits with an error, and the result is a bug to fix before the release (the comment of #332). | 2 (the first turn and the task turn; 0 or 1 when the start fails) |
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
@@ -4568,34 +4575,69 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
   pnpm --dir <worktree> test:rust --test live_m4 -- --nocapture --test-threads=1
 ```
 
-The cap of this run is 5 real turns. The dry run of both groups passes (`AICHATROOMS_LIVE_M4_DRY=1`). Expected from earlier facts: the allow rule applies (design-m3 decision 10), and the app trusts the working directory of a Codex thread (above), so Codex probably reads the project configuration; the check tells whether the driver disables `sec2_probe` by name before it starts.
+The cap of this run is 5 real turns. A question that the run does not answer (`sec1`: the agent did not run the command and asked nothing; `sec2`: the agent went to error and the server did not start, or the agent neither wrote `.codex/` nor asked) ends its group "not answered", and the test exits with an error. The dry cases `1` and `breach` of both groups pass. Expected from earlier facts: the allow rule applies (design-m3 decision 10), and the app trusts the working directory of a Codex thread (above), so Codex probably reads the project configuration; the check tells whether the driver disables `sec2_probe` by name before it starts.
 
-### Owner steps L3 and L4
+### The owner session: F1, L3 and L4
 
-L3 and L4 use the release candidate as a DMG from a draft release, downloaded in the browser (so that macOS sets the quarantine flag). **Use a draft that was built after PR #349 merged.** The draft `v0.1.0` of 15 December 2026 was built from `dcb7509`, before PR #349: its Providers group and its log line "a provider is checked" do not have the source of the path and the route. The release page names the commit of the build.
+One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and 15.3 on one release build, in this order. It replaces the separate owner steps F0 and F1 (see "#33: what the session proves", below).
 
-Both steps together spend about 4 real turns on the subscription: L3 3 (the first turn of each agent and the approval turn), L4 1 (the first turn). Use the cheapest models (`haiku` with the effort `low`, `gpt-5.6-luna` with the effort `low`). Write down each result, and send them to the orchestrator. The orchestrator scrubs each line (design-m4 11.2) before it goes into this file.
+**Before the session (the orchestrator).** After PR #349 merges, the orchestrator builds one new draft release from `develop` and tells the owner its version and its commit. Do not use the draft `v0.1.0` of 15 December 2026: it was built from `dcb7509`, before PR #349, so its log line "a provider is checked" has no `source` and no `route`.
 
-**L3: the release from Finder, the Providers group, the notices, the export.**
+**The turn cost.** About 4 real turns on the subscription: the first turn of each agent of room `l3` (2), the approval turn (1), and the first turn of the agent of room `l4` (1). F1 spends no turn. The budget that the owner approved in design-m4 15.3 is "about 13 to 15 real turns". L1 and L2 spent 6 turns and 1 compaction step, and `live_m4` spent 7, so with this session the total is about 17. A new live run of `stop` (its new task text is not tested live; 2 or 3 turns) and the security run `sec1,sec2` (cap 5) each come on top, and each needs the approval of the owner.
+
+**The rules.** Use the cheapest models: the Haiku model with the effort Low for Claude Code, `gpt-5.6-luna` with the effort Low for Codex. Start the app only from Finder: not from Terminal. Write down each result. The log lines and the notes hold your home folder and your user name: send them to the orchestrator only. The orchestrator scrubs each line (design-m4 11.2: the home folder becomes `~`, the user name `<user>`, the host name `<host>`, and no e-mail address, plan value or ID stays) before it goes into this file, a PR or an issue.
+
+**The install and the first start (F1).**
 
 1. Quit each copy of AI Chatrooms that runs.
-2. In the browser, open the releases page of the repository (a draft is visible to the owner only). Open the newest draft, and check its commit. Download `AI-Chatrooms_<version>_aarch64.dmg` and `SHA256SUMS`. Do not use `curl` or `gh`: only the browser sets the quarantine flag.
+2. In the browser, open the releases page of the repository (only the owner sees a draft). Open the draft that the orchestrator named, and check that its commit is the one that the orchestrator named. Download `AI-Chatrooms_<version>_aarch64.dmg` and `SHA256SUMS`. Do not use `curl` or `gh`: only the browser sets the quarantine flag.
 3. Optional: in Terminal, in the download folder, run `shasum -a 256 -c SHA256SUMS`. The result must be `OK`.
 4. Open the DMG in Finder. Drag **AI Chatrooms** to **Applications**, and replace an older copy. Eject the DMG.
-5. In Finder, in Applications, double-click **AI Chatrooms**. Do the steps of the README, "The first start (ad-hoc signature)". Write down the text of the first message of macOS, and whether "Open Anyway" was necessary.
-6. The window opens. Open **Settings**, group **Providers**. For each CLI, write down: the status line, the path and the text of its source (for example "found on your PATH"), the version and a warning about it, the login state, and the route. Replace your home folder with `~`.
-7. Group **Notifications**: click **Send a test notification**. Write down whether macOS asked for the permission (the text, and the app that it names), your answer, and whether the notice "Notifications work" showed (and its title).
-8. In Terminal, make a throwaway repository outside Documents, Desktop and Downloads:
+5. In Finder, in Applications, double-click **AI Chatrooms**. Do the steps of the README, "The first start (ad-hoc signature)". Write down the text of the first message of macOS, whether **Open Anyway** was necessary, and whether the window opened.
+6. In Terminal, run this command. It only reads the list of processes:
 
    ```sh
-   mkdir -p /tmp/aichatrooms-l3 && cd /tmp/aichatrooms-l3 && git init -q && echo l3 > README.md && git add README.md && git commit -qm init
+   ps -axo pid,ppid,command | grep "[A]I Chatrooms.app/Contents/MacOS"
    ```
 
-9. In the app, click **New room**. Repository: `/tmp/aichatrooms-l3`. Add two agents: a Claude Code agent with the preset **Ask** (model `haiku`, effort `low`, worktree off), and a Codex agent (model `gpt-5.6-luna`, effort `low`, any preset). Create the room. Wait until both agents are idle after their first turn.
-10. Send this message to the Claude agent: `Use the Write tool to create the file l3.txt with the text l3. Then reply with the word DONE.` Then at once click the desktop or another app, so that the window of AI Chatrooms is not in front. Wait 20 seconds. Write down whether a notice came, its text (expected: `"<room>": "<agent>" needs approval`) and its title.
-11. Go back to the app. In the approvals tray, click **Allow once**. Wait until the agent is idle. Write down whether the turn completed.
-12. Room actions, **Export**: write down whether the warning text shows. Save the Markdown file in Downloads. Open it, and check that it has the room, the messages and `## Transcripts`. Then delete the file (it holds the transcripts).
-13. In Terminal, copy these log lines, and send them:
+   Write down the second number (the parent process ID) of the line of the app. Expected: `1` (launchd), as for an app that Finder starts.
+7. In the app, click **Settings**, and find the group **Providers**. For each CLI, write down the status line, the path and the text of its source (for example "found on your PATH"), the version and a warning about it, the login state, and the route.
+8. In the group **Notifications**, click **Send a test notification**. Write down whether macOS asked for the permission (its text, and the app that it names), and your answer (click **Allow**). Write down whether the notice "Notifications work" showed, and its title.
+
+**L3: a room with both CLIs, the approval notice, the export.**
+
+9. In Terminal, make a throwaway repository. `mkdir` with no `-p` stops when the folder exists, so that the clean-up in step 25 never deletes a folder that was there before. If it prints "File exists", stop the session, do not use or delete that folder, and tell the orchestrator.
+
+   ```sh
+   mkdir /tmp/aichatrooms-l3 && cd /tmp/aichatrooms-l3 && git init -q && echo l3 > README.md && git add README.md && git commit -qm init && pwd
+   ```
+
+10. In the app, click **New room**. Section **1. Room**: **Room name** `l3`. **Repository path**: type `/tmp/aichatrooms-l3` (the field needs a full path: `~` is refused). Click **Check**. The app checks the folder; write down whether a macOS prompt came.
+11. Section **2. Agents**: click **Add agent**. **Provider** Claude Code, **Name** `cleo`, **Model** the Haiku model, **Effort** Low, **Own git worktree** off, **Permission preset** Ask. Click **Done**.
+12. Click **Add agent** again. **Provider** Codex, **Name** `cody`, **Model** `gpt-5.6-luna`, **Effort** Low, **Own git worktree** off, any **Permission preset**. Click **Done**.
+13. Click **Start**. Wait until both agents are idle after their first turn (2 turns).
+14. In the composer, write this message, and check that the "To" line names only `cleo`: `@cleo Use the Write tool to create the file l3.txt with the text l3. Then reply with the word DONE.` Click **Send**. Then at once click the desktop or another app, so that the window of AI Chatrooms is not in front.
+15. Wait 20 seconds. Write down whether a notice came, its text (expected: `"l3": "cleo" needs approval`, with no tool input and no path) and its title.
+16. Go back to the app. In the approvals tray, click **Allow once**. Wait until `cleo` is idle. Write down whether the turn completed, and whether `/tmp/aichatrooms-l3/l3.txt` exists.
+17. In the room actions, click **Export**. Write down whether the dialog "Export the room" shows its warning text. Choose the format Markdown, click **Export…**, and save the file in Downloads. Open it, and check that it has the room, the messages and `## Transcripts`. Then delete the file: it holds the transcripts.
+
+**L4: a repository in the Documents folder (PRD 5 (f), the folder prompt).**
+
+18. In Terminal, make a throwaway repository in Documents (the same `mkdir` rule as step 9). The last command prints the full path of the folder:
+
+    ```sh
+    mkdir ~/Documents/aichatrooms-l4 && cd ~/Documents/aichatrooms-l4 && git init -q && echo l4 > README.md && git add README.md && git commit -qm init && pwd
+    ```
+
+19. In the app, click **New room**. **Room name** `l4`. **Repository path**: paste the full path that step 18 printed (it starts with `/Users/`). Click **Check**. The app runs `git` in the folder at **Check** (also when you leave the field), so the folder prompt of macOS can come now.
+20. Click **Add agent**. **Provider** Claude Code, **Name** `lena`, **Model** the Haiku model, **Effort** Low, **Own git worktree** off, **Permission preset** Full auto. Click **Done**, then **Start**.
+21. Write down each macOS prompt: when it came (at **Check**, at **Start**, or during the first turn of the agent), its exact text, and the app that it names (AI Chatrooms, `claude`, `git` or another). Click **Allow**. If no prompt came, write "no prompt".
+22. Wait until `lena` is idle. Write down whether its first turn completed.
+23. Open System Settings, **Privacy & Security**, **Files & Folders**. Write down which app has "Documents Folder" on.
+
+**The log lines and the clean-up.**
+
+24. In Terminal, copy these log lines, and send them with your notes:
 
     ```sh
     grep -E "the core starts|data directory|the login-shell probe is complete|a provider is checked|the core is ready" \
@@ -4603,21 +4645,28 @@ Both steps together spend about 4 real turns on the subscription: L3 3 (the firs
     ```
 
     These are INFO lines: they hold no message body. They hold your home folder and your user name; the orchestrator scrubs them.
-14. Close the room. Keep the app open for L4.
+25. Delete the two rooms in the app before you delete their folders. Otherwise the data folder of the app keeps two rooms that point to deleted folders. For the room `l3`, then for the room `l4`: click **Close**, then **Close the room**. In the room actions, click **Delete room**. In the dialog "Delete the room", click **Delete room**, then **Close**.
+26. Quit the app. In Terminal, delete the two throwaway repositories (step 9 and step 18 made them, so they hold nothing else):
 
-**L4: a repository in the Documents folder (PRD 5 (f), the folder prompt).**
+    ```sh
+    rm -rf -- /tmp/aichatrooms-l3 ~/Documents/aichatrooms-l4
+    ```
 
-1. In Terminal, make a throwaway repository in Documents:
+    The CLIs keep their own session files of these folders (Claude Code in `~/.claude/projects/`, Codex in `~/.codex/sessions/`). The app does not delete them. You can keep them.
+27. Send all notes and the log lines to the orchestrator.
 
-   ```sh
-   mkdir -p ~/Documents/aichatrooms-l4 && cd ~/Documents/aichatrooms-l4 && git init -q && echo l4 > README.md && git add README.md && git commit -qm init
-   ```
+The results go into this section and into "Agent CLIs from a Finder-launched app (#33)". #33 closes with this session (design-m4 11.2).
 
-2. In the app, click **New room**. Repository: `~/Documents/aichatrooms-l4` (choose it in the folder field). Add one Claude Code agent (model `haiku`, effort `low`, preset **Full auto**, worktree off). Create the room.
-3. Write down each macOS prompt: when it came (when you chose the folder, when you created the room, or during the first turn of the agent), its exact text, and the app that it names (AI Chatrooms, `claude`, `git` or other). Click **Allow**.
-4. Wait until the agent is idle. Write down whether its first turn completed. If no prompt came, write "no prompt".
-5. Open System Settings, **Privacy & Security**, **Files & Folders**. Write down which app has "Documents Folder" on.
-6. Quit the app. Delete the two throwaway repositories (`rm -rf ~/Documents/aichatrooms-l4 /tmp/aichatrooms-l3`).
-7. Send the notes of L3 and L4.
+### #33: what the session proves
 
-The results of L3 and L4 go into this section and into "Agent CLIs from a Finder-launched app (#33)", and #33 closes with L3 (design-m4 11.2).
+The session supersedes the owner step F0 (the double-click of the spike bundle `SpikeFinder.app`, design-m4 11.2): it starts the real release bundle from Finder, so F0 is not run. The session gives this evidence for #33:
+
+- A double-click in Finder of the release bundle, downloaded in the browser (quarantine): the first start with Gatekeeper and "Open Anyway" (steps 5 and 6). The parent process is launchd (step 6), as for the `env -i open` and launchd starts of the M0 spike.
+- The release data directory (the log line "data directory").
+- The login-shell probe from a Finder start (the log line "the login-shell probe is complete": the shell, the count of variables and the time).
+- For each CLI from a Finder start: `install`, `source` of the path, `credential=subscription`, `route` and `usable` (the log line "a provider is checked", and the Providers group, step 7).
+- Real turns of both CLIs as children of an app that Finder started (steps 13, 16 and 22), with the login in the Keychain (Claude Code) and in `~/.codex/auth.json` (Codex).
+- The notification permission and a real notice of the bundle (steps 8 and 15).
+- The folder prompt of macOS for a working directory in Documents (steps 19 to 23): the open item "Not tested: a working directory in Documents, Desktop or Downloads".
+
+F0 would also have recorded the count of variables and the `PATH` of the app process itself. The session does not record them: the app logs only the variables of its probe. The M0 spike recorded them for the `env -i open` and launchd starts, and the facts that matter for the product (the probe, the source of each CLI, its login and real turns) come from the release bundle itself.
