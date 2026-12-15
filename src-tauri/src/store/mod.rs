@@ -214,7 +214,15 @@ impl Store {
         // mode of the database file. An older wider mode is tightened.
         let owned = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            crate::process::platform::prepare_private_database(&owned)
+            crate::process::platform::prepare_private_database(&owned).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot give the database file {} mode 0600: {error}",
+                        owned.display()
+                    ),
+                )
+            })
         })
         .await
         .map_err(std::io::Error::other)??;
@@ -407,24 +415,95 @@ mod tests {
         assert_private("after a checkpoint");
         store.close().await;
 
-        // Files of an older run with mode 0644. An empty WAL file and an
-        // empty shared memory file are valid for SQLite.
-        set_mode(&path, 0o644).unwrap();
-        for file in [&wal, &shm] {
-            if !file.exists() {
-                std::fs::write(file, b"").unwrap();
-            }
-            set_mode(file, 0o644).unwrap();
-        }
-        let store = Store::open(&path).await.unwrap();
-        write(&store, "three").await;
-        assert_private("an older database with mode 0644");
-        store.close().await;
-
         // SQLite removes the WAL file at the last close and makes it again.
         let store = Store::open(&path).await.unwrap();
-        write(&store, "four").await;
+        write(&store, "three").await;
         assert_private("a WAL file that SQLite made again");
+
+        // Review of PR #362, P2-1: the files of an older run with mode 0644
+        // and a WAL file with content, as a crash leaves them. SQLite keeps
+        // the mode of a file with content, so only the open tightens it.
+        // The copy is taken while the store is open: its WAL holds the
+        // writes that no checkpoint moved yet.
+        let older = tempfile::tempdir().unwrap();
+        set_mode(older.path(), 0o755).unwrap();
+        let copy = older.path().join(DATABASE_FILE);
+        for (from, suffix) in [(&path, ""), (&wal, "-wal"), (&shm, "-shm")] {
+            let mut name = copy.as_os_str().to_owned();
+            name.push(suffix);
+            let to = std::path::PathBuf::from(name);
+            std::fs::copy(from, &to).unwrap();
+            set_mode(&to, 0o644).unwrap();
+        }
+        store.close().await;
+        let copy_side = |suffix: &str| {
+            let mut name = copy.as_os_str().to_owned();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        };
+        assert!(std::fs::metadata(copy_side("-wal")).unwrap().len() > 0);
+        let store = Store::open(&copy).await.unwrap();
+        for file in [copy.clone(), copy_side("-wal"), copy_side("-shm")] {
+            assert_eq!(mode_of(&file).unwrap(), 0o600, "{}", file.display());
+        }
+        let value: String = sqlx::query_scalar("SELECT value FROM app_meta WHERE key = 'probe'")
+            .fetch_one(&store.reader)
+            .await
+            .unwrap();
+        assert_eq!(value, "three", "the WAL of the copy holds the last write");
+        store.close().await;
+    }
+
+    /// Review of PR #362, P3-4: a data directory that is a symbolic link to
+    /// a folder works as any folder, and a database file that is a link is
+    /// followed, as SQLite follows it: the target and the `-wal` and `-shm`
+    /// next to it get mode 0600.
+    #[tokio::test]
+    async fn a_linked_data_directory_and_a_linked_database_file_work() {
+        use crate::process::platform::{mode_of, set_mode, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        set_mode(&real, 0o755).unwrap();
+        let linked = dir.path().join("linked");
+        symlink(&real, &linked).unwrap();
+        let store = Store::open(&linked.join(DATABASE_FILE)).await.unwrap();
+        sqlx::query("INSERT INTO app_meta (key, value) VALUES ('probe', 'x')")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let file = real.join(format!("{DATABASE_FILE}{suffix}"));
+            assert_eq!(mode_of(&file).unwrap(), 0o600, "{}", file.display());
+        }
+        store.close().await;
+
+        // A database file that is a link to a file in another folder, with
+        // mode 0644 from an older run.
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let target = other.join("kept.db");
+        std::fs::copy(real.join(DATABASE_FILE), &target).unwrap();
+        set_mode(&target, 0o644).unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let link = data.join(DATABASE_FILE);
+        symlink(&target, &link).unwrap();
+        let store = Store::open(&link).await.unwrap();
+        let value: String = sqlx::query_scalar("SELECT value FROM app_meta WHERE key = 'probe'")
+            .fetch_one(&store.reader)
+            .await
+            .unwrap();
+        assert_eq!(value, "x");
+        sqlx::query("INSERT INTO app_meta (key, value) VALUES ('probe-2', 'y')")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        for file in [target.clone(), other.join("kept.db-wal")] {
+            assert_eq!(mode_of(&file).unwrap(), 0o600, "{}", file.display());
+        }
+        assert!(mode_of(&link).is_ok(), "the link stays a link");
         store.close().await;
     }
 

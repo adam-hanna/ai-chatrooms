@@ -179,6 +179,16 @@ impl TestBus {
 }
 
 impl BusEndpoints for TestBus {
+    /// As the bus server: a token path in the token format, and each live
+    /// token of this bus also with no path (issue #361).
+    fn redact(&self, text: &str) -> String {
+        let mut text = ai_chatrooms::bus_mcp::tokens::redact_token_paths(text);
+        for token in self.state.lock().unwrap().tokens.keys() {
+            text = text.replace(token.as_str(), ai_chatrooms::bus_mcp::tokens::TOKEN_MARK);
+        }
+        text
+    }
+
     fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError> {
         if take_one(&self.fail_issues) {
             self.progress.bump();
@@ -2766,29 +2776,35 @@ fn kinds(activity: &[ActivityEvent]) -> Vec<ActivityKind> {
     activity.iter().map(|activity| activity.kind).collect()
 }
 
-/// Issue #361 (PRD 12, F18 of the review): a bus URL in the text, a tool
-/// input or a tool result of a turn reaches no `turn_events` row, also when
-/// the text deltas cut the URL in parts. The drawer and the export read
-/// these rows.
+/// Issue #361 (PRD 12, F18 of the review): a member token in the text, a
+/// tool input or a tool result of a turn reaches no `turn_events` row and
+/// no activity event, also when the text deltas cut it in parts. The
+/// supervisor redacts with `BusEndpoints::redact`: a token path in the
+/// token format, and each live token of the bus also with no path (the
+/// test bus has the token `token1` for the first member). Normal paths with
+/// `/mcp/` do not change. The drawer and the export read these rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_transcript_rows_hold_no_member_token() {
-    let token = "c0ffee".repeat(10);
+async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
+    let token = "c0ffee00".repeat(8);
     let url = format!("http://127.0.0.1:4100/mcp/{token}");
     let (head, tail) = url.split_at(url.find("/mc").unwrap() + 3);
     let (middle, end) = tail.split_at(10);
+    let normal = "read src/mcp/server.rs and https://example.com/mcp/docs";
     let steps = vec![
         FakeStep::Text(format!("my url is {head}")),
         FakeStep::Text(middle.to_owned()),
-        FakeStep::Text(format!("{end} ok")),
+        FakeStep::Text(format!("{end} ok, live tok")),
+        FakeStep::Text(format!("en1. {normal}")),
         FakeStep::Event(DriverEvent::ToolCall {
             id: "t1".into(),
             name: "Bash".into(),
-            input: json!({"command": format!("curl {url}"), url.clone(): [url.clone()]}),
+            input: json!({"command": format!("curl {url}"), url.clone(): [url.clone()],
+                "file_path": "site-packages/mcp/server/x.py"}),
         }),
         FakeStep::Event(DriverEvent::ToolResult {
             id: "t1".into(),
             ok: true,
-            summary: format!("{{\"url\":\"{url}\"}}"),
+            summary: format!("{{\"url\":\"{url}\"}} token1"),
         }),
         FakeStep::End(StopReason::Completed),
     ];
@@ -2796,6 +2812,10 @@ async fn the_transcript_rows_hold_no_member_token() {
     let (room, ids) = h.room(&["a"]).await;
     let a = &ids["a"];
     h.wait_state(a, MemberState::Idle).await;
+    assert_eq!(
+        h.bus.issued(a).last().unwrap().expose(),
+        "http://127.0.0.1:1/mcp/token1"
+    );
     let seq = h.post(&room.id, "a", "x").await;
     h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
     let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
@@ -2807,11 +2827,59 @@ async fn the_transcript_rows_hold_no_member_token() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!text.contains(&token), "{text}");
+    assert!(!text.contains("token1"), "{text}");
     assert_eq!(
         rows[0].payload["text"],
-        "my url is http://127.0.0.1:4100/mcp/<token> ok"
+        format!("my url is http://127.0.0.1:4100/mcp/<token> ok, live <token>. {normal}")
     );
     assert_eq!(text.matches("/mcp/<token>").count(), 5, "{text}");
+    assert!(text.contains("site-packages/mcp/server/x.py"), "{text}");
+    let activity: String = h
+        .sink
+        .activity(a)
+        .iter()
+        .filter_map(|activity| activity.text.clone())
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(!activity.contains(&token), "{activity}");
+    assert!(!activity.contains("token1"), "{activity}");
+    assert!(activity.contains(normal), "{activity}");
+    h.finish().await;
+}
+
+/// Issue #361 (review of PR #362, P3-1): the activity of the join time
+/// keeps back an end that can still become a token path, so that a token
+/// that the deltas cut over two activities is redacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_activity_keeps_back_an_open_token_path_for_one_join_time() {
+    let token = "c0ffee00".repeat(8);
+    let steps = vec![
+        FakeStep::Text("see http://127.0.0.1:1/mc".into()),
+        wait("g1"),
+        FakeStep::Text(format!("p/{token}")),
+        FakeStep::Text(" ok".into()),
+    ];
+    let h = Harness::start(config_for("a", script(vec![turn(steps)]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let texts = |h: &Harness| -> Vec<String> {
+        h.sink
+            .activity(a)
+            .into_iter()
+            .filter(|activity| activity.kind == ActivityKind::Text)
+            .filter_map(|activity| activity.text)
+            .collect()
+    };
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_sleep(|left| left == Duration::from_millis(50)).await;
+    h.clock.advance(Duration::from_millis(50));
+    h.eventually("the first text", async || texts(&h).len() == 1)
+        .await;
+    assert_eq!(texts(&h), ["see http://127.0.0.1:1"]);
+    h.fake.release("g1");
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    assert_eq!(texts(&h), ["see http://127.0.0.1:1", "/mcp/<token> ok"]);
     h.finish().await;
 }
 

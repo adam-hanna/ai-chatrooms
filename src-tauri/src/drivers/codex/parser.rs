@@ -44,7 +44,8 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Map, Value, json};
 
-use super::protocol::{ProtocolError, redact_bus_url, redact_bus_url_in};
+use super::protocol::{ProtocolError, redact_bus_url};
+use crate::bus_mcp::tokens::redact_json_texts;
 use crate::drivers::{CompactionCause, DriverEvent, ErrorKind, StopReason};
 use crate::model::{InputId, TurnId, UnixMillis};
 
@@ -966,7 +967,7 @@ impl ThreadParser {
         // Issue #361: no member token in the transcript. The kept changes of
         // a file change (for its approval request) stay as they are.
         let mut input = input;
-        redact_bus_url_in(&mut input);
+        redact_json_texts(&mut input, &redact_bus_url);
         Ok(vec![DriverEvent::ToolCall {
             id: id.to_owned(),
             name,
@@ -3082,7 +3083,7 @@ mod tests {
         );
         let text = format!("{events:?}");
         assert!(!text.contains(TOKEN), "{text}");
-        assert_eq!(text.matches("/mcp/<redacted>").count(), 3, "{text}");
+        assert_eq!(text.matches("/mcp/<token>").count(), 3, "{text}");
     }
 
     /// Issue #361 (F18 of the review): the input of a tool call holds no
@@ -3110,7 +3111,7 @@ mod tests {
         assert_eq!(events.len(), 3, "{events:?}");
         let text = format!("{events:?}");
         assert!(!text.contains(TOKEN), "{text}");
-        assert_eq!(text.matches("/mcp/<redacted>").count(), 4, "{text}");
+        assert_eq!(text.matches("/mcp/<token>").count(), 4, "{text}");
     }
 
     #[test]

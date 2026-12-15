@@ -72,7 +72,7 @@ use super::permissions::{
 };
 use super::protocol::{
     ControlBody, ControlFailure, ControlRequest, MAX_ERROR_BYTES, MAX_LINE_BYTES, ProtocolError,
-    control_request, control_success, plain_name, redact_bus_urls, truncate, user_message,
+    control_request, control_success, plain_name, redact_token_paths, truncate, user_message,
 };
 use super::sessions;
 use crate::bus_mcp::SERVER_NAME;
@@ -1015,7 +1015,7 @@ async fn read_stderr(shared: Arc<Shared>, stderr: ChildStderr, done: oneshot::Se
             }
         };
         let text = String::from_utf8_lossy(&line.bytes);
-        let text = truncate(&redact_bus_urls(&text), MAX_ERROR_BYTES);
+        let text = truncate(&redact_token_paths(&text), MAX_ERROR_BYTES);
         tracing::debug!(
             line = %text.escape_debug(),
             cut = line.cut,

@@ -202,7 +202,9 @@ jobs:
           # The app needs no entitlement (section 11.1). An entitlement such
           # as get-task-allow or disable-library-validation weakens the
           # hardened runtime.
-          entitlements=$(codesign --display --entitlements - --xml "$APP" 2>/dev/null || true)
+          # An error of codesign fails the step (set -e of the bash shell):
+          # it never counts as "no entitlement".
+          entitlements=$(codesign --display --entitlements - --xml "$APP")
           if [ -n "$entitlements" ]; then
             as_json=$(printf '%s' "$entitlements" | plutil -convert json -o - -)
             if [ "$as_json" != "{}" ]; then

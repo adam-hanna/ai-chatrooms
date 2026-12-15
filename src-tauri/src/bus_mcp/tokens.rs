@@ -32,14 +32,27 @@ pub const PATH_PREFIX: &str = "/mcp/";
 /// The SHA-256 hash of the token text.
 type TokenHash = [u8; 32];
 
-/// The text that replaces a member token in a stored text.
+/// The text that replaces a member token in a text that the app logs,
+/// stores or shows. Both drivers and the supervisor use it.
 pub const TOKEN_MARK: &str = "<token>";
 
-/// Issue #361 (PRD 12, F18 of the review): replaces the token after each
-/// [`PATH_PREFIX`] (also the JSON form `\/mcp\/`) in `text` with
-/// [`TOKEN_MARK`]. The supervisor applies it to each transcript row before
-/// the store gets it, so that a token that an agent prints reaches no row
-/// and no export. A second run gives the same text.
+/// The longest run of token characters (lowercase hex) that
+/// [`TokenTable::redact`] checks for a token inside it. A token can stand
+/// next to a few hex characters, for example after a percent escape
+/// (`%2f`). A longer run (for example a hex dump) is not checked.
+const MAX_CHECKED_RUN: usize = TOKEN_TEXT_LEN + 8;
+
+/// Issue #361 (PRD 12, F18 of the review): replaces each member token that
+/// follows [`PATH_PREFIX`] (also the JSON form `\/mcp\/`) in `text` with
+/// [`TOKEN_MARK`]. Only a part in the exact token format counts: the
+/// [`TOKEN_TEXT_LEN`] lowercase hex characters that [`TokenTable::issue`]
+/// makes, with no further hex character after them. A normal path such as
+/// `src/mcp/server.rs` or `https://example.com/mcp/docs` does not change. A
+/// second run gives the same text.
+///
+/// The drivers use this rule: they have no token table. The supervisor uses
+/// [`TokenTable::redact`] through `BusEndpoints::redact`, which also finds
+/// a live token with no path before it.
 pub fn redact_token_paths(text: &str) -> String {
     if !text.contains("mcp") {
         return text.to_owned();
@@ -47,28 +60,72 @@ pub fn redact_token_paths(text: &str) -> String {
     redact_after(&redact_after(text, PATH_PREFIX), "\\/mcp\\/")
 }
 
-/// [`redact_token_paths`] on each text of `value`, also on the names of
-/// object members.
-pub fn redact_token_paths_in(value: &mut serde_json::Value) {
+/// `redact` on each text of `value`, also on the names of object members.
+pub fn redact_json_texts(value: &mut serde_json::Value, redact: &dyn Fn(&str) -> String) {
     use serde_json::Value;
     match value {
         Value::String(text) => {
-            if text.contains("mcp") {
-                *text = redact_token_paths(text);
+            let redacted = redact(text);
+            if redacted != *text {
+                *text = redacted;
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(redact_token_paths_in),
+        Value::Array(items) => {
+            for item in items {
+                redact_json_texts(item, redact);
+            }
+        }
         Value::Object(members) => {
-            if members.keys().any(|name| name.contains("mcp")) {
+            if members.keys().any(|name| redact(name) != *name) {
                 let old = std::mem::take(members);
                 for (name, item) in old {
-                    members.insert(redact_token_paths(&name), item);
+                    members.insert(redact(&name), item);
                 }
             }
-            members.values_mut().for_each(redact_token_paths_in);
+            for item in members.values_mut() {
+                redact_json_texts(item, redact);
+            }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+/// Issue #361: the length of the end of `text` that can still become a
+/// member token or a token path when more text comes: a start of
+/// [`PATH_PREFIX`] (`/`, `/m`, `/mc`, `/mcp`), a token path with a part of
+/// a token (`/mcp/0f1e`), or a run of token characters that is not the end
+/// of a word (`done` ends in `e`, but after `n`). 0 when no such end. The
+/// supervisor keeps this end of a live text back for one more join time, so
+/// that a token that the deltas cut in parts is whole when it is redacted.
+pub fn open_token_end(text: &str) -> usize {
+    let run = text
+        .bytes()
+        .rev()
+        .take_while(|byte| is_token_byte(*byte))
+        .count();
+    let before = &text[..text.len() - run];
+    if before.ends_with(PATH_PREFIX) {
+        return run + PATH_PREFIX.len();
+    }
+    if run == 1 && before.ends_with("/m") && text.ends_with('c') {
+        return 3;
+    }
+    if run == 0 {
+        return ["/mcp", "/m", "/"]
+            .iter()
+            .find(|start| text.ends_with(*start))
+            .map_or(0, |start| start.len());
+    }
+    let word_end = before
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphabetic() && !c.is_ascii_hexdigit());
+    if word_end { 0 } else { run }
+}
+
+/// `true` for a byte of the token text.
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
 fn redact_after(text: &str, mark: &str) -> String {
@@ -77,21 +134,14 @@ fn redact_after(text: &str, mark: &str) -> String {
     while let Some(start) = rest.find(mark) {
         let after = start + mark.len();
         out.push_str(&rest[..after]);
-        let mut tail = &rest[after..];
-        // A text that is redacted already keeps its mark one time.
-        if let Some(stripped) = tail.strip_prefix(TOKEN_MARK) {
+        let tail = &rest[after..];
+        let run = tail.bytes().take_while(|byte| is_token_byte(*byte)).count();
+        if run == TOKEN_TEXT_LEN {
             out.push_str(TOKEN_MARK);
-            tail = stripped;
+            rest = &tail[run..];
+        } else {
+            rest = tail;
         }
-        let token_len = tail
-            .find(|c: char| {
-                !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%'))
-            })
-            .unwrap_or(tail.len());
-        if token_len > 0 && !out.ends_with(TOKEN_MARK) {
-            out.push_str(TOKEN_MARK);
-        }
-        rest = &tail[token_len..];
     }
     out.push_str(rest);
     out
@@ -192,6 +242,54 @@ impl TokenTable {
             .and_then(|token| self.resolve(token))
     }
 
+    /// Issue #361 (PRD 12): `text` with each live token of this table
+    /// replaced by [`TOKEN_MARK`], also a token with no path before it, and
+    /// with each token path in the token format ([`redact_token_paths`]).
+    /// A run of hex characters that is not a live token, for example a
+    /// SHA-256 sum, does not change. A token inside a run of more than
+    /// [`MAX_CHECKED_RUN`] hex characters is not found.
+    pub fn redact(&self, text: &str) -> String {
+        let text = redact_token_paths(text);
+        let hashes: Vec<TokenHash> = self.entries().values().map(|entry| entry.hash).collect();
+        if hashes.is_empty() || text.len() < TOKEN_TEXT_LEN {
+            return text;
+        }
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut index = 0;
+        while index < bytes.len() {
+            if !is_token_byte(bytes[index]) {
+                index += 1;
+                continue;
+            }
+            let run_end = bytes[index..]
+                .iter()
+                .position(|byte| !is_token_byte(*byte))
+                .map_or(bytes.len(), |length| index + length);
+            let run = run_end - index;
+            if (TOKEN_TEXT_LEN..=MAX_CHECKED_RUN).contains(&run) {
+                let mut start = index;
+                while start + TOKEN_TEXT_LEN <= run_end {
+                    // The run is ASCII, so each index is a char boundary.
+                    let window = &text[start..start + TOKEN_TEXT_LEN];
+                    let hash = hash(window);
+                    if hashes.iter().any(|known| hashes_equal(known, &hash)) {
+                        out.push_str(&text[copied..start]);
+                        out.push_str(TOKEN_MARK);
+                        copied = start + TOKEN_TEXT_LEN;
+                        start = copied;
+                    } else {
+                        start += 1;
+                    }
+                }
+            }
+            index = run_end;
+        }
+        out.push_str(&text[copied..]);
+        out
+    }
+
     /// Revokes the token of the member. No effect when it has none.
     pub fn revoke(&self, member: &MemberId) {
         self.entries().remove(member);
@@ -216,10 +314,7 @@ impl TokenTable {
 /// `true` for 64 lowercase hex characters, the form that [`TokenTable::issue`]
 /// makes.
 fn is_token_text(token: &str) -> bool {
-    token.len() == TOKEN_TEXT_LEN
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    token.len() == TOKEN_TEXT_LEN && token.bytes().all(is_token_byte)
 }
 
 fn hash(token: &str) -> TokenHash {
@@ -256,18 +351,31 @@ mod tests {
         TokenTable::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 4100)))
     }
 
-    /// Issue #361: each form of a token path is redacted, and a second run
-    /// changes nothing.
+    /// Normal text with `/mcp/` in a path or a URL, which no redaction may
+    /// change (review of PR #362, P1-1).
+    const NORMAL_TEXTS: &[&str] = &[
+        "read src/mcp/server.rs",
+        "site-packages/mcp/server/fastmcp/server.py",
+        "https://example.com/mcp/docs",
+        "/mcp/x-1 and /mcp/ and /mcp",
+        "é/mcp/é",
+        "/mcp/abc123",
+        "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  file",
+    ];
+
+    /// Issue #361: a token path in the token format is redacted, in each
+    /// form, and a second run changes nothing. Normal paths do not change.
     #[test]
-    fn redact_token_paths_removes_each_token_and_keeps_the_rest() {
+    fn redact_token_paths_removes_only_a_token_in_the_token_format() {
         let token = "ab".repeat(TOKEN_BYTES);
+        assert!(is_token_text(&token));
         let cases = [
             (
                 format!("http://127.0.0.1:4100/mcp/{token}"),
                 "http://127.0.0.1:4100/mcp/<token>".to_owned(),
             ),
             (
-                format!("a /mcp/{token}, b \"/mcp/x-1\" c"),
+                format!("a /mcp/{token}, b \"/mcp/{token}\" c"),
                 "a /mcp/<token>, b \"/mcp/<token>\" c".to_owned(),
             ),
             (
@@ -275,24 +383,88 @@ mod tests {
                 "{\"u\":\"http:\\/\\/h\\/mcp\\/<token>\"}".to_owned(),
             ),
             (format!("/mcp/{token}?x=1"), "/mcp/<token>?x=1".to_owned()),
-            ("/mcp/ and /mcp".to_owned(), "/mcp/ and /mcp".to_owned()),
-            ("no path".to_owned(), "no path".to_owned()),
-            ("é/mcp/é".to_owned(), "é/mcp/é".to_owned()),
+            (format!("/mcp/{token}/x"), "/mcp/<token>/x".to_owned()),
+            // One more hex character: not the token format.
+            (format!("/mcp/{token}a"), format!("/mcp/{token}a")),
+            (
+                format!("/mcp/{}", &token[1..]),
+                format!("/mcp/{}", &token[1..]),
+            ),
         ];
         for (text, expected) in cases {
             let once = redact_token_paths(&text);
             assert_eq!(once, expected, "{text}");
             assert_eq!(redact_token_paths(&once), once);
         }
+        for text in NORMAL_TEXTS {
+            assert_eq!(redact_token_paths(text), *text);
+        }
         let mut value = serde_json::json!({
             "text": format!("url /mcp/{token}"),
-            "list": [format!("/mcp/{token}"), 1, null],
+            "list": [format!("/mcp/{token}"), 1, null, "src/mcp/server.rs"],
             format!("/mcp/{token}"): {"inner": format!("x/mcp/{token}")},
         });
-        redact_token_paths_in(&mut value);
+        redact_json_texts(&mut value, &redact_token_paths);
         let text = value.to_string();
         assert!(!text.contains(&token), "{text}");
         assert_eq!(text.matches("/mcp/<token>").count(), 4, "{text}");
+        assert!(text.contains("src/mcp/server.rs"), "{text}");
+    }
+
+    /// Issue #361: the end of a live text that can still become a token.
+    #[test]
+    fn open_token_end_keeps_only_a_possible_token_start() {
+        let cases: &[(&str, usize)] = &[
+            ("plain text.", 0),
+            ("it is done", 0),
+            // A word of hex letters waits one join time: harmless.
+            ("the word fade", 4),
+            ("url http://h/", 1),
+            ("url http://h/m", 2),
+            ("url http://h/mc", 3),
+            ("url http://h/mcp", 4),
+            ("url http://h/mcp/", 5),
+            ("url http://h/mcp/c0ffee", 11),
+            ("bare c0ffee", 6),
+            ("bare 12", 2),
+            ("c0ffee", 6),
+        ];
+        for (text, held) in cases {
+            assert_eq!(open_token_end(text), *held, "{text}");
+        }
+    }
+
+    /// Issue #361: the table finds each live token, also with no path
+    /// before it and next to a percent escape, and only a live token: a
+    /// revoked token, another hex run and normal text do not change.
+    #[test]
+    fn redact_finds_each_live_token_and_nothing_else() {
+        let table = table();
+        let live = table.issue(&member("m-1")).unwrap();
+        let live = live.expose().strip_prefix(&table.base).unwrap().to_owned();
+        let old_url = table.issue(&member("m-2")).unwrap();
+        let old = old_url
+            .expose()
+            .strip_prefix(&table.base)
+            .unwrap()
+            .to_owned();
+        table.revoke(&MemberId::from("m-2"));
+        let text = format!(
+            "bare {live}. encoded %2fmcp%2f{live} and %2Fmcp%2F{live}; json \"{live}\"; \
+             dead {old}"
+        );
+        let redacted = table.redact(&text);
+        assert!(!redacted.contains(&live), "{redacted}");
+        assert_eq!(redacted.matches(TOKEN_MARK).count(), 4, "{redacted}");
+        assert!(redacted.contains(&old), "{redacted}");
+        // A dead token in a path in the token format is still removed.
+        assert_eq!(table.redact(&format!("x /mcp/{old} y")), "x /mcp/<token> y");
+        for text in NORMAL_TEXTS {
+            assert_eq!(table.redact(text), *text);
+        }
+        // A token in a long hex run is not checked.
+        let long = format!("{}{live}", "0".repeat(MAX_CHECKED_RUN));
+        assert_eq!(table.redact(&long), long);
     }
 
     fn member(id: &str) -> MemberRef {

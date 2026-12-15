@@ -518,7 +518,7 @@ async fn start_fails_closed_for_each_failed_check() {
         }),
         (vec![("FAKE_CODEX_MCP", "busstatus")], |error| {
             matches!(error, DriverError::StartCheck { check: StartCheck::BusConnection, message }
-                if message.contains("/mcp/<redacted>") && !message.contains(TOKEN))
+                if message.contains("/mcp/<token>") && !message.contains(TOKEN))
         }),
         // A user server with the name of the bus: the start fails closed, and
         // no thread starts (#95).
@@ -716,7 +716,7 @@ async fn a_server_error_with_the_bus_url_gives_no_token_in_the_error_or_the_log(
     else {
         panic!("{error:?}");
     };
-    assert!(message.contains("/mcp/<redacted>"), "{message}");
+    assert!(message.contains("/mcp/<token>"), "{message}");
     for text in [error.to_string(), format!("{error:?}")] {
         assert!(!text.contains(TOKEN), "{text}");
     }
@@ -789,7 +789,7 @@ async fn the_log_of_a_start_and_turns_holds_no_secret_at_any_level() {
     assert!(logs.contains("the Codex thread is ready"), "{logs}");
     assert!(logs.contains("Codex request sent"), "{logs}");
     // The stderr lines with the bus URL are in the log, with no token.
-    assert!(logs.contains("<redacted>"), "{logs}");
+    assert!(logs.contains("<token>"), "{logs}");
     for secret in [
         TOKEN_PREFIX,
         EMAIL,

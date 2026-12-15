@@ -1191,6 +1191,10 @@ pub trait BusEndpoints: Send + Sync {
     /// the OS gives no random bytes: then the member has no token. Never a URL with no token.
     fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError>;
     fn revoke(&self, member: &MemberId);
+    /// Issue #361: the text with each member token replaced by `<token>`.
+    /// The bus server finds each live token of its table, also a bare one;
+    /// the default finds a token path in the token format only.
+    fn redact(&self, text: &str) -> String { tokens::redact_token_paths(text) }
 }
 
 pub struct BusServer { /* TokenTable, HubHandle, Store */ }

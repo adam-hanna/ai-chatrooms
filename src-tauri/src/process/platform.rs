@@ -430,14 +430,18 @@ pub fn open_private_append_file(path: &std::path::Path) -> std::io::Result<std::
 /// wider. Call it before SQLite opens the database.
 ///
 /// SQLite makes the `-wal` and `-shm` files itself, also again after a
-/// checkpoint or a close removes them. It gives each new one the permission
-/// bits of the database file (`findCreateFileMode` and the shared memory
-/// open of the Unix VFS), less the umask. So a database file with mode 0600
-/// gives a `-wal` and a `-shm` with mode 0600 or narrower, each time, with
-/// no step after the open. An existing `-wal` or `-shm` from an older run
-/// keeps its mode in SQLite: this call tightens it.
+/// checkpoint or a close removes them. The Unix VFS gives each new one
+/// exactly the permission bits of the database file: it reads them
+/// (`findCreateFileMode`, and the shared memory open) and sets them with
+/// `fchmod`, so the umask does not change them. A database file with mode
+/// 0600 thus gives a `-wal` and a `-shm` with mode 0600 each time, with no
+/// step after the open. SQLite keeps the mode of an existing `-wal` or
+/// `-shm` that has content (for example after a crash of an older build):
+/// this call tightens it.
 ///
-/// A symbolic link at the place of a file is refused (`O_NOFOLLOW`). A
+/// A database file that is a symbolic link is followed, as SQLite follows
+/// it: the mode of the target and of the `-wal` and `-shm` next to the
+/// target are set. A data directory that is a link works as any folder. A
 /// missing `-wal` or `-shm` is not an error.
 pub fn prepare_private_database(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -447,6 +451,13 @@ pub fn prepare_private_database(path: &std::path::Path) -> std::io::Result<()> {
         }
         Ok(())
     };
+    // SQLite opens the target of a link and puts its `-wal` and `-shm`
+    // next to the target.
+    let path = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
     // `create(true)` with no truncate: an existing database keeps its
     // content. A new empty file is a new database for SQLite.
     let database = std::fs::OpenOptions::new()
@@ -455,17 +466,12 @@ pub fn prepare_private_database(path: &std::path::Path) -> std::io::Result<()> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+        .open(&path)?;
     tighten(&database)?;
     for suffix in ["-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(std::path::PathBuf::from(name))
-        {
+        match std::fs::File::open(std::path::PathBuf::from(name)) {
             Ok(file) => tighten(&file)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),

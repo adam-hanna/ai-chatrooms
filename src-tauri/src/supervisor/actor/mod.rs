@@ -775,6 +775,10 @@ struct Actor {
     text: Option<(TurnId, String)>,
     /// The joined text deltas of the activity, with the time to emit them.
     activity: Option<(TurnId, String, Duration)>,
+    /// Issue #361: the length of the activity text that the last join time
+    /// kept back (`flush_activity_due`), or 0. When no text came since
+    /// then, the next join time emits it whole.
+    activity_held: usize,
     /// The tool name of each recent tool call, for the activity of its result.
     tools: VecDeque<(String, String)>,
     /// Failures in a row of each kind of effect.
@@ -991,6 +995,7 @@ pub(crate) async fn run_actor(
         turn_logs: VecDeque::new(),
         text: None,
         activity: None,
+        activity_held: 0,
         tools: VecDeque::new(),
         failures: HashMap::new(),
         delayed: Vec::new(),
@@ -1196,7 +1201,7 @@ impl Actor {
             .as_ref()
             .is_some_and(|(_, _, deadline)| *deadline <= now)
         {
-            self.flush_activity();
+            self.flush_activity_due();
         }
         if let Some(wake) = self.wake.take_if(|wake| wake.deadline <= now) {
             // Issue #248: each wake reads the wall time, not only a wait that
@@ -2434,11 +2439,13 @@ impl Actor {
         mut payload: serde_json::Value,
         event: DriverEvent,
     ) {
-        // Issue #361 (PRD 12): a bus URL that an agent prints (its own, or
-        // one that it read) reaches no row of the transcript and so no
-        // export. The drivers remove it from their events too; this covers
-        // each provider and the text that the supervisor joins.
-        crate::bus_mcp::tokens::redact_token_paths_in(&mut payload);
+        // Issue #361 (PRD 12): a member token that an agent prints (its
+        // own, or one that it read) reaches no row of the transcript and so
+        // no export. The bus replaces each live token, also with no path
+        // before it. This covers each provider, and the text that the
+        // supervisor joins from deltas that can cut a token in parts.
+        let bus = Arc::clone(&self.ctx.bus);
+        crate::bus_mcp::tokens::redact_json_texts(&mut payload, &|text| bus.redact(text));
         let idx = self.turn_log(turn).next_idx;
         match self
             .supervisor_store
@@ -2470,6 +2477,7 @@ impl Actor {
 
     /// Emits the joined text of the activity.
     fn flush_activity(&mut self) {
+        self.activity_held = 0;
         if let Some((turn, text, _)) = self.activity.take() {
             self.send_activity(
                 Some(turn),
@@ -2482,6 +2490,46 @@ impl Actor {
         }
     }
 
+    /// Issue #361: the join time of the activity ended. Emits the joined
+    /// text, but keeps an end that can still become a member token
+    /// (`tokens::open_token_end`) for one more join time: a token that the
+    /// deltas cut in parts is then whole when `send_activity` redacts it.
+    /// A new text that is only such an end goes at once, and so does a kept
+    /// end when no text came during its join time: nothing waits for ever.
+    fn flush_activity_due(&mut self) {
+        let Some((turn, mut text, _)) = self.activity.take() else {
+            return;
+        };
+        let open = crate::bus_mcp::tokens::open_token_end(&text);
+        let held = if self.activity_held == 0 {
+            // A new text that is only such an end goes at once (as `c`).
+            if open == text.len() { 0 } else { open }
+        } else if text.len() == self.activity_held {
+            // No text came in a whole join time after a hold: emit it.
+            0
+        } else {
+            // The kept end grew: keep its open end again.
+            open
+        };
+        self.activity_held = held;
+        if held > 0 {
+            let kept = text.split_off(text.len() - held);
+            let deadline = self.ctx.clock.now() + ACTIVITY_JOIN;
+            self.activity = Some((turn.clone(), kept, deadline));
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.send_activity(
+            Some(turn),
+            ActivityKind::Text,
+            Activity {
+                text: Some(text),
+                ..Activity::default()
+            },
+        );
+    }
+
     /// Emits one activity, after the joined text that waits.
     fn emit(&mut self, turn: TurnId, kind: ActivityKind, activity: Activity) {
         self.flush_activity();
@@ -2490,13 +2538,14 @@ impl Actor {
 
     /// Sends one activity. `turn` is `None` for a warning on the member with
     /// no turn (`Effect::MemberWarning`).
+    /// Issue #361: the text has no member token (`BusEndpoints::redact`).
     fn send_activity(&self, turn: Option<TurnId>, kind: ActivityKind, activity: Activity) {
         self.ctx.events.emit(UiEvent::Activity(ActivityEvent {
             room_id: self.room.id.clone(),
             member_id: self.member.id.clone(),
             turn_id: turn,
             kind,
-            text: activity.text,
+            text: activity.text.map(|text| self.ctx.bus.redact(&text)),
             tool: activity.tool,
             ok: activity.ok,
             stop: activity.stop,
@@ -2873,6 +2922,7 @@ pub(crate) mod tests {
             turn_logs: VecDeque::new(),
             text: None,
             activity: None,
+            activity_held: 0,
             tools: VecDeque::new(),
             failures: HashMap::new(),
             delayed: Vec::new(),
