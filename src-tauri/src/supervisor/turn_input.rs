@@ -777,8 +777,9 @@ pub(super) fn visible(text: &str) -> String {
 }
 
 /// A quoted string: `"text"`, with `\"`, `\\` and `\u{hex}` escapes. The result
-/// is one line.
-pub(super) fn quote(text: &str) -> String {
+/// is one line. The room export quotes each name with it too
+/// (`docs/design-m4.md`, section 8.1).
+pub fn quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('"');
     for c in text.chars() {

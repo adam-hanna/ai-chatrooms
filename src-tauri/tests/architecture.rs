@@ -41,8 +41,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// The directories that must not name a provider. M4 adds `catalog`
-/// (`docs/design-m4.md`, sections 2 and 5.1).
+/// The directories that must not name a provider. M4 adds `catalog`,
+/// `notify` and `export` (`docs/design-m4.md`, sections 2 and 5.1).
 const PROVIDER_FREE: &[&str] = &[
     "hub",
     "supervisor",
@@ -52,12 +52,13 @@ const PROVIDER_FREE: &[&str] = &[
     "worktree",
     "catalog",
     "notify",
+    "export",
 ];
 
-/// M4: the provider-free directory that a later M4 issue makes: `export`
-/// (issue 4.1). The check reads it when it exists. When its issue merges,
-/// the directory moves to [`PROVIDER_FREE`].
-const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &["export"];
+/// M4: a provider-free directory that a later issue makes. The check reads
+/// it when it exists. When its issue merges, the directory moves to
+/// [`PROVIDER_FREE`]. Issue 4.1 moved `export`; no directory waits now.
+const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &[];
 
 /// The only file that writes the hub tables.
 const HUB_WRITER_FILE: &str = "store/hub.rs";
