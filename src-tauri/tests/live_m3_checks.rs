@@ -1300,7 +1300,7 @@ impl Ctx {
         let cwd_params = codex_proto::config_read_params(cwd).map_err(|e| e.to_string())?;
         let read = p.call("config/read", cwd_params, REPLY_LIMIT).await?;
         let isolation =
-            codex_proto::mcp_isolation_from_config_read(&read, cwd).map_err(|e| e.to_string())?;
+            codex_proto::mcp_isolation_from_config_read(&read).map_err(|e| e.to_string())?;
         let (rig, model) = self.codex()?;
         let cfg = self.launch_config(rig, member, cwd, model);
         let params = codex_thread_params(&cfg, &isolation, approval, sandbox)?;
@@ -3558,8 +3558,10 @@ fn m3_checks_0_the_helpers_with_no_process() {
     let params = codex_thread_params(
         &cfg,
         &codex_proto::McpIsolation {
-            disabled_servers: vec![fake_server.to_owned()],
-            project_trust: Vec::new(),
+            disabled_servers: vec![codex_proto::OffServer {
+                name: fake_server.to_owned(),
+                transport: codex_proto::OffTransport::Command,
+            }],
         },
         json!("on-request"),
         "read-only",

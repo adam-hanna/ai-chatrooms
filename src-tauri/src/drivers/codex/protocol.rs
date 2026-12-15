@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
-use serde::de::{self, Deserialize};
+use serde::de;
 use serde_json::{Map, Value, json};
 
 use crate::bus_mcp::SERVER_NAME;
@@ -432,8 +432,11 @@ enum Keep {
     /// The whole value, up to [`MAX_WHOLE_VALUE_BYTES`] for all of these
     /// values in the line, then cut.
     Whole,
-    /// Nothing: the value is skipped and becomes `null`.
-    Skip,
+    /// An object becomes a number: bit `i` is set when the object has the
+    /// member `names[i]` with a value that is not `null`. It keeps no text and
+    /// no object (#368: the transport keys of 20 000 servers fit the budget).
+    /// Another value has the rule of `Map`.
+    Present(&'static [&'static str]),
 }
 
 /// A text, kept whole.
@@ -565,27 +568,22 @@ const RATE_WINDOW: Keep = Keep::Object(
 /// module and `ThreadParser::on_turn_start_result` read. The parse does not
 /// know the method of the request, so one schema serves each result.
 /// Of `account`, only `type` is kept: never the e-mail address or the plan.
-/// Of `config.mcp_servers`, only the names are kept.
+/// Of `config.mcp_servers`, only the names and the transport keys are kept.
 const RESULT: Keep = Keep::Object(
     Text::Empty,
     &[
         ("account", Keep::Object(Text::Empty, &[("type", TEXT)])),
         ("requiresOpenaiAuth", NUMBER),
         ("config", SERVER_NAMES),
-        // `config/read` with `includeLayers` (#368): of each layer, its type,
-        // the `.codex` folder of a project layer, the server names, and only
-        // whether it is off (never the text of `disabledReason`).
+        // `config/read` with `includeLayers` (#368): of each layer, its type
+        // and its servers as `config` (never a path or `disabledReason`).
         (
             "layers",
             Keep::List(&Keep::Object(
                 Text::Empty,
                 &[
-                    (
-                        "name",
-                        Keep::Object(Text::Empty, &[("type", TEXT), ("dotCodexFolder", TEXT)]),
-                    ),
+                    ("name", Keep::Object(Text::Empty, &[("type", TEXT)])),
                     ("config", SERVER_NAMES),
-                    ("disabledReason", Keep::Scalar(Text::Empty)),
                 ],
             )),
         ),
@@ -623,8 +621,17 @@ const RESULT: Keep = Keep::Object(
     ],
 );
 
-/// A configuration of `config/read`: only the names of `mcp_servers`.
-const SERVER_NAMES: Keep = Keep::Object(Text::Empty, &[("mcp_servers", Keep::Map(&Keep::Skip))]);
+/// A configuration of `config/read`: of `mcp_servers`, only the names, and of
+/// each server only whether it has `command` and `url` ([`TRANSPORT_KEYS`]),
+/// never their values: a URL can hold a secret.
+const SERVER_NAMES: Keep = Keep::Object(
+    Text::Empty,
+    &[("mcp_servers", Keep::Map(&Keep::Present(TRANSPORT_KEYS)))],
+);
+
+/// The keys of a server entry that name its transport, in the order of the
+/// bits of [`Keep::Present`]: bit 0 `command`, bit 1 `url`.
+const TRANSPORT_KEYS: &[&str] = &["command", "url"];
 
 /// `result.thread` of `thread/start`, `thread/resume` and `thread/read`
 /// (`opened_thread`, `session_from_thread_read`). Never the history.
@@ -979,10 +986,6 @@ impl<'de> de::DeserializeSeed<'de> for Pruned<'_> {
     type Value = Value;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        if let Keep::Skip = self.keep {
-            de::IgnoredAny::deserialize(deserializer)?;
-            return Ok(Value::Null);
-        }
         deserializer.deserialize_any(self)
     }
 }
@@ -1010,6 +1013,32 @@ impl de::Visitor<'_> for KeyIndex {
 
     fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
         Ok(self.0.iter().position(|(name, _)| *name == key))
+    }
+}
+
+/// Finds a key in the list of a `Present` rule with no allocation.
+struct KeyPosition(&'static [&'static str]);
+
+impl<'de> de::DeserializeSeed<'de> for KeyPosition {
+    type Value = Option<usize>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl de::Visitor<'_> for KeyPosition {
+    type Value = Option<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self.0.iter().position(|name| *name == key))
     }
 }
 
@@ -1094,7 +1123,7 @@ impl Pruned<'_> {
                 }
                 return Ok(Value::String(cut_text(text, room)));
             }
-            Keep::Map(_) | Keep::List(_) | Keep::Skip => Text::Empty,
+            Keep::Map(_) | Keep::List(_) | Keep::Present(_) => Text::Empty,
         };
         match rule {
             Text::Empty => Ok(Value::String(String::new())),
@@ -1245,7 +1274,7 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
         let item = match self.keep {
             Keep::List(item) => *item,
             Keep::Whole => return self.whole_seq(seq),
-            Keep::Scalar(_) | Keep::Object(..) | Keep::Map(_) | Keep::Skip => {
+            Keep::Scalar(_) | Keep::Object(..) | Keep::Map(_) | Keep::Present(_) => {
                 skip_seq(seq)?;
                 return Ok(Value::Array(Vec::new()));
             }
@@ -1299,7 +1328,20 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
             }
             Keep::Map(values) => self.keyed(map, *values),
             Keep::Whole => self.whole_map(map),
-            Keep::Scalar(_) | Keep::List(_) | Keep::Skip => {
+            Keep::Present(names) => {
+                let mut bits: u64 = 0;
+                while let Some(index) = map.next_key_seed(KeyPosition(names))? {
+                    let set = map.next_value::<Option<de::IgnoredAny>>()?.is_some();
+                    if let Some(index) = index
+                        && set
+                        && index < 64
+                    {
+                        bits |= 1 << index;
+                    }
+                }
+                Ok(Value::from(bits))
+            }
+            Keep::Scalar(_) | Keep::List(_) => {
                 // An empty map allocates nothing, but `server::value_memory`
                 // counts each object, so the count here is the same.
                 self.prune.charge(OBJECT_COST)?;
@@ -1371,13 +1413,14 @@ pub fn model_list_params(cursor: Option<&str>) -> Value {
 /// The parameters of `thread/start` (design 5.4; `docs/drivers.md`, "Send
 /// again on each start and resume").
 ///
-/// `isolation` comes from [`mcp_isolation_from_config_read`]. Each name of
-/// `isolation.disabled_servers` gets `{"enabled": false}`. When it holds the
-/// bus name (`room`), the result is `DriverError::InvalidConfig`: a thread
-/// `config` merges with the other configuration layers and does not replace
-/// them (#9), so a `room` entry of a layer would merge into the bus entry.
-/// Each preset maps as [`preset_settings`] says (`docs/design-m3.md`, section
-/// 5.3). The `projects` table: see [`project_trust`].
+/// `isolation` comes from [`mcp_isolation_from_config_read`]. Each server of
+/// `isolation.disabled_servers` gets a complete entry that is off
+/// ([`off_entry`]). When it holds the bus name (`room`), the result is
+/// `DriverError::InvalidConfig`: a thread `config` merges with the other
+/// configuration layers and does not replace them (#9), so a `room` entry of
+/// a layer would merge into the bus entry. Each preset maps as
+/// [`preset_settings`] says (`docs/design-m3.md`, section 5.3). The
+/// `projects` table: see [`project_trust`].
 pub fn thread_start_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<Value> {
     Ok(Value::Object(thread_params(cfg, isolation)?))
 }
@@ -1401,15 +1444,15 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     }
     let (approval_policy, sandbox) = preset_settings(cfg.permission_preset);
     let mut servers = Map::new();
-    for name in &isolation.disabled_servers {
-        if name == SERVER_NAME {
+    for server in &isolation.disabled_servers {
+        if server.name == SERVER_NAME {
             return Err(DriverError::InvalidConfig(format!(
                 "the Codex configuration has an MCP server with the name \"{SERVER_NAME}\", \
                  which the room bus uses; rename that server in the Codex configuration \
                  (also in .codex/config.toml of the project folder)"
             )));
         }
-        servers.insert(name.clone(), json!({ "enabled": false }));
+        servers.insert(server.name.clone(), off_entry(server.transport));
     }
     servers.insert(
         SERVER_NAME.to_owned(),
@@ -1426,10 +1469,7 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     if let Some(effort) = cfg.effort {
         config.insert("model_reasoning_effort".into(), json!(effort_value(effort)));
     }
-    config.insert(
-        "projects".into(),
-        project_trust(cwd, &isolation.project_trust),
-    );
+    config.insert("projects".into(), project_trust(cwd));
     let mut params = Map::new();
     params.insert("cwd".into(), json!(cwd));
     params.insert("approvalPolicy".into(), json!(approval_policy));
@@ -1467,24 +1507,49 @@ pub const APPROVALS_REVIEWER: &str = "user";
 /// `config` stops the write, and the thread is trusted as before. The entry
 /// lives in the thread only. It overrides a trust level of the user for the
 /// same directory (`docs/drivers.md`, "Project trust (#194)").
-///
-/// `pinned` holds each other project folder with a `.codex` folder that
-/// `config/read` reported, with its trust at the read (#368). Codex looks up
-/// the trust of a project layer by its own folder first, so an entry for each
-/// folder makes the thread load the same project layers as the read, and the
-/// working directory's layer in addition. Thus each name of
-/// `disabled_servers` is a server of a layer that loads in the thread.
-fn project_trust(cwd: &str, pinned: &[ProjectTrust]) -> Value {
+fn project_trust(cwd: &str) -> Value {
     let mut projects = Map::new();
-    // The entry of the working directory goes in last, so it wins over a pin
-    // with the same key. The reader never pins the working directory, so the
-    // order has no effect today.
-    for pin in pinned {
-        let level = if pin.trusted { "trusted" } else { "untrusted" };
-        projects.insert(pin.folder.clone(), json!({ "trust_level": level }));
-    }
     projects.insert(cwd.to_owned(), json!({ "trust_level": "trusted" }));
     Value::Object(projects)
+}
+
+/// The `command` of a turned-off stdio entry ([`off_entry`]). Codex never
+/// starts a server that is off. If a later Codex did, it could not run this
+/// path: `/dev/null` is not a program, and only an administrator can change
+/// it.
+pub const OFF_COMMAND: &str = "/dev/null";
+
+/// The `url` of a turned-off HTTP entry ([`off_entry`]). Codex never connects
+/// to a server that is off. The top-level domain `.invalid` never resolves
+/// (RFC 6761).
+pub const OFF_URL: &str = "http://disabled.invalid/";
+
+/// The thread `config` entry that turns off one server (#9, #368): a complete
+/// server definition with `"enabled": false`.
+///
+/// Codex merges the entry into the entry of each layer with the same name,
+/// key by key, and the thread `config` wins (codex-cli 0.177.4,
+/// `merge_toml_values`). Codex checks the merged entry: `command` makes a
+/// stdio server, else `url` makes an HTTP server, else the configuration is
+/// not valid ("invalid transport"). Both keys together are not valid
+/// ("url is not supported for stdio"). Thus the entry names the transport of
+/// the layers ([`OffTransport`]), and its own value replaces the value of the
+/// layer. The other keys of the layer stay, and they are valid for that
+/// transport, because the layer's own entry was valid.
+///
+/// The entry is valid also when no loaded layer defines the name. Codex loads
+/// the configuration again for `mcpServerStatus/list`, `mcpServer/refresh` and
+/// other refreshes of a thread (`load_latest_config_with_session_layers`).
+/// That load takes the thread `config` again, but it computes the trust of a
+/// project folder from the configuration files only, so the project layer of
+/// the working directory can be off there although it loads in the thread.
+/// An entry with only `"enabled": false` then names no transport, and the
+/// load fails (the live run of 15 December 2026).
+fn off_entry(transport: OffTransport) -> Value {
+    match transport {
+        OffTransport::Command => json!({ "command": OFF_COMMAND, "enabled": false }),
+        OffTransport::Url => json!({ "url": OFF_URL, "enabled": false }),
+    }
 }
 
 /// `approvalPolicy` and `sandbox` of a preset (PRD 6.4; #12; decision 4 of
@@ -2118,61 +2183,101 @@ pub fn server_names_from_config_read(result: &Value) -> Result<Vec<String>, Prot
     Ok(names)
 }
 
-/// The trust of one project folder in the thread `config` (#368).
+/// The transport of a turned-off entry ([`off_entry`], #368).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffTransport {
+    /// `command`: a stdio server.
+    Command,
+    /// `url`: an HTTP server.
+    Url,
+}
+
+/// One server that the thread `config` turns off (#9, #368).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectTrust {
-    /// The folder that holds the `.codex` folder, as Codex spelled it.
-    pub folder: String,
-    /// `true`: `trusted`. `false`: `untrusted`.
-    pub trusted: bool,
+pub struct OffServer {
+    pub name: String,
+    pub transport: OffTransport,
 }
 
 /// What the thread `config` needs from a `config/read {cwd, includeLayers}`
 /// result to turn off each MCP server but the bus (#9, #368).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpIsolation {
-    /// Each server name to turn off, sorted, each name one time.
-    pub disabled_servers: Vec<String>,
-    /// Each project folder other than the working directory that has a
-    /// `.codex` folder, with its trust at the read ([`project_trust`]).
-    pub project_trust: Vec<ProjectTrust>,
+    /// Each server to turn off, sorted by name, each name one time.
+    pub disabled_servers: Vec<OffServer>,
 }
 
-/// The isolation of the MCP servers for a thread in `cwd` (#9, #368), from a
+impl McpIsolation {
+    /// Whether the thread `config` turns off the server `name`.
+    pub fn turns_off(&self, name: &str) -> bool {
+        self.disabled_servers
+            .binary_search_by(|server| server.name.as_str().cmp(name))
+            .is_ok()
+    }
+}
+
+/// The isolation of the MCP servers for a thread (#9, #368), from a
 /// `config/read` result with `includeLayers`.
 ///
-/// Codex loads a project layer (`.codex/config.toml` in `cwd` and in each
-/// folder above it up to the project root) only when its folder is trusted.
-/// `config/read` sees the trust of the configuration files only. The thread
-/// `config` also trusts `cwd` (decision 11, #194), so a layer of `cwd` that is
-/// off at the read loads in the thread. Thus:
+/// Each name of `config.mcp_servers` and of each layer goes in
+/// `disabled_servers`, also the names of a layer that is off at the read.
+/// Codex loads a project layer (`.codex/config.toml` of the working directory
+/// and of each folder above it up to the project root) only when its folder is
+/// trusted. `config/read` sees the trust of the configuration files only,
+/// and the thread `config` also trusts the working directory (decision 11,
+/// #194). Thus a layer that is off at the read can load in the thread. Each
+/// entry of [`off_entry`] is valid whether or not a layer defines its name, so
+/// the driver turns off each name that it sees.
 ///
-/// - The names of each layer that is on at the read, of the layer of `cwd`
-///   also when it is off, and of `config.mcp_servers` go in
-///   `disabled_servers`.
-/// - Each other project layer keeps its trust of the read in the thread:
-///   [`project_trust`] sends it for its folder. A layer that is off stays
-///   off, so its names are not sent: a disabled entry for a server that no
-///   loaded layer defines fails `thread/start` ("invalid transport").
+/// The transport of each server is the transport of its entries: `Url` when
+/// an entry has `url` and no entry has `command`, else `Command`. Entries
+/// with both transports are not valid in Codex when they merge.
 ///
 /// The result has no `layers` list, or no layer that is not a project layer:
-/// an error. A layer that is off, is not a project layer and has servers: an
-/// error, because the driver cannot know whether it loads in the thread.
-/// Without `layers`, the driver cannot see the project layers that are off.
-/// The function reads only the layer
-/// type, the `.codex` folder of a project layer, the server names and whether
-/// `disabledReason` is set. Its errors hold no value of the result.
-pub fn mcp_isolation_from_config_read(
-    result: &Value,
-    cwd: &Path,
-) -> Result<McpIsolation, ProtocolError> {
+/// an error. Without `layers`, the driver cannot see the project layers that
+/// are off. The function reads only the layer type, the server names and
+/// whether each server has `command` or `url`. Its errors hold no value of the
+/// result.
+pub fn mcp_isolation_from_config_read(result: &Value) -> Result<McpIsolation, ProtocolError> {
     const WHAT: &str = "the config/read result";
-    let mut names: Vec<String> = server_names_from_config_read(result)?;
+    // Per name: (an entry has `command`, an entry has `url`).
+    let mut seen: std::collections::BTreeMap<String, (bool, bool)> =
+        std::collections::BTreeMap::new();
+    let mut add = |config: &Value| -> Result<(), ProtocolError> {
+        let config = config
+            .as_object()
+            .ok_or(ProtocolError::shape(WHAT, "a `config` is not an object"))?;
+        match config.get("mcp_servers") {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::Object(servers)) => {
+                for (name, entry) in servers {
+                    // The pruned parse gives the bits of `Keep::Present`; a
+                    // result that did not go through it gives the entry.
+                    let has = |bit: usize| match entry {
+                        Value::Number(bits) => {
+                            bits.as_u64().is_some_and(|bits| bits & (1 << bit) != 0)
+                        }
+                        _ => !matches!(entry.get(TRANSPORT_KEYS[bit]), None | Some(Value::Null)),
+                    };
+                    let kinds = seen.entry(name.clone()).or_default();
+                    kinds.0 |= has(0);
+                    kinds.1 |= has(1);
+                }
+                Ok(())
+            }
+            Some(_) => Err(ProtocolError::shape(
+                WHAT,
+                "an `mcp_servers` is not an object",
+            )),
+        }
+    };
+    add(result
+        .get("config")
+        .ok_or(ProtocolError::shape(WHAT, "no `config` object"))?)?;
     let layers = result
         .get("layers")
         .and_then(Value::as_array)
         .ok_or(ProtocolError::shape(WHAT, "no `layers` list"))?;
-    let mut project_trust = Vec::new();
     let mut other_layers = 0;
     for layer in layers {
         let kind = layer
@@ -2180,61 +2285,12 @@ pub fn mcp_isolation_from_config_read(
             .and_then(|name| name.get("type"))
             .and_then(Value::as_str)
             .ok_or(ProtocolError::shape(WHAT, "a layer has no `name.type`"))?;
-        let off = !matches!(layer.get("disabledReason"), None | Some(Value::Null));
-        let loads = if kind == "project" {
-            let folder = layer
-                .get("name")
-                .and_then(|name| name.get("dotCodexFolder"))
-                .and_then(Value::as_str)
-                .map(Path::new)
-                .filter(|folder| folder.is_absolute())
-                .and_then(Path::parent)
-                .and_then(Path::to_str)
-                .ok_or(ProtocolError::shape(
-                    WHAT,
-                    "a project layer has no absolute `name.dotCodexFolder`",
-                ))?;
-            if Path::new(folder) == cwd {
-                true
-            } else {
-                project_trust.push(ProjectTrust {
-                    folder: folder.to_owned(),
-                    trusted: !off,
-                });
-                !off
-            }
-        } else {
+        if kind != "project" {
             other_layers += 1;
-            !off
-        };
-        let config = layer
-            .get("config")
-            .and_then(Value::as_object)
-            .ok_or(ProtocolError::shape(WHAT, "a layer has no `config` object"))?;
-        match config.get("mcp_servers") {
-            None | Some(Value::Null) => {}
-            Some(Value::Object(servers)) => {
-                if loads {
-                    names.extend(servers.keys().cloned());
-                } else if kind != "project" && !servers.is_empty() {
-                    // Only a project layer can be off in 0.177.4, and the
-                    // thread `config` changes only the trust of project
-                    // folders. A layer of another kind that is off can thus
-                    // load in the thread with servers that are not on the
-                    // list: fail closed.
-                    return Err(ProtocolError::shape(
-                        WHAT,
-                        "a layer that is off and is not a project layer has MCP servers",
-                    ));
-                }
-            }
-            Some(_) => {
-                return Err(ProtocolError::shape(
-                    WHAT,
-                    "`mcp_servers` of a layer is not an object",
-                ));
-            }
         }
+        add(layer
+            .get("config")
+            .ok_or(ProtocolError::shape(WHAT, "a layer has no `config` object"))?)?;
     }
     // Codex 0.177.4 always lists the system layer and the user layer.
     if other_layers == 0 {
@@ -2243,11 +2299,18 @@ pub fn mcp_isolation_from_config_read(
             "`layers` has no layer that is not a project layer",
         ));
     }
-    names.sort();
-    names.dedup();
     Ok(McpIsolation {
-        disabled_servers: names,
-        project_trust,
+        disabled_servers: seen
+            .into_iter()
+            .map(|(name, (command, url))| OffServer {
+                name,
+                transport: if url && !command {
+                    OffTransport::Url
+                } else {
+                    OffTransport::Command
+                },
+            })
+            .collect(),
     })
 }
 
@@ -2438,6 +2501,21 @@ pub fn mcp_server_status_list_page_params(thread: &SessionId, cursor: Option<&st
     }
 }
 
+/// The parameters of `mcpServerStatus/list` for one server of one thread
+/// (#368). With `threadId` and `serverName`, Codex reads the status from the
+/// MCP configuration that the thread uses, and does not load the
+/// configuration again (codex-cli 0.177.4, `list_mcp_server_status_response`).
+/// The list of all servers loads it again, and it gives the status `null`
+/// for a server whose entry there differs from the entry of the thread
+/// ("null when unavailable or the configuration changed").
+pub fn mcp_server_status_params(thread: &SessionId, server: &str) -> Value {
+    json!({
+        "threadId": thread.as_str(),
+        "detail": "toolsAndAuthOnly",
+        "serverName": server,
+    })
+}
+
 /// The most pages of `mcpServerStatus/list` that [`McpStatusPages`] takes. A
 /// server on a later page would not be checked, so more pages is an error.
 pub const MAX_MCP_STATUS_PAGES: usize = 32;
@@ -2515,8 +2593,9 @@ impl McpStatusPages {
 pub struct McpServerStatus {
     pub name: String,
     /// `"connected"` for a server that runs, `"disabled"` for a server with
-    /// `enabled: false` (#9).
-    pub runtime_status: String,
+    /// `enabled: false` (#9). `None`: `null`, Codex does not know the status
+    /// in this configuration ([`mcp_server_status_params`]).
+    pub runtime_status: Option<String>,
 }
 
 /// The `name` and `runtimeStatus` of each entry of an `mcpServerStatus/list`
@@ -2533,10 +2612,16 @@ pub fn mcp_server_statuses(result: &Value) -> Result<Vec<McpServerStatus>, Proto
             let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
             Ok(McpServerStatus {
                 name: text("name").ok_or(ProtocolError::shape(WHAT, "an entry has no `name`"))?,
-                runtime_status: text("runtimeStatus").ok_or(ProtocolError::shape(
-                    WHAT,
-                    "an entry has no `runtimeStatus`",
-                ))?,
+                runtime_status: match entry.get("runtimeStatus") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(status)) => Some(status.clone()),
+                    _ => {
+                        return Err(ProtocolError::shape(
+                            WHAT,
+                            "an entry has no `runtimeStatus` text or `null`",
+                        ));
+                    }
+                },
             })
         })
         .collect()
@@ -2629,7 +2714,9 @@ pub enum McpCheckFailure {
 ///
 /// `list` must hold each page ([`McpStatusPages`]). `started` is complete only
 /// after the bus entry of the startup notifications reached `ready` or
-/// `failed`.
+/// `failed`. An entry with the status `null` is not `disabled`: before the
+/// check, the driver asks for each such entry of a server that it turned off
+/// alone ([`mcp_server_status_params`]).
 pub fn mcp_start_check(
     started: &[String],
     list: &[McpServerStatus],
@@ -2640,7 +2727,10 @@ pub fn mcp_start_check(
         .cloned()
         .chain(
             list.iter()
-                .filter(|server| server.name != SERVER_NAME && server.runtime_status != "disabled")
+                .filter(|server| {
+                    server.name != SERVER_NAME
+                        && server.runtime_status.as_deref() != Some("disabled")
+                })
                 .map(|server| server.name.clone()),
         )
         .collect();
@@ -2649,9 +2739,9 @@ pub fn mcp_start_check(
     if !others.is_empty() {
         return Err(McpCheckFailure::OtherServers(others));
     }
-    let connected = list
-        .iter()
-        .any(|server| server.name == SERVER_NAME && server.runtime_status == "connected");
+    let connected = list.iter().any(|server| {
+        server.name == SERVER_NAME && server.runtime_status.as_deref() == Some("connected")
+    });
     if connected {
         Ok(())
     } else {
@@ -2786,15 +2876,32 @@ mod tests {
         }
     }
 
+    /// `mail`, a stdio server, and `github`, an HTTP server.
     fn disabled() -> McpIsolation {
-        isolation(&["mail".into(), "github".into()])
+        McpIsolation {
+            disabled_servers: vec![
+                OffServer {
+                    name: "github".into(),
+                    transport: OffTransport::Url,
+                },
+                OffServer {
+                    name: "mail".into(),
+                    transport: OffTransport::Command,
+                },
+            ],
+        }
     }
 
-    /// An isolation with these names and no other project folder.
+    /// An isolation with these names, each a stdio server.
     fn isolation(names: &[String]) -> McpIsolation {
         McpIsolation {
-            disabled_servers: names.to_vec(),
-            project_trust: Vec::new(),
+            disabled_servers: names
+                .iter()
+                .map(|name| OffServer {
+                    name: name.clone(),
+                    transport: OffTransport::Command,
+                })
+                .collect(),
         }
     }
 
@@ -3135,8 +3242,8 @@ mod tests {
                             "required": true,
                             "default_tools_approval_mode": "approve",
                         },
-                        "mail": { "enabled": false },
-                        "github": { "enabled": false },
+                        "mail": { "command": "/dev/null", "enabled": false },
+                        "github": { "url": "http://disabled.invalid/", "enabled": false },
                     },
                     "projects": {
                         "/work/repo": { "trust_level": "trusted" },
@@ -3213,7 +3320,10 @@ mod tests {
         let params = thread_start_params(&config(), &isolation(&names)).unwrap();
         let servers = params["config"]["mcp_servers"].as_object().unwrap();
         assert_eq!(servers.len(), 2);
-        assert_eq!(servers["mail"], json!({ "enabled": false }));
+        assert_eq!(
+            servers["mail"],
+            json!({ "command": OFF_COMMAND, "enabled": false })
+        );
     }
 
     #[test]
@@ -3811,140 +3921,31 @@ mod tests {
         isolation
             .disabled_servers
             .iter()
-            .map(String::as_str)
+            .map(|server| server.name.as_str())
             .collect()
     }
 
-    /// #368: the layer of the working directory is off at the read (the user
-    /// did not trust the folder), but the thread `config` trusts the working
-    /// directory, so the layer loads in the thread. Its servers go in the
-    /// disabled list, and the thread `config` turns them off.
+    /// #368: each name of each layer is turned off, also of a layer that is
+    /// off at the read. The layer of the working directory is off at the read
+    /// (the user did not trust the folder), but the thread `config` trusts the
+    /// working directory, so the layer loads in the thread. A layer of a
+    /// parent folder that is off can load when the trust of the user changes.
+    /// A layer of another kind that is off: the same. The thread `config`
+    /// trusts only the working directory.
     #[test]
-    fn a_server_of_the_working_directory_layer_that_is_off_at_the_read_is_turned_off() {
-        let cwd = Path::new("/work/repo");
+    fn each_server_of_each_layer_is_turned_off_also_when_the_layer_is_off() {
         let result = read_result(
             &["mail"],
             vec![
-                project("/work/repo", &["repo_tool"], true),
+                project("/work/repo/sub", &["sub_tool"], true),
+                project("/work/repo", &["root_tool"], false),
+                project("/work", &["outer_tool"], true),
                 user(&["mail"]),
                 layer(
                     json!({ "type": "system", "file": "/etc/codex/config.toml" }),
                     &["sys"],
                     false,
                 ),
-            ],
-        );
-        let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
-        assert_eq!(names(&isolation), ["mail", "repo_tool", "sys"]);
-        assert_eq!(isolation.project_trust, []);
-        let thread = SessionId::from("t");
-        for params in [
-            thread_start_params(&config(), &isolation).unwrap(),
-            thread_resume_params(&config(), &thread, &isolation).unwrap(),
-        ] {
-            let servers = &params["config"]["mcp_servers"];
-            for name in ["mail", "repo_tool", "sys"] {
-                assert_eq!(servers[name], json!({ "enabled": false }), "{name}");
-            }
-            assert_eq!(
-                params["config"]["projects"],
-                json!({ "/work/repo": { "trust_level": "trusted" } })
-            );
-        }
-        // A layer of the working directory that is on gives the same.
-        let result = read_result(
-            &["mail", "repo_tool"],
-            vec![
-                project("/work/repo/", &["repo_tool"], false),
-                user(&["mail"]),
-            ],
-        );
-        let on = mcp_isolation_from_config_read(&result, cwd).unwrap();
-        assert_eq!(names(&on), ["mail", "repo_tool"]);
-        assert_eq!(on.project_trust, []);
-    }
-
-    /// #368: a layer of a folder above the working directory (up to the
-    /// project root) keeps its trust of the read in the thread. An entry for
-    /// its own folder comes first in the lookup of Codex, so the thread loads
-    /// it only when the read did. Its servers are turned off only when it
-    /// loads: a disabled entry for a server that no loaded layer defines
-    /// fails the start.
-    #[test]
-    fn a_parent_folder_layer_keeps_its_trust_of_the_read() {
-        let cwd = Path::new("/work/repo/sub");
-        let result = read_result(
-            &["mail", "root_tool"],
-            vec![
-                project("/work/repo/sub", &["sub_tool"], true),
-                project("/work/repo", &["root_tool"], false),
-                project("/work", &["outer_tool"], true),
-                user(&["mail"]),
-            ],
-        );
-        let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
-        assert_eq!(names(&isolation), ["mail", "root_tool", "sub_tool"]);
-        assert_eq!(
-            isolation.project_trust,
-            [
-                ProjectTrust {
-                    folder: "/work/repo".into(),
-                    trusted: true,
-                },
-                ProjectTrust {
-                    folder: "/work".into(),
-                    trusted: false,
-                },
-            ]
-        );
-        let mut cfg = config();
-        cfg.cwd = cwd.to_path_buf();
-        let thread = SessionId::from("t");
-        for params in [
-            thread_start_params(&cfg, &isolation).unwrap(),
-            thread_resume_params(&cfg, &thread, &isolation).unwrap(),
-        ] {
-            assert_eq!(
-                params["config"]["projects"],
-                json!({
-                    "/work/repo/sub": { "trust_level": "trusted" },
-                    "/work/repo": { "trust_level": "trusted" },
-                    "/work": { "trust_level": "untrusted" },
-                })
-            );
-            assert!(params["config"]["mcp_servers"].get("outer_tool").is_none());
-        }
-    }
-
-    /// The user layer and the other layers that are on: each name is turned
-    /// off as before #368, also a name that only `config.mcp_servers` has. A
-    /// layer that is off and is not a project layer: no names when it has no
-    /// servers, else an error (review of #368, P2-1).
-    #[test]
-    fn the_servers_of_the_user_layer_are_turned_off_as_before() {
-        let cwd = Path::new("/work/repo");
-        let result = read_result(
-            &["github", "mail", "managed"],
-            vec![
-                user(&["mail", "github"]),
-                layer(
-                    json!({ "type": "user", "file": "/p", "profile": "p" }),
-                    &["profiled"],
-                    false,
-                ),
-                layer(
-                    json!({ "type": "enterpriseManaged", "id": "a", "name": "b" }),
-                    &[],
-                    true,
-                ),
-            ],
-        );
-        let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
-        assert_eq!(names(&isolation), ["github", "mail", "managed", "profiled"]);
-        let result = read_result(
-            &["mail"],
-            vec![
-                user(&["mail"]),
                 layer(
                     json!({ "type": "enterpriseManaged", "id": "a", "name": "b" }),
                     &["cloud"],
@@ -3952,25 +3953,205 @@ mod tests {
                 ),
             ],
         );
-        assert!(mcp_isolation_from_config_read(&result, cwd).is_err());
-        // The same names as the reader of #9, for a read with no project.
+        let isolation = mcp_isolation_from_config_read(&result).unwrap();
+        assert_eq!(
+            names(&isolation),
+            [
+                "cloud",
+                "mail",
+                "outer_tool",
+                "root_tool",
+                "sub_tool",
+                "sys"
+            ]
+        );
+        assert!(isolation.turns_off("outer_tool"));
+        assert!(!isolation.turns_off("room"));
+        let mut cfg = config();
+        cfg.cwd = PathBuf::from("/work/repo/sub");
+        let thread = SessionId::from("t");
+        for params in [
+            thread_start_params(&cfg, &isolation).unwrap(),
+            thread_resume_params(&cfg, &thread, &isolation).unwrap(),
+        ] {
+            let servers = &params["config"]["mcp_servers"];
+            for name in names(&isolation) {
+                assert_eq!(
+                    servers[name],
+                    json!({ "command": OFF_COMMAND, "enabled": false }),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                params["config"]["projects"],
+                json!({ "/work/repo/sub": { "trust_level": "trusted" } })
+            );
+        }
+        // A name that only `config.mcp_servers` has, and the same names as
+        // the reader of #9 for a read with no project.
+        let result = read_result(
+            &["github", "mail", "managed"],
+            vec![user(&["mail", "github"])],
+        );
+        let isolation = mcp_isolation_from_config_read(&result).unwrap();
+        assert_eq!(names(&isolation), ["github", "mail", "managed"]);
         let result = read_result(&["github", "mail"], vec![user(&["mail", "github"])]);
         assert_eq!(
-            mcp_isolation_from_config_read(&result, cwd)
-                .unwrap()
-                .disabled_servers,
+            names(&mcp_isolation_from_config_read(&result).unwrap()),
             server_names_from_config_read(&result).unwrap()
         );
-        // A project layer with the bus name: the start fails closed.
-        let result = read_result(
-            &[],
-            vec![project("/work/repo", &[SERVER_NAME], true), user(&[])],
+        // A layer with the bus name, also a layer that is off: the start
+        // fails closed. A `room` entry of a layer would merge into the bus
+        // entry when the layer loads.
+        for off in [true, false] {
+            let result = read_result(
+                &[],
+                vec![project("/work/repo", &[SERVER_NAME], off), user(&[])],
+            );
+            let isolation = mcp_isolation_from_config_read(&result).unwrap();
+            assert!(matches!(
+                thread_start_params(&config(), &isolation),
+                Err(DriverError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    /// The one rule of Codex 0.177.4 for the transport of a merged server
+    /// entry (`TryFrom<RawMcpServerConfig> for McpServerConfig`): `command`
+    /// makes a stdio server and must have no `url`; else `url` makes an HTTP
+    /// server; else "invalid transport".
+    fn codex_transport(entry: &Value) -> Result<&'static str, &'static str> {
+        match (entry.get("command"), entry.get("url")) {
+            (Some(_), Some(_)) => Err("url is not supported for stdio"),
+            (Some(_), None) => Ok("stdio"),
+            (None, Some(_)) => Ok("streamable_http"),
+            (None, None) => Err("invalid transport"),
+        }
+    }
+
+    /// The merge of Codex (`merge_toml_values`): a table merges key by key,
+    /// and the higher value wins for each other value.
+    fn merge(lower: &Value, higher: &Value) -> Value {
+        match (lower, higher) {
+            (Value::Object(lower), Value::Object(higher)) => {
+                let mut merged = lower.clone();
+                for (key, value) in higher {
+                    let next = match merged.get(key) {
+                        Some(old) => merge(old, value),
+                        None => value.clone(),
+                    };
+                    merged.insert(key.clone(), next);
+                }
+                Value::Object(merged)
+            }
+            (_, higher) => higher.clone(),
+        }
+    }
+
+    /// #368, the live run of 15 December 2026: `mcpServerStatus/list` loads
+    /// the configuration again with no trust of the thread, so the project
+    /// layer is off there, and an entry with only `"enabled": false` failed
+    /// the load ("invalid transport"). Each entry of the driver names the
+    /// transport of the layers, so it is valid alone and merged into each
+    /// layer entry, and it stays off. Its own `command` or `url` wins.
+    #[test]
+    fn each_turned_off_entry_is_valid_with_and_without_the_layer() {
+        let layer_entries = [
+            (
+                "stdio_tool",
+                json!({ "command": "tool-mcp", "args": ["--x"], "env": { "A": "1" },
+                                   "cwd": "/w", "startup_timeout_sec": 5 }),
+            ),
+            (
+                "http_tool",
+                json!({ "url": "https://example.com/mcp", "bearer_token_env_var": "T",
+                                  "http_headers": { "X": "y" },
+                                  "http_headers_helper": "/usr/bin/helper" }),
+            ),
+            ("probe", json!({ "command": "/tmp/x/stand-in-server.sh" })),
+            ("partial", json!({ "enabled": true })),
+        ];
+        let mut servers = Map::new();
+        for (name, entry) in &layer_entries {
+            servers.insert((*name).to_owned(), entry.clone());
+        }
+        let result = json!({
+            "config": {},
+            "layers": [
+                { "name": { "type": "project" }, "config": { "mcp_servers": servers },
+                  "disabledReason": "not trusted" },
+                { "name": { "type": "user" }, "config": {} },
+            ],
+        });
+        let isolation = mcp_isolation_from_config_read(&result).unwrap();
+        let transports: Vec<(&str, OffTransport)> = isolation
+            .disabled_servers
+            .iter()
+            .map(|server| (server.name.as_str(), server.transport))
+            .collect();
+        assert_eq!(
+            transports,
+            [
+                ("http_tool", OffTransport::Url),
+                ("partial", OffTransport::Command),
+                ("probe", OffTransport::Command),
+                ("stdio_tool", OffTransport::Command),
+            ]
         );
-        let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
-        assert!(matches!(
-            thread_start_params(&config(), &isolation),
-            Err(DriverError::InvalidConfig(_))
-        ));
+        let params = thread_start_params(&config(), &isolation).unwrap();
+        for (name, layer_entry) in &layer_entries {
+            let entry = &params["config"]["mcp_servers"][*name];
+            assert_eq!(entry["enabled"], false, "{name}");
+            // Alone: the load with no project layer.
+            assert!(codex_transport(entry).is_ok(), "{name}: {entry}");
+            // Merged into the layer entry: the load of the thread.
+            let merged = merge(layer_entry, entry);
+            if *name == "partial" {
+                // A layer entry with no transport is not valid in Codex
+                // either; the entry of the driver gives it one.
+                assert_eq!(codex_transport(&merged), Ok("stdio"));
+            } else {
+                assert_eq!(
+                    codex_transport(&merged),
+                    codex_transport(layer_entry),
+                    "{name}: {merged}"
+                );
+            }
+            assert_eq!(merged["enabled"], false, "{name}");
+            for key in ["command", "url"] {
+                if entry.get(key).is_some() {
+                    assert_eq!(merged[key], entry[key], "{name}");
+                }
+            }
+        }
+        assert_eq!(
+            params["config"]["mcp_servers"]["http_tool"],
+            json!({ "url": OFF_URL, "enabled": false })
+        );
+        // A name with both transports in two layers: not valid in Codex when
+        // the two merge, with or without the entry of the driver. The driver
+        // sends `command`.
+        let both = json!({
+            "config": { "mcp_servers": { "x": { "url": "https://example.com" } } },
+            "layers": [
+                { "name": { "type": "project" },
+                  "config": { "mcp_servers": { "x": { "command": "x" } } } },
+                { "name": { "type": "user" },
+                  "config": { "mcp_servers": { "x": { "url": "https://example.com" } } } },
+            ],
+        });
+        assert_eq!(
+            mcp_isolation_from_config_read(&both)
+                .unwrap()
+                .disabled_servers,
+            [OffServer {
+                name: "x".into(),
+                transport: OffTransport::Command,
+            }]
+        );
+        // The two values cannot start or reach anything.
+        assert_eq!(OFF_COMMAND, "/dev/null");
+        assert!(OFF_URL.starts_with("http://") && OFF_URL.contains(".invalid/"));
     }
 
     /// Review of #368: each open and each turn asks for the user as the
@@ -4023,51 +4204,46 @@ mod tests {
     #[test]
     fn mcp_isolation_fails_closed_and_its_errors_hold_no_value() {
         let secret = "sk-FAKE-secret-value-456";
-        let cwd = Path::new("/work/repo");
         let logs = crate::logging::capture(tracing::Level::TRACE);
         let bad = [
             // No layers: an older CLI, or `includeLayers` not sent.
             json!({ "config": { "mcp_servers": { "a": { "command": secret } } } }),
+            json!({ "layers": [{ "name": { "type": "user" }, "config": {} }] }),
+            json!({ "config": secret, "layers": [{ "name": { "type": "user" }, "config": {} }] }),
             json!({ "config": {}, "layers": null }),
             json!({ "config": {}, "layers": secret }),
             json!({ "config": {}, "layers": [{ "name": {}, "config": {} }] }),
-            json!({ "config": {}, "layers": [{ "name": { "type": "project" }, "config": {} }] }),
-            json!({ "config": {}, "layers": [
-                { "name": { "type": "project", "dotCodexFolder": secret }, "config": {} }] }),
-            json!({ "config": {}, "layers": [
-                { "name": { "type": "project", "dotCodexFolder": "/" }, "config": {} }] }),
             json!({ "config": {}, "layers": [{ "name": { "type": "user" } }] }),
+            json!({ "config": {}, "layers": [{ "name": { "type": "user" }, "config": secret }] }),
             json!({ "config": {}, "layers": [
                 { "name": { "type": "user" }, "config": { "mcp_servers": secret } }] }),
             // No layer that is not a project layer (0.177.4 always sends the
             // system layer and the user layer).
             json!({ "config": {}, "layers": [] }),
-            json!({ "config": {}, "layers": [
-                { "name": { "type": "project", "dotCodexFolder": "/work/repo/.codex" },
-                  "config": {} }] }),
+            json!({ "config": {}, "layers": [{ "name": { "type": "project" }, "config": {} }] }),
         ];
         for result in bad {
-            let error = mcp_isolation_from_config_read(&result, cwd).unwrap_err();
+            let error = mcp_isolation_from_config_read(&result).unwrap_err();
             assert!(!format!("{error} {error:?}").contains(secret), "{error}");
         }
         let good = read_result(
             &["mail"],
             vec![project("/work/repo", &["x"], true), user(&["mail"])],
         );
-        let isolation = mcp_isolation_from_config_read(&good, cwd).unwrap();
+        let isolation = mcp_isolation_from_config_read(&good).unwrap();
         assert!(!format!("{isolation:?}").contains("sk-FAKE"));
         assert!(!logs.text().contains(secret), "{}", logs.text());
         assert!(!logs.text().contains("sk-FAKE"), "{}", logs.text());
     }
 
     /// The pruned parse keeps of a `config/read` line what
-    /// [`mcp_isolation_from_config_read`] reads, and not the server entries
-    /// or the text of `disabledReason`.
+    /// [`mcp_isolation_from_config_read`] reads: the layer types, the server
+    /// names, and whether each server has `command` or `url`. Not the values
+    /// of `command` and `url`, the other keys of a server, the paths of a
+    /// layer or the text of `disabledReason`.
     #[test]
     fn the_pruned_parse_keeps_the_layers_that_the_isolation_reads() {
-        // A parent layer that is off: a parse that dropped `disabledReason`
-        // would give it the trust `trusted` and take its names.
-        let result = read_result(
+        let mut result = read_result(
             &["mail"],
             vec![
                 project("/work/repo", &["repo_tool"], true),
@@ -4075,6 +4251,8 @@ mod tests {
                 user(&["mail"]),
             ],
         );
+        result["layers"][1]["config"]["mcp_servers"]["up_tool"] =
+            json!({ "url": "https://example.com/mcp/sk-FAKE-url-secret" });
         let line = json!({ "id": 3, "result": result }).to_string();
         let Ok(Incoming::Response {
             result: Ok(kept), ..
@@ -4082,15 +4260,20 @@ mod tests {
         else {
             panic!("{line}")
         };
-        let cwd = Path::new("/work/repo");
+        let read = mcp_isolation_from_config_read(&kept).unwrap();
+        assert_eq!(read, mcp_isolation_from_config_read(&result).unwrap());
         assert_eq!(
-            mcp_isolation_from_config_read(&kept, cwd),
-            mcp_isolation_from_config_read(&result, cwd)
+            read.disabled_servers
+                .iter()
+                .find(|server| server.name == "up_tool")
+                .map(|server| server.transport),
+            Some(OffTransport::Url)
         );
         let text = kept.to_string();
         assert!(!text.contains("sk-FAKE"), "{text}");
         assert!(!text.contains("trusted project"), "{text}");
         assert!(!text.contains("/home/someone"), "{text}");
+        assert!(!text.contains("/work"), "{text}");
     }
 
     #[test]
@@ -4310,7 +4493,7 @@ mod tests {
     fn status(name: &str, runtime_status: &str) -> McpServerStatus {
         McpServerStatus {
             name: name.into(),
-            runtime_status: runtime_status.into(),
+            runtime_status: Some(runtime_status.into()),
         }
     }
 
@@ -4468,10 +4651,27 @@ mod tests {
             json!({}),
             json!({ "data": [{ "name": "a" }] }),
             json!({ "data": [{ "runtimeStatus": "connected" }] }),
+            json!({ "data": [{ "name": "a", "runtimeStatus": 3 }] }),
             json!({ "data": [3] }),
         ] {
             assert!(mcp_server_statuses(&bad).is_err(), "{bad}");
         }
+        // `null`: Codex does not know the status in the configuration of the
+        // list (#368). It is not `disabled`.
+        let unknown = mcp_server_statuses(&json!({ "data": [
+            { "name": "probe", "runtimeStatus": null, "httpUrl": null }] }))
+        .unwrap();
+        assert_eq!(
+            unknown,
+            [McpServerStatus {
+                name: "probe".into(),
+                runtime_status: None,
+            }]
+        );
+        assert_eq!(
+            mcp_start_check(&[], &[status(SERVER_NAME, "connected"), unknown[0].clone()]),
+            Err(McpCheckFailure::OtherServers(vec!["probe".into()]))
+        );
     }
 
     #[test]
@@ -4569,6 +4769,87 @@ mod tests {
         assert_eq!(
             McpCheckFailure::OtherServers(vec!["a".into(), "b".into()]).to_string(),
             "MCP servers other than the bus are active: a, b"
+        );
+    }
+
+    /// Lines of the live run of 15 December 2026 (codex-cli 0.177.4, group
+    /// `sec2` of `live_m4`, #368), copied from the scrubbed recording. The
+    /// thread ID is all zeros. The test server of `.codex/config.toml` has
+    /// the name `probe` (the recording has `REMOVED`).
+    const SEC2_LINES: [&str; 3] = [
+        r#"{"method":"mcpServer/startupStatus/updated","params":{"threadId":"00000000-0000-0000-0000-000000000000","name":"room","environmentId":null,"status":"starting","durationMs":null,"error":null,"failureReason":null},"emittedAtMs":1797372681975}"#,
+        r#"{"method":"mcpServer/startupStatus/updated","params":{"threadId":"00000000-0000-0000-0000-000000000000","name":"room","environmentId":null,"status":"ready","durationMs":6,"error":null,"failureReason":null},"emittedAtMs":1797372681975}"#,
+        r#"{"error":{"code":-32603,"message":"failed to reload config: invalid transport\nin `mcp_servers.probe`\n"},"id":5}"#,
+    ];
+
+    /// #368: in the live run, only the bus started, and the list of all
+    /// servers failed: it loads the configuration again with no trust of the
+    /// thread, and the entry `{"enabled": false}` of `probe` named no
+    /// transport. The list error stays an error of the check. The entry of
+    /// the driver now names a transport ([`off_entry`]), so that load works.
+    #[test]
+    fn the_recorded_reload_error_of_the_live_run() {
+        let started: Vec<String> = SEC2_LINES[..2]
+            .iter()
+            .map(|line| match parse_line(line) {
+                Ok(Incoming::Notification { method, params }) => {
+                    assert_eq!(method, MCP_STARTUP_STATUS_UPDATED);
+                    mcp_startup(&params).unwrap().name
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(started, [SERVER_NAME, SERVER_NAME]);
+        let Ok(Incoming::Response {
+            id: 5,
+            result: Err(error),
+        }) = parse_line(SEC2_LINES[2])
+        else {
+            panic!("{}", SEC2_LINES[2])
+        };
+        assert_eq!(error.code, -32603);
+        assert!(
+            error
+                .message
+                .starts_with("failed to reload config: invalid transport")
+        );
+        // The same project layer as in the run: off at the read, one stdio
+        // server. Its entry is complete now.
+        let read = json!({
+            "config": {},
+            "layers": [
+                { "name": { "type": "sessionFlags" }, "config": {} },
+                { "name": { "type": "project", "dotCodexFolder": "/TMP/repo/.codex" },
+                  "config": { "mcp_servers": { "probe": { "command": "/TMP/stand-in-server.sh" } } },
+                  "disabledReason": "To load project-local config, hooks, and exec policies, add /TMP/repo as a trusted project in /HOME/.codex/config.toml." },
+                { "name": { "type": "user", "file": "/HOME/.codex/config.toml" }, "config": {} },
+                { "name": { "type": "system", "file": "/etc/codex/config.toml" }, "config": {} },
+            ],
+        });
+        let isolation = mcp_isolation_from_config_read(&read).unwrap();
+        let params = thread_start_params(&config(), &isolation).unwrap();
+        assert_eq!(
+            params["config"]["mcp_servers"]["probe"],
+            json!({ "command": OFF_COMMAND, "enabled": false })
+        );
+        // With the list of the fixed run, the check passes when `probe` is
+        // `disabled` alone, and fails while it stays `null`.
+        let room = status(SERVER_NAME, "connected");
+        assert_eq!(
+            mcp_start_check(&started, &[room.clone(), status("probe", "disabled")]),
+            Ok(())
+        );
+        let unknown = McpServerStatus {
+            name: "probe".into(),
+            runtime_status: None,
+        };
+        assert_eq!(
+            mcp_start_check(&started, &[room, unknown]),
+            Err(McpCheckFailure::OtherServers(vec!["probe".into()]))
+        );
+        assert_eq!(
+            mcp_server_status_params(&SessionId::from("t"), "probe"),
+            json!({ "threadId": "t", "detail": "toolsAndAuthOnly", "serverName": "probe" })
         );
     }
 
@@ -4785,10 +5066,7 @@ mod tests {
                         out.push(format!("{:?}", model_list_next_cursor(result)));
                         out.push(format!("{:?}", opened_thread(result)));
                         out.push(format!("{:?}", server_names_from_config_read(result)));
-                        out.push(format!(
-                            "{:?}",
-                            mcp_isolation_from_config_read(result, Path::new("/work/repo"))
-                        ));
+                        out.push(format!("{:?}", mcp_isolation_from_config_read(result)));
                         out.push(format!("{:?}", mcp_server_statuses(result)));
                         out.push(format!("{:?}", mcp_server_status_next_cursor(result)));
                         out.push(format!("{:?}", unsubscribe_status(result)));
@@ -5489,7 +5767,7 @@ mod tests {
                       "config": { "mcp_servers": { "repo_tool": { "command": "r" } } },
                       "disabledReason": "not trusted" },
                     { "name": { "type": "project", "dotCodexFolder": "/work/.codex" },
-                      "config": { "mcp_servers": { "up": { "command": "u" } } } },
+                      "config": { "mcp_servers": { "up": { "url": "https://u" } } } },
                     { "name": { "type": "user", "file": "/u" },
                       "config": { "mcp_servers": { "mail": { "command": "m" } } } },
                 ] } }),
@@ -5500,6 +5778,9 @@ mod tests {
                   "supportedReasoningEfforts": [] }
             ], "nextCursor": "2" } }),
             json!({ "id": 6, "result": { "data": [{ "name": "room", "runtimeStatus": "connected" }],
+                "nextCursor": null } }),
+            // A status `null` (#368).
+            json!({ "id": 6, "result": { "data": [{ "name": "probe", "runtimeStatus": null }],
                 "nextCursor": null } }),
             json!({ "id": 7, "error": { "code": -1, "message": "no" } }),
             json!({ "id": "r1", "method": "item/tool/requestUserInput",
@@ -5574,7 +5855,7 @@ mod tests {
                 }
             }
             Keep::List(item) => schema_paths(*item, &format!("{at}[]"), out),
-            Keep::Scalar(_) | Keep::Map(_) | Keep::Whole | Keep::Skip => {}
+            Keep::Scalar(_) | Keep::Map(_) | Keep::Whole | Keep::Present(_) => {}
         }
     }
 

@@ -11,21 +11,21 @@
 //!    --with-api-key` stored) for the API-key route, and nothing else.
 //! 2. `model/list`: the model and the effort must be in the list (PRD 6.3).
 //! 3. `config/read {cwd, includeLayers: true}`: the names of the configured
-//!    MCP servers of each configuration layer that loads in the thread, also
-//!    a project layer of the working directory that the read shows as off,
-//!    and the trust of each other project folder (#9, #368). The driver reads
-//!    only these, and never logs the result.
+//!    MCP servers of each configuration layer, also of a layer that the read
+//!    shows as off, and whether each server has `command` or `url` (#9,
+//!    #368). The driver reads only these, and never logs the result.
 //! 4. Before `thread/resume`: `thread/unsubscribe` until Codex has not
 //!    loaded the thread (#205). A thread that is still loaded in the shared
 //!    process keeps its old `config` at a resume.
 //! 5. `thread/start` or `thread/resume` with the full settings of the codec:
-//!    the bus entry, `{"enabled": false}` for each name, `"features.apps":
-//!    false`, the trust of the working directory and of each project folder
-//!    of step 3, the card, the approval policy and the sandbox (`docs/drivers.md`,
-//!    "Send again on each start and resume"). The thread must use the model
-//!    provider `openai` (#32).
+//!    the bus entry, a complete entry with `"enabled": false` for each name,
+//!    `"features.apps": false`, the trust of the working directory, the card,
+//!    the approvals reviewer, the approval policy and the sandbox
+//!    (`docs/drivers.md`, "Send again on each start and resume"). The thread
+//!    must use the model provider `openai` (#32).
 //! 6. `mcpServerStatus/list {threadId}`: only the bus started, and it is
-//!    connected (#9).
+//!    connected (#9). A server of step 3 with the status `null` is asked for
+//!    alone: it must be `disabled` (#368).
 //!
 //! M3 (`docs/design-m3.md`, sections 5.1 and 5.3) adds the presets Ask and
 //! Edit in worktree, the approval requests and their answers, `interrupt`,
@@ -97,18 +97,6 @@ const ACTIVE_WRITER_TEXT: &str = "another Codex process still has this session o
 
 /// The error text of `thread/start` when the bus did not start (#9).
 const BUS_FAILED: &str = "required MCP servers failed to initialize";
-
-/// The error text of `thread/start` when a server of `config/read` was
-/// removed before the start (#9). The driver reads the names again one time.
-const REMOVED_SERVER: &str = "invalid transport in mcp_servers.";
-
-/// The text of [`DriverError::InvalidConfig`] when the thread does not load a
-/// configuration layer that `config/read` showed, two times (#368).
-const LAYER_NOT_LOADED_TEXT: &str = "Codex did not load a configuration layer that it reported \
-     for the working directory, so the app cannot turn off its MCP servers. A trust level \
-     for the folder from a managed Codex configuration, or a trust entry in your Codex \
-     configuration for another spelling of the folder path (for example through a symbolic \
-     link), can cause this";
 
 /// The text of [`DriverError::InvalidConfig`] when the opened thread does not
 /// send its approval requests to the app (#368 review).
@@ -644,7 +632,7 @@ async fn open_checked_thread(
     resume: Option<&SessionId>,
     options: &CodexOptions,
 ) -> DriverResult<SessionId> {
-    let result = open_thread(server, key, cfg, resume, options).await?;
+    let (result, isolation) = open_thread(server, key, cfg, resume, options).await?;
     let thread = protocol::opened_thread(&result)?;
     if let Some(id) = resume
         && thread.id != *id
@@ -663,22 +651,22 @@ async fn open_checked_thread(
     if thread.approvals_reviewer.as_deref() != Some(protocol::APPROVALS_REVIEWER) {
         return Err(DriverError::InvalidConfig(REVIEWER_TEXT.into()));
     }
-    check_servers(server, key, &thread.id, options).await?;
+    check_servers(server, key, &thread.id, &isolation, options).await?;
     Ok(thread.id)
 }
 
 /// `config/read`, then `thread/start` or `thread/resume` with each name
-/// disabled. When a server was removed between the two requests, the start
-/// fails: the driver reads the names again one time (#9). Before a resume,
-/// the thread must not be loaded (#205).
+/// turned off. Each entry that turns off a server is complete, so it stays
+/// valid when the server is removed between the two requests (#9, #368).
+/// Before a resume, the thread must not be loaded (#205). Returns the result
+/// and the isolation that the request sent.
 async fn open_thread(
     server: &AppServer,
     key: MemberKey,
     cfg: &LaunchConfig,
     resume: Option<&SessionId>,
     options: &CodexOptions,
-) -> DriverResult<Value> {
-    let mut retried = false;
+) -> DriverResult<(Value, protocol::McpIsolation)> {
     let mut closing_retries = 0;
     if let Some(id) = resume {
         unload_thread(server, id, options).await?;
@@ -686,8 +674,8 @@ async fn open_thread(
     loop {
         let isolation = {
             // The full configuration of the user and each layer: read the
-            // names, the project folders and their trust only, and drop the
-            // rest at once (#9, #368).
+            // names and the transport keys only, and drop the rest at once
+            // (#9, #368).
             let config = server
                 .call(
                     method::CONFIG_READ,
@@ -696,7 +684,7 @@ async fn open_thread(
                 )
                 .await?
                 .map_err(|error| failed_with_code("config/read", &error))?;
-            protocol::mcp_isolation_from_config_read(&config, &cfg.cwd)?
+            protocol::mcp_isolation_from_config_read(&config)?
         };
         let (method, params) = match resume {
             None => (
@@ -712,18 +700,7 @@ async fn open_thread(
             .open_thread(key, method, params, resume, options.thread_timeout)
             .await?
         {
-            Ok(result) => return Ok(result),
-            // The second "invalid transport": the thread did not load a layer
-            // that the read showed (#368). Its own text for the user.
-            Err(error) if retried && error.message.contains(REMOVED_SERVER) => {
-                return Err(DriverError::InvalidConfig(LAYER_NOT_LOADED_TEXT.into()));
-            }
-            Err(error) if !retried && error.message.contains(REMOVED_SERVER) => {
-                tracing::debug!(
-                    "a configured MCP server was removed; the driver reads the names again"
-                );
-                retried = true;
-            }
+            Ok(result) => return Ok((result, isolation)),
             Err(error)
                 if closing_retries < MAX_CLOSING_RETRIES
                     && error.message.contains(THREAD_CLOSING) =>
@@ -848,10 +825,18 @@ fn failed_with_code(method: &str, error: &RpcError) -> DriverError {
 /// each page of `mcpServerStatus/list {threadId}`, and then runs the check of
 /// the codec: no server but the bus sent a start status, each other entry of
 /// the list is `disabled`, and the bus is `connected`.
+///
+/// The list loads the configuration again, and there the project layer of
+/// the working directory can be off (#368). An entry of a server that
+/// `isolation` turned off then differs from the entry of the thread, and its
+/// status is `null`. The driver asks for each such server alone: that status
+/// comes from the configuration of the thread. Each request that fails is an
+/// error, and each status that stays `null` fails the check.
 async fn check_servers(
     server: &AppServer,
     key: MemberKey,
     thread: &SessionId,
+    isolation: &protocol::McpIsolation,
     options: &CodexOptions,
 ) -> DriverResult<()> {
     // With `"required": true`, a bus that does not start fails
@@ -891,7 +876,30 @@ async fn check_servers(
             None => break,
         }
     }
-    protocol::mcp_start_check(&server.started_servers(key), pages.servers()).map_err(|failure| {
+    let mut list = pages.servers().to_vec();
+    for entry in &mut list {
+        if entry.runtime_status.is_some() || !isolation.turns_off(&entry.name) {
+            continue;
+        }
+        let result = server
+            .call(
+                method::MCP_SERVER_STATUS_LIST,
+                protocol::mcp_server_status_params(thread, &entry.name),
+                options.request_timeout,
+            )
+            .await?
+            .map_err(|error| {
+                DriverError::Protocol(format!(
+                    "{} of one server failed: {error}",
+                    method::MCP_SERVER_STATUS_LIST
+                ))
+            })?;
+        entry.runtime_status = protocol::mcp_server_statuses(&result)?
+            .into_iter()
+            .find(|alone| alone.name == entry.name)
+            .and_then(|alone| alone.runtime_status);
+    }
+    protocol::mcp_start_check(&server.started_servers(key), &list).map_err(|failure| {
         let check = match failure {
             McpCheckFailure::BusNotConnected => StartCheck::BusConnection,
             McpCheckFailure::OtherServers(_) => StartCheck::McpIsolation,
