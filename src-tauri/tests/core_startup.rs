@@ -846,8 +846,13 @@ impl DriverFactory for SlowShutdownFactory {
         self.inner.descriptor()
     }
 
-    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState {
-        self.inner.credential_state(executable, env).await
+    async fn credential_state(
+        &self,
+        executable: &Path,
+        env: &AgentEnv,
+        spawner: &dyn ProcessSpawner,
+    ) -> CredentialState {
+        self.inner.credential_state(executable, env, spawner).await
     }
 
     async fn create(

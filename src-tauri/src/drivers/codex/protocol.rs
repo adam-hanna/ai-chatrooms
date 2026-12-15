@@ -2488,37 +2488,17 @@ pub fn thread_id_of(params: &Value) -> Option<SessionId> {
         .map(SessionId::from)
 }
 
-/// The text that replaces a member token.
-pub const REDACTED: &str = "<redacted>";
+/// The text that replaces a member token: the one mark of both drivers and
+/// the supervisor (issue #361).
+pub const REDACTED: &str = crate::bus_mcp::tokens::TOKEN_MARK;
 
-/// Replaces the token of each bus URL (`/mcp/<token>`) in `text` with
-/// `/mcp/<redacted>`. Codex puts the full URL of the bus in its error texts
-/// (#9). The JSON form `\/mcp\/<token>` is also replaced. The result is the
-/// same when the function runs two times.
+/// Replaces the token of each bus URL (`/mcp/<token>`, also the JSON form
+/// `\/mcp\/<token>`) in `text` with [`REDACTED`]. Codex puts the full URL
+/// of the bus in its error texts (#9). Issue #361: the one function of both
+/// drivers (`bus_mcp::tokens::redact_token_paths`): only a part in the token
+/// format changes, so a normal path such as `src/mcp/server.rs` stays.
 pub fn redact_bus_url(text: &str) -> String {
-    redact_after(&redact_after(text, "/mcp/"), "\\/mcp\\/")
-}
-
-fn redact_after(text: &str, mark: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(mark) {
-        let after = start + mark.len();
-        out.push_str(&rest[..after]);
-        let tail = &rest[after..];
-        let token_len = tail.find(|c: char| !is_token_char(c)).unwrap_or(tail.len());
-        if token_len > 0 {
-            out.push_str(REDACTED);
-        }
-        rest = &tail[token_len..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The characters of a URL path segment that a token can hold.
-fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%')
+    crate::bus_mcp::tokens::redact_token_paths(text)
 }
 
 /// The open requests of the client and their request IDs. The server answers
@@ -2827,7 +2807,7 @@ mod tests {
         assert!(
             error
                 .message
-                .contains("http://127.0.0.1:54810/mcp/<redacted> failed")
+                .contains("http://127.0.0.1:54810/mcp/<token> failed")
         );
         assert!(
             error
@@ -3981,7 +3961,7 @@ mod tests {
             assert_eq!(startup.state, McpStartupState::Failed);
             let text = startup.failure.unwrap();
             assert!(!text.contains(TOKEN), "{text}");
-            assert!(text.contains("/mcp/<redacted>"), "{text}");
+            assert!(text.contains("/mcp/<token>"), "{text}");
         }
         assert_eq!(
             mcp_startup(&json!({ "name": "room", "status": "paused" }))
@@ -4100,33 +4080,46 @@ mod tests {
             redacted,
             "error creating thread: Fatal error: Failed to initialize session: required MCP \
              servers failed to initialize: room: handshake with \
-             http://127.0.0.1:54810/mcp/<redacted> failed"
+             http://127.0.0.1:54810/mcp/<token> failed"
         );
         assert_eq!(redact_bus_url(&redacted), redacted);
     }
 
+    /// Issue #361: only a part in the token format (64 lowercase hex)
+    /// changes. A normal path or a short part stays.
     #[test]
     fn redact_bus_url_handles_each_position_and_form() {
         let cases = [
-            ("no url here", "no url here".to_owned()),
-            ("/mcp/", "/mcp/".to_owned()),
-            ("/mcp/ and /mcp/x", "/mcp/ and /mcp/<redacted>".to_owned()),
+            ("no url here".to_owned(), "no url here".to_owned()),
+            ("/mcp/".to_owned(), "/mcp/".to_owned()),
             (
-                "a /mcp/abc, b \"/mcp/DEF-1\" c",
-                "a /mcp/<redacted>, b \"/mcp/<redacted>\" c".to_owned(),
+                format!("/mcp/ and /mcp/{TOKEN}"),
+                "/mcp/ and /mcp/<token>".to_owned(),
             ),
             (
-                "url=http://h/mcp/t0k3n?x=1#y",
-                "url=http://h/mcp/<redacted>?x=1#y".to_owned(),
+                format!("a /mcp/{TOKEN}, b \"/mcp/{TOKEN}\" c"),
+                "a /mcp/<token>, b \"/mcp/<token>\" c".to_owned(),
             ),
             (
-                "{\"u\":\"http:\\/\\/h\\/mcp\\/tok\"}",
-                "{\"u\":\"http:\\/\\/h\\/mcp\\/<redacted>\"}".to_owned(),
+                format!("url=http://h/mcp/{TOKEN}?x=1#y"),
+                "url=http://h/mcp/<token>?x=1#y".to_owned(),
             ),
-            ("é/mcp/é", "é/mcp/é".to_owned()),
+            (
+                format!("{{\"u\":\"http:\\/\\/h\\/mcp\\/{TOKEN}\"}}"),
+                "{\"u\":\"http:\\/\\/h\\/mcp\\/<token>\"}".to_owned(),
+            ),
+            ("é/mcp/é".to_owned(), "é/mcp/é".to_owned()),
+            (
+                "a /mcp/abc, b \"/mcp/DEF-1\" c".to_owned(),
+                "a /mcp/abc, b \"/mcp/DEF-1\" c".to_owned(),
+            ),
+            (
+                "src/mcp/server.rs".to_owned(),
+                "src/mcp/server.rs".to_owned(),
+            ),
         ];
         for (text, expected) in cases {
-            assert_eq!(redact_bus_url(text), expected, "{text}");
+            assert_eq!(redact_bus_url(&text), expected, "{text}");
         }
     }
 
@@ -5160,7 +5153,7 @@ mod tests {
         #[test]
         fn redact_bus_url_never_leaves_a_token(
             prefix in "[ g-z:,\"(]{0,20}",
-            token in "[0-9a-f]{16,64}",
+            token in "[0-9a-f]{64}",
             suffix in "[ g-z:,\"()]{0,20}",
         ) {
             let text = format!("{prefix}http://127.0.0.1:1/mcp/{token}{suffix}");

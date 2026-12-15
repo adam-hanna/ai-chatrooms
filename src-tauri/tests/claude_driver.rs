@@ -34,7 +34,9 @@ use ai_chatrooms::model::{
     Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId, TurnId,
 };
 use ai_chatrooms::process::platform::{self, IdentityCheck};
-use ai_chatrooms::process::{ProcessIdentity, ProcessManager};
+use ai_chatrooms::process::{
+    ChildSpec, ManagedChild, ProcessError, ProcessIdentity, ProcessManager, ProcessSpawner,
+};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use tokio::sync::mpsc;
 
@@ -759,7 +761,9 @@ async fn credential_state_reads_the_json_of_auth_status() {
             ],
         );
         assert_eq!(
-            factory.credential_state(&fake_cli(), &env).await,
+            factory
+                .credential_state(&fake_cli(), &env, rig.manager.as_ref())
+                .await,
             *state,
             "{json} {code}"
         );
@@ -767,10 +771,73 @@ async fn credential_state_reads_the_json_of_auth_status() {
     // A CLI that cannot start is `Unknown`.
     assert_eq!(
         factory
-            .credential_state(Path::new("/nonexistent/claude"), &rig.env("normal"))
+            .credential_state(
+                Path::new("/nonexistent/claude"),
+                &rig.env("normal"),
+                rig.manager.as_ref()
+            )
             .await,
         CredentialState::Unknown
     );
+}
+
+/// Issue #361 (F12 of the review): the credential check starts through the
+/// spawner of `process/`, like each other child: a recorded child with the
+/// owner `provider:claude`, in `/`, that is gone when the check returns.
+#[tokio::test]
+async fn the_credential_check_is_a_recorded_child_of_the_spawner() {
+    let rig = Rig::new().await;
+    let factory = new_factory(
+        ai_chatrooms::catalog::builtin_entry(ai_chatrooms::drivers::claude::factory::PROVIDER_ID)
+            .unwrap(),
+    );
+    let spawner = RecordingSpawner::new(Arc::clone(&rig.manager));
+    let env = rig.env_with(
+        "normal",
+        &[(
+            "FAKE_CLAUDE_AUTH_JSON",
+            r#"{"loggedIn":false,"authMethod":"none"}"#,
+        )],
+    );
+    assert_eq!(
+        factory.credential_state(&fake_cli(), &env, &spawner).await,
+        CredentialState::LoginNeeded
+    );
+    let specs = spawner.specs();
+    assert_eq!(specs.len(), 1, "{specs:?}");
+    assert_eq!(specs[0].owner, "provider:claude");
+    assert_eq!(specs[0].program, fake_cli());
+    assert_eq!(specs[0].args, factory::AUTH_STATUS_ARGS);
+    assert_eq!(specs[0].cwd, Path::new("/"));
+    assert!(rig.manager.live_children().is_empty());
+}
+
+/// Issue #361: a spawner that records each spec and starts the child
+/// through the process manager.
+struct RecordingSpawner {
+    inner: Arc<ProcessManager>,
+    specs: std::sync::Mutex<Vec<ChildSpec>>,
+}
+
+impl RecordingSpawner {
+    fn new(inner: Arc<ProcessManager>) -> Self {
+        Self {
+            inner,
+            specs: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn specs(&self) -> Vec<ChildSpec> {
+        self.specs.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ProcessSpawner for RecordingSpawner {
+    async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
+        self.specs.lock().unwrap().push(spec.clone());
+        self.inner.spawn(spec).await
+    }
 }
 
 // ---------------------------------------------------------------------------

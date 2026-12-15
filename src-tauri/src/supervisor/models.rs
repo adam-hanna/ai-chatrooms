@@ -400,7 +400,12 @@ mod tests {
             &self.descriptor
         }
 
-        async fn credential_state(&self, _executable: &Path, _env: &AgentEnv) -> CredentialState {
+        async fn credential_state(
+            &self,
+            _executable: &Path,
+            _env: &AgentEnv,
+            _spawner: &dyn ProcessSpawner,
+        ) -> CredentialState {
             CredentialState::Subscription
         }
 

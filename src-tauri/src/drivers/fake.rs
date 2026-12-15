@@ -138,6 +138,7 @@ use crate::model::{
     Effort, InputId, MemberId, MessageKind, PermissionId, PermissionPreset, ProviderId, Route,
     SessionId, TurnId,
 };
+use crate::process::ProcessSpawner;
 use crate::state::{CoreToken, WeakCoreToken};
 
 /// The one model of the fake driver. `start` and `resume` refuse any other
@@ -897,7 +898,12 @@ impl DriverFactory for FakeProvider {
         self.shared.lock().capabilities.clone()
     }
 
-    async fn credential_state(&self, _executable: &Path, env: &AgentEnv) -> CredentialState {
+    async fn credential_state(
+        &self,
+        _executable: &Path,
+        env: &AgentEnv,
+        _spawner: &dyn ProcessSpawner,
+    ) -> CredentialState {
         let mut state = self.shared.lock();
         state.credential_envs.push(env.clone());
         match state.credential_script.pop_front() {
