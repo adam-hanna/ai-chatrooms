@@ -110,6 +110,12 @@ export type Row =
   | { kind: "result"; idx: number; result: ToolResult }
   | { kind: "permission"; idx: number; tool: string; bus: boolean; text: string }
   | { kind: "error"; idx: number; text: Clip }
+  /**
+   * M4 (docs/design-m4.md, section 7.7): an urgent message that the CLI took
+   * into the turn. The text is the stored input with no marker. The row
+   * comes at the end of the turn that took it, not at the time of the steer.
+   */
+  | { kind: "steered"; idx: number; text: Clip }
   /** A row that this version cannot read: its payload as text. */
   | { kind: "other"; idx: number; label: string; text: Clip };
 
@@ -258,6 +264,13 @@ export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
         });
         break;
       }
+      case "steered":
+        rows.push({
+          kind: "steered",
+          idx,
+          text: clip(stringField(payload, "text") ?? "", INPUT_LIMIT),
+        });
+        break;
       case "error":
         rows.push({
           kind: "error",

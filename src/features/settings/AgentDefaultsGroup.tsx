@@ -11,7 +11,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS } from "../agentForm/context";
-import { CLAUDE_SETTINGS_HELP, PRESET_HELP } from "../agentForm/providerText";
+import { presetHelpLines, settingsNotes } from "../agentForm/providerText";
 import { THRESHOLD_MAX, THRESHOLD_MIN, thresholdError } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import "./settings.css";
@@ -129,12 +129,10 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
                   Each new agent runs on Full auto. {FULL_AUTO_WARNING}
                 </p>
               ) : (
-                <>
-                  {PRESET_HELP[draft.permissionPreset].map((line) => (
-                    <p key={line}>{line}</p>
-                  ))}
-                  <p>{CLAUDE_SETTINGS_HELP}</p>
-                </>
+                [
+                  ...presetHelpLines(props.providers, draft.permissionPreset),
+                  ...settingsNotes(props.providers),
+                ].map((line) => <p key={line}>{line}</p>)
               )}
             </div>
           </div>
