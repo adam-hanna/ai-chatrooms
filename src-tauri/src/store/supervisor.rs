@@ -599,19 +599,44 @@ impl SupervisorStore {
     }
 }
 
-/// The M4 write of #311 (`docs/design-m4.md`, sections 4.2 and 13.1). Issue
-/// 1.3 builds it; until then it returns [`StoreError::NotImplemented`].
+/// The M4 write of #311 (`docs/design-m4.md`, sections 4.2 and 13.1).
 impl SupervisorStore {
-    /// Clears the handoff note that waits for the next start of the member
-    /// (the note of its newest ended session row when no open row exists).
-    /// Returns true when it cleared one.
+    /// `Effect::DropHandoffNote` (#311): clears the handoff note that waits
+    /// for the next start of the member, in one statement. That is the note
+    /// of its newest ended session row, when no row is open or the open row
+    /// is a `restarted` row that is not ready: the rule of
+    /// [`Self::start_facts`]. A Start fresh with no open row ends no row, so
+    /// it clears the note here; a stop of the core before the first turn of
+    /// the new session completes then gives no `Handoff` start with the old
+    /// note. The note is cleared, not moved: no UI shows old notes.
+    ///
+    /// Returns `true` when it cleared a note. No waiting note is `false`,
+    /// with no write, so a repeat is harmless.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`].
+    /// Returns a [`StoreError`] when the write fails.
     pub async fn drop_handoff_note(&mut self, member: &MemberId) -> StoreResult<bool> {
-        let _ = member;
-        Err(StoreError::NotImplemented)
+        // The order of the newest ended row is the order of `start_facts`.
+        let result = sqlx::query(
+            "UPDATE sessions SET handoff_note = NULL \
+             WHERE rowid = \
+               (SELECT newest.rowid FROM sessions AS newest \
+                WHERE newest.member_id = ? AND newest.ended_at IS NOT NULL \
+                ORDER BY newest.ended_at DESC, newest.started_at DESC, newest.rowid DESC \
+                LIMIT 1) \
+             AND handoff_note IS NOT NULL \
+             AND NOT EXISTS \
+               (SELECT 1 FROM sessions AS open \
+                WHERE open.member_id = ? AND open.ended_at IS NULL \
+                AND NOT (open.origin = ? AND open.ready_at IS NULL))",
+        )
+        .bind(member.as_str())
+        .bind(member.as_str())
+        .bind(SessionOrigin::Restarted.as_str())
+        .execute(&self.writer)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -1042,6 +1067,104 @@ mod tests {
         assert_eq!(
             supervisor.start_facts(&b.id).await.unwrap().handoff_note,
             None
+        );
+    }
+
+    /// #311 (`docs/design-m4.md`, section 13.1): `drop_handoff_note` clears
+    /// only the note that `start_facts` gives, of its own member.
+    #[tokio::test]
+    async fn drop_handoff_note_clears_only_the_waiting_note() {
+        let (_dir, _store, supervisor, a, b) = setup().await;
+        let mut writer = supervisor.clone();
+        let open = |member: &MemberId, vendor: &str, origin: SessionOrigin| {
+            let (supervisor, member, vendor) =
+                (supervisor.clone(), member.clone(), SessionId::from(vendor));
+            async move {
+                supervisor
+                    .open_session(&member, &vendor, origin, Route::Subscription)
+                    .await
+                    .unwrap()
+            }
+        };
+        // No row at all: nothing to clear.
+        assert!(!writer.drop_handoff_note(&a.id).await.unwrap());
+
+        // A handoff whose note waits, with no open row (`HandoffEnded(Ok)`
+        // in `error`), for both members.
+        for (member, vendor) in [(&a.id, "v1"), (&b.id, "w1")] {
+            let row = open(member, vendor, SessionOrigin::Started).await;
+            supervisor
+                .end_session_with_note(&row, "the note")
+                .await
+                .unwrap();
+        }
+        assert!(writer.drop_handoff_note(&a.id).await.unwrap());
+        assert_eq!(
+            supervisor.start_facts(&a.id).await.unwrap().handoff_note,
+            None
+        );
+        assert_eq!(note_of(&supervisor, &a.id, "v1").await, None);
+        // A repeat writes nothing; the other member keeps its note.
+        assert!(!writer.drop_handoff_note(&a.id).await.unwrap());
+        assert_eq!(
+            supervisor
+                .start_facts(&b.id)
+                .await
+                .unwrap()
+                .handoff_note
+                .as_deref(),
+            Some("the note")
+        );
+
+        // The row of the new session opened and is not ready: the note still
+        // waits, and the drop clears it.
+        open(&b.id, "w2", SessionOrigin::Restarted).await;
+        assert!(writer.drop_handoff_note(&b.id).await.unwrap());
+        let facts = supervisor.start_facts(&b.id).await.unwrap();
+        assert_eq!(facts.handoff_note, None);
+        assert_eq!(
+            facts.open_session.map(|open| (open.origin, open.ready)),
+            Some((SessionOrigin::Restarted, false))
+        );
+
+        // A note that does not wait stays: the open row is ready (a later
+        // drop after the first turn completed), or the open row is not
+        // `restarted`.
+        let row = open(&a.id, "v2", SessionOrigin::Started).await;
+        supervisor
+            .end_session_with_note(&row, "note 2")
+            .await
+            .unwrap();
+        open(&a.id, "v3", SessionOrigin::Restarted).await;
+        supervisor
+            .mark_session_ready(&a.id, &SessionId::from("v3"))
+            .await
+            .unwrap();
+        assert!(!writer.drop_handoff_note(&a.id).await.unwrap());
+        assert_eq!(
+            note_of(&supervisor, &a.id, "v2").await.as_deref(),
+            Some("note 2")
+        );
+        let row = supervisor.open_session_of(&a.id).await.unwrap().unwrap().id;
+        supervisor
+            .end_session_with_note(&row, "note 3")
+            .await
+            .unwrap();
+        open(&a.id, "v4", SessionOrigin::Started).await;
+        assert!(!writer.drop_handoff_note(&a.id).await.unwrap());
+        assert_eq!(
+            note_of(&supervisor, &a.id, "v3").await.as_deref(),
+            Some("note 3")
+        );
+
+        // Only the newest ended row counts: an older note is not the note
+        // that waits.
+        let row = supervisor.open_session_of(&a.id).await.unwrap().unwrap().id;
+        supervisor.end_session(&row).await.unwrap();
+        assert!(!writer.drop_handoff_note(&a.id).await.unwrap());
+        assert_eq!(
+            note_of(&supervisor, &a.id, "v3").await.as_deref(),
+            Some("note 3")
         );
     }
 

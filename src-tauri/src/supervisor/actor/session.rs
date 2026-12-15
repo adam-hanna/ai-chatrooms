@@ -18,8 +18,7 @@
 //!   no marker. Each text goes to a log only at debug level.
 //!
 //! M4 (`docs/design-m4.md`, section 13.1): [`drop_handoff_note`]
-//! (`Effect::DropHandoffNote`, #311). Issue 1.3 fills it; until then it does
-//! nothing.
+//! (`Effect::DropHandoffNote`, #311).
 
 use super::{Actor, CallEnd};
 use crate::drivers::DriverError;
@@ -27,7 +26,7 @@ use crate::hub::{ItemRouting, RosterEntry, TurnItem};
 use crate::model::{CatchUpKind, Effort, MemberKind, PermissionPreset, Room, RoomId, Seq};
 use crate::store::Store;
 use crate::supervisor::card::render_instructions;
-use crate::supervisor::machine::Input;
+use crate::supervisor::machine::{Effect, Input};
 use crate::supervisor::turn_input::{
     CatchUpInput, FirstTurn, TurnMarker, redact_marker_with, render_first_turn,
 };
@@ -42,11 +41,16 @@ pub(super) struct SessionHooks {}
 
 /// M4, #311 (`docs/design-m4.md`, section 13.1): `Effect::DropHandoffNote`.
 /// `SupervisorStore::drop_handoff_note` of the member. A failure gives
-/// `EffectFailed(DropHandoffNote)` with the backoff of design 4.2. Issue 1.3
-/// fills it; until then it does nothing.
+/// `EffectFailed(DropHandoffNote)` with the backoff of design 4.2.
 pub(super) async fn drop_handoff_note(actor: &mut Actor) {
-    let _ = &actor.session_hooks;
-    tracing::debug!(member = %actor.id(), "DropHandoffNote is not built yet");
+    let member = actor.member.id.clone();
+    match actor.supervisor_store.drop_handoff_note(&member).await {
+        Ok(cleared) => {
+            tracing::debug!(member = %actor.id(), cleared, "Start fresh: the waiting handoff note is dropped");
+            actor.effect_ok("DropHandoffNote");
+        }
+        Err(error) => actor.effect_failed(Effect::DropHandoffNote, &error),
+    }
 }
 
 /// `Effect::Apply`: `set_model` and `set_permission_preset` as a pending

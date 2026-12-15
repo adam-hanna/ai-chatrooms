@@ -168,14 +168,24 @@ impl HubWriter {
 
         // An agent of a room that is not closed starts again. An agent of a
         // closed room has no process after a crash (review of PR #239).
+        // M4 (`docs/design-m4.md`, section 6.3; review of PR #341, P1-2):
+        // the new status keeps the stored route, so that the new actor
+        // (`MachineSetup.last_route`) gives no second `RouteChanged`.
         let starting = MemberStatus::new(MemberState::Starting);
         let stopped = MemberStatus::new(MemberState::Stopped);
         sqlx::query(
             "UPDATE members SET \
                state = CASE WHEN room_id IN (SELECT id FROM rooms WHERE state = ?5) \
                  THEN ?3 ELSE ?1 END, \
-               status_json = CASE WHEN room_id IN (SELECT id FROM rooms WHERE state = ?5) \
-                 THEN ?4 ELSE ?2 END \
+               status_json = CASE \
+                 WHEN json_valid(status_json) AND json_type(status_json, '$.route') = 'text' \
+                 THEN json_set( \
+                   CASE WHEN room_id IN (SELECT id FROM rooms WHERE state = ?5) \
+                     THEN ?4 ELSE ?2 END, \
+                   '$.route', json_extract(status_json, '$.route')) \
+                 ELSE CASE WHEN room_id IN (SELECT id FROM rooms WHERE state = ?5) \
+                   THEN ?4 ELSE ?2 END \
+               END \
              WHERE kind = ?6 AND removed_at IS NULL",
         )
         .bind(starting.state.as_str())
@@ -2612,20 +2622,21 @@ mod tests {
         assert_eq!(store.in_turn_deliveries(&fresh.id).await.unwrap(), vec![]);
         assert_eq!(store.in_turn_deliveries(&tired.id).await.unwrap(), vec![]);
 
-        // Each agent of the open room starts again, with no error.
+        // Each agent of the open room starts again, with no error. M4: it
+        // keeps its route (`docs/design-m4.md`, section 6.3), so that the
+        // new actor gives no second `RouteChanged`.
+        let kept = |state| MemberStatus {
+            route: busy.route,
+            ..MemberStatus::new(state)
+        };
         for member in [&fresh, &tired, &finished, &waiting] {
             let status = store.member(&member.id).await.unwrap().unwrap().status;
-            assert_eq!(
-                status,
-                MemberStatus::new(MemberState::Starting),
-                "{}",
-                member.name
-            );
+            assert_eq!(status, kept(MemberState::Starting), "{}", member.name);
         }
         // Each agent of the closed room is stopped, with no error: it has no
         // process after a crash.
         let status = store.member(&sleeper.id).await.unwrap().unwrap().status;
-        assert_eq!(status, MemberStatus::new(MemberState::Stopped));
+        assert_eq!(status, kept(MemberState::Stopped));
         // The state column agrees with the status.
         for (member, state) in [
             (&fresh, MemberState::Starting),
