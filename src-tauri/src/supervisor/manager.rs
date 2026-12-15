@@ -867,6 +867,9 @@ impl Manager {
                 // aborted, or that stopped by a panic. Its rows go, so no
                 // cleanup runs and no new actor starts.
                 self.forget_actor(&member, task);
+                // The unwind or the abort dropped the driver, but not the
+                // bus token (issue #347).
+                self.ctx.bus.revoke(&member);
                 self.stopping.remove(&member);
                 self.early_retries.remove(&member);
                 self.pending_starts.remove(&member);
@@ -1273,12 +1276,21 @@ async fn cleanup_once(ctx: &ActorContext, member: &MemberId) -> Result<(), Strin
             .await
             .map_err(|error| error.to_string())?;
     }
+    // The status keeps the stored route, so that the next actor gives no
+    // second `RouteChanged` (issue #347).
+    let route = ctx
+        .store
+        .member(member)
+        .await
+        .map_err(|error| error.to_string())?
+        .and_then(|row| row.status.route);
     let status = MemberStatus {
         state: MemberState::Error,
         error: Some(MemberError {
             kind: MemberErrorKind::Other,
             message: ACTOR_FAILED_TEXT.to_owned(),
         }),
+        route,
         ..MemberStatus::new(MemberState::Error)
     };
     ctx.hub
@@ -1544,6 +1556,55 @@ mod tests {
             "an aborted actor of the room gets no cleanup"
         );
         assert!(manager.tasks.is_empty());
+    }
+
+    /// A bus with a real token table and no server.
+    struct TableBus(crate::bus_mcp::tokens::TokenTable);
+
+    impl crate::bus_mcp::BusEndpoints for TableBus {
+        fn issue(
+            &self,
+            member: &crate::bus_mcp::MemberRef,
+        ) -> Result<crate::drivers::BusUrl, crate::bus_mcp::BusError> {
+            Ok(self.0.issue(member).unwrap())
+        }
+        fn revoke(&self, member: &MemberId) {
+            self.0.revoke(member);
+        }
+    }
+
+    /// Issue #347: an actor of a room that goes, aborted at the limit, has
+    /// no bus token after `forget_room` returned. The unwind does not
+    /// revoke it. The token of another member still works.
+    #[tokio::test]
+    async fn forget_room_revokes_the_bus_token_of_an_aborted_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, clock) = m4_manager(&dir).await;
+        let bus = Arc::new(TableBus(crate::bus_mcp::tokens::TokenTable::new(
+            ([127, 0, 0, 1], 1).into(),
+        )));
+        manager.ctx.bus = bus.clone();
+        let stuck = fake_actor(&mut manager, "stuck", Fake::Stuck);
+        let other = fake_actor(&mut manager, "other", Fake::Answers);
+        let url_of = |member: &MemberId| {
+            use crate::bus_mcp::BusEndpoints;
+            bus.issue(&crate::bus_mcp::MemberRef {
+                member: member.clone(),
+                room: RoomId::from("room"),
+            })
+            .unwrap()
+        };
+        let (url, other_url) = (url_of(&stuck), url_of(&other));
+
+        let (reply, answer) = oneshot::channel();
+        manager.forget_room(RoomId::from("room"), vec![stuck.clone()], reply);
+        tokio::task::yield_now().await;
+        clock.advance(manager.ctx.limits.shutdown);
+        manager.on_forget_deadline();
+        until_answer(&mut manager, answer).await.unwrap();
+
+        assert!(bus.0.resolve_url(&url).is_none(), "the token works");
+        assert!(bus.0.resolve_url(&other_url).is_some());
     }
 
     /// A task of the member with this owner that ends when `done` gets a
