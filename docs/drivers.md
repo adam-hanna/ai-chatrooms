@@ -3252,6 +3252,18 @@ The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable
 | Stored API key | 0 | `Logged in using an API key - sk-INVAL***ke-32` |
 | No credential (also with a key variable in the environment) | 1 | `Not logged in` |
 
+The table above is 0.158.0. Codex 0.177.4 changed the text of a stored API key. The L5 run of 15 December 2026 found it: the app read the state `unknown` after `codex login --with-api-key`, and the group stopped before any turn. The strings of 0.177.4 below come from the vendor source (`codex-rs/cli/src/login.rs`, `run_login_status`, at the tag `rust-v0.177.4`). They are not a recording. `tests/fixtures/codex-0.177.4/login-status/cases.json` holds them, and `login_state` reads each of them:
+
+| Case (0.177.4) | Exit code | stderr | State in the app |
+| --- | --- | --- | --- |
+| Stored API key | 0 | `API key configured - <first 8 characters>***<last 5 characters>`, then `Authentication is checked when you send a request.` | `api_key` |
+| ChatGPT login | 0 | `Logged in using ChatGPT` | `subscription` |
+| No credential | 1 | `Not logged in` | `login_needed` |
+| An access token, a personal access token, Amazon Bedrock (API key or AWS access keys), workload identity | 0 | `Logged in using access token`, `… personal access token`, `… Amazon Bedrock API key`, `… Amazon Bedrock AWS access keys`, `Logged in using workload identity` (with more lines) | `other_credential` (refused) |
+| An error of the check | 1 | `Error checking login status: …` or `Unexpected error retrieving API key: …` | `unknown` |
+
+The output of a stored key holds 13 characters of the key. The app never logs it. The `l5` group records only the exit code and the shape of the text (each word that is not plain letters becomes `<x>`).
+
 `codex login status` does not show that `codex exec` will use `CODEX_API_KEY`. Thus the app must always remove that variable.
 
 ##### Codex: a stray key and other route changes

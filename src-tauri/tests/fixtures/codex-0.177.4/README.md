@@ -19,6 +19,7 @@ Before you add or change a file here, read it. The repository is public.
 | Directory | What the tests use it for |
 | --- | --- |
 | `app-server-active-writer/` | **Written by hand, not recorded** (#308): the error -32600 "thread <id> already has an active writer" of `thread/resume`, from the error text of run 1 of the M3 live test of 12 December 2026. The thread ID is all zeros. The request has only `threadId`. |
+| `login-status/` | **Written by hand, not recorded** (issue #325, the L5 run of 15 December 2026): `cases.json` holds the exit code and the stderr of `codex login status` in each state, from the vendor source (`codex-rs/cli/src/login.rs`, `run_login_status`, at the tag `rust-v0.177.4`), with the state that the app reads. The masked key is obviously fake. The test `login_state_reads_each_output_of_0_177_4` (`src/drivers/codex/factory.rs`) reads it. The folder has no `stdout.jsonl`, so the replay tests skip it. |
 | `app-server-m3-live/` | Edit in worktree (`on-request` + `workspaceWrite`) in a git worktree: a `fileChange` with no request and `turn/diff/updated`, a `git commit` with `item/commandExecution/requestApproval` (`proposedExecpolicyAmendment`, `availableDecisions`) and `accept`, a bus `send`, a `turn/interrupt` after the first tool call (`status: "interrupted"`), and a turn with the edited effort and preset. New kinds: `skills/changed`, `turn/diff/updated`, `remoteControl/status/changed`, `account/updated`. |
 
 Each directory holds `stdout.jsonl`, `stdin.txt` and `meta.json` (the arguments, the counts of lines, and the changes).

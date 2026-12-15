@@ -242,13 +242,32 @@ fn process_dir(scratch_dir: &Path) -> PathBuf {
     }
 }
 
-/// The state of an output of `codex login status`. The CLI prints one line
-/// on stderr. Each output that `docs/drivers.md` does not list is `Unknown`.
+/// The state of an output of `codex login status`. The CLI prints its lines
+/// on stderr. Each output that `docs/drivers.md` ("Codex: login state with
+/// no turn") does not list is `Unknown`.
+///
+/// A stored API key: 0.158.0 prints "Logged in using an API key - <masked
+/// key>"; 0.177.4 prints "API key configured - <masked key>" and a second
+/// line (`codex-rs/cli/src/login.rs`, `run_login_status`, at the tag
+/// `rust-v0.177.4`; the L5 run of 15 December 2026 found it). A login that
+/// is neither ChatGPT nor a stored key (an access token, a personal access
+/// token, Amazon Bedrock, workload identity) is `OtherCredential`: the app
+/// refuses it (`docs/design-m4.md`, section 6.3, step 2).
 fn login_state(code: Option<i32>, text: &str) -> CredentialState {
+    const OTHER: &[&str] = &[
+        "Logged in using access token",
+        "Logged in using personal access token",
+        "Logged in using Amazon Bedrock",
+        "Logged in using workload identity",
+    ];
+    let starts = |prefix: &str| text.lines().any(|line| line.starts_with(prefix));
     match code {
-        Some(0) if text.contains("Logged in using ChatGPT") => CredentialState::Subscription,
-        Some(0) if text.contains("Logged in using an API key") => CredentialState::ApiKey,
-        Some(1) if text.contains("Not logged in") => CredentialState::LoginNeeded,
+        Some(0) if OTHER.iter().any(|prefix| starts(prefix)) => CredentialState::OtherCredential,
+        Some(0) if starts("Logged in using ChatGPT") => CredentialState::Subscription,
+        Some(0) if starts("Logged in using an API key") || starts("API key configured") => {
+            CredentialState::ApiKey
+        }
+        Some(1) if starts("Not logged in") => CredentialState::LoginNeeded,
         _ => CredentialState::Unknown,
     }
 }
@@ -283,6 +302,43 @@ mod tests {
         for (code, text, state) in cases {
             assert_eq!(login_state(code, text), state, "{code:?} {text}");
         }
+    }
+
+    /// The outputs of `codex login status` of 0.177.4
+    /// (`tests/fixtures/codex-0.177.4/login-status/cases.json`, written from
+    /// the vendor source; the masked key is obviously fake). A missing
+    /// fixture fails the test.
+    #[test]
+    fn login_state_reads_each_output_of_0_177_4() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex-0.177.4/login-status/cases.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cases: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert!(cases.len() >= 4);
+        for case in cases {
+            let code = case["exit"].as_i64().map(|code| code as i32);
+            let stderr = case["stderr"].as_str().unwrap();
+            let state = login_state(code, stderr);
+            assert_eq!(
+                state.as_str(),
+                case["state"].as_str().unwrap(),
+                "{}",
+                case["case"]
+            );
+        }
+        // The L5 case: a stored key on 0.177.4 is the key, not unknown.
+        assert_eq!(
+            login_state(
+                Some(0),
+                "API key configured - sk-INVAL***st-00\nAuthentication is checked when you send a request.\n"
+            ),
+            CredentialState::ApiKey
+        );
+        // The text alone is not enough: the exit code must match.
+        assert_eq!(
+            login_state(Some(1), "API key configured - sk-INVAL***st-00\n"),
+            CredentialState::Unknown
+        );
     }
 
     #[test]

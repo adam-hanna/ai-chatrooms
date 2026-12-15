@@ -2722,6 +2722,32 @@ fn l5_codex_logout(
     }
 }
 
+/// The shape of a CLI text for a record: each word of plain ASCII letters
+/// (with an end mark `.`, `,`, `:` or `;`) and each `-` stays; each other
+/// word (a masked key, a number, a path, an e-mail, an ID) becomes `<x>`.
+/// The lines are joined with ` | `. A key or a part of one never stays.
+fn text_shape(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.split_whitespace()
+                .map(|word| {
+                    let core = word.trim_end_matches(['.', ',', ':', ';']);
+                    if word == "-"
+                        || (!core.is_empty() && core.chars().all(|c| c.is_ascii_alphabetic()))
+                    {
+                        word.to_owned()
+                    } else {
+                        "<x>".to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// The size and the modification time of the real `~/.claude.json`, from
 /// its metadata only (the file is never opened). `None` when it is not
 /// there.
@@ -3708,6 +3734,37 @@ async fn l5_steps(
         "l5",
         "the stored key is a file in the throwaway CODEX_HOME (auth.json)",
     );
+    // The exit code and the shape of `codex login status` (no key, no
+    // masked key): the next run shows what the parser of the app read.
+    match ai_chatrooms::cli_env::service::run_check(
+        l5.manager.as_ref() as &dyn ProcessSpawner,
+        &codex_id,
+        &l5.codex_cli,
+        &["login", "status"],
+        &l5.service.env(),
+        REPLY_LIMIT,
+    )
+    .await
+    {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push('\n');
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            ctx.fact(
+                "l5",
+                &format!(
+                    "codex login status after the key login: exit code {:?}; the shape of its \
+                     output: {}",
+                    output.exit.code,
+                    text_shape(&text)
+                ),
+            );
+        }
+        Err(error) => ctx.fact(
+            "l5",
+            &format!("codex login status after the key login did not run: {error}"),
+        ),
+    }
     l5.service.refresh().await;
     ctx.fact(
         "l5",
@@ -3963,6 +4020,19 @@ fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
         Duration::from_secs(1),
     );
     assert!(outcome.contains("did not start"), "{outcome}");
+
+    // The shape of a CLI text keeps no key and no masked key.
+    let fake_key = "sk-INVALID-l5-shape-0123456789";
+    let shape = text_shape(&format!(
+        "API key configured - sk-INVAL***789\nAuthentication is checked when you send a request.\n\
+         Account email: someone@example.invalid\nKey: {fake_key}\n"
+    ));
+    assert_eq!(
+        shape,
+        "API key configured - <x> | Authentication is checked when you send a request. | \
+         Account email: <x> | Key: <x>"
+    );
+    assert!(!shape.contains("INVAL") && !shape.contains('@'), "{shape}");
 
     // The guard of ~/.claude.json compares the size and the modification
     // time only.
