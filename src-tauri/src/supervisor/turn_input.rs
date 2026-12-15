@@ -547,6 +547,55 @@ fn render_catch_up(catch_up: &CatchUpInput, items: &[TurnItem], marker: &TurnMar
     )
 }
 
+/// The text of a steered input, with placeholders (`docs/design-m4.md`,
+/// section 7.5).
+const STEER_TEMPLATE: &str = include_str!("../../templates/steer_input.txt");
+
+/// The sentences of the first line of a steered input after the recipient,
+/// for one message and for more than one.
+const STEER_READ_ONE: &str =
+    "The human sent it while you work. Read it now; continue or change your work as it says.";
+const STEER_READ_MANY: &str = "The human sent them while you work. Read them now; continue or \
+     change your work as they say.";
+
+/// The text of a steered input: the urgent messages of `batch`, framed by
+/// the marker as the messages of a turn input (`docs/design-m4.md`, section
+/// 7.5; PRD 7.4). The batch of an urgent claim has `items` only (section
+/// 7.4): the roster, the brief and the `[you]` block wait for the next turn,
+/// so the text has none of them. The marker grows past each copied text, as
+/// in a turn input. The protocol card does not change: it already says that
+/// each input has this frame.
+pub fn render_steer_input(batch: &TurnBatch, marker: &TurnMarker) -> String {
+    let mut texts: Vec<&str> = vec![&batch.room_name, &batch.recipient_name];
+    for item in &batch.items {
+        push_item_texts(&mut texts, item);
+    }
+    let marker = grow_marker(&texts, marker);
+    let count = match batch.items.len() {
+        1 => "1 urgent message".to_owned(),
+        n => format!("{n} urgent messages"),
+    };
+    let read = if batch.items.len() == 1 {
+        STEER_READ_ONE
+    } else {
+        STEER_READ_MANY
+    };
+    let room = quote(&batch.room_name);
+    let recipient = quote(&batch.recipient_name);
+    let messages = framed_messages(&batch.items, &marker);
+    fill(
+        STEER_TEMPLATE.trim_end(),
+        &[
+            ("marker", &marker),
+            ("room", &room),
+            ("count", &count),
+            ("recipient", &recipient),
+            ("read", read),
+            ("messages", &messages),
+        ],
+    )
+}
+
 /// The text that the redacted copy puts in place of the marker. When the turn
 /// input already holds it (a body, a name or a role can), the copy uses
 /// `MARKER-1X`, `MARKER-2X`, and so on: the first of these that the input does
@@ -1456,6 +1505,60 @@ mod tests {
             })
         }
 
+        /// Design-m4 7.5: the first line of a steered input after the
+        /// recipient, for one message and for more.
+        const STEER_ONE: &str = "The human sent it while you work. Read it now; continue or \
+            change your work as it says.";
+        const STEER_MANY: &str = "The human sent them while you work. Read them now; continue \
+            or change your work as they say.";
+
+        /// Design-m4 7.5: the last line of a steered input.
+        const STEER_END: &str = "Reply with the send tool if a reply is needed.";
+
+        /// The parts of a steered input.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub(super) struct ParsedSteer {
+            pub(super) marker: String,
+            pub(super) room: String,
+            pub(super) recipient: String,
+            pub(super) items: Vec<TurnItem>,
+        }
+
+        /// A steered input of design-m4 7.5: the first line with the count
+        /// of urgent messages, each message and the last line.
+        pub(super) fn parse_steer(text: &str) -> Result<ParsedSteer, String> {
+            let mut r = Reader { text, at: 0 };
+            let (marker, room) = first_line(&mut r)?;
+            let count = r.integer()?;
+            if count < 1 {
+                return Err(format!("{count} urgent messages"));
+            }
+            r.literal(if count == 1 {
+                " urgent message for you ("
+            } else {
+                " urgent messages for you ("
+            })?;
+            let recipient = r.quoted()?;
+            r.literal("). ")?;
+            r.literal(if count == 1 { STEER_ONE } else { STEER_MANY })?;
+            let mut items = Vec::new();
+            for _ in 0..count {
+                items.push(item(&mut r, &marker)?);
+            }
+            r.literal("\n\n")?;
+            r.literal(STEER_END)?;
+            if !r.rest().is_empty() {
+                return Err("text after the last line".to_owned());
+            }
+            check_marker_count(text, &marker, 1 + 2 * items.len())?;
+            Ok(ParsedSteer {
+                marker,
+                room,
+                recipient,
+                items,
+            })
+        }
+
         /// A catch-up of design-m2 7.4: the first line with the count, the
         /// roster line, the messages and the last line.
         pub(super) fn parse_catch_up(text: &str) -> Result<ParsedCatchUp, String> {
@@ -1483,7 +1586,62 @@ mod tests {
         }
     }
 
-    use reference::{parse, parse_adopted, parse_catch_up, parse_handoff, parse_start_fresh};
+    use reference::{
+        parse, parse_adopted, parse_catch_up, parse_handoff, parse_start_fresh, parse_steer,
+    };
+
+    /// `docs/design-m4.md`, section 7.5: the exact text of a steered input
+    /// with one urgent message of the human.
+    #[test]
+    fn a_steered_input_has_the_text_of_the_design() {
+        let batch = TurnBatch {
+            room_name: "billing".to_owned(),
+            recipient_name: "impl".to_owned(),
+            items: vec![TurnItem {
+                seq: 57,
+                from_name: "human".to_owned(),
+                from_kind: MemberKind::Human,
+                kind: MessageKind::Message,
+                reply_to: None,
+                body: "Stop the refactor; fix the test first.".to_owned(),
+                routing: Default::default(),
+            }],
+            roster: None,
+            brief: None,
+            needs_routing: 0,
+            you: None,
+        };
+        let m = marker();
+        let text = render_steer_input(&batch, &m);
+        let expected = format!(
+            "[marker {0}] [room \"billing\"] 1 urgent message for you (\"impl\"). The human \
+             sent it while you work. Read it now; continue or change your work as it says.\n\
+             \n\
+             <<<{0} #57 from \"human\" (the human)>>>\n\
+             Stop the refactor; fix the test first.\n\
+             <<<{0} end #57>>>\n\
+             \n\
+             Reply with the send tool if a reply is needed.",
+            m.as_str()
+        );
+        assert_eq!(text, expected);
+        let parsed = parse_steer(&text).unwrap();
+        assert_eq!(parsed.items, batch.items);
+        assert_eq!(parsed.recipient, "impl");
+        // Two messages: the plural sentences.
+        let mut two = batch.clone();
+        let mut second = two.items[0].clone();
+        second.seq = 58;
+        second.kind = MessageKind::Task;
+        second.reply_to = Some(57);
+        two.items.push(second);
+        let text = render_steer_input(&two, &m);
+        assert!(text.contains("2 urgent messages for you (\"impl\"). The human sent them"));
+        assert_eq!(parse_steer(&text).unwrap().items, two.items);
+        let redacted = redact_marker_with(&text, &m);
+        assert!(!redacted.contains(m.as_str()));
+        assert_eq!(redact_marker(&text), redacted);
+    }
 
     /// The parse of a rendered batch must give the batch back.
     fn assert_round_trip(batch: &TurnBatch, marker: &TurnMarker) -> reference::Parsed {
@@ -3476,6 +3634,23 @@ mod tests {
                 }
                 FirstTurn::Plain(_) => {}
             }
+            prop_assert!(!redact_marker_with(&text, &marker).contains(marker.as_str()));
+            prop_assert!(!redact_marker(&text).contains(marker.as_str()));
+        }
+
+        /// M4 (`docs/design-m4.md`, section 7.5): for any texts, also texts
+        /// that hold the marker, the parse of a steered input gives back the
+        /// room, the recipient and each urgent message, and the redacted
+        /// copy holds no marker.
+        #[test]
+        fn parse_gives_back_each_message_of_a_steered_input((marker, b) in any_case()) {
+            prop_assume!(!b.items.is_empty());
+            let text = render_steer_input(&b, &marker);
+            let parsed = parse_steer(&text).unwrap_or_else(|e| panic!("{e}\n{text:?}"));
+            prop_assert_eq!(&parsed.room, &b.room_name);
+            prop_assert_eq!(&parsed.recipient, &b.recipient_name);
+            prop_assert_eq!(&parsed.items, &b.items);
+            prop_assert!(parsed.marker.starts_with(marker.as_str()));
             prop_assert!(!redact_marker_with(&text, &marker).contains(marker.as_str()));
             prop_assert!(!redact_marker(&text).contains(marker.as_str()));
         }
