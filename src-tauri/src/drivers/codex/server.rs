@@ -38,6 +38,15 @@
 //!   No code holds it across an `.await`. The lock order is the state, then
 //!   the queue of a member, then its `closed` flag.
 //!
+//! M4 (`docs/design-m4.md`, sections 7.2 and 7.3): `AppServer::steer` writes
+//! `turn/steer` for a steered input into the active turn of the driver, under
+//! the state lock, and does not wait for the answer. The parser of the thread
+//! matches the `userMessage` item of the input by `clientId`; an error answer
+//! gives `InputsCancelled` for the input when it still waits for its item.
+//! A steer touches only the thread of its driver: the answer carries the
+//! member and the thread, so a fault of one thread does not reach another
+//! member of the shared process.
+//!
 //! The driver keeps rules 1 to 6 of `ThreadParser` (issue #166): after each
 //! notification and each forced end, each stale turn that started gets
 //! `turn/interrupt`; a failed interrupt makes the parser forget the turn; and
@@ -86,7 +95,7 @@ use super::protocol::{
 };
 use crate::bus_mcp::SERVER_NAME;
 use crate::drivers::{
-    DriverError, DriverEvent, DriverResult, ErrorKind, PermissionRequest, StopReason,
+    DriverError, DriverEvent, DriverResult, ErrorKind, PermissionRequest, StopReason, TurnInput,
 };
 use crate::model::{InputId, PermissionId, SessionId, TurnId, UnixMillis};
 use crate::process::{ChildControl, ChildSpec, ExitInfo, ManagedChild, ProcessSpawner};
@@ -1247,6 +1256,33 @@ impl Member {
         self.turn_requested || !self.early.is_empty() || self.parser.has_turn()
     }
 
+    /// M4: the Codex turn that a steered input can go into now, else
+    /// `NotSteerable` (`docs/design-m4.md`, section 7.2). Only the active turn
+    /// of a `turn/start` of this driver takes a steer: not a turn that waits
+    /// for its `turn/started`, a turn that Codex started alone, a turn that
+    /// ends (an interrupt went out), and never a late or a stale turn (they
+    /// are not the active turn of the parser). A compaction of the driver
+    /// has no active turn: its turn is not a turn of the parser.
+    fn steerable_turn(&self) -> Result<String, DriverError> {
+        if self.opening || self.thread.is_none() {
+            return Err(DriverError::NotSteerable("no running turn"));
+        }
+        let Some(vendor) = self.parser.active_vendor_turn() else {
+            return Err(DriverError::NotSteerable("no running turn"));
+        };
+        if self.parser.active_turn_has_no_input() {
+            return Err(DriverError::NotSteerable(
+                "a turn that the CLI started by itself",
+            ));
+        }
+        if self.interrupted_turn.as_deref() == Some(vendor)
+            || self.overflow_interrupted.as_deref() == Some(vendor)
+        {
+            return Err(DriverError::NotSteerable("the turn is ending"));
+        }
+        Ok(vendor.to_owned())
+    }
+
     /// When the turn of the thread is a turn that Codex started alone: a mark
     /// after its `TurnStarted` in the queue, so that `prompt` can return
     /// `TurnRunning` only after the supervisor has that event (design 2.2,
@@ -1363,6 +1399,17 @@ enum PendingKind {
     /// would end the subscription of the new driver.
     Unsubscribe {
         thread: SessionId,
+    },
+    /// `turn/steer` of a steered input (M4). An error answer gives
+    /// `InputsCancelled` for the input, when it still waits for its item in
+    /// the active turn of the member on that thread.
+    Steer {
+        member: MemberKey,
+        thread: SessionId,
+        /// The Codex turn of the steer. A late error answer cancels the
+        /// input only in that turn, never a later steer with the same ID.
+        vendor: String,
+        input: InputId,
     },
 }
 
@@ -2445,6 +2492,39 @@ impl State {
         self.interrupts.extend(interrupts);
     }
 
+    /// An error answer of the `turn/steer` of `input` (M4). The input gets
+    /// `InputsCancelled` when it still waits for its item in the active turn
+    /// of the member `key` on `thread`, and that turn is `vendor`, the turn of
+    /// the steer. Else it already ended (its turn ended first and cancelled
+    /// it) or it started: nothing. Only the kind of the error is logged.
+    fn steer_refused(
+        &mut self,
+        key: MemberKey,
+        thread: &SessionId,
+        vendor: &str,
+        input: &InputId,
+        error: &RpcError,
+    ) {
+        tracing::debug!(
+            code = error.code,
+            refusal = protocol::steer_refusal(error).as_str(),
+            "Codex refused a steered input"
+        );
+        let Some(member) = self.members.get_mut(&key) else {
+            return;
+        };
+        if member.thread.as_ref() != Some(thread)
+            || member.parser.active_vendor_turn() != Some(vendor)
+            || !member.parser.steer_refused(input)
+        {
+            return;
+        }
+        let interrupt = member.deliver(DriverEvent::InputsCancelled {
+            inputs: vec![input.clone()],
+        });
+        self.interrupts.extend(interrupt);
+    }
+
     /// An approval request of the server (M3; design-m3 5.1, 5.3). The
     /// request of the active turn of a driver goes to the supervisor as
     /// `PermissionRequest`. Returns the answer that the driver gives at once:
@@ -2716,6 +2796,17 @@ impl Shared {
             return;
         }
         tracing::debug!(method, id, "Codex request sent with no wait");
+        self.watch_detached(id, answer);
+    }
+
+    /// Closes the open request `id` of a request with no wait at its answer,
+    /// at the request limit, or when the process ends. With no runtime, the
+    /// open request closes at the answer or at the end of the process.
+    fn watch_detached(
+        self: &Arc<Self>,
+        id: u64,
+        answer: oneshot::Receiver<Result<Answer, Failure>>,
+    ) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -2902,6 +2993,17 @@ impl Shared {
                 if result.is_err() {
                     tracing::debug!(id, "a Codex turn/interrupt failed");
                     state.interrupt_failed(&thread, &vendor);
+                }
+                result.map(Answer::Value).map_err(Failure::Rpc)
+            }
+            PendingKind::Steer {
+                member,
+                thread,
+                vendor,
+                input,
+            } => {
+                if let Err(error) = &result {
+                    state.steer_refused(member, &thread, &vendor, &input, error);
                 }
                 result.map(Answer::Value).map_err(Failure::Rpc)
             }
@@ -3662,6 +3764,75 @@ impl AppServer {
         if !open.is_empty() {
             self.shared.cancel_after_interrupt(key, open);
         }
+        Ok(())
+    }
+
+    /// Writes `turn/steer` for `input` into the active turn of the driver
+    /// `key` (M4; `docs/design-m4.md`, sections 7.2 and 7.3), with
+    /// `expectedTurnId` and `clientUserMessageId` = the input ID. It returns
+    /// after the write and waits for no answer. `NotSteerable` when no turn
+    /// can take the input ([`Member::steerable_turn`]): nothing is written.
+    ///
+    /// The parser keeps the input and the line goes to the writer under one
+    /// state lock, before the reader can see an item or an answer of it, and
+    /// before an exit of the process can end the turn. So the input ends one
+    /// time: in the `inputs` of the `TurnCompleted` of its turn, in an
+    /// `InputsCancelled`, or (when the write fails) with the error of this
+    /// call. The text of the input is never logged.
+    ///
+    /// Unlike an answer to an approval request, a steer does not check the
+    /// writer backlog (`MAX_WRITER_BACKLOG`): the parser bounds the steers
+    /// that wait in one turn (`parser::MAX_STEERED_INPUTS`), and each one is
+    /// a call of the supervisor.
+    pub(crate) fn steer(&self, key: MemberKey, input: &TurnInput) -> DriverResult<()> {
+        let (id, answer) = {
+            let mut state = self.shared.lock();
+            if state.exit.is_some() {
+                return Err(state.exit_error());
+            }
+            let Some(member) = state.members.get_mut(&key) else {
+                return Err(DriverError::Protocol("the driver is shut down".into()));
+            };
+            let vendor = member.steerable_turn()?;
+            let Some(thread) = member.thread.clone() else {
+                return Err(DriverError::NotSteerable("no running turn"));
+            };
+            if !member.parser.on_steer(&input.id) {
+                return Err(DriverError::NotSteerable(
+                    "the turn has this input, or too many steered inputs wait",
+                ));
+            }
+            let params = protocol::turn_steer_input_params(&thread, &vendor, input);
+            let (reply, answer) = oneshot::channel();
+            let id = state.open_pending(Pending {
+                kind: PendingKind::Steer {
+                    member: key,
+                    thread,
+                    vendor,
+                    input: input.id.clone(),
+                },
+                reply,
+            });
+            if !self
+                .shared
+                .write(protocol::request(id, method::TURN_STEER, params))
+            {
+                // No process got the input: it ends with the error of this
+                // call, not with an event.
+                state.close_pending(id);
+                if let Some(member) = state.members.get_mut(&key) {
+                    member.parser.steer_refused(&input.id);
+                }
+                return Err(state.exit_error());
+            }
+            (id, answer)
+        };
+        tracing::debug!(
+            method = method::TURN_STEER,
+            id,
+            "Codex request sent with no wait"
+        );
+        self.shared.watch_detached(id, answer);
         Ok(())
     }
 
@@ -7276,5 +7447,778 @@ mod tests {
             decisions(&written(&mut lines)),
             [(json!(0), "decline".to_owned())]
         );
+    }
+
+    // M4 (#323; `docs/design-m4.md`, sections 7.2 and 7.3): steer, the match
+    // of its `userMessage` item, the errors of `turn/steer`, and the replays
+    // of `codex-0.177.4/turn-control` (#315).
+
+    fn steer_input(id: &str) -> TurnInput {
+        TurnInput {
+            id: InputId::from(id),
+            text: format!("STEER-TEXT of {id}"),
+        }
+    }
+
+    fn input_names(inputs: &[InputId]) -> String {
+        inputs
+            .iter()
+            .map(InputId::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The start and the end of each turn, and each `InputsCancelled`.
+    fn ends(events: &[DriverEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::TurnStarted { .. } => Some("start".to_owned()),
+                DriverEvent::TurnCompleted { stop, inputs, .. } => {
+                    Some(format!("end {stop:?} {}", input_names(inputs)))
+                }
+                DriverEvent::InputsCancelled { inputs } => {
+                    Some(format!("cancelled {}", input_names(inputs)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A turn of `prompt` on `thread` with the input `input` and the Codex
+    /// ID `vendor`, started. Its events stay in the queue.
+    fn prompted_on(shared: &Arc<Shared>, key: MemberKey, thread: &str, input: &str, vendor: &str) {
+        let (reply, mut answer) = oneshot::channel();
+        let id = {
+            let mut state = shared.lock();
+            let id = state.open_pending(Pending {
+                kind: PendingKind::Turn {
+                    member: key,
+                    thread: SessionId::from(thread),
+                    input: InputId::from(input),
+                },
+                reply,
+            });
+            state.members.get_mut(&key).unwrap().turn_requested = true;
+            id
+        };
+        turn_result(shared, id, vendor);
+        note(
+            shared,
+            "turn/started",
+            &json!({ "threadId": thread, "turn": { "id": vendor, "items": [], "status": "inProgress", "error": null } }),
+        );
+        answer_turn(&mut answer);
+    }
+
+    /// The `item/started` and `item/completed` of a `userMessage` item.
+    fn user_item(shared: &Arc<Shared>, thread: &str, vendor: &str, client: Value, id: &str) {
+        for method in ["item/started", "item/completed"] {
+            note(
+                shared,
+                method,
+                &json!({ "threadId": thread, "turnId": vendor, "item": {
+                    "type": "userMessage", "id": id, "clientId": client,
+                    "content": [{ "type": "text", "text": "x", "text_elements": [] }] } }),
+            );
+        }
+    }
+
+    /// The `turn/steer` lines of the writer.
+    fn steer_lines(lines: &mut mpsc::UnboundedReceiver<WriterMessage>) -> Vec<Value> {
+        written(lines)
+            .into_iter()
+            .filter(|line| line["method"] == method::TURN_STEER)
+            .collect()
+    }
+
+    fn error_answer(shared: &Arc<Shared>, id: &Value, message: &str) {
+        line(
+            shared,
+            &json!({ "id": id, "error": { "code": -32600, "message": message } }),
+        );
+    }
+
+    /// What a replay of `codex-0.177.4/turn-control` gives.
+    struct TurnControl {
+        events: Vec<DriverEvent>,
+        /// Each `turn/steer` and `turn/interrupt` that the driver wrote, and
+        /// the recorded request at the same place.
+        requests: Vec<(Value, Value)>,
+        /// The result of each steer, by `clientUserMessageId`.
+        steers: Vec<(String, DriverResult<()>)>,
+        compaction: Option<CompactionEnd>,
+        shared: Arc<Shared>,
+        key: MemberKey,
+        queue: Arc<EventQueue>,
+        lines: mpsc::UnboundedReceiver<WriterMessage>,
+    }
+
+    const TURN_CONTROL_THREAD: &str = "00000000-0000-7000-8000-000000000002";
+
+    /// Replays `codex-0.177.4/turn-control` through the server, in the order
+    /// of its `timeline.jsonl`, with the stdout lines `skip` (numbered from 1)
+    /// removed. Each request of the recording is a call of the driver at the
+    /// same place: `turn/start` is a `prompt` that waits for its result (the
+    /// input `prompt-<recorded id>`), `turn/steer` is `AppServer::steer` with
+    /// the recorded `clientUserMessageId` and text, `turn/interrupt` is
+    /// `AppServer::interrupt`, and `thread/compact/start` is the compaction
+    /// of the driver. The other requests have no caller. Each response goes
+    /// to the request of the driver at its place.
+    fn replay_turn_control(skip: &[usize]) -> TurnControl {
+        use crate::drivers::codex::parser::test_support::{
+            fixtures_root, stdin_messages, stdout_lines, version_dir_in,
+        };
+        let dir = version_dir_in(&fixtures_root(), "0.177.4")
+            .unwrap()
+            .join("turn-control");
+        let stdin = stdin_messages(&dir);
+        let stdout = stdout_lines(&dir);
+        let timeline: Vec<Value> = std::fs::read_to_string(dir.join("timeline.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue) = member_on(&shared, TURN_CONTROL_THREAD);
+        // The recorded request ID, and the ID of the driver.
+        let mut ids: HashMap<u64, u64> = HashMap::new();
+        let mut requests = Vec::new();
+        let mut steers = Vec::new();
+        let mut answers = Vec::new();
+        let mut compaction = None;
+        for entry in &timeline {
+            let number = usize::try_from(entry["line"].as_u64().unwrap()).unwrap();
+            if entry["dir"] == "in" {
+                let recorded = &stdin[number - 1];
+                let Some(recorded_id) = recorded["id"].as_u64() else {
+                    continue;
+                };
+                let params = &recorded["params"];
+                match recorded["method"].as_str().unwrap() {
+                    "turn/start" => {
+                        let (reply, answer) = oneshot::channel();
+                        let mut state = shared.lock();
+                        let id = state.open_pending(Pending {
+                            kind: PendingKind::Turn {
+                                member: key,
+                                thread: SessionId::from(TURN_CONTROL_THREAD),
+                                input: InputId::from(format!("prompt-{recorded_id}")),
+                            },
+                            reply,
+                        });
+                        state.members.get_mut(&key).unwrap().turn_requested = true;
+                        ids.insert(recorded_id, id);
+                        answers.push(answer);
+                    }
+                    "turn/steer" => {
+                        let input = TurnInput {
+                            id: InputId::from(params["clientUserMessageId"].as_str().unwrap()),
+                            text: params["input"][0]["text"].as_str().unwrap().to_owned(),
+                        };
+                        let result = server.steer(key, &input);
+                        let out = written(&mut lines);
+                        if result.is_ok() {
+                            assert_eq!(out.len(), 1, "{out:?}");
+                            ids.insert(recorded_id, out[0]["id"].as_u64().unwrap());
+                        } else {
+                            assert!(out.is_empty(), "a refused steer wrote {out:?}");
+                        }
+                        requests.extend(out.into_iter().map(|line| (line, recorded.clone())));
+                        steers.push((input.id.as_str().to_owned(), result));
+                    }
+                    "turn/interrupt" => {
+                        server.interrupt(key).unwrap();
+                        let out = written(&mut lines);
+                        assert_eq!(out.len(), 1, "{out:?}");
+                        ids.insert(recorded_id, out[0]["id"].as_u64().unwrap());
+                        requests.extend(out.into_iter().map(|line| (line, recorded.clone())));
+                    }
+                    "thread/compact/start" => {
+                        let (done, end) = oneshot::channel();
+                        let (reply, answer) = oneshot::channel();
+                        let mut state = shared.lock();
+                        let member = state.members.get_mut(&key).unwrap();
+                        member.parser.expect_compaction();
+                        member.compaction_done = Some(done);
+                        let id = state.open_pending(Pending {
+                            kind: PendingKind::Call,
+                            reply,
+                        });
+                        ids.insert(recorded_id, id);
+                        answers.push(answer);
+                        compaction = Some(end);
+                    }
+                    _ => {}
+                }
+            } else {
+                if skip.contains(&number) {
+                    continue;
+                }
+                let mut message: Value = serde_json::from_str(&stdout[number - 1]).unwrap();
+                if message.get("method").is_none()
+                    && let Some(recorded_id) = message["id"].as_u64()
+                {
+                    // A response to a request with no caller in the replay
+                    // gets an ID that no request has.
+                    message["id"] = json!(
+                        ids.get(&recorded_id)
+                            .copied()
+                            .unwrap_or(1_000_000 + recorded_id)
+                    );
+                }
+                shared.handle_line(&message.to_string());
+                let out = written(&mut lines);
+                assert!(
+                    out.iter().all(|line| line["method"] != method::TURN_START
+                        && line["method"] != method::TURN_STEER),
+                    "{out:?}"
+                );
+            }
+        }
+        let compaction = compaction.and_then(|mut end| end.try_recv().ok());
+        TurnControl {
+            events: take(&queue),
+            requests,
+            steers,
+            compaction,
+            shared,
+            key,
+            queue,
+            lines,
+        }
+    }
+
+    /// Acceptance of #323: the replay of `codex-0.177.4/turn-control` as it
+    /// was recorded. Turn D: two steers, each with its item while a command
+    /// runs: both in the `inputs` of the turn. Turn E: a steer whose item
+    /// came, then an interrupt: the steer is in the `inputs` of the stopped
+    /// turn ("kept", #315). Turn F: only its prompt. The steer at the start
+    /// of the compaction turn: `NotSteerable`, and nothing is written. The
+    /// late item of the command of turn E that comes during the compaction
+    /// changes no later turn. Each request of the driver is the recorded one.
+    #[test]
+    fn the_turn_control_replay_keeps_each_steer_whose_item_came_before_the_end() {
+        let mut replay = replay_turn_control(&[]);
+        assert_eq!(
+            ends(&replay.events),
+            [
+                "start",
+                "end Completed prompt-4,l2-steer-1,l2-steer-2",
+                "start",
+                "end Interrupted prompt-7,l2-steer-3",
+                "start",
+                "end Completed prompt-11",
+            ]
+        );
+        let results: Vec<(&str, bool)> = replay
+            .steers
+            .iter()
+            .map(|(id, result)| (id.as_str(), result.is_ok()))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("l2-steer-1", true),
+                ("l2-steer-2", true),
+                ("l2-steer-3", true),
+                ("l2-steer-4", false)
+            ]
+        );
+        assert!(matches!(
+            replay.steers[3].1,
+            Err(DriverError::NotSteerable(_))
+        ));
+        // Each `turn/steer` and `turn/interrupt` has the recorded parameters:
+        // `expectedTurnId` of the running turn, `clientUserMessageId` = the
+        // input ID.
+        assert_eq!(replay.requests.len(), 4);
+        for (sent, recorded) in &replay.requests {
+            assert_eq!(sent["method"], recorded["method"]);
+            assert_eq!(sent["params"], recorded["params"]);
+        }
+        // The compaction ended well. Its turn gave no turn event; the late
+        // result of the command of turn E is a `ToolResult` of its call.
+        assert_eq!(replay.compaction, Some(Ok(())));
+        let compacted = replay
+            .events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    DriverEvent::Compacted {
+                        cause: crate::drivers::CompactionCause::Requested,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let late = replay
+            .events
+            .iter()
+            .position(|event| matches!(event, DriverEvent::ToolResult { id, .. } if id.starts_with("exec-c55852a9")))
+            .unwrap();
+        let last_end = replay
+            .events
+            .iter()
+            .rposition(|event| matches!(event, DriverEvent::TurnCompleted { .. }))
+            .unwrap();
+        assert!(last_end < late && late < compacted, "{:?}", replay.events);
+        // A later turn is not changed: a repeat of the items of the steers of
+        // turn E, of that turn and of the new turn, adds nothing to it.
+        let thread = TURN_CONTROL_THREAD;
+        prompted_on(&replay.shared, replay.key, thread, "prompt-g", "turn-g");
+        let steer = server_on(&replay.shared).steer(replay.key, &steer_input("steer-g"));
+        assert!(steer.is_ok());
+        user_item(
+            &replay.shared,
+            thread,
+            "01a275e0-f44f-7413-aeb2-2f9dac284a56",
+            json!("l2-steer-3"),
+            "late-1",
+        );
+        user_item(
+            &replay.shared,
+            thread,
+            "turn-g",
+            json!("l2-steer-3"),
+            "late-2",
+        );
+        user_item(&replay.shared, thread, "turn-g", json!("steer-g"), "item-g");
+        note(
+            &replay.shared,
+            "turn/completed",
+            &json!({ "threadId": thread, "turn": { "id": "turn-g", "items": [], "status": "completed", "error": null } }),
+        );
+        assert_eq!(
+            ends(&take(&replay.queue)),
+            ["start", "end Completed prompt-g,steer-g"]
+        );
+        assert_eq!(steer_lines(&mut replay.lines).len(), 1);
+    }
+
+    /// Acceptance of #323: the same replay with the `userMessage` item of the
+    /// steer of turn E removed (stdout lines 70 and 71). With no item before
+    /// `turn/completed`, the steer may be lost: `InputsCancelled` comes before
+    /// the `TurnCompleted` of the stopped turn, and the steer is not in its
+    /// `inputs` (not seen on 0.177.4, design-m4 7.3).
+    #[test]
+    fn with_no_item_before_the_end_the_steer_of_a_stopped_turn_is_cancelled_first() {
+        let replay = replay_turn_control(&[70, 71]);
+        assert_eq!(
+            ends(&replay.events),
+            [
+                "start",
+                "end Completed prompt-4,l2-steer-1,l2-steer-2",
+                "start",
+                "cancelled l2-steer-3",
+                "end Interrupted prompt-7",
+                "start",
+                "end Completed prompt-11",
+            ]
+        );
+        assert_eq!(replay.compaction, Some(Ok(())));
+    }
+
+    /// Each error answer of `turn/steer` gives `InputsCancelled` for its
+    /// input, one time: `no active turn to steer`, `expected active turn id`
+    /// (#10), and the recorded `activeTurnNotSteerable` of codex-cli 0.177.4
+    /// (#315). A steer with no item and no error is cancelled at the end of
+    /// its turn, before the `TurnCompleted`. An error that comes after the end
+    /// of the turn gives nothing more.
+    #[test]
+    fn each_error_of_turn_steer_gives_inputs_cancelled_once() {
+        use crate::drivers::codex::parser::test_support::{
+            fixtures_root, stdout_lines, version_dir_in,
+        };
+        let recorded_error: Value = {
+            let dir = version_dir_in(&fixtures_root(), "0.177.4")
+                .unwrap()
+                .join("turn-control");
+            let line = stdout_lines(&dir)
+                .into_iter()
+                .find(|line| line.contains("activeTurnNotSteerable"))
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue) = member_on_t(&shared);
+        prompted_on(&shared, key, "t", "prompt", "v1");
+        written(&mut lines);
+        take(&queue);
+        let mut ids = Vec::new();
+        for name in [
+            "no-turn",
+            "wrong-turn",
+            "compact",
+            "started",
+            "silent",
+            "late-error",
+        ] {
+            server.steer(key, &steer_input(name)).unwrap();
+            let sent = steer_lines(&mut lines);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["params"]["expectedTurnId"], "v1");
+            assert_eq!(sent[0]["params"]["clientUserMessageId"], name);
+            ids.push(sent[0]["id"].clone());
+        }
+        error_answer(&shared, &ids[0], "no active turn to steer");
+        error_answer(
+            &shared,
+            &ids[1],
+            "expected active turn id `v0` but found `v1`",
+        );
+        let mut compact = recorded_error.clone();
+        compact["id"] = ids[2].clone();
+        line(&shared, &compact);
+        // A repeat of an answer, and an answer of an unknown request, give
+        // nothing.
+        error_answer(&shared, &ids[0], "no active turn to steer");
+        user_item(&shared, "t", "v1", json!("started"), "u-started");
+        line(
+            &shared,
+            &json!({ "id": ids[4], "result": { "turnId": "v1" } }),
+        );
+        assert_eq!(
+            ends(&take(&queue)),
+            [
+                "cancelled no-turn",
+                "cancelled wrong-turn",
+                "cancelled compact"
+            ]
+        );
+        turn_completed(&shared, "v1", "completed");
+        error_answer(&shared, &ids[5], "no active turn to steer");
+        assert_eq!(
+            ends(&take(&queue)),
+            [
+                "cancelled silent,late-error",
+                "end Completed prompt,started"
+            ]
+        );
+        // The kinds of the errors, from `codexErrorInfo` first.
+        let parsed = |value: &Value| match protocol::parse_line(&value.to_string()) {
+            Ok(Incoming::Response {
+                result: Err(error), ..
+            }) => error,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            protocol::steer_refusal(&parsed(&recorded_error)),
+            protocol::SteerRefusal::NotSteerable
+        );
+        for (message, kind) in [
+            (
+                "no active turn to steer",
+                protocol::SteerRefusal::NoActiveTurn,
+            ),
+            (
+                "expected active turn id `a` but found `b`",
+                protocol::SteerRefusal::WrongTurn,
+            ),
+            ("something else", protocol::SteerRefusal::Other),
+        ] {
+            let error =
+                parsed(&json!({ "id": 1, "error": { "code": -32600, "message": message } }));
+            assert_eq!(protocol::steer_refusal(&error), kind);
+        }
+    }
+
+    /// `NotSteerable` with nothing written when no turn of the driver can
+    /// take the steer (design-m4 7.2): no thread, no turn, a `turn/start`
+    /// with no result, a turn with no `turn/started`, a turn that Codex
+    /// started alone, a compaction of the driver, a turn that ends after an
+    /// interrupt, a late turn (design 5.5), and an input that the turn
+    /// already has. After the exit: `Exited`.
+    #[test]
+    fn a_steer_that_no_turn_can_take_writes_nothing() {
+        let not_steerable = |result: DriverResult<()>| {
+            assert!(
+                matches!(result, Err(DriverError::NotSteerable(_))),
+                "{result:?}"
+            );
+        };
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        // No thread.
+        let (unbound, _queue) = add(&shared);
+        not_steerable(server.steer(unbound, &steer_input("a")));
+        // No turn.
+        let (key, queue) = member_on_t(&shared);
+        not_steerable(server.steer(key, &steer_input("a")));
+        // A `turn/start` with no result, then a result with no start.
+        let (id, _input, mut answer) = waiting_turn(&shared, key);
+        not_steerable(server.steer(key, &steer_input("a")));
+        turn_result(&shared, id, "v1");
+        answer_turn(&mut answer);
+        not_steerable(server.steer(key, &steer_input("a")));
+        turn_started(&shared, "v1");
+        // The input of the turn itself, and a repeat of a steer.
+        let prompt = shared.lock().members[&key].parser.active_turn().cloned();
+        assert!(prompt.is_some());
+        server.steer(key, &steer_input("b")).unwrap();
+        not_steerable(server.steer(key, &steer_input("b")));
+        // A turn that ends after an interrupt.
+        server.interrupt(key).unwrap();
+        not_steerable(server.steer(key, &steer_input("c")));
+        turn_completed(&shared, "v1", "interrupted");
+        assert_eq!(steer_lines(&mut lines).len(), 1);
+        take(&queue);
+        // A turn that Codex started alone.
+        turn_started(&shared, "alone");
+        not_steerable(server.steer(key, &steer_input("d")));
+        turn_completed(&shared, "alone", "completed");
+        // A compaction of the driver, also at its `turn/started`.
+        shared
+            .lock()
+            .members
+            .get_mut(&key)
+            .unwrap()
+            .parser
+            .expect_compaction();
+        not_steerable(server.steer(key, &steer_input("e")));
+        turn_started(&shared, "compaction");
+        not_steerable(server.steer(key, &steer_input("e")));
+        turn_completed(&shared, "compaction", "completed");
+        // A late turn: its `turn/start` call ended before its result. The
+        // turn gets `turn/interrupt`, never a steer.
+        let (id, _input, _answer) = waiting_turn(&shared, key);
+        end_call(&shared, id);
+        turn_started(&shared, "late");
+        not_steerable(server.steer(key, &steer_input("f")));
+        turn_result(&shared, id, "late");
+        not_steerable(server.steer(key, &steer_input("f")));
+        assert!(steer_lines(&mut lines).is_empty());
+        // The exit.
+        shared.finish(ExitInfo {
+            code: Some(1),
+            signal: None,
+        });
+        assert!(matches!(
+            server.steer(key, &steer_input("g")),
+            Err(DriverError::Exited { .. })
+        ));
+        assert!(
+            !take(&queue)
+                .iter()
+                .any(|event| matches!(event, DriverEvent::InputsCancelled { .. }))
+        );
+    }
+
+    /// A deny with a reason and a steered input in one turn (design-m3 5.3,
+    /// design-m4 7.3). The reason goes with `turn/steer` and no
+    /// `clientUserMessageId`; its item has `clientId: null` and is not an
+    /// input. The steered input is matched by its `clientId` only.
+    #[test]
+    fn a_deny_reason_and_a_steered_input_in_one_turn_stay_apart() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue) = member_on_t(&shared);
+        prompted_on(&shared, key, "t", "prompt", "v1");
+        command_request(&shared, json!(0), "v1", "i0");
+        let requests = requests_of(&take(&queue));
+        server
+            .answer(key, &requests[0].id, ApprovalDecision::Decline, Some("no"))
+            .unwrap();
+        resolved(&shared, json!(0));
+        server.steer(key, &steer_input("urgent")).unwrap();
+        server.steer(key, &steer_input("lost")).unwrap();
+        let sent = steer_lines(&mut lines);
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0]["params"].get("clientUserMessageId").is_none());
+        assert_eq!(sent[1]["params"]["clientUserMessageId"], "urgent");
+        // The item of the reason, then the item of the steer.
+        user_item(&shared, "t", "v1", Value::Null, "u-reason");
+        user_item(&shared, "t", "v1", json!("urgent"), "u-urgent");
+        turn_completed(&shared, "v1", "completed");
+        assert_eq!(
+            ends(&take(&queue)),
+            ["cancelled lost", "end Completed prompt,urgent"]
+        );
+    }
+
+    /// All Codex members share one process. A steer, its error answer and an
+    /// item with its `clientId` on another thread change only the turn of its
+    /// own member.
+    #[test]
+    fn a_steer_touches_only_the_thread_of_its_member() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (a, a_queue) = member_on(&shared, "t");
+        let (b, b_queue) = member_on(&shared, "u");
+        prompted_on(&shared, a, "t", "prompt-a", "va");
+        prompted_on(&shared, b, "u", "prompt-b", "vb");
+        server.steer(a, &steer_input("steer-a")).unwrap();
+        server.steer(b, &steer_input("steer-b")).unwrap();
+        let sent = steer_lines(&mut lines);
+        assert_eq!(sent[0]["params"]["threadId"], "t");
+        assert_eq!(sent[1]["params"]["threadId"], "u");
+        // The item of the steer of `a` on the thread of `b`, and an item of
+        // `b` with the turn of `a`: no match.
+        user_item(&shared, "u", "vb", json!("steer-a"), "x1");
+        user_item(&shared, "u", "va", json!("steer-b"), "x2");
+        user_item(&shared, "t", "va", json!("steer-a"), "x3");
+        // The error of the steer of `b` cancels only that input.
+        error_answer(&shared, &sent[1]["id"], "no active turn to steer");
+        note(
+            &shared,
+            "turn/completed",
+            &json!({ "threadId": "u", "turn": { "id": "vb", "items": [], "status": "completed", "error": null } }),
+        );
+        turn_completed(&shared, "va", "completed");
+        assert_eq!(
+            ends(&take(&a_queue)),
+            ["start", "end Completed prompt-a,steer-a"]
+        );
+        assert_eq!(
+            ends(&take(&b_queue)),
+            ["start", "cancelled steer-b", "end Completed prompt-b"]
+        );
+    }
+
+    /// The exit of the process ends each steered input one time: an input
+    /// with its item is in the `inputs` of the failed turn, an input with no
+    /// item gets `InputsCancelled` before it. A steer whose write fails ends
+    /// with the error of the call only.
+    #[test]
+    fn an_exit_and_a_failed_write_end_each_steered_input_once() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue) = member_on_t(&shared);
+        prompted_on(&shared, key, "t", "prompt", "v1");
+        server.steer(key, &steer_input("seen")).unwrap();
+        server.steer(key, &steer_input("unseen")).unwrap();
+        user_item(&shared, "t", "v1", json!("seen"), "u1");
+        assert_eq!(steer_lines(&mut lines).len(), 2);
+        // The writer is gone: the steer fails, and its turn does not end it.
+        drop(lines);
+        assert!(matches!(
+            server.steer(key, &steer_input("unwritten")),
+            Err(DriverError::Exited { .. })
+        ));
+        shared.finish(ExitInfo {
+            code: Some(1),
+            signal: None,
+        });
+        let events = take(&queue);
+        assert_eq!(
+            ends(&events),
+            ["start", "cancelled unseen", "end Failed prompt,seen"]
+        );
+        assert!(matches!(events.last(), Some(DriverEvent::Exited { .. })));
+    }
+
+    /// Review of PR #344, P2: at most `MAX_STEERED_INPUTS` steers wait for
+    /// their item in one turn. The next one is `NotSteerable` and writes
+    /// nothing; after one item, one more is accepted.
+    #[test]
+    fn at_most_the_limit_of_steers_wait_in_one_turn() {
+        use crate::drivers::codex::parser::MAX_STEERED_INPUTS;
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, _queue) = member_on_t(&shared);
+        prompted_on(&shared, key, "t", "prompt", "v1");
+        for index in 0..MAX_STEERED_INPUTS {
+            server
+                .steer(key, &steer_input(&format!("s{index}")))
+                .unwrap();
+        }
+        assert_eq!(steer_lines(&mut lines).len(), MAX_STEERED_INPUTS);
+        assert!(matches!(
+            server.steer(key, &steer_input("over")),
+            Err(DriverError::NotSteerable(_))
+        ));
+        assert!(steer_lines(&mut lines).is_empty());
+        user_item(&shared, "t", "v1", json!("s0"), "u0");
+        server.steer(key, &steer_input("over")).unwrap();
+        assert_eq!(steer_lines(&mut lines).len(), 1);
+    }
+
+    /// Review of PR #344, P2: a turn that got `turn/interrupt` after an
+    /// overflow of the event queue is ending: a steer is `NotSteerable` and
+    /// writes nothing. The supervisor does not see that interrupt.
+    #[test]
+    fn a_steer_after_an_overflow_interrupt_is_not_steerable() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        // A queue of one event: the first text delta after `TurnStarted` is
+        // over the budget.
+        let small = queue(8 * 1024 * 1024, 1);
+        let key = {
+            let mut state = shared.lock();
+            let key = state.next_member;
+            state.next_member += 1;
+            state.members.insert(key, Member::new(Arc::clone(&small)));
+            state.bind_thread(key, &SessionId::from("t")).unwrap();
+            let member = state.members.get_mut(&key).unwrap();
+            member.opening = false;
+            member.queue.lock().hold_from = None;
+            key
+        };
+        prompted_on(&shared, key, "t", "prompt", "v1");
+        server.steer(key, &steer_input("before")).unwrap();
+        assert_eq!(steer_lines(&mut lines).len(), 1);
+        turn_delta(&shared, "v1", "over the budget");
+        assert_eq!(interrupted(&mut lines), ["v1"]);
+        assert!(matches!(
+            server.steer(key, &steer_input("after")),
+            Err(DriverError::NotSteerable(_))
+        ));
+        assert!(steer_lines(&mut lines).is_empty());
+    }
+
+    /// Review of PR #344, P3: a late error answer cancels its input only in
+    /// the turn and on the thread of its steer. The supervisor never steers
+    /// one input ID two times (design-m4 7.6, row 1); the driver does not
+    /// depend on that.
+    #[test]
+    fn a_late_error_cancels_only_the_steer_of_its_turn_and_thread() {
+        let (shared, mut lines) = shared();
+        let server = server_on(&shared);
+        let (key, queue) = member_on_t(&shared);
+        prompted_on(&shared, key, "t", "p1", "v1");
+        server.steer(key, &steer_input("x")).unwrap();
+        let first = steer_lines(&mut lines)[0]["id"].clone();
+        turn_completed(&shared, "v1", "completed");
+        // The same input ID in the next turn: the late error of the first
+        // steer does not cancel it.
+        prompted_on(&shared, key, "t", "p2", "v2");
+        server.steer(key, &steer_input("x")).unwrap();
+        let second = steer_lines(&mut lines)[0]["id"].clone();
+        error_answer(&shared, &first, "no active turn to steer");
+        user_item(&shared, "t", "v2", json!("x"), "u2");
+        turn_completed(&shared, "v2", "completed");
+        assert_eq!(
+            ends(&take(&queue)),
+            [
+                "start",
+                "cancelled x",
+                "end Completed p1",
+                "start",
+                "end Completed p2,x"
+            ]
+        );
+        // The member opens the thread `t2`, and its turn there has the same
+        // Codex turn ID. The late error of the steer on `t` changes nothing
+        // on `t2`.
+        {
+            let mut state = shared.lock();
+            state.bind_thread(key, &SessionId::from("t2")).unwrap();
+            let member = state.members.get_mut(&key).unwrap();
+            member.opening = false;
+            member.queue.lock().hold_from = None;
+        }
+        prompted_on(&shared, key, "t2", "p3", "v2");
+        server.steer(key, &steer_input("x")).unwrap();
+        error_answer(&shared, &second, "no active turn to steer");
+        user_item(&shared, "t2", "v2", json!("x"), "u3");
+        note(
+            &shared,
+            "turn/completed",
+            &json!({ "threadId": "t2", "turn": { "id": "v2", "items": [], "status": "completed", "error": null } }),
+        );
+        assert_eq!(ends(&take(&queue)), ["start", "end Completed p3,x"]);
     }
 }

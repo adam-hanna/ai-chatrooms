@@ -18,7 +18,19 @@
 //! | `thread/tokenUsage/updated`, not inside a compaction | `Usage` |
 //! | `error` | `Error` |
 //! | `turn/completed` | `Error` for `turn.error` (once), then `TurnCompleted` |
+//! | `item/started` or `item/completed` of `userMessage` | none (M4: the match of a steered input) |
 //! | each other notification | none |
+//!
+//! M4 (`docs/design-m4.md`, sections 7.2 and 7.3): the driver gives each
+//! steered input of the active turn to [`ThreadParser::on_steer`]. The input
+//! "starts" at the first `userMessage` item of that turn whose `clientId` is
+//! the input ID (#315). An item with `clientId: null` is not a steered input:
+//! the input of `turn/start`, or the reason of a deny (M3). A started steered
+//! input goes into the `inputs` of the `TurnCompleted` of its turn, also of an
+//! interrupted or a failed turn. A steered input with no item at the end of
+//! its turn, or that Codex refused ([`ThreadParser::steer_refused`]), gives
+//! `InputsCancelled` before that `TurnCompleted`. Each steered input thus ends
+//! one time.
 //!
 //! Fail closed: an unknown notification and an unknown item type give no
 //! event. A known notification with an unknown shape gives a
@@ -59,6 +71,10 @@ const MAX_ENDED_TURNS: usize = 64;
 /// The most stale turns that the parser keeps. Above the limit, the oldest
 /// one is forgotten (it counts as ended).
 const MAX_STALE_TURNS: usize = 64;
+
+/// The most steered inputs of one turn that wait for their `userMessage`
+/// item (M4). A steer over the limit gets `NotSteerable`.
+pub const MAX_STEERED_INPUTS: usize = 64;
 
 /// The most `changes` of started file change items that the parser keeps
 /// for a file change request (M3, #12). Above the limit, the oldest one is
@@ -190,6 +206,31 @@ struct Turn {
     inputs: Vec<InputId>,
     /// The message of the last `error` with `willRetry: false` in this turn.
     final_error: Option<String>,
+    /// M4: the steered inputs whose `userMessage` item did not come yet, in
+    /// the order of the steers.
+    steers: Vec<InputId>,
+}
+
+impl Turn {
+    fn new(vendor: String, id: TurnId, inputs: Vec<InputId>) -> Self {
+        Self {
+            vendor,
+            id,
+            inputs,
+            final_error: None,
+            steers: Vec::new(),
+        }
+    }
+
+    /// `InputsCancelled` for the steered inputs with no item: before the
+    /// `TurnCompleted` of the turn (`docs/design-m4.md`, section 7.3).
+    fn cancel_steers(&mut self, events: &mut Vec<DriverEvent>) {
+        if !self.steers.is_empty() {
+            events.push(DriverEvent::InputsCancelled {
+                inputs: std::mem::take(&mut self.steers),
+            });
+        }
+    }
 }
 
 impl Default for ThreadParser {
@@ -385,7 +426,8 @@ impl ThreadParser {
     /// Ends the turn of this thread from outside: after a protocol error that
     /// blocks the thread, when the process exits, or at a time limit.
     ///
-    /// - An active turn gives `TurnCompleted { stop: Failed, inputs }`.
+    /// - An active turn gives `TurnCompleted { stop: Failed, inputs }`, and
+    ///   before it `InputsCancelled` for its steered inputs with no item (M4).
     /// - A turn that waits for `turn/started` gives `TurnStarted`, then
     ///   `TurnCompleted { stop: Failed, inputs }`, so that the turn ID that
     ///   `prompt` returned starts and ends one time.
@@ -401,9 +443,11 @@ impl ThreadParser {
     /// that belong to the session: a `ToolResult` of an open tool call,
     /// `Usage`, `Compacted`, and an `Error` of kind `LoginNeeded`.
     pub fn fail_active_turn(&mut self) -> Vec<DriverEvent> {
-        let mut events = Vec::with_capacity(3);
-        if let Some(turn) = self.active.take() {
+        let mut events = Vec::with_capacity(4);
+        if let Some(mut turn) = self.active.take() {
             self.make_stale(&turn.vendor, true);
+            // M4: a steered input with no item may be lost: it goes again.
+            turn.cancel_steers(&mut events);
             events.push(DriverEvent::TurnCompleted {
                 turn_id: turn.id,
                 stop: StopReason::Failed,
@@ -443,6 +487,73 @@ impl ThreadParser {
     /// `expectedTurnId` of `turn/steer` (M3).
     pub fn active_vendor_turn(&self) -> Option<&str> {
         self.active.as_ref().map(|turn| turn.vendor.as_str())
+    }
+
+    /// M4: the driver sent `turn/steer` for `input` into the active turn. The
+    /// input waits for its `userMessage` item. `false` (nothing changes) when
+    /// no turn is active, the input is already in the turn, or
+    /// [`MAX_STEERED_INPUTS`] inputs wait.
+    pub fn on_steer(&mut self, input: &InputId) -> bool {
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        if active.inputs.contains(input)
+            || active.steers.contains(input)
+            || active.steers.len() >= MAX_STEERED_INPUTS
+        {
+            return false;
+        }
+        active.steers.push(input.clone());
+        true
+    }
+
+    /// M4: the steered input `input` waits for its item in the active turn.
+    pub fn is_steer_waiting(&self, input: &InputId) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|turn| turn.steers.contains(input))
+    }
+
+    /// M4: Codex refused the steer of `input` (an error result of
+    /// `turn/steer`), or the driver could not write it. `true` when the input
+    /// still waited for its item: the caller sends `InputsCancelled` for it.
+    /// `false` when it already ended (its turn ended first) or started.
+    pub fn steer_refused(&mut self, input: &InputId) -> bool {
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        let before = active.steers.len();
+        active.steers.retain(|waiting| waiting != input);
+        active.steers.len() != before
+    }
+
+    /// A `userMessage` item (M4): when it belongs to the active turn and its
+    /// `clientId` is a steered input that waits, that input starts and joins
+    /// the inputs of the turn. Each other item changes nothing: an item with
+    /// `clientId: null` (the input of `turn/start`, or the reason of a deny),
+    /// an item of another turn (a late item of an ended turn), or a repeat.
+    fn user_message(&mut self, params: &Value, item: &Value) {
+        let Some(client) = item.get("clientId").and_then(Value::as_str) else {
+            return;
+        };
+        let turn = params.get("turnId").and_then(Value::as_str);
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if turn != Some(active.vendor.as_str()) {
+            tracing::debug!("a userMessage item of a turn that is not active");
+            return;
+        }
+        let Some(index) = active
+            .steers
+            .iter()
+            .position(|input| input.as_str() == client)
+        else {
+            return;
+        };
+        let input = active.steers.remove(index);
+        tracing::debug!("a steered input started in the turn");
+        active.inputs.push(input);
     }
 
     /// Reads the result of the `turn/start` that carried `input`, and returns
@@ -487,12 +598,11 @@ impl ThreadParser {
             tracing::debug!("a turn/start result replaces a turn that did not start");
         }
         let id = (self.next_turn_id)();
-        self.expected = Some(Turn {
-            vendor: vendor.to_owned(),
-            id: id.clone(),
-            inputs: vec![input.clone()],
-            final_error: None,
-        });
+        self.expected = Some(Turn::new(
+            vendor.to_owned(),
+            id.clone(),
+            vec![input.clone()],
+        ));
         Ok(id)
     }
 
@@ -575,12 +685,7 @@ impl ThreadParser {
             other => {
                 self.expected = other;
                 tracing::debug!("turn/started of a turn with no turn/start result");
-                Turn {
-                    vendor: vendor.to_owned(),
-                    id: (self.next_turn_id)(),
-                    inputs: Vec::new(),
-                    final_error: None,
-                }
+                Turn::new(vendor.to_owned(), (self.next_turn_id)(), Vec::new())
             }
         };
         let turn_id = turn.id.clone();
@@ -646,13 +751,17 @@ impl ThreadParser {
                 "the turn is not the active turn",
             ));
         }
-        let Some(active) = self.active.take() else {
+        let Some(mut active) = self.active.take() else {
             return Err(ProtocolError::shape(WHAT, "no turn is active"));
         };
         self.remember_ended(&active.vendor);
         self.in_compaction = false;
         self.blocked = false;
-        let mut events = Vec::with_capacity(2);
+        let mut events = Vec::with_capacity(3);
+        // M4: a steered input whose item did not come before the end of its
+        // turn may be lost: `InputsCancelled` sends it again. A duplicate is
+        // possible, a loss is not (`docs/design-m4.md`, section 7.3).
+        active.cancel_steers(&mut events);
         // `turn.error` repeats the last `error` notification of a failed turn
         // (#8, #10). Send it only when that notification did not come.
         if let Some(error) = turn.get("error").filter(|error| !error.is_null()) {
@@ -687,12 +796,7 @@ impl ThreadParser {
                 Some(expected) if expected.vendor == vendor => expected,
                 other => {
                     self.expected = other;
-                    Turn {
-                        vendor,
-                        id: (self.next_turn_id)(),
-                        inputs: Vec::new(),
-                        final_error: None,
-                    }
+                    Turn::new(vendor, (self.next_turn_id)(), Vec::new())
                 }
             };
             events.push(DriverEvent::TurnStarted {
@@ -828,6 +932,10 @@ impl ThreadParser {
                 let input = item.get("arguments").cloned().unwrap_or(Value::Null);
                 (format!("mcp__{server}__{tool}"), input)
             }
+            "userMessage" => {
+                self.user_message(params, item);
+                return Ok(Vec::new());
+            }
             "contextCompaction" => {
                 // Only a compaction in the active turn holds back `Usage`.
                 let turn = params.get("turnId").and_then(Value::as_str);
@@ -870,6 +978,10 @@ impl ThreadParser {
             "commandExecution" => command_result(item),
             "fileChange" => file_change_result(item),
             "mcpToolCall" => mcp_result(item),
+            "userMessage" => {
+                self.user_message(params, item);
+                return Ok(Vec::new());
+            }
             "contextCompaction" => {
                 self.in_compaction = false;
                 let turn = params.get("turnId").and_then(Value::as_str);

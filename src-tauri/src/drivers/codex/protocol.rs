@@ -110,8 +110,9 @@ pub mod method {
     /// subscription as soon as it is idle, and sends `thread/closed`. The
     /// parameters come from [`super::thread_unsubscribe_params`].
     pub const THREAD_UNSUBSCRIBE: &str = "thread/unsubscribe";
-    /// Gives a reason of a deny to the agent (#12; M3). The parameters come
-    /// from [`super::turn_steer_params`].
+    /// Gives a reason of a deny to the agent (#12; M3), and a steered input
+    /// (M4). The parameters come from [`super::turn_steer_params`] and
+    /// [`super::turn_steer_input_params`].
     pub const TURN_STEER: &str = "turn/steer";
     /// Starts a compaction turn (#11; M3).
     pub const THREAD_COMPACT_START: &str = "thread/compact/start";
@@ -174,6 +175,9 @@ pub enum Incoming {
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    /// `error.data.codexErrorInfo`, when it is present and not `null` (M4:
+    /// codex-cli 0.177.4 gives `activeTurnNotSteerable` there, #315).
+    pub info: Option<Value>,
 }
 
 impl fmt::Display for RpcError {
@@ -361,9 +365,15 @@ fn rpc_error(error: &Value) -> Result<RpcError, ProtocolError> {
         .get("message")
         .and_then(Value::as_str)
         .ok_or(ProtocolError::Envelope("the error has no `message`"))?;
+    let info = error
+        .get("data")
+        .and_then(|data| data.get("codexErrorInfo"))
+        .filter(|info| !info.is_null())
+        .cloned();
     Ok(RpcError {
         code,
         message: redact_bus_url(message),
+        info,
     })
 }
 
@@ -470,6 +480,8 @@ const ITEM: Keep = Keep::Object(
             ),
         ),
         ("text", TEXT),
+        // M4: the `userMessage` item of a steered input (#315).
+        ("clientId", TEXT),
     ],
 );
 
@@ -608,8 +620,19 @@ const THREAD: Keep = Keep::Object(
     ],
 );
 
-/// The `error` of a response (`rpc_error`).
-const RPC_ERROR: Keep = Keep::Object(Text::Empty, &[("code", NUMBER), ("message", TEXT)]);
+/// The `error` of a response (`rpc_error`). M4: `data.codexErrorInfo`, which
+/// [`steer_refusal`] reads.
+const RPC_ERROR: Keep = Keep::Object(
+    Text::Empty,
+    &[
+        ("code", NUMBER),
+        ("message", TEXT),
+        (
+            "data",
+            Keep::Object(Text::Empty, &[("codexErrorInfo", Keep::Whole)]),
+        ),
+    ],
+);
 
 /// The members of a message, in the order of [`Envelope`].
 const MESSAGE: &[(&str, Keep)] = &[
@@ -1553,6 +1576,65 @@ pub fn turn_steer_params(thread: &SessionId, vendor_turn: &str, text: &str) -> V
         "expectedTurnId": vendor_turn,
         "input": [{ "type": "text", "text": text, "text_elements": [] }],
     })
+}
+
+/// The parameters of `turn/steer` for a steered input (M4; `docs/design-m4.md`,
+/// sections 7.2 and 7.3): `clientUserMessageId` is the input ID. Codex
+/// 0.177.4 gives it back as `clientId` of the `userMessage` item of the input
+/// (#315), and the driver matches the item to the input by it.
+pub fn turn_steer_input_params(thread: &SessionId, vendor_turn: &str, input: &TurnInput) -> Value {
+    json!({
+        "threadId": thread.as_str(),
+        "expectedTurnId": vendor_turn,
+        "input": [{ "type": "text", "text": input.text, "text_elements": [] }],
+        "clientUserMessageId": input.id.as_str(),
+    })
+}
+
+/// Why Codex refused a `turn/steer` (M4). The driver logs only this kind,
+/// never the error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerRefusal {
+    /// `-32600 no active turn to steer` (#10).
+    NoActiveTurn,
+    /// `-32600 expected active turn id ... but found ...` (#10).
+    WrongTurn,
+    /// `codexErrorInfo.activeTurnNotSteerable`: a compaction or a review
+    /// turn (#315, tested with `turnKind: "compact"`).
+    NotSteerable,
+    /// Each other error.
+    Other,
+}
+
+impl SteerRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoActiveTurn => "no active turn",
+            Self::WrongTurn => "another active turn",
+            Self::NotSteerable => "a turn that takes no steer",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// The kind of an error result of `turn/steer`. `codexErrorInfo` comes first:
+/// it is data, not a text for people.
+pub fn steer_refusal(error: &RpcError) -> SteerRefusal {
+    if error
+        .info
+        .as_ref()
+        .and_then(|info| info.get("activeTurnNotSteerable"))
+        .is_some()
+    {
+        return SteerRefusal::NotSteerable;
+    }
+    if error.message.contains("no active turn") {
+        SteerRefusal::NoActiveTurn
+    } else if error.message.contains("expected active turn id") {
+        SteerRefusal::WrongTurn
+    } else {
+        SteerRefusal::Other
+    }
 }
 
 /// The parameters of `thread/compact/start` (#11). It has no keep text.
@@ -2766,7 +2848,8 @@ mod tests {
             recorded,
             RpcError {
                 code: -32600,
-                message: "no active turn to interrupt".into()
+                message: "no active turn to interrupt".into(),
+                info: None,
             }
         );
     }
@@ -4230,6 +4313,7 @@ mod tests {
             format!("{:?}", params["delta"].as_str()),
             format!("{:?}", params["item"]["type"].as_str()),
             format!("{:?}", params["item"]["text"].as_str()),
+            format!("{:?}", params["item"]["clientId"].as_str()),
             format!("{:?}", resolved_request_id(params)),
         ]
     }
@@ -4880,6 +4964,16 @@ mod tests {
             json!({ "id": 13, "result": { "data": [{ "model": "a", "displayName": "A",
                 "isDefault": true, "defaultReasoningEffort": "xhigh",
                 "supportedReasoningEfforts": [] }] } }),
+            // M4: the item of a steered input and the error of `turn/steer`
+            // (codex-cli 0.177.4, #315).
+            note(
+                "item/started",
+                item("userMessage", "u1", json!({ "clientId": "input-1" })),
+            ),
+            json!({ "id": 14, "error": { "code": -32600, "message": "cannot steer a compact turn",
+                "data": { "message": "cannot steer a compact turn",
+                    "codexErrorInfo": { "activeTurnNotSteerable": { "turnKind": "compact" } },
+                    "additionalDetails": null } } }),
         ]
     }
 
@@ -4924,6 +5018,64 @@ mod tests {
             Keep::List(item) => schema_paths(*item, &format!("{at}[]"), out),
             Keep::Scalar(_) | Keep::Map(_) | Keep::Whole | Keep::Skip => {}
         }
+    }
+
+    /// M4 (#323): each line of `codex-0.177.4/turn-control` (#315) gives each
+    /// reader the same value in the two parses. The parse keeps the
+    /// `clientId` of the item of each steer and the `codexErrorInfo` of the
+    /// error of `turn/steer`.
+    #[test]
+    fn the_turn_control_lines_of_codex_0_177_4_keep_the_client_id_and_the_error_info() {
+        use crate::drivers::codex::parser::test_support::{fixtures_root, version_dir_in};
+        let dir = version_dir_in(&fixtures_root(), "0.177.4")
+            .unwrap()
+            .join("turn-control");
+        let mut clients = Vec::new();
+        let mut refusals = Vec::new();
+        for line in stdout_lines(&dir) {
+            assert_eq!(
+                readings(&parse_line(&line)),
+                readings(&parse_line_full(&line)),
+                "{line}"
+            );
+            match parse_line(&line).unwrap() {
+                Incoming::Notification { method, params }
+                    if method == "item/started" && params["item"]["type"] == "userMessage" =>
+                {
+                    clients.push(params["item"]["clientId"].clone());
+                }
+                Incoming::Response {
+                    result: Err(error), ..
+                } => refusals.push(steer_refusal(&error)),
+                _ => {}
+            }
+        }
+        // The prompts of turns D, E and F have `clientId: null`.
+        assert_eq!(
+            clients,
+            [
+                Value::Null,
+                json!("l2-steer-1"),
+                json!("l2-steer-2"),
+                Value::Null,
+                json!("l2-steer-3"),
+                Value::Null
+            ]
+        );
+        assert_eq!(refusals, [SteerRefusal::NotSteerable]);
+    }
+
+    #[test]
+    fn the_steer_input_params_carry_the_input_id() {
+        let input = TurnInput {
+            id: crate::model::InputId::from("in-1"),
+            text: "urgent".into(),
+        };
+        assert_eq!(
+            turn_steer_input_params(&SessionId::from("t"), "v", &input),
+            json!({ "threadId": "t", "expectedTurnId": "v", "clientUserMessageId": "in-1",
+                "input": [{ "type": "text", "text": "urgent", "text_elements": [] }] })
+        );
     }
 
     /// #217: the parse keeps the reset fields of `account/rateLimits/updated`
