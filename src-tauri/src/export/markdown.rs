@@ -209,8 +209,8 @@ impl MarkdownWriter {
                         out,
                         "Permission for {}: {}, by {}",
                         inline(&quote(tool)),
-                        inline(decision),
-                        inline(by)
+                        inline(&quote(decision)),
+                        inline(&quote(by))
                     );
                 }
                 Item::Steered { text } => {

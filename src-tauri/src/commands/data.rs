@@ -316,6 +316,13 @@ fn export_error(command: &'static str, error: ExportError) -> CommandError {
         ExportError::InvalidPath => {
             CommandError::new(ErrorKind::Invalid, ExportError::InvalidPath.to_string())
         }
+        ExportError::NoProgress(turn) => {
+            tracing::error!(command, turn = %turn, "the transcript pages of an export did not move");
+            CommandError::new(
+                ErrorKind::Internal,
+                "the export stopped: the transcript read did not move",
+            )
+        }
         ExportError::Panel(text) => {
             tracing::warn!(command, error = %text, "the save panel failed");
             CommandError::new(ErrorKind::Internal, "the save panel failed")

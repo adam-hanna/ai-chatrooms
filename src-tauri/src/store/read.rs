@@ -2644,7 +2644,8 @@ mod m4_tests {
 
         let mut read = Vec::new();
         let mut after: Option<TurnId> = None;
-        loop {
+        // Bounded: a read that does not move fails here, it does not hang.
+        for _ in 0..10 {
             let page = store
                 .room_transcript_page(&alpha.id, after.as_ref(), 2)
                 .await
@@ -2653,6 +2654,7 @@ mod m4_tests {
             let Some(last) = page.last() else {
                 break;
             };
+            assert_ne!(after.as_ref(), Some(&page[0].turn.id), "the page moves");
             after = Some(last.turn.id.clone());
             read.extend(page);
         }

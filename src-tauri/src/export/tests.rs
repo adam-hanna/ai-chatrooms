@@ -343,7 +343,7 @@ fn markdown_has_each_part_of_the_export() {
     ));
     assert!(text.contains("Tool result (failed): \"exit 1\\\\u{a}line two\"\n"));
     assert!(text.contains("Error: \"late\"\n"));
-    assert!(text.contains("Permission for \"Write\": allowed, by user\n"));
+    assert!(text.contains("Permission for \"Write\": \"allowed\", by \"user\"\n"));
     assert!(text.contains("Urgent message:\n\n```\nStop and check the tests.\n```\n"));
     // Each agent with no turn, also the removed one.
     assert!(text.contains("### \"review\"\n\n*No turns.*\n\n### \"old\"\n\n*No turns.*\n"));
@@ -492,4 +492,26 @@ fn a_payload_with_no_field_gives_empty_fields() {
             summary: ""
         }
     );
+}
+
+/// A page that holds the `after` turn of its own read stops the export: a
+/// fault of the keyset read must not write the same turns until the disk is
+/// full.
+#[test]
+fn a_page_that_does_not_move_is_an_error() {
+    let full: Vec<TurnExport> = (0..PAGE_TURNS)
+        .map(|index| turn(&format!("t{index:03}"), "m-impl", Vec::new()))
+        .collect();
+    assert_eq!(next_page(&full, None).unwrap(), Some(TurnId::from("t099")));
+    assert_eq!(
+        next_page(&full[..10], Some(&TurnId::from("x"))).unwrap(),
+        None
+    );
+    assert_eq!(next_page(&[], Some(&TurnId::from("x"))).unwrap(), None);
+    for after in ["t000", "t050", "t099"] {
+        assert!(matches!(
+            next_page(&full, Some(&TurnId::from(after))),
+            Err(ExportError::NoProgress(turn)) if turn.as_str() == after
+        ));
+    }
 }

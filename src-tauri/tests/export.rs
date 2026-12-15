@@ -23,17 +23,18 @@ use ai_chatrooms::bus_mcp::{BusEndpoints, MemberRef};
 use ai_chatrooms::cli_env::{Probe, ProviderOptions};
 use ai_chatrooms::commands::{
     Reveal, create_room_with, delete_room_with, export_room_to, export_room_with,
-    get_data_info_with, get_room_with, reveal_data_dir_with, set_room_state_with,
+    get_data_info_with, get_room_with, post_message_with, reveal_data_dir_with,
+    set_room_state_with,
 };
-use ai_chatrooms::drivers::fake::FakeProvider;
+use ai_chatrooms::drivers::fake::{FakeControl, FakeProvider};
 use ai_chatrooms::drivers::{BusUrl, DriverFactory};
 use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::export::{ExportError, SavePanel};
 use ai_chatrooms::logging::LOG_DIR;
 use ai_chatrooms::model::{
-    ExportFormat, MemberId, MemberState, NewAgent, NewRoom, PermissionPreset, ProviderId,
-    RoomAction, RoomId,
+    DeliveryState, ExportFormat, MemberId, MemberState, MessageDraft, NewAgent, NewRoom,
+    PermissionPreset, ProviderId, RoomAction, RoomId,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
@@ -342,16 +343,22 @@ impl Fixture {
     /// Starts the core with one fake provider. The rooms are closed, so no
     /// actor starts.
     async fn start(&self, sink: &Arc<Sink>) -> Core {
-        let (provider, _control) = FakeProvider::new(P_FAKE);
+        self.start_full(sink.clone() as Arc<dyn EventSink>).await.0
+    }
+
+    /// [`Fixture::start`] with any sink, and the control of the fake
+    /// provider.
+    async fn start_full(&self, sink: Arc<dyn EventSink>) -> (Core, FakeControl) {
+        let (provider, control) = FakeProvider::new(P_FAKE);
         let config = CoreConfig::new(
             "test",
             "9.8.7",
             &self.data,
             vec![provider as Arc<dyn DriverFactory>],
-            sink.clone() as Arc<dyn EventSink>,
+            sink,
             ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from(P_FAKE)]),
         );
-        Core::start_with(config).await.unwrap()
+        (Core::start_with(config).await.unwrap(), control)
     }
 }
 
@@ -464,7 +471,7 @@ async fn each_format_holds_the_full_transcripts_and_no_secret() {
         "Tool call \"Bash\":",
         "Tool result (ok): \"exit 0\"",
         "Error: \"a late error\"",
-        "Permission for \"Write\": allowed, by user",
+        "Permission for \"Write\": \"allowed\", by \"user\"",
         "Urgent message:\n\n```\nStop and run the tests.\n```\n",
     ] {
         assert!(text.contains(line), "{line}");
@@ -742,7 +749,7 @@ async fn delete_room_removes_the_rows_the_tokens_and_the_scratch_folders() {
 async fn delete_room_refuses_a_room_that_is_not_closed() {
     let fixture = Fixture::new().await;
     let sink = Arc::new(Sink::default());
-    let core = fixture.start(&sink).await;
+    let (core, fake) = fixture.start_full(sink.clone() as Arc<dyn EventSink>).await;
     let spec = NewRoom {
         name: "running".to_owned(),
         brief: String::new(),
@@ -782,18 +789,154 @@ async fn delete_room_refuses_a_room_that_is_not_closed() {
     let error = delete_room_with(&core, room.clone()).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert!(error.message.contains("running"), "{}", error.message);
-    // The agent still runs: a forget would have stopped it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let view = get_room_with(&core, room.clone()).await.unwrap();
-    assert!(
-        view.members
+    // No forget ran: a forget would shut the actor down and revoke its
+    // token. The token of the worker still works, and a turn still runs.
+    let worker = snapshot
+        .members
+        .iter()
+        .find(|member| member.name == "worker")
+        .unwrap()
+        .id
+        .clone();
+    let url = fake.launches(&worker).pop().unwrap().bus_url;
+    assert!(core.bus().unwrap().resolve(&url).is_some());
+    let draft = MessageDraft {
+        to: vec!["worker".to_owned()],
+        body: "One more task.".to_owned(),
+        kind: None,
+        reply_to: None,
+        urgent: false,
+    };
+    let seq = post_message_with(&core, room.clone(), draft)
+        .await
+        .unwrap()
+        .seq;
+    eventually(&sink, "the turn of the worker ends", async || {
+        core.store()
+            .deliveries(&room, seq)
+            .await
+            .unwrap()
             .iter()
-            .any(|member| member.name == "worker" && member.state == MemberState::Idle)
-    );
+            .any(|delivery| delivery.state == DeliveryState::Done)
+    })
+    .await;
+    assert!(core.bus().unwrap().resolve(&url).is_some());
     set_room_state_with(&core, room.clone(), RoomAction::Close)
         .await
         .unwrap();
     delete_room_with(&core, room.clone()).await.unwrap();
+    assert_eq!(core.store().room(&room).await.unwrap(), None);
+    shut_down(&core).await;
+}
+
+/// A drop of the export future at any point (as a quit of the app during an
+/// export) leaves no temporary file, and a file at the target only when it
+/// is whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_export_leaves_no_temporary_file() {
+    let fixture = Fixture::new().await;
+    let sink = Arc::new(Sink::default());
+    let core = fixture.start(&sink).await;
+    let room = RoomId::from(ROOM);
+    let base = fixture.out("x").parent().unwrap().join("drops");
+    let mut dropped = 0;
+    let mut folders = Vec::new();
+    for step in 0..150_u64 {
+        let folder = base.join(step.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join("room.json");
+        let export = export_room_to(&core, room.clone(), ExportFormat::Json, &target);
+        if tokio::time::timeout(Duration::from_micros(step * 150), export)
+            .await
+            .is_err()
+        {
+            dropped += 1;
+        }
+        folders.push(folder);
+    }
+    assert!(dropped > 0, "no export was dropped");
+    // The file operations that a dropped future started end in the
+    // blocking pool.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for folder in &folders {
+        let names = listing(folder);
+        assert!(
+            names.is_empty() || names == ["room.json"],
+            "{}: {names:?}",
+            folder.display()
+        );
+        if !names.is_empty() {
+            let text = std::fs::read_to_string(folder.join("room.json")).unwrap();
+            serde_json::from_str::<Value>(&text).expect("a file at the target is whole");
+        }
+    }
+    shut_down(&core).await;
+}
+
+/// The command waits until no child process of a member is live before the
+/// hub deletes the rows. The stand-in child ends 500 ms after the start of
+/// the delete, as the CLI of an aborted driver that ends late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_room_waits_for_a_child_process_of_a_member() {
+    use ai_chatrooms::cli_env::AgentEnv;
+    use ai_chatrooms::process::{ChildSpec, GracefulSignal, ProcessSpawner};
+
+    let fixture = Fixture::new().await;
+    let order = Arc::new(OrderSink::default());
+    let (core, _fake) = fixture
+        .start_full(order.clone() as Arc<dyn EventSink>)
+        .await;
+    let room = RoomId::from(ROOM);
+    let member = MemberId::from("m-impl");
+    let processes = core.processes().unwrap().clone();
+    let mut vars = BTreeMap::new();
+    vars.insert("PATH".into(), "/usr/bin:/bin".into());
+    let child = processes
+        .spawn(ChildSpec {
+            owner: member.as_str().to_owned(),
+            program: PathBuf::from("/bin/sleep"),
+            args: vec![OsString::from("30")],
+            env: Arc::new(AgentEnv::from_vars(vars)),
+            extra_env: Vec::new(),
+            cwd: std::env::temp_dir(),
+            graceful: GracefulSignal::Term,
+        })
+        .await
+        .unwrap();
+    let bus = core.bus().unwrap().clone();
+    let url = bus
+        .issue(&MemberRef {
+            member: member.clone(),
+            room: room.clone(),
+        })
+        .unwrap();
+    {
+        let (bus, url, processes, member) =
+            (bus.clone(), url.clone(), processes.clone(), member.clone());
+        let check: DeleteCheck = Box::new(move || {
+            let live = processes
+                .live_children()
+                .into_iter()
+                .filter(|child| child.owner == member.as_str())
+                .count();
+            (live, bus.resolve(&url).is_some())
+        });
+        assert!(order.check.set(check).is_ok());
+    }
+    let mut control = child.control;
+    let ender = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        control.stop(Duration::from_millis(200)).await
+    });
+    let started = std::time::Instant::now();
+    delete_room_with(&core, room.clone()).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert_eq!(
+        *order.seen.lock().unwrap(),
+        Some((0, false)),
+        "at the delete of the hub: no live child process and no working token"
+    );
+    ender.await.unwrap();
     assert_eq!(core.store().room(&room).await.unwrap(), None);
     shut_down(&core).await;
 }

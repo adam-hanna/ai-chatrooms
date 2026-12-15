@@ -13,8 +13,8 @@
 //! `TurnRow::session`); the writers copy only the fields of section 8.1, and
 //! each transcript row only the payload fields of its kind ([`Item`]).
 //!
-//! The write (section 8.1): a new file with mode 0600 and a random name in
-//! the folder of the target, filled page by page
+//! The write (section 8.1): a new file with mode 0600 and a short random
+//! name ([`TEMP_PREFIX`]) in the folder of the target, filled page by page
 //! ([`Store::room_transcript_page`], [`PAGE_TURNS`] turns a page), then
 //! renamed to the target. A failed write removes the temporary file, so no
 //! partial file stays. The new file is made with `O_EXCL` and `O_NOFOLLOW`
@@ -33,7 +33,7 @@ use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 
 use crate::model::{
-    ExportFormat, ExportReceipt, MemberId, MemberKind, RoomId, TurnEventKind, UnixMillis,
+    ExportFormat, ExportReceipt, MemberId, MemberKind, RoomId, TurnEventKind, TurnId, UnixMillis,
 };
 use crate::process::platform;
 use crate::store::{RoomExport, Store, StoreError, TurnEventRow, TurnExport};
@@ -46,6 +46,10 @@ pub const FORMAT_VERSION: u32 = 1;
 
 /// The turns of one read of the transcripts (section 8.1).
 pub const PAGE_TURNS: u32 = 100;
+
+/// The start of the name of the temporary file of an export
+/// (`.aichatrooms-export.<16 hex digits>.part`, in the folder of the target).
+pub const TEMP_PREFIX: &str = ".aichatrooms-export.";
 
 /// The warning of section 8.2. The Export control shows it before the save
 /// panel opens, and the README has the same text.
@@ -68,6 +72,32 @@ pub enum ExportError {
     /// The save panel failed.
     #[error("the save panel failed: {0}")]
     Panel(String),
+    /// A page of turns did not move past the turn before it: the export
+    /// stops instead of writing the same turns again.
+    #[error("a page of the transcripts did not move past turn {0}")]
+    NoProgress(TurnId),
+}
+
+/// The `after` of the next page of turns, or `None` when `page` is the last
+/// page. A page that holds the `after` turn of its own read does not move
+/// the position.
+///
+/// # Errors
+///
+/// Returns [`ExportError::NoProgress`] for such a page.
+pub fn next_page(
+    page: &[TurnExport],
+    after: Option<&TurnId>,
+) -> Result<Option<TurnId>, ExportError> {
+    if let Some(after) = after
+        && page.iter().any(|turn| turn.turn.id == *after)
+    {
+        return Err(ExportError::NoProgress(after.clone()));
+    }
+    match page.last() {
+        Some(last) if page.len() >= PAGE_TURNS as usize => Ok(Some(last.turn.id.clone())),
+        _ => Ok(None),
+    }
 }
 
 /// The save panel of the core (section 6.5). The app uses the Rust side of
@@ -362,9 +392,9 @@ pub async fn render_room(
             .room_transcript_page(room, after.as_ref(), PAGE_TURNS)
             .await?;
         out.push_str(&writer.page(&page));
-        match page.last() {
-            Some(last) if page.len() >= PAGE_TURNS as usize => after = Some(last.turn.id.clone()),
-            _ => break,
+        match next_page(&page, after.as_ref())? {
+            Some(next) => after = Some(next),
+            None => break,
         }
     }
     out.push_str(&writer.tail());
@@ -387,19 +417,19 @@ pub async fn write_room(
     path: &Path,
     header: &Header,
 ) -> Result<ExportReceipt, ExportError> {
-    let (folder, name) = match (path.parent(), path.file_name()) {
-        (Some(folder), Some(name)) if !folder.as_os_str().is_empty() => (folder, name),
+    let folder = match (path.parent(), path.file_name()) {
+        (Some(folder), Some(_)) if !folder.as_os_str().is_empty() => folder,
         _ => return Err(ExportError::InvalidPath),
     };
     let export = store.room_export(room).await?;
     let mut random = [0_u8; 8];
     getrandom::fill(&mut random).map_err(|error| std::io::Error::other(error.to_string()))?;
     let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    let temp = folder.join(format!(".{}.{suffix}.part", name.to_string_lossy()));
-    let made = temp.clone();
-    let file = tokio::task::spawn_blocking(move || platform::create_private_file(&made))
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))??;
+    // A short fixed name, so that a long target name still fits.
+    let temp = folder.join(format!("{TEMP_PREFIX}{suffix}.part"));
+    // One `open` with no wait, so that the guard exists before the next
+    // `.await`: a drop of this future at any point removes the file.
+    let file = platform::create_private_file(&temp)?;
     let mut partial = Partial(Some(temp.clone()));
     let mut file = tokio::fs::File::from_std(file);
     let result = fill(
@@ -462,9 +492,9 @@ async fn fill(
             .room_transcript_page(room, after.as_ref(), PAGE_TURNS)
             .await?;
         put(file, &writer.page(&page), &mut bytes).await?;
-        match page.last() {
-            Some(last) if page.len() >= PAGE_TURNS as usize => after = Some(last.turn.id.clone()),
-            _ => break,
+        match next_page(&page, after.as_ref())? {
+            Some(next) => after = Some(next),
+            None => break,
         }
     }
     put(file, &writer.tail(), &mut bytes).await?;
