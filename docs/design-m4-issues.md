@@ -228,6 +228,14 @@ Common rules for each issue:
   - `claim_urgent` gives `Claim::Nothing` for a paused or closed room and for a removed member, and `MemberNotFound` after a delete of the room.
   - The hub sends `urgent` only at the post. After Resume of a paused room, and after the return of a dropped claim, the member gets only `wake`. If the member runs a turn then, the urgent delivery waits for its next turn unless the machine keeps `want`.
   - The deliveries of a held steer keep the member in `turn_slots` until the held turn ends (design-m4 7.6 now says so).
+- **Notes from 2.3 (PR #344, the review "For issue 3.1").**
+  - A Codex steer that returned `Ok` ends in the `inputs` of the `TurnCompleted` of its turn, or in an `InputsCancelled` before that `TurnCompleted`. Row 15 of 7.6 never comes from Codex. This also holds at a forced end (a process exit, a turn message that the driver cannot read).
+  - `InputsCancelled` can come at any time after the `Ok` (an error answer of Codex), and can hold more than one input (the end of the turn).
+  - A stopped turn (`Interrupted`) can list a steered input in `inputs` (the item came first): that delivery is `done`. A turn that ended `Failed` after a queue overflow can list it too: the M1 rules then count an attempt for it.
+  - A cancelled input can still be in the Codex thread (the item came after `turn/completed`). The agent can then see the text two times. The design accepts a duplicate and never a loss.
+  - Never use one input ID for two steers. Make a new ID for each claim, as row 1 says. (The driver cancels a late error only in the turn and on the thread of its steer, but do not depend on that.)
+  - `NotSteerable` has more causes than the contract text: a turn with no `turn/started` yet, a turn of the CLI, a turn that got `turn/interrupt` (also from a queue overflow, which the supervisor does not see), a repeated input ID, more than 64 waiting steers.
+  - `steer` returns `Exited` in two cases: the write failed (no event for the input, row 13), and the process already ended (the `Exited` event is already in the queue). It can also return `Protocol` (a call after a dropped call, after shutdown, or a member that left). Rows 10 to 13 of 7.6 name no row for `Protocol`: the machine needs one (return the input with no attempt). See the note under the table of 7.6.
 
 ### 3.2 Provider detection and the API-key route
 
@@ -250,6 +258,11 @@ Common rules for each issue:
   - `KEY_SOURCE` (`ANTHROPIC_API_KEY`) is in `drivers/claude/parser.rs`. `route_from_account(account, expected)` and the check of each turn compare with `DriverContext.route`; `factory.rs` (`KEY_VARIABLES`, `credential_from_status`) is not changed by 2.2.
   - On the key route, no credential at the start (`tokenSource: "none"`) is `StartCheck::Route` with the text "the CLI has no credential", not `LoginNeeded`. On the subscription route it stays `LoginNeeded`.
   - A real key turn is still not tested (L5).
+- **Notes from 2.3 (PR #344, the review "For issue 3.2").**
+  - `drivers/codex/factory.rs` now passes `ctx.route` to `CodexDriver::new` (one line of PR #344 in a file of 3.2; the orchestrator accepted it).
+  - The start check accepts `apiKey` only on `Route::ApiKey` and `chatgpt` only on `Route::Subscription`. A mismatch is `StartCheck::Route` with a fixed text. For `ApiKey` expected and `chatgpt` read, the text is "Retry the agent", and the next `ready()` must then give `Subscription`.
+  - The thread check `modelProvider == "openai"` now applies on both routes. A real turn on a stored key is not tested (L5).
+  - The driver reads `account/read` at each start and resume and keeps no result. Whether a running `app-server` reads a changed login is still "not tested": L5 and the restart in the factory stay with 3.2.
 - **Notes from 3.3 (PR #345).**
   - Add `source` (the source of the path: configured, override variable, probe `PATH`, fallback list) to the INFO line "a provider is checked" in `cli_env/service.rs`. Do not add the path at the info level: it stays in the DEBUG line "the CLI of a provider is found". Then F1 (if it runs after this merge) and L3 can show the source of the path from a Finder start (#33).
   - The README section "Install" describes only what is built. When this issue builds the API-key opt-in, add its paragraph to "What you need" in `README.md` (a glue change; list it at the top of the PR): the setting is off by default; the app uses the key only while the provider has no subscription login; after a new login the agents go back to the subscription only at a refresh, that is, after "Check again" in Settings, Providers or a restart of the app (6.3, "The login comes back"). Also add the configured CLI path ("Choose CLI…") to the discovery order of the README.
