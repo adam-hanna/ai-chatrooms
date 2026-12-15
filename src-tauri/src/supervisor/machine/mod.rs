@@ -123,8 +123,8 @@
 //!   `steer::on_input` (the inputs `Urgent`, `UrgentClaimed`, `Steered`, the
 //!   failures of `ClaimUrgent` and `Steer`, and `InputsCancelled`),
 //!   `steer::on_turn_completed`, `steer::on_turn_started`, `steer::on_timer`,
-//!   `steer::after_step` (after `advance`), `steer::on_turn_aborted` (the
-//!   steered inputs that end with an aborted turn), `session::release_gate`
+//!   `steer::after_step` (after `advance`), `steer::on_turn_aborted` (it
+//!   returns the steered inputs of an aborted turn itself), `session::release_gate`
 //!   (the first line of `advance`, `try_ready` when a launch is complete,
 //!   the `Claimed` arm), `session::on_release_key_route`, `session::on_session_ready` and
 //!   `session::on_effect_failed` (`DropHandoffNote`). No M4 issue after wave
@@ -3104,6 +3104,21 @@ impl Machine {
                     self.rate_hold_due = Some(resets_at);
                 }
             }
+        } else if steer_end.returned {
+            // M4 (`docs/design-m4.md`, section 7.6, rows 16 and 21): a late
+            // held turn ended interrupted or failed by the interrupt of the
+            // machine. Its inputs go back with no attempt; the turn ID makes
+            // the turn count no turn. It is no progress.
+            self.keep_lost_output(&turn, StopReason::Failed);
+            let mut back = vec![turn.input];
+            back.extend(steer_end.finish);
+            out.push(Effect::FinishInputs {
+                inputs: back,
+                turn: Some(turn_id),
+                outcome: InputOutcome::Retry {
+                    count_attempt: false,
+                },
+            });
         } else if inputs.contains(&turn.input) {
             // Progress: a turn with deliveries that the session handled. Only
             // such a turn gives the automatic restarts back.
@@ -3430,12 +3445,12 @@ impl Machine {
     /// A turn that the CLI started by itself gets only its `EndTurn`: it has
     /// no input (issue #195).
     ///
-    /// M4 (`docs/design-m4.md`, section 7.6, row 13): the steered inputs
-    /// that end with the turn (`steer::on_turn_aborted`) join the finish of
-    /// its input, so that the exit rules decide their attempt.
+    /// M4 (`docs/design-m4.md`, section 7.6, rows 13 and 19):
+    /// `steer::on_turn_aborted` returns the steered inputs that end with the
+    /// turn with no attempt and no turn ID itself.
     fn abort_turn(&mut self, stop: StopReason, count_attempt: bool, out: &mut Vec<Effect>) {
         self.close_approvals(out);
-        let steered = steer::on_turn_aborted(self, out);
+        steer::on_turn_aborted(self, out);
         if let Some(id) = self.cli_turn.take() {
             out.push(Effect::EndTurn {
                 turn: id.clone(),
@@ -3444,13 +3459,6 @@ impl Machine {
             self.last_turn = Some(id);
         }
         let Some(turn) = self.turn.take() else {
-            if !steered.is_empty() {
-                out.push(Effect::FinishInputs {
-                    inputs: steered,
-                    turn: None,
-                    outcome: InputOutcome::Retry { count_attempt },
-                });
-            }
             return;
         };
         self.keep_lost_output(&turn, stop);
@@ -3471,7 +3479,6 @@ impl Machine {
         } else if !turn.first {
             inputs.push(turn.input);
         }
-        inputs.extend(steered);
         if !inputs.is_empty() {
             out.push(Effect::FinishInputs {
                 inputs,
@@ -3674,8 +3681,8 @@ impl Machine {
     fn end_open_work(&mut self, out: &mut Vec<Effect>) {
         self.close_approvals(out);
         // M4 (`docs/design-m4.md`, section 7.6, row 19): the steered inputs
-        // return with the open input.
-        let steered = steer::on_turn_aborted(self, out);
+        // return with no attempt and no turn ID (the hook gives the finish).
+        steer::on_turn_aborted(self, out);
         let mut inputs = Vec::new();
         let mut turn_id = None;
         if let Some(id) = self.cli_turn.take() {
@@ -3704,7 +3711,6 @@ impl Machine {
         if let Some(claim) = self.claim.take() {
             inputs.push(claim);
         }
-        inputs.extend(steered);
         if !inputs.is_empty() {
             out.push(Effect::FinishInputs {
                 inputs,
@@ -9101,6 +9107,9 @@ mod tests {
             /// The machine gave `WakeAt` for a held steer, and no `Timer`
             /// came yet.
             steer_timer: bool,
+            /// The late held turn of the machine before the input of this
+            /// step (rows 16 and 21).
+            late_step: Option<TurnId>,
             // #286: the M3 operations and a crash of the core.
             /// The setup of the case.
             setup: Setup,
@@ -9379,6 +9388,7 @@ mod tests {
                     urgent: HashSet::new(),
                     steer_plan: 0,
                     steer_timer: false,
+                    late_step: None,
                 }
             }
 
@@ -9947,6 +9957,7 @@ mod tests {
                 // M4 (`docs/design-m4.md`, section 6.3): the route of the
                 // driver, and the release of the API-key route.
                 self.route_before = self.m.route;
+                self.late_step = self.m.steer.late_turn().cloned();
                 match &input {
                     Input::Driver(DriverEvent::SessionReady { route, .. })
                         if !matches!(self.m.state(), MemberState::Error | MemberState::Stopped)
@@ -10380,6 +10391,16 @@ mod tests {
                                 } => {
                                     // #286: a rate-limited turn counts no
                                     // attempt (`docs/design-m2.md`, 6.5).
+                                    // M4 (rows 16 and 21): a late held turn
+                                    // that the interrupt of the machine ended.
+                                    let late = turn.is_some()
+                                        && *turn == self.late_step
+                                        && matches!(
+                                            cause,
+                                            Cause::Completed(
+                                                StopReason::Interrupted | StopReason::Failed
+                                            )
+                                        );
                                     assert!(
                                         matches!(
                                             cause,
@@ -10389,7 +10410,8 @@ mod tests {
                                                 | Cause::Claimed
                                                 | Cause::Exited
                                                 | Cause::PromptExited
-                                        ) || self.rate_step,
+                                        ) || self.rate_step
+                                            || late,
                                         "a retry with no count from {cause:?}"
                                     );
                                 }
@@ -10554,6 +10576,27 @@ mod tests {
                     Effect::Steer(id, _) => {
                         assert!(self.pending.is_none(), "{effect:?} with a pending call");
                         assert!(self.claimed.contains(id), "{id} was not claimed");
+                        // Review of PR #350, P2-2: the conditions of a steer
+                        // (row 1, and row 9 for a late batch).
+                        assert!(
+                            !self.m.stop_asked(),
+                            "{effect:?} after Stop turn: {:?}",
+                            self.m
+                        );
+                        assert_eq!(self.m.state(), MemberState::Running, "{:?}", self.m);
+                        assert!(
+                            self.m.approval.open_ids().is_empty(),
+                            "{effect:?} with an open request: {:?}",
+                            self.m
+                        );
+                        assert!(
+                            self.m.turn.as_ref().is_some_and(|turn| turn.begun
+                                && !turn.first
+                                && !turn.handoff
+                                && turn.id.is_some()),
+                            "{effect:?} outside a delivery turn that began: {:?}",
+                            self.m
+                        );
                         // The bits above the sub-action of action 30.
                         let plan = (self.steer_plan >> 3) % 6;
                         let answer = if self.cli_turn.is_none() {
@@ -10804,6 +10847,10 @@ mod tests {
             /// of inputs brings the member back to `idle`.
             fn settle(&mut self, failures: &[u8]) {
                 self.session_fail = false;
+                // M4 (review of PR #350, P2-2): in half of the cases the CLI
+                // never starts a held turn, so rows 21 and 22 must bring the
+                // member back to `idle`.
+                let held_starts = failures.len().is_multiple_of(2);
                 for round in 0..1000 {
                     if self.stopped {
                         return;
@@ -10851,7 +10898,7 @@ mod tests {
                         continue;
                     }
                     // M4: the CLI runs a held steer, or its limit passes.
-                    if self.start_held_turn() || self.steer_timer_fires() {
+                    if (held_starts && self.start_held_turn()) || self.steer_timer_fires() {
                         continue;
                     }
                     if self.start_waiting_turn() {
@@ -11111,8 +11158,18 @@ mod tests {
                     13 if choice.is_multiple_of(4) => self.act(10, choice),
                     14 => self.act(23, choice),
                     15 => self.act(22, choice),
-                    16 => self.act(16, choice),
-                    17 => self.act(26, choice),
+                    // The time limit of a held steer when it is armed
+                    // (rows 21 and 22), else a failure or a hold.
+                    16 => {
+                        if !self.steer_timer_fires() {
+                            self.act(16, choice);
+                        }
+                    }
+                    17 => {
+                        if !self.steer_timer_fires() {
+                            self.act(26, choice);
+                        }
+                    }
                     18 if choice.is_multiple_of(16) => self.act(25, choice),
                     // A text, a tool call, a usage, an error of the CLI.
                     19 if !choice.is_multiple_of(6) || choice.is_multiple_of(5) => {

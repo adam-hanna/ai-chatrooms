@@ -22,7 +22,8 @@ use std::time::Duration;
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
     answer_approval_with, create_room_with, get_room_with, list_approvals_with, post_message_with,
-    read_transcript_with, remove_member_with, set_room_state_with, stop_turn_with,
+    read_transcript_with, remove_member_with, restart_member_with, set_room_state_with,
+    stop_turn_with,
 };
 use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeScript, FakeSteer, FakeSteerError, FakeStep, FakeTurn,
@@ -160,16 +161,23 @@ impl Harness {
             .count()
     }
 
-    /// Posts a task and waits until its turn runs (the gate `gate` of the
-    /// script holds it).
+    /// Posts a task and waits until its turn runs (the gate `t1` of the
+    /// script holds it) and its `turns` row exists. The member is `running`
+    /// from the claim, before the row (`BeginTurn` after `TurnStarted`), so
+    /// the test waits for the row too (review of PR #350, P1-1).
     async fn running_turn(&self, core: &Core, room: &RoomId, member: &MemberId) -> i64 {
         let prompts = self.prompts(member).len();
+        let turns = counted_turns(core, member).await;
         let seq = post(core, room, "the task", false).await;
         eventually(&self.sink, "the prompt of the task", async || {
             self.prompts(member).len() > prompts
         })
         .await;
         wait_state(&self.sink, core, room, MemberState::Running).await;
+        eventually(&self.sink, "the turns row of the task", async || {
+            counted_turns(core, member).await > turns
+        })
+        .await;
         seq
     }
 
@@ -453,6 +461,18 @@ async fn a_held_steer_runs_as_the_next_turn_with_its_text() {
         .expect("the held turn");
     assert!(held.input.contains("URGENT-5"), "{}", held.input);
     assert!(held.input.contains(STEER_TEXT), "{}", held.input);
+    // Section 7.7: the held input shows one time, as the input of its own
+    // turn, with no `steered` row in either turn.
+    for turn in &turns {
+        assert!(
+            !turn
+                .events
+                .iter()
+                .any(|event| event.kind == TurnEventKind::Steered),
+            "{:?}",
+            turn.events
+        );
+    }
     h.shut_down(&core).await;
 }
 
@@ -644,6 +664,35 @@ async fn no_steer_into_a_turn_of_the_cli() {
     wait_delivery(&h.sink, &core, &room, urgent, &member, DeliveryState::Done).await;
     assert!(h.steers(&member).is_empty());
     assert!(h.prompts(&member).last().unwrap().contains("URGENT-13"));
+    h.shut_down(&core).await;
+}
+
+/// Row 4: no steer during a step (here the handoff turn of a restart, state
+/// `compacting`). The claim at the end of the step takes the urgent
+/// delivery as a normal turn.
+#[tokio::test]
+async fn an_urgent_message_during_a_step_waits_for_its_end() {
+    let h = Harness::new(FakeScript {
+        turns: vec![FakeTurn::new(vec![
+            FakeStep::Wait("handoff".into()),
+            FakeStep::Text("the note".into()),
+        ])],
+        ..FakeScript::default()
+    });
+    let core = h.start().await;
+    let (room, member) = h.room(&core).await;
+    restart_member_with(&core, member.clone()).await.unwrap();
+    wait_state(&h.sink, &core, &room, MemberState::Compacting).await;
+    let urgent = post(&core, &room, "URGENT-16", true).await;
+    assert_eq!(
+        delivery(&core, &room, urgent, &member).await.state,
+        DeliveryState::Pending
+    );
+    h.fake.release("handoff");
+    let done = wait_delivery(&h.sink, &core, &room, urgent, &member, DeliveryState::Done).await;
+    assert_eq!(done.attempts, 0);
+    assert!(h.steers(&member).is_empty());
+    assert!(h.prompts(&member).last().unwrap().contains("URGENT-16"));
     h.shut_down(&core).await;
 }
 

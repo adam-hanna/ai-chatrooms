@@ -19,7 +19,8 @@
 //!   the time limit of a held steer (rows 21 and 22).
 //! - [`after_step`]: at the end of each step, after `advance`.
 //! - [`on_turn_aborted`]: an exit, an error, a stop or a shutdown ends the
-//!   open turn (rows 13 and 19).
+//!   open turn (rows 13 and 19). The hook returns each steered input that
+//!   did not end with no attempt and no turn ID itself.
 //!
 //! The rules that this file keeps (section 7.6 and the notes of issues 2.1,
 //! 2.2, 2.3 and 1.3 in `docs/design-m4-issues.md`):
@@ -48,6 +49,17 @@
 //!   that input (row 16). It runs as one counted turn also past a pause or a
 //!   limit (decision 8; the owner may change it). With `release_owed` it
 //!   goes back to `pending` at once and the driver goes (row 15a).
+//! - **A late held turn** (rows 16 and 21; the owner may change this rule):
+//!   a held turn that starts after the interrupt of row 21 runs with no stop
+//!   flag. It counts and its input is `done` only when it ends `Completed`.
+//!   An interrupted or failed end is the late effect of that interrupt: the
+//!   input goes back to `pending` with no attempt, and the turn does not
+//!   count ([`SteerTurnEnd::returned`]).
+//! - **One transcript row for each urgent message** (section 7.7): the
+//!   `steered` row of a steered input comes at the end of the turn that
+//!   lists it. A held input has no `steered` row: its text is the input of
+//!   its own turn. An input that goes back to `pending` shows as the input
+//!   of a later turn.
 //!
 //! The machine rules of `mod.rs` stay: no I/O, no clock (the time limit of a
 //! held steer is a `WakeAt` with `MachineSetup::start_limit`), no body and
@@ -96,6 +108,9 @@ pub struct SteerPart {
     /// Row 21: the first time limit of the held steer passed, and the
     /// machine sent `Interrupt`. The next `Timer` is row 22.
     held_interrupted: bool,
+    /// The turn of a held steer that started after the interrupt of row 21
+    /// (a late held turn). Its end decides [`SteerTurnEnd::returned`].
+    late: Option<TurnId>,
     /// The inputs of the calls that an aborted turn or a stop returned
     /// before their answers came (at most [`RETURNED_KEPT`]). A late
     /// `UrgentClaimed` or `Steered` of one of them changes nothing: its
@@ -117,6 +132,12 @@ impl SteerPart {
     /// turn (`control.rs`) treats it as a running turn (row 18).
     pub(super) fn steer_held(&self) -> bool {
         self.steer_held
+    }
+
+    /// The late held turn (rows 16 and 21), for the property model.
+    #[cfg(test)]
+    pub(super) fn late_turn(&self) -> Option<&TurnId> {
+        self.late.as_ref()
     }
 
     fn steered_ids(&self) -> Vec<InputId> {
@@ -154,6 +175,10 @@ impl fmt::Debug for SteerPart {
             .field("steered", &SafeIds(&steered))
             .field("steer_held", &self.steer_held)
             .field("held_interrupted", &self.held_interrupted)
+            .field(
+                "late",
+                &self.late.as_ref().map(|turn| SafeId(turn.as_str())),
+            )
             .field("returned", &SafeIds(&self.returned))
             .field("start_limit", &self.start_limit)
             .finish()
@@ -170,9 +195,20 @@ pub struct SteerTurnEnd {
     /// Row 15: the CLI holds a steered input as its next turn. The member
     /// stays `running` and does not claim.
     pub held: bool,
+    /// Rows 16 and 21: a late held turn ended interrupted or failed, and
+    /// the human did not ask Stop turn. The glue returns the input of the
+    /// turn and `finish` to `pending` with no attempt, with the turn ID (so
+    /// the turn does not count), and the turn is no progress.
+    pub returned: bool,
 }
 
 /// "Can steer" except the `call` condition (rows 1, 7 and 9).
+///
+/// Three conditions are safety checks that other rules cover today, so no
+/// test fails without them: `cli_turn.is_none()` (a turn of the CLI never
+/// runs beside a turn that began), `!steer_held` (a held steer has no open
+/// turn) and `!turn.first` (a first turn keeps the member `starting`).
+/// They stay, so that a later change of those rules does not open a steer.
 fn can_steer_except_call(machine: &Machine) -> bool {
     machine.state == MemberState::Running
         && machine.capabilities.steer
@@ -381,10 +417,10 @@ fn on_steered(
         .is_some_and(|open| open.begun && open.id.as_ref() == Some(&turn));
     match result {
         // Rows 10 and 12: after a `Timeout` the line can be written; the
-        // driver ends the input by the rules of section 7.2.
+        // driver ends the input by the rules of section 7.2. The `steered`
+        // row comes at the end of the turn that lists the input (7.7).
         Ok(()) | Err(DriverError::Timeout(_)) if live => {
-            machine.steer.steered.push((input.clone(), seqs));
-            out.push(Effect::SteerTranscript { turn, input });
+            machine.steer.steered.push((input, seqs));
         }
         Ok(()) | Err(DriverError::Timeout(_)) => {
             // The turn ended before the result (the order of the actor
@@ -450,6 +486,16 @@ fn on_inputs_cancelled(machine: &mut Machine, inputs: &[InputId], out: &mut Vec<
                 inputs.len() - known.len()
             ),
         );
+        if let Some(turn) = machine.turn.as_ref()
+            && inputs.contains(&turn.input)
+        {
+            // Review of PR #350, P3-3: no driver gives this order today. The
+            // end of the turn decides the input.
+            Machine::log(
+                out,
+                "InputsCancelled names the input of the running turn; its TurnCompleted decides it",
+            );
+        }
     }
     return_inputs(known, out);
     if machine.steer.steer_held && machine.steer.steered.is_empty() {
@@ -486,6 +532,29 @@ pub(super) fn on_turn_completed(
     for id in &finish {
         machine.steer.remove(id);
     }
+    // Rows 16 and 21: the end of a late held turn. A Stop turn of the human
+    // during the turn sets the stop flag again: then the Stop turn rules
+    // apply.
+    let late = machine.steer.late.take_if(|late| late == turn).is_some();
+    let returned = late && stop != StopReason::Completed && !machine.stop_asked();
+    if returned {
+        Machine::log(
+            out,
+            format!(
+                "the late held turn {} ended {} after the interrupt of the machine; its input returns",
+                SafeId(turn.as_str()),
+                stop.as_str()
+            ),
+        );
+    } else {
+        // Section 7.7: the `steered` row of each input that ran in the turn.
+        for id in &finish {
+            out.push(Effect::SteerTranscript {
+                turn: turn.clone(),
+                input: id.clone(),
+            });
+        }
+    }
     if machine.steer.steered.is_empty() {
         // Row 14: the claim at the end of the turn takes each urgent
         // delivery that waits.
@@ -493,6 +562,7 @@ pub(super) fn on_turn_completed(
         return SteerTurnEnd {
             finish,
             held: false,
+            returned,
         };
     }
     let left = machine.steer.steered_ids();
@@ -513,6 +583,7 @@ pub(super) fn on_turn_completed(
         return SteerTurnEnd {
             finish,
             held: false,
+            returned,
         };
     }
     // Row 15: the CLI runs the held input as its next turn.
@@ -531,7 +602,11 @@ pub(super) fn on_turn_completed(
         at: None,
         after: machine.steer.start_limit,
     });
-    SteerTurnEnd { finish, held: true }
+    SteerTurnEnd {
+        finish,
+        held: true,
+        returned,
+    }
 }
 
 /// Row 16: the `TurnStarted` of a held steer. `true` when the hook took the
@@ -547,7 +622,13 @@ pub(super) fn on_turn_started(machine: &mut Machine, turn: &TurnId, out: &mut Ve
     }
     let (input, seqs) = machine.steer.steered.remove(0);
     machine.steer.steer_held = false;
-    machine.steer.held_interrupted = false;
+    if std::mem::take(&mut machine.steer.held_interrupted) {
+        // Rows 16 and 21 (the owner may change this rule): the machine, not
+        // the human, sent the interrupt, before this turn started. The turn
+        // runs with no stop flag; its end decides `returned`.
+        machine.end_stop();
+        machine.steer.late = Some(turn.clone());
+    }
     Machine::log(
         out,
         format!(
@@ -673,13 +754,14 @@ pub(super) fn after_step(machine: &mut Machine, out: &mut Vec<Effect>) {
 /// error, a stop, a shutdown), or the driver goes. Each steered input that
 /// did not end, the held input, and the input of an open call, return with
 /// no attempt and no turn ID: no driver event will name them, and whether
-/// the agent read them is not known. Returns no input for the finish of the
-/// turn input, so that the exit rules do not count an attempt for them.
-pub(super) fn on_turn_aborted(machine: &mut Machine, out: &mut Vec<Effect>) -> Vec<InputId> {
+/// the agent read them is not known. The exit rules of the turn input do
+/// not apply to them.
+pub(super) fn on_turn_aborted(machine: &mut Machine, out: &mut Vec<Effect>) {
     let mut inputs = machine.steer.steered_ids();
     machine.steer.steered.clear();
     machine.steer.steer_held = false;
     machine.steer.held_interrupted = false;
+    machine.steer.late = None;
     if let Some(call) = machine.steer.call.take() {
         // The answer of the hub or of the driver comes next; its
         // deliveries go back now.
@@ -700,7 +782,6 @@ pub(super) fn on_turn_aborted(machine: &mut Machine, out: &mut Vec<Effect>) -> V
         );
     }
     return_inputs(inputs, out);
-    Vec::new()
 }
 
 #[cfg(test)]
@@ -846,13 +927,8 @@ mod tests {
             run(&mut m, Input::UrgentClaimed(id(2), Some(batch(2)))),
             vec![Effect::Steer(id(2), batch(2))]
         );
-        assert_eq!(
-            run(&mut m, Input::Steered(id(2), Ok(()))),
-            vec![Effect::SteerTranscript {
-                turn: turn("t1"),
-                input: id(2),
-            }]
-        );
+        // The `steered` row comes at the end of the turn (section 7.7).
+        assert_eq!(run(&mut m, Input::Steered(id(2), Ok(()))), vec![]);
         m
     }
 
@@ -1157,9 +1233,141 @@ mod tests {
                 outcome: InputOutcome::Done,
             }]
         );
+        // Section 7.7: one `steered` row, in the turn, before its end.
+        let row = effects.iter().position(|e| {
+            *e == Effect::SteerTranscript {
+                turn: turn("t1"),
+                input: id(2),
+            }
+        });
+        let end = effects
+            .iter()
+            .position(|e| matches!(e, Effect::EndTurn { .. }));
+        assert!(row.is_some() && row < end, "{effects:?}");
         assert!(has_claim(&effects), "{effects:?}");
         assert!(!m.steer.steer_held());
         assert!(m.steer.steered.is_empty());
+    }
+
+    /// Section 7.7: a held input has no `steered` row; its text is the
+    /// input of its own turn.
+    #[test]
+    fn a_held_input_has_no_steered_row() {
+        let mut m = held();
+        let effects = run(&mut m, started("t2"));
+        let effects = [
+            effects,
+            run(&mut m, completed("t2", StopReason::Completed, vec![id(2)])),
+        ]
+        .concat();
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SteerTranscript { .. })),
+            "{effects:?}"
+        );
+    }
+
+    /// Rows 21, then 16 (the owner may change this rule): the held turn
+    /// starts after the interrupt of the machine. It runs with no stop flag.
+    fn late_turn() -> Machine {
+        let mut m = held();
+        assert_eq!(
+            run(&mut m, Input::Timer),
+            vec![
+                Effect::Interrupt,
+                Effect::WakeAt {
+                    at: None,
+                    after: Duration::from_secs(60),
+                },
+            ]
+        );
+        assert!(m.stop_asked());
+        assert_eq!(
+            run(&mut m, started("t2")),
+            vec![Effect::BeginTurn {
+                turn: turn("t2"),
+                input: Some(id(2)),
+            }]
+        );
+        assert!(!m.stop_asked());
+        m
+    }
+
+    #[test]
+    fn a_late_held_turn_that_completes_is_done_and_counts() {
+        let mut m = late_turn();
+        let effects = run(&mut m, completed("t2", StopReason::Completed, vec![id(2)]));
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![id(2)],
+                turn: Some(turn("t2")),
+                outcome: InputOutcome::Done,
+            }),
+            "{effects:?}"
+        );
+        assert!(has_claim(&effects), "{effects:?}");
+    }
+
+    #[test]
+    fn a_late_held_turn_that_the_interrupt_ends_returns_its_input_with_no_attempt() {
+        for stop in [StopReason::Interrupted, StopReason::Failed] {
+            let mut m = late_turn();
+            let effects = run(&mut m, completed("t2", stop, vec![id(2)]));
+            let finishes: Vec<&Effect> = effects
+                .iter()
+                .filter(|e| matches!(e, Effect::FinishInputs { .. }))
+                .collect();
+            // The turn ID with no attempt: the turn does not count.
+            assert_eq!(
+                finishes,
+                vec![&Effect::FinishInputs {
+                    inputs: vec![id(2)],
+                    turn: Some(turn("t2")),
+                    outcome: InputOutcome::Retry {
+                        count_attempt: false
+                    },
+                }],
+                "{stop:?}"
+            );
+            assert!(has_claim(&effects), "{effects:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_held_turn_takes_a_request_and_a_stop_of_the_human_as_normal() {
+        // A request of the late turn is not denied: no stop flag.
+        let mut m = late_turn();
+        let effects = run(
+            &mut m,
+            Input::Driver(DriverEvent::PermissionRequest(Box::new(
+                PermissionRequest {
+                    id: PermissionId::from("p1"),
+                    tool: "Bash".to_owned(),
+                    input: serde_json::json!({}),
+                    key: "p1".to_owned(),
+                    note: None,
+                },
+            ))),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::AnswerPermission { .. })),
+            "{effects:?}"
+        );
+        // A Stop turn of the human: the Stop turn rules (design-m3 10.2).
+        let mut m = late_turn();
+        assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+        let effects = run(&mut m, completed("t2", StopReason::Failed, vec![id(2)]));
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![id(2)],
+                turn: Some(turn("t2")),
+                outcome: InputOutcome::Done,
+            }),
+            "{effects:?}"
+        );
     }
 
     #[test]
@@ -1205,12 +1413,17 @@ mod tests {
                 &mut m,
                 Input::Steered(id(2), Err(DriverError::Timeout(Duration::from_secs(2))))
             ),
-            vec![Effect::SteerTranscript {
-                turn: turn("t1"),
-                input: id(2),
-            }]
+            vec![]
         );
+        assert_eq!(m.steer.steered_ids(), vec![id(2)]);
         let effects = run(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
+        // An input that did not run in the turn has no `steered` row.
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SteerTranscript { .. })),
+            "{effects:?}"
+        );
         assert!(effects.contains(&back(vec![id(2)])), "{effects:?}");
         // The steered input is in no finish with a turn or an attempt.
         for effect in &effects {
