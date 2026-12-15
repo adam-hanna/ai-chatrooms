@@ -691,8 +691,10 @@ export function Wizard(props: WizardProps): JSX.Element {
             >
               <summary>Change the guardrails</summary>
               <p className="hint">
-                The values come from Settings, Defaults for new rooms. Change them for this room
-                here, or later in the room settings.
+                {roomDefaults !== null
+                  ? "The values come from Settings, Defaults for new rooms."
+                  : "The app has not read the defaults for new rooms, so these are the built-in values."}{" "}
+                Change them for this room here, or later in the room settings.
               </p>
               <div className="wizard-grid">
                 {SETTING_FIELDS.map((field) => {

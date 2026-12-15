@@ -27,6 +27,17 @@ import "./settings.css";
 export type ProvidersGroupProps = {
   statuses: ProviderStatus[];
   settings: ProviderSettings;
+  /**
+   * A change of the provider settings runs in the app (`UiState.providerChange`,
+   * issue 5.1): each key toggle, each "Use my API key" button, Choose CLI and
+   * Use automatic are blocked.
+   */
+  changing: boolean;
+  /**
+   * The last read of `settings` failed: the group cannot confirm the stored
+   * value, so each key toggle stays blocked until a read succeeds.
+   */
+  settingsReadFailed: boolean;
   /** `list_providers { refresh: true }`. Rejects with a `CoreError`. */
   onCheckAgain(): Promise<void>;
   /** The core opens the file panel. Rejects with a `CoreError`. */
@@ -34,8 +45,10 @@ export type ProvidersGroupProps = {
   /** Removes the CLI path setting ("Use automatic"). Rejects with a `CoreError`. */
   onClearCli(provider: string): Promise<void>;
   /**
-   * Writes the opt-in of decision 1. Off returns after the release of the key
-   * route (design-m4 6.3). Rejects with a `CoreError`.
+   * Writes the opt-in of decision 1 for one provider. The controller builds
+   * the settings from a read at the time of the send. Off returns after the
+   * release of the key route (design-m4 6.3). Rejects with a `CoreError`,
+   * after a read of the stored value.
    */
   onSetApiKeyFallback(provider: string, on: boolean): Promise<void>;
 };
@@ -67,22 +80,29 @@ export const OVERRIDE_NOTE =
 export const UNTESTED_VERSION =
   "The app was not tested with this version of the CLI. It can work. If an agent fails, update the CLI or tell the developers.";
 
-/** What one provider does now: one action of the user at a time. */
+/** The text while another change of the provider settings runs. */
+export const CHANGE_RUNS = "Another change of the provider settings runs. Wait until it ends.";
+
+/** The text while the stored settings could not be read. */
+export const SETTINGS_UNREAD =
+  "The app could not read the stored setting. Click Try again above this group. The toggle stays blocked until the read works.";
+
+/** One change of the provider settings: one at a time in the whole group. */
 type Busy = "choose" | "clear" | "key-on" | "key-off";
 
-/** The result of the last action of one provider. */
-type Outcome =
-  | { kind: "done"; text: string }
-  | { kind: "failed"; prefix: string | null; error: CoreError };
+/** The result of the last change of one provider. */
+type Outcome = { kind: "done"; text: string } | { kind: "failed"; busy: Busy; error: CoreError };
 
 export function ProvidersGroup(props: ProvidersGroupProps): JSX.Element {
   const id = useId();
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<CoreError | null>(null);
   const [checkDone, setCheckDone] = useState(false);
-  // One file panel at a time (design-m4 6.5): the core refuses a second one.
-  const [panelOpen, setPanelOpen] = useState(false);
-  const panelRef = useRef(false);
+  // One change at a time in the group (issue 5.1). The ref blocks a second
+  // click before React renders the state.
+  const [active, setActive] = useState<{ provider: string; busy: Busy } | null>(null);
+  const activeRef = useRef(false);
+  const [outcomes, setOutcomes] = useState<{ [provider: string]: Outcome }>({});
 
   async function checkAgain(): Promise<void> {
     if (checking) return;
@@ -99,18 +119,31 @@ export function ProvidersGroup(props: ProvidersGroupProps): JSX.Element {
     }
   }
 
-  /** Runs `choose` with the panel lock. `false`: a panel is open. */
-  async function withPanel(choose: () => Promise<void>): Promise<boolean> {
-    if (panelRef.current) return false;
-    panelRef.current = true;
-    setPanelOpen(true);
+  const blocked = active !== null || props.changing;
+
+  /** Runs one change of a provider, when no change runs. */
+  async function change(
+    provider: string,
+    busy: Busy,
+    action: () => Promise<void>,
+    done: string,
+  ): Promise<void> {
+    if (activeRef.current || props.changing) return;
+    if ((busy === "key-on" || busy === "key-off") && props.settingsReadFailed) return;
+    activeRef.current = true;
+    setActive({ provider, busy });
+    setOutcomes(({ [provider]: _old, ...rest }) => rest);
+    let outcome: Outcome;
     try {
-      await choose();
+      await action();
+      outcome = { kind: "done", text: done };
+    } catch (reason: unknown) {
+      outcome = { kind: "failed", busy, error: toCoreError(reason) };
     } finally {
-      panelRef.current = false;
-      setPanelOpen(false);
+      activeRef.current = false;
+      setActive(null);
     }
-    return true;
+    setOutcomes((current) => ({ ...current, [provider]: outcome }));
   }
 
   return (
@@ -146,11 +179,36 @@ export function ProvidersGroup(props: ProvidersGroupProps): JSX.Element {
             key={status.id}
             status={status}
             apiKeyOn={props.settings.apiKeyFallback[status.id] ?? false}
-            panelOpen={panelOpen}
-            withPanel={withPanel}
-            onChooseCli={props.onChooseCli}
-            onClearCli={props.onClearCli}
-            onSetApiKeyFallback={props.onSetApiKeyFallback}
+            busy={active?.provider === status.id ? active.busy : null}
+            blocked={blocked}
+            settingsReadFailed={props.settingsReadFailed}
+            outcome={outcomes[status.id] ?? null}
+            onChooseCli={() =>
+              change(
+                status.id,
+                "choose",
+                () => props.onChooseCli(status.id),
+                "The file panel is closed. The status above shows the CLI that the app uses.",
+              )
+            }
+            onClearCli={() =>
+              change(
+                status.id,
+                "clear",
+                () => props.onClearCli(status.id),
+                "The app now finds the CLI by itself.",
+              )
+            }
+            onSetApiKeyFallback={(on) =>
+              change(
+                status.id,
+                on ? "key-on" : "key-off",
+                () => props.onSetApiKeyFallback(status.id, on),
+                on
+                  ? "The setting is on. When the subscription login is not found, agents of this provider use your API key."
+                  : "The setting is off. No new turn of this provider starts on your API key. After you log in again with your subscription, click Check again.",
+              )
+            }
           />
         ))
       )}
@@ -161,23 +219,27 @@ export function ProvidersGroup(props: ProvidersGroupProps): JSX.Element {
 function ProviderSection(props: {
   status: ProviderStatus;
   apiKeyOn: boolean;
-  panelOpen: boolean;
-  withPanel(choose: () => Promise<void>): Promise<boolean>;
-  onChooseCli(provider: string): Promise<void>;
-  onClearCli(provider: string): Promise<void>;
-  onSetApiKeyFallback(provider: string, on: boolean): Promise<void>;
+  /** The change of this provider that runs, or `null`. */
+  busy: Busy | null;
+  /** A change of any provider runs. */
+  blocked: boolean;
+  settingsReadFailed: boolean;
+  outcome: Outcome | null;
+  onChooseCli(): Promise<void>;
+  onClearCli(): Promise<void>;
+  onSetApiKeyFallback(on: boolean): Promise<void>;
 }): JSX.Element {
-  const { status } = props;
+  const { status, busy, outcome } = props;
   const id = useId();
-  const [busy, setBusy] = useState<Busy | null>(null);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const confirmButton = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
   const toggle = useRef<HTMLInputElement>(null);
+  const keyBlocked = props.blocked || props.settingsReadFailed;
 
-  // The question gets the focus when it shows: the user reads the cost first.
+  // The question gets the focus on Cancel: Enter or Space never turns the
+  // key on by accident (review of PR #354, P1-1).
   useEffect(() => {
-    if (confirming) confirmButton.current?.focus();
+    if (confirming) cancelButton.current?.focus();
   }, [confirming]);
 
   const source = sourceText(status.source);
@@ -192,56 +254,33 @@ function ProviderSection(props: {
   const canClear =
     status.source === "setting" || status.install.state === "configured_path_missing";
 
-  async function run(kind: Busy, action: () => Promise<void>, done: string, prefix: string | null) {
-    setBusy(kind);
-    setOutcome(null);
-    try {
-      await action();
-      setOutcome({ kind: "done", text: done });
-    } catch (reason: unknown) {
-      setOutcome({ kind: "failed", prefix, error: toCoreError(reason) });
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function chooseCli(): Promise<void> {
-    if (busy !== null) return;
-    setBusy("choose");
-    setOutcome(null);
-    try {
-      const opened = await props.withPanel(() => props.onChooseCli(status.id));
-      setOutcome({
-        kind: "done",
-        text: opened
-          ? "The file panel is closed. The status above shows the CLI that the app uses."
-          : "A file panel is already open. Close it first.",
-      });
-    } catch (reason: unknown) {
-      setOutcome({
-        kind: "failed",
-        prefix: "The CLI was not changed:",
-        error: toCoreError(reason),
-      });
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  function setKey(on: boolean): void {
-    if (busy !== null) return;
+  function cancel(): void {
     setConfirming(false);
-    void run(
-      on ? "key-on" : "key-off",
-      () => props.onSetApiKeyFallback(status.id, on),
-      on
-        ? "The setting is on. When the subscription login is not found, agents of this provider use your API key."
-        : "The setting is off. No new turn of this provider starts on your API key. After you log in again with your subscription, click Check again.",
-      on ? "The setting was not changed:" : null,
-    ).then(() => toggle.current?.focus());
+    toggle.current?.focus();
+  }
+
+  function turnOn(): void {
+    if (keyBlocked) return;
+    setConfirming(false);
+    // The question goes; the focus goes to the toggle at once (P3-5).
+    toggle.current?.focus();
+    void props.onSetApiKeyFallback(true);
   }
 
   const keyText = busy === "key-on" ? "Turning on…" : busy === "key-off" ? "Turning off…" : null;
+  const keyError =
+    outcome?.kind === "failed" && (outcome.busy === "key-on" || outcome.busy === "key-off");
+  // After a failed key change, the group says the stored value of the read
+  // after the change (P2-1): the core can write and then fail.
+  const stored = props.settingsReadFailed
+    ? "The app could not read the stored setting."
+    : `The stored setting is now ${props.apiKeyOn ? "on" : "off"}.`;
+  const waitText =
+    busy === null && keyBlocked
+      ? props.settingsReadFailed && !props.blocked
+        ? SETTINGS_UNREAD
+        : CHANGE_RUNS
+      : null;
 
   return (
     <section className="settings-provider" aria-labelledby={`${id}-name`}>
@@ -317,10 +356,10 @@ function ProviderSection(props: {
       <div className="settings-actions">
         <button
           type="button"
-          aria-disabled={props.panelOpen || busy !== null}
+          aria-disabled={props.blocked}
           aria-describedby={`${id}-cli-hint`}
           onClick={() => {
-            if (!props.panelOpen && busy === null) void chooseCli();
+            if (!props.blocked) void props.onChooseCli();
           }}
         >
           {busy === "choose" ? "Choosing…" : "Choose CLI…"}
@@ -328,16 +367,9 @@ function ProviderSection(props: {
         {canClear && (
           <button
             type="button"
-            aria-disabled={busy !== null}
+            aria-disabled={props.blocked}
             onClick={() => {
-              if (busy === null) {
-                void run(
-                  "clear",
-                  () => props.onClearCli(status.id),
-                  "The app now finds the CLI by itself.",
-                  "The CLI path was not removed:",
-                );
-              }
+              if (!props.blocked) void props.onClearCli();
             }}
           >
             {busy === "clear" ? "Removing…" : "Use automatic"}
@@ -355,15 +387,15 @@ function ProviderSection(props: {
             ref={toggle}
             type="checkbox"
             checked={props.apiKeyOn}
-            aria-disabled={busy !== null}
-            aria-describedby={`${id}-key-warning`}
+            aria-disabled={keyBlocked}
+            aria-describedby={`${id}-key-warning${waitText !== null ? ` ${id}-key-wait` : ""}`}
             onChange={(event) => {
-              if (busy !== null) return;
+              if (keyBlocked) return;
               if (event.target.checked) {
                 setConfirming(true);
-                setOutcome(null);
               } else {
-                setKey(false);
+                setConfirming(false);
+                void props.onSetApiKeyFallback(false);
               }
             }}
           />
@@ -372,6 +404,11 @@ function ProviderSection(props: {
         <p className="hint" id={`${id}-key-warning`}>
           {API_KEY_WARNING}
         </p>
+        {waitText !== null && (
+          <p className="hint" id={`${id}-key-wait`}>
+            {waitText}
+          </p>
+        )}
         {confirming && !props.apiKeyOn && (
           <fieldset
             className="settings-warning settings-confirm"
@@ -379,8 +416,7 @@ function ProviderSection(props: {
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 event.preventDefault();
-                setConfirming(false);
-                toggle.current?.focus();
+                cancel();
               }
             }}
           >
@@ -388,22 +424,11 @@ function ProviderSection(props: {
               Turn on "Use my API key" for <bdi>{status.displayName}</bdi>? {API_KEY_COST}
             </p>
             <div className="settings-actions">
-              <button
-                type="button"
-                ref={confirmButton}
-                className="primary"
-                onClick={() => setKey(true)}
-              >
-                Use my API key
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirming(false);
-                  toggle.current?.focus();
-                }}
-              >
+              <button type="button" ref={cancelButton} onClick={cancel}>
                 Cancel
+              </button>
+              <button type="button" className="primary" aria-disabled={keyBlocked} onClick={turnOn}>
+                Use my API key
               </button>
             </div>
           </fieldset>
@@ -415,10 +440,17 @@ function ProviderSection(props: {
       </div>
       {outcome?.kind === "failed" && (
         <p className="field-error" role="alert">
-          {outcome.prefix !== null && `${outcome.prefix} `}
-          {errorText(outcome.error)}
+          {keyError
+            ? sentences(errorText(outcome.error), stored)
+            : `${outcome.busy === "choose" ? "The CLI was not changed:" : "The CLI path was not removed:"} ${errorText(outcome.error)}`}
         </p>
       )}
     </section>
   );
+}
+
+/** Two texts as sentences: a text of the core can end with no full stop. */
+function sentences(first: string, second: string): string {
+  const text = first.trim();
+  return `${text}${/[.!?]$/.test(text) ? "" : "."} ${second}`;
 }

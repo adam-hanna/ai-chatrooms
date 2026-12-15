@@ -269,12 +269,25 @@ export type CoreActions = {
   // M4 (docs/design-m4.md, sections 9 and 14). After each save the
   // controller reads the value of the core again: the UI holds no source of
   // truth.
+  //
+  // A change of the provider settings (issue 5.1): `setApiKeyFallback`,
+  // `chooseCliPath` and `clearCliPath`. One runs at a time in the app
+  // (`UiState.providerChange`); a call while one runs rejects with
+  // `invalid` and sends nothing.
   /** The core opens a file panel for the CLI of a provider. `providers://changed` gives the new status. */
   chooseCliPath(provider: string): Promise<void>;
   /** Removes the CLI path setting of a provider. */
   clearCliPath(provider: string): Promise<void>;
-  /** Writes the provider settings. The answer replaces the provider statuses. */
-  saveProviderSettings(settings: ProviderSettings): Promise<void>;
+  /**
+   * Turns the API-key opt-in of one provider on or off (docs/design-m4.md,
+   * section 6.3). It reads the settings from the core, changes only this
+   * provider, and writes them, so that no write carries an old value of
+   * another provider. A failed first read sends nothing and rejects. The
+   * answer replaces the provider statuses. After the write, also after an
+   * error, it reads the settings again; a failed read leaves its error in
+   * `settingsErrors.providerSettings`.
+   */
+  setApiKeyFallback(provider: string, on: boolean): Promise<void>;
   /** Writes the guardrail defaults for new rooms. */
   saveRoomDefaults(settings: RoomSettings): Promise<void>;
   /** Writes the notification toggles. */
@@ -287,6 +300,10 @@ export type CoreActions = {
   /** Deletes a closed room. `room://deleted` removes it from the state. */
   deleteRoom(roomId: string): Promise<void>;
 };
+
+/** The error of a change of the provider settings while another one runs (issue 5.1). */
+export const PROVIDER_CHANGE_RUNS =
+  "Another change of the provider settings runs. Wait until it ends, then try again.";
 
 /** The most messages that one `read_messages` call returns (design 8.2). */
 export const READ_LIMIT = 200;
@@ -441,6 +458,8 @@ export function createCoreController(
    */
   let providersTicket = 0;
   let providersApplied = 0;
+  /** A change of the provider settings runs (`providerChangeOnly`). */
+  let providerChanging = false;
   /**
    * The summary of a room comes from `list_rooms`, from a snapshot of the
    * room and from `room://changed`, and two reads can overlap. Each value has
@@ -567,15 +586,48 @@ export function createCoreController(
 
   /** Reads one M4 settings part. It never rejects: the state holds the error. */
   async function readSettingsPart(read: SettingsRead): Promise<void> {
+    try {
+      await readSettingsValue(read);
+    } catch {
+      // The state holds the error.
+    }
+  }
+
+  /** Reads one M4 settings part, and gives its value. Rejects with a `CoreError`; the state also holds it. */
+  async function readSettingsValue<Read extends SettingsRead>(
+    read: Read,
+  ): Promise<SettingsValues[Read]> {
     const ticket = ++settingsTickets[read].next;
     dispatch({ type: "settingsError", read, error: null });
     try {
-      const value = await settingsReaders[read]();
+      const value = (await settingsReaders[read]()) as SettingsValues[Read];
       applySettings(ticket, { read, value } as SettingsValue);
+      return value;
     } catch (reason: unknown) {
+      const error = toCoreError(reason);
       if (ticket >= settingsTickets[read].next) {
-        dispatch({ type: "settingsError", read, error: toCoreError(reason) });
+        dispatch({ type: "settingsError", read, error });
       }
+      throw error;
+    }
+  }
+
+  /**
+   * Runs one change of the provider settings (issue 5.1). A second change
+   * while one runs rejects with `invalid` and sends nothing: no request
+   * waits in a queue with a value from before the first change.
+   */
+  async function providerChangeOnly(run: () => Promise<void>): Promise<void> {
+    if (providerChanging) {
+      throw new CoreError("invalid", PROVIDER_CHANGE_RUNS);
+    }
+    providerChanging = true;
+    dispatch({ type: "providerChange", running: true });
+    try {
+      await run();
+    } finally {
+      providerChanging = false;
+      dispatch({ type: "providerChange", running: false });
     }
   }
 
@@ -1404,34 +1456,44 @@ export function createCoreController(
         dispatch({ type: "agentDefaults", defaults: saved });
       }
     },
-    chooseCliPath: (provider) => act(() => api.chooseCliPath(provider)),
-    clearCliPath: (provider) => act(() => api.clearCliPath(provider)),
-    async saveProviderSettings(settings) {
-      // The answer is the statuses after the release of the API-key route and
-      // a refresh (docs/design-m4.md, section 6.3). It replaces the statuses
-      // as a read of the providers does: a newer read or save wins, and the
-      // held `providers://changed` events that are older than it go.
-      const ticket = ++providersTicket;
-      try {
-        await call(() =>
-          gated(["providers"], async () => {
-            const mark = gates.providers.mark();
-            const statuses = await api.setProviderSettings(settings);
-            if (ticket > providersApplied) {
-              providersApplied = ticket;
-              dispatch({ type: "providers", providers: statuses });
-              gates.providers.drop(mark, () => true);
-            }
-          }),
-        );
-      } finally {
-        // Also after an error: the core can write the setting and then fail
-        // (the release of the key route did not end in time, section 6.3).
-        // The next toggle builds its settings from this read, so a stale
-        // value must not stay (issue 5.1).
-        await readSettingsPart("providerSettings");
-      }
-    },
+    chooseCliPath: (provider) => providerChangeOnly(() => act(() => api.chooseCliPath(provider))),
+    clearCliPath: (provider) => providerChangeOnly(() => act(() => api.clearCliPath(provider))),
+    setApiKeyFallback: (provider, on) =>
+      providerChangeOnly(async () => {
+        // The map comes from the core at the time of the send, not from the
+        // state of the last render: another change (or a failed read) can
+        // have made that old. A failed read sends nothing (issue 5.1).
+        const stored = await readSettingsValue("providerSettings");
+        const settings: ProviderSettings = {
+          ...stored,
+          apiKeyFallback: { ...stored.apiKeyFallback, [provider]: on },
+        };
+        // The answer is the statuses after the release of the API-key route
+        // and a refresh (docs/design-m4.md, section 6.3). It replaces the
+        // statuses as a read of the providers does: a newer read or save
+        // wins, and the held `providers://changed` events that are older
+        // than it go.
+        const ticket = ++providersTicket;
+        try {
+          await call(() =>
+            gated(["providers"], async () => {
+              const mark = gates.providers.mark();
+              const statuses = await api.setProviderSettings(settings);
+              if (ticket > providersApplied) {
+                providersApplied = ticket;
+                dispatch({ type: "providers", providers: statuses });
+                gates.providers.drop(mark, () => true);
+              }
+            }),
+          );
+        } finally {
+          // Also after an error: the core can write the setting and then
+          // fail (the release of the key route did not end in time, section
+          // 6.3). A failed read leaves its error in the state, and the group
+          // blocks each key toggle until a read succeeds.
+          await readSettingsPart("providerSettings");
+        }
+      }),
     async saveRoomDefaults(settings) {
       await call(() => api.setRoomDefaults(settings));
       await readSettingsPart("roomDefaults");

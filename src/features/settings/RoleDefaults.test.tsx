@@ -52,8 +52,9 @@ function select(label: string): HTMLSelectElement {
   return screen.getByLabelText<HTMLSelectElement>(label);
 }
 
+/** The texts of the options, with the bidi isolation marks of the names removed. */
 function options(label: string): string[] {
-  return [...select(label).options].map((option) => option.text);
+  return [...select(label).options].map((option) => option.text.replace(/[\u2068\u2069]/g, ""));
 }
 
 const ROLE = ROLE_PRESETS[1]?.role ?? "implementer";
@@ -176,32 +177,48 @@ describe("the role defaults", () => {
 });
 
 describe("the preset help", () => {
-  test("it comes from the catalog texts of each provider", async () => {
+  function texts(help: { [preset: string]: string }, note: string | null = null) {
+    return { presetHelp: help, settingsNote: note, adoptNote: null, approvalNote: null };
+  }
+
+  function helpLines(): string[] {
+    const help = document.getElementById(
+      select("Permission preset").getAttribute("aria-describedby") ?? "",
+    );
+    return [...(help?.querySelectorAll("p") ?? [])].map((line) => line.textContent ?? "");
+  }
+
+  test("it comes from the catalog texts, with no name twice and one line for a shared text", async () => {
     render(
       <AgentDefaultsGroup
         defaults={BUILT_IN_DEFAULTS}
         providers={[
           provider("a", {
             displayName: "Alpha",
-            texts: {
-              presetHelp: { edit_worktree: "Alpha asks before commands." },
-              settingsNote: "Alpha settings rules also apply.",
-              adoptNote: null,
-              approvalNote: null,
-            },
+            texts: texts(
+              { edit_worktree: "Alpha asks before commands.", ask: "Each edit asks." },
+              "Allow rules in your settings also apply.",
+            ),
           }),
-          provider("b", { displayName: "Beta" }),
+          provider("b", {
+            displayName: "Beta",
+            texts: texts({ edit_worktree: "Edits run with no request.", ask: "Each edit asks." }),
+          }),
+          provider("c", { displayName: "Gamma" }),
         ]}
         loadModels={() => Promise.resolve(MODELS)}
         onSave={() => Promise.resolve()}
       />,
     );
     await settle();
-    const help = document.getElementById(
-      select("Permission preset").getAttribute("aria-describedby") ?? "",
-    );
-    expect(help?.textContent).toBe(
-      "Alpha: Alpha asks before commands. Alpha settings rules also apply.",
-    );
+    // A line that starts with its provider name gets no second name.
+    expect(helpLines()).toEqual([
+      "Alpha asks before commands.",
+      "Beta: Edits run with no request.",
+      "Allow rules in your settings also apply.",
+    ]);
+    // The same line of each provider shows one time, with no name.
+    fireEvent.change(select("Permission preset"), { target: { value: "ask" } });
+    expect(helpLines()).toEqual(["Each edit asks.", "Allow rules in your settings also apply."]);
   });
 });

@@ -15,6 +15,7 @@ import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { ROLE_PRESETS } from "../agentForm/rolePresets";
 import { effortLabel } from "../members/memberText";
+import { isolated } from "./isolate";
 
 export type Roles = { [role: string]: RoleDefault };
 
@@ -165,11 +166,11 @@ export function RoleDefaultsEditor(props: {
                   <option value="">No default</option>
                   {props.providers.map((status) => (
                     <option key={status.id} value={status.id}>
-                      {status.displayName}
+                      {isolated(status.displayName)}
                     </option>
                   ))}
                   {value.provider !== null && !known && (
-                    <option value={value.provider}>{value.provider} (not found)</option>
+                    <option value={value.provider}>{isolated(value.provider)} (not found)</option>
                   )}
                 </select>
               </label>
@@ -188,13 +189,13 @@ export function RoleDefaultsEditor(props: {
                   <option value="">Provider default</option>
                   {(models ?? []).map((model) => (
                     <option key={model.id} value={model.id}>
-                      {model.displayName}
+                      {isolated(model.displayName)}
                       {model.isDefault ? " (default)" : ""}
                     </option>
                   ))}
                   {value.model !== null && (models === null || !modelKnown) && (
                     <option value={value.model}>
-                      {value.model}
+                      {isolated(value.model)}
                       {models !== null ? " (no longer offered)" : ""}
                     </option>
                   )}

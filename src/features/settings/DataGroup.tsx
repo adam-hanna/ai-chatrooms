@@ -11,6 +11,7 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { EXPORT_WARNING } from "../../core/exportWarning";
+import { isolated } from "./isolate";
 import "./settings.css";
 
 export type DataGroupProps = {
@@ -41,11 +42,6 @@ export function sizeText(bytes: number): string {
     unit += 1;
   }
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
-}
-
-/** A name with its direction isolated, for the text of an `option` (no element there). */
-function isolated(text: string): string {
-  return `⁨${text}⁩`;
 }
 
 /** The text of a failed "Show in Finder". `not_found` is a plain fact, not an error. */

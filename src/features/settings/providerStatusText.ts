@@ -116,7 +116,10 @@ export function statusReasons(status: ProviderStatus): string[] {
       break;
     case "configured_path_missing":
       reasons.push(
-        "The configured CLI path is not an executable file. Choose another CLI, or use the automatic search.",
+        // The status does not say which setting names the file: the setting
+        // of Choose CLI or a variable `AICHATROOMS_CLI_<NAME>` (review of
+        // PR #354, P3-2). Use automatic removes only the setting.
+        "The configured CLI path is not an executable file. Choose another CLI, or use the automatic search. If a variable AICHATROOMS_CLI_<NAME> names the file, change or remove the variable, then restart the app.",
       );
       break;
     case "installed":

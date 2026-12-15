@@ -13,11 +13,13 @@ import {
   API_KEY_COST,
   API_KEY_LABEL,
   API_KEY_WARNING,
+  CHANGE_RUNS,
   CHECK_AGAIN_HINT,
   OVERRIDE_NOTE,
   PROBE_WARNING,
   ProvidersGroup,
   type ProvidersGroupProps,
+  SETTINGS_UNREAD,
   UNTESTED_VERSION,
 } from "./ProvidersGroup";
 
@@ -33,6 +35,8 @@ function renderGroup(change: Partial<ProvidersGroupProps> = {}) {
   const props: ProvidersGroupProps = {
     statuses: [provider("a")],
     settings: NO_SETTINGS,
+    changing: false,
+    settingsReadFailed: false,
     onCheckAgain: vi.fn(() => Promise.resolve()),
     onChooseCli: vi.fn(() => Promise.resolve()),
     onClearCli: vi.fn(() => Promise.resolve()),
@@ -232,7 +236,7 @@ describe("Check again", () => {
 });
 
 describe("Choose CLI", () => {
-  test("it sends the provider, and blocks each Choose CLI while the panel is open", async () => {
+  test("it sends the provider, and blocks each change of each provider while the panel is open", async () => {
     const panel = deferred<void>();
     const onChooseCli = vi.fn(() => panel.promise);
     renderGroup({ statuses: [provider("a"), provider("b")], onChooseCli });
@@ -245,6 +249,10 @@ describe("Choose CLI", () => {
     expect(other.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(other);
     expect(onChooseCli).toHaveBeenCalledTimes(1);
+    // The key toggles also wait (one change of the provider settings at a time).
+    const toggle = within(section("Provider a")).getByLabelText(API_KEY_LABEL);
+    expect(toggle.getAttribute("aria-disabled")).toBe("true");
+    expect(within(section("Provider a")).getByText(CHANGE_RUNS)).toBeTruthy();
     await settle(() => panel.resolve());
     expect(onChooseCli).toHaveBeenCalledTimes(1);
     expect(other.getAttribute("aria-disabled")).toBe("false");
@@ -280,30 +288,52 @@ describe("Choose CLI", () => {
 });
 
 /**
- * A stand-in of the core for the toggle: the answer of the command gives the
- * new settings and statuses, as `set_provider_settings` does.
+ * A stand-in of the controller and the core for the toggles: the answer of a
+ * change gives the stored settings and the statuses, and `changing` is true
+ * while a change runs, as `UiState.providerChange` is.
  */
 function KeyHarness(props: {
+  /** Gives the stored value after the change, or rejects (then `stored` gives it). */
   onSet(provider: string, on: boolean): Promise<void>;
-  start?: boolean;
+  /** The stored value of each provider after a failed change. */
+  storedAfterError?: { [provider: string]: boolean };
+  /** A failed read of the stored settings after each change. */
+  readFails?: boolean;
+  start?: { [provider: string]: boolean };
+  providers?: string[];
 }): JSX.Element {
-  const [on, setOn] = useState(props.start ?? false);
-  const status = provider("a", {
-    credential: "no_credential",
-    usable: on,
-    route: on ? "api_key" : null,
-    apiKeyFallback: on,
-  });
+  const [stored, setStored] = useState(props.start ?? {});
+  const [changing, setChanging] = useState(false);
+  const [readFailed, setReadFailed] = useState(false);
+  const statuses = (props.providers ?? ["a"]).map((id) =>
+    provider(id, {
+      credential: "no_credential",
+      usable: stored[id] === true,
+      route: stored[id] === true ? "api_key" : null,
+      apiKeyFallback: stored[id] === true,
+    }),
+  );
   return (
     <ProvidersGroup
-      statuses={[status]}
-      settings={{ apiKeyFallback: { a: on } }}
+      statuses={statuses}
+      settings={{ apiKeyFallback: stored }}
+      changing={changing}
+      settingsReadFailed={readFailed}
       onCheckAgain={() => Promise.resolve()}
       onChooseCli={() => Promise.resolve()}
       onClearCli={() => Promise.resolve()}
-      onSetApiKeyFallback={async (provider, next) => {
-        await props.onSet(provider, next);
-        setOn(next);
+      onSetApiKeyFallback={async (id, next) => {
+        setChanging(true);
+        try {
+          await props.onSet(id, next);
+          setStored((current) => ({ ...current, [id]: next }));
+        } catch (reason: unknown) {
+          if (props.storedAfterError !== undefined) setStored(props.storedAfterError);
+          throw reason;
+        } finally {
+          if (props.readFails === true) setReadFailed(true);
+          setChanging(false);
+        }
       }}
     />
   );
@@ -325,37 +355,47 @@ describe("Use my API key", () => {
     const onSet = vi.fn(() => Promise.resolve());
     render(<KeyHarness onSet={onSet} />);
     await settle();
-    fireEvent.click(screen.getByLabelText(API_KEY_LABEL));
+    const toggle = screen.getByLabelText<HTMLInputElement>(API_KEY_LABEL);
+    fireEvent.click(toggle);
     await settle();
     // Nothing is sent before the answer to the question.
     expect(onSet).not.toHaveBeenCalled();
     const question = screen.getByRole("group", { name: /^Turn on "Use my API key"/ });
     expect(question.textContent).toContain(API_KEY_COST);
     const confirm = within(question).getByRole("button", { name: "Use my API key" });
-    expect(document.activeElement).toBe(confirm);
-    await settle(() => fireEvent.click(confirm));
+    fireEvent.click(confirm);
+    // The focus goes back to the toggle at once, not to the body.
+    expect(document.activeElement).toBe(toggle);
+    await settle();
     expect(onSet).toHaveBeenCalledWith("a", true);
-    expect(screen.getByLabelText<HTMLInputElement>(API_KEY_LABEL).checked).toBe(true);
+    expect(toggle.checked).toBe(true);
     expect(fact(section("Provider a"), "Route")).toBe(
       "API key (your subscription login is not found)",
     );
     expect(screen.queryByRole("group", { name: /^Turn on/ })).toBeNull();
   });
 
-  test("Cancel and Escape send nothing", async () => {
+  test("the question takes the focus on Cancel: Enter, Space and Escape never turn the key on", async () => {
     const onSet = vi.fn(() => Promise.resolve());
     render(<KeyHarness onSet={onSet} />);
     await settle();
     const toggle = screen.getByLabelText<HTMLInputElement>(API_KEY_LABEL);
     fireEvent.click(toggle);
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancel);
+    expect(document.activeElement).not.toBe(screen.getByRole("button", { name: "Use my API key" }));
+    // A second key press on the focused element: Enter and Space click Cancel.
+    fireEvent.keyDown(cancel, { key: "Enter" });
+    fireEvent.click(cancel);
     expect(screen.queryByRole("group", { name: /^Turn on/ })).toBeNull();
     expect(document.activeElement).toBe(toggle);
     fireEvent.click(toggle);
     await settle();
-    fireEvent.keyDown(screen.getByRole("button", { name: "Use my API key" }), { key: "Escape" });
+    fireEvent.keyDown(screen.getByRole("button", { name: "Cancel" }), { key: " " });
+    fireEvent.keyDown(screen.getByRole("button", { name: "Cancel" }), { key: "Escape" });
     expect(screen.queryByRole("group", { name: /^Turn on/ })).toBeNull();
+    expect(document.activeElement).toBe(toggle);
     expect(onSet).not.toHaveBeenCalled();
     expect(toggle.checked).toBe(false);
   });
@@ -363,7 +403,7 @@ describe("Use my API key", () => {
   test("off sends at once, is busy until the release returns, and says what comes next", async () => {
     const release = deferred<void>();
     const onSet = vi.fn(() => release.promise);
-    render(<KeyHarness onSet={onSet} start />);
+    render(<KeyHarness onSet={onSet} start={{ a: true }} />);
     await settle();
     fireEvent.click(screen.getByLabelText(API_KEY_LABEL));
     expect(onSet).toHaveBeenCalledWith("a", false);
@@ -380,30 +420,100 @@ describe("Use my API key", () => {
     ).toBeTruthy();
   });
 
-  test("off with a release that did not end in time shows the text of the core", async () => {
-    const text =
-      "The setting is off. At least 2 agents did not confirm in time; each one drops its key process when it reads the command.";
-    const onSetApiKeyFallback = vi.fn(() => Promise.reject(new CoreError("unavailable", text)));
-    renderGroup({
-      statuses: [provider("a", { route: "api_key", apiKeyFallback: true })],
-      settings: { apiKeyFallback: { a: true } },
-      onSetApiKeyFallback,
-    });
+  test("while one provider changes, each toggle and each question of the others is blocked", async () => {
+    const release = deferred<void>();
+    const onSet = vi.fn((_id: string, _on: boolean) => release.promise);
+    render(<KeyHarness onSet={onSet} start={{ a: true }} providers={["a", "b"]} />);
     await settle();
-    await settle(() => fireEvent.click(screen.getByLabelText(API_KEY_LABEL)));
-    expect(onSetApiKeyFallback).toHaveBeenCalledWith("a", false);
-    // No "not saved" prefix: the core says that the setting is off.
-    expect(screen.getByRole("alert").textContent).toBe(text);
+    // B's question is open, then A goes off.
+    const toggleB = within(section("Provider b")).getByLabelText<HTMLInputElement>(API_KEY_LABEL);
+    fireEvent.click(toggleB);
+    await settle();
+    fireEvent.click(within(section("Provider a")).getByLabelText(API_KEY_LABEL));
+    expect(onSet).toHaveBeenCalledWith("a", false);
+    const b = section("Provider b");
+    expect(toggleB.getAttribute("aria-disabled")).toBe("true");
+    expect(within(b).getByText(CHANGE_RUNS)).toBeTruthy();
+    const confirm = within(b).getByRole("button", { name: "Use my API key" });
+    expect(confirm.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(confirm);
+    fireEvent.click(toggleB);
+    expect(
+      within(b).getByRole("button", { name: "Choose CLI…" }).getAttribute("aria-disabled"),
+    ).toBe("true");
+    expect(onSet).toHaveBeenCalledTimes(1);
+    await settle(() => release.resolve());
+    expect(toggleB.getAttribute("aria-disabled")).toBe("false");
+    await settle(() => fireEvent.click(within(b).getByRole("button", { name: "Use my API key" })));
+    expect(onSet).toHaveBeenLastCalledWith("b", true);
   });
 
-  test("a refused on shows the error of the core", async () => {
-    renderGroup({
-      onSetApiKeyFallback: () => Promise.reject(new CoreError("io", "disk full")),
+  test("the prop changing blocks each toggle (a change from before this page)", async () => {
+    const { props } = renderGroup({ changing: true });
+    await settle();
+    const toggle = screen.getByLabelText(API_KEY_LABEL);
+    expect(toggle.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(toggle);
+    await settle();
+    expect(screen.queryByRole("group", { name: /^Turn on/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Choose CLI…" }));
+    expect(props.onChooseCli).not.toHaveBeenCalled();
+    expect(screen.getByText(CHANGE_RUNS)).toBeTruthy();
+  });
+
+  test("a failed read of the stored settings blocks each toggle and says why", async () => {
+    const { props } = renderGroup({
+      settingsReadFailed: true,
+      settings: { apiKeyFallback: { a: true } },
     });
+    await settle();
+    const toggle = screen.getByLabelText(API_KEY_LABEL);
+    expect(toggle.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(toggle);
+    await settle();
+    expect(props.onSetApiKeyFallback).not.toHaveBeenCalled();
+    expect(screen.getByText(SETTINGS_UNREAD)).toBeTruthy();
+    // Choose CLI does not write the key settings: it stays usable.
+    expect(screen.getByRole("button", { name: "Choose CLI…" }).getAttribute("aria-disabled")).toBe(
+      "false",
+    );
+  });
+
+  test("an error of off shows the text of the core and the stored value of the read", async () => {
+    const text =
+      "The setting is off. At least 2 agents did not confirm in time; each one drops its key process when it reads the command.";
+    const onSet = vi.fn(() => Promise.reject(new CoreError("unavailable", text)));
+    render(<KeyHarness onSet={onSet} start={{ a: true }} storedAfterError={{ a: false }} />);
+    await settle();
+    await settle(() => fireEvent.click(screen.getByLabelText(API_KEY_LABEL)));
+    expect(onSet).toHaveBeenCalledWith("a", false);
+    expect(screen.getByRole("alert").textContent).toBe(`${text} The stored setting is now off.`);
+    expect(screen.getByLabelText<HTMLInputElement>(API_KEY_LABEL).checked).toBe(false);
+  });
+
+  test("an error of on that wrote the setting says that it is on, never 'not changed'", async () => {
+    const text = "The setting is off. 1 agent did not confirm in time.";
+    const onSet = vi.fn(() => Promise.reject(new CoreError("unavailable", text)));
+    render(<KeyHarness onSet={onSet} storedAfterError={{ a: true }} />);
     await settle();
     fireEvent.click(screen.getByLabelText(API_KEY_LABEL));
     await settle();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use my API key" })));
-    expect(screen.getByRole("alert").textContent).toBe("The setting was not changed: disk full");
+    const alert = screen.getByRole("alert").textContent ?? "";
+    expect(alert).toBe(`${text} The stored setting is now on.`);
+    expect(alert).not.toContain("not changed");
+  });
+
+  test("an error with a failed read after it says that the value is not known", async () => {
+    const onSet = vi.fn(() => Promise.reject(new CoreError("io", "disk full")));
+    render(<KeyHarness onSet={onSet} readFails />);
+    await settle();
+    fireEvent.click(screen.getByLabelText(API_KEY_LABEL));
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use my API key" })));
+    expect(screen.getByRole("alert").textContent).toBe(
+      "disk full. The app could not read the stored setting.",
+    );
+    expect(screen.getByLabelText(API_KEY_LABEL).getAttribute("aria-disabled")).toBe("true");
   });
 });

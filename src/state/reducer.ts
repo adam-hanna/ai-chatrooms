@@ -157,6 +157,12 @@ export type UiState = {
    * shape.
    */
   settingsErrors: Record<SettingsRead, CoreError | null>;
+  /**
+   * A change of the provider settings runs: the API-key opt-in of one
+   * provider, Choose CLI or Use automatic (issue 5.1). The controller runs one
+   * at a time, and the Providers group blocks each such control meanwhile.
+   */
+  providerChange: boolean;
 };
 
 export type Action =
@@ -236,7 +242,9 @@ export type Action =
   /** The result of an M4 settings read or save. It clears the error of that read. */
   | { type: "settingsValue"; value: SettingsValue }
   /** An M4 settings read starts (`error: null`) or failed. */
-  | { type: "settingsError"; read: SettingsRead; error: CoreError | null };
+  | { type: "settingsError"; read: SettingsRead; error: CoreError | null }
+  /** A change of the provider settings starts or ends (issue 5.1). */
+  | { type: "providerChange"; running: boolean };
 
 /** One value of an M4 settings read, with its name. */
 export type SettingsValue = {
@@ -279,6 +287,7 @@ export const initialState: UiState = {
     roomDefaults: null,
     dataInfo: null,
   },
+  providerChange: false,
 };
 
 export function reduce(state: UiState, action: Action): UiState {
@@ -340,6 +349,10 @@ export function reduce(state: UiState, action: Action): UiState {
       };
     case "settingsError":
       return withSettingsError(state, action.read, action.error);
+    case "providerChange":
+      return state.providerChange === action.running
+        ? state
+        : { ...state, providerChange: action.running };
   }
 }
 

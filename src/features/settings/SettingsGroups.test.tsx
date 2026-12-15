@@ -27,6 +27,8 @@ test("the page mounts each group in order", async () => {
       providersGroup={{
         statuses: [],
         settings: PROVIDER_SETTINGS,
+        changing: false,
+        settingsReadFailed: false,
         onCheckAgain: done,
         onChooseCli: done,
         onClearCli: done,

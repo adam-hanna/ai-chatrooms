@@ -258,23 +258,50 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
 
 /**
  * The help of a preset on each provider, from the catalog texts
- * (`texts.presetHelp`, `texts.settingsNote`). A provider with no text shows
- * nothing.
+ * (`texts.presetHelp`, `texts.settingsNote`). The same line of several
+ * providers shows one time. A line gets the provider names before it only
+ * when it does not start with the one name (review of PR #354, P3-3). A
+ * provider with no text shows nothing.
  */
 function PresetHelp(props: { providers: ProviderStatus[]; preset: PermissionPreset }): JSX.Element {
+  const lines: { text: string; names: string[] }[] = [];
+  for (const status of props.providers) {
+    const help = status.texts.presetHelp[props.preset];
+    if (help === undefined || help.trim().length === 0) continue;
+    const line = lines.find((item) => item.text === help);
+    if (line === undefined) lines.push({ text: help, names: [status.displayName] });
+    else line.names.push(status.displayName);
+  }
+  const withHelp = lines.reduce((count, line) => count + line.names.length, 0);
+  const notes = props.providers.filter(
+    (status) => status.texts.settingsNote !== null && status.texts.settingsNote.trim().length > 0,
+  );
   return (
     <>
-      {props.providers.map((status) => {
-        const help = status.texts.presetHelp[props.preset];
-        const note = status.texts.settingsNote;
-        if ((help === undefined || help.length === 0) && note === null) return null;
+      {lines.map((line) => {
+        const plain =
+          (line.names.length > 1 && line.names.length === withHelp) ||
+          (line.names.length === 1 && line.text.startsWith(line.names[0] ?? "\u0000"));
         return (
-          <p key={status.id}>
-            <bdi>{status.displayName}</bdi>: {help}
-            {note !== null && ` ${note}`}
+          <p key={line.text}>
+            {!plain && (
+              <>
+                {line.names.map((name, index) => (
+                  <span key={name}>
+                    {index > 0 && ", "}
+                    <bdi>{name}</bdi>
+                  </span>
+                ))}
+                {": "}
+              </>
+            )}
+            {line.text}
           </p>
         );
       })}
+      {notes.map((status) => (
+        <p key={`${status.id}-note`}>{status.texts.settingsNote}</p>
+      ))}
     </>
   );
 }
