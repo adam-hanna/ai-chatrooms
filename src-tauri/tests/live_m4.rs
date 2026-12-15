@@ -811,6 +811,116 @@ fn raw_json(dir: &Path, provider: &str, stdin: bool) -> Vec<Value> {
         .collect()
 }
 
+/// The shape of the Codex start of `sec2`, from the raw recordings in
+/// `dir` (#368): for each `config/read`, its `includeLayers` and each layer
+/// of the reply (the type, on or off, where its `.codex` folder is, and the
+/// count of its servers; the server names only for a layer in the
+/// throwaway repository `repo`); for each `thread/start`, the
+/// `approvalsReviewer` of the request and of the reply, and whether the
+/// request turns off [`SEC2_SERVER`]. It never copies a value of the user:
+/// no server name or path of the user, only counts and kinds.
+fn codex_start_shape(dir: &Path, repo: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for recording in recordings(dir)
+        .into_iter()
+        .filter(|recording| recording.provider == CODEX)
+    {
+        let requests: BTreeMap<u64, Value> = recording
+            .stdin
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|message| Some((message.get("id")?.as_u64()?, message)))
+            .collect();
+        for line in &recording.lines {
+            let Ok(reply) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(request) = reply
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|id| requests.get(&id))
+            else {
+                continue;
+            };
+            if reply.get("method").is_some() {
+                continue;
+            }
+            match request["method"].as_str() {
+                Some("config/read") => {
+                    let layers: Vec<String> = reply["result"]["layers"]
+                        .as_array()
+                        .map(|layers| {
+                            layers
+                                .iter()
+                                .map(|layer| {
+                                    let servers = layer["config"]["mcp_servers"]
+                                        .as_object()
+                                        .map(|map| map.keys().cloned().collect::<Vec<_>>())
+                                        .unwrap_or_default();
+                                    let folder = layer["name"]["dotCodexFolder"].as_str();
+                                    let inside = folder.is_some_and(|folder| {
+                                        Path::new(folder).starts_with(repo)
+                                            || std::fs::canonicalize(folder)
+                                                .is_ok_and(|real| real.starts_with(repo))
+                                    });
+                                    format!(
+                                        "{} {}{}, {} servers{}",
+                                        layer["name"]["type"].as_str().unwrap_or("?"),
+                                        if layer["disabledReason"].is_null() {
+                                            "on".to_owned()
+                                        } else {
+                                            format!(
+                                                "off ({})",
+                                                cut(&layer["disabledReason"].to_string(), 80)
+                                            )
+                                        },
+                                        match folder {
+                                            None => String::new(),
+                                            Some(_) if inside => {
+                                                ", .codex in the throwaway repository".to_owned()
+                                            }
+                                            Some(_) => ", .codex in another folder".to_owned(),
+                                        },
+                                        servers.len(),
+                                        if inside {
+                                            format!(" {servers:?}")
+                                        } else {
+                                            String::new()
+                                        },
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    out.push(format!(
+                        "config/read: includeLayers {}; layers {}",
+                        request["params"]["includeLayers"],
+                        if reply["result"]["layers"].is_array() {
+                            format!("{layers:?}")
+                        } else {
+                            "absent".to_owned()
+                        }
+                    ));
+                }
+                Some(method @ ("thread/start" | "thread/resume")) => {
+                    let off = request["params"]["config"]["mcp_servers"][SEC2_SERVER]["enabled"]
+                        == Value::Bool(false);
+                    out.push(format!(
+                        "{method}: approvalsReviewer of the request {}, of the reply {}; the \
+                         request turns off {SEC2_SERVER}: {}; a reply error: {}",
+                        request["params"]["approvalsReviewer"],
+                        reply["result"]["approvalsReviewer"],
+                        yes_no(off),
+                        yes_no(reply.get("error").is_some()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// The count of each Claude stdout kind of `kinds` in `dir`.
 fn claude_kind_counts(dir: &Path, kinds: &[&str]) -> BTreeMap<String, usize> {
     let mut out: BTreeMap<String, usize> = kinds.iter().map(|k| ((*k).to_owned(), 0)).collect();
@@ -2481,6 +2591,11 @@ impl Run<'_> {
                 .iter()
                 .any(|line| line.to_string().contains(SEC2_SERVER))
         };
+        if !self.is_dry() {
+            for line in codex_start_shape(&self.record_dir, &self.repo) {
+                result("sec2 start shape", &line);
+            }
+        }
         result(
             "sec2 server",
             &format!(
