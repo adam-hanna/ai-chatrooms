@@ -4,7 +4,6 @@
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { shortenHome } from "../../core/coreText";
-import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 
 /** A short status for the option of a select. */
 export function providerShortStatus(status: ProviderStatus): string {
@@ -25,9 +24,8 @@ export function providerShortStatus(status: ProviderStatus): string {
       return "login needed";
     case "api_key":
       return "no subscription login";
-    // M4: a stub text until issue 4.3 (docs/design-m4.md, section 6.3).
     case "other_credential":
-      return "no subscription login";
+      return "credential not supported";
     case "unknown":
       return "login state unknown";
     case "subscription":
@@ -73,13 +71,14 @@ export function providerReasons(status: ProviderStatus): string[] | null {
         break;
       case "api_key":
         reasons.push(
-          `The CLI has only an API key. This version needs the subscription login.${loginHint}`,
+          `The CLI has no subscription login, only an API key.${loginHint} Or turn on "Use my API key" in Settings, Providers.`,
         );
         break;
-      // M4: a stub text until issue 4.3 (docs/design-m4.md, section 6.3).
+      // docs/design-m4.md, section 6.3: an API key helper, a token or a cloud
+      // provider. The app does not use it, also with "Use my API key" on.
       case "other_credential":
         reasons.push(
-          `The CLI uses a credential that the app does not use. Log in with your subscription.${loginHint}`,
+          `The CLI uses a credential that the app does not use (an API key helper, a token or a cloud provider). Log in with your subscription.${loginHint}`,
         );
         break;
       case "unknown":
@@ -95,31 +94,38 @@ export function providerReasons(status: ProviderStatus): string[] | null {
   return reasons;
 }
 
-// The texts of the permission presets (PRD 6.4; docs/design-m3.md, sections
-// 5.2, 5.3, 7.1 and decisions 4, 10 and 11).
-//
-// `ProviderStatus` has no field that says what a preset does on a provider,
-// and the UI never compares a provider ID with a literal. So each text names
-// the CLI that it is about, and the form shows the texts of each CLI. A
-// follow-up can give these texts from the driver of each provider.
+// The texts of the permission presets (PRD 6.4; docs/design-m3.md, decisions
+// 4, 10 and 11; docs/design-m4.md, section 5.5). They come from the catalog
+// of the core in `ProviderStatus.texts`: the UI has no text of its own that
+// names a CLI.
 
-/** What each preset asks for, one line for each CLI. */
-export const PRESET_HELP: Record<PermissionPreset, readonly string[]> = {
-  ask: [
-    "Claude Code asks before each edit and each command.",
-    "Codex asks before each edit. A command that only reads runs with no request. A command that writes is blocked by the sandbox, with no request, unless the agent asks to run it with no sandbox.",
-  ],
-  edit_worktree: [
-    "Edits in the working folder run with no request. Each git commit asks.",
-    "Claude Code asks before other commands. Codex runs other commands in its sandbox, which can write only in the working folder.",
-  ],
-  full_auto: [FULL_AUTO_WARNING],
-};
+/**
+ * The distinct non-empty texts of `pick` for each provider, in the order of
+ * `providers`. Two providers with the same text show it one time.
+ */
+function distinctTexts(
+  providers: readonly ProviderStatus[],
+  pick: (status: ProviderStatus) => string | null | undefined,
+): string[] {
+  const texts: string[] = [];
+  for (const status of providers) {
+    const text = pick(status)?.trim() ?? "";
+    if (text.length > 0 && !texts.includes(text)) {
+      texts.push(text);
+    }
+  }
+  return texts;
+}
 
-/** Decision 10: the allow rules of the Claude settings files apply. */
-export const CLAUDE_SETTINGS_HELP =
-  "Allow rules in your Claude settings, and in .claude/settings.json of the repository, also apply.";
+/** What `preset` asks for on each provider of `providers` (`texts.presetHelp`). */
+export function presetHelpLines(
+  providers: readonly ProviderStatus[],
+  preset: PermissionPreset,
+): string[] {
+  return distinctTexts(providers, (status) => status.texts.presetHelp[preset]);
+}
 
-/** Decision 11: the trust of a Codex folder for an adopted session. */
-export const CODEX_TRUST_HELP =
-  "For a Codex session, the app marks the folder of the session as trusted in the thread of the agent. The project settings of that folder (.codex/config.toml, hooks, rules) then load, also when you did not trust the folder.";
+/** The notes about the settings files of the CLIs (`texts.settingsNote`). */
+export function settingsNotes(providers: readonly ProviderStatus[]): string[] {
+  return distinctTexts(providers, (status) => status.texts.settingsNote);
+}

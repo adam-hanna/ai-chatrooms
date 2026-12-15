@@ -72,6 +72,7 @@ export function App(props: { api?: CoreApi }): JSX.Element {
               approvals={state.approvals}
               rooms={state.rooms}
               members={findMember}
+              providers={state.providers}
               onAnswer={actions.answerApproval}
             />
             <button

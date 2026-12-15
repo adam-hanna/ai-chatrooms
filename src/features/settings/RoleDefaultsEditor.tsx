@@ -68,7 +68,7 @@ export function withModel(
 }
 
 export const ROLE_DEFAULTS_HINT =
-  "When you choose a role preset in the agent form, the form takes the provider, model and effort of that role. A model that the provider no longer offers gives the default model of the provider. An effort that the model does not have gives the default effort of the model.";
+  "When you choose a role preset in the agent form, the form sets the provider, model and effort of that role, but only each field that you did not change in the form, and one line says what it set. A model that the provider no longer offers gives the default model of the provider. An effort that the model does not have gives the default effort of the model.";
 
 export function RoleDefaultsEditor(props: {
   roles: Roles;

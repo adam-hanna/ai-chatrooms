@@ -13,6 +13,7 @@ import {
 import type { ApprovalAnswer } from "../../bindings/ApprovalAnswer";
 import type { ApprovalView } from "../../bindings/ApprovalView";
 import type { MemberView } from "../../bindings/MemberView";
+import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorKey, errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
@@ -27,7 +28,29 @@ export type ApprovalsTrayProps = {
   members: (memberId: string) => MemberView | null;
   /** Rejects with a `CoreError`. */
   onAnswer: (approvalId: string, answer: ApprovalAnswer) => Promise<void>;
+  /**
+   * M4 (docs/design-m4.md, section 5.5): the statuses of the providers. A
+   * command request with no note of the driver shows `texts.approvalNote` of
+   * the provider of its agent. Optional: with no value, no such note.
+   */
+  providers?: ProviderStatus[] | undefined;
 };
+
+/**
+ * The note of a request: the note of the driver, else for a command the
+ * note of the catalog of the provider of the agent (`texts.approvalNote`).
+ */
+export function noteOf(
+  approval: ApprovalView,
+  command: boolean,
+  provider: ProviderStatus | undefined,
+): string | null {
+  if (approval.note !== null) {
+    return approval.note;
+  }
+  const fallback = provider?.texts.approvalNote?.trim() ?? "";
+  return command && fallback.length > 0 ? fallback : null;
+}
 
 /**
  * The local state of one request in the tray. `reason`: the reason field is
@@ -336,6 +359,7 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
                     <ApprovalItem
                       approval={approval}
                       names={namesOf(props, approval)}
+                      provider={providerOf(props, approval)}
                       row={rows[approval.id] ?? IDLE}
                       keysWait={() => keyGuard.current === approval.id}
                       onKeyRelease={() => {
@@ -383,8 +407,16 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   );
 }
 
+/** The provider status of the agent of a request, when the state knows both. */
+function providerOf(props: ApprovalsTrayProps, approval: ApprovalView): ProviderStatus | undefined {
+  const provider = props.members(approval.memberId)?.provider ?? null;
+  return provider === null ? undefined : props.providers?.find((item) => item.id === provider);
+}
+
 type ItemProps = {
   approval: ApprovalView;
+  /** The provider of the agent, for the note of the catalog. */
+  provider: ProviderStatus | undefined;
   names: { agent: string; room: string; agentKnown: boolean };
   row: RowState;
   /** `true`: the focus came by itself, and the keys wait for a key release. */
@@ -408,6 +440,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   const { agent, room, agentKnown } = props.names;
   const tool = visibleText(approval.tool);
   const view = inputView(approval.input);
+  const note = noteOf(approval, view.kind === "command", props.provider);
 
   // The reason field opens: it takes the focus.
   useEffect(() => {
@@ -470,11 +503,21 @@ function ApprovalItem(props: ItemProps): JSX.Element {
       <InputBlock view={view} raw={approval.input} />
       <dl className="approval-facts">
         <dt>Working directory</dt>
-        <dd>{approval.cwd === null ? "not known" : visibleText(shortenHome(approval.cwd))}</dd>
+        <dd>
+          {approval.cwd === null ? (
+            "not known"
+          ) : (
+            // A path can hide its real end with right-to-left letters: it shows
+            // isolated and left to right (#293).
+            <bdi className="approval-path" dir="ltr">
+              {visibleText(shortenHome(approval.cwd))}
+            </bdi>
+          )}
+        </dd>
       </dl>
-      {approval.note !== null && (
+      {note !== null && (
         <p className="approval-note">
-          <strong>Warning:</strong> {visibleText(approval.note)}
+          <strong>Warning:</strong> {visibleText(note)}
         </p>
       )}
       {row.error !== null && (
@@ -535,7 +578,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
       )}
       <p className="hint" id={`${id}-always`}>
         {agentKnown
-          ? `Always allow lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason of a Codex command. Each other change asks again.`
+          ? `Always allow lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.`
           : "Always allow is off: the app does not know the name of this agent."}
       </p>
       {row.phase === "sending" && (
@@ -629,7 +672,9 @@ function InputBlock(props: { view: InputView; raw: string }): JSX.Element {
             // biome-ignore lint/suspicious/noArrayIndexKey: two changes can have the same path.
             <div key={index} className="approval-file">
               <p className="approval-label">
-                <span className="approval-path">{visibleText(file.path)}</span>
+                <bdi className="approval-path" dir="ltr">
+                  {visibleText(file.path)}
+                </bdi>
                 {file.change !== null && <span className="badge">{visibleText(file.change)}</span>}
               </p>
               {file.parts.map((part) => (

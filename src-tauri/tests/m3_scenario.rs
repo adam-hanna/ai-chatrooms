@@ -452,10 +452,19 @@ impl Harness {
 
     /// A crash of the app: no shutdown step runs. Then a new core on the
     /// same data directory.
+    ///
+    /// The old store closes before the new core starts, as in the crash
+    /// tests of `tests/supervisor.rs` (issue #352). A real crash ends each
+    /// connection with the process. A connection of the old core that is
+    /// still open can keep the write lock until its background close, and
+    /// the startup of the new core then waits out the busy timeout.
     async fn crash(&self, core: Core) -> Core {
         tokio::time::timeout(WAIT, core.abort())
             .await
             .expect("the abort waits for each task of the core");
+        tokio::time::timeout(WAIT, core.store().close())
+            .await
+            .expect("the old store closes");
         drop(core);
         for (id, fake) in &self.fakes {
             assert_eq!(fake.control.live_tasks(), 0, "{id}");

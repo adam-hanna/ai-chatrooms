@@ -50,16 +50,23 @@
 //!   limit (decision 8; the owner may change it). With `release_owed` it
 //!   goes back to `pending` at once and the driver goes (row 15a).
 //! - **A late held turn** (rows 16 and 21; the owner may change this rule):
-//!   a held turn that starts after the interrupt of row 21 runs with no stop
-//!   flag. It counts and its input is `done` only when it ends `Completed`.
-//!   An interrupted or failed end is the late effect of that interrupt: the
+//!   a held turn that starts after the interrupt of row 21. The interrupt of
+//!   row 21 sets no stop flag (issue #352): `held_interrupted` records it.
+//!   It counts and its input is `done` only when it ends `Completed`. An
+//!   interrupted or failed end is the late effect of that interrupt: the
 //!   input goes back to `pending` with no attempt, and the turn does not
-//!   count ([`SteerTurnEnd::returned`]).
-//! - **One transcript row for each urgent message** (section 7.7): the
-//!   `steered` row of a steered input comes at the end of the turn that
-//!   lists it. A held input has no `steered` row: its text is the input of
-//!   its own turn. An input that goes back to `pending` shows as the input
-//!   of a later turn.
+//!   count ([`SteerTurnEnd::returned`]). A rate limit of that turn also
+//!   gives the M2 hold.
+//! - **Stop turn of the human wins.** The stop flag holds only a Stop turn
+//!   of the human. Row 16 keeps it, also after row 21, and interrupts the
+//!   held turn that started; the Stop turn rules then decide its end.
+//! - **One transcript row for each delivery attempt that the model got**
+//!   (section 7.7): the `steered` row of a steered input comes at the end
+//!   of the turn that lists it, when the input ends `done` or with a counted
+//!   attempt. A held input has no `steered` row: its text is the input of
+//!   its own turn. An input that goes back to `pending` with no attempt
+//!   (also from a rate-limited turn) has no row; it shows as the input of a
+//!   later turn.
 //!
 //! The machine rules of `mod.rs` stay: no I/O, no clock (the time limit of a
 //! held steer is a `WakeAt` with `MachineSetup::start_limit`), no body and
@@ -106,7 +113,9 @@ pub struct SteerPart {
     /// a new one replaces the timer of a hold.
     steer_held: bool,
     /// Row 21: the first time limit of the held steer passed, and the
-    /// machine sent `Interrupt`. The next `Timer` is row 22.
+    /// machine sent `Interrupt`. The next `Timer` is row 22. The interrupt
+    /// of the machine is here, not in the stop flag of `control.rs`: that
+    /// flag holds only a Stop turn of the human (issue #352).
     held_interrupted: bool,
     /// The turn of a held steer that started after the interrupt of row 21
     /// (a late held turn). Its end decides [`SteerTurnEnd::returned`].
@@ -198,7 +207,8 @@ pub struct SteerTurnEnd {
     /// Rows 16 and 21: a late held turn ended interrupted or failed, and
     /// the human did not ask Stop turn. The glue returns the input of the
     /// turn and `finish` to `pending` with no attempt, with the turn ID (so
-    /// the turn does not count), and the turn is no progress.
+    /// the turn does not count), and the turn is no progress. A failed turn
+    /// with a rate limit also gives the M2 hold: the hook sets it.
     pub returned: bool,
 }
 
@@ -514,10 +524,11 @@ fn end_hold(machine: &mut Machine) {
 }
 
 /// Rows 14, 15 and 15a: called at the `TurnCompleted` of a turn that the
-/// machine started (`turn`, with its `stop` and its `inputs`), before the M1
-/// effects of the turn.
+/// machine started (`open`, the turn that the glue took, with its ID `turn`,
+/// its `stop` and its `inputs`), before the M1 effects of the turn.
 pub(super) fn on_turn_completed(
     machine: &mut Machine,
+    open: &Turn,
     turn: &TurnId,
     stop: StopReason,
     inputs: &[InputId],
@@ -532,11 +543,18 @@ pub(super) fn on_turn_completed(
     for id in &finish {
         machine.steer.remove(id);
     }
-    // Rows 16 and 21: the end of a late held turn. A Stop turn of the human
-    // during the turn sets the stop flag again: then the Stop turn rules
-    // apply.
+    // Rows 16 and 21: the end of a late held turn. The stop flag holds only
+    // a Stop turn of the human (the interrupt of row 21 sets no flag): with
+    // it, the Stop turn rules apply (issue #352).
+    let stopped = machine.stop_asked();
     let late = machine.steer.late.take_if(|late| late == turn).is_some();
-    let returned = late && stop != StopReason::Completed && !machine.stop_asked();
+    let returned = late && stop != StopReason::Completed && !stopped;
+    // The M2 rate-limit rule (`docs/design-m2.md`, section 6.2): a failed
+    // turn with a rate limit returns its inputs with no attempt, and the
+    // member is `held` after it.
+    let rate_limit = open
+        .rate_limited
+        .filter(|_| stop == StopReason::Failed && !stopped);
     if returned {
         Machine::log(
             out,
@@ -546,8 +564,29 @@ pub(super) fn on_turn_completed(
                 stop.as_str()
             ),
         );
+        if let Some(resets_at) = rate_limit {
+            // Issue #352: the late turn keeps the M2 rule. The glue gives
+            // the `FinishInputs` with no attempt, and `after_turn` gives
+            // the hold.
+            machine.note_rate_limit();
+            machine.rate_hold_due = Some(resets_at);
+        }
+    } else if rate_limit.is_some() && inputs.contains(&open.input) {
+        // Section 7.7 (issue #352): the steered inputs go back to `pending`
+        // with no attempt, so they have no `steered` row. The model gets
+        // them in a later turn, as its input.
+        Machine::log(
+            out,
+            format!(
+                "the rate-limited turn {} returns {} steered inputs with no row",
+                SafeId(turn.as_str()),
+                finish.len()
+            ),
+        );
     } else {
-        // Section 7.7: the `steered` row of each input that ran in the turn.
+        // Section 7.7: the `steered` row of each input that ran in the turn,
+        // one for each attempt that the model got (`done`, or a failed turn
+        // that counts an attempt).
         for id in &finish {
             out.push(Effect::SteerTranscript {
                 turn: turn.clone(),
@@ -623,10 +662,10 @@ pub(super) fn on_turn_started(machine: &mut Machine, turn: &TurnId, out: &mut Ve
     let (input, seqs) = machine.steer.steered.remove(0);
     machine.steer.steer_held = false;
     if std::mem::take(&mut machine.steer.held_interrupted) {
-        // Rows 16 and 21 (the owner may change this rule): the machine, not
-        // the human, sent the interrupt, before this turn started. The turn
-        // runs with no stop flag; its end decides `returned`.
-        machine.end_stop();
+        // Rows 16 and 21 (the owner may change this rule): the machine sent
+        // its interrupt before this turn started. The interrupt of row 21
+        // sets no stop flag, so a stop flag here is a Stop turn of the human
+        // (row 18), and it stays. The end of the turn decides `returned`.
         machine.steer.late = Some(turn.clone());
     }
     Machine::log(
@@ -650,6 +689,14 @@ pub(super) fn on_turn_started(machine: &mut Machine, turn: &TurnId, out: &mut Ve
         turn: turn.clone(),
         input: Some(input),
     });
+    if machine.stop_asked() {
+        // Row 18 (issue #352): the human asked Stop turn during the hold,
+        // and the CLI started the held turn. The Stop turn of the human
+        // wins: interrupt the turn that runs now. The earlier interrupt
+        // came before this turn, and a repeat is harmless (design-m3 5.1).
+        Machine::log(out, "the held turn started after Stop turn; interrupt it");
+        out.push(Effect::Interrupt);
+    }
     true
 }
 
@@ -661,11 +708,14 @@ pub(super) fn on_timer(machine: &mut Machine, out: &mut Vec<Effect>) -> bool {
     }
     if !machine.steer.held_interrupted {
         // Row 21: `Interrupt` with `cancel_queued` (the drivers send it with
-        // each interrupt), as Stop turn. Then row 17 or row 16.
+        // each interrupt). Then row 17 or row 16. Issue #352: the machine
+        // sets no stop flag. `held_interrupted` records this interrupt, and
+        // the stop flag holds only a Stop turn of the human, so that row 16
+        // can keep it.
         machine.steer.held_interrupted = true;
         if machine.capabilities.interrupt {
             Machine::log(out, "the held steer did not start in its limit; interrupt");
-            machine.on_stop_turn(out);
+            out.push(Effect::Interrupt);
         } else {
             Machine::log(
                 out,
@@ -1269,7 +1319,8 @@ mod tests {
     }
 
     /// Rows 21, then 16 (the owner may change this rule): the held turn
-    /// starts after the interrupt of the machine. It runs with no stop flag.
+    /// starts after the interrupt of the machine. It runs with no stop flag:
+    /// the interrupt of the machine sets none (issue #352).
     fn late_turn() -> Machine {
         let mut m = held();
         assert_eq!(
@@ -1282,7 +1333,8 @@ mod tests {
                 },
             ]
         );
-        assert!(m.stop_asked());
+        assert!(!m.stop_asked());
+        assert!(m.steer.held_interrupted);
         assert_eq!(
             run(&mut m, started("t2")),
             vec![Effect::BeginTurn {
@@ -1364,6 +1416,202 @@ mod tests {
             effects.contains(&Effect::FinishInputs {
                 inputs: vec![id(2)],
                 turn: Some(turn("t2")),
+                outcome: InputOutcome::Done,
+            }),
+            "{effects:?}"
+        );
+    }
+
+    /// Issue #352, item 1: a Stop turn of the human during the hold, before
+    /// or after the interrupt of row 21, is not lost at row 16. The machine
+    /// interrupts the held turn that started, and the Stop turn rules end
+    /// it: `done` with the turn ID, also when it fails.
+    #[test]
+    fn a_stop_of_the_human_during_the_hold_wins_at_row_16() {
+        for stop_first in [false, true] {
+            for end in [StopReason::Interrupted, StopReason::Failed] {
+                let mut m = held();
+                if stop_first {
+                    // Row 18, then row 21.
+                    assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+                    run(&mut m, Input::Timer);
+                } else {
+                    // Row 21, then row 18.
+                    run(&mut m, Input::Timer);
+                    assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+                }
+                assert!(m.stop_asked());
+                // Row 16: the stop stays, and the started turn is stopped.
+                assert_eq!(
+                    run(&mut m, started("t2")),
+                    vec![
+                        Effect::BeginTurn {
+                            turn: turn("t2"),
+                            input: Some(id(2)),
+                        },
+                        Effect::Interrupt,
+                    ],
+                    "{stop_first} {end:?}"
+                );
+                assert!(m.stop_asked());
+                let effects = run(&mut m, completed("t2", end, vec![id(2)]));
+                let finishes: Vec<&Effect> = effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::FinishInputs { .. }))
+                    .collect();
+                assert_eq!(
+                    finishes,
+                    vec![&Effect::FinishInputs {
+                        inputs: vec![id(2)],
+                        turn: Some(turn("t2")),
+                        outcome: InputOutcome::Done,
+                    }],
+                    "{stop_first} {end:?}"
+                );
+                assert!(!m.stop_asked());
+                assert_eq!(m.state(), MemberState::Idle);
+            }
+        }
+    }
+
+    /// Row 16 with no Stop turn of the human gives no second interrupt.
+    #[test]
+    fn row_16_without_a_stop_does_not_interrupt() {
+        let mut m = held();
+        assert_eq!(
+            run(&mut m, started("t2")),
+            vec![Effect::BeginTurn {
+                turn: turn("t2"),
+                input: Some(id(2)),
+            }]
+        );
+    }
+
+    fn rate_limited() -> Input {
+        Input::Driver(DriverEvent::Error {
+            message: "limit".to_owned(),
+            kind: crate::drivers::ErrorKind::RateLimited {
+                resets_at: Some(9_000),
+            },
+            recoverable: false,
+        })
+    }
+
+    /// Issue #352, item 2: the M2 rate-limit rule holds for a late held
+    /// turn. Its input goes back with no attempt (with the turn ID, so the
+    /// turn does not count), and the member is `held` with no claim.
+    #[test]
+    fn a_rate_limited_late_turn_sets_the_rate_hold() {
+        let mut m = late_turn();
+        run(&mut m, rate_limited());
+        let effects = run(&mut m, completed("t2", StopReason::Failed, vec![id(2)]));
+        let finishes: Vec<&Effect> = effects
+            .iter()
+            .filter(|e| matches!(e, Effect::FinishInputs { .. }))
+            .collect();
+        assert_eq!(
+            finishes,
+            vec![&Effect::FinishInputs {
+                inputs: vec![id(2)],
+                turn: Some(turn("t2")),
+                outcome: InputOutcome::Retry {
+                    count_attempt: false
+                },
+            }]
+        );
+        assert!(!has_claim(&effects), "{effects:?}");
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::WakeAt { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Held);
+
+        // An interrupted late turn with a rate limit: no M2 hold (the rule
+        // is for a failed turn), as for each turn.
+        let mut m = late_turn();
+        run(&mut m, rate_limited());
+        let effects = run(
+            &mut m,
+            completed("t2", StopReason::Interrupted, vec![id(2)]),
+        );
+        assert!(has_claim(&effects), "{effects:?}");
+    }
+
+    fn rows(effects: &[Effect]) -> Vec<InputId> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::SteerTranscript { input, .. } => Some(input.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Issue #352, item 3 (section 7.7): a steered input that a failed turn
+    /// lists has its `steered` row only when the model got it in a counted
+    /// attempt. A counted retry keeps the row (the next attempt shows the
+    /// text again, as its input). A rate-limited turn returns it with no
+    /// attempt: no row. A failed turn after Stop turn is `done`: the row.
+    #[test]
+    fn a_failed_turn_gives_the_steered_row_for_each_attempt_that_the_model_got() {
+        // A counted retry: one row, and the same retry for both inputs.
+        let mut m = steered();
+        let effects = run(
+            &mut m,
+            completed("t1", StopReason::Failed, vec![id(1), id(2)]),
+        );
+        assert_eq!(rows(&effects), vec![id(2)]);
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![id(1), id(2)],
+                turn: Some(turn("t1")),
+                outcome: InputOutcome::Retry {
+                    count_attempt: true
+                },
+            }),
+            "{effects:?}"
+        );
+
+        // A rate limit: no attempt, no row, and the hold.
+        let mut m = steered();
+        run(&mut m, rate_limited());
+        let effects = run(
+            &mut m,
+            completed("t1", StopReason::Failed, vec![id(1), id(2)]),
+        );
+        assert_eq!(rows(&effects), Vec::<InputId>::new());
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![id(1), id(2)],
+                turn: Some(turn("t1")),
+                outcome: InputOutcome::Retry {
+                    count_attempt: false
+                },
+            }),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Held);
+
+        // A rate limit after Stop turn: `done`, with the row.
+        let mut m = steered();
+        run(&mut m, rate_limited());
+        run(&mut m, Input::StopTurn);
+        let effects = run(
+            &mut m,
+            completed("t1", StopReason::Failed, vec![id(1), id(2)]),
+        );
+        assert_eq!(rows(&effects), vec![id(2)]);
+
+        // A rate-limited turn that does not list its own input (a fault of
+        // the driver, issue #201): the steered input is `done`, with the row.
+        let mut m = steered();
+        run(&mut m, rate_limited());
+        let effects = run(&mut m, completed("t1", StopReason::Failed, vec![id(2)]));
+        assert_eq!(rows(&effects), vec![id(2)]);
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![id(2)],
+                turn: None,
                 outcome: InputOutcome::Done,
             }),
             "{effects:?}"
@@ -1672,7 +1920,9 @@ mod tests {
                 },
             ]
         );
-        assert!(m.stop_asked());
+        // The interrupt of the machine is no Stop turn of the human.
+        assert!(!m.stop_asked());
+        assert!(m.steer.held_interrupted);
         // Row 22.
         let effects = run(&mut m, Input::Timer);
         assert_eq!(effects.first(), Some(&back(vec![id(2)])), "{effects:?}");

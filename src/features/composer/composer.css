@@ -94,6 +94,17 @@
   width: auto;
 }
 
+/* M4: the Urgent toggle and its help (docs/design-m4.md, section 7.1). */
+.composer-urgent {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.composer-urgent-help {
+  margin: 0;
+}
+
 .composer-keys {
   flex: 1 1 auto;
   margin: 0;

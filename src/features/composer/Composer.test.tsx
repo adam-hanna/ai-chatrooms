@@ -29,6 +29,7 @@ const MEMBERS = [HUMAN, IMPL, REVIEWER];
 type Props = {
   members?: MemberView[];
   disabled?: boolean;
+  roomRunning?: boolean;
   onSend?: (draft: MessageDraft) => Promise<void>;
 };
 
@@ -38,6 +39,7 @@ function renderComposer(props: Props = {}) {
     <Composer
       members={props.members ?? MEMBERS}
       disabled={props.disabled ?? false}
+      roomRunning={props.roomRunning ?? props.disabled !== true}
       onSend={onSend}
     />,
   );
