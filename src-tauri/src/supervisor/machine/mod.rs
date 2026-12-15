@@ -9020,6 +9020,10 @@ mod tests {
             /// `Machine.route` before the input of this step, for the check
             /// of `RouteChanged`.
             route_before: Option<Route>,
+            /// The route of the last `RouteChanged` of the member, over each
+            /// crash (review of PR #341, P2-1): a restart of the app never
+            /// gives the same event again.
+            event_route: Option<Route>,
             /// #307: the turn that the CLI started by itself, whose
             /// `TurnStarted` the machine got and whose `TurnCompleted` it did
             /// not get. No turn and no step may start while it runs.
@@ -9178,6 +9182,7 @@ mod tests {
                     driver_route: None,
                     key_released: false,
                     route_before: None,
+                    event_route: None,
                     own_seen: None,
                     fresh_guard: false,
                     crashes: 0,
@@ -9313,6 +9318,18 @@ mod tests {
                 if self.stopped {
                     return;
                 }
+                // M4 (review of PR #341, P2-1): the stored status holds the
+                // route of the last `SessionReady`, so that the new actor
+                // (`MachineSetup.last_route`) knows it. A stored `None` with
+                // `Subscription` in the machine gives no event either.
+                assert!(
+                    self.status_route == self.m.route
+                        || (self.status_route.is_none()
+                            && self.m.route == Some(Route::Subscription)),
+                    "the stored route {:?} differs from the route of the machine at a crash: {:?}",
+                    self.status_route,
+                    self.m
+                );
                 if self.pending == Some(Pending::EndHandoff) && commit {
                     self.store_row = None;
                     self.ended_note = self.pending_note.take();
@@ -10255,6 +10272,14 @@ mod tests {
                     // clears the note that waits for the next start
                     // (`drop_handoff_note`, the rule of `start_facts`).
                     Effect::DropHandoffNote => {
+                        // Review of PR #341, P3-1: the actor writes the new
+                        // note inside `EndSessionWithNote`, so a drop while
+                        // that write is pending would clear the new note.
+                        assert!(
+                            self.pending != Some(Pending::EndHandoff),
+                            "DropHandoffNote during the write of a handoff note: {:?}",
+                            self.m
+                        );
                         assert!(
                             self.m.start_kind == FirstTurnKind::StartFresh
                                 || self.m.resume_kind == Some(FirstTurnKind::StartFresh),
@@ -10345,6 +10370,13 @@ mod tests {
                         // `Subscription`.
                         RoomEventKind::RouteChanged { route, .. } => {
                             assert_ne!(self.route_before, Some(*route), "{effect:?}");
+                            assert_ne!(
+                                self.event_route,
+                                Some(*route),
+                                "a RouteChanged repeats the last one: {:?}",
+                                self.m
+                            );
+                            self.event_route = Some(*route);
                             assert!(
                                 self.route_before.is_some() || *route != Route::Subscription,
                                 "{effect:?} for a new member on the subscription"

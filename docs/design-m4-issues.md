@@ -210,6 +210,11 @@ Common rules for each issue:
   - `actor::steer::claim` answers `UrgentClaimed(None)` and `steer` answers `Steered(Err(Unsupported))` today.
   - The termination property and the model of PR #305 in the test module of `machine/mod.rs` give `Urgent` and `InputsCancelled` and answer `ClaimUrgent` with no batch and `Steer` with `NotSteerable`. Add urgent batches, accepted steers, held steers and the timer of `steer_held` there (the M4 answers in "Owns").
   - `STUBS_M4_324` stays empty.
+- **Notes from 1.3 (PR #341).**
+  - The gate checks `call`, `launch`, `turn` and `cli_turn` only. It does not know `SteerPart`. With "steer held" it drops the driver: give the `FinishInputs` of the held input before that (row 15a), and make "can steer" false with `SessionPart::release_owed()`.
+  - A `ClaimUrgent` can be in flight when the gate drops the driver at the end of a turn. Its `UrgentClaimed` then comes in `starting`: return the batch with no attempt (row 9), and never give `Steer` there.
+  - `steer::after_step` also runs in the step of the gate. It must give no `ClaimUrgent` in `starting`.
+  - After #307 a member can be `compacting` or `running` with `cli_turn` set and no `turn`. That is row 3 (no steer).
 
 ### 3.2 Provider detection and the API-key route
 
@@ -228,6 +233,13 @@ Common rules for each issue:
   - `get_provider_settings` is built; a stored value that does not parse reads as "off".
   - A command that opens a panel can take an `AppHandle`. The tests of `ipc.rs` call each command only with a failed startup (`valid_args`).
   - Empty `STUBS_M4_325` when the three stubs are built.
+- **Notes from 1.3 (PR #341).**
+  - The new launch of the gate calls `ProviderService::ready` in the same step as the drop, before the command refreshes the statuses. So `ready` must read `api_key_fallback` at the time of the call, and the command must write the setting before it calls `release_key_route`. If `ready` uses a route from before the write, the member comes back on the key with no flag, and the machine cannot see it.
+  - The answer of an actor waits for the shutdown of its old driver (the limit `driver_shutdown`). The limit of the fan-out is `Limits::start`. A slow shutdown can thus give `Timeout(n)` although the driver goes.
+  - When the command returns, a turn that started before it can still run on the key. That member drops its driver at the end of the turn. The statuses that the command returns can still show it.
+  - With the opt-in off, the new launch gives `ProviderFailed`: the member is in `error` (login needed or no subscription), its deliveries stay `pending`, and its status keeps the route `ApiKey` until the next `SessionReady`.
+  - The release at each refresh for a provider on `Subscription` does not touch a driver on `Subscription`. A launch in flight gets the flag and clears it at `SessionReady { Subscription }` with no drop.
+  - A release during a launch that comes on the key gives `RouteChanged(ApiKey)`, then `RouteChanged(Subscription)` at the new launch, also when the key driver ran no turn (design-m4 6.3). A test of 3.2 sees both events.
 
 ### 3.3 Release build, workflow and README install; owner step F1
 

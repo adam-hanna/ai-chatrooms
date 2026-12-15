@@ -475,6 +475,14 @@ pub(super) fn release_gate(machine: &mut Machine, out: &mut Vec<Effect>) -> bool
 /// `MachineSetup.last_route` at the start of the actor). Gives
 /// `RoomEvent(RouteChanged)` when the route changed (not for `None` to
 /// `Subscription`), and clears `release_owed` on `Subscription`.
+///
+/// With the event, a `SetStatus` with the new route comes after it (review
+/// of PR #341, P1-2). The actor reads `last_route` from the stored status,
+/// so a restart of the app during the first turn, or after the gate dropped
+/// the driver in `try_ready`, gives no second event. A stop between the two
+/// effects gives a second event, not a lost one. `None` to `Subscription`
+/// gives neither: a stored `None` gives no event for `Subscription` either,
+/// and the next `SetStatus` (the end of the first turn) writes the route.
 pub(super) fn on_session_ready(machine: &mut Machine, route: Route, out: &mut Vec<Effect>) {
     if route == Route::Subscription && machine.session.release_owed {
         // The new driver is not on the key.
@@ -485,7 +493,10 @@ pub(super) fn on_session_ready(machine: &mut Machine, route: Route, out: &mut Ve
         machine.session.release_owed = false;
     }
     let last = machine.route;
-    if last == Some(route) || (last.is_none() && route == Route::Subscription) {
+    if last == Some(route) {
+        return;
+    }
+    if last.is_none() && route == Route::Subscription {
         return;
     }
     Machine::log(out, format!("the route changed to {}", route.as_str()));
@@ -494,6 +505,9 @@ pub(super) fn on_session_ready(machine: &mut Machine, route: Route, out: &mut Ve
         member: MemberId::from(""),
         route,
     }));
+    // The glue sets the same value after this hook.
+    machine.route = Some(route);
+    machine.set_status(out);
 }
 
 /// M4 (section 13.1): a failed `DropHandoffNote`. The actor gives it after
@@ -502,7 +516,10 @@ pub(super) fn on_session_ready(machine: &mut Machine, route: Route, out: &mut Ve
 /// the next start or for the resume). After that, the old note does not
 /// matter: `start_facts` gives a note only for a session that is not ready,
 /// and a later handoff writes its own note, which a late drop must not
-/// clear.
+/// clear. So it is not sent again while the call `EndHandoff` is pending
+/// (review of PR #341, P3-1): the actor wrote the new note inside the
+/// effect `EndSessionWithNote`, before `HandoffEnded` comes, and the old
+/// row is ended, so a drop would clear the new note.
 pub(super) fn on_effect_failed(machine: &mut Machine, effect: Effect, out: &mut Vec<Effect>) {
     if !matches!(effect, Effect::DropHandoffNote) {
         Machine::log(out, "a session effect failed; it is ignored");
@@ -510,13 +527,14 @@ pub(super) fn on_effect_failed(machine: &mut Machine, effect: Effect, out: &mut 
     }
     let fresh_waits = machine.start_kind == FirstTurnKind::StartFresh
         || machine.resume_kind == Some(FirstTurnKind::StartFresh);
-    if fresh_waits {
+    let note_written = matches!(machine.call, Some(super::Call::EndHandoff));
+    if fresh_waits && !note_written {
         Machine::log(out, "DropHandoffNote failed; send it again");
         out.push(effect);
     } else {
         Machine::log(
             out,
-            "DropHandoffNote failed after the first turn of the Start fresh; it is not sent again",
+            "DropHandoffNote failed after the first turn of the Start fresh or during a handoff write; it is not sent again",
         );
     }
 }
@@ -1779,16 +1797,17 @@ mod tests {
             setup.last_route = last;
             let mut m = Machine::with_setup(setup, counter());
             step(&mut m, Input::Begin);
-            let effects = main(step(
+            let effects = step(
                 &mut m,
                 Input::Driver(DriverEvent::SessionReady {
                     session_id: SessionId::from("s0"),
                     route,
                 }),
-            ));
+            );
             let events: Vec<Effect> = effects
-                .into_iter()
+                .iter()
                 .filter(|effect| matches!(effect, Effect::RoomEvent(_)))
+                .cloned()
                 .collect();
             assert_eq!(
                 events,
@@ -1796,7 +1815,65 @@ mod tests {
                 "{last:?} to {route:?}"
             );
             assert_eq!(m.status().route, Some(route));
+            // Review of PR #341, P1-2: with the event, the stored status
+            // gets the new route in the same step, after the event.
+            let event_at = effects
+                .iter()
+                .position(|effect| matches!(effect, Effect::RoomEvent(_)));
+            let status_at = effects.iter().position(|effect| {
+                matches!(effect, Effect::SetStatus(status) if status.route == Some(route))
+            });
+            match event_at {
+                Some(event_at) => assert!(
+                    status_at.is_some_and(|status_at| status_at > event_at),
+                    "{last:?} to {route:?}: {effects:?}"
+                ),
+                None => assert_eq!(status_at, None, "{last:?} to {route:?}: {effects:?}"),
+            }
         }
+    }
+
+    /// Review of PR #341, P1-2: the gate drops the driver in `try_ready`, in
+    /// `starting`, so it gives no `SetStatus` itself. The stored route still
+    /// has `ApiKey` from the `SessionReady`, so the actor of a restart of
+    /// the app gives no second "now uses your API key", and the event of the
+    /// subscription follows at the next `SessionReady`.
+    #[test]
+    fn the_stored_route_follows_each_event_also_when_the_gate_drops_the_launch() {
+        let mut m = Machine::with_setup(MachineSetup::with_session(None), counter());
+        step(&mut m, Input::Begin);
+        assert!(release(&mut m).is_empty());
+        let effects = step(&mut m, key_ready("s1"));
+        assert!(
+            has(&effects, |effect| matches!(
+                effect,
+                Effect::SetStatus(status) if status.route == Some(Route::ApiKey)
+            )),
+            "{effects:?}"
+        );
+        let effects = main(step(&mut m, Input::Started(Ok(SessionId::from("s1")))));
+        assert_eq!(effects, vec![Effect::DropDriver, Effect::Start]);
+        // A restart of the actor here reads `ApiKey` from the stored status.
+        let mut setup = MachineSetup::with_session(None);
+        setup.last_route = Some(Route::ApiKey);
+        let mut again = Machine::with_setup(setup, counter());
+        step(&mut again, Input::Begin);
+        let effects = step(&mut again, key_ready("s2"));
+        assert!(
+            !has(&effects, |effect| matches!(effect, Effect::RoomEvent(_))),
+            "{effects:?}"
+        );
+        // In the first actor, the new launch on the subscription gives the
+        // event and its status.
+        let effects = step(&mut m, sub_ready("s3"));
+        assert!(has(&effects, |effect| *effect == route_changed(Route::Subscription)));
+        assert!(
+            has(&effects, |effect| matches!(
+                effect,
+                Effect::SetStatus(status) if status.route == Some(Route::Subscription)
+            )),
+            "{effects:?}"
+        );
     }
 
     // ---- #311 (section 13.1) ----
@@ -1812,6 +1889,23 @@ mod tests {
         assert_eq!(m.state(), MemberState::Error);
         assert_eq!(m.open_session(), None);
         m
+    }
+
+    /// Review of PR #341, P3-1: a Start fresh whose first turn did not
+    /// complete (`resume_kind` is `StartFresh`), then a restart with handoff.
+    /// A failed drop that comes back while the new note is written is not
+    /// sent again: it would clear the new note.
+    #[test]
+    fn a_failed_drop_during_the_write_of_a_handoff_note_is_not_sent_again() {
+        let mut m = idle();
+        m.resume_kind = Some(FirstTurnKind::StartFresh);
+        m.call = Some(super::super::Call::EndHandoff);
+        let effects = step(&mut m, Input::EffectFailed(Effect::DropHandoffNote));
+        assert!(!effects.contains(&Effect::DropHandoffNote), "{effects:?}");
+        // With no handoff write, the same failure goes again.
+        m.call = None;
+        let effects = step(&mut m, Input::EffectFailed(Effect::DropHandoffNote));
+        assert!(effects.contains(&Effect::DropHandoffNote), "{effects:?}");
     }
 
     #[test]

@@ -312,8 +312,19 @@ async fn no_turn_starts_on_the_key_driver_after_the_release_returned() {
             (returned_at, seq)
         };
         wait_done(&h.sink, &core, &room, seq, &member).await;
+        // Review of PR #341, P1-1: when the turn of the message ran on the
+        // old driver, the machine gives its `FinishInputs` before the
+        // `DropDriver` of the same step. So wait for the shutdown of the
+        // driver of the key and for the launch after it.
+        eventually(&h.sink, &format!("round {round}: a shutdown and a new launch"), async || {
+            let calls = h.fake.calls(&member);
+            calls[before..]
+                .iter()
+                .position(|call| *call == FakeCall::Shutdown)
+                .is_some_and(|shutdown| calls[before + shutdown..].iter().any(is_launch))
+        })
+        .await;
         let calls = h.fake.calls(&member);
-        // The driver of the key shuts down after the release came.
         let shutdown = before
             + calls[before..]
                 .iter()
@@ -326,6 +337,9 @@ async fn no_turn_starts_on_the_key_driver_after_the_release_returned() {
                 .unwrap_or_else(|| {
                     panic!("round {round}: no new launch in {:?}", &calls[before..])
                 });
+        // Each prompt after the release returned comes after the new
+        // launch. A turn that started before it ends on the old driver
+        // (design-m4 6.3: it was already paid).
         for (index, call) in calls.iter().enumerate().skip(returned_at) {
             if matches!(call, FakeCall::Prompt(_)) {
                 assert!(
@@ -335,14 +349,19 @@ async fn no_turn_starts_on_the_key_driver_after_the_release_returned() {
                 );
             }
         }
-        // The message ran on the new driver.
+        // The message ran: on the old driver before the release returned,
+        // or on the new driver.
+        let ran = calls[before..]
+            .iter()
+            .position(|call| matches!(call, FakeCall::Prompt(text) if text.contains(&body)))
+            .map(|index| before + index)
+            .unwrap_or_else(|| panic!("round {round}: the message did not run: {:?}", &calls[before..]));
         assert!(
-            calls[relaunch..]
-                .iter()
-                .any(|call| matches!(call, FakeCall::Prompt(text) if text.contains(&body))),
+            ran < returned_at || ran > relaunch,
             "round {round}: {:?}",
             &calls[before..]
         );
+        wait_state(&h.sink, &core, &room, "worker", MemberState::Idle).await;
     }
     h.shut_down(&core).await;
 }
@@ -419,6 +438,63 @@ async fn route_changed_and_the_release_of_one_provider() {
     let seq = post(&core, &room, "keyed", "after the release").await;
     wait_done(&h.sink, &core, &room, seq, &keyed).await;
     assert_eq!(route_changes(&h.sink, &sub), Vec::<Route>::new());
+    h.shut_down(&core).await;
+}
+
+/// Review of PR #341, P1-2: a member on the key, and a stop of the core
+/// during its first turn. The stored status has the route `ApiKey` during
+/// that turn, so the next core gives no second "now uses your API key".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_of_the_core_during_the_first_turn_gives_no_second_route_changed() {
+    let h = Harness::new();
+    h.fake.set_ready_route(Some(Route::ApiKey));
+    h.fake.script_for_text(
+        &prompt_of("worker"),
+        FakeScript {
+            first_turn: FakeTurn::new(vec![FakeStep::Wait("hold".to_owned())]),
+            ..FakeScript::default()
+        },
+    );
+    let core = h.start().await;
+    let spec = NewRoom {
+        name: "key route".to_owned(),
+        brief: "The brief.".to_owned(),
+        repo_path: h.repo.to_string_lossy().into_owned(),
+        agents: vec![agent("worker")],
+        base_branch: None,
+        settings: RoomSettings::default(),
+    };
+    let snapshot = create_room_with(&core, spec).await.unwrap();
+    let room = snapshot.room.id;
+    let member = snapshot
+        .members
+        .iter()
+        .find(|row| row.name == "worker")
+        .unwrap()
+        .id
+        .clone();
+    eventually(&h.sink, "the first turn runs", async || {
+        !prompts(&h.fake, &member).is_empty()
+    })
+    .await;
+    eventually(&h.sink, "the event of the key", async || {
+        route_changes(&h.sink, &member) == vec![Route::ApiKey]
+    })
+    .await;
+    // The first turn did not end, and the stored route is the key.
+    assert_eq!(state_of(&core, &room, "worker").await, MemberState::Starting);
+    let stored = core.store().member(&member).await.unwrap().unwrap();
+    assert_eq!(stored.status.route, Some(Route::ApiKey));
+    h.shut_down(&core).await;
+
+    // A new core: the session resumes on the key, with no event.
+    h.fake.script(&member, FakeScript::default());
+    let core = h.start().await;
+    wait_launches(&h.sink, &h.fake, &member, 2).await;
+    wait_state(&h.sink, &core, &room, "worker", MemberState::Idle).await;
+    let seq = post(&core, &room, "worker", "after the restart").await;
+    wait_done(&h.sink, &core, &room, seq, &member).await;
+    assert_eq!(route_changes(&h.sink, &member), vec![Route::ApiKey]);
     h.shut_down(&core).await;
 }
 
