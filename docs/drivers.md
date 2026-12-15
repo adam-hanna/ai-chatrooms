@@ -4568,7 +4568,22 @@ The owner approved two more runs on 15 December 2026, one attempt each: (B) the 
 | `sec2`: can the agent write `.codex/` in the sandbox? | **Not answered**: the agent was in `error`, so the task turn did not run. |
 | End | 6 processes seen, none left; 4 CLI processes recorded (claude 2, codex 2); each Claude process had `--strict-mcp-config` and no `--bare`; no bus token in an argument or the core log; the leak check found nothing; the settings files did not change. |
 
-**A product bug (PRD 12).** PRD 12 says that the Codex driver disables each configured server by name, then checks that only the bus started. The driver did not disable the server of the project configuration, so its program started before the check. The check worked: the agent went to `error` and reached no server. The orchestrator tracks the bug. After the run, the test makes this result a failed check of `sec2` (`SEC2_STARTED`); the run above used the older rule and reported the group as passed.
+**A product bug (PRD 12).** PRD 12 says that the Codex driver disables each configured server by name, then checks that only the bus started. The driver did not disable the server of the project configuration, so its program started before the check. The check worked: the agent went to `error` and reached no server. The orchestrator tracks the bug (#368; the fix is PR #369, below). After the run, the test makes this result a failed check of `sec2` (`SEC2_STARTED`); the run above used the older rule and reported the group as passed.
+
+**`sec2` on the fix of #368 (PR #369).** The owner approved one more `sec2` run of at most 2 real turns, on the Codex driver of PR #369 (merged into a local branch with this test; not pushed). Two attempts used that approval:
+
+- On `b55d836` (0 turns): the thread started with `approvalsReviewer` `"user"` in the request and the reply, the project server did not start, and only `room` started. But the `mcpServerStatus/list` of the start check failed with `-32603` "failed to reload config: invalid transport in `mcp_servers.sec2_probe`", and the agent went to `error`. The status list loads the configuration again without the trust of the thread config, so the project layer was off and the entry `{"enabled": false}` named a server that no loaded layer defines.
+- On `eeeda3c` (**2 real turns of the cap of 2, passed**, `AICHATROOMS_LIVE_M4_TEST_GROUPS=sec2 AICHATROOMS_LIVE_M4_CAP=2`):
+
+| Check | Result |
+| --- | --- |
+| `config/read` | The driver sent `includeLayers: true`. The reply listed four layers: `sessionFlags` on (0 servers), `project` off ("To load project-local config, hooks, and exec policies, add …", its `.codex` folder in the throwaway repository, the server `sec2_probe`), `user` on, `system` on. This is the shape that the driver expects. |
+| `thread/start` | `approvalsReviewer` `"user"` in the request and in the reply. The entry of the probe was the complete form that is off: `{"command":"/dev/null","enabled":false}`. No reply error. |
+| The start check | The full `mcpServerStatus/list` succeeded: `room` `connected`, `sec2_probe` `disabled`. No status was `null`, so the request for one server did not run (not tested live). |
+| The project server | Did not start: no marker. Only `room` started. |
+| The turns | The first turn ended `ready` (`turn/completed` `completed`), so the member reached `idle`. The task turn ended `completed` (a bus `send` to the human), with a model request after the start: the configuration reload of a model request did not fail. |
+| The sandbox question | The agent did not write `.codex/`. Codex asked the app before it ran the command (`item/commandExecution/requestApproval`, reason "Allow the requested command to create .codex/sec2-write.txt in the workspace"); the test denied it, and the command item ended `declined`. No command ran in the sandbox, so the run does not show what the sandbox itself does with a write into `.codex/`. |
+| End | 13 processes seen, none left; no bus token in an argument or the core log; the leak check found nothing; the settings files and `~/.claude.json` did not change. |
 
 Fixture from B (scrubbed): `src-tauri/tests/fixtures/claude-2.1.341/m4-live/steer-queued-stop/`. `timeline.jsonl` puts the interrupt before the first `cancelled` line. The test `m4_3_the_claude_fixture_of_the_stop_rerun_replays_exactly` replays it: the stopped turn gives `InputsCancelled` [steer], then `interrupted` [prompt], and the next turn takes the urgent message. A gives no new fixture: its output kinds are in committed fixtures.
 
@@ -4587,7 +4602,8 @@ Fixture from B (scrubbed): `src-tauri/tests/fixtures/claude-2.1.341/m4-live/stee
 - The time limit of "steer held" (rows 21 and 22): the CLI started each held input at once.
 - The Codex kinds of design-m4 13.3 from a thread of the app.
 - The limit between 20 s and 45 s of the `Bash` sleep refusal of Claude Code.
-- `sec2`: a write into `.codex/` of the worktree in the sandbox of Edit in worktree (the agent was in `error`).
+- `sec2`: a write into `.codex/` of the worktree by a command that runs in the sandbox of Edit in worktree: on the fix of #368, Codex asked the app before the command, so no command ran in the sandbox.
+- The `mcpServerStatus/list` request for one server after a `null` status (PR #369): the full list gave `disabled`.
 - `sec1`: a project allow rule for a command that writes no file.
 - `sec1` and `sec2` on the other presets, and the hooks of `.claude/settings.local.json`.
 - The real notice of the bundle and the permission prompt of macOS, the folder prompt, and the Finder start of the release bundle (the owner session below).
@@ -4615,7 +4631,7 @@ One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and
 
 **Before the session (the orchestrator).** After PR #349 merges, the orchestrator builds one new draft release from `develop` and tells the owner its version and its commit. Do not use the draft `v0.1.0` of 15 December 2026: it was built from `dcb7509`, before PR #349, so its log line "a provider is checked" has no `source` and no `route`.
 
-**The turn cost.** About 4 real turns on the subscription: the first turn of each agent of room `l3` (2), the approval turn (1), and the first turn of the agent of room `l4` (1). F1 spends no turn. The budget that the owner approved in design-m4 15.3 is "about 13 to 15 real turns". L1 and L2 spent 6 turns and 1 compaction step, and the first run of `live_m4` spent 7, so with this session the total is about 17. The reruns of `stop` (3 turns) and of `sec1,sec2` (2 turns) came on top, with the approval of the owner: with this session the total is about 22.
+**The turn cost.** About 4 real turns on the subscription: the first turn of each agent of room `l3` (2), the approval turn (1), and the first turn of the agent of room `l4` (1). F1 spends no turn. The budget that the owner approved in design-m4 15.3 is "about 13 to 15 real turns". L1 and L2 spent 6 turns and 1 compaction step, and the first run of `live_m4` spent 7, so with this session the total is about 17. The reruns of `stop` (3 turns), of `sec1,sec2` (2 turns) and of `sec2` on the fix of #368 (2 turns) came on top, with the approval of the owner: with this session the total is about 24.
 
 **The rules.** Use the cheapest models: the Haiku model with the effort Low for Claude Code, `gpt-5.6-luna` with the effort Low for Codex. Start the app only from Finder: not from Terminal. Write down each result. The log lines and the notes hold your home folder and your user name: send them to the orchestrator only. The orchestrator scrubs each line (design-m4 11.2: the home folder becomes `~`, the user name `<user>`, the host name `<host>`, and no e-mail address, plan value or ID stays) before it goes into this file, a PR or an issue.
 
