@@ -3,8 +3,10 @@
 //!
 //! - `mod.rs`: the API, [`Git`] and its errors.
 //! - `git.rs`: the git runs. Each run is a recorded child of the spawner
-//!   (owner `worktree`), with `-C <repo>`, the agent environment,
-//!   `GIT_TERMINAL_PROMPT=0` and a time limit.
+//!   (owner `worktree`), with `-C <repo>`, the agent environment with no
+//!   inherited git variable, the fixed overrides of `git.rs` and a time
+//!   limit. The git calls of the app do not trust repository configuration
+//!   (issue #360): the module documentation of `git.rs` has the table.
 //! - `plan.rs`: the names of a worktree. It is pure and runs no git, so the
 //!   hub may import it.
 //!
@@ -46,21 +48,31 @@ pub enum WorktreeError {
     PathTaken(PathBuf),
     #[error("the worktree has uncommitted changes")]
     Dirty,
+    /// Issue #360: the app cannot tell whether the worktree has uncommitted
+    /// changes: only files with a content filter differ, or a folder holds
+    /// a nested repository. A delete needs `force`.
+    #[error(
+        "the app cannot tell whether the worktree has uncommitted changes (files with a content filter, or a nested repository); delete it with its changes"
+    )]
+    ChangesNotKnown,
     #[error("the worktree is in use: remove the agent or close the room first")]
     InUse,
     #[error("git failed at {step}: {message}")]
     Git { step: &'static str, message: String },
     #[error("git did not end in time at {0}")]
     Timeout(&'static str),
+    /// Issue #360: the `.git` entry of the worktree is not the link file
+    /// that git made for it. The app runs no git command in that worktree.
+    #[error("{} has {reason}; the app runs no git command in this worktree", .path.display())]
+    UnsafeGitLink { path: PathBuf, reason: &'static str },
 }
 
 /// Runs git for the worktrees of the agents. One value serves the whole
 /// core: the supervisor (`ensure` at each start) and the worktree commands.
 #[derive(Clone)]
 pub struct Git {
-    /// The environment of the agents (the login-shell probe), with no
-    /// variable of [`REPOSITORY_VARS`]. git is found in its `PATH`, then at
-    /// `/usr/bin/git`.
+    /// The environment of the agents (the login-shell probe) after
+    /// [`git_env`]. git is found in its `PATH`, then at `/usr/bin/git`.
     env: Arc<AgentEnv>,
     /// Each git run is a recorded child of the core.
     spawner: Arc<dyn ProcessSpawner>,
@@ -77,30 +89,14 @@ impl fmt::Debug for Git {
 
 impl Git {
     /// A git runner with the environment of the agents and the spawner of
-    /// the core.
-    /// The variables of [`REPOSITORY_VARS`] are removed: each run names its
-    /// repository with `-C`.
+    /// the core. The environment goes through [`git_env`].
     pub fn new(env: Arc<AgentEnv>, spawner: Arc<dyn ProcessSpawner>) -> Self {
-        let env = if env
-            .iter()
-            .any(|(name, _)| REPOSITORY_VARS.iter().any(|var| OsStr::new(var) == name))
-        {
-            Arc::new(AgentEnv::from_vars(
-                env.iter()
-                    .filter(|(name, _)| !REPOSITORY_VARS.iter().any(|var| OsStr::new(var) == *name))
-                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                    .collect(),
-            ))
-        } else {
-            env
-        };
         Self {
-            env,
+            env: Arc::new(git_env(&env)),
             spawner,
             limits: git::Limits::default(),
         }
     }
-
     /// The same runner with other time limits, for tests.
     #[cfg(test)]
     pub(crate) fn with_limits(
@@ -188,15 +184,46 @@ impl Git {
     }
 }
 
-/// The variables that make git use another repository or index than the one
-/// of `-C`. A login shell can set them; a git run never gets them.
-const REPOSITORY_VARS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
+/// The variables of the form `GIT_*` that a git run keeps from the agent
+/// environment (issue #360). Each one names a configuration file that the
+/// user chose, or makes the search for a repository stop earlier. The fixed
+/// overrides of `git.rs` win over each configuration file. Each other
+/// `GIT_*` variable is removed: for example `GIT_DIR` and `GIT_WORK_TREE`
+/// (another repository), `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`
+/// (configuration), `GIT_EXEC_PATH` (other git programs), `GIT_SSH_COMMAND`,
+/// `GIT_ASKPASS`, `GIT_EXTERNAL_DIFF`, `GIT_EDITOR`, `GIT_PAGER` (programs)
+/// and `GIT_TRACE*` (files).
+pub(crate) const KEPT_GIT_VARS: &[&str] = &[
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_SYSTEM",
 ];
+
+/// The environment of each git run: the agent environment with no `GIT_*`
+/// variable other than [`KEPT_GIT_VARS`], and a `PATH` with only its
+/// absolute folders. git runs its helpers (a filter of the user, `sh`) by a
+/// search of `PATH` in the folder of the repository, so a relative folder
+/// (`.`, or an empty entry) would find a program that an agent wrote there.
+fn git_env(env: &AgentEnv) -> AgentEnv {
+    let vars = env
+        .iter()
+        .filter(|(name, _)| {
+            let bytes = name.as_encoded_bytes();
+            !bytes.starts_with(b"GIT_")
+                || KEPT_GIT_VARS.iter().any(|kept| OsStr::new(kept) == *name)
+        })
+        .map(|(name, value)| {
+            if name == "PATH" {
+                let absolute: Vec<PathBuf> = std::env::split_paths(value)
+                    .filter(|dir| dir.is_absolute())
+                    .collect();
+                let path = std::env::join_paths(absolute).unwrap_or_default();
+                (name.to_owned(), path)
+            } else {
+                (name.to_owned(), value.to_owned())
+            }
+        })
+        .collect();
+    AgentEnv::from_vars(vars)
+}

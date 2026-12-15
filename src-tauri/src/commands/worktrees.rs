@@ -240,7 +240,9 @@ fn worktree_error(command: &'static str, error: WorktreeError) -> CommandError {
         | WorktreeError::BranchExists(_)
         | WorktreeError::PathTaken(_)
         | WorktreeError::Dirty
-        | WorktreeError::InUse => ErrorKind::Invalid,
+        | WorktreeError::ChangesNotKnown
+        | WorktreeError::InUse
+        | WorktreeError::UnsafeGitLink { .. } => ErrorKind::Invalid,
         WorktreeError::GitNotFound | WorktreeError::Timeout(_) => ErrorKind::Unavailable,
         WorktreeError::Git { .. } => ErrorKind::Internal,
     };
