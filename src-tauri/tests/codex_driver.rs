@@ -526,6 +526,24 @@ async fn start_fails_closed_for_each_failed_check() {
             vec![("FAKE_CODEX_SERVERS", "mail room")],
             |error| matches!(error, DriverError::InvalidConfig(text) if text.contains("room")),
         ),
+        // The same in `.codex/config.toml` of the working directory, which
+        // the read shows as off (#368).
+        (
+            vec![("FAKE_CODEX_PROJECT_SERVER", "room")],
+            |error| matches!(error, DriverError::InvalidConfig(text) if text.contains("room")),
+        ),
+        // A server that a project layer got after `config/read` starts: the
+        // check after the start is the second barrier (#368).
+        (
+            vec![("FAKE_CODEX_LATE_SERVER", "late_tool")],
+            |error| matches!(error, DriverError::StartCheck { check: StartCheck::McpIsolation, message } if message.contains("late_tool")),
+        ),
+        // A `config/read` result with no layers: the driver cannot see the
+        // project layers that are off, so no thread starts (#368).
+        (
+            vec![("FAKE_CODEX_MCP", "nolayers")],
+            |error| matches!(error, DriverError::Protocol(text) if text.contains("layers")),
+        ),
     ];
     for (vars, expected) in cases {
         let harness = Harness::new(&vars).await;
@@ -1111,6 +1129,66 @@ async fn resume_of_an_unknown_thread_returns_unknown_session() {
     assert!(events.try_recv().is_err());
     // The driver can start a new thread after it.
     driver.start(&harness.config()).await.unwrap();
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// #368, PRD 12: a server of `.codex/config.toml` in the working directory
+/// is off at `config/read` (the folder is not trusted in the files of the
+/// user), and loads in the thread, because the thread `config` trusts the
+/// working directory. The driver turns it off before the thread starts, on
+/// `thread/start` and on `thread/resume`. A layer of a parent folder that is
+/// off at the read stays off in the thread: the driver sends `untrusted` for
+/// that folder and no disabled entry for its server (Codex refuses a disabled
+/// entry for a server that no loaded layer defines). The user servers stay
+/// off as before.
+#[tokio::test]
+async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
+    let harness = Harness::new(&[
+        ("FAKE_CODEX_PROJECT_SERVER", "repo_tool"),
+        ("FAKE_CODEX_PARENT_SERVER", "parent_tool"),
+    ])
+    .await;
+    let cfg = harness.config();
+    let (mut driver, _events, session) = started(&harness).await;
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+    // A new process: resume the thread.
+    let (mut driver, _events) = harness.driver().await;
+    driver.resume(&cfg, &session).await.unwrap();
+
+    let cwd = cfg.cwd.to_str().unwrap();
+    let parent = cfg.cwd.parent().unwrap().to_str().unwrap();
+    for read in harness.requests("config/read") {
+        assert_eq!(read["params"], json!({ "cwd": cwd, "includeLayers": true }));
+    }
+    let opens = [
+        &harness.requests("thread/start")[0]["params"],
+        &harness.requests("thread/resume")[0]["params"],
+    ];
+    for params in opens {
+        let config = &params["config"];
+        assert_eq!(
+            config["mcp_servers"],
+            json!({
+                "room": {
+                    "url": bus_url(),
+                    "required": true,
+                    "default_tools_approval_mode": "approve",
+                },
+                "github": { "enabled": false },
+                "mail": { "enabled": false },
+                "repo_tool": { "enabled": false },
+            }),
+            "{params}"
+        );
+        let mut trust = serde_json::Map::new();
+        trust.insert(cwd.to_owned(), json!({ "trust_level": "trusted" }));
+        trust.insert(parent.to_owned(), json!({ "trust_level": "untrusted" }));
+        assert_eq!(config["projects"], Value::Object(trust), "{params}");
+    }
+    // Only the bus started: the check passed on each open.
+    assert_eq!(harness.requests("mcpServerStatus/list").len(), 2);
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }

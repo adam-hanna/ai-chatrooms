@@ -37,7 +37,23 @@
 #                        other.
 #   FAKE_CODEX_ACCOUNT   `account/read`: chatgpt (default), apikey, none, other.
 #   FAKE_CODEX_SERVERS   The MCP server names of `config/read`, with spaces
-#                        between them. Default: "mail github".
+#                        between them. Default: "mail github". They are in the
+#                        user layer of `layers`.
+#   FAKE_CODEX_PROJECT_SERVER  A server of `.codex/config.toml` in the working
+#                        directory (#368). `config/read` shows the layer as
+#                        off (its folder is not trusted), as Codex 0.177.4
+#                        does: the name is not in `config.mcp_servers`.
+#   FAKE_CODEX_PARENT_SERVER  The same, in the parent folder of the working
+#                        directory.
+#   FAKE_CODEX_LATE_SERVER  A server that the layer of the working directory
+#                        gets after `config/read`: it is in no read.
+#                        As in Codex, a project layer loads in a thread when
+#                        the thread `config` trusts its folder (the fake has
+#                        no trusted folder of the user). A server of a loaded
+#                        layer starts (start status, `connected` in the list)
+#                        unless the thread `config` disables it. A disabled
+#                        entry for a server of a layer that does not load
+#                        fails the open with "invalid transport".
 #   FAKE_CODEX_PROVIDER  `modelProvider` of an opened thread. Default: openai.
 #   FAKE_CODEX_MCP       ok (default); extra: `mail` is connected in
 #                        `mcpServerStatus/list`; extrastart: `mail` sends a
@@ -53,7 +69,8 @@
 #                        notification of the thread; ghostbus: the first
 #                        `thread/resume` sends the start statuses `starting`
 #                        of the bus and of `mail` and then fails with a
-#                        removed server, the second one works.
+#                        removed server, the second one works; nolayers:
+#                        `config/read` has `"layers": null` (an older CLI).
 #   FAKE_CODEX_INIT      refuse: `initialize` gets an error with a text that
 #                        names a configuration line and a path (#361).
 #   FAKE_CODEX_RESUME_OTHER  When set, `thread/resume` opens another thread.
@@ -179,6 +196,14 @@ printf '%s\n' "$*" >>"$dir/args"
 
 account=${FAKE_CODEX_ACCOUNT:-chatgpt}
 servers=${FAKE_CODEX_SERVERS-mail github}
+project_server=${FAKE_CODEX_PROJECT_SERVER:-}
+parent_server=${FAKE_CODEX_PARENT_SERVER:-}
+late_server=${FAKE_CODEX_LATE_SERVER:-}
+# The entries of the project servers of the last opened thread in
+# `mcpServerStatus/list`, each with a comma before it, and the names of the
+# project servers that started.
+project_list=
+project_started=
 provider=${FAKE_CODEX_PROVIDER:-openai}
 mcp=${FAKE_CODEX_MCP:-ok}
 silent=${FAKE_CODEX_SILENT:-}
@@ -266,7 +291,62 @@ config_read() {
 		fi
 		entries="$entries\"$name\":{\"command\":\"$name-mcp\",\"args\":[\"--token\",\"CONFIG-SECRET-$name\"]}"
 	done
-	send "{\"id\":$id,\"result\":{\"config\":{\"model\":\"fake-model-a\",\"mcp_servers\":{$entries},\"projects\":{\"/private/project-of-the-user\":{\"trust_level\":\"trusted\"}}},\"origins\":{},\"layers\":null}}"
+	cwd=$(field "$line" cwd)
+	layers=
+	if [ -n "$project_server" ]; then
+		layers="$(project_layer "$cwd" "$project_server"),"
+	fi
+	if [ -n "$parent_server" ]; then
+		layers="$layers$(project_layer "$(dirname "$cwd")" "$parent_server"),"
+	fi
+	layers="[$layers{\"name\":{\"type\":\"user\",\"file\":\"/fake/.codex/config.toml\",\"profile\":null},\"version\":\"sha256:user\",\"config\":{\"model\":\"fake-model-a\",\"mcp_servers\":{$entries}}}]"
+	if [ "$mcp" = nolayers ]; then
+		layers=null
+	fi
+	send "{\"id\":$id,\"result\":{\"config\":{\"model\":\"fake-model-a\",\"mcp_servers\":{$entries},\"projects\":{\"/private/project-of-the-user\":{\"trust_level\":\"trusted\"}}},\"origins\":{},\"layers\":$layers}}"
+}
+
+# One project layer that is off at the read: the folder $1, the server $2.
+project_layer() {
+	printf '{"name":{"type":"project","dotCodexFolder":"%s/.codex"},"version":"sha256:project","config":{"mcp_servers":{"%s":{"command":"%s-mcp","args":["CONFIG-SECRET-%s"]}}},"disabledReason":"To load project-local config, hooks, and exec policies, add %s as a trusted project in /fake/.codex/config.toml."}' "$1" "$2" "$2" "$2" "$1"
+}
+
+# The project layers of a thread open (#368): sets `project_list` and
+# `project_started`, or sends the "invalid transport" error and returns 1.
+project_open() {
+	cwd=$(field "$line" cwd)
+	parent=$(dirname "$cwd")
+	project_list=
+	project_started=
+	for entry in "$project_server:$cwd" "$parent_server:$parent" "$late_server:$cwd"; do
+		name=${entry%%:*}
+		folder=${entry#*:}
+		if [ -z "$name" ]; then
+			continue
+		fi
+		loads=
+		case "$line" in
+		*"\"$folder\":{\"trust_level\":\"trusted\"}"*) loads=1 ;;
+		esac
+		disabled=
+		case "$line" in
+		*"\"$name\":{\"enabled\":false}"*) disabled=1 ;;
+		esac
+		if [ -z "$loads" ]; then
+			if [ -n "$disabled" ]; then
+				send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"failed to load configuration: invalid transport in mcp_servers.$name\"}}"
+				return 1
+			fi
+			continue
+		fi
+		status=disabled
+		if [ -z "$disabled" ]; then
+			status=connected
+			project_started="$project_started $name"
+		fi
+		project_list="$project_list,{\"name\":\"$name\",\"runtimeStatus\":\"$status\",\"tools\":{}}"
+	done
+	return 0
 }
 
 server_status() {
@@ -285,6 +365,9 @@ server_statuses() {
 	if [ "$mcp" = extrastart ]; then
 		server_status mail starting
 	fi
+	for name in $project_started; do
+		server_status "$name" starting
+	done
 }
 
 thread_status() {
@@ -414,6 +497,7 @@ thread_open() {
 			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
 			return
 		fi
+		project_open || return
 		send '{"method":"deprecationNotice","params":{"summary":"full history in the thread/resume result is deprecated"},"emittedAtMs":1}'
 		if [ "$mcp" = exitonstart ]; then
 			send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1,\"inputTokens\":1,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1,\"inputTokens\":1,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
@@ -429,6 +513,7 @@ thread_open() {
 		server_statuses
 		thread_status "$thread" idle
 	else
+		project_open || return
 		count=$((count + 1))
 		thread="thread-$$-$count"
 	fi
@@ -498,7 +583,7 @@ mcp_list() {
 		fi
 		data="$data,{\"name\":\"$name\",\"runtimeStatus\":\"$status\",\"tools\":{}}"
 	done
-	send "{\"id\":$id,\"result\":{\"data\":[$data],\"nextCursor\":null}}"
+	send "{\"id\":$id,\"result\":{\"data\":[$data$project_list],\"nextCursor\":null}}"
 }
 
 started() {

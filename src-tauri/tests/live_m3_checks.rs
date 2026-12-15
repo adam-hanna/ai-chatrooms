@@ -358,11 +358,11 @@ fn claude_args(files: &LaunchFiles, mode: &str, model: &str) -> Vec<OsString> {
 /// and the sandbox of the preset (design-m3 5.3).
 fn codex_thread_params(
     cfg: &LaunchConfig,
-    disabled: &[String],
+    isolation: &codex_proto::McpIsolation,
     approval: Value,
     sandbox: &str,
 ) -> Result<Value, String> {
-    let mut params = codex_proto::thread_start_params(cfg, disabled).map_err(|e| e.to_string())?;
+    let mut params = codex_proto::thread_start_params(cfg, isolation).map_err(|e| e.to_string())?;
     params["approvalPolicy"] = approval;
     params["sandbox"] = json!(sandbox);
     Ok(params)
@@ -1299,11 +1299,11 @@ impl Ctx {
     ) -> Result<Value, String> {
         let cwd_params = codex_proto::config_read_params(cwd).map_err(|e| e.to_string())?;
         let read = p.call("config/read", cwd_params, REPLY_LIMIT).await?;
-        let disabled =
-            codex_proto::server_names_from_config_read(&read).map_err(|e| e.to_string())?;
+        let isolation =
+            codex_proto::mcp_isolation_from_config_read(&read, cwd).map_err(|e| e.to_string())?;
         let (rig, model) = self.codex()?;
         let cfg = self.launch_config(rig, member, cwd, model);
-        let params = codex_thread_params(&cfg, &disabled, approval, sandbox)?;
+        let params = codex_thread_params(&cfg, &isolation, approval, sandbox)?;
         p.call("thread/start", params, REPLY_LIMIT).await
     }
 
@@ -3557,7 +3557,10 @@ fn m3_checks_0_the_helpers_with_no_process() {
     let fake_server = "acme-private-crm";
     let params = codex_thread_params(
         &cfg,
-        &[fake_server.to_owned()],
+        &codex_proto::McpIsolation {
+            disabled_servers: vec![fake_server.to_owned()],
+            project_trust: Vec::new(),
+        },
         json!("on-request"),
         "read-only",
     )

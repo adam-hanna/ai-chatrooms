@@ -10,14 +10,18 @@
 //!    for the subscription, `"apiKey"` (a key that `codex login
 //!    --with-api-key` stored) for the API-key route, and nothing else.
 //! 2. `model/list`: the model and the effort must be in the list (PRD 6.3).
-//! 3. `config/read {cwd}`: the names of the configured MCP servers (#9). The
-//!    driver reads only the names, and never logs the result.
+//! 3. `config/read {cwd, includeLayers: true}`: the names of the configured
+//!    MCP servers of each configuration layer that loads in the thread, also
+//!    a project layer of the working directory that the read shows as off,
+//!    and the trust of each other project folder (#9, #368). The driver reads
+//!    only these, and never logs the result.
 //! 4. Before `thread/resume`: `thread/unsubscribe` until Codex has not
 //!    loaded the thread (#205). A thread that is still loaded in the shared
 //!    process keeps its old `config` at a resume.
 //! 5. `thread/start` or `thread/resume` with the full settings of the codec:
 //!    the bus entry, `{"enabled": false}` for each name, `"features.apps":
-//!    false`, the card, the approval policy and the sandbox (`docs/drivers.md`,
+//!    false`, the trust of the working directory and of each project folder
+//!    of step 3, the card, the approval policy and the sandbox (`docs/drivers.md`,
 //!    "Send again on each start and resume"). The thread must use the model
 //!    provider `openai` (#32).
 //! 6. `mcpServerStatus/list {threadId}`: only the bus started, and it is
@@ -200,7 +204,7 @@ impl CodexDriver {
         }
         // The settings that need no request: the preset, the working
         // directory and the model name. M1 maps only Full auto.
-        protocol::thread_start_params(cfg, &[])?;
+        protocol::thread_start_params(cfg, &protocol::McpIsolation::default())?;
         let route = check_route(server, &self.options, self.route).await?;
         let models = list_models(server, &self.options).await?;
         check_model(cfg, &models)?;
@@ -662,9 +666,10 @@ async fn open_thread(
         unload_thread(server, id, options).await?;
     }
     loop {
-        let names = {
-            // The full configuration of the user: read the names only, and
-            // drop the rest at once (#9).
+        let isolation = {
+            // The full configuration of the user and each layer: read the
+            // names, the project folders and their trust only, and drop the
+            // rest at once (#9, #368).
             let config = server
                 .call(
                     method::CONFIG_READ,
@@ -673,16 +678,16 @@ async fn open_thread(
                 )
                 .await?
                 .map_err(|error| failed_with_code("config/read", &error))?;
-            protocol::server_names_from_config_read(&config)?
+            protocol::mcp_isolation_from_config_read(&config, &cfg.cwd)?
         };
         let (method, params) = match resume {
             None => (
                 method::THREAD_START,
-                protocol::thread_start_params(cfg, &names)?,
+                protocol::thread_start_params(cfg, &isolation)?,
             ),
             Some(id) => (
                 method::THREAD_RESUME,
-                protocol::thread_resume_params(cfg, id, &names)?,
+                protocol::thread_resume_params(cfg, id, &isolation)?,
             ),
         };
         match server
