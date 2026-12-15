@@ -308,10 +308,19 @@ impl Harness {
             .collect()
     }
 
-    /// Sends one command through the queue of the hub. The loop handles a
-    /// due deadline before the next command (`biased`), so after this call
-    /// each deadline that was due is handled.
+    /// Sends two commands through the queue of the hub, one after the other.
+    /// After this call, each deadline that was due before the call is
+    /// handled.
+    ///
+    /// One command is not sufficient. `biased` orders the polls of one pass
+    /// of the `select!` only. The loop can poll the timer while the time is
+    /// not due, then wait for the CPU. The test then moves the clock and
+    /// sends the command, and the same pass gets the command before the
+    /// timer. The loop makes a new timer after each command, and the new
+    /// timer reads the clock of now. So the loop handles each due deadline
+    /// before it gets the second command.
     async fn settle(&self, room: &RoomId) {
+        let _ = self.hub.mark_read(room.clone(), 0).await;
         let _ = self.hub.mark_read(room.clone(), 0).await;
     }
 
