@@ -1158,12 +1158,16 @@ async fn the_default_script_and_the_credential_state_come_from_the_control() {
     assert_eq!(provider.descriptor().id, ProviderId::from("fake"));
     let env = AgentEnv::default();
     assert_eq!(
-        provider.credential_state(Path::new("/x"), &env).await,
+        provider
+            .credential_state(Path::new("/x"), &env, &NoSpawner)
+            .await,
         CredentialState::Subscription
     );
     control.set_credential_state(CredentialState::LoginNeeded);
     assert_eq!(
-        provider.credential_state(Path::new("/x"), &env).await,
+        provider
+            .credential_state(Path::new("/x"), &env, &NoSpawner)
+            .await,
         CredentialState::LoginNeeded
     );
     control.default_script(FakeScript {
@@ -1227,7 +1231,7 @@ async fn the_credential_and_route_knobs_script_the_checks_and_session_ready() {
     let path = Path::new("/nonexistent/fake-cli");
     let mut states = Vec::new();
     for _ in 0..3 {
-        states.push(provider.credential_state(path, &env).await);
+        states.push(provider.credential_state(path, &env, &NoSpawner).await);
     }
     assert_eq!(
         states,

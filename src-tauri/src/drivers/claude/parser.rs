@@ -60,7 +60,8 @@ use super::protocol::{
     Assistant, AssistantBlock, CommandLifecycle, CompactTrigger, ControlRequest, ControlResponse,
     Fields, Inbound, LifecycleState, McpServer, ProtocolError, RESULT_LINE, RateLimitInfo,
     ResultBlock, Stream, StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User,
-    UserBlock, plain_name, read_line_counted, read_mcp_servers, redact_bus_urls, truncate,
+    UserBlock, plain_name, read_line_counted, read_mcp_servers, redact_bus_urls,
+    redact_bus_urls_in, truncate,
 };
 use crate::drivers::{
     CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, ModelInfo, StopReason,
@@ -1177,9 +1178,15 @@ impl StreamParser {
             turn.context_tokens = Some(usage.context_tokens());
         }
         for block in assistant.content {
-            if let AssistantBlock::ToolUse { id, name, input } = block
+            if let AssistantBlock::ToolUse {
+                id,
+                name,
+                mut input,
+            } = block
                 && turn.tool_uses.insert(id.clone())
             {
+                // Issue #361: no member token in the transcript.
+                redact_bus_urls_in(&mut input);
                 out.push(Parsed::Event(DriverEvent::ToolCall { id, name, input }));
             }
         }
@@ -1549,10 +1556,12 @@ fn on_user(user: User, out: &mut Vec<Parsed>) {
             content,
         } = block
         {
+            // Issue #361: no member token in the transcript. The cut keeps
+            // the limit also when the mark is longer than a short token.
             out.push(Parsed::Event(DriverEvent::ToolResult {
                 id: tool_use_id,
                 ok: !is_error,
-                summary: summary(&content),
+                summary: truncate(&redact_bus_urls(&summary(&content)), MAX_SUMMARY_BYTES),
             }));
         }
     }
@@ -4923,6 +4932,47 @@ mod tests {
             render(&feed(&mut parser, line)),
             ["end t1 completed [in-1]"]
         );
+    }
+
+    /// Issue #361 (PRD 12, F18 of the review): a bus URL in a tool input or
+    /// a tool result (for example the agent prints its MCP configuration)
+    /// leaves the driver with no member token.
+    #[test]
+    fn tool_inputs_and_results_hold_no_member_token() {
+        let (mut parser, _) = running();
+        let token = "ab".repeat(32);
+        let url = format!("http://127.0.0.1:4100/mcp/{token}");
+        let parsed = feed(
+            &mut parser,
+            assistant_line(
+                "m",
+                json!([{"type": "tool_use", "id": "toolu_t", "name": "Bash",
+                    "input": {"command": format!("curl {url}"), "list": [url.clone()]}}]),
+                None,
+            ),
+        );
+        let got = events(&parsed);
+        let [DriverEvent::ToolCall { input, .. }] = got.as_slice() else {
+            panic!("{parsed:?}");
+        };
+        assert_eq!(
+            input,
+            &json!({"command": "curl http://127.0.0.1:4100/mcp/<token>",
+                "list": ["http://127.0.0.1:4100/mcp/<token>"]})
+        );
+        let config = json!({"mcpServers": {"room": {"type": "http", "url": url}}}).to_string();
+        let parsed = feed(
+            &mut parser,
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_t",
+                 "content": [{"type": "text", "text": config}]}]}}),
+        );
+        let got = events(&parsed);
+        let [DriverEvent::ToolResult { summary, .. }] = got.as_slice() else {
+            panic!("{parsed:?}");
+        };
+        assert!(!summary.contains(&token), "{summary}");
+        assert!(summary.contains("/mcp/<token>"), "{summary}");
     }
 
     #[test]

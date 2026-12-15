@@ -325,8 +325,13 @@ impl DriverFactory for TestFactory {
         self.inner.descriptor()
     }
 
-    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState {
-        self.inner.credential_state(executable, env).await
+    async fn credential_state(
+        &self,
+        executable: &Path,
+        env: &AgentEnv,
+        spawner: &dyn ProcessSpawner,
+    ) -> CredentialState {
+        self.inner.credential_state(executable, env, spawner).await
     }
 
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
@@ -2759,6 +2764,55 @@ async fn failed_records_of_the_transcript_stop_nothing() {
 
 fn kinds(activity: &[ActivityEvent]) -> Vec<ActivityKind> {
     activity.iter().map(|activity| activity.kind).collect()
+}
+
+/// Issue #361 (PRD 12, F18 of the review): a bus URL in the text, a tool
+/// input or a tool result of a turn reaches no `turn_events` row, also when
+/// the text deltas cut the URL in parts. The drawer and the export read
+/// these rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_transcript_rows_hold_no_member_token() {
+    let token = "c0ffee".repeat(10);
+    let url = format!("http://127.0.0.1:4100/mcp/{token}");
+    let (head, tail) = url.split_at(url.find("/mc").unwrap() + 3);
+    let (middle, end) = tail.split_at(10);
+    let steps = vec![
+        FakeStep::Text(format!("my url is {head}")),
+        FakeStep::Text(middle.to_owned()),
+        FakeStep::Text(format!("{end} ok")),
+        FakeStep::Event(DriverEvent::ToolCall {
+            id: "t1".into(),
+            name: "Bash".into(),
+            input: json!({"command": format!("curl {url}"), url.clone(): [url.clone()]}),
+        }),
+        FakeStep::Event(DriverEvent::ToolResult {
+            id: "t1".into(),
+            ok: true,
+            summary: format!("{{\"url\":\"{url}\"}}"),
+        }),
+        FakeStep::End(StopReason::Completed),
+    ];
+    let h = Harness::start(config_for("a", script(vec![turn(steps)]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
+    let rows = h.store.supervisor().turn_events(&turn_id).await.unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let text: String = rows
+        .iter()
+        .map(|row| row.payload.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains(&token), "{text}");
+    assert_eq!(
+        rows[0].payload["text"],
+        "my url is http://127.0.0.1:4100/mcp/<token> ok"
+    );
+    assert_eq!(text.matches("/mcp/<token>").count(), 5, "{text}");
+    h.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

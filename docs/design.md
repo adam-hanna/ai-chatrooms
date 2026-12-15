@@ -177,7 +177,14 @@ pub trait AgentDriver: Send {
 pub trait DriverFactory: Send + Sync {
     fn descriptor(&self) -> &ProviderDescriptor;
     /// The no-turn check of PRD 5 (d). `env` has no route variable.
-    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState;
+    /// Issue #361: the check starts its CLI through `spawner`, as a
+    /// recorded child (`cli_env::service::run_check`).
+    async fn credential_state(
+        &self,
+        executable: &Path,
+        env: &AgentEnv,
+        spawner: &dyn ProcessSpawner,
+    ) -> CredentialState;
     /// Makes the driver of one member. It starts no session.
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>>;
 }
@@ -960,7 +967,7 @@ A quit in a turn thus loses the reply in progress, and no message.
 
 Spike #18 gives the mechanism (`docs/drivers.md`, "Process cleanup on macOS (#18)", "Recommendation"). No single part covers each exit path of the core, so the design has three parts: one stop procedure, a watchdog process, and a startup sweep. A kill of the process group alone is not sufficient: each CLI starts a tool command in a new session.
 
-Each agent process starts through one interface. A driver does not call `tokio::process::Command` itself. The short commands of `cli_env` (the probe shell, `--help`, `--version`, the credential check) are not agents: they run with a time limit and `kill_on_drop`, and the probe uses `platform::new_session`. All platform-specific code is in `process/platform.rs`: the process facts (`proc_pidinfo` on macOS, `/proc` on Linux), the signals, `setsid`, and the only `unsafe` blocks of the crate.
+Each agent process starts through one interface. A driver does not call `tokio::process::Command` itself. The short commands of `cli_env` (the probe shell, `--help`, `--version`, the credential check) are not agents: they run with a time limit, and the probe uses `platform::new_session`. `--help`, `--version` (issue #141) and the credential check of each factory (issue #361) are recorded children of `ProcessSpawner`: each has a `child_processes` row, the watchdog and the startup sweep know it, and the stop procedure stops it after its limit. The probe is the one exception (owner decision, #141). All platform-specific code is in `process/platform.rs`: the process facts (`proc_pidinfo` on macOS, `/proc` on Linux), the signals, `setsid`, and the only `unsafe` blocks of the crate.
 
 ```rust
 // process/mod.rs: what the drivers see

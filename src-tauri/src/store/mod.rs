@@ -208,6 +208,16 @@ impl Store {
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
+        // Issue #361 (PRD 12): the transcripts must not depend only on the
+        // mode of the folder. The database file gets mode 0600 before SQLite
+        // opens it, and SQLite gives each `-wal` and `-shm` that it makes the
+        // mode of the database file. An older wider mode is tightened.
+        let owned = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::process::platform::prepare_private_database(&owned)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
 
         // `synchronous = FULL` makes each commit durable before the call returns,
         // also after a power loss. A message must be committed before any delivery
@@ -348,6 +358,73 @@ mod tests {
             store.schema_version().await.unwrap(),
             last_embedded_version()
         );
+        store.close().await;
+    }
+
+    /// Issue #361 (PRD 12, F5 of the review): the database file, the WAL
+    /// file and the shared memory file have mode 0600, in a folder with mode
+    /// 0755, also after a checkpoint and after a close and an open. An older
+    /// file with a wider mode gets mode 0600 at the open.
+    #[tokio::test]
+    async fn the_database_files_have_mode_0600_in_a_folder_that_others_can_read() {
+        use crate::process::platform::{mode_of, set_mode};
+
+        let dir = tempfile::tempdir().unwrap();
+        set_mode(dir.path(), 0o755).unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        let side = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        };
+        let (wal, shm) = (side("-wal"), side("-shm"));
+        let write = |store: &Store, value: &'static str| {
+            let pool = store.writer.clone();
+            async move {
+                sqlx::query("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('probe', ?)")
+                    .bind(value)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let assert_private = |when: &str| {
+            for file in [&path, &wal, &shm] {
+                assert_eq!(mode_of(file).unwrap(), 0o600, "{when}: {}", file.display());
+            }
+        };
+
+        let store = Store::open(&path).await.unwrap();
+        write(&store, "one").await;
+        assert_private("a new database");
+
+        // A checkpoint that empties the WAL file, then a new write.
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        write(&store, "two").await;
+        assert_private("after a checkpoint");
+        store.close().await;
+
+        // Files of an older run with mode 0644. An empty WAL file and an
+        // empty shared memory file are valid for SQLite.
+        set_mode(&path, 0o644).unwrap();
+        for file in [&wal, &shm] {
+            if !file.exists() {
+                std::fs::write(file, b"").unwrap();
+            }
+            set_mode(file, 0o644).unwrap();
+        }
+        let store = Store::open(&path).await.unwrap();
+        write(&store, "three").await;
+        assert_private("an older database with mode 0644");
+        store.close().await;
+
+        // SQLite removes the WAL file at the last close and makes it again.
+        let store = Store::open(&path).await.unwrap();
+        write(&store, "four").await;
+        assert_private("a WAL file that SQLite made again");
         store.close().await;
     }
 

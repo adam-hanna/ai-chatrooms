@@ -44,7 +44,7 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Map, Value, json};
 
-use super::protocol::{ProtocolError, redact_bus_url};
+use super::protocol::{ProtocolError, redact_bus_url, redact_bus_url_in};
 use crate::drivers::{CompactionCause, DriverEvent, ErrorKind, StopReason};
 use crate::model::{InputId, TurnId, UnixMillis};
 
@@ -963,6 +963,10 @@ impl ThreadParser {
             return Ok(Vec::new());
         }
         self.remember_tool(id);
+        // Issue #361: no member token in the transcript. The kept changes of
+        // a file change (for its approval request) stay as they are.
+        let mut input = input;
+        redact_bus_url_in(&mut input);
         Ok(vec![DriverEvent::ToolCall {
             id: id.to_owned(),
             name,
@@ -3079,6 +3083,34 @@ mod tests {
         let text = format!("{events:?}");
         assert!(!text.contains(TOKEN), "{text}");
         assert_eq!(text.matches("/mcp/<redacted>").count(), 3, "{text}");
+    }
+
+    /// Issue #361 (F18 of the review): the input of a tool call holds no
+    /// bus token: a command, the arguments of an MCP tool, a file change.
+    #[test]
+    fn tool_inputs_hold_no_bus_token() {
+        let url = format!("http://127.0.0.1:54810/mcp/{TOKEN}");
+        let mut parser = running();
+        let mut events = Vec::new();
+        for item in [
+            json!({ "type": "commandExecution", "id": "c1", "command": format!("curl {url}"),
+                "cwd": "/w" }),
+            json!({ "type": "mcpToolCall", "id": "m1", "server": "room", "tool": "send",
+                "arguments": { "body": format!("see {url}"), "to": [url.clone()] } }),
+            json!({ "type": "fileChange", "id": "f1",
+                "changes": [{ "path": "/w/a.json", "kind": { "type": "add" },
+                    "diff": format!("{{\"url\":\"{url}\"}}") }] }),
+        ] {
+            events.extend(
+                parser
+                    .on_notification("item/started", &json!({ "turnId": "v1", "item": item }))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(events.len(), 3, "{events:?}");
+        let text = format!("{events:?}");
+        assert!(!text.contains(TOKEN), "{text}");
+        assert_eq!(text.matches("/mcp/<redacted>").count(), 4, "{text}");
     }
 
     #[test]

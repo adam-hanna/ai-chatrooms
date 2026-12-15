@@ -2499,6 +2499,30 @@ pub fn redact_bus_url(text: &str) -> String {
     redact_after(&redact_after(text, "/mcp/"), "\\/mcp\\/")
 }
 
+/// Issue #361 (PRD 12, F18 of the review): [`redact_bus_url`] on each text
+/// of `value`, also on the names of object members. The input of a tool
+/// call then holds no member token when the supervisor stores it.
+pub fn redact_bus_url_in(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text.contains("mcp") {
+                *text = redact_bus_url(text);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_bus_url_in),
+        Value::Object(members) => {
+            if members.keys().any(|name| name.contains("mcp")) {
+                let old = std::mem::take(members);
+                for (name, item) in old {
+                    members.insert(redact_bus_url(&name), item);
+                }
+            }
+            members.values_mut().for_each(redact_bus_url_in);
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 fn redact_after(text: &str, mark: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

@@ -21,7 +21,9 @@ use ai_chatrooms::model::{
     CompactionCause, Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId,
     TurnId,
 };
-use ai_chatrooms::process::{ProcessManager, ProcessSpawner, platform};
+use ai_chatrooms::process::{
+    ChildSpec, ManagedChild, ProcessError, ProcessManager, ProcessSpawner, platform,
+};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -731,6 +733,41 @@ async fn a_server_error_with_the_bus_url_gives_no_token_in_the_error_or_the_log(
     // The fake wrote the URL to stderr: the trace line holds no part of it.
     assert!(logs.contains("Codex stderr"), "{logs}");
     assert!(!logs.contains(TOKEN_PREFIX), "{logs}");
+}
+
+/// Issue #361 (F19 of the review): a refused handshake logs its kind at
+/// WARN and the text of the CLI (a path, a line of the configuration) only
+/// at debug.
+#[tokio::test]
+async fn a_failed_handshake_logs_the_text_of_the_cli_only_at_debug() {
+    let capture = capture_trace();
+    let harness = Harness::new(&[("FAKE_CODEX_INIT", "refuse")]).await;
+    let (ctx, _receiver) = harness.context();
+    let Err(error) = harness.factory.create(ctx).await else {
+        panic!("the handshake did not fail");
+    };
+    assert!(matches!(error, DriverError::Protocol(_)), "{error:?}");
+    harness.assert_clean().await;
+    let logs = capture.logs.text();
+    let lines: Vec<&str> = logs.lines().collect();
+    assert!(
+        lines.iter().any(|line| line.contains(" WARN ")
+            && line.contains("handshake failed")
+            && line.contains("refused")),
+        "{logs}"
+    );
+    let secret: Vec<&&str> = lines
+        .iter()
+        .filter(|line| line.contains("CONFIG-SECRET"))
+        .collect();
+    // The capture works: the debug line holds the text.
+    assert!(!secret.is_empty(), "{logs}");
+    for line in secret {
+        assert!(
+            line.contains(" DEBUG ") || line.contains(" TRACE "),
+            "CLI text above debug: {line}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2480,7 +2517,7 @@ async fn credential_state_reads_each_output_of_login_status() {
         let harness = Harness::new(&[("FAKE_CODEX_LOGIN", login)]).await;
         let state = harness
             .factory
-            .credential_state(&fake_cli(), &harness.env)
+            .credential_state(&fake_cli(), &harness.env, harness.manager.as_ref())
             .await;
         assert_eq!(state, expected, "{login}");
     }
@@ -2493,15 +2530,77 @@ async fn credential_state_reads_each_output_of_login_status() {
     let begin = Instant::now();
     let state = harness
         .factory
-        .credential_state(&fake_cli(), &harness.env)
+        .credential_state(&fake_cli(), &harness.env, harness.manager.as_ref())
         .await;
     assert_eq!(state, CredentialState::Unknown);
     assert!(begin.elapsed() < Duration::from_secs(5));
     let state = harness
         .factory
-        .credential_state(&harness.dir.path().join("no-such-cli"), &harness.env)
+        .credential_state(
+            &harness.dir.path().join("no-such-cli"),
+            &harness.env,
+            harness.manager.as_ref(),
+        )
         .await;
     assert_eq!(state, CredentialState::Unknown);
+}
+
+/// Issue #361 (F12 of the review): the credential check starts through the
+/// spawner of `process/`: a recorded child with the owner `provider:codex`,
+/// in `/`. A check that does not end in time is stopped by the stop
+/// procedure, and no child is left.
+#[tokio::test]
+async fn the_credential_check_is_a_recorded_child_of_the_spawner() {
+    let options = CodexOptions {
+        credential_timeout: Duration::from_millis(300),
+        ..options()
+    };
+    for (login, expected) in [
+        ("none", CredentialState::LoginNeeded),
+        ("hang", CredentialState::Unknown),
+    ] {
+        let harness = Harness::with_options(&[("FAKE_CODEX_LOGIN", login)], options.clone()).await;
+        let spawner = RecordingSpawner::new(Arc::clone(&harness.manager));
+        let state = harness
+            .factory
+            .credential_state(&fake_cli(), &harness.env, &spawner)
+            .await;
+        assert_eq!(state, expected, "{login}");
+        let specs = spawner.specs();
+        assert_eq!(specs.len(), 1, "{login}: {specs:?}");
+        assert_eq!(specs[0].owner, "provider:codex");
+        assert_eq!(specs[0].args, ["login", "status"]);
+        assert_eq!(specs[0].cwd, Path::new("/"));
+        assert!(harness.manager.live_children().is_empty(), "{login}");
+    }
+}
+
+/// Issue #361: a spawner that records each spec and starts the child
+/// through the process manager.
+struct RecordingSpawner {
+    inner: Arc<ProcessManager>,
+    specs: std::sync::Mutex<Vec<ChildSpec>>,
+}
+
+impl RecordingSpawner {
+    fn new(inner: Arc<ProcessManager>) -> Self {
+        Self {
+            inner,
+            specs: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn specs(&self) -> Vec<ChildSpec> {
+        self.specs.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ProcessSpawner for RecordingSpawner {
+    async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
+        self.specs.lock().unwrap().push(spec.clone());
+        self.inner.spawn(spec).await
+    }
 }
 
 /// The driver never writes the configuration of the user (PRD 12;

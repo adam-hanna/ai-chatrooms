@@ -54,6 +54,8 @@
 #                        `thread/resume` sends the start statuses `starting`
 #                        of the bus and of `mail` and then fails with a
 #                        removed server, the second one works.
+#   FAKE_CODEX_INIT      refuse: `initialize` gets an error with a text that
+#                        names a configuration line and a path (#361).
 #   FAKE_CODEX_RESUME_OTHER  When set, `thread/resume` opens another thread.
 #   FAKE_CODEX_RUNAWAY   The text deltas of a `runaway` turn. Default: 2000.
 #   FAKE_CODEX_SILENT    A method that gets no answer.
@@ -843,6 +845,10 @@ while IFS= read -r line; do
 	fi
 	case "$method" in
 	initialize)
+		if [ "${FAKE_CODEX_INIT:-}" = refuse ]; then
+			send "{\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"bad line CONFIG-SECRET in /fake/project-of-the-user/.codex/config.toml\"}}"
+			continue
+		fi
 		send "{\"id\":$id,\"result\":{\"userAgent\":\"fake/0.158.0\",\"codexHome\":\"/fake/.codex\",\"platformFamily\":\"unix\",\"platformOs\":\"macos\"}}"
 		send '{"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1}'
 		if [ "$account" = chatgpt ]; then

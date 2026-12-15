@@ -145,8 +145,8 @@ use crate::hub::{Claim, HubHandle, ItemRouting, RosterEntry, TurnItem};
 use crate::model::{
     ActivityEvent, ActivityKind, CatchUpKind, ContextRevs, FirstTurnKind, HoldReason, InputId,
     Member, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
-    PermissionPreset, ProviderId, Room, Route, SessionId, SessionOrigin, SessionRowId, StopReason,
-    TurnEventKind, TurnId, TurnTrigger, UnixMillis,
+    ProviderId, Room, Route, SessionId, SessionOrigin, SessionRowId, StopReason, TurnEventKind,
+    TurnId, TurnTrigger, UnixMillis,
 };
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
@@ -2431,9 +2431,14 @@ impl Actor {
         &mut self,
         turn: &TurnId,
         kind: TurnEventKind,
-        payload: serde_json::Value,
+        mut payload: serde_json::Value,
         event: DriverEvent,
     ) {
+        // Issue #361 (PRD 12): a bus URL that an agent prints (its own, or
+        // one that it read) reaches no row of the transcript and so no
+        // export. The drivers remove it from their events too; this covers
+        // each provider and the text that the supervisor joins.
+        crate::bus_mcp::tokens::redact_token_paths_in(&mut payload);
         let idx = self.turn_log(turn).next_idx;
         match self
             .supervisor_store
@@ -2562,11 +2567,9 @@ impl LaunchJob {
             effort: self.member.effort,
             instructions,
             bus_url,
-            // M1 runs each agent on Full auto (design 2.2, interim rule).
-            permission_preset: self
-                .member
-                .permission_preset
-                .unwrap_or(PermissionPreset::FullAuto),
+            // Issue #361: a row with no preset gets "Edit in worktree",
+            // never Full auto (PRD 6.4).
+            permission_preset: self.member.launch_preset(),
         };
         let (sender, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let context = DriverContext {
@@ -2718,6 +2721,7 @@ pub fn backoff_delay(failures: u32) -> Duration {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::model::PermissionPreset;
 
     /// A bus with no server, for the actor of a unit test.
     struct NoBus;
@@ -3326,5 +3330,35 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&launched.env, &marked));
         assert!(!Arc::ptr_eq(&launched.env, &actor.ctx.providers.env()));
         assert_eq!(launched.route, crate::model::Route::ApiKey);
+    }
+
+    /// Issue #361 (PRD 6.4, F15 of the review): an agent row with no preset
+    /// launches on "Edit in worktree", never on Full auto. A row with a
+    /// preset keeps it.
+    #[tokio::test]
+    async fn a_member_with_no_preset_launches_on_edit_in_worktree() {
+        let (_dir, _hub, actor, _fake) = test_actor().await;
+        for (row, launched) in [
+            (None, PermissionPreset::EditWorktree),
+            (Some(PermissionPreset::FullAuto), PermissionPreset::FullAuto),
+            (Some(PermissionPreset::Ask), PermissionPreset::Ask),
+        ] {
+            let mut member = actor.member.clone();
+            member.permission_preset = row;
+            let job = LaunchJob {
+                ctx: actor.ctx.clone(),
+                member: member.clone(),
+                room: actor.room.clone(),
+                roster: actor.roster.clone(),
+                call: LaunchCall::Start,
+                deadline: Duration::from_secs(60),
+            };
+            let LaunchStep::Ready(prepared) = job.prepare().await else {
+                panic!("the launch of {row:?} failed");
+            };
+            assert_eq!(prepared.cfg.permission_preset, launched, "{row:?}");
+            // The agent form shows the preset that the launch uses.
+            assert_eq!(member.agent_settings().permission_preset, launched);
+        }
     }
 }

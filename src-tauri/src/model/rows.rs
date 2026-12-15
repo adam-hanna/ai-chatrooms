@@ -143,15 +143,26 @@ pub struct MemberStatus {
 }
 
 impl Member {
+    /// The preset that a launch of this member uses. Issue #361 (PRD 6.4,
+    /// F15 of the review): a row with no preset never runs on Full auto. The
+    /// hub writes the preset of each agent since M1 (#101), so only a
+    /// changed or damaged row has none. It gets the default preset of PRD
+    /// 6.4, "Edit in worktree", which is narrower than Full auto. The agent
+    /// form shows the same preset ([`Self::agent_settings`]).
+    pub fn launch_preset(&self) -> PermissionPreset {
+        self.permission_preset
+            .unwrap_or(PermissionPreset::EditWorktree)
+    }
+
     /// The settings of an agent (`docs/design-m3.md`, section 3.2). A row
-    /// with no preset (the human) gives Full auto, as the launch does.
+    /// with no preset gives [`Self::launch_preset`], as the launch does.
     pub fn agent_settings(&self) -> AgentSettings {
         AgentSettings {
             role: self.role.clone(),
             prompt: self.prompt.clone(),
             model: self.model.clone(),
             effort: self.effort,
-            permission_preset: self.permission_preset.unwrap_or(PermissionPreset::FullAuto),
+            permission_preset: self.launch_preset(),
             context_policy: self.context_policy,
             compact_threshold: self.compact_threshold,
         }

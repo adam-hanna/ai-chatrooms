@@ -53,6 +53,46 @@ export function noteOf(
 }
 
 /**
+ * Issue #361 (PRD 12, F7 of the review): the hint of Always allow for a
+ * command. The rule compares the text of the command only, not the files
+ * that the command runs.
+ */
+export const ALWAYS_ALLOW_COMMAND_HINT =
+  "The rule does not check the files that the command runs. If the agent changes them later, the same command runs the changed files with no request.";
+
+/**
+ * Issue #361 (F17 of the review): the hint of Always allow for a command
+ * whose input has no working directory. The rule then also matches the same
+ * command in another folder.
+ */
+export const ALWAYS_ALLOW_ANY_FOLDER_HINT =
+  "This request shows no working directory, so the rule also allows the same command in another folder.";
+
+/**
+ * The extra hint of Always allow for a request: for a command, the hint of
+ * the files that it runs, and the hint of the folder when the input has no
+ * `cwd` text. Empty for each other request.
+ */
+export function alwaysAllowCommandHint(command: boolean, input: string): string {
+  if (!command) {
+    return "";
+  }
+  let folder = false;
+  try {
+    const value: unknown = JSON.parse(input);
+    folder =
+      typeof value === "object" &&
+      value !== null &&
+      typeof (value as Record<string, unknown>).cwd === "string";
+  } catch {
+    folder = false;
+  }
+  return folder
+    ? ` ${ALWAYS_ALLOW_COMMAND_HINT}`
+    : ` ${ALWAYS_ALLOW_COMMAND_HINT} ${ALWAYS_ALLOW_ANY_FOLDER_HINT}`;
+}
+
+/**
  * The local state of one request in the tray. `reason`: the reason field is
  * open. `sending`: an answer waits for the core. `sent`: the core took the
  * answer, and the row goes when `approval://changed` comes. `failed`: the
@@ -441,6 +481,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   const tool = visibleText(approval.tool);
   const view = inputView(approval.input);
   const note = noteOf(approval, view.kind === "command", props.provider);
+  const commandHint = alwaysAllowCommandHint(view.kind === "command", approval.input);
 
   // The reason field opens: it takes the focus.
   useEffect(() => {
@@ -578,7 +619,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
       )}
       <p className="hint" id={`${id}-always`}>
         {agentKnown
-          ? `Always allow lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.`
+          ? `Always allow lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.${commandHint}`
           : "Always allow is off: the app does not know the name of this agent."}
       </p>
       {row.phase === "sending" && (

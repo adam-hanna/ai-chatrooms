@@ -424,6 +424,56 @@ pub fn open_private_append_file(path: &std::path::Path) -> std::io::Result<std::
     Ok(file)
 }
 
+/// Issue #361 (PRD 12, F5 of the review): makes the database file `path`
+/// with mode 0600 when it does not exist, and gives mode 0600 to the
+/// database file and to its `-wal` and `-shm` files when their mode is
+/// wider. Call it before SQLite opens the database.
+///
+/// SQLite makes the `-wal` and `-shm` files itself, also again after a
+/// checkpoint or a close removes them. It gives each new one the permission
+/// bits of the database file (`findCreateFileMode` and the shared memory
+/// open of the Unix VFS), less the umask. So a database file with mode 0600
+/// gives a `-wal` and a `-shm` with mode 0600 or narrower, each time, with
+/// no step after the open. An existing `-wal` or `-shm` from an older run
+/// keeps its mode in SQLite: this call tightens it.
+///
+/// A symbolic link at the place of a file is refused (`O_NOFOLLOW`). A
+/// missing `-wal` or `-shm` is not an error.
+pub fn prepare_private_database(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let tighten = |file: &std::fs::File| -> std::io::Result<()> {
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    };
+    // `create(true)` with no truncate: an existing database keeps its
+    // content. A new empty file is a new database for SQLite.
+    let database = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    tighten(&database)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(std::path::PathBuf::from(name))
+        {
+            Ok(file) => tighten(&file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Issue #319: gives the directory `path`, which the app owns, mode 0700
 /// when its mode is wider (best effort). Do not use it for a folder that
 /// the user chose, such as the data directory.
@@ -602,6 +652,14 @@ pub(crate) fn session_id(pid: u32) -> Option<u32> {
 pub(crate) fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// The permission bits of a file (no link is followed). Tests check the
+/// mode of the database files with it.
+#[cfg(test)]
+pub(crate) fn mode_of(path: &std::path::Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
 }
 
 /// Makes a symbolic link at `link` to `target`. Tests use it.

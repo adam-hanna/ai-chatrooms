@@ -1950,6 +1950,32 @@ pub(crate) fn redact_bus_urls(text: &str) -> String {
     out
 }
 
+/// Issue #361 (PRD 12, F18 of the review): [`redact_bus_urls`] on each text
+/// of `value`, also on the names of object members. A tool input or a tool
+/// result that holds the bus URL of the agent (for example the output of
+/// `cat` on the MCP configuration file) then holds no member token when the
+/// supervisor stores it in the transcript.
+pub(crate) fn redact_bus_urls_in(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text.contains("/mcp/") {
+                *text = redact_bus_urls(text);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_bus_urls_in),
+        Value::Object(members) => {
+            if members.keys().any(|name| name.contains("/mcp/")) {
+                let old = std::mem::take(members);
+                for (name, item) in old {
+                    members.insert(redact_bus_urls(&name), item);
+                }
+            }
+            members.values_mut().for_each(redact_bus_urls_in);
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// `text`, cut at a character boundary to at most `max` bytes. A cut text ends
 /// with `…`.
 pub(crate) fn truncate(text: &str, max: usize) -> String {

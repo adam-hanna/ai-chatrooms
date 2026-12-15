@@ -240,15 +240,18 @@ mod tests {
         );
     }
 
+    /// Issue #361 (PRD 6.4, F15 of the review): a row with no preset shows
+    /// "Edit in worktree", the preset that its launch uses. Before #361 it
+    /// was Full auto.
     #[test]
-    fn no_stored_preset_is_full_auto() {
+    fn no_stored_preset_is_edit_in_worktree() {
         let member = Member {
             permission_preset: None,
             ..agent()
         };
         assert_eq!(
             settings_of(Some(member), &id()).unwrap().permission_preset,
-            PermissionPreset::FullAuto
+            PermissionPreset::EditWorktree
         );
     }
 

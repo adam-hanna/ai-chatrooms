@@ -32,6 +32,71 @@ pub const PATH_PREFIX: &str = "/mcp/";
 /// The SHA-256 hash of the token text.
 type TokenHash = [u8; 32];
 
+/// The text that replaces a member token in a stored text.
+pub const TOKEN_MARK: &str = "<token>";
+
+/// Issue #361 (PRD 12, F18 of the review): replaces the token after each
+/// [`PATH_PREFIX`] (also the JSON form `\/mcp\/`) in `text` with
+/// [`TOKEN_MARK`]. The supervisor applies it to each transcript row before
+/// the store gets it, so that a token that an agent prints reaches no row
+/// and no export. A second run gives the same text.
+pub fn redact_token_paths(text: &str) -> String {
+    if !text.contains("mcp") {
+        return text.to_owned();
+    }
+    redact_after(&redact_after(text, PATH_PREFIX), "\\/mcp\\/")
+}
+
+/// [`redact_token_paths`] on each text of `value`, also on the names of
+/// object members.
+pub fn redact_token_paths_in(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            if text.contains("mcp") {
+                *text = redact_token_paths(text);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_token_paths_in),
+        Value::Object(members) => {
+            if members.keys().any(|name| name.contains("mcp")) {
+                let old = std::mem::take(members);
+                for (name, item) in old {
+                    members.insert(redact_token_paths(&name), item);
+                }
+            }
+            members.values_mut().for_each(redact_token_paths_in);
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn redact_after(text: &str, mark: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(mark) {
+        let after = start + mark.len();
+        out.push_str(&rest[..after]);
+        let mut tail = &rest[after..];
+        // A text that is redacted already keeps its mark one time.
+        if let Some(stripped) = tail.strip_prefix(TOKEN_MARK) {
+            out.push_str(TOKEN_MARK);
+            tail = stripped;
+        }
+        let token_len = tail
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%'))
+            })
+            .unwrap_or(tail.len());
+        if token_len > 0 && !out.ends_with(TOKEN_MARK) {
+            out.push_str(TOKEN_MARK);
+        }
+        rest = &tail[token_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The hash and the member of one token.
 struct Entry {
     hash: TokenHash,
@@ -189,6 +254,45 @@ mod tests {
 
     fn table() -> TokenTable {
         TokenTable::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 4100)))
+    }
+
+    /// Issue #361: each form of a token path is redacted, and a second run
+    /// changes nothing.
+    #[test]
+    fn redact_token_paths_removes_each_token_and_keeps_the_rest() {
+        let token = "ab".repeat(TOKEN_BYTES);
+        let cases = [
+            (
+                format!("http://127.0.0.1:4100/mcp/{token}"),
+                "http://127.0.0.1:4100/mcp/<token>".to_owned(),
+            ),
+            (
+                format!("a /mcp/{token}, b \"/mcp/x-1\" c"),
+                "a /mcp/<token>, b \"/mcp/<token>\" c".to_owned(),
+            ),
+            (
+                format!("{{\"u\":\"http:\\/\\/h\\/mcp\\/{token}\"}}"),
+                "{\"u\":\"http:\\/\\/h\\/mcp\\/<token>\"}".to_owned(),
+            ),
+            (format!("/mcp/{token}?x=1"), "/mcp/<token>?x=1".to_owned()),
+            ("/mcp/ and /mcp".to_owned(), "/mcp/ and /mcp".to_owned()),
+            ("no path".to_owned(), "no path".to_owned()),
+            ("é/mcp/é".to_owned(), "é/mcp/é".to_owned()),
+        ];
+        for (text, expected) in cases {
+            let once = redact_token_paths(&text);
+            assert_eq!(once, expected, "{text}");
+            assert_eq!(redact_token_paths(&once), once);
+        }
+        let mut value = serde_json::json!({
+            "text": format!("url /mcp/{token}"),
+            "list": [format!("/mcp/{token}"), 1, null],
+            format!("/mcp/{token}"): {"inner": format!("x/mcp/{token}")},
+        });
+        redact_token_paths_in(&mut value);
+        let text = value.to_string();
+        assert!(!text.contains(&token), "{text}");
+        assert_eq!(text.matches("/mcp/<token>").count(), 4, "{text}");
     }
 
     fn member(id: &str) -> MemberRef {
