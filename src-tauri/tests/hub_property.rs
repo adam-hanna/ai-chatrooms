@@ -204,9 +204,10 @@ enum Seen {
         pending: u32,
         decisions: usize,
     },
-    /// M4 (#331): `SupervisorLink::urgent`. `committed`: at that moment the
-    /// store holds a `pending` delivery of an urgent message for the member.
-    Urgent { member: MemberId, committed: bool },
+    /// M4 (#331): `SupervisorLink::urgent`. `pending`: at that moment, the
+    /// `seq` of each urgent message with a committed `pending` delivery for
+    /// the member.
+    Urgent { member: MemberId, pending: Vec<Seq> },
     /// M4 (#331): `room://deleted`.
     Deleted { room: RoomId },
 }
@@ -371,12 +372,13 @@ impl SupervisorLink for Recorder {
         // Commit before delivery (PRD 5, design-m4 7.4): the member that the
         // hub tells about an urgent message finds a committed `pending`
         // delivery of an urgent message.
-        let mut committed = false;
+        let mut pending = Vec::new();
         if let Some(store) = self.store() {
             let room = lock(&self.rooms).get(&member).cloned();
             let read = read_now(async {
+                let mut seqs = Vec::new();
                 let Some(room) = room else {
-                    return Ok::<_, StoreError>(false);
+                    return Ok::<_, StoreError>(seqs);
                 };
                 for message in store.messages(&room, Some(0), 10_000, None).await? {
                     if !message.urgent {
@@ -386,19 +388,19 @@ impl SupervisorLink for Recorder {
                     if deliveries.iter().any(|delivery| {
                         delivery.recipient == member && delivery.state == DeliveryState::Pending
                     }) {
-                        return Ok(true);
+                        seqs.push(message.seq);
                     }
                 }
-                Ok(false)
+                Ok(seqs)
             });
             match read {
-                Ok(found) => committed = found,
+                Ok(found) => pending = found,
                 Err(error) => {
                     self.problem(format!("urgent({member}): the store read failed: {error}"));
                 }
             }
         }
-        lock(&self.seen).push(Seen::Urgent { member, committed });
+        lock(&self.seen).push(Seen::Urgent { member, pending });
     }
 }
 
@@ -3407,11 +3409,15 @@ enum Op2 {
     /// claim, when no turn runs), with `normal` a message that is not
     /// urgent to it while the turn runs (the urgent claim must leave it),
     /// an urgent post of the human to it, the urgent claim, and the end
-    /// `end` of `SteerEnd`.
+    /// end `end % STEER_TURN_ENDS` of `SteerEnd`. With an end of
+    /// [`STEER_TURN_OPEN`] or more, the steer stays open, and `then` picks
+    /// the operation that meets it directly ([`SteerThen`]). The later
+    /// operations of the case also meet it.
     SteerTurn {
         agent: usize,
         normal: bool,
         end: u8,
+        then: SteerThen,
     },
     /// Delete room. `close`: the human closes the room first.
     Delete {
@@ -3585,6 +3591,36 @@ fn m3_op() -> impl Strategy<Value = Op2> {
     ]
 }
 
+/// The count of the ends of `Op2::SteerTurn`: the six ends of `SteerEnd`
+/// (0 to 5), and four that leave the steer open (6 to 9).
+const STEER_TURN_ENDS: u8 = 10;
+/// The first end of `Op2::SteerTurn` that leaves the steer open.
+const STEER_TURN_OPEN: u8 = 6;
+
+/// The operation directly after a `SteerTurn` that leaves its steer open.
+#[derive(Debug, Clone, Copy)]
+enum SteerThen {
+    /// No operation: the next operations of the case meet the steer.
+    Nothing,
+    Crash,
+    StopTurn,
+    Remove,
+    Room(RoomAction),
+    Delete,
+}
+
+fn steer_then() -> impl Strategy<Value = SteerThen> {
+    prop_oneof![
+        1 => Just(SteerThen::Nothing),
+        1 => Just(SteerThen::Crash),
+        1 => Just(SteerThen::StopTurn),
+        1 => Just(SteerThen::Remove),
+        1 => Just(SteerThen::Room(RoomAction::Close)),
+        1 => Just(SteerThen::Room(RoomAction::Pause)),
+        1 => Just(SteerThen::Delete),
+    ]
+}
+
 /// #331: the M4 operations of the test.
 fn m4_op() -> impl Strategy<Value = Op2> {
     let agent = || 0..M2_MAX_AGENTS;
@@ -3605,8 +3641,8 @@ fn m4_op() -> impl Strategy<Value = Op2> {
             .prop_map(|(from, to, fyi, reply_to)| Op2::Urgent { from, to, fyi, reply_to }),
         3 => agent().prop_map(|agent| Op2::UrgentClaim { agent }),
         3 => (agent(), any::<u8>()).prop_map(|(agent, end)| Op2::SteerEnd { agent, end }),
-        6 => (agent(), any::<bool>(), any::<u8>())
-            .prop_map(|(agent, normal, end)| Op2::SteerTurn { agent, normal, end }),
+        10 => (agent(), any::<bool>(), any::<u8>(), steer_then())
+            .prop_map(|(agent, normal, end, then)| Op2::SteerTurn { agent, normal, end, then }),
         1 => proptest::bool::weighted(0.8).prop_map(|close| Op2::Delete { close }),
     ]
 }
@@ -3617,7 +3653,7 @@ fn case4() -> impl Strategy<Value = Case2> {
         2..=M2_MAX_AGENTS,
         proptest::option::weighted(0.5, 0..M2_MAX_AGENTS),
         settings_pick(),
-        vec(prop_oneof![3 => op2(), 1 => m3_op(), 3 => m4_op()], 1..=40),
+        vec(prop_oneof![3 => op2(), 1 => m3_op(), 4 => m4_op()], 1..=40),
     )
         .prop_map(|(agents, moderator, settings, ops)| Case2 {
             agents,
@@ -4733,13 +4769,15 @@ impl Runner2 {
             .count();
         for seen in self.h.rec.take_seen() {
             match seen {
-                Seen::Urgent { member, committed } => {
-                    // Design-m4 7.4: after the commit, and after the wakes
-                    // of the same post.
+                Seen::Urgent { member, pending } => {
+                    // Design-m4 7.4: after the commit of the post, and after
+                    // the wakes of the same post. Only an urgent post calls
+                    // `urgent`, and its message is the last one of the model.
                     let name = self.name_of_id(&member.0);
+                    let seq = self.model.len();
                     assert!(
-                        committed,
-                        "{}: urgent({name}) came, but the store has no pending urgent delivery for it",
+                        pending.contains(&seq),
+                        "{}: urgent({name}) came, but the store has no pending delivery of message {seq} for it (pending urgent: {pending:?})",
                         self.step
                     );
                     seen_urgents.push(name);
@@ -4886,8 +4924,20 @@ impl Runner2 {
     /// #331: the urgent flag of each message, and the batches.
     ///
     /// - An urgent delivery is in at most one batch: the open batches of an
-    ///   agent (turns and steers) have no item in common.
+    ///   agent (turns and steers) have no urgent item in common. A message
+    ///   that is not urgent can be in two: the moderator claims a
+    ///   `needs_routing` delivery, the human routes the message to the
+    ///   moderator during that turn, and the next claim of the moderator
+    ///   takes the message again while the first batch is open (M2
+    ///   behaviour; the M2 runner checks each claim against the model).
     /// - A steer batch holds only deliveries of urgent messages.
+    ///
+    /// The urgent flags come from the store. The two batch rules read the
+    /// model (`self.model.open`), not the product: they check that the model
+    /// stays sound. The product check of the batches is in `urgent_claim`
+    /// (the items of each steer batch are exactly the claimable deliveries
+    /// of the model, and no open batch holds one of them) and in the turn
+    /// claims of the M2 runner.
     async fn check_m4(&mut self) {
         let urgent: Vec<Seq> = sqlx::query_scalar(
             "SELECT seq FROM messages WHERE room_id = ? AND urgent = 1 ORDER BY seq",
@@ -4905,7 +4955,7 @@ impl Runner2 {
             for open in &self.model.open[agent] {
                 for seq in &open.items {
                     assert!(
-                        items.insert(*seq),
+                        !self.model.msg(*seq).urgent || items.insert(*seq),
                         "{}: message {seq} is in two open batches of {}",
                         self.step,
                         self.names[agent]
@@ -5109,8 +5159,14 @@ impl Runner2 {
                 None => self.check(&[]).await,
             },
             Op2::SteerEnd { agent, end } => self.steer_end(agent % self.n(), *end).await,
-            Op2::SteerTurn { agent, normal, end } => {
-                self.steer_turn(agent % self.n(), *normal, *end).await;
+            Op2::SteerTurn {
+                agent,
+                normal,
+                end,
+                then,
+            } => {
+                self.steer_turn(agent % self.n(), *normal, *end, *then)
+                    .await;
             }
             Op2::Delete { close } => self.delete(*close).await,
         }
@@ -5298,15 +5354,25 @@ impl Runner2 {
             },
         };
         // #331 (`check_urgent`, after the M1 checks): the human only, a
-        // running room, not `fyi`, and a recipient other than the sender.
-        if urgent
-            && error.is_none()
-            && (from != Who::Human
-                || self.model.state != RoomState::Running
-                || kind == MessageKind::Fyi
-                || resolved.is_empty())
-        {
-            error = err("InvalidArguments");
+        // running room, not `fyi`, and a recipient other than the sender,
+        // in this order. The text of the refusal names the first rule that
+        // fails, so the test compares the text too.
+        let mut urgent_refusal: Option<&str> = None;
+        if urgent && error.is_none() {
+            urgent_refusal = if from != Who::Human {
+                Some("only the human can send an urgent message")
+            } else if self.model.state != RoomState::Running {
+                Some("an urgent message needs a running room; resume the room first")
+            } else if kind == MessageKind::Fyi {
+                Some("an fyi message cannot be urgent; select another kind")
+            } else if resolved.is_empty() {
+                Some("an urgent message needs a recipient")
+            } else {
+                None
+            };
+            if urgent_refusal.is_some() {
+                error = err("InvalidArguments");
+            }
         }
         let to_set: BTreeSet<Who> = resolved.iter().copied().collect();
         if error.is_none() && self.model.settings.duplicate_window_secs > 0 {
@@ -5346,6 +5412,9 @@ impl Runner2 {
                 (RoutingState::NeedsHuman, Vec::new())
             };
         if let Some(expected) = error {
+            if let (Some(text), Err(HubError::InvalidArguments(got))) = (urgent_refusal, &answer) {
+                assert_eq!(got, text, "{}: the refusal of the urgent post", self.step);
+            }
             self.refused(answer, &expected).await;
             return;
         }
@@ -7698,7 +7767,7 @@ impl Runner2 {
     }
 
     /// `Op2::SteerTurn`.
-    async fn steer_turn(&mut self, agent: usize, normal: bool, end: u8) {
+    async fn steer_turn(&mut self, agent: usize, normal: bool, end: u8, then: SteerThen) {
         let runs = |runner: &Self| {
             runner.actor_runs(agent)
                 && runner.model.open[agent]
@@ -7723,8 +7792,42 @@ impl Runner2 {
         if runs(self) {
             self.step.push_str(": the urgent claim");
             self.urgent_claim(agent).await;
-            self.step.push_str(": the end");
-            self.steer_end(agent, end).await;
+            let end = end % STEER_TURN_ENDS;
+            if end >= STEER_TURN_OPEN {
+                self.step.push_str(": the steer stays open");
+                self.steer_then(agent, then).await;
+            } else {
+                self.step.push_str(": the end");
+                self.steer_end(agent, end).await;
+            }
+        }
+    }
+
+    /// The operation `then` directly after a steer of `agent` that stays
+    /// open.
+    async fn steer_then(&mut self, agent: usize, then: SteerThen) {
+        match then {
+            SteerThen::Nothing => {}
+            SteerThen::Crash => {
+                self.step.push_str(": a crash");
+                self.crash().await;
+            }
+            SteerThen::StopTurn => {
+                self.step.push_str(": Stop turn");
+                self.stop_turn(agent).await;
+            }
+            SteerThen::Remove => {
+                self.step.push_str(": the remove of the agent");
+                self.remove(agent).await;
+            }
+            SteerThen::Room(action) => {
+                self.step.push_str(&format!(": {action:?}"));
+                self.room_action(action).await;
+            }
+            SteerThen::Delete => {
+                self.step.push_str(": Delete room");
+                self.delete(true).await;
+            }
         }
     }
 
@@ -8127,13 +8230,29 @@ fn a_fixed_m4_case_runs_each_end_of_a_steer_and_the_delete() {
             agent: 0,
             normal: end % 2 == 0,
             end,
+            then: SteerThen::Nothing,
         });
     }
     ops.push(Op2::SteerTurn {
         agent: 1,
         normal: true,
         end: 3,
+        then: SteerThen::Nothing,
     });
+    // Steers that stay open: Stop turn, then a pause, meet them.
+    ops.push(Op2::SteerTurn {
+        agent: 0,
+        normal: false,
+        end: STEER_TURN_OPEN,
+        then: SteerThen::StopTurn,
+    });
+    ops.push(Op2::SteerTurn {
+        agent: 1,
+        normal: true,
+        end: STEER_TURN_OPEN + 1,
+        then: SteerThen::Room(RoomAction::Pause),
+    });
+    ops.push(Op2::Room(RoomAction::Resume));
     // A steer that stays open over a crash.
     ops.push(Op2::Send {
         from: None,

@@ -62,6 +62,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use ai_chatrooms::bus_mcp::{BusEndpoints, MemberRef};
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
     answer_approval_with, compact_member_with, create_room_with, delete_room_with,
@@ -80,9 +81,9 @@ use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::export::{ExportError, SavePanel};
 use ai_chatrooms::model::{
-    AgentDefaults, ApprovalAnswer, CredentialState, Delivery, DeliveryState, ExportFormat,
-    MemberErrorKind, MemberId, MemberState, MemberView, MessageDraft, NewAgent, NewRoom,
-    NotificationSettings, PermissionId, PermissionPreset, ProviderId, ProviderSettings,
+    AgentDefaults, ApprovalAnswer, CredentialState, Delivery, DeliveryState, EndReason,
+    ExportFormat, MemberErrorKind, MemberId, MemberState, MemberView, MessageDraft, NewAgent,
+    NewRoom, NotificationSettings, PermissionId, PermissionPreset, ProviderId, ProviderSettings,
     RoleDefault, RoomAction, RoomEventKind, RoomId, RoomSettings, Route, TurnEventKind,
 };
 use ai_chatrooms::notify::{Desktop, NotifierOptions, Permission};
@@ -249,6 +250,17 @@ fn scripts() -> Vec<(&'static str, FakeScript)> {
             "solo",
             FakeScript {
                 turns: vec![turn(vec![wait("key-1")])],
+                ..FakeScript::default()
+            },
+        ),
+        (
+            // Each turn of the worker writes a turn event, so that step 5
+            // sees the events of the second room.
+            WORKER,
+            FakeScript {
+                turns: (0..4)
+                    .map(|_| turn(vec![FakeStep::Text("worker: done".to_owned())]))
+                    .collect(),
                 ..FakeScript::default()
             },
         ),
@@ -881,8 +893,12 @@ async fn rows_of(data: &Path, room: &RoomId, ids: &[MemberId]) -> Vec<(&'static 
         ),
         (
             "turn_events",
-            "SELECT COUNT(*) FROM turn_events WHERE turn_id NOT IN (SELECT id FROM turns)"
-                .to_owned(),
+            // The events of the turns of the members, and each event with
+            // no turn row (the events of a deleted turn).
+            format!(
+                "SELECT COUNT(*) FROM turn_events WHERE turn_id NOT IN (SELECT id FROM turns) \
+                 OR turn_id IN (SELECT id FROM turns WHERE member_id IN {members})"
+            ),
         ),
         (
             "sessions",
@@ -911,6 +927,19 @@ async fn rows_of(data: &Path, room: &RoomId, ids: &[MemberId]) -> Vec<(&'static 
     }
     db.close().await.unwrap();
     counts
+}
+
+/// Checks that the bus refuses the token of `url` (HTTP 404). A tool error
+/// is not enough: a live token of a deleted member also gets one.
+async fn assert_token_dead(url: &str, what: &str) {
+    let error = call_over_http(url, "members", json!({}))
+        .await
+        .expect_err(what);
+    assert!(
+        error.message.contains("HTTP 404"),
+        "{what}: the bus took the token: {}",
+        error.message
+    );
 }
 
 /// The bytes of each database file (the database, the WAL and the shared
@@ -1125,6 +1154,7 @@ async fn m4_scenario() {
     // (b) A driver that holds the steer as its next turn.
     let holder = ids[HOLDER].clone();
     let counted = counted_turns(&core, &holder).await;
+    let used = turns_used(&core, &main).await;
     let task = h
         .running_turn(&core, &main, HOLDER, &holder, &format!("{MARK} task B"))
         .await;
@@ -1148,6 +1178,8 @@ async fn m4_scenario() {
         "no prompt for the held turn"
     );
     assert_eq!(counted_turns(&core, &holder).await, counted + 2);
+    // The held turn holds only an urgent delivery, and it is a room turn.
+    assert_eq!(turns_used(&core, &main).await, used + 2, "two room turns");
     let turns = read_transcript_with(&core, holder.clone(), None, None)
         .await
         .unwrap();
@@ -1276,18 +1308,30 @@ async fn m4_scenario() {
         delivery(&core, &main, review, &reviewer).await.state,
         DeliveryState::InTurn
     );
-    let launched: Vec<(&str, usize)> = [IMPL, HOLDER, NC, REVIEWER]
+    let every_agent: Vec<(&RoomId, &str, &MemberId)> = [IMPL, HOLDER, NC, REVIEWER]
         .into_iter()
-        .map(|name| (name, h.control(name).launches(&ids[name]).len()))
+        .map(|name| (&main, name, &ids[name]))
+        .chain(
+            [KEYED, WORKER]
+                .into_iter()
+                .map(|name| (&second, name, &second_ids[name])),
+        )
+        .collect();
+    let launched: Vec<usize> = every_agent
+        .iter()
+        .map(|(_, name, id)| h.control(name).launches(id).len())
         .collect();
     let core = h.crash(core).await;
-    // Each agent of the main room starts again after the crash. The launch
-    // makes its scratch folder again (the startup empties the scratch
-    // root), and step 5 checks that folder.
-    for (name, before) in &launched {
+    // Each agent of both rooms starts again after the crash. The test waits
+    // for each launch, and then for the idle state, before a later step
+    // reads a state, a scratch folder or a bus URL: the startup empties the
+    // scratch root, and the launch makes the folder of the agent again. The
+    // idle state of the store before the crash is no proof of the launch, so
+    // the launch comes first.
+    for ((_, name, id), before) in every_agent.iter().zip(&launched) {
         h.until(
             &format!("the launch of {name} after the crash"),
-            async || h.control(name).launches(&ids[*name]).len() > *before,
+            async || h.control(name).launches(id).len() > *before,
         )
         .await;
     }
@@ -1297,14 +1341,16 @@ async fn m4_scenario() {
         .wait_delivery(&core, &main, review, &reviewer, DeliveryState::Done)
         .await;
     assert_eq!(redone.attempts, 1);
-    h.wait_state(&core, &main, REVIEWER, MemberState::Idle)
-        .await;
+    for (room, name, id) in &every_agent {
+        h.wait_state(&core, room, name, MemberState::Idle).await;
+        assert!(
+            h.data.join(SCRATCH_DIR).join(id.as_str()).is_dir(),
+            "the scratch folder of {name} after the crash"
+        );
+    }
     assert!(list_approvals_with(&core).await.unwrap().is_empty());
     assert!(core.store().open_approvals().await.unwrap().is_empty());
     // The member on the key resumed with no second `RouteChanged`.
-    for name in [KEYED, WORKER] {
-        h.wait_state(&core, &second, name, MemberState::Idle).await;
-    }
     assert_eq!(route_changes(&h.sink(), &keyed), Vec::<Route>::new());
     assert_eq!(
         member(&core, &second, KEYED).await.route,
@@ -1488,13 +1534,69 @@ async fn m4_scenario() {
                 .to_owned()
         })
         .collect();
+    // A turn in the second room, so that it has a row in each table that
+    // the delete writes to.
+    let before_delete = post(&core, &second, WORKER, "a task before the delete", false).await;
+    h.wait_delivery(&core, &second, before_delete, &worker, DeliveryState::Done)
+        .await;
+    h.wait_state(&core, &second, WORKER, MemberState::Idle)
+        .await;
     set_room_state_with(&core, main.clone(), RoomAction::Close)
         .await
         .unwrap();
     for name in [IMPL, HOLDER, NC, REVIEWER] {
         h.wait_state(&core, &main, name, MemberState::Stopped).await;
     }
+    // The fake starts no process, so the test writes one ended process row
+    // for an agent of each room. The delete removes the row of the deleted
+    // room and keeps the row of the other room.
+    let processes = core.store().process_log();
+    for owner in [&impl_id, &worker] {
+        let row = processes
+            .record_spawning(owner.as_str(), "the marker of the test")
+            .await
+            .unwrap();
+        processes
+            .record_ended(&row, EndReason::Exited)
+            .await
+            .unwrap();
+    }
+    // The close revoked the token of each agent. A token that is still live
+    // at the delete (for example from a launch that raced the close) must
+    // also die: the delete revokes the token of each member itself. The test
+    // issues such a token here.
+    let bus = core.bus().expect("the core has a bus server");
+    let late_url = bus
+        .issue(&MemberRef {
+            member: impl_id.clone(),
+            room: main.clone(),
+        })
+        .unwrap();
+    call_over_http(late_url.expose(), "members", json!({}))
+        .await
+        .expect("the late token works before the delete");
+    let second_members: Vec<MemberId> = get_room_with(&core, second.clone())
+        .await
+        .unwrap()
+        .members
+        .into_iter()
+        .map(|view| view.id)
+        .collect();
+    let second_rows = rows_of(&h.data, &second, &second_members).await;
+    assert!(
+        second_rows
+            .iter()
+            // The second room has no moderator and no request.
+            .filter(|(table, _)| !["approvals", "routing_decisions"].contains(table))
+            .all(|(_, count)| *count > 0),
+        "each table has rows of the second room: {second_rows:?}"
+    );
     delete_room_with(&core, main.clone()).await.unwrap();
+    assert_eq!(
+        rows_of(&h.data, &second, &second_members).await,
+        second_rows,
+        "the delete kept each row of the second room"
+    );
     let left: Vec<(&str, i64)> = rows_of(&h.data, &main, &member_ids)
         .await
         .into_iter()
@@ -1507,9 +1609,10 @@ async fn m4_scenario() {
     for path in &worktrees {
         assert!(path.is_dir(), "the worktree stays: {}", path.display());
     }
+    assert_token_dead(late_url.expose(), "the late token").await;
+    // The tokens of the launches: the close already revoked them.
     for url in &urls {
-        let refused = call_over_http(url, "send", json!({"to": ["human"], "body": "x"})).await;
-        assert!(refused.is_err(), "a token of the deleted room works");
+        assert_token_dead(url, "a token of a launch").await;
     }
     assert!(
         h.sink()
@@ -1523,6 +1626,20 @@ async fn m4_scenario() {
         .await;
     h.shut_down(&core).await;
     drop(core);
+    // No notice came again later than the waits above saw.
+    assert_eq!(
+        h.desktop.count(&approval_notice),
+        2,
+        "{:?}",
+        h.desktop.shown()
+    );
+    assert_eq!(
+        h.desktop.count("approvals wait"),
+        0,
+        "{:?}",
+        h.desktop.shown()
+    );
+    assert_eq!(h.desktop.count(&key_notice), 1, "{:?}", h.desktop.shown());
     // The delete overwrote the text of the room (`secure_delete`), and the
     // checkpoints moved the pages out of the WAL file.
     assert_eq!(
@@ -1630,7 +1747,7 @@ async fn the_api_key_route_ends_after_the_running_turn_and_comes_back() {
         delivery(&core, &room, waiting, &solo).await.state,
         DeliveryState::Pending
     );
-    // Each launch after the release had the subscription route.
+    // No turn ran on the key driver after its shutdown.
     let shutdown = key
         .calls(&solo)
         .iter()
@@ -1668,6 +1785,10 @@ async fn the_api_key_route_ends_after_the_running_turn_and_comes_back() {
 /// delivery waits, and "Check again" (`list_providers` with a refresh) when
 /// the login is back. On `develop` before PR #349 the command is a stub that
 /// returns `NotImplemented`.
+///
+/// The orchestrator removes the `ignore` in the branch of PR #349, or
+/// directly after the merge of PR #349. The review of PR #365 ran this test
+/// on the head of PR #349, and it passed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs PR #349 (issue 3.2): set_provider_settings and the route procedure"]
 async fn the_api_key_route_through_the_commands_of_issue_3_2() {
