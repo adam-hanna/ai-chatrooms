@@ -4426,9 +4426,13 @@ Safety rules of `l5`, in addition to the rules of the run below:
 
 - `l5` runs only when `AICHATROOMS_LIVE_M4_GROUPS` names it, and alone (`l5` with another group is an error). With no variable, `l1` and `l2` run, and `l5` does not.
 - The keys come only from `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` of the one run. The test reads them before any process starts. It never prints, logs or writes a key; an error names only the variable. The OpenAI key goes only on stdin of `codex login --with-api-key`. No agent process gets the OpenAI key (a Codex route variable), and only the Claude drivers get the Anthropic key.
-- The logins of the owner are hidden: `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are new empty folders below the temporary folder of the system. The group stops before any turn when a subscription login shows. The test never reads or changes `~/.claude`, `~/.claude.json`, `~/.codex` or the Keychain.
+- The logins of the owner are hidden: `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are new empty folders in `$TMPDIR/aichatrooms-l5-login-<random>/`. That folder and its two sub-folders have the mode 0700. Both CLIs run with the real `HOME` of the owner: the isolation is only `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. The group stops before any turn when a subscription login shows. The test code never opens `~/.claude`, `~/.claude.json`, `~/.codex` or the Keychain. It reads only the metadata of some files (see the guard of `~/.claude.json` below).
+- After `codex login --with-api-key`, the test checks that the login is the file `auth.json` in the throwaway `CODEX_HOME` (a regular file with content). If it is not (for example, the CLI put the key in the Keychain), the group stops before any turn. The text tells the owner how to remove that login.
 - A hard stop at 2 real turns (the plan of `l5`), one for each CLI, through the turn meter of the run. A CLI that starts a second turn stops the group.
-- At the end the test stops each process, closes the store, and deletes the throwaway login folders (also when the group fails). It checks that no file of the data folder (the database and its WAL files) holds the key or a part of 16 characters of it. After the groups, also after a time limit of the group, the main test does the same check on each file of the run (the data folder, the work folder, the records) and of the output folder (the results and the log). The login folder is not checked: it holds the stored Codex key by design.
+- At the end, the test stops each process and closes the store. Then it runs `codex logout` with the throwaway `CODEX_HOME` (best effort, at most 15 seconds), so that no copy of a login stays in another store of the CLI. This also logs out the ChatGPT login of L5.4. Then the test deletes the throwaway login folder. The same steps also run when the group fails, panics or reaches its time limit, but not after Ctrl-C or a crash of the test.
+- The test checks that no file of the data folder (the database and its WAL files) holds the key or a part of 16 characters of it. After the groups, also after a time limit of the group, the main test does the same check on each file of the run (the data folder, the work folder, the records) and of the output folder (the results and the log). The login folder is not checked: it holds the stored Codex key by design.
+- The guard of `~/.claude.json`: the test keeps the size and the modification time of the real `~/.claude.json` before the run, and compares them at the end. It never opens the file. A change prints a line with `WARNING` in the terminal and in `results.md` (the line `l5 guard of ~/.claude.json`). It does not fail the test.
+- The test prints the PIDs of each process that it starts (the lines `LIVE l5 PIDs after …` and `LIVE l5: codex logout runs as pid …`). Each printed PID leads its own process group.
 - `git init` and `hostname` of the live helpers run with both key variables removed.
 - The time limit of the group `l5` is 22 minutes: the key login (1 minute), two session starts, two turns of at most 4 minutes and the owner step (at most 6 minutes).
 
@@ -4441,7 +4445,7 @@ The steps of the owner:
    read -rs OPENAI_API_KEY && export OPENAI_API_KEY
    ```
 
-2. Run the group (use the cheapest model of each provider):
+2. Run the group (use the cheapest model of each provider). Do not stop the run with Ctrl-C: the clean-up of the test does not run after Ctrl-C.
 
    ```sh
    AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
@@ -4449,9 +4453,24 @@ The steps of the owner:
      pnpm --dir <worktree> test:rust --test live_m4_checks -- --nocapture --test-threads=1
    ```
 
-3. When the test prints `LIVE OWNER STEP (L5.4)`, run the printed command `CODEX_HOME='<folder>' codex login` in a second terminal, and log in with ChatGPT. The test waits up to 6 minutes and spends no turn in this step. Do not open the second terminal from the terminal of step 1: the second terminal must not have the keys.
-4. After the run, close the terminal of step 1 (or `unset ANTHROPIC_API_KEY OPENAI_API_KEY`). The test already deleted the throwaway login folders.
-5. Send `results.md` of the output folder. The orchestrator scrubs it (design-m4 11.2) before it goes into this file.
+3. When the test prints `LIVE OWNER STEP (L5.4)`, open a second terminal. Do not open it from the terminal of step 1: the second terminal must not have the keys. Run the printed command `CODEX_HOME='<folder>' codex login` there, and log in with ChatGPT. The test waits up to 6 minutes and spends no turn in this step. If the test ends before your login is complete, stop `codex login` with Ctrl-C in the second terminal.
+4. After the run, close the terminal of step 1. This removes the keys and the scrollback of the run.
+5. Read two lines of `results.md` in the output folder:
+   - `l5 guard of ~/.claude.json` must say "has the same size and modification time". A line with `WARNING` means that a CLI wrote to the real HOME: tell the orchestrator before any other run.
+   - `state files of the CLIs (not a failure)` must say that `[".claude.json"] did not change`.
+6. Send `results.md`. The orchestrator scrubs it (design-m4 11.2) before it goes into this file.
+
+If the run stops before its end (Ctrl-C, a crash, a closed terminal), do the clean-up yourself in a new terminal with no keys:
+
+1. Log out of each throwaway Codex login, then delete the throwaway folders. `${TMPDIR:?}` stops the command when `TMPDIR` is empty or not set, so the command cannot delete another folder. In zsh, a pattern with no match stops the command with "no matches found": that is correct, there is nothing to delete.
+
+   ```sh
+   for d in "${TMPDIR:?}"/aichatrooms-l5-login-*/codex-home; do CODEX_HOME="$d" codex logout; done
+   rm -rf -- "${TMPDIR:?}"/aichatrooms-l5-login-* "${TMPDIR:?}"/aichatrooms-live-m4-*
+   ```
+
+2. Check each PID that the run printed (the lines `LIVE l5 PIDs after …` and `LIVE l5: codex logout runs as pid …`). For each PID, run `ps -o pid,pgid,command -p <PID>`. If it shows a `claude`, `codex`, `bash` or `tee` line of the run, stop its process group with `kill -- -<PID>`. Never stop a process by its name, and never stop a PID that the run did not print.
+3. Close the terminal of step 1, and tell the orchestrator which step the run reached.
 
 The observation that decides L5.4. Read the line `RESULT L5.4` in `results.md`:
 

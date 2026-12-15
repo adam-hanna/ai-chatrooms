@@ -2645,6 +2645,114 @@ const L5_LOGIN_POLL: Duration = Duration::from_secs(5);
 /// The longest wait for `codex login --with-api-key`.
 const L5_KEY_LOGIN_LIMIT: Duration = Duration::from_secs(60);
 
+/// The longest wait for `codex logout` at the end of `l5`.
+const L5_LOGOUT_LIMIT: Duration = Duration::from_secs(15);
+
+/// The file in which the Codex CLI stores a login when its credential store
+/// is the file (`docs/drivers.md`, "Subscription route (#32)").
+const L5_CODEX_LOGIN_FILE: &str = "auth.json";
+
+/// Checks that the Codex login of `l5` is a file in the throwaway
+/// `CODEX_HOME`: a regular file (not a link), not empty. Else the CLI can
+/// keep the key in another place (for example the Keychain), which the
+/// delete of the folder does not remove. It reads only the metadata.
+fn l5_codex_login_is_a_file(codex_home: &Path) -> Result<(), String> {
+    let path = codex_home.join(L5_CODEX_LOGIN_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() && meta.len() > 0 => Ok(()),
+        Ok(_) => Err(format!(
+            "{L5_CODEX_LOGIN_FILE} in the throwaway CODEX_HOME is not a regular file with content"
+        )),
+        Err(_) => Err(format!(
+            "the Codex CLI did not write {L5_CODEX_LOGIN_FILE} in the throwaway CODEX_HOME"
+        )),
+    }
+}
+
+/// The text for the owner when the Codex login is not a file: the group
+/// stops before any turn, and the owner can remove the login.
+fn l5_login_not_a_file_text(why: &str, codex_home: &Path) -> String {
+    let home = codex_home.display();
+    format!(
+        "{why}. The CLI can keep the key in another place, for example the Keychain. The group \
+         stops before any turn, and the test runs `codex logout` with this CODEX_HOME at its \
+         end. To be sure that no copy stays, run in a terminal: mkdir -p '{home}' && \
+         CODEX_HOME='{home}' codex logout; rm -rf '{home}'"
+    )
+}
+
+/// Runs `<cli> logout` with `CODEX_HOME` set to the throwaway folder and the
+/// given environment only (no other variable of the test, so no key). It is
+/// a best-effort step: it waits at most `limit`, then stops its own child.
+/// It returns a short outcome text, never an output of the CLI.
+fn l5_codex_logout(
+    cli: &Path,
+    codex_home: &Path,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+    limit: Duration,
+) -> String {
+    let mut command = std::process::Command::new(cli);
+    command
+        .arg("logout")
+        .env_clear()
+        .envs(env)
+        .env("CODEX_HOME", codex_home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return format!("codex logout did not start ({:?})", error.kind()),
+    };
+    println!("LIVE l5: codex logout runs as pid {}", child.id());
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return format!("codex logout: exit code {:?}", status.code()),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return format!("codex logout did not end in {limit:?}; the test stopped it");
+            }
+            Err(error) => return format!("codex logout: cannot wait ({:?})", error.kind()),
+        }
+    }
+}
+
+/// The size and the modification time of the real `~/.claude.json`, from
+/// its metadata only (the file is never opened). `None` when it is not
+/// there.
+fn l5_claude_json_stamp() -> Option<(u64, std::time::SystemTime)> {
+    let home = std::env::var_os("HOME")?;
+    let meta = std::fs::metadata(Path::new(&home).join(".claude.json")).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// The result text of the guard of `~/.claude.json`, and whether it changed.
+fn l5_claude_json_text(
+    before: Option<(u64, std::time::SystemTime)>,
+    after: Option<(u64, std::time::SystemTime)>,
+) -> (bool, String) {
+    if before == after {
+        (
+            false,
+            "~/.claude.json has the same size and modification time (the file was not opened)"
+                .to_owned(),
+        )
+    } else {
+        (
+            true,
+            "WARNING: ~/.claude.json CHANGED during the l5 run (size or modification time; the \
+             file was not opened). A CLI wrote to the real HOME. Tell the orchestrator before \
+             any other run"
+                .to_owned(),
+        )
+    }
+}
+
 /// The text of the one turn of each CLI.
 const L5_TURN_TEXT: &str = "Reply with only the word OK. Use no tool.";
 
@@ -2661,6 +2769,10 @@ impl std::fmt::Debug for Keys {
 /// The keys of the L5 run, for the leak check of the output folder at the
 /// end of the test.
 static L5_KEYS: OnceLock<Keys> = OnceLock::new();
+
+/// The size and the modification time of the real `~/.claude.json` before
+/// the L5 run (metadata only).
+static L5_CLAUDE_JSON: OnceLock<Option<(u64, std::time::SystemTime)>> = OnceLock::new();
 
 /// The value of a key variable of L5. The error names the variable, never a
 /// value.
@@ -2910,12 +3022,20 @@ struct L5 {
     work: PathBuf,
     /// The real CLIs (for the commands that are not agents).
     codex_cli: PathBuf,
+    /// True after `codex logout` ran with the throwaway `CODEX_HOME`.
+    logged_out: bool,
 }
 
 impl Drop for L5 {
     fn drop(&mut self) {
         if !self.manager.live_children().is_empty() {
             self.manager.stop_all_blocking(Duration::from_secs(3));
+        }
+        // Also on a failure, a panic or a time limit: no Keychain copy of
+        // the login may stay.
+        if !self.logged_out && self.login.is_some() {
+            let outcome = self.logout();
+            eprintln!("LIVE l5: {outcome}");
         }
         if let Some(login) = self.login.take() {
             let path = login.path().to_path_buf();
@@ -2947,10 +3067,22 @@ impl L5 {
     async fn new(ctx: &Ctx) -> Result<Self, String> {
         use ai_chatrooms::cli_env::{Probe, ProviderOptions, ProviderService, test_catalog};
         use ai_chatrooms::model::{NewAgent, NewRoom, ProviderId};
+        use std::os::unix::fs::PermissionsExt as _;
         let login = tempfile::Builder::new()
             .prefix("aichatrooms-l5-login-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .map_err(|error| format!("cannot make the login folder: {error}"))?;
+        let mode = std::fs::metadata(login.path())
+            .map_err(|error| format!("cannot read the login folder: {error}"))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "the login folder has the mode {:o}, not 700",
+                mode & 0o777
+            ));
+        }
         let claude_dir = login.path().join("claude-config");
         let codex_home = login.path().join("codex-home");
         for dir in [&claude_dir, &codex_home] {
@@ -3067,7 +3199,33 @@ impl L5 {
             members,
             work,
             codex_cli,
+            logged_out: false,
         })
+    }
+
+    /// Runs `codex logout` with the throwaway `CODEX_HOME` and the stripped
+    /// environment, once (best effort), before the delete of the folder.
+    fn logout(&mut self) -> String {
+        self.logged_out = true;
+        let env: Vec<(OsString, OsString)> = self
+            .service
+            .env()
+            .iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        l5_codex_logout(&self.codex_cli, &self.codex_home, env, L5_LOGOUT_LIMIT)
+    }
+
+    /// Prints the PIDs of each live process that the test started, so that
+    /// the owner can check them after a run that stopped early.
+    fn print_pids(&self, after: &str) {
+        let pids: Vec<String> = self
+            .manager
+            .live_children()
+            .iter()
+            .map(|child| format!("{} ({})", child.leader.pid, child.owner))
+            .collect();
+        println!("LIVE l5 PIDs after {after}: {}", pids.join(", "));
     }
 
     fn status(&self, provider: &str) -> Result<ai_chatrooms::model::ProviderStatus, String> {
@@ -3126,6 +3284,7 @@ impl L5 {
             .spawn(spec)
             .await
             .map_err(|error| format!("cannot start codex login: {error}"))?;
+        self.print_pids("the start of codex login --with-api-key");
         let mut stdin = stdin;
         let mut line = key.as_bytes().to_vec();
         line.push(b'\n');
@@ -3231,6 +3390,7 @@ impl L5 {
                     "SessionReady of {provider} has the route {route:?}; no turn"
                 ));
             }
+            self.print_pids(&format!("the start of the {provider} agent"));
             ctx.meter.take("l5")?;
             driver
                 .prompt(TurnInput {
@@ -3435,7 +3595,14 @@ async fn group_l5(ctx: &Ctx) -> Result<(), String> {
     let keys = L5_KEYS.get().ok_or("the keys of L5 are not read")?;
     let claude_model = model_of(CLAUDE);
     let codex_model = model_of(CODEX);
-    let l5 = L5::new(ctx).await?;
+    let mut l5 = L5::new(ctx).await?;
+    println!(
+        "LIVE l5: the throwaway login folder is {} (mode 700); the test deletes it at its end",
+        l5.login
+            .as_ref()
+            .map(|login| login.path().display().to_string())
+            .unwrap_or_default()
+    );
     // The versions of the CLIs, for the L5 record (no rig runs with `l5`).
     let versions: BTreeMap<String, String> = l5
         .service
@@ -3455,6 +3622,10 @@ async fn group_l5(ctx: &Ctx) -> Result<(), String> {
     l5.bus.stop().await;
     l5.hub.shutdown().await;
     l5.store.close().await;
+    // Before the delete of the login folder: no copy of a login may stay
+    // in another store of the CLI (for example the Keychain).
+    let logout = tokio::task::block_in_place(|| l5.logout());
+    ctx.fact("l5", &logout);
     // The data folder of the run: the database and its WAL files, closed.
     let data_leaks = files_with_keys(&l5.data, keys);
     ctx.fact(
@@ -3528,6 +3699,15 @@ async fn l5_steps(
         return Err("L5 needs two keys".to_owned());
     };
     l5.codex_key_login(openai_key).await?;
+    if let Err(why) = l5_codex_login_is_a_file(&l5.codex_home) {
+        let text = l5_login_not_a_file_text(&why, &l5.codex_home);
+        println!("\nLIVE l5 STOP: {text}\n");
+        return Err(text);
+    }
+    ctx.fact(
+        "l5",
+        "the stored key is a file in the throwaway CODEX_HOME (auth.json)",
+    );
     l5.service.refresh().await;
     ctx.fact(
         "l5",
@@ -3629,6 +3809,7 @@ async fn l5_steps(
 
     // Step 5: the owner step. No turn.
     let mut raw = RawCodex::start(l5).await?;
+    l5.print_pids("the start of the raw codex app-server");
     let before = raw.route().await?;
     println!(
         "\nLIVE OWNER STEP (L5.4): in another terminal, run this command and log in with \
@@ -3704,6 +3885,95 @@ fn fixture_lines(path: &str) -> Vec<Value> {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+/// The new guards of `l5` with a stand-in for `codex` (no real CLI, no
+/// key; CI runs this test): the check that the login is a file in the
+/// throwaway `CODEX_HOME`, the best-effort `codex logout`, and the guard of
+/// `~/.claude.json`.
+#[test]
+fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // The login is a file: no file, an empty file, a link and a folder are
+    // refused; a regular file with content passes.
+    let error = l5_codex_login_is_a_file(&home).unwrap_err();
+    assert!(error.contains("did not write auth.json"), "{error}");
+    let text = l5_login_not_a_file_text(&error, &home);
+    assert!(text.contains("stops before any turn"), "{text}");
+    assert!(
+        text.contains(&format!("CODEX_HOME='{}' codex logout", home.display())),
+        "{text}"
+    );
+    std::fs::write(home.join(L5_CODEX_LOGIN_FILE), "").unwrap();
+    assert!(l5_codex_login_is_a_file(&home).is_err());
+    std::fs::remove_file(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
+    std::fs::write(dir.path().join("elsewhere"), "{}").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("elsewhere"), home.join(L5_CODEX_LOGIN_FILE))
+        .unwrap();
+    assert!(l5_codex_login_is_a_file(&home).is_err());
+    std::fs::remove_file(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
+    std::fs::create_dir(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
+    assert!(l5_codex_login_is_a_file(&home).is_err());
+    std::fs::remove_dir(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
+    std::fs::write(home.join(L5_CODEX_LOGIN_FILE), "{}").unwrap();
+    l5_codex_login_is_a_file(&home).unwrap();
+
+    // `codex logout`: the stand-in records its argument, its CODEX_HOME and
+    // whether a key variable reached it (it must not).
+    let marker = dir.path().join("marker");
+    let fake = dir.path().join("codex");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s|%s%s\\n' \"$1\" \"$CODEX_HOME\" \"${{ANTHROPIC_API_KEY:+key}}\" \
+             \"${{OPENAI_API_KEY:+key}}\" > '{}'\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let env = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+    let outcome = l5_codex_logout(&fake, &home, env.clone(), Duration::from_secs(10));
+    assert_eq!(outcome, "codex logout: exit code Some(0)");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim_end(),
+        format!("logout|{}|", home.display())
+    );
+    // A stand-in that hangs is stopped at the limit.
+    let hang = dir.path().join("codex-hang");
+    std::fs::write(&hang, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = Instant::now();
+    let outcome = l5_codex_logout(&hang, &home, env.clone(), Duration::from_millis(300));
+    assert!(outcome.contains("did not end"), "{outcome}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    // A CLI that is not there.
+    let outcome = l5_codex_logout(
+        &dir.path().join("absent"),
+        &home,
+        env,
+        Duration::from_secs(1),
+    );
+    assert!(outcome.contains("did not start"), "{outcome}");
+
+    // The guard of ~/.claude.json compares the size and the modification
+    // time only.
+    let now = std::time::SystemTime::now();
+    let (changed, text) = l5_claude_json_text(Some((10, now)), Some((10, now)));
+    assert!(!changed && !text.contains("WARNING"), "{text}");
+    for after in [
+        Some((11, now)),
+        Some((10, now + Duration::from_secs(1))),
+        None,
+    ] {
+        let (changed, text) = l5_claude_json_text(Some((10, now)), after);
+        assert!(changed && text.starts_with("WARNING"), "{text}");
+    }
+    assert!(!l5_claude_json_text(None, None).0);
 }
 
 /// The helpers with no process and no CLI (CI runs this test). The trace
@@ -4124,6 +4394,7 @@ async fn m4_checks_l1_l2() {
         });
         let _ = (model_of(CLAUDE), model_of(CODEX));
         let _ = L5_KEYS.set(Keys(keys.into()));
+        let _ = L5_CLAUDE_JSON.set(l5_claude_json_stamp());
         println!(
             "LIVE {TEST}: the group l5 spends at most {L5_TURN_CAP} real turns on the API keys \
              of the owner, and needs the owner for one step"
@@ -4285,6 +4556,13 @@ async fn m4_checks_l1_l2() {
             format!("LEAKS: {leaks:?}")
         },
     );
+    if let Some(before) = L5_CLAUDE_JSON.get() {
+        let (changed, text) = l5_claude_json_text(*before, l5_claude_json_stamp());
+        if changed {
+            println!("\n!!!!!!!!!! LIVE {TEST}: {text} !!!!!!!!!!\n");
+        }
+        result(&format!("{TEST_DIR} l5 guard of ~/.claude.json"), &text);
+    }
     let changed = state.changed();
     result(
         &format!("{TEST_DIR} state files of the CLIs (not a failure)"),
