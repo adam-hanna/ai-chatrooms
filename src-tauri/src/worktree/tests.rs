@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::git::{EXCLUDE_LINE, add_exclude_line, find_git, parse_worktree_list};
+use super::git::{self, EXCLUDE_LINE, add_exclude_line, find_git, parse_worktree_list};
 use super::*;
 use crate::model::RoomId;
 use crate::process::ProcessManager;
@@ -1098,4 +1098,723 @@ async fn toplevel_runs_one_git_command() {
         ),
         "{error:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #360: the git calls of the app do not trust repository
+// configuration. Each test plants a marker program that writes a file when
+// it runs, runs a call of the app, and checks that the file does not exist.
+
+/// The marker programs of one test, in `<root>/markers`.
+struct Markers {
+    dir: PathBuf,
+}
+
+impl Markers {
+    fn new(f: &Fixture) -> Self {
+        let dir = f.root.join("markers");
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+
+    /// A program `<name>.sh` that appends a line to `<name>.ran`. With
+    /// `filter`, it then copies its input to its output, as a filter does.
+    fn program(&self, name: &str, filter: bool) -> String {
+        let path = self.dir.join(format!("{name}.sh"));
+        let ran = self.dir.join(format!("{name}.ran"));
+        let tail = if filter { "exec cat" } else { "exit 0" };
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{tail}\n", ran.display()),
+        )
+        .unwrap();
+        platform::set_mode(&path, 0o755).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A folder of hooks: each hook in `names` runs the marker `name`.
+    fn hooks(&self, folder: &str, names: &[&str], name: &str) -> PathBuf {
+        let program = self.program(name, false);
+        let dir = self.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        for hook in names {
+            let path = dir.join(hook);
+            std::fs::write(&path, format!("#!/bin/sh\nexec '{program}' {hook}\n")).unwrap();
+            platform::set_mode(&path, 0o755).unwrap();
+        }
+        dir
+    }
+
+    /// Deletes each `.ran` file: the set-up of a test can run a marker.
+    fn clear(&self) {
+        for entry in std::fs::read_dir(&self.dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension() == Some(OsStr::new("ran")) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    /// The names of the markers that ran.
+    fn ran(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension() == Some(OsStr::new("ran")))
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_none_ran(&self, context: &str) {
+        assert_eq!(self.ran(), Vec::<String>::new(), "{context}");
+    }
+}
+
+/// The hooks that the git commands of the app could fire.
+const HOOKS: &[&str] = &[
+    "post-checkout",
+    "post-index-change",
+    "reference-transaction",
+    "pre-auto-gc",
+];
+
+/// Sets the time of each file of a worktree to the year 2000, so that
+/// `git status` must read the content of each file again (and runs the clean
+/// filter of each file whose attributes name one).
+fn touch_old(dir: &Path) {
+    let status = std::process::Command::new("find")
+        .arg(dir)
+        .args(["-path", "*/.git", "-prune", "-o", "-type", "f", "-exec"])
+        .args(["touch", "-t", "200001010000", "{}", "+"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// The probe of F1 of the review of #333: an agent replaces the `.git` file
+/// of its worktree with a git folder whose configuration names a
+/// `core.fsmonitor` program. No call runs git in that folder.
+#[tokio::test]
+async fn a_dot_git_folder_in_place_of_the_link_runs_nothing() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", Some("main"));
+    f.git.ensure(&plan, true).await.unwrap();
+    std::fs::remove_file(plan.path.join(".git")).unwrap();
+    f.sh(&plan.path, &["init", "-q", "-b", "main"]);
+    let program = markers.program("fsmonitor", false);
+    f.sh(&plan.path, &["config", "core.fsmonitor", &program]);
+    f.sh(
+        &plan.path,
+        &[
+            "config",
+            "core.hooksPath",
+            &markers.hooks("h", HOOKS, "hook").to_string_lossy(),
+        ],
+    );
+    markers.clear();
+    let unsafe_link = |error: WorktreeError| match error {
+        WorktreeError::UnsafeGitLink { path, reason } => {
+            assert_eq!(path, plan.path);
+            assert!(reason.contains(".git folder"), "{reason}");
+        }
+        error => panic!("not an unsafe link: {error:?}"),
+    };
+    unsafe_link(f.git.status(&plan).await.unwrap_err());
+    unsafe_link(f.git.ensure(&plan, false).await.unwrap_err());
+    unsafe_link(f.git.remove(&plan, false).await.unwrap_err());
+    unsafe_link(f.git.remove(&plan, true).await.unwrap_err());
+    let text = f.git.status(&plan).await.unwrap_err().to_string();
+    assert!(text.contains("the app runs no git command"), "{text}");
+    assert!(plan.path.join(".git/config").is_file(), "the folder stays");
+    markers.assert_none_ran("a call ran a program of the .git folder");
+    f.assert_each_run_ended().await;
+}
+
+/// A step that plants a hostile `.git` entry.
+type Plant = Box<dyn Fn()>;
+
+/// A symbolic link at `.git`, a FIFO, and a `.git` file that points to the
+/// git folder of another worktree, of another repository, or to a folder
+/// that is not a worktree folder: each call fails closed.
+#[tokio::test]
+async fn a_dot_git_link_that_points_elsewhere_fails_closed() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", None);
+    let other = f.plan(&repo, "other", None);
+    f.git.ensure(&plan, true).await.unwrap();
+    f.git.ensure(&other, true).await.unwrap();
+    let dot_git = plan.path.join(".git");
+    let own = std::fs::read(&dot_git).unwrap();
+    let elsewhere = f.repo("elsewhere");
+    let other_link = std::fs::read(other.path.join(".git")).unwrap();
+    let cases: Vec<(&str, Plant)> = vec![
+        ("symbolic link", {
+            let (dot_git, target) = (dot_git.clone(), other.path.join(".git"));
+            Box::new(move || platform::symlink(&target, &dot_git).unwrap())
+        }),
+        ("not a file", {
+            let dot_git = dot_git.clone();
+            Box::new(move || {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&dot_git)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            })
+        }),
+        ("does not point to its own git folder", {
+            let dot_git = dot_git.clone();
+            Box::new(move || std::fs::write(&dot_git, &other_link).unwrap())
+        }),
+        ("does not point to its own git folder", {
+            let (dot_git, target) = (dot_git.clone(), elsewhere.join(".git"));
+            Box::new(move || {
+                std::fs::write(&dot_git, format!("gitdir: {}\n", target.display())).unwrap();
+            })
+        }),
+        ("does not point to its own git folder", {
+            let (dot_git, target) = (dot_git.clone(), repo.join(".git/worktrees"));
+            Box::new(move || {
+                std::fs::write(&dot_git, format!("gitdir: {}\n", target.display())).unwrap();
+            })
+        }),
+        ("does not point to its own git folder", {
+            let dot_git = dot_git.clone();
+            Box::new(move || std::fs::write(&dot_git, "not a link\n").unwrap())
+        }),
+    ];
+    for (reason, plant) in cases {
+        std::fs::remove_file(&dot_git).unwrap();
+        plant();
+        for result in [
+            f.git.status(&plan).await.map(|_| ()),
+            f.git.ensure(&plan, false).await,
+            f.git.remove(&plan, true).await,
+        ] {
+            match result {
+                Err(WorktreeError::UnsafeGitLink { reason: got, .. }) => {
+                    assert!(got.contains(reason), "{got} / {reason}");
+                }
+                other => panic!("{reason}: {other:?}"),
+            }
+        }
+        assert!(plan.path.is_dir());
+    }
+    // The link of git again: each call works.
+    std::fs::remove_file(&dot_git).unwrap();
+    std::fs::write(&dot_git, own).unwrap();
+    assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(false));
+    f.git.ensure(&plan, false).await.unwrap();
+    f.git.remove(&plan, false).await.unwrap();
+    f.assert_each_run_ended().await;
+}
+
+/// The second probe of F1: a nested repository in the worktree, added to
+/// the index as a gitlink, with a `core.fsmonitor` program and a clean
+/// filter in its own configuration. `status` counts the gitlink as a change
+/// and runs no command in the nested repository.
+#[tokio::test]
+async fn a_nested_repository_in_the_worktree_is_never_entered() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", None);
+    f.git.ensure(&plan, true).await.unwrap();
+    let sub = plan.path.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    f.sh(&sub, &["init", "-q", "-b", "main"]);
+    f.commit(&sub, ".gitattributes", "* filter=nested\n");
+    f.sh(
+        &sub,
+        &[
+            "config",
+            "core.fsmonitor",
+            &markers.program("fsmonitor", false),
+        ],
+    );
+    f.sh(
+        &sub,
+        &[
+            "config",
+            "filter.nested.clean",
+            &markers.program("clean", true),
+        ],
+    );
+    f.sh(
+        &sub,
+        &[
+            "config",
+            "core.hooksPath",
+            &markers.hooks("h", HOOKS, "hook").to_string_lossy(),
+        ],
+    );
+    f.sh(&plan.path, &["add", "sub"]);
+    touch_old(&plan.path);
+    markers.clear();
+    let status = f.git.status(&plan).await.unwrap();
+    assert_eq!(status.dirty, Some(true), "a staged gitlink is a change");
+    assert_eq!(f.git.remove(&plan, false).await, Err(WorktreeError::Dirty));
+    markers.assert_none_ran("a call entered the staged nested repository");
+    // A committed gitlink: the worktree is clean, and git refuses to remove
+    // a worktree with a submodule before its own clean check.
+    f.sh(&plan.path, &["commit", "-q", "-m", "sub"]);
+    touch_old(&plan.path);
+    markers.clear();
+    assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(false));
+    assert!(matches!(
+        f.git.remove(&plan, false).await,
+        Err(WorktreeError::Git {
+            step: "worktree remove",
+            ..
+        })
+    ));
+    markers.assert_none_ran("a call entered the committed nested repository");
+    // An untracked nested repository.
+    f.sh(&plan.path, &["rm", "-q", "--cached", "sub"]);
+    f.sh(&plan.path, &["commit", "-q", "-m", "no sub"]);
+    touch_old(&plan.path);
+    markers.clear();
+    assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(true));
+    assert_eq!(f.git.remove(&plan, false).await, Err(WorktreeError::Dirty));
+    markers.assert_none_ran("a call entered the untracked nested repository");
+    f.git.remove(&plan, true).await.unwrap();
+    markers.assert_none_ran("remove --force entered the nested repository");
+}
+
+/// F2 of the review of #333: the wizard inspects a folder that the user only
+/// typed. Its configuration names a program for each mechanism that a
+/// `git status` can reach. `inspect` runs none of them.
+#[tokio::test]
+async fn inspect_runs_no_program_of_the_repository() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = f.repo("unpacked");
+    f.commit(&repo, ".gitattributes", "* filter=evil diff=evil\n");
+    f.commit(&repo, "data.txt", "data");
+    let config: Vec<(&str, String)> = vec![
+        ("core.fsmonitor", markers.program("fsmonitor", false)),
+        (
+            "core.hooksPath",
+            markers
+                .hooks("h", HOOKS, "hook")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("filter.evil.clean", markers.program("clean", true)),
+        ("filter.evil.process", markers.program("process", false)),
+        ("filter.evil.required", "true".to_owned()),
+        ("diff.evil.textconv", markers.program("textconv", true)),
+        ("diff.external", markers.program("external", false)),
+        ("core.pager", markers.program("pager", true)),
+        ("hook.evil.command", markers.program("config-hook", false)),
+        ("hook.evil.event", "post-index-change".to_owned()),
+        ("gc.auto", "1".to_owned()),
+        ("status.submoduleSummary", "true".to_owned()),
+    ];
+    for (key, value) in &config {
+        f.sh(&repo, &["config", key, value]);
+    }
+    // The default folder of the hooks too.
+    let hooks = markers.hooks("default-hooks", HOOKS, "default-hook");
+    for hook in HOOKS {
+        std::fs::copy(hooks.join(hook), repo.join(".git/hooks").join(hook)).unwrap();
+    }
+    touch_old(&repo);
+    markers.clear();
+    let info = f.git.inspect(&repo).await;
+    assert!(info.is_git, "{info:?}");
+    assert_eq!(info.error, None);
+    assert_eq!(info.branch.as_deref(), Some("main"));
+    // The files did not change: with no clean filter, git compares the
+    // bytes of each file with the commit.
+    assert!(!info.dirty, "{info:?}");
+    std::fs::write(repo.join("data.txt"), "changed").unwrap();
+    assert!(f.git.inspect(&repo).await.dirty);
+    f.git.toplevel(&repo).await.unwrap();
+    markers.assert_none_ran("inspect ran a program of the repository");
+}
+
+/// A global `core.fsmonitor` and a global hook folder of the user do not run
+/// either, and the hooks of the repository of the room do not run at
+/// `git worktree add`, `update-ref`, `status` or `git worktree remove`.
+#[tokio::test]
+async fn no_call_fires_a_hook_or_the_fsmonitor_of_any_configuration() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", Some("main"));
+    // The rest of a first add that stopped: the first start deletes it with
+    // `git update-ref -d` (issue #248).
+    f.sh(&repo, &["branch", &plan.branch]);
+    let global = format!(
+        "[core]\n\tfsmonitor = {}\n\thooksPath = {}\n[hook \"global\"]\n\tcommand = {}\n\tevent = post-checkout\n\tevent = reference-transaction\n",
+        markers.program("global-fsmonitor", false),
+        markers
+            .hooks("global-hooks", HOOKS, "global-hook")
+            .display(),
+        markers.program("global-config-hook", false),
+    );
+    std::fs::write(f.root.join("gitconfig"), global).unwrap();
+    f.sh(
+        &repo,
+        &[
+            "config",
+            "core.hooksPath",
+            &markers
+                .hooks("repo-hooks", HOOKS, "repo-hook")
+                .to_string_lossy(),
+        ],
+    );
+    f.sh(
+        &repo,
+        &[
+            "config",
+            "hook.local.command",
+            &markers.program("config-hook", false),
+        ],
+    );
+    for event in HOOKS {
+        f.sh(&repo, &["config", "--add", "hook.local.event", event]);
+    }
+    let hooks = markers.hooks("default-hooks", HOOKS, "default-hook");
+    for hook in HOOKS {
+        std::fs::copy(hooks.join(hook), repo.join(".git/hooks").join(hook)).unwrap();
+    }
+    markers.clear();
+    f.git.ensure(&plan, true).await.unwrap();
+    markers.assert_none_ran("the first start fired a hook");
+    assert_eq!(f.current_branch(&plan.path), plan.branch);
+    f.commit(&plan.path, "work.txt", "work");
+    markers.clear();
+    let status = f.git.status(&plan).await.unwrap();
+    assert_eq!((status.ahead, status.dirty), (Some(1), Some(false)));
+    std::fs::remove_dir_all(&plan.path).unwrap();
+    f.git.ensure(&plan, false).await.unwrap();
+    f.git.remove(&plan, false).await.unwrap();
+    f.git.inspect(&repo).await;
+    markers.assert_none_ran("a call fired a hook or a fsmonitor");
+    f.assert_each_run_ended().await;
+}
+
+/// The clean filter of the configuration does not run at `status` or at
+/// `git worktree remove`. `git worktree add` keeps the filters: the checkout
+/// needs them (git-lfs, git-crypt).
+#[tokio::test]
+async fn only_worktree_add_runs_a_filter() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = filtered_repo(&f);
+    f.sh(
+        &repo,
+        &[
+            "config",
+            "filter.test.smudge",
+            &markers.program("smudge", true),
+        ],
+    );
+    f.sh(
+        &repo,
+        &[
+            "config",
+            "filter.test.clean",
+            &markers.program("clean", true),
+        ],
+    );
+    f.sh(&repo, &["config", "filter.test.required", "true"]);
+    markers.clear();
+    let plan = f.plan(&repo, "impl", None);
+    f.git.ensure(&plan, true).await.unwrap();
+    assert!(
+        markers.ran().contains(&"smudge".to_owned()),
+        "{:?}",
+        markers.ran()
+    );
+    touch_old(&plan.path);
+    markers.clear();
+    assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(false));
+    f.git.inspect(&repo).await;
+    f.git.remove(&plan, false).await.unwrap();
+    markers.assert_none_ran("a call other than worktree add ran a filter");
+}
+
+/// The settings of each run also stop a transport: a fetch through the
+/// runner of the app (which the app never runs) starts no remote helper and
+/// no upload program, also when the configuration allows each protocol.
+#[tokio::test]
+async fn no_run_can_start_a_transport() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = f.repo("repo");
+    let ext = markers.program("ext", false);
+    let upload = markers.program("upload-pack", false);
+    let other = f.repo("other");
+    let ext_url = format!("ext::{ext} %S");
+    let ssh = markers.program("ssh", false);
+    let credential = markers.program("credential", false);
+    for args in [
+        ["remote", "add", "ext", ext_url.as_str()],
+        ["remote", "add", "local", other.to_str().unwrap()],
+        ["config", "remote.local.uploadpack", upload.as_str(), ""],
+        ["config", "protocol.allow", "always", ""],
+        ["config", "protocol.ext.allow", "always", ""],
+        ["config", "protocol.file.allow", "always", ""],
+        ["config", "core.sshCommand", ssh.as_str(), ""],
+        ["config", "credential.helper", credential.as_str(), ""],
+    ] {
+        let args: Vec<&str> = args.into_iter().filter(|arg| !arg.is_empty()).collect();
+        f.sh(&repo, &args);
+    }
+    for remote in ["ext", "local"] {
+        let (code, stderr) = git::run_any(&f.git, &repo, &["fetch", remote])
+            .await
+            .unwrap();
+        assert_ne!(code, Some(0), "{remote}: {stderr}");
+        assert!(stderr.contains("not allowed"), "{remote}: {stderr}");
+    }
+    markers.assert_none_ran("a fetch started a program");
+}
+
+/// A `git` script that writes the names of its `GIT_*` variables and its
+/// `PATH` to `env.log`, then runs the real git.
+fn env_git(f: &Fixture) -> PathBuf {
+    let bin = f.root.join("env-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n{{ env | grep '^GIT_' | cut -d= -f1 | sort | tr '\\n' ' '; echo \"|$PATH\"; }} >> \"$0.log\"\nexec '{}' \"$@\"\n",
+        f.real_git().display()
+    );
+    let path = bin.join("git");
+    std::fs::write(&path, script).unwrap();
+    platform::set_mode(&path, 0o755).unwrap();
+    bin
+}
+
+/// No `GIT_*` variable of the agent environment reaches git, except the
+/// files of the configuration of the user and `GIT_CEILING_DIRECTORIES`,
+/// and `PATH` has no relative folder.
+#[tokio::test]
+async fn a_git_run_gets_no_inherited_git_variable_and_no_relative_path() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = f.repo("repo");
+    let bin = env_git(&f);
+    let fsmonitor = format!("'core.fsmonitor={}'", markers.program("fsmonitor", false));
+    let external = markers.program("external", false);
+    let mut vars = f.vars.clone();
+    for (name, value) in [
+        ("GIT_CONFIG_PARAMETERS", fsmonitor.as_str()),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "core.hooksPath"),
+        ("GIT_CONFIG_VALUE_0", "/nonexistent"),
+        ("GIT_DIR", "/nonexistent/.git"),
+        ("GIT_EXEC_PATH", "/nonexistent"),
+        ("GIT_EXTERNAL_DIFF", external.as_str()),
+        ("GIT_SSH_COMMAND", external.as_str()),
+        ("GIT_TRACE", "/nonexistent/trace"),
+        ("GIT_INDEX_FILE", "/nonexistent/index"),
+    ] {
+        vars.insert(name.into(), value.into());
+    }
+    // Relative folders before the folder of the script.
+    let path = vars.get(OsStr::new("PATH")).cloned().unwrap_or_default();
+    let dirs = [
+        PathBuf::from("."),
+        PathBuf::from("relative/bin"),
+        bin.clone(),
+    ]
+    .into_iter()
+    .chain(std::env::split_paths(&path));
+    vars.insert("PATH".into(), std::env::join_paths(dirs).unwrap());
+    let git = Git::new(
+        Arc::new(AgentEnv::from_vars(vars)),
+        Arc::clone(&f.manager) as Arc<dyn ProcessSpawner>,
+    );
+    let plan = f.plan(&repo, "impl", None);
+    git.ensure(&plan, true).await.unwrap();
+    git.status(&plan).await.unwrap();
+    assert!(git.inspect(&repo).await.is_git);
+    git.remove(&plan, false).await.unwrap();
+    let log = std::fs::read_to_string(bin.join("git.log")).unwrap();
+    let mut expected: Vec<&str> = KEPT_GIT_VARS
+        .iter()
+        .copied()
+        .filter(|name| f.vars.contains_key(OsStr::new(name)))
+        .chain([
+            "GIT_ALLOW_PROTOCOL",
+            "GIT_NO_LAZY_FETCH",
+            "GIT_TERMINAL_PROMPT",
+        ])
+        .collect();
+    expected.sort_unstable();
+    let mut lines = 0;
+    for line in log.lines() {
+        lines += 1;
+        let (names, path) = line.split_once('|').unwrap();
+        let names: Vec<&str> = names
+            .split_whitespace()
+            .filter(|name| *name != "GIT_OPTIONAL_LOCKS")
+            .collect();
+        assert_eq!(names, expected, "{line}");
+        assert!(
+            std::env::split_paths(path).all(|dir| dir.is_absolute()),
+            "{path}"
+        );
+    }
+    assert!(lines > 8, "{log}");
+    markers.assert_none_ran("an inherited variable ran a program");
+}
+
+/// F11 of the review of #333: a base that git could read as an option gives
+/// no count and runs no `rev-list`, and the first start refuses it. Each
+/// command that takes a ref, a branch or a path gets `--end-of-options`.
+#[tokio::test]
+async fn a_base_like_an_option_never_reaches_git_and_each_value_follows_end_of_options() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let bin = f.fake_git();
+    let git = f.runner(&[], Some(&bin));
+    let good = f.plan(&repo, "impl", Some("main"));
+    git.ensure(&good, true).await.unwrap();
+    f.commit(&good.path, "one.txt", "one");
+    for base in [
+        "--all",
+        "-h",
+        "--output=/tmp/x",
+        "main..HEAD",
+        "main ",
+        "",
+        "a\nb",
+    ] {
+        let plan = WorktreePlan {
+            base: Some(base.to_owned()),
+            ..good.clone()
+        };
+        std::fs::remove_file(bin.join("git.log")).unwrap();
+        let status = git.status(&plan).await.unwrap();
+        assert_eq!(status.ahead, None, "{base:?}");
+        let log = std::fs::read_to_string(bin.join("git.log")).unwrap();
+        assert!(!log.contains(" rev-list "), "{base:?}: {log}");
+        let fresh = f.plan(&repo, "fresh", Some(base));
+        let error = git.ensure(&fresh, true).await.unwrap_err();
+        assert!(
+            error.to_string().contains("is not a commit"),
+            "{base:?}: {error}"
+        );
+    }
+    assert_eq!(git.status(&good).await.unwrap().ahead, Some(1));
+    // The first start of an add that stopped: `update-ref -d`.
+    let stopped = f.plan(&repo, "stopped", None);
+    f.sh(&repo, &["branch", &stopped.branch]);
+    git.ensure(&stopped, true).await.unwrap();
+    git.remove(&good, true).await.unwrap();
+    let log = std::fs::read_to_string(bin.join("git.log")).unwrap();
+    let mut checked = 0;
+    for line in log.lines() {
+        let args = line.split('|').next().unwrap();
+        let takes_value = [
+            " rev-list ",
+            " update-ref ",
+            " worktree add ",
+            " worktree remove ",
+            " show-ref ",
+            " rev-parse --verify ",
+        ]
+        .iter()
+        .any(|command| args.contains(command));
+        if takes_value {
+            checked += 1;
+            assert!(args.contains(" --end-of-options "), "{line}");
+        }
+    }
+    assert!(checked >= 6, "{log}");
+}
+
+/// A worktree whose links git wrote as relative paths
+/// (`worktree.useRelativePaths`, git 2.48 and later; older git ignores the
+/// setting) passes the check.
+#[tokio::test]
+async fn a_worktree_with_relative_links_passes_the_check() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    f.sh(&repo, &["config", "worktree.useRelativePaths", "true"]);
+    let plan = f.plan(&repo, "impl", None);
+    f.git.ensure(&plan, true).await.unwrap();
+    f.git.ensure(&plan, false).await.unwrap();
+    assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(false));
+    f.git.remove(&plan, false).await.unwrap();
+}
+
+#[test]
+fn neutralize_turns_off_each_filter_and_hook_name() {
+    let names = "core.bare\0filter.lfs.clean\0filter.lfs.smudge\0filter.a.b.process\0\
+                 hook.My.Hook.command\0hook.My.Hook.event\0hook.pre-commit.enabled\0\
+                 diff.x.textconv\0filter\0";
+    let settings = git::neutralize(names, true).unwrap();
+    assert_eq!(
+        settings,
+        [
+            "filter.a.b.clean=",
+            "filter.a.b.smudge=",
+            "filter.a.b.process=",
+            "filter.a.b.required=false",
+            "filter.lfs.clean=",
+            "filter.lfs.smudge=",
+            "filter.lfs.process=",
+            "filter.lfs.required=false",
+            "hook.My.Hook.enabled=false",
+            "hook.My.Hook.event=",
+        ]
+    );
+    // `git worktree add` keeps the filters.
+    assert_eq!(
+        git::neutralize(names, false).unwrap(),
+        ["hook.My.Hook.enabled=false", "hook.My.Hook.event="]
+    );
+    // A name that a `-c` setting cannot hold stops the run.
+    assert_eq!(
+        git::neutralize("filter.a=b.clean\0", true),
+        Err("a=b".to_owned())
+    );
+    assert_eq!(
+        git::neutralize("hook.x\u{FFFD}.command\0", false),
+        Err("x\u{FFFD}".to_owned())
+    );
+}
+
+#[test]
+fn only_branch_names_of_the_app_and_safe_bases_pass() {
+    for branch in [
+        "aichatrooms/billing-7f8a9b/impl",
+        "aichatrooms/x",
+        "aichatrooms/a/b-2/c_d.e",
+    ] {
+        assert!(git::is_app_branch(branch), "{branch}");
+    }
+    for branch in [
+        "main",
+        "aichatrooms",
+        "aichatrooms/",
+        "aichatrooms/-x",
+        "aichatrooms/.x",
+        "aichatrooms/a..b",
+        "aichatrooms/a//b",
+        "aichatrooms/a/",
+        "aichatrooms/a.lock",
+        "aichatrooms/a b",
+        "aichatrooms/a:b",
+        "-aichatrooms/a",
+    ] {
+        assert!(!git::is_app_branch(branch), "{branch}");
+    }
+    for base in ["main", "HEAD", "origin/main", "v1.0", "main~2", "abc123"] {
+        assert_eq!(git::checked_base(base), Some(base));
+    }
+    for base in ["", "-x", "--all", "a..b", "a b", "a\tb", "a\u{7f}"] {
+        assert_eq!(git::checked_base(base), None, "{base:?}");
+    }
 }

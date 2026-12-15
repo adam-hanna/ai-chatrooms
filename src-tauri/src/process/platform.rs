@@ -372,6 +372,37 @@ pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::F
         .open(path)
 }
 
+/// Issue #360: reads the regular file `path`, at most `max` bytes. A
+/// symbolic link at `path` is refused (`O_NOFOLLOW`). A FIFO or a device
+/// does not block the open (`O_NONBLOCK`) and is refused after it. A file
+/// with more than `max` bytes is an error. The worktree manager reads the
+/// `.git` file of an agent worktree with it: the agent can replace that
+/// file at any time.
+pub fn read_regular_file(path: &std::path::Path, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Makes the directory `path` and each missing parent with mode 0700 (less
 /// the bits of the umask). A directory that exists keeps its mode: the data
 /// directory can be any folder (`AICHATROOMS_DATA_DIR`), and the app does

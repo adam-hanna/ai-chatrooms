@@ -1020,6 +1020,31 @@ The release job starts the built app as the user would, with no shell environmen
 
   `logging::capture` formats its lines with the same layer as the file (the default format with no colour codes), so each content test of a capture also holds for the file. The file layer has a field format type of its own (`PlainFields`): `tracing-subscriber` keeps the formatted span fields once for each type, so with the type of the standard error layer the file would get its colour codes. A write error of the open file goes to standard error one time, directly (an event from the writer would come back to the file layer). When a rotation fails, the event still goes to the open file, and the next write tries the rotation again; after a failed open of the new file, it tries only the open, so no further old file is deleted. The "dropped" line has the time stamp of the newest dropped line. The file opens for appending. The app owns the `logs` folder: a wider mode becomes 0700 (best effort). A symbolic link in place of the folder or of the file is refused. `process/platform.rs` has the two openers (`open_private_append_file`, `restrict_own_dir`).
 
+### 12.1 The git calls of the app do not trust repository configuration (#360, PRD 12)
+
+The core runs git outside each sandbox, with the environment of the core: `status` at each end of a turn, `inspect_repo` on a folder that the user typed in the wizard, and the worktree steps. An agent can write each file of its worktree. So no git call of the app runs a program or loads code that the configuration of a repository, a worktree or the user names. The one exception is the filters at `git worktree add` (below). The module documentation of `worktree/git.rs` has the same table, and `worktree/tests.rs` has a test for each row that a test can set up.
+
+One function (`command_args`) builds the arguments of each git run: `--no-pager`, the fixed `-c` settings, the `-c` settings of a configuration scan, then the folder. A `-c` setting wins over each configuration file (also an `include` or `includeIf` file), and git passes it on to each git process that it starts. Each run that is not a plain ref read (`status`, `git worktree add`, `git worktree remove`, `update-ref`) first runs `git config --null --name-only --list` with the fixed settings, and turns off each configured filter (not at `git worktree add`) and each configured hook by name.
+
+| Key or mechanism | Decision |
+| --- | --- |
+| `core.fsmonitor` (also a global value of the user) | `-c core.fsmonitor=false` on each run. |
+| `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=/dev/null`. |
+| `hook.<name>.command` (configured hooks, git 2.54 and later; `core.hooksPath` does not stop them) | The scan gives each name `hook.<name>.enabled=false` and `hook.<name>.event=`. |
+| `filter.<name>.clean`, `.smudge`, `.process`, with `.gitattributes` in the tree, `info/attributes`, `core.attributesFile`, `attr.tree` | The scan gives each name empty `clean`, `smudge` and `process`, and `required=false`, for `status` and `git worktree remove`. Exception: `git worktree add` keeps the filters, because the checkout needs them (git-lfs, git-crypt). They come from the configuration of the room repository, which the user chose and which no agent can write (PRD 6.4), or from the user. The review of #333 accepted this. |
+| `diff.external`, `diff.<driver>.command`, `.textconv`, `merge.<driver>.driver` | Not reachable: the app runs no diff, log, show or merge. `GIT_EXTERNAL_DIFF` is removed. |
+| Submodules and nested repositories | `status --ignore-submodules=dirty`: git runs no command in a nested repository and reads only its `HEAD`, and a changed gitlink still counts as a change (`all` hides a staged gitlink). `-c submodule.recurse=false`. `git worktree remove` refuses a worktree with a submodule before its own clean check. |
+| The `.git` entry of an agent worktree | Before each run in the worktree, the core checks that `.git` is a regular file (not a folder, not a symbolic link) whose `gitdir:` is a folder of `<common dir>/worktrees/`, and whose `gitdir` file names this `.git` file. Else the call fails with `WorktreeError::UnsafeGitLink` (the member card shows it) and runs no git command in the worktree. The run then names the checked folder with `--git-dir` and `--work-tree`, so a later change of `.git` has no effect. |
+| A discovered bare repository | `-c safe.bareRepository=explicit`. |
+| `safe.directory` | Not changed. The app does not widen it. |
+| Transports: `core.sshCommand`, `core.gitProxy`, `remote.<name>.uploadpack`, `.receivepack`, `.vcs`, remote helpers, `protocol.*`, `url.*`, `http.*`, a lazy fetch of a partial clone | The app runs no fetch or push. `GIT_ALLOW_PROTOCOL=` (empty: no transport, over each `protocol.<name>.allow`), `-c protocol.allow=never`, `GIT_NO_LAZY_FETCH=1`. |
+| `credential.helper`, `core.askPass` | Only a transport asks. `-c credential.helper=` and `GIT_TERMINAL_PROMPT=0`. |
+| `core.pager`, `pager.*`; `core.editor`, `sequence.editor`; `gpg.program`; `alias.*` | `--no-pager`. The others are not reachable: no run of the app opens an editor or signs or checks a commit, and git never replaces a built-in command with an alias. |
+| `gc.auto`, `maintenance.auto` | `-c gc.auto=0 -c maintenance.auto=false`. |
+| Environment | Each `GIT_*` variable of the agent environment is removed, except `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` and `GIT_CEILING_DIRECTORIES`. A relative folder of `PATH` is removed. |
+| The global configuration of the user | Read, for `core.excludesFile`, `core.autocrlf` and the filters of the user at `git worktree add`. No call needs it for its result, and each setting above wins over it. |
+| A value that starts with `-` | The base branch of the room must not be empty, start with `-`, or hold `..`, a space or a control character: else `status` gives no count and the first start fails. A branch of the app must be `aichatrooms/` and parts of ASCII letters, digits, `-`, `_` and `.`. Each command that takes a ref, a branch or a path gets `--end-of-options`. |
+
 ## 13. Carried-over bugs and #293
 
 ### 13.1 #311: Start fresh with no open session gets an old handoff note
@@ -1241,6 +1266,7 @@ Total on the subscription: L1 to L4 about 9 real turns and 1 compaction step, wi
 | design-m3 15 `ready_owed` | One slot for each session row (13.1) |
 | design-m3 13.5 the agent form | Texts from `ProviderStatus.texts` (5.5); the role default fill (9) |
 | `logging.rs` "Rotating log files … are not set up yet" | Section 12, with `attach_file` |
+| design-m2 9 `WorktreeError`; the command error kinds | `UnsafeGitLink { path, reason }`, kind `invalid` (12.1) |
 
 **Adjustments of the contracts issue 1.3 (#320).** The issue found these gaps and closed them in the code and in this document:
 
