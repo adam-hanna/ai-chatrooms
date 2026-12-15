@@ -8565,15 +8565,15 @@ mod tests {
                             },
                             // The interrupt cancels each held input that did
                             // not start, in half of the cases (rows 18, 21).
-                            Effect::Interrupt => {
-                                if !held.is_empty() && side_choice.is_multiple_of(2) {
-                                    inputs.insert(
-                                        0,
-                                        Input::Driver(DriverEvent::InputsCancelled {
-                                            inputs: std::mem::take(&mut held),
-                                        }),
-                                    );
-                                }
+                            Effect::Interrupt
+                                if !held.is_empty() && side_choice.is_multiple_of(2) =>
+                            {
+                                inputs.insert(
+                                    0,
+                                    Input::Driver(DriverEvent::InputsCancelled {
+                                        inputs: std::mem::take(&mut held),
+                                    }),
+                                );
                             }
                             _ => {}
                         }
@@ -8702,7 +8702,9 @@ mod tests {
                             StopReason::Interrupted,
                             listed,
                         )),
-                        3 => inputs.push(completed(turn_id.as_str(), StopReason::Completed, listed)),
+                        3 => {
+                            inputs.push(completed(turn_id.as_str(), StopReason::Completed, listed))
+                        }
                         _ => {
                             // A rate limit: the error, then the failed end.
                             // The reset time can be in the past.
@@ -11113,7 +11115,9 @@ mod tests {
                     17 => self.act(26, choice),
                     18 if choice.is_multiple_of(16) => self.act(25, choice),
                     // A text, a tool call, a usage, an error of the CLI.
-                    19 if choice % 6 != 0 || choice.is_multiple_of(5) => self.act(12, choice),
+                    19 if !choice.is_multiple_of(6) || choice.is_multiple_of(5) => {
+                        self.act(12, choice)
+                    }
                     _ => self.act(7, choice),
                 }
             }

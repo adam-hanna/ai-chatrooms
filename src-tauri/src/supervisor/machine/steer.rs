@@ -182,9 +182,10 @@ fn can_steer_except_call(machine: &Machine) -> bool {
         && !machine.stop_asked()
         && !machine.steer.steer_held
         && !machine.session.release_owed()
-        && machine.turn.as_ref().is_some_and(|turn| {
-            turn.begun && !turn.first && !turn.handoff && turn.id.is_some()
-        })
+        && machine
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.begun && !turn.first && !turn.handoff && turn.id.is_some())
 }
 
 /// "Can steer", the condition of row 1.
@@ -561,7 +562,9 @@ pub(super) fn on_turn_started(machine: &mut Machine, turn: &TurnId, out: &mut Ve
     machine.turn = Some(open);
     // Keep only the tool calls of the last turn for a late result.
     let last = machine.last_turn.clone();
-    machine.tools.retain(|_, turn| Some(&*turn) == last.as_ref());
+    machine
+        .tools
+        .retain(|_, turn| Some(&*turn) == last.as_ref());
     out.push(Effect::BeginTurn {
         turn: turn.clone(),
         input: Some(input),
@@ -710,9 +713,7 @@ mod tests {
     use super::*;
     use crate::drivers::{Capabilities, PermissionRequest};
     use crate::hub::TurnItem;
-    use crate::model::{
-        ApprovalId, MemberKind, MessageKind, PermissionId, Route, SessionId,
-    };
+    use crate::model::{ApprovalId, MemberKind, MessageKind, PermissionId, Route, SessionId};
 
     fn counter() -> InputIdSource {
         let mut n = 0u32;
@@ -976,13 +977,15 @@ mod tests {
         let mut m = running();
         step(
             &mut m,
-            Input::Driver(DriverEvent::PermissionRequest(Box::new(PermissionRequest {
-                id: PermissionId::from("p1"),
-                tool: "Bash".to_owned(),
-                input: serde_json::json!({}),
-                key: "p1".to_owned(),
-                note: None,
-            }))),
+            Input::Driver(DriverEvent::PermissionRequest(Box::new(
+                PermissionRequest {
+                    id: PermissionId::from("p1"),
+                    tool: "Bash".to_owned(),
+                    input: serde_json::json!({}),
+                    key: "p1".to_owned(),
+                    note: None,
+                },
+            ))),
         );
         step(
             &mut m,
@@ -1009,13 +1012,15 @@ mod tests {
         run(&mut m, Input::Urgent);
         step(
             &mut m,
-            Input::Driver(DriverEvent::PermissionRequest(Box::new(PermissionRequest {
-                id: PermissionId::from("p1"),
-                tool: "Bash".to_owned(),
-                input: serde_json::json!({}),
-                key: "p1".to_owned(),
-                note: None,
-            }))),
+            Input::Driver(DriverEvent::PermissionRequest(Box::new(
+                PermissionRequest {
+                    id: PermissionId::from("p1"),
+                    tool: "Bash".to_owned(),
+                    input: serde_json::json!({}),
+                    key: "p1".to_owned(),
+                    note: None,
+                },
+            ))),
         );
         step(
             &mut m,
@@ -1059,7 +1064,10 @@ mod tests {
         );
         assert_eq!(run(&mut m, Input::Urgent), vec![]);
         // The end of the turn claims as from idle; `want` ends there.
-        let effects = run(&mut m, completed("t1", StopReason::Interrupted, vec![id(1)]));
+        let effects = run(
+            &mut m,
+            completed("t1", StopReason::Interrupted, vec![id(1)]),
+        );
         assert!(has_claim(&effects), "{effects:?}");
         assert!(!has_urgent_claim(&effects), "{effects:?}");
         assert!(!m.steer.want);
@@ -1202,18 +1210,24 @@ mod tests {
                 input: id(2),
             }]
         );
-        let effects = run(
-            &mut m,
-            Input::Driver(DriverEvent::Exited { code: Some(1) }),
-        );
+        let effects = run(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
         assert!(effects.contains(&back(vec![id(2)])), "{effects:?}");
         // The steered input is in no finish with a turn or an attempt.
         for effect in &effects {
-            if let Effect::FinishInputs { inputs, turn, outcome } = effect
+            if let Effect::FinishInputs {
+                inputs,
+                turn,
+                outcome,
+            } = effect
                 && inputs.contains(&id(2))
             {
                 assert_eq!(turn, &None);
-                assert_eq!(outcome, &InputOutcome::Retry { count_attempt: false });
+                assert_eq!(
+                    outcome,
+                    &InputOutcome::Retry {
+                        count_attempt: false
+                    }
+                );
             }
         }
     }
@@ -1362,7 +1376,10 @@ mod tests {
         run(&mut m, Input::StopTurn);
         // The CLI started the held turn before the interrupt.
         run(&mut m, started("t2"));
-        let effects = run(&mut m, completed("t2", StopReason::Interrupted, vec![id(2)]));
+        let effects = run(
+            &mut m,
+            completed("t2", StopReason::Interrupted, vec![id(2)]),
+        );
         assert!(
             effects.contains(&Effect::FinishInputs {
                 inputs: vec![id(2)],
@@ -1402,10 +1419,16 @@ mod tests {
             assert!(effects.contains(&back(vec![id(2)])), "{effects:?}");
             assert!(!m.steer.steer_held());
             for effect in &effects {
-                if let Effect::FinishInputs { inputs, outcome, .. } = effect {
+                if let Effect::FinishInputs {
+                    inputs, outcome, ..
+                } = effect
+                {
                     assert!(
                         !inputs.contains(&id(2))
-                            || *outcome == InputOutcome::Retry { count_attempt: false },
+                            || *outcome
+                                == InputOutcome::Retry {
+                                    count_attempt: false
+                                },
                         "{effects:?}"
                     );
                 }
@@ -1416,10 +1439,7 @@ mod tests {
     #[test]
     fn row_19_an_exit_with_a_held_steer_returns_it_with_no_attempt() {
         let mut m = held();
-        let effects = run(
-            &mut m,
-            Input::Driver(DriverEvent::Exited { code: Some(1) }),
-        );
+        let effects = run(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
         assert!(effects.contains(&back(vec![id(2)])), "{effects:?}");
         assert!(!m.steer.steer_held());
         assert_ne!(m.state(), MemberState::Running);
@@ -1499,21 +1519,18 @@ mod tests {
         // The claim is open when the process exits.
         let mut m = running();
         run(&mut m, Input::Urgent);
-        let effects = run(
-            &mut m,
-            Input::Driver(DriverEvent::Exited { code: Some(1) }),
-        );
+        let effects = run(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
         assert!(effects.contains(&back(vec![id(2)])), "{effects:?}");
-        assert_eq!(run(&mut m, Input::UrgentClaimed(id(2), Some(batch(2)))), vec![]);
+        assert_eq!(
+            run(&mut m, Input::UrgentClaimed(id(2), Some(batch(2)))),
+            vec![]
+        );
 
         // The steer is open when the process exits.
         let mut m = running();
         run(&mut m, Input::Urgent);
         run(&mut m, Input::UrgentClaimed(id(2), Some(batch(2))));
-        let effects = run(
-            &mut m,
-            Input::Driver(DriverEvent::Exited { code: Some(1) }),
-        );
+        let effects = run(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
         assert!(effects.contains(&back(vec![id(2)])), "{effects:?}");
         assert_eq!(run(&mut m, Input::Steered(id(2), Ok(()))), vec![]);
     }

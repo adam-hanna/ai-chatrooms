@@ -21,9 +21,8 @@ use std::time::Duration;
 
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
-    answer_approval_with, create_room_with, get_room_with, list_approvals_with,
-    post_message_with, read_transcript_with, remove_member_with, set_room_state_with,
-    stop_turn_with,
+    answer_approval_with, create_room_with, get_room_with, list_approvals_with, post_message_with,
+    read_transcript_with, remove_member_with, set_room_state_with, stop_turn_with,
 };
 use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeScript, FakeSteer, FakeSteerError, FakeStep, FakeTurn,
@@ -269,9 +268,11 @@ async fn wait_delivery(
     member: &MemberId,
     state: DeliveryState,
 ) -> Delivery {
-    eventually(sink, &format!("the delivery of #{seq} is {state:?}"), async || {
-        delivery(core, room, seq, member).await.state == state
-    })
+    eventually(
+        sink,
+        &format!("the delivery of #{seq} is {state:?}"),
+        async || delivery(core, room, seq, member).await.state == state,
+    )
     .await;
     delivery(core, room, seq, member).await
 }
@@ -296,7 +297,9 @@ async fn a_steer_into_a_running_turn_ends_both_deliveries_in_one_counted_turn() 
     let (room, member) = h.room(&core).await;
     let task = h.running_turn(&core, &room, &member).await;
     let counted = counted_turns(&core, &member).await;
-    let urgent = h.steered(&core, &room, &member, "Stop and look at URGENT-1.").await;
+    let urgent = h
+        .steered(&core, &room, &member, "Stop and look at URGENT-1.")
+        .await;
     let steer = &h.steers(&member)[0];
     assert!(steer.contains(STEER_TEXT), "{steer}");
     assert!(steer.contains("Stop and look at URGENT-1."), "{steer}");
@@ -322,14 +325,26 @@ async fn a_steer_into_a_running_turn_ends_both_deliveries_in_one_counted_turn() 
         .filter(|event| event.kind == TurnEventKind::Steered)
         .collect();
     assert_eq!(steered.len(), 1, "{:?}", turn.events);
-    assert!(steered[0].payload.contains("URGENT-1"), "{}", steered[0].payload);
-    assert!(steered[0].payload.contains("inputId"), "{}", steered[0].payload);
+    assert!(
+        steered[0].payload.contains("URGENT-1"),
+        "{}",
+        steered[0].payload
+    );
+    assert!(
+        steered[0].payload.contains("inputId"),
+        "{}",
+        steered[0].payload
+    );
     let marker = steer
         .split("[marker ")
         .nth(1)
         .and_then(|rest| rest.split(']').next())
         .expect("a marker");
-    assert!(!steered[0].payload.contains(marker), "{}", steered[0].payload);
+    assert!(
+        !steered[0].payload.contains(marker),
+        "{}",
+        steered[0].payload
+    );
     h.shut_down(&core).await;
 }
 
@@ -348,8 +363,15 @@ async fn a_cancelled_or_refused_steer_runs_in_the_next_turn_with_no_attempt() {
         let (room, member) = h.room(&core).await;
         let task = h.running_turn(&core, &room, &member).await;
         let urgent = h.steered(&core, &room, &member, "URGENT-2").await;
-        let pending =
-            wait_delivery(&h.sink, &core, &room, urgent, &member, DeliveryState::Pending).await;
+        let pending = wait_delivery(
+            &h.sink,
+            &core,
+            &room,
+            urgent,
+            &member,
+            DeliveryState::Pending,
+        )
+        .await;
         assert_eq!(pending.attempts, 0, "{steer:?}");
         h.fake.release("t1");
         wait_delivery(&h.sink, &core, &room, task, &member, DeliveryState::Done).await;
@@ -500,8 +522,15 @@ async fn the_removal_with_a_held_steer_fails_its_delivery_with_no_attempt() {
     h.fake.release("t1");
     wait_delivery(&h.sink, &core, &room, task, &member, DeliveryState::Done).await;
     remove_member_with(&core, member.clone()).await.unwrap();
-    let failed =
-        wait_delivery(&h.sink, &core, &room, urgent, &member, DeliveryState::Failed).await;
+    let failed = wait_delivery(
+        &h.sink,
+        &core,
+        &room,
+        urgent,
+        &member,
+        DeliveryState::Failed,
+    )
+    .await;
     assert_eq!(failed.attempts, 0);
     h.shut_down(&core).await;
 }
@@ -581,7 +610,11 @@ async fn a_held_steer_with_release_owed_runs_on_the_new_process() {
     let first = wait_delivery(&h.sink, &core, &room, urgent, &member, DeliveryState::Done).await;
     let second = wait_delivery(&h.sink, &core, &room, after, &member, DeliveryState::Done).await;
     assert_eq!((first.attempts, second.attempts), (0, 0));
-    assert_eq!(h.steers(&member).len(), steers, "no steer after the release");
+    assert_eq!(
+        h.steers(&member).len(),
+        steers,
+        "no steer after the release"
+    );
     assert!(h.launches(&member) > launches);
     let prompts = h.prompts(&member);
     assert!(prompts.last().unwrap().contains("URGENT-11"), "{prompts:?}");

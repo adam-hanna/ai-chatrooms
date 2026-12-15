@@ -698,7 +698,9 @@ async fn an_interrupt_cancels_a_held_steer_that_did_not_start() {
     h.driver.steer(steered.clone()).await.unwrap();
     h.control.release("gate");
     let events = until_end(&mut h.events).await;
-    assert!(matches!(events.last(), Some(DriverEvent::TurnCompleted { inputs, .. }) if *inputs == vec![first.id.clone()]));
+    assert!(
+        matches!(events.last(), Some(DriverEvent::TurnCompleted { inputs, .. }) if *inputs == vec![first.id.clone()])
+    );
     // While the steer is held: no steer, and a prompt is refused.
     assert!(matches!(
         h.driver.steer(input("again")).await,

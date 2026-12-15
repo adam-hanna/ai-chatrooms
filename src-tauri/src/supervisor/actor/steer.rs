@@ -90,9 +90,7 @@ pub(super) async fn claim(actor: &mut Actor, input: InputId) {
                 Claim::Batch(batch) => Some(batch),
                 Claim::Nothing | Claim::Held(_) => None,
             };
-            actor
-                .ready
-                .push_back(Input::UrgentClaimed(input, batch));
+            actor.ready.push_back(Input::UrgentClaimed(input, batch));
         }
         Err(error) => actor.effect_failed(Effect::ClaimUrgent(input), &error),
     }
