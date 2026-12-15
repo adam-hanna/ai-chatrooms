@@ -17,6 +17,17 @@ import { toCoreError } from "../../core/errors";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 import type { WorktreeRead } from "./useWorktreeStatus";
 
+/** The fact and the question when the core cannot tell if a worktree has changes. */
+export const UNKNOWN_CHANGES = "Changes not known (files with a content filter)";
+
+/** The fact for the filters of the repository that the app does not run. */
+export function unconvertedText(names: string[]): string {
+  const quoted = names.map((name) => `"${name}"`).join(", ");
+  return names.length === 1
+    ? `Files that use the filter ${quoted} are not converted in this worktree`
+    : `Files that use the filters ${quoted} are not converted in this worktree`;
+}
+
 /** One row of the facts of a member. */
 export type Fact = { term: string; value: string; untrusted?: boolean };
 
@@ -48,6 +59,19 @@ export function worktreeFacts(member: MemberView, read: WorktreeRead | undefined
       facts.push({ term: "Worktree", value: "Not on disk" });
     } else if (status.dirty === true) {
       facts.push({ term: "Worktree", value: "Uncommitted changes" });
+    } else if (status.dirty === null) {
+      // Issue #360: only files with a content filter differ, and the app
+      // runs no filter program (docs/design-m4.md, section 12.1).
+      facts.push({ term: "Worktree", value: UNKNOWN_CHANGES });
+    }
+    if (status.exists && status.unconvertedFilters.length > 0) {
+      // Issue #360: the app runs no filter that the repository configuration
+      // defines. The names come from the repository.
+      facts.push({
+        term: "Filters",
+        value: unconvertedText(status.unconvertedFilters),
+        untrusted: true,
+      });
     }
   }
   return facts;
@@ -275,10 +299,10 @@ export function RemoveControl(props: {
 
 /**
  * Delete worktree, with a confirmation, and a second one when the last
- * status says that the worktree has uncommitted changes. Only the second one
- * sends `force: true` (PRD 8.7). When the status is old and the core refuses
- * a dirty worktree, the control shows the error and reads the status again:
- * the next Delete then asks the second question.
+ * status says that the worktree has uncommitted changes, or that the core
+ * cannot tell (issue #360). Only the second one sends `force: true` (PRD
+ * 8.7). When the core refuses a delete, the control shows the error and
+ * reads the status again, and the next Delete asks the second question.
  */
 export function DeleteWorktreeControl(props: {
   member: MemberView;
@@ -292,7 +316,11 @@ export function DeleteWorktreeControl(props: {
   const [failure, setFailure] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
-  const dirty = read !== undefined && "status" in read && read.status.dirty === true;
+  const status = read !== undefined && "status" in read ? read.status : null;
+  const dirty = status?.dirty === true;
+  const unknown = status?.exists === true && status.dirty === null;
+  // A delete with no force that the core refused: the next one asks first.
+  const [refused, setRefused] = useState(false);
 
   const refocus = useBackFocus(step === "idle", trigger);
 
@@ -310,6 +338,11 @@ export function DeleteWorktreeControl(props: {
     setStep("idle");
     if (error !== null) {
       setFailure(error);
+      if (!force) {
+        setRefused(true);
+      }
+    } else {
+      setRefused(false);
     }
     // The status changed, or it was old: read it again.
     props.onDone(member.id);
@@ -343,7 +376,7 @@ export function DeleteWorktreeControl(props: {
           confirmLabel="Delete"
           busy={busy}
           onConfirm={() => {
-            if (dirty) {
+            if (dirty || unknown || refused) {
               setStep("confirmDirty");
             } else {
               void remove(false);
@@ -357,7 +390,11 @@ export function DeleteWorktreeControl(props: {
           // A new key: the second question takes the focus again.
           key="dirty"
           label={`Delete the uncommitted changes of ${member.name}`}
-          question="The worktree has uncommitted changes. Delete removes them for ever. Delete the worktree and its changes?"
+          question={
+            dirty
+              ? "The worktree has uncommitted changes. Delete removes them for ever. Delete the worktree and its changes?"
+              : "The app cannot tell whether the worktree has uncommitted changes. Delete removes any changes for ever. Delete the worktree and its changes?"
+          }
           confirmLabel="Delete with the changes"
           busy={busy}
           onConfirm={() => void remove(true)}

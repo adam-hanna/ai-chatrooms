@@ -125,6 +125,7 @@ export function fakeRoomCalls(change: Partial<RoomCalls> = {}): RoomCalls {
         base: null,
         ahead: 0,
         dirty: false,
+        unconvertedFilters: [],
       }),
     compactMember: () => Promise.resolve(),
     restartMember: () => Promise.resolve(),

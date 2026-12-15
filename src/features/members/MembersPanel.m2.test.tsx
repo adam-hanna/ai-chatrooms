@@ -9,6 +9,7 @@ import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { CoreError } from "../../core/errors";
 import { deferred, HUMAN, member, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { UNKNOWN_CHANGES } from "./MemberActions";
 import { MembersPanel } from "./MembersPanel";
 import { type PanelProps, ROOM_PROPS } from "./testing";
 import { WORKTREE_READ_INTERVAL_MS } from "./useWorktreeStatus";
@@ -53,6 +54,7 @@ function status(memberId: string, change: Partial<WorktreeStatus> = {}): Worktre
     base: "main",
     ahead: 3,
     dirty: false,
+    unconvertedFilters: [],
     ...change,
   };
 }
@@ -402,6 +404,64 @@ describe("Delete worktree", () => {
     expect(screen.getByRole("alert").textContent).toContain("uncommitted changes");
     await settle(() => vi.advanceTimersByTime(WORKTREE_READ_INTERVAL_MS));
     expect(worktreeStatus).toHaveBeenCalledTimes(2);
+  });
+
+  test("changes that are not known show, and Delete asks a second time with force", async () => {
+    const onDeleteWorktree = vi.fn(() => Promise.resolve());
+    renderPanel({
+      members: [removed()],
+      worktreeStatus: (id) => Promise.resolve(status(id, { dirty: null })),
+      onDeleteWorktree,
+    });
+    await settle();
+    expect(screen.getByText(UNKNOWN_CHANGES)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Delete the worktree of old" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(onDeleteWorktree).not.toHaveBeenCalled();
+    const second = screen.getByRole("group", { name: "Delete the uncommitted changes of old" });
+    expect(second.textContent).toContain("cannot tell");
+    await settle(() =>
+      fireEvent.click(within(second).getByRole("button", { name: "Delete with the changes" })),
+    );
+    expect(onDeleteWorktree.mock.calls).toEqual([["old", true]]);
+  });
+
+  test("the filters of the repository that the app does not run show", async () => {
+    renderPanel({
+      members: [withWorktree("impl")],
+      worktreeStatus: (id) => Promise.resolve(status(id, { unconvertedFilters: ["crypt"] })),
+    });
+    await settle();
+    expect(
+      within(card("impl")).getByText(
+        'Files that use the filter "crypt" are not converted in this worktree',
+      ),
+    ).toBeTruthy();
+  });
+
+  test("after a refused delete, the next Delete asks a second time", async () => {
+    const onDeleteWorktree = vi.fn((_id: string, force: boolean) =>
+      force ? Promise.resolve() : Promise.reject(new CoreError("invalid", "not known")),
+    );
+    renderPanel({
+      members: [removed()],
+      worktreeStatus: (id) => Promise.resolve(status(id)),
+      onDeleteWorktree,
+    });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Delete the worktree of old" }));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Delete" })));
+    expect(screen.getByRole("alert").textContent).toContain("not known");
+    fireEvent.click(screen.getByRole("button", { name: "Delete the worktree of old" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const second = screen.getByRole("group", { name: "Delete the uncommitted changes of old" });
+    await settle(() =>
+      fireEvent.click(within(second).getByRole("button", { name: "Delete with the changes" })),
+    );
+    expect(onDeleteWorktree.mock.calls).toEqual([
+      ["old", false],
+      ["old", true],
+    ]);
   });
 
   test("a worktree that is not on disk has no Delete worktree", async () => {
