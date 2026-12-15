@@ -357,6 +357,21 @@ pub fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
     file.flush()
 }
 
+/// M4 (`docs/design-m4.md`, section 8.1): makes the new file `path` with
+/// mode 0600 and opens it for writing, for a write in more than one step.
+/// The mode is set when the file is made (`O_CREAT | O_EXCL`), and a
+/// symbolic link at `path` is refused (`O_NOFOLLOW`), also a link to a
+/// missing file: the call never writes through a link.
+pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
 /// Makes the directory `path` and each missing parent with mode 0700 (less
 /// the bits of the umask). A directory that exists keeps its mode: the data
 /// directory can be any folder (`AICHATROOMS_DATA_DIR`), and the app does

@@ -13,6 +13,7 @@ pub mod data_dir;
 pub mod drivers;
 pub mod error;
 pub mod events;
+pub mod export;
 pub mod hub;
 pub mod instance;
 pub mod logging;
