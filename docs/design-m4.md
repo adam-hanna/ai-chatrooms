@@ -547,7 +547,7 @@ The UI must not use `window.alert`, `window.confirm` or `window.Notification`. T
 - While a permission request of the agent waits, the urgent message waits for the answer. Then it is steered into the turn if the turn still runs, or the next turn starts with it (7.6, row 4 and `after_step`; 7.8). Issue #316 corrected this line to agree with 7.6 (review of PR #335).
 - An urgent message to `@all` goes to each agent of the room, as each message to `@all` (PRD 7.2). Each agent gets it by the rules above.
 - The timeline shows the Urgent badge (exists). The transcript of the agent shows the steered input in the turn that took it (section 7.7).
-- The help of the toggle: "An urgent message reaches a working agent when its current tool call or model request ends. To stop the work at once, use Stop turn."
+- The help of the toggle (issue 4.3, owner decision: the text must be true for each CLI; Codex takes the message at once, and Stop turn almost never cancels it; Claude Code takes it at the next tool boundary or runs it as the next turn): "A working agent gets an urgent message during its current turn, when its CLI can take it, or else in its next turn. An urgent message does not stop the work. To stop the work, use Stop turn before you send." The catalog has no such text, so the text is `URGENT_HELP` of `Composer.tsx`. While the toggle is disabled, its help says why: "An urgent message needs a running room.", "An FYI cannot be urgent. Select another kind.", or "An urgent message needs a recipient. Name an agent with @, or use @all." The toggle keeps the choice of the user while it is disabled, but a send carries `urgent` only while it is enabled; a send with no error turns it off. A refusal of the hub (7.4) shows as each error of a send.
 
 ### 7.2 Driver contract (`drivers/mod.rs`)
 
@@ -1122,6 +1122,14 @@ type RoomActionsProps = { room: RoomSummary; members: MemberView[];   // 0.1b: t
 ```
 
 The UI holds no source of truth: each group reads the core after each save, and `providers://changed` replaces the statuses.
+
+As built (issue 4.3, #329):
+
+- `RoomActions` shows Export for each room state and Delete room for a closed room only. Each one asks in a modal dialog (`roomSettings/Modal.tsx`: a layer over the window takes the clicks, Tab stays in the dialog, Escape closes it unless a call runs, and the focus goes back to the button that opened it). Export shows `EXPORT_WARNING` and the format choice (Markdown first) before it calls `onExport`; `null` closes the dialog with no text; a receipt shows "The room was exported to <path>." Delete shows the text of 8.3, the worktree path of each member (also a removed one, each path one time), and the line "The delete does not reach backups of the data folder, exported files, the log files, or the session files of the CLIs." The focus starts on Cancel. While the delete runs, the dialog stays open and busy, a second click does nothing, and Escape and Cancel do nothing. An error of the core shows in the dialog, and the user can try again.
+- The agent form shows `texts.presetHelp[preset]` and `texts.settingsNote` of the chosen provider, or of each provider (each text one time) before the choice. Full auto also shows the warning of the app (`FULL_AUTO_WARNING`), and no settings note. The settings group "Defaults for new agents" shows the texts of each provider (a one-line change of `AgentDefaultsGroup.tsx`, because the old constants are gone).
+- The role default fill runs at the change of the role to a role preset that has a default (not in Edit). A provider that is not usable is not chosen; the form says "The default provider of this role is not usable now. The form keeps its provider." The model waits for the model list of the provider. A failed read of the list also drops the model, with the note.
+- The approvals tray gets the optional prop `providers: ProviderStatus[]` (App passes `state.providers`). A command request with no note of the driver shows `texts.approvalNote` of the provider of its agent. The built-in catalog has no such note today.
+- `settingsOf` (`members/agentSettings.ts`) sends the role and the prompt as typed. Add agent and the wizard still trim them.
 
 ## 15. Testing plan
 

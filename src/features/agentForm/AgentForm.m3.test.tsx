@@ -34,7 +34,6 @@ import {
   type SessionsApi,
 } from "./AgentForm";
 import { POLICY_TEXT, withModerator } from "./context";
-import { CLAUDE_SETTINGS_HELP, CODEX_TRUST_HELP, PRESET_HELP } from "./providerText";
 import { agentErrors, editErrors } from "./validate";
 
 failOnConsoleErrors();
@@ -44,11 +43,34 @@ afterEach(() => {
 });
 
 const ROOM_PATH = "/repo";
+// The texts of the catalog (docs/design-m4.md, section 5.5): fake texts, so
+// that the test does not depend on the catalog of the app.
+const TEXTS_A: ProviderStatus["texts"] = {
+  presetHelp: {
+    ask: "Alpha asks before each edit and each command.",
+    edit_worktree:
+      "Edits in the working folder run with no request. Each git commit asks. Alpha asks before other commands.",
+    full_auto: "Alpha asks for nothing.",
+  },
+  settingsNote: "Allow rules in your Alpha settings also apply.",
+  adoptNote: "Alpha marks the folder of the session as trusted.",
+  approvalNote: null,
+};
+const TEXTS_B: ProviderStatus["texts"] = {
+  presetHelp: {
+    ask: "Beta asks before each edit.",
+    edit_worktree: "Beta runs commands in its sandbox.",
+  },
+  settingsNote: null,
+  adoptNote: null,
+  approvalNote: null,
+};
 const LISTS = provider("a", {
   displayName: "Alpha CLI",
   capabilities: { ...provider("a").capabilities, listSessions: true },
+  texts: TEXTS_A,
 });
-const NO_LIST = provider("b", { displayName: "Beta CLI" });
+const NO_LIST = provider("b", { displayName: "Beta CLI", texts: TEXTS_B });
 
 const GIT: RepoInfo = {
   path: ROOM_PATH,
@@ -192,18 +214,37 @@ describe("the permission preset", () => {
     expect(screen.queryByText("Full auto: this agent runs commands without asking")).toBeNull();
   });
 
-  test("each preset shows what it asks for, and the allow rules of the Claude settings", async () => {
+  test("each preset shows the help of the chosen provider, and its settings note", async () => {
     renderForm();
     await settle();
-    for (const line of PRESET_HELP.edit_worktree) expect(screen.getByText(line)).toBeTruthy();
-    // Decision 4 (d): with Edit in worktree each commit asks.
-    expect(screen.getByText(/Each git commit asks/)).toBeTruthy();
-    expect(screen.getByText(CLAUDE_SETTINGS_HELP)).toBeTruthy();
+    expect(screen.getByText(TEXTS_A.presetHelp.edit_worktree ?? "")).toBeTruthy();
+    expect(screen.getByText(TEXTS_A.settingsNote ?? "")).toBeTruthy();
+    // Not the texts of the other provider.
+    expect(screen.queryByText(TEXTS_B.presetHelp.edit_worktree ?? "")).toBeNull();
     fireEvent.change(control("Permission preset"), { target: { value: "ask" } });
     await settle();
-    // Decision 4: Ask on Codex changes its meaning.
-    expect(screen.getByText(/Codex asks before each edit/)).toBeTruthy();
-    expect(screen.getByText(CLAUDE_SETTINGS_HELP)).toBeTruthy();
+    expect(screen.getByText(TEXTS_A.presetHelp.ask ?? "")).toBeTruthy();
+    expect(screen.getByText(TEXTS_A.settingsNote ?? "")).toBeTruthy();
+    // Full auto: the allow rules do not matter, so the note goes.
+    fireEvent.change(control("Permission preset"), { target: { value: "full_auto" } });
+    await settle();
+    expect(screen.getByText(TEXTS_A.presetHelp.full_auto ?? "")).toBeTruthy();
+    expect(screen.queryByText(TEXTS_A.settingsNote ?? "")).toBeNull();
+  });
+
+  test("the other provider shows its own help, with no settings note", async () => {
+    renderForm({ value: { ...emptyAgent("b"), name: "impl" } });
+    await settle();
+    expect(screen.getByText(TEXTS_B.presetHelp.edit_worktree ?? "")).toBeTruthy();
+    expect(screen.queryByText(TEXTS_A.settingsNote ?? "")).toBeNull();
+  });
+
+  test("with no provider chosen, the help of each provider shows", async () => {
+    renderForm({ value: { ...emptyAgent(""), name: "impl" } });
+    await settle();
+    expect(screen.getByText(TEXTS_A.presetHelp.edit_worktree ?? "")).toBeTruthy();
+    expect(screen.getByText(TEXTS_B.presetHelp.edit_worktree ?? "")).toBeTruthy();
+    expect(screen.getByText(TEXTS_A.settingsNote ?? "")).toBeTruthy();
   });
 
   test("Full auto shows the badge and its warning", async () => {
@@ -453,7 +494,8 @@ describe("the Existing session tab of Add agent", () => {
       cwd: SESSION.cwd,
       terminalClosed: true,
     });
-    expect(screen.getByText(CODEX_TRUST_HELP)).toBeTruthy();
+    // The adopt note of the provider, from the catalog.
+    expect(screen.getByText(TEXTS_A.adoptNote ?? "")).toBeTruthy();
   });
 
   test("a pasted ID with another folder needs its own confirmation", async () => {

@@ -1,6 +1,7 @@
 // The agent form of the wizard, of Add agent and of the Edit dialog (PRD 11.6;
 // docs/design-m2.md, sections 10 and 11.5; docs/design-m3.md, sections 9,
-// 10.1, 12 and 13.4).
+// 10.1, 12 and 13.4; docs/design-m4.md, sections 5.5 and 9: the texts of the
+// catalog, the note of the fallback models, the role defaults).
 
 import { type JSX, useEffect, useId, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
@@ -11,20 +12,21 @@ import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
+import type { RoleDefault } from "../../bindings/RoleDefault";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { BUILT_IN_DEFAULTS, THRESHOLD_MAX, THRESHOLD_MIN } from "../members/agentSettings";
-import { PresetWarningBadge } from "../members/PresetWarningBadge";
+import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS, policyFor, withModerator } from "./context";
 import { type AdoptDraft, ExistingSession, NO_ADOPT, type SessionsApi } from "./ExistingSession";
 import {
-  CLAUDE_SETTINGS_HELP,
-  PRESET_HELP,
+  presetHelpLines,
   providerReasons,
   providerShortStatus,
+  settingsNotes,
 } from "./providerText";
 import { type RulesApi, RulesList } from "./RulesList";
-import { promptForRole, ROLE_PRESETS } from "./rolePresets";
+import { promptForRole, ROLE_PRESETS, rolePreset } from "./rolePresets";
 import {
   type AgentField,
   agentErrors,
@@ -100,8 +102,57 @@ export type AgentFormProps = {
 type Models =
   | { state: "none" }
   | { state: "loading"; provider: string }
-  | { state: "loaded"; provider: string; models: ModelOption[] }
+  | { state: "loaded"; provider: string; models: ModelOption[]; fromFallback: boolean }
   | { state: "failed"; provider: string; error: CoreError };
+
+/**
+ * The note under the model select when the models come from the catalog of
+ * the app (`ModelOptions.fromFallback`, docs/design-m4.md, section 5.2).
+ */
+export const FALLBACK_MODELS_NOTE =
+  "The model list of the CLI could not be read. These models come from the app.";
+
+/** The note when the model of a role default is not in the model list (section 9). */
+export const ROLE_MODEL_GONE_NOTE = "The default model is no longer offered.";
+
+/** The note when the provider of a role default cannot run an agent now. */
+export const ROLE_PROVIDER_UNUSABLE_NOTE =
+  "The default provider of this role is not usable now. The form keeps its provider.";
+
+/**
+ * The model and the effort of a role default (docs/design-m4.md, section 9),
+ * checked against the model list of its provider. `list` is `null` when the
+ * list could not be read. `current` is the value of the form with no
+ * default. A model that the list lacks goes back to the default of the CLI
+ * with `ROLE_MODEL_GONE_NOTE`. An effort stays only when the model has the
+ * level. Each `null` of the default keeps the value of the form.
+ */
+export function roleFill(
+  list: ModelOption[] | null,
+  fill: { model: string | null; effort: Effort | null },
+  current: { model: string | null; effort: Effort | null },
+): { model: string | null; effort: Effort | null; note: string | null } {
+  let model = current.model;
+  let note: string | null = null;
+  if (fill.model !== null) {
+    if (list?.some((option) => option.id === fill.model) === true) {
+      model = fill.model;
+    } else {
+      model = null;
+      note = ROLE_MODEL_GONE_NOTE;
+    }
+  }
+  const effort = fill.effort ?? current.effort;
+  const levels = effortLevelsOf(list, model);
+  return {
+    model,
+    effort: effort !== null && levels !== null && !levels.includes(effort) ? null : effort,
+    note,
+  };
+}
+
+/** A role default that waits for the model list of its provider. */
+type PendingFill = { provider: string; model: string | null; effort: Effort | null };
 
 /** Returns the error of a catch-up choice, or `null`. */
 export function catchUpError(catchUp: CatchUp, moderatorPresent: boolean): string | null {
@@ -152,6 +203,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const [touched, setTouched] = useState<Partial<Record<AgentField, boolean>>>({});
   const [confirmModerator, setConfirmModerator] = useState(false);
   const [models, setModels] = useState<Models>({ state: "none" });
+  // The note of the last role default, or `null`.
+  const [fillNote, setFillNote] = useState<string | null>(null);
+  const pendingFill = useRef<PendingFill | null>(null);
   const confirmButton = useRef<HTMLButtonElement>(null);
   const moderatorToggle = useRef<HTMLInputElement>(null);
 
@@ -171,7 +225,8 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
       (answer) => {
         if (request.current !== mine) return;
         const list = answer.models;
-        setModels({ state: "loaded", provider, models: list });
+        setModels({ state: "loaded", provider, models: list, fromFallback: answer.fromFallback });
+        if (applyPending(provider, list)) return;
         // An effort that the model does not have goes back to the default.
         // Edit keeps the stored effort: only a user action changes it.
         if (latest.current.mode === "edit") return;
@@ -184,8 +239,81 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
       (reason: unknown) => {
         if (request.current !== mine) return;
         setModels({ state: "failed", provider, error: toCoreError(reason) });
+        applyPending(provider, null);
       },
     );
+  }
+
+  /**
+   * Applies the role default that waits for the model list of `provider`.
+   * Returns `true` when one waited.
+   */
+  function applyPending(provider: string, list: ModelOption[] | null): boolean {
+    const pending = pendingFill.current;
+    if (pending === null || pending.provider !== provider) return false;
+    pendingFill.current = null;
+    const now = latest.current.value;
+    if (now.provider !== provider) return true;
+    const result = roleFill(list, pending, now);
+    setFillNote(result.note);
+    if (result.model !== now.model || result.effort !== now.effort) {
+      latest.current.onChange({ ...now, model: result.model, effort: result.effort });
+    }
+    return true;
+  }
+
+  /**
+   * The fields of a role default at the choice of a role preset (section 9).
+   * The model waits for the model list of the provider.
+   */
+  function startFill(role: RoleDefault): Partial<NewAgent> {
+    pendingFill.current = null;
+    let provider = value.provider;
+    const patch: Partial<NewAgent> = {};
+    if (role.provider !== null && role.provider !== value.provider) {
+      const status = providers.find((item) => item.id === role.provider);
+      if (status === undefined || !status.usable) {
+        setFillNote(ROLE_PROVIDER_UNUSABLE_NOTE);
+        return patch;
+      }
+      provider = role.provider;
+      patch.provider = provider;
+      patch.model = null;
+      patch.effort = null;
+      resetAdoptSession();
+    }
+    if (role.model === null && role.effort === null) return patch;
+    const current = {
+      model: patch.model !== undefined ? patch.model : value.model,
+      effort: patch.effort !== undefined ? patch.effort : value.effort,
+    };
+    const fill = { model: role.model, effort: role.effort };
+    if (provider === value.provider && models.state === "loaded" && models.provider === provider) {
+      const result = roleFill(models.models, fill, current);
+      setFillNote(result.note);
+      return { ...patch, model: result.model, effort: result.effort };
+    }
+    if (provider === value.provider && models.state === "failed" && models.provider === provider) {
+      const result = roleFill(null, fill, current);
+      setFillNote(result.note);
+      return { ...patch, model: result.model, effort: result.effort };
+    }
+    // The list of the provider comes later (a new provider, or a read that runs).
+    pendingFill.current = { provider, ...fill };
+    return patch;
+  }
+
+  /** A session belongs to one provider: a change of the provider drops it. */
+  function resetAdoptSession(): void {
+    // The confirmation is for one session: a new session needs it again.
+    if (adopt !== undefined && adopt.value.session !== null) {
+      adopt.onChange({
+        ...adopt.value,
+        session: null,
+        otherFolder: false,
+        terminalClosed: false,
+      });
+    }
   }
 
   // Read the models of each usable provider that the user chooses.
@@ -218,6 +346,20 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const change = (patch: Partial<NewAgent>) => props.onChange({ ...value, ...patch });
 
   const list = models.state === "loaded" ? models.models : null;
+  const fromFallback = models.state === "loaded" && models.fromFallback;
+  // The texts of the catalog: of the chosen provider, or of each provider
+  // before the choice (docs/design-m4.md, section 5.5).
+  const textSources = selected !== undefined ? [selected] : providers;
+  // Full auto always shows the warning of the app (PRD 6.4), also when the
+  // catalog has no text for it.
+  const fullAuto = value.permissionPreset === "full_auto";
+  const presetHelp = [
+    ...new Set([
+      ...(fullAuto ? [FULL_AUTO_WARNING] : []),
+      ...presetHelpLines(textSources, value.permissionPreset),
+      ...(fullAuto ? [] : settingsNotes(textSources)),
+    ]),
+  ];
   const levels = effortLevelsOf(list, value.model);
   const effortChoices = levels ?? EFFORTS;
   // A stored effort that the model does not list (Edit): keep and show it.
@@ -257,17 +399,10 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
         )}
         onChange={(event) => {
           touch("provider");
+          pendingFill.current = null;
+          setFillNote(null);
           change({ provider: event.target.value, model: null, effort: null });
-          // A session belongs to one provider.
-          // The confirmation is for one session: a new session needs it again.
-          if (adopt !== undefined && adopt.value.session !== null) {
-            adopt.onChange({
-              ...adopt.value,
-              session: null,
-              otherFolder: false,
-              terminalClosed: false,
-            });
-          }
+          resetAdoptSession();
         }}
       >
         <option value="" disabled>
@@ -375,7 +510,22 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             aria-describedby={`${id}-role-hint`}
             onChange={(event) => {
               const role = event.target.value;
-              change({ role, prompt: promptForRole(role, value.prompt) });
+              const patch: Partial<NewAgent> = { role, prompt: promptForRole(role, value.prompt) };
+              // The choice of a role preset fills its default (section 9). Edit
+              // cannot change the provider, so it gets no fill.
+              const preset = rolePreset(role)?.role;
+              const roleDefault =
+                preset === undefined
+                  ? undefined
+                  : Object.hasOwn(defaults.roles, preset)
+                    ? defaults.roles[preset]
+                    : undefined;
+              if (!editing && preset !== undefined && preset !== rolePreset(value.role)?.role) {
+                setFillNote(null);
+                pendingFill.current = null;
+                if (roleDefault !== undefined) Object.assign(patch, startFill(roleDefault));
+              }
+              change(patch);
             }}
           />
           <datalist id={`${id}-roles`}>
@@ -406,8 +556,14 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           <select
             id={`${id}-model`}
             value={value.model ?? ""}
-            aria-describedby={describedBy(models.state === "failed" && `${id}-model-error`)}
+            aria-describedby={describedBy(
+              models.state === "failed" && `${id}-model-error`,
+              fromFallback && `${id}-model-fallback`,
+              fillNote !== null && `${id}-model-fill`,
+            )}
             onChange={(event) => {
+              pendingFill.current = null;
+              setFillNote(null);
               const model = event.target.value === "" ? null : event.target.value;
               const next = effortLevelsOf(list, model);
               const effort =
@@ -431,6 +587,16 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           {models.state === "failed" && (
             <p className="field-error" id={`${id}-model-error`} role="alert">
               The models could not be read: {errorText(models.error)}
+            </p>
+          )}
+          {fromFallback && (
+            <p className="hint" id={`${id}-model-fallback`}>
+              {FALLBACK_MODELS_NOTE}
+            </p>
+          )}
+          {fillNote !== null && (
+            <p className="hint" id={`${id}-model-fill`} role="status">
+              {fillNote}
             </p>
           )}
           {nextTurn}
@@ -594,10 +760,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             {value.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
           </div>
           <div className="hint" id={`${id}-preset-hint`}>
-            {PRESET_HELP[value.permissionPreset].map((line) => (
+            {presetHelp.map((line) => (
               <p key={line}>{line}</p>
             ))}
-            {value.permissionPreset !== "full_auto" && <p>{CLAUDE_SETTINGS_HELP}</p>}
           </div>
           {nextTurn}
           {presetRestart && (

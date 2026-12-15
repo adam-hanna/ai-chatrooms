@@ -62,14 +62,15 @@ export function agentOfMember(member: MemberView, prompt: string): NewAgent {
 /**
  * The settings that `edit_member` gets from the value of the form. It
  * replaces all of them, so each field comes from the form. The role and the
- * prompt are trimmed, as Add agent trims them. A form with no policy or no
- * threshold keeps the value of the member.
+ * prompt go as the user typed them: the UI does not change user text (#293,
+ * docs/design-m4.md, section 13.3). A form with no policy or no threshold
+ * keeps the value of the member.
  */
 export function settingsOf(agent: NewAgent, member: MemberView): AgentSettings {
   const model = agent.model?.trim() ?? "";
   return {
-    role: agent.role.trim(),
-    prompt: agent.prompt.trim(),
+    role: agent.role,
+    prompt: agent.prompt,
     model: model.length === 0 ? null : model,
     effort: agent.effort,
     permissionPreset: agent.permissionPreset,

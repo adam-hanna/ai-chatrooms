@@ -8,11 +8,12 @@
 import { describe, expect, test } from "vitest";
 import { appSources, scanSource } from "./sourceScan";
 
-/** The files that still have provider text. Issue #329 moves the text to the catalog. */
-const ALLOWED = new Set([
-  "src/features/agentForm/providerText.ts", // until #329
-  "src/features/approvals/ApprovalsTray.tsx", // until #329
-]);
+/**
+ * The files that may have provider text. Issue #329 moved the last texts to
+ * the catalog, so the list is empty. Do not add a file: give the text from
+ * the catalog (`ProviderStatus.texts`).
+ */
+const ALLOWED = new Set<string>([]);
 
 const PROVIDER_NAME = /claude|codex/i;
 

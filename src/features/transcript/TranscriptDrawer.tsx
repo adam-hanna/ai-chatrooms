@@ -56,7 +56,9 @@ export type TranscriptDrawerProps = {
  * The transcript of one agent: its turns, the oldest first, each with its
  * trigger, state, time and usage; the turn input folded; the text of the
  * agent; each tool call with its input and result folded (the bus tools
- * `mcp__room__*` in their own style); the permission rows; the errors.
+ * `mcp__room__*` in their own style); the permission rows; the errors; an
+ * urgent message that the CLI took into the turn (M4, the `steered` row,
+ * folded, at the end of its turn).
  * "Load older turns" reads the page before the first turn. "Message this
  * agent" puts `@name` into the composer. Escape and Close close the drawer.
  *
@@ -385,6 +387,18 @@ function RowItem(props: { row: Row }): JSX.Element {
           <span className="transcript-row-label">Permission</span>{" "}
           <bdi className="transcript-untrusted">{row.tool}</bdi>: {row.text}
         </p>
+      );
+    case "steered":
+      // Folded, like the input of the turn.
+      return (
+        <div className="transcript-row transcript-steered">
+          <p className="transcript-row-title">
+            <span className="transcript-row-label">Urgent message</span>
+          </p>
+          <Fold label="Message" detail={sizeText(row.text.text.length + row.text.cut)}>
+            <ClipBox clip={row.text} />
+          </Fold>
+        </div>
       );
     case "error":
       return (

@@ -54,10 +54,10 @@ describe("a member in the form", () => {
     expect(settingsOf(agentOfMember(old, "p"), old).permissionPreset).toBe("full_auto");
   });
 
-  test("the settings trim the role and the prompt, and an empty model is the CLI default", () => {
+  test("the settings keep the role and the prompt as typed (#293), and an empty model is the CLI default", () => {
     const impl = member("impl");
     const value = { ...agentOfMember(impl, "  p \n"), role: " r ", model: "  " };
-    expect(settingsOf(value, impl)).toMatchObject({ role: "r", prompt: "p", model: null });
+    expect(settingsOf(value, impl)).toMatchObject({ role: " r ", prompt: "  p \n", model: null });
   });
 
   test("a form with no policy or threshold keeps the values of the member", () => {
