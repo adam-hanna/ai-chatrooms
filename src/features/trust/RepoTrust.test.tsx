@@ -11,8 +11,10 @@ import {
   APPLIES_AT_START,
   NOT_TRUSTED_COSTS,
   RepoTrustPanel,
+  SAVED_AT_ONCE,
   TRUST_ALLOWS,
   TRUST_LABEL,
+  TRUST_WHICH_FILES,
   type TrustApi,
 } from "./RepoTrust";
 
@@ -66,14 +68,19 @@ describe("the trust panel", () => {
     expect(trustSwitch().checked).toBe(false);
     const described = trustSwitch().getAttribute("aria-describedby") ?? "";
     const texts = described.split(" ").map((id) => document.getElementById(id)?.textContent);
-    expect(texts).toEqual([TRUST_ALLOWS, NOT_TRUSTED_COSTS, APPLIES_AT_START]);
+    expect(texts).toEqual([
+      `${TRUST_ALLOWS} ${TRUST_WHICH_FILES}`,
+      NOT_TRUSTED_COSTS,
+      APPLIES_AT_START,
+    ]);
     expect(screen.getByRole("status").textContent).toBe("Not trusted.");
-    expect(onChange).toHaveBeenCalledWith(info());
+    expect(onChange).toHaveBeenCalledWith(info(), false);
   });
 
-  test("a new room does not say when a change applies", async () => {
+  test("a new room says that the trust is saved at once, not when it applies", async () => {
     await settle(() => render(<RepoTrustPanel path={PATH} api={api()} existing={false} />));
     expect(screen.queryByText(APPLIES_AT_START)).toBeNull();
+    screen.getByText(SAVED_AT_ONCE);
   });
 
   test("trust asks first, with the focus on Cancel, and Cancel changes nothing", async () => {
@@ -82,6 +89,7 @@ describe("the trust panel", () => {
     await settle(() => fireEvent.click(trustSwitch()));
     const dialog = screen.getByRole("dialog", { name: "Trust the settings of this repository?" });
     expect(dialog.textContent).toContain(TRUST_ALLOWS);
+    expect(dialog.textContent).toContain(TRUST_WHICH_FILES);
     const cancel = screen.getByRole("button", { name: "Cancel" });
     expect(document.activeElement).toBe(cancel);
     expect(trustSwitch().checked).toBe(false);
@@ -112,7 +120,36 @@ describe("the trust panel", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(trustSwitch().checked).toBe(true);
     expect(screen.getByRole("status").textContent).toBe("Trusted in this app.");
-    expect(onChange).toHaveBeenLastCalledWith(info({ trusted: true }));
+    expect(onChange).toHaveBeenLastCalledWith(info({ trusted: true }), true);
+  });
+
+  test("a double click on Trust sends one change", async () => {
+    const answer = deferred<RepoTrustInfo>();
+    const calls = api({ setRepoTrust: () => answer.promise });
+    await settle(() => render(<RepoTrustPanel path={PATH} api={calls} existing={true} />));
+    await settle(() => fireEvent.click(trustSwitch()));
+    const trust = screen.getByRole("button", { name: "Trust" });
+    fireEvent.click(trust);
+    fireEvent.click(trust);
+    expect(calls.setRepoTrust).toHaveBeenCalledTimes(1);
+    await settle(() => answer.resolve(info({ trusted: true })));
+    expect(trustSwitch().checked).toBe(true);
+  });
+
+  test("a new version reads again with no Checking line", async () => {
+    let trusted = false;
+    const calls = api({ getRepoTrust: () => Promise.resolve(info({ trusted })) });
+    const { rerender } = render(
+      <RepoTrustPanel path={PATH} api={calls} existing={true} version={0} />,
+    );
+    await settle();
+    expect(trustSwitch().checked).toBe(false);
+    trusted = true;
+    await settle(() =>
+      rerender(<RepoTrustPanel path={PATH} api={calls} existing={true} version={1} />),
+    );
+    expect(calls.getRepoTrust).toHaveBeenCalledTimes(2);
+    expect(trustSwitch().checked).toBe(true);
   });
 
   test("not trusted needs no question", async () => {

@@ -172,3 +172,81 @@ async fn a_bad_path_is_refused_and_a_missing_folder_cannot_be_trusted() {
     );
     core.store().close().await;
 }
+
+/// Review P2-7 and P3: the scan reads each folder from the root down to the
+/// folder of the request. A link to the repository, a trailing slash and a
+/// subfolder give the key of the repository. A nested clone is its own key.
+#[tokio::test]
+async fn the_key_and_the_scan_of_links_subfolders_and_nested_clones() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(dir.path()).unwrap();
+    let core = core(&real.join("data")).await;
+    let repo = real.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("sub/.codex")).unwrap();
+    std::fs::write(repo.join("sub/AGENTS.md"), "").unwrap();
+    let info = get_repo_trust_with(&core, text(&repo.join("sub")))
+        .await
+        .unwrap();
+    assert_eq!(info.root, Some(text(&repo)));
+    assert_eq!(info.settings, ["Codex: sub/.codex/"]);
+    assert_eq!(info.instructions, ["Codex: sub/AGENTS.md"]);
+
+    set_repo_trust_with(&core, text(&repo), true).await.unwrap();
+    let link = real.join("link");
+    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    for spelling in [
+        text(&link),
+        format!("{}/", text(&repo)),
+        text(&link.join("sub")),
+    ] {
+        let info = get_repo_trust_with(&core, spelling.clone()).await.unwrap();
+        assert_eq!(info.root, Some(text(&repo)), "{spelling}");
+        assert!(info.trusted, "{spelling}");
+    }
+    // A nested clone in a trusted repository is its own repository.
+    let nested = repo.join("vendor/lib");
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+    let info = get_repo_trust_with(&core, text(&nested)).await.unwrap();
+    assert_eq!(info.root, Some(text(&nested)));
+    assert!(!info.trusted);
+    core.store().close().await;
+}
+
+/// Review P3: only the command writes the trust record. No other code of
+/// the core calls `Store::set_repo_trust` or writes the table.
+#[test]
+fn only_the_command_writes_the_trust_record() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut writers = Vec::new();
+    let mut stack = vec![src.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            // The code before the test module.
+            let code = source.split("#[cfg(test)]").next().unwrap_or("");
+            let file = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let writes = code.contains(".set_repo_trust(")
+                || code.contains("INTO trusted_repos")
+                || code.contains("DELETE FROM trusted_repos");
+            if writes {
+                writers.push(file);
+            }
+        }
+    }
+    writers.sort();
+    assert_eq!(writers, ["commands/trust.rs", "store/trust.rs"]);
+}

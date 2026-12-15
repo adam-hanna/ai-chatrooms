@@ -30,7 +30,7 @@ afterEach(() => {
  * repository that the user trusts.
  */
 const SETTINGS_NOTE =
-  "Allow rules in your Claude settings also apply, and the allow rules in .claude/settings.json of a repository that you trust.";
+  "Allow rules in your Claude settings also apply. In a repository that you trust, its hooks and an untracked .claude/settings.local.json also apply; the allow rules of its .claude/settings.json apply only after you trusted the folder in Claude Code itself.";
 
 type CatalogEntry = { displayName: string; texts: ProviderTexts };
 

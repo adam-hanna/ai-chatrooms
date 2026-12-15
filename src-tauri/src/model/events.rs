@@ -108,6 +108,10 @@ pub enum RoomEventKind {
         member: MemberId,
         route: Route,
     },
+    /// Only the migration of issue #370 writes it (`docs/design-m4.md`,
+    /// section 20.7): the room existed before the trust of a repository,
+    /// so its agents now start as "not trusted".
+    RepoTrustNotice,
 }
 
 impl RoomEventKind {
@@ -135,6 +139,7 @@ impl RoomEventKind {
             Self::MemberEdited { .. } => "member_edited",
             Self::FullAutoNotice { .. } => "full_auto_notice",
             Self::RouteChanged { .. } => "route_changed",
+            Self::RepoTrustNotice => "repo_trust_notice",
         }
     }
 }
@@ -229,6 +234,7 @@ mod tests {
                 member: m,
                 route: Route::ApiKey,
             },
+            RoomEventKind::RepoTrustNotice,
         ]
     }
 
@@ -280,5 +286,13 @@ mod tests {
                 members: vec![MemberId::from("a"), MemberId::from("b")]
             }
         );
+    }
+
+    #[test]
+    fn the_trust_notice_of_the_migration_reads() {
+        // The migration of issue #370 writes this payload.
+        let kind: RoomEventKind =
+            serde_json::from_value(json!({ "type": "repo_trust_notice" })).unwrap();
+        assert_eq!(kind, RoomEventKind::RepoTrustNotice);
     }
 }

@@ -2,12 +2,13 @@
 // 14.3): the room actions get their calls for each room state, and the
 // composer gets `roomRunning`.
 
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { RoomState } from "../../bindings/RoomState";
 import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
-import { failOnConsoleErrors } from "../../state/testingDom";
+import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { NOT_TRUSTED_INDICATOR, TRUST_CHANGED, TRUST_LABEL } from "../trust/RepoTrust";
 import { RoomView, type RoomViewProps, trustFolders } from "./RoomView";
 import { fakeRoomCalls, resetSeen, seen } from "./testDoubles";
 
@@ -119,5 +120,36 @@ describe("the folders of the trust (issue #370)", () => {
       { path: "/b", title: "Settings of the folder of b1, b2" },
     ]);
     expect(trustFolders(null, { human: HUMAN })).toEqual([]);
+  });
+});
+
+describe("two panels on one root (issue #370, review P2-6)", () => {
+  test("a change in one panel reaches the other panel and the header", async () => {
+    let trusted = false;
+    const read = (path: string) =>
+      Promise.resolve({ path, root: "/work/repo", trusted, settings: [], instructions: [] });
+    const calls = fakeRoomCalls({
+      getRepoTrust: vi.fn(read),
+      setRepoTrust: vi.fn((path: string, value: boolean) => {
+        trusted = value;
+        return read(path);
+      }),
+    });
+    const room = cache();
+    room.members = {
+      ...room.members,
+      sub: member("sub", { adopted: true, cwd: "/work/repo/sub" }),
+    };
+    await settle(() => renderRoom("running", { calls, room }));
+    screen.getByText(NOT_TRUSTED_INDICATOR);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Room settings" })));
+    const switches = screen.getAllByRole("checkbox", { name: TRUST_LABEL }) as HTMLInputElement[];
+    expect(switches).toHaveLength(2);
+    await settle(() => fireEvent.click(switches[0] as HTMLInputElement));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Trust" })));
+    const after = screen.getAllByRole("checkbox", { name: TRUST_LABEL }) as HTMLInputElement[];
+    expect(after.map((item) => item.checked)).toEqual([true, true]);
+    expect(screen.queryByText(NOT_TRUSTED_INDICATOR)).toBeNull();
+    screen.getByText(TRUST_CHANGED);
   });
 });

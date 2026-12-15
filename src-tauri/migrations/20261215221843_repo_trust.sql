@@ -12,3 +12,14 @@ CREATE TABLE trusted_repos (
   root       TEXT PRIMARY KEY NOT NULL,
   trusted_at INTEGER NOT NULL           -- unix ms of the change in the app
 );
+
+-- One notice in each room that has an active agent (docs/design-m4.md,
+-- section 20.7): its agents start as "not trusted" from their next start.
+INSERT INTO room_events (room_id, at_seq, type, payload_json, created_at)
+  SELECT r.id, r.next_seq - 1, 'repo_trust_notice', '{}',
+         CAST(strftime('%s', 'now') AS INTEGER) * 1000
+  FROM rooms r
+  WHERE EXISTS (
+    SELECT 1 FROM members m
+    WHERE m.room_id = r.id AND m.kind = 'agent' AND m.removed_at IS NULL
+  );

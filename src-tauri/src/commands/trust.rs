@@ -15,7 +15,7 @@ use super::support::{ready, store_error};
 use crate::error::{CommandError, ErrorKind};
 use crate::model::RepoTrustInfo;
 use crate::state::{Core, CoreState};
-use crate::worktree::trust::{scan, trust_root};
+use crate::worktree::trust::{scan_down, trust_root};
 
 /// Returns the trust of the repository that holds a folder, and the files of
 /// that repository that the CLIs load only when it is trusted.
@@ -112,10 +112,12 @@ async fn info_of(
         let Some(root) = trust_root(Path::new(&folder)) else {
             return (None, Vec::new(), Vec::new());
         };
+        // `trust_root` found the folder, so it has a real path.
+        let real = std::fs::canonicalize(&folder).unwrap_or_else(|_| root.clone());
         let mut settings = Vec::new();
         let mut instructions = Vec::new();
         for (name, list) in files {
-            let (found_settings, found_instructions) = scan(&root, list);
+            let (found_settings, found_instructions) = scan_down(&root, &real, list);
             if !found_settings.is_empty() {
                 settings.push(format!("{name}: {}", found_settings.join(", ")));
             }

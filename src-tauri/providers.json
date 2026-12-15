@@ -19,7 +19,7 @@
           "edit_worktree": "Edits in the working folder run with no request. Each git commit asks. Claude Code asks before other commands.",
           "full_auto": "Nothing asks before an edit or a command. The safety checks of the CLI are off, and no sandbox limits the agent. Nothing stops a write outside the repository path."
         },
-        "settingsNote": "Allow rules in your Claude settings also apply, and the allow rules in .claude/settings.json of a repository that you trust.",
+        "settingsNote": "Allow rules in your Claude settings also apply. In a repository that you trust, its hooks and an untracked .claude/settings.local.json also apply; the allow rules of its .claude/settings.json apply only after you trusted the folder in Claude Code itself.",
         "adoptNote": null,
         "approvalNote": null
       }

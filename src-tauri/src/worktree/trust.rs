@@ -52,6 +52,46 @@ pub fn scan(root: &Path, files: &[ProjectFile]) -> (Vec<String>, Vec<String>) {
     (settings, instructions)
 }
 
+/// [`scan`] of `root` and of each folder below it down to `folder` (review
+/// P2-7): both CLIs also load the files of the folders between the root of
+/// the repository and the working directory. A file of a folder below the
+/// root has the relative path of that folder before it, for example
+/// `sub/.x/settings.json`. `folder` is the real path of the request; a
+/// `folder` that is not below `root` gives the scan of `root` only. The walk
+/// follows no link: it uses the parts of `folder` below `root`, and each
+/// part is a real folder because `folder` is a real path.
+pub fn scan_down(root: &Path, folder: &Path, files: &[ProjectFile]) -> (Vec<String>, Vec<String>) {
+    let (mut settings, mut instructions) = scan(root, files);
+    let Ok(below) = folder.strip_prefix(root) else {
+        return (settings, instructions);
+    };
+    let mut at = root.to_path_buf();
+    let mut prefix = String::new();
+    for part in below.components() {
+        let std::path::Component::Normal(part) = part else {
+            break;
+        };
+        let Some(name) = part.to_str() else {
+            break;
+        };
+        at.push(name);
+        prefix.push_str(name);
+        prefix.push('/');
+        let (more_settings, more_instructions) = scan(&at, files);
+        settings.extend(
+            more_settings
+                .into_iter()
+                .map(|file| format!("{prefix}{file}")),
+        );
+        instructions.extend(
+            more_instructions
+                .into_iter()
+                .map(|file| format!("{prefix}{file}")),
+        );
+    }
+    (settings, instructions)
+}
+
 /// `true` when the relative path `relative` (components split by `/`)
 /// exists in `root`, or when a symbolic link is on its way.
 fn present(root: &Path, relative: &str) -> bool {
@@ -138,6 +178,26 @@ mod tests {
         std::fs::write(root.join(".x/settings.json"), "{}").unwrap();
         let (settings, _) = scan(root, FILES);
         assert_eq!(settings, [".x/settings.json", ".x/skills/"]);
+    }
+
+    #[test]
+    fn the_scan_also_reads_each_folder_down_to_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("a/b/.x")).unwrap();
+        std::fs::write(root.join("NOTES.md"), "").unwrap();
+        std::fs::write(root.join("a/NOTES.md"), "").unwrap();
+        std::fs::write(root.join("a/b/.x/settings.json"), "{}").unwrap();
+        assert_eq!(
+            scan_down(&root, &root.join("a/b"), FILES),
+            (
+                vec!["a/b/.x/settings.json".to_owned()],
+                vec!["NOTES.md".to_owned(), "a/NOTES.md".to_owned()]
+            )
+        );
+        // The root only, and a folder that is not below the root.
+        assert_eq!(scan_down(&root, &root, FILES).1, ["NOTES.md"]);
+        assert_eq!(scan_down(&root.join("a"), &root, FILES).1, ["NOTES.md"]);
     }
 
     #[test]

@@ -31,7 +31,12 @@ import { RoomActions } from "../roomSettings/RoomActions";
 import { RoomSettings } from "../roomSettings/RoomSettings";
 import { Timeline } from "../timeline/Timeline";
 import { TranscriptDrawer } from "../transcript/TranscriptDrawer";
-import { NOT_TRUSTED_EXPLAINED, NOT_TRUSTED_INDICATOR, RepoTrustPanel } from "../trust/RepoTrust";
+import {
+  NOT_TRUSTED_EXPLAINED,
+  NOT_TRUSTED_INDICATOR,
+  RepoTrustPanel,
+  TRUST_CHANGED,
+} from "../trust/RepoTrust";
 import { RoomControls } from "./RoomControls";
 import { pauseReasonText, roomStateLabel } from "./roomText";
 import "./room.css";
@@ -350,6 +355,12 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             <span className="repo-trust-hidden">. {NOT_TRUSTED_EXPLAINED}</span>
           </span>
         )}
+        {trust.changed && (
+          // A running agent keeps the rule of its start.
+          <span className="repo-trust-indicator" role="status">
+            {TRUST_CHANGED}
+          </span>
+        )}
         <RoomControls
           room={summary}
           settingsOpen={showSettings}
@@ -388,6 +399,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
                 api={calls}
                 existing={true}
                 onChange={trust.update}
+                version={trust.version}
               />
             ))}
           </section>
@@ -506,15 +518,25 @@ export function trustFolders(
 
 /**
  * The trust of each folder, read with `get_repo_trust` when the list of
- * folders changes. `update` takes the state that a change gave. A failed read
- * leaves the folder out: the room then shows no indicator for it, and Room
- * settings shows the error.
+ * folders changes. `update` takes the state that a panel gave. A change in
+ * one panel also sets each other folder with the same root, and `version`
+ * makes each panel read again (review P2-6: a repository and a session in
+ * its subfolder share one record). `changed` is `true` after a change in
+ * this view. A failed read leaves the folder out: the room then shows no
+ * indicator for it, and Room settings shows the error.
  */
 function useTrust(
   folders: TrustFolder[],
   getRepoTrust: (path: string) => Promise<RepoTrustInfo>,
-): { infos: Record<string, RepoTrustInfo>; update: (info: RepoTrustInfo) => void } {
+): {
+  infos: Record<string, RepoTrustInfo>;
+  update: (info: RepoTrustInfo, changed: boolean) => void;
+  version: number;
+  changed: boolean;
+} {
   const [infos, setInfos] = useState<Record<string, RepoTrustInfo>>({});
+  const [version, setVersion] = useState(0);
+  const [changed, setChanged] = useState(false);
   const read = useRef(getRepoTrust);
   read.current = getRepoTrust;
   const key = folders.map((folder) => folder.path).join("\u0000");
@@ -533,10 +555,22 @@ function useTrust(
       current = false;
     };
   }, [key]);
-  const update = useCallback((info: RepoTrustInfo) => {
-    setInfos((known) => ({ ...known, [info.path]: info }));
+  const update = useCallback((info: RepoTrustInfo, change: boolean) => {
+    setInfos((known) => {
+      const next = { ...known, [info.path]: info };
+      if (change && info.root !== null) {
+        for (const [path, other] of Object.entries(known)) {
+          if (other.root === info.root) next[path] = { ...other, trusted: info.trusted };
+        }
+      }
+      return next;
+    });
+    if (change) {
+      setChanged(true);
+      setVersion((value) => value + 1);
+    }
   }, []);
-  return { infos, update };
+  return { infos, update, version, changed };
 }
 
 /**

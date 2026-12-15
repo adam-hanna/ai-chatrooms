@@ -3545,5 +3545,30 @@ pub(crate) mod tests {
         // A folder that is gone is not trusted.
         std::fs::remove_dir_all(other.join("sub")).unwrap();
         assert_eq!(trust(&adopted).await, RepoTrust::NotTrusted);
+        // No folder at all (a room with no repository, a member with no
+        // folder): not trusted, also when other records exist.
+        store.set_repo_trust(&text(&repo), true).await.unwrap();
+        let no_repo = Room {
+            repo_path: None,
+            ..room.clone()
+        };
+        assert_eq!(
+            launch_trust(&store, &no_repo, &no_folder).await,
+            RepoTrust::NotTrusted
+        );
+        // A store read that fails: not trusted, although the record says
+        // trusted.
+        assert_eq!(trust(&in_repo).await, RepoTrust::Trusted);
+        store.close().await;
+        assert!(store.repo_trusted(&text(&repo)).await.is_err());
+        assert_eq!(trust(&in_repo).await, RepoTrust::NotTrusted);
+    }
+
+    /// Issue #370: the default of the trust is "not trusted", so a launch
+    /// setting that a caller does not fill is not trusted.
+    #[test]
+    fn the_default_trust_is_not_trusted() {
+        assert_eq!(RepoTrust::default(), RepoTrust::NotTrusted);
+        assert!(!RepoTrust::default().is_trusted());
     }
 }

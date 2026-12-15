@@ -1305,6 +1305,10 @@ async fn an_untrusted_repository_opens_each_thread_with_no_project_layer() {
                 .all(|entry| *entry == json!({ "trust_level": "untrusted" })),
             "{params}"
         );
+        assert_eq!(
+            config[ai_chatrooms::drivers::codex::protocol::SKILLS_CATALOG_KEY],
+            false
+        );
         assert_eq!(params["approvalPolicy"], "on-request");
         assert_eq!(params["sandbox"], "workspace-write");
         assert_eq!(params["approvalsReviewer"], "user");
