@@ -41,7 +41,9 @@ use crate::instance::{
     self, Claim, FOCUS_FILE, FocusServer, InstanceError, InstanceLock, LOCK_FILE,
 };
 use crate::model::{MemberId, ProviderId};
-use crate::notify::{NoNotices, Notices};
+use crate::notify::{
+    Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
+};
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
@@ -327,6 +329,12 @@ pub struct CoreConfig {
     /// The focus server that the caller started with the lock. The core
     /// keeps it and closes it at the start of the shutdown.
     pub focus_server: Option<FocusServer>,
+    /// M4 (`docs/design-m4.md`, section 10): the desktop of the notices.
+    /// `Some`: the core wraps `events` in a `notify::Notifier`. `None` (the
+    /// tests): no notice, and `Core::notices` is `NoNotices`.
+    pub desktop: Option<Arc<dyn Desktop>>,
+    /// The limits of the notifier. The default: the limits of section 10.
+    pub notifier_options: NotifierOptions,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -337,6 +345,7 @@ impl fmt::Debug for CoreConfig {
             .field("data_dir", &self.data_dir)
             .field("factories", &self.factories.len())
             .field("processes", &self.processes)
+            .field("notices", &self.desktop.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -362,7 +371,29 @@ impl CoreConfig {
             supervisor: SupervisorOptions::default(),
             instance_lock: None,
             focus_server: None,
+            desktop: None,
+            notifier_options: NotifierOptions::default(),
         }
+    }
+
+    /// M4: the notices of section 10 on `desktop`.
+    #[must_use]
+    pub fn with_notifier(mut self, desktop: Arc<dyn Desktop>) -> Self {
+        self.desktop = Some(desktop);
+        self
+    }
+
+    /// M4: the notices of section 10 on `desktop`, with other limits (a
+    /// test makes the merge window short).
+    #[must_use]
+    pub fn with_notifier_options(
+        mut self,
+        desktop: Arc<dyn Desktop>,
+        options: NotifierOptions,
+    ) -> Self {
+        self.desktop = Some(desktop);
+        self.notifier_options = options;
+        self
     }
 
     /// The single-instance lock of the data directory, taken by the caller
@@ -436,6 +467,8 @@ impl Core {
             supervisor,
             instance_lock,
             focus_server,
+            desktop,
+            notifier_options,
         } = config;
         // An app that Finder starts runs in `/`: each path is absolute.
         if !data_dir.is_absolute() {
@@ -497,6 +530,7 @@ impl Core {
                 providers,
                 processes,
                 supervisor,
+                desktop.map(|desktop| (desktop, notifier_options)),
             )
             .await
             {
@@ -544,6 +578,7 @@ impl Core {
         providers: ProviderOptions,
         processes: ProcessMode,
         supervisor: SupervisorOptions,
+        notifier: Option<(Arc<dyn Desktop>, NotifierOptions)>,
     ) -> Result<Self> {
         // 2. The process manager and the sweep, before any agent starts.
         let manager = match &processes {
@@ -569,6 +604,17 @@ impl Core {
             manager.install_exit_hooks();
         }
 
+        // M4 (`docs/design-m4.md`, section 10): the notifier reads the
+        // state of the last run before the recovery sets each agent to
+        // `starting`.
+        let notifier = match notifier {
+            Some((desktop, options)) => {
+                let start = StartState::read(&store, options.seed_limit).await;
+                Some((desktop, options, start))
+            }
+            None => None,
+        };
+
         // 3. Recovery. No actor runs at this time.
         let mut writer = store.take_hub_writer()?;
         let recovery = writer.recover().await?;
@@ -581,6 +627,19 @@ impl Core {
         );
         let scratch_root = data_dir.join(SCRATCH_DIR);
         prepare_scratch_root(&scratch_root).await?;
+
+        // M4 (`docs/design-m4.md`, section 10): the notifier wraps the sink
+        // of the core, after the recovery and before the first event, so
+        // that it reads the state of the last run before any change.
+        let (events, notices, notifier_task) = match notifier {
+            Some((desktop, options, start)) => {
+                let (notifier, task) =
+                    Notifier::start(events, store.clone(), desktop, start, options).await;
+                let notices: Arc<dyn Notices> = Arc::clone(&notifier) as Arc<dyn Notices>;
+                (notifier as Arc<dyn EventSink>, notices, Some(task))
+            }
+            None => (events, Arc::new(NoNotices) as Arc<dyn Notices>, None),
+        };
 
         // 4. and 5. The agent environment and the provider statuses.
         // Each CLI run of a refresh is a recorded child of the manager (#141).
@@ -629,7 +688,12 @@ impl Core {
         .with_processes(Arc::clone(&manager))
         .with_git(Arc::clone(&git))
         .with_data_dir(data_dir)
+        .with_notices(notices)
         .with_task(hub_task);
+        let parts = match notifier_task {
+            Some(task) => parts.with_task(task),
+            None => parts,
+        };
         let deps = SupervisorDeps {
             store,
             hub,
@@ -711,6 +775,10 @@ impl Core {
         let reserve = deadline.checked_sub(SHUTDOWN_RESERVE).unwrap_or(deadline);
         tracing::info!("the core stops");
         self.close_focus();
+        // M4 (`docs/design-m4.md`, section 10): the notifier stops first.
+        // Its task ends now, so that step 3 does not wait for it, and the
+        // stops of the agents give no notice.
+        self.notices.close();
         let mut in_time = true;
 
         // 1. The supervisor and its actors.
@@ -1143,7 +1211,8 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         providers.with_catalog(catalog),
     )
     .with_watchdog(executable)
-    .with_instance_lock(lock);
+    .with_instance_lock(lock)
+    .with_notifier(Arc::new(TauriDesktop::new(app.clone())));
     let config = match focus {
         Some(focus) => config.with_focus_server(focus),
         None => config,
