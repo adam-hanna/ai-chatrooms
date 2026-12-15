@@ -5,8 +5,9 @@
 //! and write it through the store. The notifier reads them at each notice,
 //! so a change applies to the next notice. `send_test_notification` calls
 //! `Core::notices` (`notify::Notices`): the notifier that `state::start`
-//! gives to the core. A core with no notifier (a test core) returns the
-//! error kind `internal`.
+//! gives to the core. A denied permission of the OS gives the error kind
+//! `invalid` (the user can turn it on), a failed post `unavailable`, and a
+//! core with no notifier (a test core) `internal`.
 //!
 //! Each command waits for the core and calls a plain function `<name>_with`
 //! that takes the [`Core`]. Tests with no Tauri runtime call that function.
@@ -100,12 +101,15 @@ pub async fn send_test_notification_with(core: &Core) -> Result<(), CommandError
     tracing::debug!(command = COMMAND, "command");
     match core.notices().send_test().await {
         Ok(()) => Ok(()),
-        Err(error @ NotifyError::NotBuilt) => {
-            Err(CommandError::new(ErrorKind::Internal, error.to_string()))
-        }
-        Err(error @ NotifyError::Desktop(_)) => {
+        Err(error) => {
+            let kind = match &error {
+                // The user can turn the permission on.
+                NotifyError::Denied => ErrorKind::Invalid,
+                NotifyError::Desktop(_) => ErrorKind::Unavailable,
+                NotifyError::NotBuilt => ErrorKind::Internal,
+            };
             tracing::warn!(command = COMMAND, %error, "the test notification failed");
-            Err(CommandError::new(ErrorKind::Internal, error.to_string()))
+            Err(CommandError::new(kind, error.to_string()))
         }
     }
 }

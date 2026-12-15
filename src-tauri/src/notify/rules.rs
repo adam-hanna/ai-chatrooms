@@ -184,24 +184,43 @@ pub struct NoticeDraft {
     pub member: Option<MemberId>,
     /// Only for [`NoticeKind::Guardrail`].
     pub guardrail: Option<Guardrail>,
+    /// Only for [`NoticeKind::Approval`]: the request.
+    pub approval: Option<ApprovalId>,
 }
 
 /// The state of the rules.
 ///
-/// The notifier seeds it from the store at its start ([`Rules::seed_room`],
+/// The notifier seeds it from the store at the start of the core, before
+/// the recovery of the startup ([`Rules::seed_room`],
 /// [`Rules::seed_member`]), so that the state of the last run does not give
-/// a notice again: a room that was quiet before the restart, a member that
-/// was already on the API key. A room or member that the rules see for the
-/// first time gives no notice for that first state: the hub announces each
-/// new room and member before it can change.
+/// a notice again. The recovery sets each agent of an open room to
+/// `starting`, and each actor goes `starting`, then to its state:
+///
+/// - A seeded member "settles": its `starting` states give no change, and
+///   its first other state is compared with the state of the last run. A
+///   member that was in `error` and fails again gives no notice; a member
+///   that was `idle` and now fails gives one.
+/// - The quiet notice needs a `running` member of the room since the room
+///   was last quiet: a room gets quiet again after the restart with no
+///   work, and gives no notice.
+/// - A member that was on the API key is in [`Rules::api_key`].
+///
+/// A room or member that the rules see for the first time gives no notice
+/// for that first state: the hub announces each new room and member before
+/// it can change.
 #[derive(Debug, Default)]
 pub struct Rules {
     /// The last quiet flag of each room.
     quiet: HashMap<RoomId, bool>,
+    /// The rooms with a `running` member since the room was last quiet.
+    busy: HashSet<RoomId>,
     /// The last state of each member, with its room.
     members: HashMap<MemberId, (RoomId, MemberState)>,
-    /// The open approvals that gave a notice, with their room.
-    open: HashMap<ApprovalId, RoomId>,
+    /// The seeded members that did not reach a state other than `starting`
+    /// since the start of the core.
+    settling: HashSet<MemberId>,
+    /// The open approvals that gave a notice, with their room and member.
+    open: HashMap<ApprovalId, (RoomId, MemberId)>,
     /// The members that already gave the API-key notice and did not move
     /// back to the subscription. A repeated `RouteChanged(ApiKey)` (issue
     /// #347: a close and reopen of a room) gives no second notice.
@@ -246,6 +265,7 @@ impl Rules {
         if route == Some(Route::ApiKey) {
             self.api_key.insert(member.clone());
         }
+        self.settling.insert(member.clone());
         self.members.insert(member, (room, state));
     }
 
@@ -262,8 +282,9 @@ impl Rules {
     /// Forgets each state of `room`.
     fn forget_room(&mut self, room: &RoomId) {
         self.quiet.remove(room);
+        self.busy.remove(room);
         self.last_event.remove(room);
-        self.open.retain(|_, of| of != room);
+        self.open.retain(|_, (of, _)| of != room);
         let gone: Vec<MemberId> = self
             .members
             .iter()
@@ -272,7 +293,46 @@ impl Rules {
             .collect();
         for id in gone {
             self.members.remove(&id);
+            self.settling.remove(&id);
             self.api_key.remove(&id);
+        }
+    }
+
+    /// Checks `merged` again at the end of its window (the fact can end in
+    /// the window): it keeps only the requests that are still open, the
+    /// members that are still in `error` or still on the API key, and a
+    /// room that is still quiet. `false` when nothing is left: no notice.
+    /// A guardrail is an event, not a state, and stays.
+    pub fn still_true(&self, merged: &mut Merged) -> bool {
+        match merged.kind {
+            NoticeKind::Approval => {
+                merged.approvals.retain(|id| self.open.contains_key(id));
+                merged.count = u32::try_from(merged.approvals.len()).unwrap_or(u32::MAX);
+                let mut members: Vec<MemberId> = Vec::new();
+                for (_, member) in merged.approvals.iter().filter_map(|id| self.open.get(id)) {
+                    if !members.contains(member) && members.len() < MAX_MEMBERS {
+                        members.push(member.clone());
+                    }
+                }
+                merged.members = members;
+                !merged.approvals.is_empty()
+            }
+            NoticeKind::AgentError => {
+                merged.members.retain(|id| {
+                    self.members
+                        .get(id)
+                        .is_some_and(|(_, state)| *state == MemberState::Error)
+                });
+                merged.count = u32::try_from(merged.members.len()).unwrap_or(u32::MAX);
+                !merged.members.is_empty()
+            }
+            NoticeKind::ApiKeyRoute => {
+                merged.members.retain(|id| self.api_key.contains(id));
+                merged.count = u32::try_from(merged.members.len()).unwrap_or(u32::MAX);
+                !merged.members.is_empty()
+            }
+            NoticeKind::Quiet => self.quiet.get(&merged.room) == Some(&true),
+            NoticeKind::Guardrail => true,
         }
     }
 }
@@ -282,9 +342,9 @@ impl Rules {
 /// | Kind | Trigger |
 /// | --- | --- |
 /// | Approval | an approval that is open and was not open before |
-/// | Agent error | a member to `error` from a known other state |
+/// | Agent error | a member to `error` from a known other state (after a restart: from the state of the last run) |
 /// | Guardrail | a new `DepthCapped`, `TurnLimitHit` or `Paused` (turn budget) |
-/// | Room quiet | `quiet` from a known `false` to `true` |
+/// | Room quiet | `quiet` from a known `false` to `true`, after a `running` member |
 /// | API key | `RouteChanged` to `ApiKey` of a member not on the key yet |
 ///
 /// The toggles of the settings apply later, at the send
@@ -302,7 +362,11 @@ pub fn decide(rules: &mut Rules, signal: &Signal) -> Option<NoticeDraft> {
                 rules.open.remove(id);
                 return None;
             }
-            if rules.open.insert(id.clone(), room.clone()).is_some() {
+            if rules
+                .open
+                .insert(id.clone(), (room.clone(), member.clone()))
+                .is_some()
+            {
                 return None;
             }
             Some(NoticeDraft {
@@ -310,9 +374,21 @@ pub fn decide(rules: &mut Rules, signal: &Signal) -> Option<NoticeDraft> {
                 kind: NoticeKind::Approval,
                 member: Some(member.clone()),
                 guardrail: None,
+                approval: Some(id.clone()),
             })
         }
         Signal::Member { id, room, state } => {
+            if *state == MemberState::Running {
+                rules.busy.insert(room.clone());
+            }
+            if rules.settling.contains(id) {
+                // The start of the core: `starting` is not a change, and
+                // the first other state is compared with the last run.
+                if *state == MemberState::Starting {
+                    return None;
+                }
+                rules.settling.remove(id);
+            }
             let before = rules
                 .members
                 .insert(id.clone(), (room.clone(), *state))
@@ -324,15 +400,23 @@ pub fn decide(rules: &mut Rules, signal: &Signal) -> Option<NoticeDraft> {
                 kind: NoticeKind::AgentError,
                 member: Some(id.clone()),
                 guardrail: None,
+                approval: None,
             })
         }
         Signal::Room { id, quiet } => {
             let before = rules.quiet.insert(id.clone(), *quiet);
-            (*quiet && before == Some(false)).then(|| NoticeDraft {
+            if !*quiet {
+                return None;
+            }
+            // Quiet after work: a member of the room ran since the room was
+            // last quiet.
+            let worked = rules.busy.remove(id);
+            (before == Some(false) && worked).then(|| NoticeDraft {
                 room: id.clone(),
                 kind: NoticeKind::Quiet,
                 member: None,
                 guardrail: None,
+                approval: None,
             })
         }
         Signal::Guardrail {
@@ -345,6 +429,7 @@ pub fn decide(rules: &mut Rules, signal: &Signal) -> Option<NoticeDraft> {
             kind: NoticeKind::Guardrail,
             member: member.clone(),
             guardrail: Some(*guardrail),
+            approval: None,
         }),
         Signal::Route {
             room,
@@ -365,6 +450,7 @@ pub fn decide(rules: &mut Rules, signal: &Signal) -> Option<NoticeDraft> {
                     kind: NoticeKind::ApiKeyRoute,
                     member: Some(member.clone()),
                     guardrail: None,
+                    approval: None,
                 }),
             }
         }
@@ -386,6 +472,8 @@ pub struct Merged {
     pub members: Vec<MemberId>,
     /// The distinct guardrails of the drafts.
     pub guardrails: BTreeSet<Guardrail>,
+    /// The requests of an approval notice.
+    pub approvals: Vec<ApprovalId>,
     /// The end of the merge window.
     pub due: Instant,
 }
@@ -406,6 +494,9 @@ pub struct Pending {
 
 /// The limit of the distinct members that a merged notice keeps.
 const MAX_MEMBERS: usize = 8;
+
+/// The limit of the requests that a merged notice keeps.
+const MAX_APPROVALS: usize = 256;
 
 impl Pending {
     /// No open window. `window` is [`WINDOW`] in the app.
@@ -428,6 +519,7 @@ impl Pending {
                 count: 0,
                 members: Vec::new(),
                 guardrails: BTreeSet::new(),
+                approvals: Vec::new(),
                 due: now + window,
             });
         merged.count = merged.count.saturating_add(1);
@@ -438,6 +530,11 @@ impl Pending {
             merged.members.push(member);
         }
         merged.guardrails.extend(draft.guardrail);
+        if let Some(approval) = draft.approval
+            && merged.approvals.len() < MAX_APPROVALS
+        {
+            merged.approvals.push(approval);
+        }
     }
 
     /// The end of the first open window.
@@ -475,6 +572,11 @@ impl Pending {
                     }
                 }
                 open.guardrails.extend(merged.guardrails);
+                for approval in merged.approvals {
+                    if open.approvals.len() < MAX_APPROVALS {
+                        open.approvals.push(approval);
+                    }
+                }
                 open.due = open.due.min(due);
             }
             None => {
@@ -502,12 +604,40 @@ impl Pending {
 /// The longest name that a notice shows, in characters.
 const MAX_NAME_CHARS: usize = 60;
 
-/// A room or member name for a notice: no control characters, at most
-/// [`MAX_NAME_CHARS`] characters.
+/// `true` for a character that a notice does not show: the control
+/// characters (Cc), the bidi controls, the line and paragraph separators,
+/// the zero-width and other format characters (Cf) that can hide or
+/// reorder text, the tag characters and the annotation characters. The hub
+/// refuses most of them in a new room name (`hub/validate.rs`); the
+/// notifier reads stored rows, so it removes them itself.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// A room or member name for a notice: no hidden characters ([`hidden`]),
+/// a `"` as `'` (the text quotes each name), at most [`MAX_NAME_CHARS`]
+/// characters.
 fn shown_name(name: &str) -> String {
     let clean: String = name
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter_map(|c| match c {
+            '"' => Some('\''),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => Some(' '),
+            c if hidden(c) => None,
+            c => Some(c),
+        })
         .collect();
     let clean = clean.trim();
     if clean.chars().count() <= MAX_NAME_CHARS {
@@ -640,6 +770,7 @@ mod tests {
                 kind: NoticeKind::Approval,
                 member: Some(member("m1")),
                 guardrail: None,
+                approval: Some(ApprovalId::from("a1")),
             }
         );
         // The same open request again, then its answer: no notice.
@@ -675,25 +806,150 @@ mod tests {
             ),
             [None, None, None, Some(NoticeKind::AgentError), None]
         );
-        // A member in error at the last run: the seed is its baseline.
+        // A member that was idle at the last run and fails after the
+        // restart (the recovery and the actor give `starting` first).
         let mut rules = Rules::new();
         rules.seed_status(member("m2"), room(), MemberState::Idle, None);
         assert_eq!(
-            kinds(&mut rules, &[state("m2", MemberState::Error)]),
-            [Some(NoticeKind::AgentError)]
+            kinds(
+                &mut rules,
+                &[
+                    state("m2", MemberState::Starting),
+                    state("m2", MemberState::Error)
+                ]
+            ),
+            [None, Some(NoticeKind::AgentError)]
         );
     }
 
     #[test]
-    fn a_room_gets_quiet_only_from_a_known_false() {
+    fn a_member_in_error_before_a_restart_that_fails_again_gives_no_notice() {
+        let mut rules = Rules::new();
+        rules.seed_status(member("m1"), room(), MemberState::Error, None);
+        assert_eq!(
+            kinds(
+                &mut rules,
+                &[
+                    state("m1", MemberState::Starting),
+                    state("m1", MemberState::Starting),
+                    state("m1", MemberState::Error),
+                    // After it settled, a new failure gives a notice.
+                    state("m1", MemberState::Starting),
+                    state("m1", MemberState::Error),
+                ]
+            ),
+            [None, None, None, None, Some(NoticeKind::AgentError)]
+        );
+    }
+
+    #[test]
+    fn a_room_gets_quiet_only_from_a_known_false_after_a_running_member() {
         let mut rules = Rules::new();
         assert_eq!(
             kinds(
                 &mut rules,
-                &[quiet(true), quiet(true), quiet(false), quiet(true)]
+                &[
+                    quiet(true),
+                    state("m1", MemberState::Running),
+                    quiet(true),
+                    quiet(false),
+                    // Not quiet, then quiet again with no work (a restart:
+                    // the agents only start): no notice.
+                    quiet(true),
+                    quiet(false),
+                    state("m1", MemberState::Starting),
+                    state("m1", MemberState::Idle),
+                    quiet(true),
+                    quiet(false),
+                    state("m1", MemberState::Running),
+                    state("m1", MemberState::Idle),
+                    quiet(true),
+                ]
             ),
-            [None, None, None, Some(NoticeKind::Quiet)]
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(NoticeKind::Quiet)
+            ]
         );
+    }
+
+    fn merged_of(rules: &mut Rules, signals: &[Signal]) -> Merged {
+        let mut pending = Pending::new(WINDOW);
+        let now = Instant::now();
+        for signal in signals {
+            if let Some(draft) = decide(rules, signal) {
+                pending.add(draft, now);
+            }
+        }
+        let mut due = pending.take_due(now + WINDOW);
+        assert_eq!(due.len(), 1);
+        due.remove(0)
+    }
+
+    #[test]
+    fn a_fact_that_ended_in_the_window_gives_no_notice_and_the_count_shows_what_is_left() {
+        // Approvals: a1 and a2 open, a1 answered in the window.
+        let mut rules = Rules::new();
+        let other = Signal::Approval {
+            id: ApprovalId::from("a2"),
+            room: room(),
+            member: member("m2"),
+            open: true,
+        };
+        let mut merged = merged_of(&mut rules, &[approval("a1", true), other]);
+        assert_eq!(merged.count, 2);
+        decide(&mut rules, &approval("a1", false));
+        assert!(rules.still_true(&mut merged));
+        assert_eq!(merged.count, 1);
+        assert_eq!(merged.members, [member("m2")]);
+        assert_eq!(named_member(&merged), Some(&member("m2")));
+        decide(&mut rules, &approval("a2", false));
+        assert!(!rules.still_true(&mut merged));
+
+        // An error that is gone.
+        let mut rules = Rules::new();
+        let mut merged = merged_of(
+            &mut rules,
+            &[
+                state("m1", MemberState::Idle),
+                state("m1", MemberState::Error),
+            ],
+        );
+        assert!(rules.still_true(&mut merged.clone()));
+        decide(&mut rules, &state("m1", MemberState::Starting));
+        assert!(!rules.still_true(&mut merged));
+
+        // A room that is busy again.
+        let mut rules = Rules::new();
+        let mut merged = merged_of(
+            &mut rules,
+            &[quiet(false), state("m1", MemberState::Running), quiet(true)],
+        );
+        assert!(rules.still_true(&mut merged.clone()));
+        decide(&mut rules, &quiet(false));
+        assert!(!rules.still_true(&mut merged));
+
+        // The API key: a member back on the subscription.
+        let mut rules = Rules::new();
+        let mut merged = merged_of(&mut rules, &[route(1, "m1", Route::ApiKey)]);
+        decide(&mut rules, &route(2, "m1", Route::Subscription));
+        assert!(!rules.still_true(&mut merged));
+
+        // A guardrail is an event: it stays.
+        let mut rules = Rules::new();
+        let mut merged = merged_of(&mut rules, &[guardrail(1, Guardrail::DepthCap)]);
+        assert!(rules.still_true(&mut merged));
     }
 
     #[test]
@@ -761,11 +1017,13 @@ mod tests {
                 &mut rules,
                 &[
                     route(1, "m1", Route::ApiKey),
+                    state("m1", MemberState::Starting),
+                    quiet(false),
                     state("m1", MemberState::Error),
                     quiet(true),
                 ]
             ),
-            [None, None, None]
+            [None, None, None, None, None]
         );
     }
 
@@ -828,6 +1086,7 @@ mod tests {
             kind,
             member: member.map(MemberId::from),
             guardrail: (kind == NoticeKind::Guardrail).then_some(Guardrail::DepthCap),
+            approval: None,
         }
     }
 
@@ -916,6 +1175,7 @@ mod tests {
             count,
             members: members.iter().map(|id| member(id)).collect(),
             guardrails: guardrails.iter().copied().collect(),
+            approvals: Vec::new(),
             due: Instant::now(),
         };
         let one = |kind| merged(kind, 1, &["m1"], &[]);
@@ -962,6 +1222,12 @@ mod tests {
             let agent = named_member(&merged).map(|_| "impl");
             assert_eq!(text(&merged, "billing", agent), want);
         }
+        // A name loses its hidden characters, and a quote becomes '.
+        let tricky = "bi\u{202e}ll\u{200b}ing\u{2028}\"x\"\u{e0041}";
+        assert_eq!(
+            text(&merged(NoticeKind::Quiet, 1, &[], &[]), tricky, None),
+            "\"billing 'x'\" is quiet"
+        );
         // A name loses its control characters and gets a limit.
         let long = format!("a\nb{}", "x".repeat(100));
         let shown = text(&merged(NoticeKind::Quiet, 1, &[], &[]), &long, None);

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -119,13 +119,7 @@ impl Shared {
     async fn send_test(&self) -> Result<(), NotifyError> {
         match self.permission().await.map_err(NotifyError::Desktop)? {
             Permission::Granted => {}
-            Permission::Denied | Permission::Ask => {
-                return Err(NotifyError::Desktop(
-                    "the OS does not permit notifications from the app. \
-                     Turn them on in the notification settings of the OS"
-                        .to_owned(),
-                ));
-            }
+            Permission::Denied | Permission::Ask => return Err(NotifyError::Denied),
         }
         self.show(TEST_TEXT.to_owned())
             .await
@@ -133,31 +127,24 @@ impl Shared {
     }
 }
 
-/// The notifier: an [`EventSink`] and the [`Notices`] of the core.
-pub struct Notifier {
-    inner: Arc<dyn EventSink>,
-    signals: mpsc::Sender<Signal>,
-    lost: AtomicU64,
-    shared: Arc<Shared>,
+/// The state of the last run: the quiet flag of each room and the state
+/// and route of each member, read before the recovery of the startup sets
+/// each agent to `starting` (see [`Rules`]).
+#[derive(Debug, Default)]
+pub struct StartState {
+    rules: Rules,
 }
 
-impl Notifier {
-    /// Wraps `inner`. It reads the state of each room and member from
-    /// `store` (at most `options.seed_limit`), so that the state of the
-    /// last run gives no notice again, then starts the task of the
-    /// notifier. The task ends when the notifier is dropped; the core also
-    /// aborts it with its other tasks.
-    ///
-    /// Call it after the recovery of the startup and before the hub starts,
-    /// so that no change of a room comes between the read and the first
-    /// event.
-    pub async fn start(
-        inner: Arc<dyn EventSink>,
-        store: Store,
-        desktop: Arc<dyn Desktop>,
-        options: NotifierOptions,
-    ) -> (Arc<Self>, JoinHandle<()>) {
-        let rules = match tokio::time::timeout(options.seed_limit, seed(&store)).await {
+impl StartState {
+    /// No state: each room and member is new to the rules.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Reads the state of each room and member, in at most `limit`. On an
+    /// error or at the limit it logs and gives no state.
+    pub async fn read(store: &Store, limit: Duration) -> Self {
+        let rules = match tokio::time::timeout(limit, seed(store)).await {
             Ok(Ok(rules)) => rules,
             Ok(Err(error)) => {
                 tracing::warn!(%error, "the notifier cannot read the rooms; it starts with no state");
@@ -170,6 +157,41 @@ impl Notifier {
                 Rules::new()
             }
         };
+        Self { rules }
+    }
+}
+
+/// The notifier: an [`EventSink`] and the [`Notices`] of the core.
+pub struct Notifier {
+    inner: Arc<dyn EventSink>,
+    signals: mpsc::Sender<Signal>,
+    lost: AtomicU64,
+    shared: Arc<Shared>,
+    /// `true` stops the task ([`Notifier::close`]).
+    stop: watch::Sender<bool>,
+}
+
+impl Notifier {
+    /// Wraps `inner` and starts the task of the notifier with the state of
+    /// the last run (`start`).
+    ///
+    /// The task ends at [`Notifier::close`] (the shutdown of the core calls
+    /// it through `Notices::close`), also during a store read or a desktop
+    /// call, and when the notifier is dropped. The core also aborts it with
+    /// its other tasks.
+    ///
+    /// The core reads `start` before the recovery of the startup, and calls
+    /// this function before the hub starts, so that no change of a room
+    /// comes between the read and the first event.
+    pub async fn start(
+        inner: Arc<dyn EventSink>,
+        store: Store,
+        desktop: Arc<dyn Desktop>,
+        start: StartState,
+        options: NotifierOptions,
+    ) -> (Arc<Self>, JoinHandle<()>) {
+        let rules = start.rules;
+        let (stop, stop_rx) = watch::channel(false);
         let (signals, rx) = mpsc::channel(options.capacity.max(1));
         let shared = Arc::new(Shared {
             desktop,
@@ -177,14 +199,22 @@ impl Notifier {
             asked: AtomicBool::new(false),
             denied_logged: AtomicBool::new(false),
         });
-        let task = tokio::spawn(run(rx, rules, store, Arc::clone(&shared), options));
+        let work = run(rx, rules, store, Arc::clone(&shared), options);
+        let task = tokio::spawn(until_stop(stop_rx, work));
         let notifier = Arc::new(Self {
             inner,
             signals,
             lost: AtomicU64::new(0),
             shared,
+            stop,
         });
         (notifier, task)
+    }
+
+    /// Stops the task: the windows that wait are dropped, and later events
+    /// give no notice. The events still go to the wrapped sink.
+    pub fn close(&self) {
+        self.stop.send_replace(true);
     }
 
     /// The count of signals that the full queue lost.
@@ -218,6 +248,22 @@ impl EventSink for Notifier {
 impl Notices for Notifier {
     async fn send_test(&self) -> Result<(), NotifyError> {
         self.shared.send_test().await
+    }
+
+    fn close(&self) {
+        Notifier::close(self);
+    }
+}
+
+/// Runs `work` until the stop flag is `true` or its sender is gone. The
+/// stop also ends a store read or a desktop call that waits.
+async fn until_stop(mut stop: watch::Receiver<bool>, work: impl std::future::Future<Output = ()>) {
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => {
+            tracing::debug!("the notifier stops");
+        }
+        () = work => {}
     }
 }
 
@@ -296,7 +342,7 @@ async fn run(
                 pending.add(draft, Instant::now());
             }
             () = wait => {
-                flush(&mut pending, &mut sent, &store, &shared, &options).await;
+                flush(&mut pending, &mut sent, &rules, &store, &shared, &options).await;
             }
         }
     }
@@ -307,12 +353,19 @@ async fn run(
 async fn flush(
     pending: &mut Pending,
     sent: &mut VecDeque<Instant>,
+    rules: &Rules,
     store: &Store,
     shared: &Shared,
     options: &NotifierOptions,
 ) {
     let now = Instant::now();
-    for merged in pending.take_due(now) {
+    for mut merged in pending.take_due(now) {
+        // The fact can end in the window: an answered request, a room that
+        // is busy again, an error that is gone.
+        if !rules.still_true(&mut merged) {
+            tracing::debug!(kind = ?merged.kind, "no notice: the fact ended in the window");
+            continue;
+        }
         while sent
             .front()
             .is_some_and(|at| now.duration_since(*at) >= options.window)

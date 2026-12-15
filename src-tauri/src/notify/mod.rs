@@ -23,30 +23,41 @@ mod notifier;
 pub mod rules;
 
 pub use desktop::{Desktop, Permission, TauriDesktop};
-pub use notifier::{Notifier, NotifierOptions, TEST_TEXT};
+pub use notifier::{Notifier, NotifierOptions, StartState, TEST_TEXT};
 
 use async_trait::async_trait;
 
-/// An error of a notice.
+/// An error of a notice. The text of each one is a sentence that the UI
+/// can show; it holds no body, path or input (section 10).
 #[derive(Debug, thiserror::Error)]
 pub enum NotifyError {
     /// The core has no notifier (a core of a test, built with
     /// `CoreParts::new` and no `with_notices`).
-    #[error("this core has no notifier")]
+    #[error("This core has no notifier.")]
     NotBuilt,
-    /// The desktop refused the notice, or the permission of the OS is off.
-    /// The text holds no body, path or input (section 10).
-    #[error("the notice failed: {0}")]
+    /// The permission of the OS is off. The user can turn it on.
+    #[error(
+        "The OS does not permit notifications from the app. Turn them on in the \
+         notification settings of the OS, then try again."
+    )]
+    Denied,
+    /// The desktop did not take the notice.
+    #[error("The app could not show the notification: {0}.")]
     Desktop(String),
 }
 
-/// The notices that a command sends itself (section 10).
+/// The notices that a command sends itself (section 10), and the stop of
+/// the notifier.
 #[async_trait]
 pub trait Notices: Send + Sync {
     /// "Send a test notification": one notice with the text "Notifications
     /// work", also when the main window is focused. It asks for the
     /// permission of the OS at the first call.
     async fn send_test(&self) -> Result<(), NotifyError>;
+
+    /// Stops the notifier: `Core::shutdown` calls it first, so that its
+    /// task ends before the wait for the tasks of the core.
+    fn close(&self) {}
 }
 
 /// The notices of a core with no notifier: each call gives

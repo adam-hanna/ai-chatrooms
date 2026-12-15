@@ -16,6 +16,7 @@ use ai_chatrooms::commands::{
     get_notification_settings_with, send_test_notification_with, set_notification_settings_with,
 };
 use ai_chatrooms::drivers::DriverFactory;
+use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{EventSink, RecordingSink, UiEvent};
 use ai_chatrooms::hub::{HubHandle, PostOrigin, SupervisorLink, spawn_hub};
 use ai_chatrooms::model::{
@@ -23,7 +24,9 @@ use ai_chatrooms::model::{
     MessageDraft, NewAgent, NewRoom, NotificationSettings, PermissionPreset, ProviderId, Room,
     RoomAction, RoomEventKind, RoomEventView, RoomSettings, RoomSummary, Route,
 };
-use ai_chatrooms::notify::{Desktop, Notices, Notifier, NotifierOptions, Permission, TEST_TEXT};
+use ai_chatrooms::notify::{
+    Desktop, Notices, Notifier, NotifierOptions, Permission, StartState, TEST_TEXT,
+};
 use ai_chatrooms::process::ProcessManager;
 use ai_chatrooms::state::{Core, CoreParts};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
@@ -40,6 +43,9 @@ struct RecordingDesktop {
     focused: AtomicBool,
     permission: Mutex<Permission>,
     requests: AtomicUsize,
+    /// `false`: a request leaves the permission at `Ask` (the user closed
+    /// the prompt).
+    grant_on_request: AtomicBool,
     shown: Mutex<Vec<String>>,
     /// While a test holds this lock, `is_focused` waits.
     gate: Mutex<()>,
@@ -51,6 +57,7 @@ impl RecordingDesktop {
             focused: AtomicBool::new(false),
             permission: Mutex::new(Permission::Granted),
             requests: AtomicUsize::new(0),
+            grant_on_request: AtomicBool::new(true),
             shown: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
         })
@@ -81,7 +88,7 @@ impl Desktop for RecordingDesktop {
     fn request_permission(&self) -> Result<Permission, String> {
         self.requests.fetch_add(1, Ordering::SeqCst);
         let mut permission = self.permission.lock().unwrap();
-        if *permission == Permission::Ask {
+        if *permission == Permission::Ask && self.grant_on_request.load(Ordering::SeqCst) {
             *permission = Permission::Granted;
         }
         Ok(*permission)
@@ -142,16 +149,32 @@ impl Harness {
     }
 
     async fn on(dir: tempfile::TempDir, store: Store, options: NotifierOptions) -> Self {
+        Self::start(dir, store, options, false).await
+    }
+
+    /// As the core starts: the state of the last run, then (with `recover`)
+    /// the recovery of the startup, then the notifier and the hub.
+    async fn start(
+        dir: tempfile::TempDir,
+        store: Store,
+        options: NotifierOptions,
+        recover: bool,
+    ) -> Self {
         let sink = Arc::new(RecordingSink::new());
         let desktop = RecordingDesktop::new();
+        let start = StartState::read(&store, options.seed_limit).await;
+        let mut writer = store.take_hub_writer().unwrap();
+        if recover {
+            writer.recover().await.unwrap();
+        }
         let (notifier, _task) = Notifier::start(
             Arc::clone(&sink) as Arc<dyn EventSink>,
             store.clone(),
             Arc::clone(&desktop) as Arc<dyn Desktop>,
+            start,
             options,
         )
         .await;
-        let writer = store.take_hub_writer().unwrap();
         let (hub, _task) = spawn_hub(
             writer,
             store.clone(),
@@ -352,8 +375,9 @@ async fn each_trigger_gives_its_text_and_the_quiet_toggle_is_off_by_default() {
         },
         created_at: 0,
     }));
-    // Quiet: off by default.
+    // Quiet (after a running member): off by default.
     h.quiet(&room, false).await;
+    h.status(&other, MemberState::Running, None).await;
     h.quiet(&room, true).await;
     let mut shown = h.notices(3).await;
     shown.sort();
@@ -373,6 +397,7 @@ async fn each_trigger_gives_its_text_and_the_quiet_toggle_is_off_by_default() {
     };
     h.store.set_notification_settings(&settings).await.unwrap();
     h.quiet(&room, false).await;
+    h.status(&other, MemberState::Running, None).await;
     h.quiet(&room, true).await;
     assert_eq!(h.notices(4).await.last().unwrap(), "\"billing\" is quiet");
 }
@@ -530,21 +555,81 @@ async fn a_repeated_route_changed_gives_one_notice_and_a_restart_gives_none() {
         ["\"billing\": \"impl\" now uses your API key"]
     );
 
-    // A restart: a new notifier on the same database. The stored route is
-    // the key and the member is in error; neither gives a notice again.
+    // A restart: a new notifier on the same database, with the real
+    // recovery of the startup (it sets each agent to `starting`). The
+    // stored route is the key, the member is in error and the room is
+    // quiet; none of them gives a notice again.
+    let other = h.member(&room, "review").await;
     h.status(&member, MemberState::Error, Some(Route::ApiKey))
         .await;
+    h.status(&other, MemberState::Idle, None).await;
+    assert!(h.store.room(&room.id).await.unwrap().unwrap().quiet);
+    h.notifier.close();
     h.hub.shutdown().await;
     let Harness { dir, store, .. } = h;
     store.close().await;
     let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
-    let h = Harness::on(dir, store, options()).await;
+    let h = Harness::start(dir, store, options(), true).await;
+    let settings = NotificationSettings {
+        quiet: true,
+        ..NotificationSettings::default()
+    };
+    h.store.set_notification_settings(&settings).await.unwrap();
+    // The actors start: `starting`, then the state of each one.
+    h.status(&member, MemberState::Starting, Some(Route::ApiKey))
+        .await;
+    h.status(&other, MemberState::Starting, None).await;
+    assert!(!h.store.room(&room.id).await.unwrap().unwrap().quiet);
     h.route(&member, Route::ApiKey).await;
+    h.status(&other, MemberState::Idle, None).await;
     h.status(&member, MemberState::Error, Some(Route::ApiKey))
         .await;
+    assert!(h.store.room(&room.id).await.unwrap().unwrap().quiet);
     h.approval(&room, &member, "a1", ApprovalState::Closed);
     tokio::time::sleep(WINDOW * 3).await;
     assert!(h.desktop.shown().is_empty(), "{:?}", h.desktop.shown());
+
+    // After it settled, a new failure and new work give notices again.
+    h.status(&member, MemberState::Starting, Some(Route::ApiKey))
+        .await;
+    h.status(&member, MemberState::Error, Some(Route::ApiKey))
+        .await;
+    h.status(&other, MemberState::Running, None).await;
+    h.status(&other, MemberState::Idle, None).await;
+    let mut shown = h.notices(2).await;
+    shown.sort();
+    assert_eq!(
+        shown,
+        [
+            "\"billing\" is quiet",
+            "\"billing\": \"impl\" stopped with an error"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_fact_that_ends_in_the_window_gives_no_notice() {
+    let h = Harness::new().await;
+    let room = h.room("billing").await;
+    let member = h.member(&room, "impl").await;
+    let other = h.member(&room, "review").await;
+    // Two requests; the user answers one in the tray during the window.
+    h.approval(&room, &member, "a1", ApprovalState::Open);
+    h.approval(&room, &other, "a2", ApprovalState::Open);
+    h.approval(&room, &member, "a1", ApprovalState::Allowed);
+    // An error that is gone in the window.
+    h.status(&member, MemberState::Idle, None).await;
+    h.status(&member, MemberState::Error, None).await;
+    h.status(&member, MemberState::Starting, None).await;
+    assert_eq!(
+        h.notices(1).await,
+        ["\"billing\": \"review\" needs approval"]
+    );
+    // Each request answered in the window: no notice.
+    h.approval(&room, &member, "a3", ApprovalState::Open);
+    h.approval(&room, &member, "a3", ApprovalState::Denied);
+    tokio::time::sleep(WINDOW * 3).await;
+    assert_eq!(h.desktop.shown().len(), 1);
 }
 
 #[tokio::test]
@@ -602,8 +687,34 @@ async fn a_denied_permission_stops_each_notice_and_the_test_notice_says_so() {
     let error = send_test_notification_with(&h.core().await)
         .await
         .unwrap_err();
+    // The user can correct it: the kind `invalid` and a sentence.
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert!(
+        error.message.starts_with("The OS does not permit"),
+        "{error:?}"
+    );
     assert!(error.message.contains("notification settings"), "{error:?}");
+    assert!(error.message.ends_with('.'), "{error:?}");
     assert!(h.desktop.shown().is_empty());
+}
+
+#[tokio::test]
+async fn a_prompt_that_the_user_closes_is_asked_only_one_time() {
+    let h = Harness::new().await;
+    let room = h.room("billing").await;
+    let member = h.member(&room, "impl").await;
+    h.desktop.set_permission(Permission::Ask);
+    h.desktop.grant_on_request.store(false, Ordering::SeqCst);
+    for id in ["a1", "a2", "a3"] {
+        h.approval(&room, &member, id, ApprovalState::Open);
+        tokio::time::sleep(WINDOW * 2).await;
+    }
+    assert!(h.desktop.shown().is_empty());
+    let error = send_test_notification_with(&h.core().await)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(h.desktop.requests.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -620,4 +731,117 @@ async fn the_permission_is_asked_one_time_at_the_first_notice() {
     // The member view of the store is the source of the member names.
     let view = MemberView::from_member(&h.store.member(&member).await.unwrap().unwrap(), 0);
     assert_eq!(view.name, "impl");
+}
+
+// ---------------------------------------------------------------------------
+// The real core (`Core::start_with` with a notifier).
+// ---------------------------------------------------------------------------
+
+/// The M4 "done when" (design-m4 15.4): a request of a `FakeProvider` agent
+/// on the Ask preset reaches the desktop as exactly one notice, through the
+/// wrap in `Core::start_with`. The shutdown then ends in time (the notifier
+/// task ends at `Notices::close`), and the instance lock is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_core_sends_one_approval_notice_and_its_shutdown_ends_in_time() {
+    use ai_chatrooms::commands::{create_room_with, get_room_with, post_message_with};
+    use ai_chatrooms::drivers::fake::{FakeProvider, FakeScript, FakeStep, FakeTurn};
+    use ai_chatrooms::instance::InstanceLock;
+    use ai_chatrooms::model::PermissionId;
+    use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, CoreConfig};
+
+    const PROVIDER: &str = "fake";
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let (provider, fake) = FakeProvider::new(PROVIDER);
+    let prompt = "agent-prompt-of-a.";
+    fake.script_for_text(
+        prompt,
+        FakeScript {
+            turns: vec![FakeTurn::new(vec![
+                FakeStep::PermissionRequest {
+                    id: PermissionId::from("p1"),
+                    tool: "Bash".to_owned(),
+                    input: serde_json::json!({ "command": format!("cat /home/{MARKER}") }),
+                    key: "k".to_owned(),
+                    note: None,
+                },
+                FakeStep::Text("done".into()),
+            ])],
+            ..FakeScript::default()
+        },
+    );
+    let desktop = RecordingDesktop::new();
+    let sink = Arc::new(RecordingSink::new());
+    let config = CoreConfig::new(
+        "test",
+        "0",
+        &data,
+        vec![provider.clone() as Arc<dyn DriverFactory>],
+        Arc::clone(&sink) as Arc<dyn EventSink>,
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from(PROVIDER)]),
+    )
+    .with_notifier_options(Arc::clone(&desktop) as Arc<dyn Desktop>, options());
+    let core = Core::start_with(config).await.unwrap();
+    fake.hold_core_token(core.weak_token());
+
+    let mut spec_agent = agent("a");
+    spec_agent.provider = ProviderId::from(PROVIDER);
+    spec_agent.prompt = prompt.to_owned();
+    spec_agent.permission_preset = PermissionPreset::Ask;
+    let spec = NewRoom {
+        name: "approvals".to_owned(),
+        brief: "The brief.".to_owned(),
+        repo_path: repo.to_string_lossy().into_owned(),
+        agents: vec![spec_agent],
+        base_branch: None,
+        settings: RoomSettings::default(),
+    };
+    let room = create_room_with(&core, spec).await.unwrap().room.id;
+    let state = async || get_room_with(&core, room.clone()).await.unwrap().members[0].state;
+    let start = Instant::now();
+    while state().await != MemberState::Idle {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the agent is not idle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let draft = MessageDraft {
+        to: vec!["a".into()],
+        body: format!("Read {MARKER}."),
+        kind: None,
+        reply_to: None,
+        urgent: false,
+    };
+    post_message_with(&core, room.clone(), draft).await.unwrap();
+    while desktop.shown().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no notice");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state().await, MemberState::NeedsApproval);
+    tokio::time::sleep(WINDOW * 3).await;
+    assert_eq!(
+        desktop.shown(),
+        ["\"approvals\": \"a\" needs approval"],
+        "exactly one notice, with no private text"
+    );
+
+    let stop = Instant::now();
+    tokio::time::timeout(CORE_SHUTDOWN_LIMIT, core.shutdown())
+        .await
+        .expect("the shutdown returns in its limit");
+    assert!(
+        stop.elapsed() < CORE_SHUTDOWN_LIMIT / 2,
+        "the shutdown took {:?}",
+        stop.elapsed()
+    );
+    // Each step ended in time, so the shutdown freed the instance lock.
+    let lock = InstanceLock::acquire(&data).expect("the instance lock is free");
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(5), core.abort())
+        .await
+        .expect("no task of the core is left after the shutdown");
 }
