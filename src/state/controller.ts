@@ -1412,18 +1412,25 @@ export function createCoreController(
       // as a read of the providers does: a newer read or save wins, and the
       // held `providers://changed` events that are older than it go.
       const ticket = ++providersTicket;
-      await call(() =>
-        gated(["providers"], async () => {
-          const mark = gates.providers.mark();
-          const statuses = await api.setProviderSettings(settings);
-          if (ticket > providersApplied) {
-            providersApplied = ticket;
-            dispatch({ type: "providers", providers: statuses });
-            gates.providers.drop(mark, () => true);
-          }
-        }),
-      );
-      await readSettingsPart("providerSettings");
+      try {
+        await call(() =>
+          gated(["providers"], async () => {
+            const mark = gates.providers.mark();
+            const statuses = await api.setProviderSettings(settings);
+            if (ticket > providersApplied) {
+              providersApplied = ticket;
+              dispatch({ type: "providers", providers: statuses });
+              gates.providers.drop(mark, () => true);
+            }
+          }),
+        );
+      } finally {
+        // Also after an error: the core can write the setting and then fail
+        // (the release of the key route did not end in time, section 6.3).
+        // The next toggle builds its settings from this read, so a stale
+        // value must not stay (issue 5.1).
+        await readSettingsPart("providerSettings");
+      }
     },
     async saveRoomDefaults(settings) {
       await call(() => api.setRoomDefaults(settings));

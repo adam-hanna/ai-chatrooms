@@ -78,3 +78,125 @@
   flex-direction: column;
   gap: var(--space-4);
 }
+
+/* Issue 5.1: the M4 groups. */
+
+.settings-actions-top {
+  margin-top: var(--space-2);
+}
+
+/* A fieldset inside a group: no frame of its own. */
+.settings-plain {
+  min-width: 0;
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.settings-plain > legend {
+  padding: 0;
+  font-weight: 600;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0 var(--space-3);
+}
+
+.settings-subheading {
+  margin: var(--space-4) 0 0;
+  font-size: 1rem;
+}
+
+.settings-provider {
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+}
+
+.settings-provider-name {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.settings-provider-bad {
+  color: var(--color-error);
+}
+
+.settings-provider-reasons {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--color-error);
+  font-size: 0.87rem;
+}
+
+.settings-facts {
+  margin: var(--space-2) 0 0;
+}
+
+.settings-facts > div {
+  display: grid;
+  grid-template-columns: 7rem minmax(0, 1fr);
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.settings-facts dt {
+  color: var(--color-muted);
+}
+
+.settings-facts dd {
+  margin: 0;
+  min-width: 0;
+}
+
+/* A path or a name of the core: its direction stays inside it. */
+.settings-path {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, monospace;
+  font-size: 0.87rem;
+}
+
+.settings-inline-warning {
+  margin: var(--space-1) 0 0;
+  font-size: 0.87rem;
+}
+
+.settings-route-key {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+
+.settings-confirm {
+  min-width: 0;
+  margin: var(--space-2) 0 0;
+}
+
+.settings-confirm p {
+  margin: 0;
+}
+
+.settings-role {
+  margin-top: var(--space-3);
+}
+
+.settings-role-name {
+  text-transform: capitalize;
+}
+
+.settings-role-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-1);
+}
+
+.settings-role-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: 0.87rem;
+}

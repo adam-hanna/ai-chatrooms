@@ -229,6 +229,27 @@ describe("the saves and the calls of M4", () => {
     expect(core.log.filter((step) => step === "getProviderSettings")).toHaveLength(2);
   });
 
+  test("a provider settings save that fails still reads the settings again (issue 5.1)", async () => {
+    // The core writes the setting, then the release of the key route does
+    // not end in time (docs/design-m4.md, section 6.3): the setting is off,
+    // and the command fails. The next toggle builds on the read value.
+    const { core, controller } = await started();
+    controller.openSettings();
+    await flush();
+    core.manual("getProviderSettings");
+    const save = controller.saveProviderSettings({ apiKeyFallback: { a: false } });
+    core.reject("setProviderSettings", {
+      kind: "unavailable",
+      message: "The setting is off. 1 agent did not confirm in time.",
+    });
+    await flush();
+    core.resolve("getProviderSettings", { apiKeyFallback: { a: false } });
+    await expect(save).rejects.toEqual(
+      new CoreError("unavailable", "The setting is off. 1 agent did not confirm in time."),
+    );
+    expect(controller.getState().providerSettings).toEqual({ apiKeyFallback: { a: false } });
+  });
+
   test("each other call goes to its command", async () => {
     const { core, controller } = await started();
     const choose = controller.chooseCliPath("a");
