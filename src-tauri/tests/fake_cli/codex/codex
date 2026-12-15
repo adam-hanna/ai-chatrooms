@@ -37,23 +37,58 @@
 #                        other.
 #   FAKE_CODEX_ACCOUNT   `account/read`: chatgpt (default), apikey, none, other.
 #   FAKE_CODEX_SERVERS   The MCP server names of `config/read`, with spaces
-#                        between them. Default: "mail github".
+#                        between them. Default: "mail github". They are in the
+#                        user layer of `layers`.
+#   FAKE_CODEX_PROJECT_SERVER  A server of `.codex/config.toml` in the working
+#                        directory (#368). `config/read` shows the layer as
+#                        off (its folder is not trusted), as Codex 0.177.4
+#                        does: the name is not in `config.mcp_servers`.
+#   FAKE_CODEX_PARENT_SERVER  The same, in the parent folder of the working
+#                        directory.
+#   FAKE_CODEX_LATE_SERVER  A server that the layer of the working directory
+#                        gets after `config/read`: it is in no read.
+#                        As in Codex 0.177.4, a project layer loads in a
+#                        thread when the thread `config` trusts its folder
+#                        (the fake has no trusted folder of the user). A
+#                        server of a loaded layer starts (start status) unless
+#                        the thread `config` turns it off. An entry with only
+#                        `"enabled": false` for a server that no loaded layer
+#                        defines fails the open with "invalid transport". The
+#                        list of all servers loads the configuration again
+#                        with no trust of the thread, so there no project
+#                        layer loads (#368, the live run of 15 December
+#                        2026): an entry with only `"enabled": false` of a
+#                        project server fails the list with the recorded
+#                        error, a project server that the thread turned off
+#                        has the status `null` (its entry of the thread has
+#                        the `args` of the layer), and a project server that
+#                        started is not in the list. A request with
+#                        `serverName` gives the status of the thread.
 #   FAKE_CODEX_PROVIDER  `modelProvider` of an opened thread. Default: openai.
+#   FAKE_CODEX_REVIEWER  `approvalsReviewer` of an opened thread. Default: the
+#                        `approvalsReviewer` of the request, else `auto_review`
+#                        (the default that Codex 0.177.4 can give an account).
 #   FAKE_CODEX_MCP       ok (default); extra: `mail` is connected in
 #                        `mcpServerStatus/list`; extrastart: `mail` sends a
 #                        start status; nobus: the bus is not connected;
 #                        busfail: `thread/start` fails with the bus URL in the
 #                        error text; busstatus: the bus sends the start status
 #                        `failed`, with the bus URL in the error text; ghost:
-#                        the first `thread/start` fails with a removed server;
+#                        `config/read` has the user server `ghost`, which is
+#                        gone at the open;
 #                        pages: the list has two pages, and `mail` is connected
 #                        on the second; endless: each page has a next cursor;
 #                        exitonstart: the fake exits with code 4 at
 #                        `thread/start`, and at `thread/resume` after a usage
 #                        notification of the thread; ghostbus: the first
 #                        `thread/resume` sends the start statuses `starting`
-#                        of the bus and of `mail` and then fails with a
-#                        removed server, the second one works.
+#                        of the bus and of `mail` and then fails with `is
+#                        closing`, the second one works; nolayers:
+#                        `config/read` has `"layers": null` (an older CLI);
+#                        reloadfails: the list of all servers fails with the
+#                        recorded error of a load of the configuration;
+#                        alonenull: a request with `serverName` gives the
+#                        status `null`; aloneerror: it fails.
 #   FAKE_CODEX_INIT      refuse: `initialize` gets an error with a text that
 #                        names a configuration line and a path (#361).
 #   FAKE_CODEX_RESUME_OTHER  When set, `thread/resume` opens another thread.
@@ -179,6 +214,17 @@ printf '%s\n' "$*" >>"$dir/args"
 
 account=${FAKE_CODEX_ACCOUNT:-chatgpt}
 servers=${FAKE_CODEX_SERVERS-mail github}
+project_server=${FAKE_CODEX_PROJECT_SERVER:-}
+parent_server=${FAKE_CODEX_PARENT_SERVER:-}
+late_server=${FAKE_CODEX_LATE_SERVER:-}
+# The entries of the project servers of the last opened thread in
+# `mcpServerStatus/list`, each with a comma before it, the names of the
+# project servers that started, their statuses in the thread as "name=status"
+# words, and a server whose entry fails the load of the list.
+project_list=
+project_started=
+project_alone=
+reload_error=
 provider=${FAKE_CODEX_PROVIDER:-openai}
 mcp=${FAKE_CODEX_MCP:-ok}
 silent=${FAKE_CODEX_SILENT:-}
@@ -219,6 +265,16 @@ running=
 
 send() {
 	printf '%s\n' "$1"
+}
+
+# The `approvalsReviewer` of the opened thread.
+reviewer() {
+	if [ -n "${FAKE_CODEX_REVIEWER:-}" ]; then
+		printf '%s' "$FAKE_CODEX_REVIEWER"
+		return
+	fi
+	asked=$(field "$line" approvalsReviewer)
+	printf '%s' "${asked:-auto_review}"
 }
 
 # The last string value of the key $2 in the line $1.
@@ -266,7 +322,92 @@ config_read() {
 		fi
 		entries="$entries\"$name\":{\"command\":\"$name-mcp\",\"args\":[\"--token\",\"CONFIG-SECRET-$name\"]}"
 	done
-	send "{\"id\":$id,\"result\":{\"config\":{\"model\":\"fake-model-a\",\"mcp_servers\":{$entries},\"projects\":{\"/private/project-of-the-user\":{\"trust_level\":\"trusted\"}}},\"origins\":{},\"layers\":null}}"
+	if [ "$mcp" = ghost ]; then
+		entries="$entries,\"ghost\":{\"command\":\"ghost-mcp\"}"
+	fi
+	cwd=$(field "$line" cwd)
+	layers=
+	if [ -n "$project_server" ]; then
+		layers="$(project_layer "$cwd" "$project_server"),"
+	fi
+	if [ -n "$parent_server" ]; then
+		layers="$layers$(project_layer "$(dirname "$cwd")" "$parent_server"),"
+	fi
+	layers="[$layers{\"name\":{\"type\":\"user\",\"file\":\"/fake/.codex/config.toml\",\"profile\":null},\"version\":\"sha256:user\",\"config\":{\"model\":\"fake-model-a\",\"mcp_servers\":{$entries}}}]"
+	if [ "$mcp" = nolayers ]; then
+		layers=null
+	fi
+	send "{\"id\":$id,\"result\":{\"config\":{\"model\":\"fake-model-a\",\"mcp_servers\":{$entries},\"projects\":{\"/private/project-of-the-user\":{\"trust_level\":\"trusted\"}}},\"origins\":{},\"layers\":$layers}}"
+}
+
+# One project layer that is off at the read: the folder $1, the server $2.
+project_layer() {
+	printf '{"name":{"type":"project","dotCodexFolder":"%s/.codex"},"version":"sha256:project","config":{"mcp_servers":{"%s":{"command":"%s-mcp","args":["CONFIG-SECRET-%s"]}}},"disabledReason":"To load project-local config, hooks, and exec policies, add %s as a trusted project in /fake/.codex/config.toml."}' "$1" "$2" "$2" "$2" "$1"
+}
+
+# How the thread `config` of the line turns off the server $1: complete (a
+# transport and `"enabled": false`, as the driver sends it since #368),
+# partial (only `"enabled": false`), or nothing.
+off_kind() {
+	case "$line" in
+	*"\"$1\":{\"enabled\":false}"*) printf partial ;;
+	*"\"$1\":{\"command\":\"/dev/null\",\"enabled\":false}"*) printf complete ;;
+	*"\"$1\":{\"enabled\":false,\"url\":\"http://disabled.invalid/\"}"*) printf complete ;;
+	esac
+}
+
+# The project layers of a thread open (#368): sets `project_list`,
+# `project_started`, `project_alone` and `reload_error`, or sends the
+# "invalid transport" error and returns 1.
+project_open() {
+	cwd=$(field "$line" cwd)
+	parent=$(dirname "$cwd")
+	project_list=
+	project_started=
+	project_alone=
+	reload_error=
+	for entry in "$project_server:$cwd" "$parent_server:$parent" "$late_server:$cwd"; do
+		name=${entry%%:*}
+		folder=${entry#*:}
+		if [ -z "$name" ]; then
+			continue
+		fi
+		loads=
+		case "$line" in
+		*"\"$folder\":{\"trust_level\":\"trusted\"}"*) loads=1 ;;
+		esac
+		off=$(off_kind "$name")
+		if [ -z "$loads" ]; then
+			case "$off" in
+			partial)
+				send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"failed to load configuration: invalid transport in mcp_servers.$name\"}}"
+				return 1
+				;;
+			complete)
+				# The entry of the thread alone, also in the load of the
+				# list: the same entry, so the status is known.
+				project_list="$project_list,{\"name\":\"$name\",\"runtimeStatus\":\"disabled\",\"tools\":{}}"
+				project_alone="$project_alone $name=disabled"
+				;;
+			esac
+			continue
+		fi
+		case "$off" in
+		partial)
+			reload_error=$name
+			project_alone="$project_alone $name=disabled"
+			;;
+		complete)
+			project_list="$project_list,{\"name\":\"$name\",\"runtimeStatus\":null,\"tools\":{}}"
+			project_alone="$project_alone $name=disabled"
+			;;
+		*)
+			project_started="$project_started $name"
+			project_alone="$project_alone $name=connected"
+			;;
+		esac
+	done
+	return 0
 }
 
 server_status() {
@@ -285,6 +426,9 @@ server_statuses() {
 	if [ "$mcp" = extrastart ]; then
 		server_status mail starting
 	fi
+	for name in $project_started; do
+		server_status "$name" starting
+	done
 }
 
 thread_status() {
@@ -411,9 +555,10 @@ thread_open() {
 		if is_loaded "$thread"; then
 			# Codex keeps the old config: no start status.
 			printf '%s\n' "$thread" >>"$dir/loaded-resumes"
-			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalsReviewer\":\"$(reviewer)\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
 			return
 		fi
+		project_open || return
 		send '{"method":"deprecationNotice","params":{"summary":"full history in the thread/resume result is deprecated"},"emittedAtMs":1}'
 		if [ "$mcp" = exitonstart ]; then
 			send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1,\"inputTokens\":1,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1,\"inputTokens\":1,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
@@ -423,12 +568,13 @@ thread_open() {
 			ghost_done=1
 			server_status room starting
 			server_status mail starting
-			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"failed to load configuration: invalid transport in mcp_servers.ghost\"}}"
+			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"thread $thread is closing; retry thread/resume after the thread is closed\"}}"
 			return
 		fi
 		server_statuses
 		thread_status "$thread" idle
 	else
+		project_open || return
 		count=$((count + 1))
 		thread="thread-$$-$count"
 	fi
@@ -441,15 +587,18 @@ thread_open() {
 		return
 		;;
 	ghost)
-		if [ -z "$ghost_done" ]; then
-			ghost_done=1
+		# `ghost` is gone from the user layer: an entry with only
+		# `"enabled": false` names no transport.
+		if [ "$(off_kind ghost)" = partial ]; then
 			send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"failed to load configuration: invalid transport in mcp_servers.ghost\"}}"
 			return
 		fi
+		project_list="$project_list,{\"name\":\"ghost\",\"runtimeStatus\":\"disabled\",\"tools\":{}}"
+		project_alone="$project_alone ghost=disabled"
 		;;
 	esac
 	loaded="$loaded $thread"
-	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalsReviewer\":\"$(reviewer)\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
 	if [ "$1" = resume ]; then
 		send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
 		send "{\"method\":\"thread/goal/cleared\",\"params\":{\"threadId\":\"$thread\"},\"emittedAtMs\":1}"
@@ -469,6 +618,17 @@ thread_open() {
 mcp_list() {
 	thread=$(field "$line" threadId)
 	cursor=$(field "$line" cursor)
+	alone=$(field "$line" serverName)
+	if [ -n "$alone" ]; then
+		mcp_alone "$alone"
+		return
+	fi
+	if [ "$mcp" = reloadfails ] || [ -n "$reload_error" ]; then
+		# The recorded error (codex-cli 0.177.4, 15 December 2026), with
+		# the name of the server.
+		printf '{"error":{"code":-32603,"message":"failed to reload config: invalid transport\\nin `mcp_servers.%s`\\n"},"id":%s}\n' "${reload_error:-probe}" "$id"
+		return
+	fi
 	bus=connected
 	if [ "$mcp" = nobus ]; then
 		bus=failed
@@ -498,7 +658,36 @@ mcp_list() {
 		fi
 		data="$data,{\"name\":\"$name\",\"runtimeStatus\":\"$status\",\"tools\":{}}"
 	done
-	send "{\"id\":$id,\"result\":{\"data\":[$data],\"nextCursor\":null}}"
+	send "{\"id\":$id,\"result\":{\"data\":[$data$project_list],\"nextCursor\":null}}"
+}
+
+# `mcpServerStatus/list` with `serverName` $1: the status in the thread.
+mcp_alone() {
+	case "$mcp" in
+	aloneerror)
+		send "{\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"failed to read MCP server status: fake\"}}"
+		return
+		;;
+	esac
+	status=
+	for word in $project_alone; do
+		if [ "${word%%=*}" = "$1" ]; then
+			status="\"${word#*=}\""
+		fi
+	done
+	for name in $servers; do
+		if [ "$name" = "$1" ]; then
+			status='"disabled"'
+		fi
+	done
+	if [ -z "$status" ]; then
+		send "{\"id\":$id,\"result\":{\"data\":[],\"nextCursor\":null}}"
+		return
+	fi
+	if [ "$mcp" = alonenull ]; then
+		status=null
+	fi
+	send "{\"id\":$id,\"result\":{\"data\":[{\"name\":\"$1\",\"runtimeStatus\":$status,\"tools\":{}}],\"nextCursor\":null}}"
 }
 
 started() {

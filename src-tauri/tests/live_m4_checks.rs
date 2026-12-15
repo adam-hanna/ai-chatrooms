@@ -1246,12 +1246,12 @@ impl Ctx {
                 REPLY_LIMIT,
             )
             .await?;
-        let disabled =
-            codex_proto::server_names_from_config_read(&read).map_err(|e| e.to_string())?;
+        let isolation =
+            codex_proto::mcp_isolation_from_config_read(&read).map_err(|e| e.to_string())?;
         let (rig, model) = self.codex()?;
         let cfg = self.launch_config(rig, member, cwd, model, PermissionPreset::FullAuto);
         let mut params =
-            codex_proto::thread_start_params(&cfg, &disabled).map_err(|e| e.to_string())?;
+            codex_proto::thread_start_params(&cfg, &isolation).map_err(|e| e.to_string())?;
         params["approvalPolicy"] = json!("never");
         params["sandbox"] = json!("read-only");
         let start = p.call("thread/start", params, REPLY_LIMIT).await?;

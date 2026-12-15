@@ -58,7 +58,7 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 | Model list | `models[]` in the `initialize` reply. (#5) | `model/list`. (#10) |
 | Bus tools | `--strict-mcp-config --mcp-config <file>`, file mode 0600. Check `mcp_servers` in `system/init` or `mcp_status`. (#4) | `config.mcp_servers.<name>` on `thread/start`: `{"url", "required": true}`. (#9) |
 | Bus tool allowance | `--allowedTools mcp__room` (#4) | `"default_tools_approval_mode": "approve"` in the bus entry (#9) |
-| MCP isolation | `--strict-mcp-config` on each start (#4) | `config/read {cwd}`, then `{"enabled": false}` for each server name and `"features.apps": false`, on each `thread/start` and `thread/resume`. Then check the started servers. (#9) |
+| MCP isolation | `--strict-mcp-config` on each start (#4) | `config/read {cwd, includeLayers: true}`, then a complete entry with `"enabled": false` for each server name of each layer, also of a layer that is off at the read, and `"features.apps": false`, on each `thread/start` and `thread/resume`. Then check the started servers. (#9, #368) |
 | Protocol card | `--append-system-prompt <text>` or `--append-system-prompt-file <file>` on each process start, with `--system-prompt-snapshot off` (#4, #6, #196) | `developerInstructions` on `thread/start` and on each `thread/resume` (#9, #11) |
 | Permission requests | `--permission-prompt-tool stdio`: `can_use_tool` control request, answered with a control response. Fallback: `--permission-prompt-tool mcp__<server>__<tool>`. (#7) | `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`, answered with `{"decision":"accept"}` or `{"decision":"decline"}`. (#12) |
 | Context usage | Last `assistant` event: `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. `get_context_usage`: `totalTokens`, `maxTokens`. (#6) | `thread/tokenUsage/updated`: `tokenUsage.last.totalTokens`, `tokenUsage.modelContextWindow`. (#11) |
@@ -111,10 +111,11 @@ Neither session stores these settings in full. A driver that leaves one out gets
 | Codex: on each `thread/start` and each `thread/resume` | Reason |
 | --- | --- |
 | `config.mcp_servers.<bus>` with `url`, `required`, `default_tools_approval_mode` | The thread does not store the MCP part of its `config` (#9) |
-| `config.mcp_servers.<name>.enabled: false` for each name of `config/read`, and `"features.apps": false` | A resume with no `config` loads the servers of the user and `codex_apps` (#9) |
+| `config.mcp_servers.<name>` = `{"command": "/dev/null", "enabled": false}` (or `{"url": "http://disabled.invalid/", "enabled": false}` for an HTTP server) for each name of `config/read`, and `"features.apps": false` | A resume with no `config` loads the servers of the user and `codex_apps` (#9). Codex reads the configuration layers again on each open, and again for the status list, a refresh and the routing of a model request (#368) |
 | `developerInstructions` | After a compaction, Codex writes the card again only if the process got it (#9) |
 | `approvalPolicy` and `sandbox` | After a plain resume, the approval policy is the last value and the sandbox is the value of `thread/start` (#12) |
 | `config.projects."<cwd>".trust_level: "trusted"` | Without it, `thread/start` on Full auto writes a trust entry to the user's `config.toml` (#194) |
+| `approvalsReviewer: "user"` (also on each `turn/start`) | A configuration layer or the account can set another reviewer; the approval requests must come to the app (#368 review) |
 | `model`, and the effort (`config.model_reasoning_effort`, or `effort` on the next `turn/start`) | The thread keeps the last values, also bad values (#10) |
 | The "Always allow" rules that the app keeps | `acceptForSession` is gone after a resume on a new process (#12) |
 
@@ -1623,6 +1624,7 @@ Both models can do the permission round trip. The MCP route is the only one that
 | #10 | Turn control: interrupt, steer, model and effort | Pass on `codex app-server`. `turn/interrupt` stopped the turn in 11 of 11 runs with an active turn. `turn/steer` works. Model and effort change on `turn/start`. See "Turn control (#10)". Cautions: a command that the agent started stays alive after an interrupt, an interrupt before `turn/started` fails, and the stream does not report the model or the effort of a turn. | codex-cli 0.158.0 | 2026-12-03 |
 | #11 | Context: compaction, context usage | Pass on `codex app-server`, with one limit. `thread/compact/start` works and the context becomes smaller. It accepts no keep-instructions. The usage notification is `thread/tokenUsage/updated`. A compaction that Codex starts shows as a `contextCompaction` item in a normal turn. On `codex exec`, the stream shows no compaction and no context size. See "Context: compaction and context usage (#11)". Not tested: the default threshold of automatic compaction, a large thread. | codex-cli 0.158.0 | 2026-12-03 |
 | #12 | Permissions: approval round trip, presets | Pass on `codex app-server`: allow, deny and a wait of 310 s work on the subscription login. `codex exec` has no approval round trip. The sandbox of a thread persists across `thread/resume` and `codex exec resume`. The "Edit in worktree" preset does not fit in full. See "Permissions (#12)". | codex-cli 0.158.0 | 2026-12-03 |
+| #368 | MCP servers of the project layers | Fixed in the driver, from the source of codex-cli 0.177.4. The names of the disabled servers came from the effective configuration of `config/read`, which has no project layer that is off because the files of the user do not trust its folder. The thread `config` trusts the working directory (#194), so that layer loads in the thread, and its servers started. The check after the start found them. The driver now reads each layer and turns off these servers too, each with a complete entry. The live run of 15 December 2026 showed that the server did not start, but that the status list failed ("invalid transport"): the second fix. The second live run of the same day passed. See "Project layers (#368)". | codex-cli 0.177.4 | 2026-12-15 |
 | #194 | Project trust write on Full auto | Fixed. `thread/start` with a sandbox that can write the working directory writes a trust entry to the user's `~/.codex/config.toml` when no layer gives the directory a trust level. A trust level for the working directory in the thread `config` stops the write. Full auto stays the same: no request, no sandbox. See "Project trust (#194)". | codex-cli 0.158.0 | 2026-12-08 |
 
 ### Capabilities (PRD 6.1)
@@ -2886,10 +2888,10 @@ How to get the names with no server start:
 
 The mechanism for `codex app-server` (the function `isolation_config` in the spike):
 
-1. Call `config/read {cwd}` with the working directory of the member. Take each key of `config.mcp_servers`.
+1. Call `config/read {cwd}` with the working directory of the member. Take each key of `config.mcp_servers`. (Changed by #368: the driver also reads the layers. See "Project layers (#368)".)
 2. Send this `config` on `thread/start`, and send it again on each `thread/resume`:
    - `"features.apps": false`. This stops `codex_apps`. `--disable apps` when the process starts does the same for all threads (tested by hand on app-server, with no turn).
-   - `"mcp_servers"`: the bus entry, and `{"enabled": false}` for each name of step 1.
+   - `"mcp_servers"`: the bus entry, and `{"enabled": false}` for each name of step 1. (Changed by #368: each entry also names a transport.)
 3. Check the result. After `thread/start`, the names in `mcpServer/startupStatus/updated` must be only the bus, and each other entry of `mcpServerStatus/list {threadId}` must have `runtimeStatus: "disabled"`. If not, stop the thread. This check closes the time window between step 1 and step 2, in which the user can add a server.
 4. Do not call `mcpServerStatus/list` with no `threadId`, and do not call it for a thread that has no isolation. It starts the configured servers.
 
@@ -2911,7 +2913,7 @@ Limits of this proof:
 
 - The user of this machine has no MCP server in `~/.codex/config.toml`. A marker server at the user level, together with a real model turn, needs a change to `~/.codex` or a copy of `auth.json` in a throwaway `CODEX_HOME`. The safety rules of this spike do not permit either. Thus the user-level marker is proven with no login and with the client call `mcpServer/tool/call`, and the model turn is proven with the real login and `codex_apps` as the server that must not start.
 - The `codex exec` stream has no MCP startup event. Thus "`--disable apps` stops `codex_apps` on `codex exec`" is not seen directly. It is the same configuration key that stops it on app-server.
-- A disabled entry for a name that no layer defines is an error: `thread/start` fails with `-32600 failed to load configuration: invalid transport in mcp_servers.ghost`. Thus a server that the user removes between `config/read` and `thread/start` makes the start fail. The driver reads the names again and tries one more time. This failure is safe: no thread starts.
+- A disabled entry for a name that no layer defines is an error: `thread/start` fails with `-32600 failed to load configuration: invalid transport in mcp_servers.ghost`. Thus a server that the user removes between `config/read` and `thread/start` makes the start fail. This failure is safe: no thread starts. (Changed by #368: each entry of the driver names a transport, so it is valid with no layer, and the driver no longer reads again.)
 - Not tested: MCP servers of plugins (`plugins.<plugin>.mcp_servers`), the system and managed configuration layers, and the built-in tools that are not MCP servers (web search, image generation, browser and computer use).
 
 #### The bus URL and process arguments
@@ -2986,7 +2988,7 @@ Compaction on this stream: `thread/compact/start` returned `{}`. Then `turn/star
 #### Not tested
 
 - A marker server at the user level together with a real model turn (see "Limits of this proof").
-- (Tested later by #194: two real turns in threads whose trust came from the thread `config` completed, one of them in a project with `.codex/config.toml`. The probable cause above is thus the invalid marker entry.) A real turn in a thread whose project trust comes from the thread `config`. The one attempt failed before a model request: 10 `error` notifications with `additionalDetails: "failed to load workspace requirements"`, then `turn/completed` with `status: "failed"`. In the same thread, `mcpServerStatus/list` failed with `failed to reload config: invalid transport in mcp_servers.marker_project`. The cause is not proven. The probable cause is the test method: the process does not know the trust that the thread got. A project that the user's file trusts did not have this error in the marker test.
+- (Tested later by #194: two real turns in threads whose trust came from the thread `config` completed, one of them in a project with `.codex/config.toml`. The probable cause above is thus the invalid marker entry.) A real turn in a thread whose project trust comes from the thread `config`. The one attempt failed before a model request: 10 `error` notifications with `additionalDetails: "failed to load workspace requirements"`, then `turn/completed` with `status: "failed"`. In the same thread, `mcpServerStatus/list` failed with `failed to reload config: invalid transport in mcp_servers.marker_project`. The cause is not proven. The probable cause is the test method: the process does not know the trust that the thread got. A project that the user's file trusts did not have this error in the marker test. (#368 found the cause in the source of 0.177.4: the status list and the routing of a model request load the configuration again with the trust of the files only, and the entry `{"enabled": false}` of the project server then named no transport. See "Project layers (#368)".)
 - `codex_apps` on `codex exec` (no startup event on that stream).
 - MCP servers of plugins, the system and managed configuration layers.
 - `bearer_token_env_var`, `http_headers`, `env_http_headers`, `http_headers_helper`, and OAuth for an HTTP server.
@@ -3033,6 +3035,67 @@ The control (no trust in `config`) was not run again, because it writes to the u
 - Not tested: a working directory that is a subdirectory of the git root. The lookup code says that the working directory entry is found first.
 - Not tested: CLI versions other than 0.158.0. The source on `main` of 2026-12-08 has the same code.
 - M3 must decide the trust for the other presets. Edit in worktree (`workspace-write`) also causes the write. Ask (`read-only`) does not. The driver now sends the trust for each preset; M1 maps only Full auto.
+
+### Project layers (#368)
+
+The live check `sec2` of `live_m4` (PR #367, codex-cli 0.177.4) found that a server of `.codex/config.toml` in the working directory of a Codex member started at the thread start, on each preset. The check after the start found it, and the member went to the error state. No turn ran.
+
+**The cause, from the source of codex-cli 0.177.4** (tag `rust-v0.177.4`):
+
+- `codex-rs/config/src/loader/mod.rs` (`load_config_layers_state`, `discover_project_layers`): Codex loads a project layer for each folder from the project root (the nearest folder above the working directory with a `.git`, by default) down to the working directory that has a `.codex` folder. A folder above the project root has no layer. A layer whose folder is not trusted is "loaded but disabled": it has a `disabledReason`, and the effective configuration does not include it.
+- The trust of a layer (`ProjectTrustContext::decision_for_dir`) is the first trust level of: the folder of the layer, the project root, the root of the repository (the main checkout of a linked worktree). The `projects` table comes from the merged layers that are not project layers. The thread `config` is in it: `app-server/src/config_manager.rs` (`load_with_validation`) adds the thread `config` to the session overrides, and the loader merges them before it computes the trust.
+- `config/read` (`app-server/src/config_manager_service.rs`, `read`) loads the layers with the overrides of the process only, not with the thread `config`. So it saw the layer of the working directory as off, and its servers were not in `config.mcp_servers`. The thread `config` trusts the working directory (#194), so the same layer loaded in the thread.
+
+**The fix.** `config/read {cwd, includeLayers: true}`. The result then has `layers`: each layer, also a layer that is off, with `name` (`type`, and `dotCodexFolder` for a project layer), `config` and `disabledReason` (`app-server-protocol/src/protocol/v2/config.rs`, `ConfigReadParams`, `ConfigLayer`, `ConfigLayerSource`). The driver reads only the layer type, the server names, and whether each server entry has `command` or `url` (the pruned parse keeps no value of them). It turns off each name of `config.mcp_servers` and of each layer, also of a layer that is off at the read. The thread `config` trusts only the working directory (#194).
+
+Each entry that turns off a server is a complete server definition with `"enabled": false`:
+
+- `{"url": "http://disabled.invalid/", "enabled": false}` when the entries of the name have `url` and no `command`, else `{"command": "/dev/null", "enabled": false}`. The entries are those of the layers that are not project layers (the user's own definition); only for a name that no such layer has, those of the project layers; last, `config.mcp_servers`. A project layer that gives a server of the user another transport thus cannot make the entry of the driver conflict with the user entry: the open with both layers fails in Codex itself, and no server starts.
+- Codex checks the transport of a merged entry (`config/src/mcp_types.rs`, `TryFrom<RawMcpServerConfig>`): `command` gives stdio and must have no `url`; else `url` gives HTTP; else "invalid transport". An entry with only `"enabled": false` is valid only when a loaded layer defines the name.
+- The thread `config` merges into the entry of each layer key by key (`merge_toml_values`), and the session layer wins. The driver entry names the transport of the layer, so the merge has one transport, and the value of the driver replaces the command or the URL of the layer. The other keys of the layer (`args`, `env`, `cwd`, `http_headers`, `http_headers_helper`) stay, and they are valid for that transport because the layer entry was valid.
+- Codex starts no server that is off: `McpConnectionManager` starts only the servers with `enabled` (`codex-mcp/src/connection_manager.rs`), and the auth state of a server that is off is `Unsupported` (`codex-mcp/src/mcp/auth.rs`), so no OAuth runs and no header helper runs. The status of the server is `disabled` (`connection_manager/status.rs`).
+- `/dev/null` is not a program, and `.invalid` never resolves (RFC 6761). They matter only if a later Codex starts a server that is off.
+- An entry with both transports in two layers is not valid in Codex itself when the two layers merge. The driver then sends `command`.
+
+**Why the entry must be complete** (the live run of 15 December 2026, group `sec2` of `live_m4`, codex-cli 0.177.4). With `{"enabled": false}` only, the project server did not start, and only `room` went from `starting` to `ready`. Then `mcpServerStatus/list {threadId}` failed: `failed to reload config: invalid transport in mcp_servers.<name>`. Codex loads the configuration again in these places, each with `load_latest_config_with_session_layers` or `load_retained_session_config` of `app-server/src/config_manager.rs`:
+
+- `mcpServerStatus/list` with a thread and no `serverName` (`request_processors/mcp_processor.rs`).
+- `mcpServer/refresh`, a login change and a plugin change (`mcp_refresh.rs`), and a configuration write (`config_processor.rs`).
+- The routing of a model request of a thread with a ChatGPT login (`account_processor/workspace_routing.rs`, `read_account`). This explains the failed turn of the #9 spike ("failed to load workspace requirements").
+
+Each of these loads keeps the thread `config` (the session layer), but it computes the trust of each project folder from the configuration files and the arguments of the process only (`load_config_layers_for_cwd`). The project layer of the working directory is thus off there although it loads in the thread. A complete entry is valid in both. `turn/start` loads the configuration only for a `permissions` parameter, which the driver does not send, and that load passes the thread `config` as an override, with its trust. `thread/resume` of a thread that is not loaded loads with the thread `config` too (`load_for_resume`). These two do not depend on the fix.
+
+**The check after the start.** In the list of all servers, Codex gives `runtimeStatus: null` for a server whose entry in the new load differs from the entry of the thread ("null when unavailable or the configuration changed"; `codex-mcp/src/runtime.rs`, `connection_statuses`). A project server that the thread turned off has such an entry: in the thread the layer adds its keys (for example `args`), in the new load the layer is off. For each entry with `null` of a server that it turned off, the driver sends `mcpServerStatus/list {threadId, serverName, detail}`. That request reads the MCP configuration of the thread and loads nothing (`McpRuntime::server_status_snapshot`), and the status must be `disabled`. Each other `null` fails the check. Each list request that fails is an error, and the member goes to the error state.
+
+The list of all servers has no row for a server that the thread loads and the new load does not have: its rows are the servers of the new load and the statuses of the thread whose entry is the same in both (`runtime.rs`, `connection_statuses`). A server of a project layer that only the thread loads, and that the driver did not turn off (a server that a file gets between the read and the open), is thus not in the list. For such a server, the start notifications (`mcpServer/startupStatus/updated`) are the only barrier: a server that starts sends `starting`, and the check fails on it.
+
+The removed parts: the `projects` entry of each other project folder (#368 first fix), the second read after "invalid transport", and the `InvalidConfig` text for a layer that did not load. With complete entries, a server that a file loses between the read and the open, and a layer of the read that does not load in the thread, no longer fail the open.
+
+This covers a member with a worktree (the worktree is the project root, because it has a `.git` file), a member with no worktree in the root of the repository, a working directory below the root of a repository (the layers of the folders between), and `thread/resume` (Codex loads the layers again on each open: `load_for_resume` uses the same loader). It also holds when the project layer does not load at all (for example when issue #370 turns it off): each entry is valid alone.
+
+**What remains.**
+
+- A server that a configuration file gets between `config/read` and the open of the thread is not on the list: it starts. The same is true for a new `.codex` folder in a project folder. The check after the start finds the server by its start notification when it starts at the open (the list of all servers has no row for it, above), and the member goes to the error state. No request of the protocol reads the configuration and opens the thread in one step.
+- After the open, Codex loads the MCP configuration of a loaded thread again on its own triggers (above). The entries of the driver stay in the thread `config`, so each name of the read stays off. A server that a file gets while the thread is loaded can start at such a refresh, and no check runs then. The driver sends none of these triggers. Not tested.
+- A managed configuration layer above the session layer (`legacyManagedConfigTomlFromMdm`) can set `enabled = true` again. The check after the start finds such a server when it starts at the open.
+- Tested live on 15 December 2026 with codex-cli 0.177.4 (group `sec2`, `docs/drivers.md`, "The M4 live test (#332)", "The security checks `sec1` and `sec2`" (PR #367)): the `includeLayers` read, the complete entry of a project server, that only the bus started, the list of all servers with the project server `disabled`, and two real turns (the load of the routing). Not tested live: the request with `serverName` (the run did not need it), a refresh, and the transport rule for two layers with two transports.
+- `OFF_COMMAND` (`/dev/null`) and `OFF_URL` (a `.invalid` name): check them again at each Codex update, with the rule that Codex starts no server that is off.
+
+**Other settings of a project layer** (from the same source; not tested live). This is not a full list. Issue #370 reviews the settings of a project layer that can change what an agent can do with no request.
+
+| Setting in `.codex/config.toml` of a project | State |
+| --- | --- |
+| `mcp_servers` | Off by name, with a complete entry (#368). The check after the start is the second barrier. |
+| `features.apps` | The thread `config` sets `false`. The session overrides come above the project layers. |
+| `model_provider`, `model_providers`, `openai_base_url`, `chatgpt_base_url`, `notify`, `profile`, `profiles`, `otel` | Codex removes them from each project layer (`PROJECT_LOCAL_CONFIG_DENYLIST`). |
+| `approval_policy`, `sandbox_mode`, `sandbox_workspace_write` | The driver sends `approvalPolicy` and `sandbox` on each open and `approvalPolicy` and `sandboxPolicy` on each `turn/start`. `approval_policy = "untrusted"` in any layer fails the open ("no longer supported"). |
+| Hooks | A hook of a project layer runs only when the user layer holds a trust hash for that hook (`codex-rs/hooks/src/engine/discovery.rs`, `config_rules.rs`). A project layer cannot set the hash. |
+| `approvals_reviewer` | The driver sends `approvalsReviewer: "user"` on each `thread/start`, `thread/resume` and `turn/start` (`ThreadStartParams`, `ThreadResumeParams`, `TurnStartParams`). The parameter comes before the configuration layers. The `thread/start` and `thread/resume` results report the reviewer of the thread (`approvalsReviewer`). Another value fails the start with `InvalidConfig`. A managed requirement that does not allow `user` fails the open. Not tested live. |
+| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. A rule applies to the commands of the agent. A command that an allow rule matches gets no approval request, and Codex runs it outside the sandbox (`core/src/exec_policy.rs`). Under review in #370. |
+| `shell_environment_policy` | It sets the environment of each command of the agent. This includes a command that the user accepts, which runs with no sandbox (PRD 12, "Allow once is wide on Codex"). Under review in #370. |
+| `plugins` | A project layer can turn an installed plugin on or off. The MCP servers of a plugin are in no `mcp_servers` table, so the driver cannot turn them off by name. The check after the start is the only barrier. Not tested. |
+| Not checked | `permissions` and `default_permissions` (permission profiles) against the `sandbox` of the open, `allow_login_shell`, `features.*` other than `apps`. The driver sends `sandboxPolicy` on each `turn/start`. |
+| Skills with MCP dependencies | Codex installs them only for a first-party client name. The client name of the app is `aichatrooms`. |
 
 ### Loaded threads (#205)
 
