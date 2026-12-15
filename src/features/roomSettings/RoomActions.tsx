@@ -1,7 +1,7 @@
 // The room actions: Export and Delete room (PRD 11.8; docs/design-m4.md,
 // sections 8.2, 8.3 and 14.3).
 
-import { type JSX, type RefObject, useEffect, useId, useRef, useState } from "react";
+import { type JSX, type RefObject, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ExportFormat } from "../../bindings/ExportFormat";
 import type { ExportReceipt } from "../../bindings/ExportReceipt";
 import type { MemberView } from "../../bindings/MemberView";
@@ -9,6 +9,7 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { EXPORT_WARNING } from "../../core/exportWarning";
+import { visibleText } from "../approvals/inputView";
 import { Modal } from "./Modal";
 import "./roomSettings.css";
 
@@ -43,14 +44,29 @@ export const FORMAT_LABELS: Record<ExportFormat, string> = {
 const FORMATS: readonly ExportFormat[] = ["markdown", "json"];
 
 /**
- * What the delete does not reach (design-m4 8.3, "What the delete
- * guarantees"). The confirmation must not promise more than that list.
+ * What the delete does not remove: the list of the README ("Export a room")
+ * and of design-m4 8.3, "What the delete guarantees". The confirmation must
+ * not promise more, so it gives each item of that list.
  */
-export const DELETE_LIMITS_TEXT =
-  "The delete does not reach backups of the data folder, exported files, the log files, or the session files of the CLIs.";
+export const DELETE_LIMITS: readonly string[] = [
+  "the worktrees of the agents and their branches (they stay on disk),",
+  "the files that you exported,",
+  "backups of the data folder (for example Time Machine), and copies that the file system keeps after an overwrite,",
+  "the log files (at the debug level they hold message bodies and tool inputs),",
+  "the session files of the CLIs, which the app never writes.",
+];
 
 /** The status while the delete runs. It can take about 15 seconds. */
 export const DELETING_TEXT = "Deleting the room. This can take some seconds.";
+
+/**
+ * A path as the dialogs show it: the home folder as `~`, and each hidden or
+ * direction character as `[U+XXXX]` (`visibleText` of the tray), so that a
+ * path cannot hide its real end.
+ */
+export function pathText(path: string): string {
+  return visibleText(shortenHome(path));
+}
 
 /** The worktree paths of the members, each one time, in the order of the members. */
 export function worktreePaths(members: readonly MemberView[]): string[] {
@@ -78,13 +94,7 @@ export function RoomActions(props: RoomActionsProps): JSX.Element {
   const closed = room.state === "closed";
   const exportButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
-
-  // A room that is not closed any more (Reopen) has no delete question.
-  useEffect(() => {
-    if (!closed) {
-      setDialog((current) => (current === "delete" ? null : current));
-    }
-  }, [closed]);
+  const closeDialog = useCallback(() => setDialog(null), []);
 
   return (
     <div className="room-actions">
@@ -116,7 +126,7 @@ export function RoomActions(props: RoomActionsProps): JSX.Element {
         <p className="room-actions-status" role="status">
           The room was exported to{" "}
           <bdi className="room-settings-untrusted" dir="ltr">
-            {shortenHome(receipt.path)}
+            {pathText(receipt.path)}
           </bdi>
           .
         </p>
@@ -129,16 +139,16 @@ export function RoomActions(props: RoomActionsProps): JSX.Element {
             setDialog(null);
             setReceipt(result);
           }}
-          onClose={() => setDialog(null)}
+          onClose={closeDialog}
         />
       )}
-      {dialog === "delete" && closed && (
+      {dialog === "delete" && (
         <DeleteDialog
           returnFocus={[deleteButton, exportButton]}
           room={room}
           members={props.members}
           onDelete={props.onDelete}
-          onClose={() => setDialog(null)}
+          onClose={closeDialog}
         />
       )}
     </div>
@@ -221,7 +231,14 @@ function ExportDialog(props: {
         >
           {busy ? "Exporting…" : "Export…"}
         </button>
-        <button type="button" disabled={busy} onClick={props.onClose}>
+        {/* Not `disabled` while busy: a disabled control loses the focus. */}
+        <button
+          type="button"
+          aria-disabled={busy}
+          onClick={() => {
+            if (!busy) props.onClose();
+          }}
+        >
           Cancel
         </button>
       </div>
@@ -246,6 +263,19 @@ function DeleteDialog(props: {
   const cancelButton = useRef<HTMLButtonElement>(null);
   const paths = worktreePaths(props.members);
   const busy = phase === "deleting";
+  const closed = props.room.state === "closed";
+  const { onClose } = props;
+
+  // A Reopen closes a question that has no call and no error. A delete that
+  // runs, or its result, stays: the user must see it.
+  useEffect(() => {
+    if (!closed && phase === "ask" && error === null) onClose();
+  }, [closed, phase, error, onClose]);
+
+  // The delete button goes at the end: the focus goes to Close.
+  useEffect(() => {
+    if (phase === "deleted") cancelButton.current?.focus();
+  }, [phase]);
 
   async function run(): Promise<void> {
     // The delete can take about 15 s. A second click does nothing: a second
@@ -288,14 +318,21 @@ function DeleteDialog(props: {
             {paths.map((path) => (
               <li key={path}>
                 <bdi className="room-settings-untrusted room-actions-path" dir="ltr">
-                  {shortenHome(path)}
+                  {pathText(path)}
                 </bdi>
               </li>
             ))}
           </ul>
         </>
       )}
-      <p className="hint">{DELETE_LIMITS_TEXT}</p>
+      <div className="hint">
+        <p>The delete does not remove:</p>
+        <ul className="room-actions-limits" aria-label="What the delete does not remove">
+          {DELETE_LIMITS.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+      </div>
       {busy && (
         <p className="muted" role="status">
           {DELETING_TEXT}
@@ -312,7 +349,7 @@ function DeleteDialog(props: {
         </p>
       )}
       <div className="room-actions-dialog-buttons">
-        {phase !== "deleted" && (
+        {phase !== "deleted" && closed && (
           <button
             type="button"
             className="room-actions-danger"
@@ -322,7 +359,15 @@ function DeleteDialog(props: {
             {busy ? "Deleting…" : "Delete room"}
           </button>
         )}
-        <button ref={cancelButton} type="button" disabled={busy} onClick={props.onClose}>
+        {/* Not `disabled` while busy: a disabled control loses the focus. */}
+        <button
+          ref={cancelButton}
+          type="button"
+          aria-disabled={busy}
+          onClick={() => {
+            if (!busy) onClose();
+          }}
+        >
           {phase === "deleted" ? "Close" : "Cancel"}
         </button>
       </div>

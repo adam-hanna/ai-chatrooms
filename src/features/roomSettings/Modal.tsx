@@ -1,17 +1,30 @@
 // A modal dialog of the room actions (docs/design-m4.md, sections 6.5, 8.2
 // and 8.3). The UI must not use `window.confirm`: a question to the user is
-// a component. The page has no `<dialog>` element with `showModal` in the
-// test DOM, so this component makes the modal itself: a layer over the page
-// takes the clicks, and Tab and Shift+Tab stay in the dialog.
+// a component. The test DOM has no `showModal`, so this component makes the
+// modal itself:
+//
+// - It renders in a portal on `document.body`, and sets `inert` on each
+//   other child of the body (the app) while it is open. So no click, no Tab
+//   and no screen reader reaches the page behind it (design-m4 8.3: the
+//   delete is safe from a Reopen and a Close only because the dialog is
+//   modal).
+// - A press on the dark layer does not move the focus.
+// - When the focus leaves the dialog in another way (for example a control
+//   that became disabled), it goes back into the dialog.
+// - Tab and Shift+Tab go round in the dialog.
 
 import {
+  type FocusEvent,
   type JSX,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
   useEffect,
+  useLayoutEffect,
   useRef,
+  useState,
 } from "react";
+import { createPortal } from "react-dom";
 
 export type ModalProps = {
   /** The ID of the title element. */
@@ -38,6 +51,25 @@ const FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
 
 /**
+ * Sets `inert` on each child of the body but `host`, and returns the
+ * function that gives each one its earlier value back.
+ */
+function makeOthersInert(host: HTMLElement): () => void {
+  const changed: HTMLElement[] = [];
+  for (const child of document.body.children) {
+    if (child !== host && child instanceof HTMLElement && !child.hasAttribute("inert")) {
+      child.setAttribute("inert", "");
+      changed.push(child);
+    }
+  }
+  return () => {
+    for (const child of changed) {
+      child.removeAttribute("inert");
+    }
+  };
+}
+
+/**
  * A modal dialog: the focus goes to `initialFocus` when it opens, stays in
  * the dialog, and goes back to `returnFocus` when the dialog closes.
  */
@@ -47,6 +79,20 @@ export function Modal(props: ModalProps): JSX.Element {
   const focusTarget = props.initialFocus;
   const returnFocus = useRef(props.returnFocus);
   returnFocus.current = props.returnFocus;
+  // The host of the portal: one element on the body for each open dialog.
+  const [host] = useState(() => document.createElement("div"));
+
+  // The layout effect runs before the focus effect below, so the page is
+  // inert before the dialog takes the focus.
+  useLayoutEffect(() => {
+    host.className = "room-actions-host";
+    document.body.appendChild(host);
+    const restore = makeOthersInert(host);
+    return () => {
+      restore();
+      host.remove();
+    };
+  }, [host]);
 
   useEffect(() => {
     const active = document.activeElement;
@@ -54,12 +100,33 @@ export function Modal(props: ModalProps): JSX.Element {
     focusTarget.current?.focus();
     return () => {
       // Back to the control that opened the dialog, when it still exists.
+      // The cleanup of the layout effect made the page usable again.
       const back = [...returnFocus.current.map((ref) => ref.current), opener.current].find(
         (element) => element?.isConnected === true,
       );
       back?.focus();
     };
   }, [focusTarget]);
+
+  /** Puts the focus back into the dialog when it is not there. */
+  function keepFocus(): void {
+    const dialog = box.current;
+    if (dialog === null || !dialog.isConnected || dialog.contains(document.activeElement)) {
+      return;
+    }
+    const target = focusTarget.current ?? dialog.querySelector<HTMLElement>(FOCUSABLE);
+    (target ?? dialog).focus();
+  }
+
+  function onFocusOut(event: FocusEvent<HTMLDivElement>): void {
+    const next = event.relatedTarget;
+    if (next instanceof Node && box.current?.contains(next) === true) {
+      return;
+    }
+    // The focus went to the body or out of the dialog. Wait for the end of
+    // the event: a close of the dialog also moves the focus.
+    setTimeout(keepFocus, 0);
+  }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
     if (event.key === "Escape") {
@@ -87,8 +154,15 @@ export function Modal(props: ModalProps): JSX.Element {
     }
   }
 
-  return (
-    <div className="room-actions-layer">
+  return createPortal(
+    // biome-ignore lint/a11y/noStaticElementInteractions: the layer only keeps the focus in the dialog; it is no control.
+    <div
+      className="room-actions-layer"
+      // A press on the layer does not move the focus out of the dialog.
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) event.preventDefault();
+      }}
+    >
       <div
         ref={box}
         className="room-actions-dialog"
@@ -96,10 +170,14 @@ export function Modal(props: ModalProps): JSX.Element {
         aria-modal="true"
         aria-labelledby={props.titleId}
         aria-describedby={props.describedBy}
+        // The dialog itself can take the focus as the last choice.
+        tabIndex={-1}
         onKeyDown={onKeyDown}
+        onBlur={onFocusOut}
       >
         {props.children}
       </div>
-    </div>
+    </div>,
+    host,
   );
 }

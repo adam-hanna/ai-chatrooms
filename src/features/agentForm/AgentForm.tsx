@@ -113,30 +113,63 @@ export const FALLBACK_MODELS_NOTE =
   "The model list of the CLI could not be read. These models come from the app.";
 
 /** The note when the model of a role default is not in the model list (section 9). */
-export const ROLE_MODEL_GONE_NOTE = "The default model is no longer offered.";
+export const ROLE_MODEL_GONE_NOTE = "The default model of this role is no longer offered.";
+
+/** The note when the model list could not be read at the fill. */
+export const ROLE_MODEL_UNREAD_NOTE =
+  "The model list could not be read, so the form uses the default model of the CLI.";
 
 /** The note when the provider of a role default cannot run an agent now. */
 export const ROLE_PROVIDER_UNUSABLE_NOTE =
   "The default provider of this role is not usable now. The form keeps its provider.";
 
+/** A field of the form that a role default can fill. */
+export type FillField = "provider" | "model" | "effort";
+
+/** What the last role default did: the parts that it set, and a note. */
+export type FillStatus = { set: string[]; note: string | null };
+
+/** The status line of a role default, or `null` when it set nothing and has no note. */
+export function fillText(status: FillStatus | null): string | null {
+  if (status === null) return null;
+  const parts: string[] = [];
+  if (status.set.length > 0) {
+    parts.push(`The default of this role set ${status.set.join(", ")}.`);
+  }
+  if (status.note !== null) parts.push(status.note);
+  return parts.length === 0 ? null : parts.join(" ");
+}
+
 /**
  * The model and the effort of a role default (docs/design-m4.md, section 9),
  * checked against the model list of its provider. `list` is `null` when the
- * list could not be read. `current` is the value of the form with no
- * default. A model that the list lacks goes back to the default of the CLI
- * with `ROLE_MODEL_GONE_NOTE`. An effort stays only when the model has the
- * level. Each `null` of the default keeps the value of the form.
+ * list could not be read. `current` is the value of the form. `fill` has
+ * `null` for each field that the default does not set (also a field that
+ * the user changed in the form). A model that the list lacks, or a model
+ * with no list, goes back to the default of the CLI with a note. An effort
+ * stays only when the model has the level. `set` names the fields that the
+ * default set.
  */
 export function roleFill(
   list: ModelOption[] | null,
   fill: { model: string | null; effort: Effort | null },
   current: { model: string | null; effort: Effort | null },
-): { model: string | null; effort: Effort | null; note: string | null } {
+): {
+  model: string | null;
+  effort: Effort | null;
+  note: string | null;
+  set: Exclude<FillField, "provider">[];
+} {
   let model = current.model;
   let note: string | null = null;
+  const set: Exclude<FillField, "provider">[] = [];
   if (fill.model !== null) {
-    if (list?.some((option) => option.id === fill.model) === true) {
+    if (list === null) {
+      model = null;
+      note = ROLE_MODEL_UNREAD_NOTE;
+    } else if (list.some((option) => option.id === fill.model)) {
       model = fill.model;
+      set.push("model");
     } else {
       model = null;
       note = ROLE_MODEL_GONE_NOTE;
@@ -144,15 +177,19 @@ export function roleFill(
   }
   const effort = fill.effort ?? current.effort;
   const levels = effortLevelsOf(list, model);
-  return {
-    model,
-    effort: effort !== null && levels !== null && !levels.includes(effort) ? null : effort,
-    note,
-  };
+  const kept = effort !== null && levels !== null && !levels.includes(effort) ? null : effort;
+  if (fill.effort !== null && kept === fill.effort) set.push("effort");
+  return { model, effort: kept, note, set };
 }
 
 /** A role default that waits for the model list of its provider. */
-type PendingFill = { provider: string; model: string | null; effort: Effort | null };
+type PendingFill = {
+  provider: string;
+  model: string | null;
+  effort: Effort | null;
+  /** The parts that the fill set before the list came. */
+  set: string[];
+};
 
 /** Returns the error of a catch-up choice, or `null`. */
 export function catchUpError(catchUp: CatchUp, moderatorPresent: boolean): string | null {
@@ -203,9 +240,12 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const [touched, setTouched] = useState<Partial<Record<AgentField, boolean>>>({});
   const [confirmModerator, setConfirmModerator] = useState(false);
   const [models, setModels] = useState<Models>({ state: "none" });
-  // The note of the last role default, or `null`.
-  const [fillNote, setFillNote] = useState<string | null>(null);
+  // What the last role default set, or `null`.
+  const [fillStatus, setFillStatus] = useState<FillStatus | null>(null);
   const pendingFill = useRef<PendingFill | null>(null);
+  // The fields that the user changed in this form. A role default never
+  // sets them (docs/design-m4.md, section 9).
+  const userSet = useRef(new Set<FillField>());
   const confirmButton = useRef<HTMLButtonElement>(null);
   const moderatorToggle = useRef<HTMLInputElement>(null);
 
@@ -244,9 +284,31 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
     );
   }
 
+  /** The part of a role default that the user did not change in the form. */
+  function openFill(model: string | null, effort: Effort | null) {
+    return {
+      model: userSet.current.has("model") ? null : model,
+      effort: userSet.current.has("effort") ? null : effort,
+    };
+  }
+
+  /** The names of the fields that a fill set, for the status line. */
+  function setNames(
+    set: readonly Exclude<FillField, "provider">[],
+    list: ModelOption[] | null,
+    result: { model: string | null; effort: Effort | null },
+  ): string[] {
+    return set.map((field) =>
+      field === "model"
+        ? `the model ${list?.find((option) => option.id === result.model)?.displayName ?? result.model ?? ""}`
+        : `the effort ${result.effort === null ? "" : EFFORT_LABELS[result.effort]}`,
+    );
+  }
+
   /**
    * Applies the role default that waits for the model list of `provider`.
-   * Returns `true` when one waited.
+   * Returns `true` when one waited. A field that the user changed while the
+   * list loaded stays as the user set it.
    */
   function applyPending(provider: string, list: ModelOption[] | null): boolean {
     const pending = pendingFill.current;
@@ -254,8 +316,11 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
     pendingFill.current = null;
     const now = latest.current.value;
     if (now.provider !== provider) return true;
-    const result = roleFill(list, pending, now);
-    setFillNote(result.note);
+    const result = roleFill(list, openFill(pending.model, pending.effort), now);
+    setFillStatus({
+      set: [...pending.set, ...setNames(result.set, list, result)],
+      note: result.note,
+    });
     if (result.model !== now.model || result.effort !== now.effort) {
       latest.current.onChange({ ...now, model: result.model, effort: result.effort });
     }
@@ -264,42 +329,55 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
 
   /**
    * The fields of a role default at the choice of a role preset (section 9).
-   * The model waits for the model list of the provider.
+   * The default sets only the fields that the user did not change in this
+   * form. The model waits for the model list of the provider.
    */
   function startFill(role: RoleDefault): Partial<NewAgent> {
     pendingFill.current = null;
     let provider = value.provider;
     const patch: Partial<NewAgent> = {};
+    const set: string[] = [];
     if (role.provider !== null && role.provider !== value.provider) {
+      // A provider or a model that the user chose stays. The model and the
+      // effort of the default belong to its provider, so they do not apply.
+      if (userSet.current.has("provider") || userSet.current.has("model")) {
+        setFillStatus(null);
+        return patch;
+      }
       const status = providers.find((item) => item.id === role.provider);
       if (status === undefined || !status.usable) {
-        setFillNote(ROLE_PROVIDER_UNUSABLE_NOTE);
+        setFillStatus({ set: [], note: ROLE_PROVIDER_UNUSABLE_NOTE });
         return patch;
       }
       provider = role.provider;
       patch.provider = provider;
       patch.model = null;
-      patch.effort = null;
+      patch.effort = userSet.current.has("effort") ? value.effort : null;
+      set.push(`the provider ${status.displayName}`);
       resetAdoptSession();
     }
-    if (role.model === null && role.effort === null) return patch;
+    const fill = openFill(role.model, role.effort);
+    if (fill.model === null && fill.effort === null) {
+      setFillStatus(set.length > 0 ? { set, note: null } : null);
+      return patch;
+    }
     const current = {
       model: patch.model !== undefined ? patch.model : value.model,
       effort: patch.effort !== undefined ? patch.effort : value.effort,
     };
-    const fill = { model: role.model, effort: role.effort };
-    if (provider === value.provider && models.state === "loaded" && models.provider === provider) {
-      const result = roleFill(models.models, fill, current);
-      setFillNote(result.note);
-      return { ...patch, model: result.model, effort: result.effort };
-    }
-    if (provider === value.provider && models.state === "failed" && models.provider === provider) {
-      const result = roleFill(null, fill, current);
-      setFillNote(result.note);
+    const ready =
+      provider === value.provider &&
+      (models.state === "loaded" || models.state === "failed") &&
+      models.provider === provider;
+    if (ready) {
+      const list = models.state === "loaded" ? models.models : null;
+      const result = roleFill(list, fill, current);
+      setFillStatus({ set: [...set, ...setNames(result.set, list, result)], note: result.note });
       return { ...patch, model: result.model, effort: result.effort };
     }
     // The list of the provider comes later (a new provider, or a read that runs).
-    pendingFill.current = { provider, ...fill };
+    pendingFill.current = { provider, ...fill, set };
+    setFillStatus(set.length > 0 ? { set, note: null } : null);
     return patch;
   }
 
@@ -347,6 +425,13 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
 
   const list = models.state === "loaded" ? models.models : null;
   const fromFallback = models.state === "loaded" && models.fromFallback;
+  const fillLine = fillText(fillStatus);
+  /** An effort that the user chose: a role default does not change it. */
+  const chooseEffort = (effort: Effort | null) => {
+    userSet.current.add("effort");
+    setFillStatus(null);
+    change({ effort });
+  };
   // The texts of the catalog: of the chosen provider, or of each provider
   // before the choice (docs/design-m4.md, section 5.5).
   const textSources = selected !== undefined ? [selected] : providers;
@@ -399,8 +484,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
         )}
         onChange={(event) => {
           touch("provider");
+          userSet.current.add("provider");
           pendingFill.current = null;
-          setFillNote(null);
+          setFillStatus(null);
           change({ provider: event.target.value, model: null, effort: null });
           resetAdoptSession();
         }}
@@ -521,7 +607,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
                     ? defaults.roles[preset]
                     : undefined;
               if (!editing && preset !== undefined && preset !== rolePreset(value.role)?.role) {
-                setFillNote(null);
+                setFillStatus(null);
                 pendingFill.current = null;
                 if (roleDefault !== undefined) Object.assign(patch, startFill(roleDefault));
               }
@@ -559,11 +645,11 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             aria-describedby={describedBy(
               models.state === "failed" && `${id}-model-error`,
               fromFallback && `${id}-model-fallback`,
-              fillNote !== null && `${id}-model-fill`,
+              fillLine !== null && `${id}-model-fill`,
             )}
             onChange={(event) => {
-              pendingFill.current = null;
-              setFillNote(null);
+              userSet.current.add("model");
+              setFillStatus(null);
               const model = event.target.value === "" ? null : event.target.value;
               const next = effortLevelsOf(list, model);
               const effort =
@@ -594,9 +680,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               {FALLBACK_MODELS_NOTE}
             </p>
           )}
-          {fillNote !== null && (
+          {fillLine !== null && (
             <p className="hint" id={`${id}-model-fill`} role="status">
-              {fillNote}
+              {fillLine}
             </p>
           )}
           {nextTurn}
@@ -609,7 +695,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               name={`${id}-effort`}
               label="Default"
               checked={value.effort === null}
-              onSelect={() => change({ effort: null })}
+              onSelect={() => chooseEffort(null)}
             />
             {effortChoices.map((effort) => (
               <SegmentOption
@@ -617,7 +703,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
                 name={`${id}-effort`}
                 label={EFFORT_LABELS[effort]}
                 checked={value.effort === effort}
-                onSelect={() => change({ effort })}
+                onSelect={() => chooseEffort(effort)}
               />
             ))}
             {effortUnknown && value.effort !== null && (

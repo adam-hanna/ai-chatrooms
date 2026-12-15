@@ -60,6 +60,12 @@ describe("a member in the form", () => {
     expect(settingsOf(value, impl)).toMatchObject({ role: " r ", prompt: "  p \n", model: null });
   });
 
+  test("a role or a prompt of white space only goes as an empty text", () => {
+    const impl = member("impl");
+    const value = { ...agentOfMember(impl, " \n\t "), role: "   " };
+    expect(settingsOf(value, impl)).toMatchObject({ role: "", prompt: "" });
+  });
+
   test("a form with no policy or threshold keeps the values of the member", () => {
     const impl = member("impl", { contextPolicy: "restart", compactThreshold: 90 });
     const value = { ...agentOfMember(impl, "p"), contextPolicy: null, compactThreshold: null };

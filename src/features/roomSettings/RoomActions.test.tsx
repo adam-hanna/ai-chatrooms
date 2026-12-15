@@ -11,7 +11,7 @@ import { EXPORT_WARNING } from "../../core/exportWarning";
 import { deferred, HUMAN, member, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import {
-  DELETE_LIMITS_TEXT,
+  DELETE_LIMITS,
   DELETING_TEXT,
   RoomActions,
   type RoomActionsProps,
@@ -165,7 +165,12 @@ describe("Delete room", () => {
     for (const item of within(list).getAllByRole("listitem")) {
       expect(item.querySelector("bdi")?.getAttribute("dir")).toBe("ltr");
     }
-    expect(within(box).getByText(DELETE_LIMITS_TEXT)).toBeTruthy();
+    const limits = within(box).getByRole("list", { name: "What the delete does not remove" });
+    expect(
+      within(limits)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual([...DELETE_LIMITS]);
     // The focus starts on Cancel: a second Enter cannot delete.
     expect(document.activeElement).toBe(within(box).getByRole("button", { name: "Cancel" }));
   });
@@ -186,10 +191,11 @@ describe("Delete room", () => {
     await settle();
     expect(confirm.textContent).toBe("Deleting…");
     expect(confirm.getAttribute("aria-disabled")).toBe("true");
-    expect(within(dialog()).getByRole("button", { name: "Cancel" })).toHaveProperty(
-      "disabled",
-      true,
-    );
+    // Cancel stays focusable while busy, and does nothing.
+    const cancel = within(dialog()).getByRole("button", { name: "Cancel" });
+    expect(cancel.getAttribute("aria-disabled")).toBe("true");
+    expect(cancel).toHaveProperty("disabled", false);
+    fireEvent.click(cancel);
     expect(within(dialog()).getByText(DELETING_TEXT)).toBeTruthy();
     fireEvent.click(confirm);
     fireEvent.keyDown(dialog(), { key: "Escape" });
@@ -216,6 +222,23 @@ describe("Delete room", () => {
     expect(onDelete).toHaveBeenCalledTimes(2);
   });
 
+  test("a reopen during the delete keeps the dialog, and shows the error of the core", async () => {
+    const call = deferred<void>();
+    const { setState } = renderActions("closed", { onDelete: () => call.promise });
+    fireEvent.click(screen.getByRole("button", { name: "Delete room" }));
+    await settle(() =>
+      fireEvent.click(within(dialog()).getByRole("button", { name: "Delete room" })),
+    );
+    setState("running");
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    await settle(() => call.reject(new CoreError("invalid", "The room is not closed.")));
+    expect(within(dialog()).getByRole("alert").textContent).toContain("The room is not closed.");
+    // The room is not closed: no second try from this dialog.
+    expect(within(dialog()).queryByRole("button", { name: "Delete room" })).toBeNull();
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   test("a reopen closes the question, and the room has no Delete then", () => {
     const { setState } = renderActions("closed");
     fireEvent.click(screen.getByRole("button", { name: "Delete room" }));
@@ -238,6 +261,58 @@ describe("Delete room", () => {
     act(() => cancel.focus());
     fireEvent.click(cancel);
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Delete room" }));
+  });
+});
+
+describe("the modal", () => {
+  test("the page behind the dialog is inert while it is open", () => {
+    const { container } = render(<p>Page</p>);
+    renderActions("closed");
+    fireEvent.click(screen.getByRole("button", { name: "Delete room" }));
+    const host = dialog().closest(".room-actions-host");
+    expect(host?.parentElement).toBe(document.body);
+    for (const child of document.body.children) {
+      expect(child.hasAttribute("inert")).toBe(child !== host);
+    }
+    expect(container.hasAttribute("inert")).toBe(true);
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }));
+    for (const child of document.body.children) {
+      expect(child.hasAttribute("inert")).toBe(false);
+    }
+  });
+
+  test("a press on the dark layer does not move the focus", () => {
+    renderActions("running");
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    const layer = dialog().parentElement;
+    if (layer === null) throw new Error("no layer");
+    // `fireEvent` returns false when the handler prevented the default.
+    expect(fireEvent.mouseDown(layer)).toBe(false);
+    expect(fireEvent.mouseDown(within(dialog()).getByLabelText("JSON"))).toBe(true);
+  });
+
+  test("focus that falls to the page goes back into the dialog", () => {
+    renderActions("closed");
+    fireEvent.click(screen.getByRole("button", { name: "Delete room" }));
+    const cancel = within(dialog()).getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancel);
+    vi.useFakeTimers();
+    try {
+      act(() => cancel.blur());
+      expect(document.activeElement).toBe(document.body);
+      act(() => vi.runOnlyPendingTimers());
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(document.activeElement).toBe(cancel);
+  });
+
+  test("a path with a direction character shows the character as a code", () => {
+    renderActions("closed", {
+      members: [member("impl", { worktreePath: "/w/a\u202etxt.exe" })],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete room" }));
+    expect(within(dialog()).getByText("/w/a[U+202E]txt.exe").tagName).toBe("BDI");
   });
 });
 

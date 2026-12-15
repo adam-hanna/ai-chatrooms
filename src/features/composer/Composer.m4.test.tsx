@@ -83,7 +83,30 @@ describe("the Urgent toggle", () => {
       replyTo: null,
       urgent: true,
     });
+    // The next draft with a recipient starts with the toggle off: the user
+    // must turn it on again for each urgent message.
+    await type("@impl next step");
+    expect(toggle().disabled).toBe(false);
     expect(toggle().checked).toBe(false);
+    await send();
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(onSend.mock.calls[1]?.[0]).toMatchObject({ body: "@impl next step", urgent: false });
+  });
+
+  test("a new composer (another room: RoomView has a key for each room) starts with the toggle off", async () => {
+    const onSend = vi.fn((_draft: MessageDraft) => Promise.resolve());
+    const element = (room: string) => (
+      <Composer key={room} members={[HUMAN, IMPL]} disabled={false} roomRunning onSend={onSend} />
+    );
+    const view = render(element("room-1"));
+    await type("@impl stop");
+    fireEvent.click(toggle());
+    expect(toggle().checked).toBe(true);
+    view.rerender(element("room-2"));
+    await type("@impl stop");
+    expect(toggle().checked).toBe(false);
+    await send();
+    expect(onSend.mock.calls[0]?.[0]).toMatchObject({ urgent: false });
   });
 
   test("a send with the toggle off carries `urgent: false`", async () => {

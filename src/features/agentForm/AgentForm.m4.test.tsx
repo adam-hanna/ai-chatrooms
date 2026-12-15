@@ -10,6 +10,7 @@ import type { ModelOption } from "../../bindings/ModelOption";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
@@ -20,6 +21,7 @@ import {
   FALLBACK_MODELS_NOTE,
   NO_ADOPT,
   ROLE_MODEL_GONE_NOTE,
+  ROLE_MODEL_UNREAD_NOTE,
   ROLE_PROVIDER_UNUSABLE_NOTE,
   roleFill,
 } from "./AgentForm";
@@ -185,7 +187,9 @@ describe("the role default fill (section 9)", () => {
     chooseRole("tester");
     await settle();
     expect(last(onChange)).toMatchObject({ provider: "a", model: null, effort: "medium" });
-    expect(screen.getByRole("status").textContent).toBe(ROLE_MODEL_GONE_NOTE);
+    expect(screen.getByRole("status").textContent).toBe(
+      `The default of this role set the effort Medium. ${ROLE_MODEL_GONE_NOTE}`,
+    );
     // A choice of the user clears the note.
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "a-1" } });
     expect(screen.queryByText(ROLE_MODEL_GONE_NOTE)).toBeNull();
@@ -244,23 +248,101 @@ describe("the role default fill (section 9)", () => {
     expect(last(edit.onChange)).toMatchObject({ role: "reviewer", provider: "a", model: null });
   });
 
+  test("the status line names what the fill set", async () => {
+    renderForm({
+      defaults: defaultsWith({ reviewer: { provider: "b", model: "b-2", effort: "high" } }),
+    });
+    await settle();
+    chooseRole("reviewer");
+    await settle();
+    expect(screen.getByRole("status").textContent).toBe(
+      "The default of this role set the provider Beta CLI, the model Model b-2, the effort High.",
+    );
+  });
+
+  test("a model list that cannot be read says so, not that the model is gone", async () => {
+    const { onChange } = renderForm({
+      defaults: defaultsWith({ reviewer: { provider: "b", model: "b-2", effort: null } }),
+      listModels: (id) =>
+        id === "b" ? Promise.reject(new CoreError("internal", "no list")) : lists(id),
+    });
+    await settle();
+    chooseRole("reviewer");
+    await settle();
+    expect(last(onChange)).toMatchObject({ provider: "b", model: null });
+    expect(screen.getByRole("status").textContent).toBe(
+      `The default of this role set the provider Beta CLI. ${ROLE_MODEL_UNREAD_NOTE}`,
+    );
+    expect(screen.queryByText(ROLE_MODEL_GONE_NOTE, { exact: false })).toBeNull();
+  });
+
+  test("a provider and a model that the user chose before the role stay", async () => {
+    const { onChange } = renderForm({
+      defaults: defaultsWith({ reviewer: { provider: "b", model: "b-2", effort: "high" } }),
+    });
+    await settle();
+    fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "a" } });
+    await settle();
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "a-2" } });
+    await settle();
+    chooseRole("reviewer");
+    await settle();
+    expect(last(onChange)).toMatchObject({ role: "reviewer", provider: "a", model: "a-2" });
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  test("a field that the user chose after a fill stays when the role is chosen again", async () => {
+    const { onChange } = renderForm({
+      defaults: defaultsWith({ reviewer: { provider: "b", model: "b-2", effort: "high" } }),
+    });
+    await settle();
+    chooseRole("reviewer");
+    await settle();
+    expect(last(onChange)).toMatchObject({ provider: "b", model: "b-2", effort: "high" });
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "b-1" } });
+    await settle();
+    chooseRole("reviewe");
+    chooseRole("reviewer");
+    await settle();
+    // The effort Low: b-1 has no level High, so the model change dropped it.
+    expect(last(onChange)).toMatchObject({ provider: "b", model: "b-1" });
+    expect(last(onChange).effort).not.toBe("high");
+  });
+
+  test("an effort chosen while the model list loads stays", async () => {
+    const list = deferred<ModelOptions>();
+    const { onChange } = renderForm({
+      defaults: defaultsWith({ reviewer: { provider: "b", model: "b-2", effort: "high" } }),
+      listModels: (id) => (id === "b" ? list.promise : lists(id)),
+    });
+    await settle();
+    chooseRole("reviewer");
+    await settle();
+    fireEvent.click(screen.getByLabelText("Low"));
+    await settle(() => list.resolve({ models: MODELS_B, fromFallback: false }));
+    expect(last(onChange)).toMatchObject({ provider: "b", model: "b-2", effort: "low" });
+  });
+
   test("roleFill keeps a listed model and its level, and drops the rest", () => {
     const now = { model: null, effort: null };
     expect(roleFill(MODELS_B, { model: "b-2", effort: "high" }, now)).toEqual({
       model: "b-2",
       effort: "high",
       note: null,
+      set: ["model", "effort"],
     });
     expect(roleFill(MODELS_B, { model: "b-9", effort: "high" }, now)).toEqual({
       model: null,
       effort: null,
       note: ROLE_MODEL_GONE_NOTE,
+      set: [],
     });
-    // No list (a failed read): the model is not kept; each level shows.
+    // No list (a failed read): the model is not kept, with its own note; each level shows.
     expect(roleFill(null, { model: "b-2", effort: "high" }, now)).toEqual({
       model: null,
       effort: "high",
-      note: ROLE_MODEL_GONE_NOTE,
+      note: ROLE_MODEL_UNREAD_NOTE,
+      set: ["effort"],
     });
   });
 });
