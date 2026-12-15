@@ -1215,7 +1215,7 @@ const STUBS_M4_324: &[&str] = &[];
 const STUBS_M4_325: &[&str] = &["commands/providers.rs"];
 
 /// Issue #327 (4.1): the export reads and the data commands.
-const STUBS_M4_327: &[&str] = &["store/read.rs", "commands/data.rs"];
+const STUBS_M4_327: &[&str] = &[];
 
 /// Issue #328 (4.2): the test notification.
 const STUBS_M4_328: &[&str] = &["commands/notify.rs"];
