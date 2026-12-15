@@ -173,6 +173,7 @@ describe("the statuses", () => {
       statuses: [
         provider("a", {
           install: { state: "configured_path_missing", path: "/tmp/gone" },
+          source: "setting",
           usable: false,
         }),
       ],
@@ -182,6 +183,24 @@ describe("the statuses", () => {
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use automatic" })));
     expect(props.onClearCli).toHaveBeenCalledWith("a");
     expect(screen.getByText("The app now finds the CLI by itself.")).toBeTruthy();
+  });
+
+  test("a missing file that the override variable names offers no Use automatic", async () => {
+    // Use automatic removes only the setting; the variable still wins.
+    renderGroup({
+      statuses: [
+        provider("a", {
+          install: { state: "configured_path_missing", path: "/tmp/gone" },
+          source: "override",
+          usable: false,
+        }),
+      ],
+    });
+    await settle();
+    const a = section("Provider a");
+    expect(within(a).getByText(/The configured CLI path is not an executable file/)).toBeTruthy();
+    expect(within(a).getByText(OVERRIDE_NOTE)).toBeTruthy();
+    expect(within(a).queryByRole("button", { name: "Use automatic" })).toBeNull();
   });
 
   test("an untested version shows its warning and stays usable", async () => {

@@ -33,7 +33,8 @@ use ai_chatrooms::cli_env::{
 };
 use ai_chatrooms::commands::{
     choose_cli_path_with, clear_cli_path_with, create_room_with, get_provider_settings_with,
-    get_room_with, list_providers_with, post_message_with, set_provider_settings_with,
+    get_room_with, list_providers_with, post_message_with, set_api_key_fallback_with,
+    set_provider_settings_with,
 };
 use ai_chatrooms::drivers::codex::factory::{CodexOptions, new_factory_with};
 use ai_chatrooms::drivers::fake::{
@@ -461,6 +462,286 @@ async fn a_stored_codex_key_needs_the_opt_in() {
 // The shared Codex process: one process for each route
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Issue #357: the lock of the provider settings and `set_api_key_fallback`
+// ---------------------------------------------------------------------------
+
+/// Writes `text` as the raw value of the provider settings: a BLOB that the
+/// store cannot read as text, so each read of the settings fails, and each
+/// write still works.
+async fn break_the_settings_value(h: &Harness) {
+    use sqlx::ConnectOptions;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(h.data.join(DATABASE_FILE))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)")
+        .bind(ai_chatrooms::store::PROVIDER_SETTINGS_KEY)
+        .bind(vec![0xff_u8, 0xfe, 0x00])
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+/// The raw value of the provider settings is still the BLOB of
+/// [`break_the_settings_value`]: nothing wrote it.
+async fn settings_value_is_the_blob(h: &Harness) -> bool {
+    use sqlx::ConnectOptions;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(h.data.join(DATABASE_FILE))
+        .connect()
+        .await
+        .unwrap();
+    let kind: String = sqlx::query_scalar("SELECT typeof(value) FROM app_meta WHERE key = ?")
+        .bind(ai_chatrooms::store::PROVIDER_SETTINGS_KEY)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    kind == "blob"
+}
+
+/// A save of the full map and a change of one provider at the same time
+/// lose no value. The stored settings are {A: on}. The full map turns A off;
+/// at the same time the user turns B on. Each command holds the lock from
+/// its read to its refresh, so the result is one of the two orders, and
+/// here (the full map first) it is {A: off, B: on}. A one-provider change
+/// that read the map before the lock would write A on again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_save_and_a_one_provider_change_at_once_lose_no_value() {
+    let h = Harness::new();
+    let (core, _second) = h.start_two().await;
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
+        .await
+        .unwrap();
+    let stored = settings(&[(PROVIDER, true)]);
+    assert_eq!(core.store().provider_settings().await.unwrap(), stored);
+
+    // The test holds the lock: both commands wait for it.
+    let lock = core.providers().lock_settings().await;
+    let mut full = std::pin::pin!(set_provider_settings_with(
+        &core,
+        settings(&[(PROVIDER, false)])
+    ));
+    let mut one = std::pin::pin!(set_api_key_fallback_with(
+        &core,
+        ProviderId::from(SECOND),
+        true
+    ));
+    // The full map asks for the lock first.
+    assert!(futures::poll!(full.as_mut()).is_pending());
+    // Both run as far as they can while the lock is held.
+    tokio::select! {
+        biased;
+        _ = full.as_mut() => panic!("the full save ended while the lock was held"),
+        _ = one.as_mut() => panic!("the one-provider change ended while the lock was held"),
+        () = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        stored,
+        "a command wrote while the lock was held"
+    );
+    drop(lock);
+    let (full, one) = tokio::join!(full, one);
+    full.unwrap();
+    let statuses = one.unwrap();
+    let expected = settings(&[(PROVIDER, false), (SECOND, true)]);
+    assert_eq!(core.store().provider_settings().await.unwrap(), expected);
+    // The answer of the last command shows the stored values.
+    let on: Vec<(String, bool)> = statuses
+        .iter()
+        .map(|status| (status.id.to_string(), status.api_key_fallback))
+        .collect();
+    assert_eq!(
+        on,
+        [(PROVIDER.to_owned(), false), (SECOND.to_owned(), true)]
+    );
+    h.shut_down(&core).await;
+}
+
+/// Issue #357: `set_provider_settings` never turns an opt-in on. A map with
+/// `true` where the store has `false` (or no value) is refused with
+/// `invalid` and writes nothing. A `true` that equals the stored value, and
+/// each "off", is allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_map_cannot_turn_a_provider_on() {
+    let h = Harness::new();
+    let (core, _second) = h.start_two().await;
+    // Nothing stored: a map that turns A on is refused.
+    let error = set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+    assert!(error.message.contains("set_api_key_fallback"), "{error:?}");
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        ProviderSettings::default()
+    );
+    assert!(!core.providers().statuses()[0].api_key_fallback);
+
+    // A on through its own command; B stays off.
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
+        .await
+        .unwrap();
+    // A stale map (or a wrong one) with B on is refused as a whole: A keeps
+    // its value, and B stays off.
+    let error = set_provider_settings_with(&core, settings(&[(PROVIDER, true), (SECOND, true)]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+    // The text names B by its display name.
+    let name = core.providers().statuses()[1].display_name.clone();
+    assert!(
+        error.message.contains(&format!("is off for {name} in")),
+        "{error:?}"
+    );
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(PROVIDER, true)])
+    );
+    // An entry of an unknown provider cannot go on either.
+    let error = set_provider_settings_with(&core, settings(&[(PROVIDER, true), ("unknown", true)]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+
+    // `true` equal to the stored value, with B off: allowed.
+    set_provider_settings_with(&core, settings(&[(PROVIDER, true), (SECOND, false)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(PROVIDER, true), (SECOND, false)])
+    );
+    // Off through the full map: allowed.
+    let statuses = set_provider_settings_with(&core, settings(&[]))
+        .await
+        .unwrap();
+    assert!(statuses.iter().all(|status| !status.api_key_fallback));
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        ProviderSettings::default()
+    );
+    h.shut_down(&core).await;
+}
+
+/// Two one-provider changes in a row: each one keeps the value of the
+/// other provider. Off of a provider that is off works and releases again.
+/// An unknown provider is `not_found` and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_provider_changes_in_a_row_keep_the_other_values() {
+    let h = Harness::new();
+    let (core, _second) = h.start_two().await;
+    let statuses = set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
+        .await
+        .unwrap();
+    assert!(statuses[0].api_key_fallback && !statuses[1].api_key_fallback);
+    let statuses = set_api_key_fallback_with(&core, ProviderId::from(SECOND), true)
+        .await
+        .unwrap();
+    assert!(statuses[0].api_key_fallback && statuses[1].api_key_fallback);
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(PROVIDER, true), (SECOND, true)])
+    );
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(PROVIDER, false), (SECOND, true)])
+    );
+    // Off again: no change, no error.
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), false)
+        .await
+        .unwrap();
+
+    let error = set_api_key_fallback_with(&core, ProviderId::from("unknown"), true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(PROVIDER, false), (SECOND, true)])
+    );
+    h.shut_down(&core).await;
+}
+
+/// Issue #357: when the store cannot read the settings, a one-provider
+/// change fails and writes nothing (a write from a failed read would lose
+/// the values of the other providers). A full map that turns something on
+/// needs the read too. A full map with each provider off needs no read, so
+/// the user can still turn each key off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_read_writes_nothing() {
+    let h = Harness::new();
+    let (core, _second) = h.start_two().await;
+    break_the_settings_value(&h).await;
+    assert!(core.store().provider_settings().await.is_err());
+
+    for on in [true, false] {
+        let error = set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), on)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Database, "{error:?}");
+        assert!(settings_value_is_the_blob(&h).await, "the command wrote");
+    }
+    let error = set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Database, "{error:?}");
+    assert!(settings_value_is_the_blob(&h).await, "the command wrote");
+
+    // Each provider off: no read, the write repairs the value.
+    set_provider_settings_with(&core, settings(&[(PROVIDER, false)]))
+        .await
+        .unwrap();
+    assert!(!settings_value_is_the_blob(&h).await);
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(PROVIDER, false)])
+    );
+    h.shut_down(&core).await;
+}
+
+/// Issue #357 with the order of design-m4 6.3: `set_api_key_fallback(off)`
+/// writes the setting first, then releases. The member is idle on the key:
+/// the command returns after the key driver is gone, and the new launch
+/// reads the setting and gives the error that names it (no second driver
+/// on the key).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_one_provider_off_writes_first_then_releases() {
+    let h = Harness::new();
+    h.fake.set_credential_state(CredentialState::ApiKey);
+    h.fake.set_ready_route(Some(Route::ApiKey));
+    let core = h.start().await;
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
+        .await
+        .unwrap();
+    let (room, member) = h.room(&core).await;
+    assert_eq!(h.fake.creates(&member).last().unwrap().route, Route::ApiKey);
+    let before = prompts(&h.fake, &member);
+    let statuses = set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), false)
+        .await
+        .unwrap();
+    assert!(
+        h.fake.calls(&member).contains(&FakeCall::Shutdown),
+        "the command returned before the key driver was gone"
+    );
+    assert!(!statuses[0].api_key_fallback && statuses[0].route.is_none());
+    wait_state(&h.sink, &core, &room, MemberState::Error).await;
+    let error = worker(&core, &room).await.error.unwrap();
+    assert!(
+        error.message.contains("'Use my API key'"),
+        "{}",
+        error.message
+    );
+    assert_eq!(h.fake.creates(&member).len(), 1, "a second driver started");
+    assert_eq!(prompts(&h.fake, &member), before);
+    h.shut_down(&core).await;
+}
+
 /// Design-m4 6.3, "The login comes back": a driver of another route gets a
 /// new shared process, so that the new process reads the changed login. A
 /// driver of the same route joins the running process.
@@ -538,6 +819,8 @@ async fn the_shared_codex_process_serves_one_route() {
 // ---------------------------------------------------------------------------
 
 const PROVIDER: &str = "fake";
+/// The second provider of [`Harness::start_two`].
+const SECOND: &str = "fake-two";
 
 struct Harness {
     _dir: TempDir,
@@ -578,6 +861,29 @@ impl Harness {
         let core = Core::start_with(config).await.unwrap();
         self.fake.hold_core_token(core.weak_token());
         core
+    }
+
+    /// A core with this fake provider and a second one, [`SECOND`].
+    async fn start_two(&self) -> (Core, FakeControl) {
+        let (second, control) = FakeProvider::new(SECOND);
+        let config = CoreConfig::new(
+            "test",
+            "0",
+            &self.data,
+            vec![
+                self.provider.clone() as Arc<dyn DriverFactory>,
+                second as Arc<dyn DriverFactory>,
+            ],
+            self.sink.clone() as Arc<dyn EventSink>,
+            ProviderOptions::for_fake_providers(
+                BTreeMap::new(),
+                &[ProviderId::from(PROVIDER), ProviderId::from(SECOND)],
+            ),
+        );
+        let core = Core::start_with(config).await.unwrap();
+        self.fake.hold_core_token(core.weak_token());
+        control.hold_core_token(core.weak_token());
+        (core, control)
     }
 
     async fn room(&self, core: &Core) -> (RoomId, MemberId) {
@@ -700,7 +1006,7 @@ async fn turning_the_opt_in_off_ends_the_key_route_after_the_running_turn() {
     });
     let core = h.start().await;
     assert!(!core.providers().statuses()[0].usable);
-    let statuses = set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+    let statuses = set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
         .await
         .unwrap();
     assert_eq!(statuses[0].route, Some(Route::ApiKey));
@@ -769,7 +1075,7 @@ async fn turning_the_opt_in_off_returns_after_an_idle_key_driver_is_gone() {
     h.fake.set_credential_state(CredentialState::ApiKey);
     h.fake.set_ready_route(Some(Route::ApiKey));
     let core = h.start().await;
-    set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
         .await
         .unwrap();
     let (room, member) = h.room(&core).await;
@@ -807,7 +1113,7 @@ async fn a_second_off_waits_for_the_release() {
     h.fake.set_credential_state(CredentialState::ApiKey);
     h.fake.set_ready_route(Some(Route::ApiKey));
     let core = h.start().await;
-    set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
         .await
         .unwrap();
     let (_room, member) = h.room(&core).await;
@@ -839,7 +1145,7 @@ async fn check_again_moves_the_member_back_when_the_login_is_back() {
     h.fake.set_credential_state(CredentialState::ApiKey);
     h.fake.set_ready_route(Some(Route::ApiKey));
     let core = h.start().await;
-    set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
         .await
         .unwrap();
     let (room, member) = h.room(&core).await;
@@ -1177,7 +1483,7 @@ async fn atk_a_stop_between_the_write_and_the_release() {
     h.fake.set_credential_state(CredentialState::ApiKey);
     h.fake.set_ready_route(Some(Route::ApiKey));
     let core = h.start().await;
-    set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+    set_api_key_fallback_with(&core, ProviderId::from(PROVIDER), true)
         .await
         .unwrap();
     let (room, member) = h.room(&core).await;
