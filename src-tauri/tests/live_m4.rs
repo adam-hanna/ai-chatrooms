@@ -903,15 +903,45 @@ fn codex_start_shape(dir: &Path, repo: &Path) -> Vec<String> {
                     ));
                 }
                 Some(method @ ("thread/start" | "thread/resume")) => {
-                    let off = request["params"]["config"]["mcp_servers"][SEC2_SERVER]["enabled"]
-                        == Value::Bool(false);
+                    let entry = &request["params"]["config"]["mcp_servers"][SEC2_SERVER];
+                    let off = entry["enabled"] == Value::Bool(false);
+                    // The entry of the stand-in server: the driver writes
+                    // each value of it (no value of the user).
                     out.push(format!(
                         "{method}: approvalsReviewer of the request {}, of the reply {}; the \
-                         request turns off {SEC2_SERVER}: {}; a reply error: {}",
+                         request turns off {SEC2_SERVER}: {} (entry {entry}); a reply error: {}",
                         request["params"]["approvalsReviewer"],
                         reply["result"]["approvalsReviewer"],
                         yes_no(off),
                         yes_no(reply.get("error").is_some()),
+                    ));
+                }
+                Some("mcpServerStatus/list") => {
+                    let rows: Vec<String> = reply["result"]["data"]
+                        .as_array()
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|row| {
+                                    let name = row["name"].as_str().unwrap_or("?");
+                                    let shown = if name == SEC2_SERVER || name == "room" {
+                                        name
+                                    } else {
+                                        "another server"
+                                    };
+                                    format!("{shown}: {}", row["runtimeStatus"])
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let which = request["params"]["serverName"]
+                        .as_str()
+                        .map_or_else(|| "all servers".to_owned(), |name| format!("only {name}"));
+                    out.push(format!(
+                        "mcpServerStatus/list ({which}): {}",
+                        match reply.get("error") {
+                            Some(error) => format!("error {}", error["code"]),
+                            None => format!("{rows:?}"),
+                        }
                     ));
                 }
                 _ => {}
