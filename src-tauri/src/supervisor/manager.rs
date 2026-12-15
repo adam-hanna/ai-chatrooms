@@ -1575,7 +1575,7 @@ mod tests {
 
     /// Issue #347: an actor of a room that goes, aborted at the limit, has
     /// no bus token after `forget_room` returned. The unwind does not
-    /// revoke it. The token of another room still works.
+    /// revoke it. The token of another member still works.
     #[tokio::test]
     async fn forget_room_revokes_the_bus_token_of_an_aborted_actor() {
         let dir = tempfile::tempdir().unwrap();

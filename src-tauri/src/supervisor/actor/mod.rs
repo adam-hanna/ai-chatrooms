@@ -884,6 +884,8 @@ pub(crate) async fn run_actor(
                 tracing::warn!(member = %member, %error, "cannot read the member; the actor waits for Retry");
                 // Each status keeps the stored route (issue #347). When the
                 // row cannot be read, the hub cannot write the status also.
+                // When only this read fails, the next `SessionReady` gives
+                // one more `RouteChanged` (a timeline row, no other effect).
                 let route = ctx
                     .store
                     .member(&member)
