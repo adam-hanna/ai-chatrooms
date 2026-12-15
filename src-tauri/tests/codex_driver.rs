@@ -407,8 +407,8 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
                     "required": true,
                     "default_tools_approval_mode": "approve",
                 },
-                "mail": { "enabled": false },
-                "github": { "enabled": false },
+                "mail": { "command": "/dev/null", "enabled": false },
+                "github": { "command": "/dev/null", "enabled": false },
             })
         );
         assert_eq!(params["developerInstructions"], cfg.instructions);
@@ -545,12 +545,29 @@ async fn start_fails_closed_for_each_failed_check() {
             vec![("FAKE_CODEX_MCP", "nolayers")],
             |error| matches!(error, DriverError::Protocol(text) if text.contains("layers")),
         ),
-        // The open fails two times with "invalid transport": the thread did
-        // not load a layer of the read. A text for the user (#368 review).
-        (vec![("FAKE_CODEX_MCP", "ghostalways")], |error| {
-            matches!(error, DriverError::InvalidConfig(text)
-                if text.contains("did not load a configuration layer") && !text.contains("ghost"))
+        // The list of all servers fails, as in the live run of 15 December
+        // 2026 (#368): the check after the start fails closed.
+        (vec![("FAKE_CODEX_MCP", "reloadfails")], |error| {
+            matches!(error, DriverError::Protocol(text)
+                if text.contains("mcpServerStatus/list failed") && text.contains("failed to reload config"))
         }),
+        // A project server that the thread turned off has the status `null`
+        // in the list, and also alone: the check fails closed (#368).
+        (
+            vec![
+                ("FAKE_CODEX_PROJECT_SERVER", "repo_tool"),
+                ("FAKE_CODEX_MCP", "alonenull"),
+            ],
+            |error| matches!(error, DriverError::StartCheck { check: StartCheck::McpIsolation, message } if message.contains("repo_tool")),
+        ),
+        // The request for that server alone fails: an error (#368).
+        (
+            vec![
+                ("FAKE_CODEX_PROJECT_SERVER", "repo_tool"),
+                ("FAKE_CODEX_MCP", "aloneerror"),
+            ],
+            |error| matches!(error, DriverError::Protocol(text) if text.contains("of one server failed")),
+        ),
         // The thread does not send its approval requests to the app (#368
         // review): no thread starts.
         (
@@ -1146,15 +1163,17 @@ async fn resume_of_an_unknown_thread_returns_unknown_session() {
     harness.assert_clean().await;
 }
 
-/// #368, PRD 12: a server of `.codex/config.toml` in the working directory
-/// is off at `config/read` (the folder is not trusted in the files of the
-/// user), and loads in the thread, because the thread `config` trusts the
-/// working directory. The driver turns it off before the thread starts, on
-/// `thread/start` and on `thread/resume`. A layer of a parent folder that is
-/// off at the read stays off in the thread: the driver sends `untrusted` for
-/// that folder and no disabled entry for its server (Codex refuses a disabled
-/// entry for a server that no loaded layer defines). The user servers stay
-/// off as before.
+/// #368: `.codex/config.toml` of the working directory has a server. The read
+/// shows its layer as off (Codex 0.177.4 does not trust the folder of the
+/// user), and it loads in the thread, because the thread `config` trusts the
+/// working directory. The driver turns it off with a complete entry before the
+/// thread starts, on `thread/start` and on `thread/resume`. A layer of a
+/// parent folder that is off at the read gets the same entry: the entry is
+/// valid also when no loaded layer defines the name. The thread `config`
+/// trusts only the working directory. The list of all servers loads the
+/// configuration again with no trust of the thread: the project server has
+/// the status `null` there, and the driver asks for it alone. The user
+/// servers stay off as before.
 #[tokio::test]
 async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
     let harness = Harness::new(&[
@@ -1171,7 +1190,6 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
     driver.resume(&cfg, &session).await.unwrap();
 
     let cwd = cfg.cwd.to_str().unwrap();
-    let parent = cfg.cwd.parent().unwrap().to_str().unwrap();
     for read in harness.requests("config/read") {
         assert_eq!(read["params"], json!({ "cwd": cwd, "includeLayers": true }));
     }
@@ -1189,19 +1207,26 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
                     "required": true,
                     "default_tools_approval_mode": "approve",
                 },
-                "github": { "enabled": false },
-                "mail": { "enabled": false },
-                "repo_tool": { "enabled": false },
+                "github": { "command": "/dev/null", "enabled": false },
+                "mail": { "command": "/dev/null", "enabled": false },
+                "parent_tool": { "command": "/dev/null", "enabled": false },
+                "repo_tool": { "command": "/dev/null", "enabled": false },
             }),
             "{params}"
         );
         let mut trust = serde_json::Map::new();
         trust.insert(cwd.to_owned(), json!({ "trust_level": "trusted" }));
-        trust.insert(parent.to_owned(), json!({ "trust_level": "untrusted" }));
         assert_eq!(config["projects"], Value::Object(trust), "{params}");
     }
-    // Only the bus started: the check passed on each open.
-    assert_eq!(harness.requests("mcpServerStatus/list").len(), 2);
+    // Only the bus started: the check passed on each open. Each open asked
+    // for `repo_tool` alone, because its status in the list is `null`.
+    let lists = harness.requests("mcpServerStatus/list");
+    let alone: Vec<&Value> = lists
+        .iter()
+        .filter_map(|list| list["params"].get("serverName"))
+        .collect();
+    assert_eq!(lists.len(), 4, "{lists:?}");
+    assert_eq!(alone, [&json!("repo_tool"), &json!("repo_tool")]);
     // Each open and each turn asks for the user as the approvals reviewer
     // (#368 review). The fake gives `auto_review` to a request with none.
     let (_, _, got) = turn(&mut driver, &mut events, "hello").await;
@@ -1218,12 +1243,10 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
 }
 
 /// Issue #370: a repository that the user did not trust in the app. On
-/// `thread/start` and `thread/resume` each project folder, the working
-/// directory and each folder above it are `untrusted`, so no project layer
-/// loads and no server of a project layer starts; the driver sends no
-/// disabled entry for them (the fake refuses one for a layer that does not
-/// load). The user servers stay off, the preset is the same, and the
-/// instructions end with the note.
+/// `thread/start` and `thread/resume` the working directory and each folder
+/// above it are `untrusted`, so no project layer loads and no server of a
+/// project layer starts. Each name stays off with a complete entry (#368).
+/// The preset is the same, and the instructions end with the note.
 #[tokio::test]
 async fn an_untrusted_repository_opens_each_thread_with_no_project_layer() {
     let harness = Harness::new(&[
@@ -1261,8 +1284,10 @@ async fn an_untrusted_repository_opens_each_thread_with_no_project_layer() {
                     "required": true,
                     "default_tools_approval_mode": "approve",
                 },
-                "github": { "enabled": false },
-                "mail": { "enabled": false },
+                "github": { "command": "/dev/null", "enabled": false },
+                "mail": { "command": "/dev/null", "enabled": false },
+                "parent_tool": { "command": "/dev/null", "enabled": false },
+                "repo_tool": { "command": "/dev/null", "enabled": false },
             }),
             "{params}"
         );
@@ -1293,18 +1318,32 @@ async fn an_untrusted_repository_opens_each_thread_with_no_project_layer() {
             "{instructions}"
         );
     }
-    // Only the bus started: the check passed on each open.
-    assert_eq!(harness.requests("mcpServerStatus/list").len(), 2);
+    // Only the bus started: the check passed on each open. No project layer
+    // loaded, so no server of the list has an unknown status.
+    let lists = harness.requests("mcpServerStatus/list");
+    assert_eq!(lists.len(), 2, "{lists:?}");
+    assert!(
+        lists
+            .iter()
+            .all(|list| list["params"].get("serverName").is_none())
+    );
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }
 
+/// #9, #368: a server of `config/read` is gone at the start. Its complete
+/// entry is still valid, so the start works with one read.
 #[tokio::test]
-async fn a_server_removed_before_the_start_makes_the_driver_read_the_names_again() {
+async fn a_server_removed_before_the_start_does_not_stop_the_start() {
     let harness = Harness::new(&[("FAKE_CODEX_MCP", "ghost")]).await;
     let (mut driver, _events, _) = started(&harness).await;
-    assert_eq!(harness.requests("config/read").len(), 2);
-    assert_eq!(harness.requests("thread/start").len(), 2);
+    assert_eq!(harness.requests("config/read").len(), 1);
+    let start = harness.requests("thread/start");
+    assert_eq!(start.len(), 1);
+    assert_eq!(
+        start[0]["params"]["config"]["mcp_servers"]["ghost"],
+        json!({ "command": "/dev/null", "enabled": false })
+    );
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }

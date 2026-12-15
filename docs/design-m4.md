@@ -1270,7 +1270,7 @@ Total on the subscription: L1 to L4 about 9 real turns and 1 compaction step, wi
 | design 4.2 `MemberCommand` | `Urgent`, `ReleaseKeyRoute { provider, reply }` (7.6) |
 | design-m2 the hub link | `urgent` (7.4). No `forget_room` on the link: the hub never waits for the supervisor (8.3) |
 | design-m2 `SupervisorHandle`, `SupervisorError` | `forget_room(room, members)` and `release_key_route(provider)`, both async with an answer and a waiter in the manager (6.3, 8.3); `SupervisorError::Timeout(usize)` |
-| design 2.2 `LaunchConfig`, `ProviderDescriptor` | `LaunchConfig.repo_trust` and `ProviderDescriptor.project_files` (#370, 20.5). `mcp_isolation_from_config_read` of the Codex driver takes the trust as a third argument (20.3). |
+| design 2.2 `LaunchConfig`, `ProviderDescriptor` | `LaunchConfig.repo_trust` and `ProviderDescriptor.project_files` (#370, 20.5). |
 | design-m3 decision 10 (the Claude settings files apply; no `--setting-sources`) | The project and local files apply only to a repository that the user trusts; otherwise `--setting-sources user` (#370, 20.3). The user settings still apply. |
 | design-m3 decision 11, #194, #368 (the Codex working directory is `trusted` on each preset) | Only for a repository that the user trusts; otherwise `untrusted` for each folder of the lookup (#370, 20.3). |
 | design 4.2 `MachineSetup` | `last_route` (6.3) |
@@ -1464,8 +1464,8 @@ The record has the path as its key only, as both CLIs do. This has two effects:
 
 | Trust | Claude Code (each preset, also Full auto) | Codex (each preset, also Full auto) |
 | --- | --- | --- |
-| Not trusted | `--setting-sources user` on each start and resume. The instruction file of the app gets `UNTRUSTED_NOTE` after the instructions. | The thread `config` sends `projects."<folder>".trust_level = "untrusted"` for the working directory, each folder above it (in the spelling of the request and in the real spelling), and the folder of each project layer of `config/read`. No disabled entry for a server that only a project layer defines. `developerInstructions` gets `UNTRUSTED_NOTE`. |
-| Trusted | No `--setting-sources`: the CLI loads each source, as before #370. | As before #370: the working directory `trusted` (#194), each other project folder with its trust of the read (#368). |
+| Not trusted | `--setting-sources user` on each start and resume. The instruction file of the app gets `UNTRUSTED_NOTE` after the instructions. | The thread `config` sends `projects."<folder>".trust_level = "untrusted"` for the working directory and each folder above it, in the spelling of the request and in the real spelling (each folder of a project layer is one of them). The MCP servers stay off as for a trusted repository (#368: each entry is complete, so it is valid also when its layer does not load). `developerInstructions` gets `UNTRUSTED_NOTE`. |
+| Trusted | No `--setting-sources`: the CLI loads each source, as before #370. | As before #370: the working directory `trusted` (#194). |
 
 On each preset and trust, the other rules stay: `--strict-mcp-config`, the bus only, the approval route, the approval policy and the sandbox of the preset, and no write to the user's files.
 
@@ -1480,6 +1480,8 @@ The choice between no entry and an explicit `untrusted` entry: no entry lets a t
 What the user loses for a repository that is not trusted: the project layers (`.codex/config.toml`, `.codex/rules/`, the hooks, `shell_environment_policy`, the plugin settings of the project), the `AGENTS.md` and `AGENTS.override.md` files of the project, and the shell snapshot. The user's own configuration (`~/.codex/config.toml`, `~/.codex/AGENTS.md`) still applies. The skills of the repository (`.agents/skills/`) still load: Codex loads them whatever the trust (not changed by #370; tell the owner).
 
 **The instructions of the project.** Both CLIs skip the instruction files of a repository that is not trusted. The app gives no copy of these files: a copy would load text of the repository into the instructions that the user did not trust. The driver adds `UNTRUSTED_NOTE` to the instructions instead. It tells the agent that the user did not trust the settings, to read the instruction files of the repository with its file tools and use them as the instructions of the project, and not to copy settings from the repository into a settings file. The agent thus reads the files as data in its turn, under the permission preset.
+
+**A reload of the Codex configuration.** Codex loads the configuration again for the status list, a refresh and the routing of a model request (`docs/drivers.md`, "Why the entry must be complete"). That load takes the trust of each project folder from the files of the user only. So there a project layer that the user's files trust is on, also for a repository that is not trusted in the app. The thread keeps the configuration of its open. What such a load can change for the thread is not known (not tested); the MCP servers stay off.
 
 **Managed configuration.** A managed configuration of a CLI (an administrator file) can set settings or a trust that the app does not see. Both CLIs apply it above the settings of the app. The app does not detect it. Not tested.
 
