@@ -1276,7 +1276,21 @@ async fn m4_scenario() {
         delivery(&core, &main, review, &reviewer).await.state,
         DeliveryState::InTurn
     );
+    let launched: Vec<(&str, usize)> = [IMPL, HOLDER, NC, REVIEWER]
+        .into_iter()
+        .map(|name| (name, h.control(name).launches(&ids[name]).len()))
+        .collect();
     let core = h.crash(core).await;
+    // Each agent of the main room starts again after the crash. The launch
+    // makes its scratch folder again (the startup empties the scratch
+    // root), and step 5 checks that folder.
+    for (name, before) in &launched {
+        h.until(
+            &format!("the launch of {name} after the crash"),
+            async || h.control(name).launches(&ids[*name]).len() > *before,
+        )
+        .await;
+    }
     // The startup rule: the `in_turn` delivery went back to `pending` with
     // an attempt, and it runs again; the startup closed the request.
     let redone = h
