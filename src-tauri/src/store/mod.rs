@@ -219,9 +219,18 @@ impl Store {
             .foreign_keys(true)
             .busy_timeout(BUSY_TIMEOUT);
 
+        // `secure_delete` on the write connection: a delete overwrites the
+        // deleted content with zeros, so that the text of a deleted room
+        // does not stay in the file (`docs/design-m4.md`, section 8.3). Each
+        // write goes through this one connection.
         let writer = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_with(options.clone().create_if_missing(true))
+            .connect_with(
+                options
+                    .clone()
+                    .create_if_missing(true)
+                    .pragma("secure_delete", "ON"),
+            )
             .await?;
 
         MIGRATOR.run(&writer).await?;

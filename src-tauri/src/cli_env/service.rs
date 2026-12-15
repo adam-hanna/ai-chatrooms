@@ -365,8 +365,9 @@ impl ProviderService {
             // `docs/design-m3.md`, section 3.5: the UI hides each control
             // that the driver does not support.
             capabilities: factory.capabilities().view(),
-            // M4: issues 1.1 and 3.2 fill these fields
-            // (`docs/design-m4.md`, sections 5 and 6).
+            // M4: issue 3.2 fills `source`, `route` and
+            // `api_key_fallback` (`docs/design-m4.md`, section 6).
+            // `fill_from_catalog` fills the fields of the catalog.
             source: None,
             version_tested: None,
             route: None,
@@ -380,6 +381,7 @@ impl ProviderService {
                 provider = %descriptor.id,
                 "the catalog has no entry for a provider; it is not found"
             );
+            fill_from_catalog(&mut status, None, &self.catalog);
             return Check {
                 location: Location::NotFound,
                 status,
@@ -428,6 +430,7 @@ impl ProviderService {
                 Location::Found(path)
             }
         };
+        fill_from_catalog(&mut status, Some(entry), &self.catalog);
         status.usable = is_usable(&location, &status);
         tracing::info!(
             provider = %descriptor.id,
@@ -767,6 +770,43 @@ fn is_usable(location: &Location, status: &ProviderStatus) -> bool {
         && status.credential == CredentialState::Subscription
 }
 
+/// M4 (issue 1.1): the fields of a status that come from the catalog
+/// (`docs/design-m4.md`, sections 5.3, 5.5 and 6.2): `version_tested` from
+/// the version text of the CLI and `testedVersions`, `texts` of the entry,
+/// and `catalog_note` when the app ignored the user file (each provider gets
+/// the note). A provider with no entry gets only the note. An untested
+/// version is a warning in the log and in the UI. It never blocks a start:
+/// the flag check of `--help` stays the gate (PRD 13).
+fn fill_from_catalog(
+    status: &mut ProviderStatus,
+    entry: Option<&ProviderEntry>,
+    catalog: &Catalog,
+) {
+    status.catalog_note = catalog.overlay.note();
+    let Some(entry) = entry else {
+        status.version_tested = None;
+        status.texts = Default::default();
+        return;
+    };
+    status.texts = entry.texts.clone();
+    status.version_tested = match &status.install {
+        ProviderInstall::Installed { version, .. } => entry.version_tested(version),
+        _ => None,
+    };
+    if let (Some(false), ProviderInstall::Installed { version, .. }) =
+        (status.version_tested, &status.install)
+    {
+        // Only the version number: the first line of `--version` of a CLI
+        // path that the user set can hold other text (M1 logs it only at
+        // debug).
+        tracing::warn!(
+            provider = %status.id,
+            version = crate::catalog::version_number(version).unwrap_or("none"),
+            "the version of the CLI is not a tested version; the app uses it"
+        );
+    }
+}
+
 /// A name of the location for the log.
 fn install_kind(location: &Location) -> &'static str {
     match location {
@@ -985,6 +1025,78 @@ mod tests {
             .collect()
     }
 
+    /// M4 (issue 1.1): `version_tested`, `texts` and `catalog_note` come
+    /// from the catalog (`docs/design-m4.md`, sections 5.3 and 6.2).
+    #[tokio::test]
+    async fn the_catalog_fills_the_version_check_the_texts_and_the_note() {
+        let fixture = Fixture::new().await;
+        fixture.fake_cli("bin/aichatrooms-fake-cli-t", FAKE_HELP);
+        let (tested, _) = fake(fixture.descriptor("tested", "aichatrooms-fake-cli-t", &[], &[]));
+        let (untested, _) =
+            fake(fixture.descriptor("untested", "aichatrooms-fake-cli-t", &[], &[]));
+        let (absent, _) = fake(fixture.descriptor("absent", "aichatrooms-absent-cli-91", &[], &[]));
+        // A provider with no catalog entry still gets the note.
+        let (no_entry, _) = fake(descriptor("no-entry", &[], &[]));
+        let texts = crate::model::ProviderTexts {
+            preset_help: BTreeMap::from([(crate::model::PermissionPreset::Ask, "asks".to_owned())]),
+            settings_note: Some("settings".to_owned()),
+            adopt_note: None,
+            approval_note: Some("approval".to_owned()),
+        };
+        {
+            let mut entries = fixture.entries.lock().unwrap();
+            for id in ["tested", "absent"] {
+                let entry = entries.get_mut(&ProviderId::from(id)).unwrap();
+                entry.tested_versions = vec!["1.2.3".to_owned()];
+                entry.texts = texts.clone();
+            }
+            entries
+                .get_mut(&ProviderId::from("untested"))
+                .unwrap()
+                .tested_versions = vec!["1.2.4".to_owned()];
+        }
+        let mut catalog = Catalog::default();
+        catalog.overlay = crate::catalog::OverlayState::Ignored("it has no schema".to_owned());
+        let options = ProviderOptions {
+            probe: Probe::Given(fixture.env(&["bin"], &[])),
+            cli_paths: BTreeMap::new(),
+            check_cli: true,
+            catalog,
+        };
+        let service = fixture
+            .start(vec![tested, untested, absent, no_entry], options)
+            .await;
+        let statuses = service.statuses();
+        let note = crate::catalog::OverlayState::Ignored("it has no schema".to_owned()).note();
+        assert!(note.is_some());
+
+        let tested = status_of(&statuses, "tested");
+        assert_eq!(tested.version_tested, Some(true));
+        assert_eq!(tested.texts, texts);
+        assert!(tested.usable, "{tested:?}");
+
+        // An untested version is a warning, not a block.
+        let untested = status_of(&statuses, "untested");
+        assert_eq!(untested.version_tested, Some(false));
+        assert!(untested.usable, "{untested:?}");
+        assert_eq!(untested.texts, Default::default());
+
+        // No CLI: no version text.
+        let absent = status_of(&statuses, "absent");
+        assert_eq!(absent.version_tested, None);
+        assert_eq!(absent.texts, texts);
+
+        let no_entry = status_of(&statuses, "no-entry");
+        assert_eq!(no_entry.install, ProviderInstall::NotFound);
+        assert_eq!(no_entry.version_tested, None);
+
+        // Each provider gets the note of the ignored user file.
+        assert_eq!(statuses.len(), 4);
+        for status in &statuses {
+            assert_eq!(status.catalog_note, note, "{}", status.id);
+        }
+    }
+
     #[tokio::test]
     async fn statuses_for_installed_not_found_configured_path_missing_and_a_missing_flag() {
         let fixture = Fixture::new().await;
@@ -1034,7 +1146,8 @@ mod tests {
             usable: true,
             capabilities: installed_capabilities,
             source: None,
-            version_tested: None,
+            // M4: the entry of the fixture has no tested version.
+            version_tested: Some(false),
             route: None,
             api_key_fallback: false,
             texts: Default::default(),

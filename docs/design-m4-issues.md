@@ -210,6 +210,24 @@ Common rules for each issue:
   - `actor::steer::claim` answers `UrgentClaimed(None)` and `steer` answers `Steered(Err(Unsupported))` today.
   - The termination property and the model of PR #305 in the test module of `machine/mod.rs` give `Urgent` and `InputsCancelled` and answer `ClaimUrgent` with no batch and `Steer` with `NotSteerable`. Add urgent batches, accepted steers, held steers and the timer of `steer_held` there (the M4 answers in "Owns").
   - `STUBS_M4_324` stays empty.
+- **Notes from 2.2 (PR #343, the review "What issue 3.1 must know").**
+  - After a `TurnCompleted` (each stop reason, also `Failed` and `Interrupted`) a steered input can be in none of its `inputs` and in no `InputsCancelled`: it is held (row 15), or the process is going away. At an `Exited`, each steered input that did not end is in no event: return it with no attempt. Example: a lost line gives `Error OutputLost`, `TurnCompleted Failed [prompt, started steers]`, `Exited`; the waiting steer is in none of them.
+  - `InputsCancelled` comes just before the `TurnCompleted` of a running turn, or with no running turn (a held steer, rows 17, 18, 21). It can also come after the `TurnCompleted` of the stopped turn (the interrupt reply or the `cancelled` line comes after the `result`; design-m4 7.2): the machine must take row 15 and then row 17.
+  - The turn of a held steer comes only as `TurnStarted` with a new ID; no `prompt` returns that ID. It has its own `system/init` check, so it can fail as each turn.
+  - While a steer is held, `prompt`, `compact`, `set_model` and `set_permission_preset` return `TurnRunning` and write nothing, and `steer` returns `NotSteerable("no turn runs")`.
+  - `interrupt` with a held steer writes the request. The CLI answer in this state is not tested live (`docs/drivers.md`, "Not tested on 2.1.341"): keep the second time limit of row 22.
+  - After an `interrupt` or a `DenyAndStop` answer, `steer` returns `NotSteerable("the turn is ending")` until the turn ends or the next prompt. A stop that comes too late (the `result` was already written) does not stop a held steer: its turn runs.
+  - `steer` can also return `Exited` (the process is gone, or the stdin pipe broke), `NoSession`, and `Timeout` (the line is in the write queue; the driver stops the process, and `Exited` ends the input). A text that starts with `/` is `NotSteerable` (the text of 7.5 starts with `[marker`, so it does not occur).
+  - The driver does not refuse a steer while a permission request is open, or during a compaction that the CLI starts inside a turn. The supervisor must keep the rule of 7.2.
+  - A turn that the CLI started by itself, and that later took the written prompt (#201), stays not steerable until its end.
+  - Known limit (design-m4 7.3): a lost `started` line together with a lost `result` leaves a steer "held" that the model already got; row 22 returns it, and the model gets it two times.
+- **Notes from 2.1 (PR #342).**
+  - Use a new input ID for each `ClaimUrgent`. `claim_urgent` removes the `input_revs` entry of its input ID; with the ID of the turn input, the revisions of the turn would be lost.
+  - Finish a steered input that did not run (rows 9, 11, 17, 22) with **no turn ID**. `finish_inputs` of the store sets `turns.counted = 0` for a `Retry { count_attempt: false }` with a turn ID, and the running turn would drop out of the turn rate.
+  - Finish the turn input and its steered inputs in one `FinishInputs` with the turn ID: one count. Two calls with a turn ID count two turns.
+  - `claim_urgent` gives `Claim::Nothing` for a paused or closed room and for a removed member, and `MemberNotFound` after a delete of the room.
+  - The hub sends `urgent` only at the post. After Resume of a paused room, and after the return of a dropped claim, the member gets only `wake`. If the member runs a turn then, the urgent delivery waits for its next turn unless the machine keeps `want`.
+  - The deliveries of a held steer keep the member in `turn_slots` until the held turn ends (design-m4 7.6 now says so).
 - **Notes from 1.3 (PR #341).**
   - The gate checks `call`, `launch`, `turn` and `cli_turn` only. It does not know `SteerPart`. With "steer held" it drops the driver: give the `FinishInputs` of the held input before that (row 15a), and make "can steer" false with `SessionPart::release_owed()`.
   - A `ClaimUrgent` can be in flight when the gate drops the driver at the end of a turn. Its `UrgentClaimed` then comes in `starting`: return the batch with no attempt (row 9), and never give `Steer` there.
@@ -233,6 +251,13 @@ Common rules for each issue:
   - `get_provider_settings` is built; a stored value that does not parse reads as "off".
   - A command that opens a panel can take an `AppHandle`. The tests of `ipc.rs` call each command only with a failed startup (`valid_args`).
   - Empty `STUBS_M4_325` when the three stubs are built.
+- **Notes from 2.2 (PR #343).**
+  - `KEY_SOURCE` (`ANTHROPIC_API_KEY`) is in `drivers/claude/parser.rs`. `route_from_account(account, expected)` and the check of each turn compare with `DriverContext.route`; `factory.rs` (`KEY_VARIABLES`, `credential_from_status`) is not changed by 2.2.
+  - On the key route, no credential at the start (`tokenSource: "none"`) is `StartCheck::Route` with the text "the CLI has no credential", not `LoginNeeded`. On the subscription route it stays `LoginNeeded`.
+  - A real key turn is still not tested (L5).
+- **Notes from 3.3 (PR #345).**
+  - Add `source` (the source of the path: configured, override variable, probe `PATH`, fallback list) to the INFO line "a provider is checked" in `cli_env/service.rs`. Do not add the path at the info level: it stays in the DEBUG line "the CLI of a provider is found". Then F1 (if it runs after this merge) and L3 can show the source of the path from a Finder start (#33).
+  - The README section "Install" describes only what is built. When this issue builds the API-key opt-in, add its paragraph to "What you need" in `README.md` (a glue change; list it at the top of the PR): the setting is off by default; the app uses the key only while the provider has no subscription login; after a new login the agents go back to the subscription only at a refresh, that is, after "Check again" in Settings, Providers or a restart of the app (6.3, "The login comes back"). Also add the configured CLI path ("Choose CLI…") to the discovery order of the README.
 - **Notes from 1.3 (PR #341).**
   - The new launch of the gate calls `ProviderService::ready` in the same step as the drop, before the command refreshes the statuses. So `ready` must read `api_key_fallback` at the time of the call, and the command must write the setting before it calls `release_key_route`. If `ready` uses a route from before the write, the member comes back on the key with no flag, and the machine cannot see it.
   - The answer of an actor waits for the shutdown of its old driver (the limit `driver_shutdown`). The limit of the fan-out is `Limits::start`. A slow shutdown can thus give `Timeout(n)` although the driver goes.
@@ -267,6 +292,10 @@ Common rules for each issue:
 - **Depends on.** 2.1.
 - **Wave 4, size M. Live: no.**
 - **Notes from 0.1b (PR #338).** `Core::data_dir()` gives the data directory (`None` in tests of the commands that build a core with no data directory); the scratch folder of a member is `data_dir/SCRATCH_DIR/<member id>`. `forget_room` aborts a stuck actor at `Limits::shutdown`; its deliveries can stay `in_turn` until the next start of the app (8.3). Empty `STUBS_M4_327` when the stubs are built.
+- **Notes from 2.1 (PR #342).**
+  - `HubHandle::delete_room` gives `DeletedRoom { members, worktrees }`: each member in join order, also removed ones and the human; only non-empty worktree paths. A room that is not closed gives `InvalidRoomState`, an unknown room `RoomNotFound`. The command never sees the `Conflict` of the store.
+  - After the delete, each hub call for a member of the room gives `MemberNotFound`. The member tokens are in the memory of the bus (`TokenTable`), not in the deleted rows: a token stops working only when its actor revokes it. Check that an actor that `forget_room` aborts at the limit revokes its token (the review of PR #342 did not check it). A call with such a token cannot write (the hub answers `MemberNotFound`), and reads of the store find no row.
+  - The delete overwrites the deleted content (`secure_delete`) and checkpoints the WAL file (design-m4 8.3, "What the delete guarantees"). The README text of the delete and the confirmation must not promise more than that list: backups, the log files at debug level, the worktrees, the exported files and the CLI session files are not covered.
 
 
 ### 4.2 Notifications
@@ -292,6 +321,10 @@ Common rules for each issue:
 - **Depends on.** 3.1, 1.1.
 - **Wave 4, size M. Live: no.**
 - **Notes from 0.1b (PR #338).** `src/features/roomSettings/RoomActions.tsx` is a stub that renders nothing. `RoomView` mounts it for each room state (also `closed`) with `room`, `members` (also removed ones), `onExport` and `onDelete`, wired to the controller (`RoomActionsProps`, design 14.3). `Composer` gets `roomRunning` (an optional prop now; make it required when you use it).
+- **Notes from 2.1 (PR #342).**
+  - The refusal texts of an urgent post are in design-m4 7.4 (not the human, room not running, `fyi`, no recipient). The size limits are `MAX_ROLE_CHARS`, `MAX_PROMPT_BYTES`, `MAX_BRIEF_BYTES` and `MAX_KEEP_BYTES` in `hub/validate.rs` if the UI shows them.
+  - Edit and `update_room` check a size limit only for a text that changes, so the UI may send an unchanged brief, role or prompt in each patch.
+  - The confirmation of Delete room must not promise more than design-m4 8.3, "What the delete guarantees".
 
 
 ---
@@ -309,6 +342,7 @@ Common rules for each issue:
 - **Depends on.** 3.2, 4.1, 4.2.
 - **Wave 5, size L. Live: no.**
 - **Notes from 0.1b (PR #338).** The controller reads the room defaults at the start of the app and at each resync. `App.tsx` passes `roomDefaults` (`RoomSettings | null`) to the wizard as an optional prop. A failed read of a settings part shows `ReadFailedGroup` with a Try again button on the settings page.
+- **Notes from 3.3 (PR #345).** The README section "Install" describes only what is built. When this issue builds the Providers group, update the README paragraphs that 3.2 added (or add them, if 3.2 did not): the names of the toggle and of "Choose CLI…" as the UI shows them, and the step "click Check again after a new login" (a glue change; list it at the top of the PR).
 
 ### 5.2 M4 scenario test and property test
 
