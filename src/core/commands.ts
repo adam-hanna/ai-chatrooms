@@ -401,7 +401,8 @@ export function getProviderSettings(): Promise<ProviderSettings> {
 /**
  * Writes the provider settings. Returns the statuses of the providers after the
  * release of the API-key route and a refresh (docs/design-m4.md, section 6.3).
- * The core refuses (`invalid`) a map that turns an opt-in on: use
+ * The map replaces the stored one: a provider that the map does not name goes
+ * off. The core refuses (`invalid`) a map that turns an opt-in on: use
  * `setApiKeyFallback` for that (issue #357).
  */
 export function setProviderSettings(settings: ProviderSettings): Promise<ProviderStatus[]> {

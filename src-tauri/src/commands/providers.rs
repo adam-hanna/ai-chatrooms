@@ -287,8 +287,9 @@ pub async fn get_provider_settings_with(core: &Core) -> Result<ProviderSettings,
 
 /// M4: writes the provider settings. For each provider that is off, it
 /// calls `SupervisorHandle::release_key_route` and returns after it (section
-/// 6.3). Returns the statuses after a refresh. It cannot turn an opt-in on:
-/// [`set_api_key_fallback`] does that (issue #357).
+/// 6.3). Returns the statuses after a refresh. The map replaces the stored
+/// one: a provider that the map does not name goes off. It cannot turn an
+/// opt-in on: [`set_api_key_fallback`] does that (issue #357).
 ///
 /// # Errors
 ///
@@ -311,7 +312,8 @@ pub async fn set_provider_settings(
 /// `invalid` and writes nothing. Only [`set_api_key_fallback`], the explicit
 /// action of the user for one provider, turns an opt-in on. A stale map of
 /// another caller thus cannot turn a provider on. A `true` that equals the
-/// stored value, and each `false` (or a missing entry), is allowed. The
+/// stored value, and each `false` (or a missing entry), is allowed; a
+/// provider that the map does not name goes off and is released. The
 /// command reads the stored value only when the map has a `true`: a save
 /// that turns each provider off works also when the store cannot be read. A
 /// failed read with a `true` in the map fails the command and writes

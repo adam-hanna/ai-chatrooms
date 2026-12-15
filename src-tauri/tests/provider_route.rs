@@ -1136,6 +1136,171 @@ async fn a_second_off_waits_for_the_release() {
     h.shut_down(&core).await;
 }
 
+/// Review of PR #366, P2-1: the settings lock never blocks a launch. While
+/// a command holds the lock (for example during a long release), a member
+/// starts (`ready` reads the store with no lock) and reaches `idle`, and
+/// "Check again" returns. A second writer waits for the lock; it is not
+/// refused, and it succeeds after the lock goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_settings_lock_never_blocks_a_launch() {
+    let h = Harness::new();
+    let (core, _second) = h.start_two().await;
+    let lock = core.providers().lock_settings().await;
+    let (room, member) = tokio::time::timeout(WAIT, h.room(&core))
+        .await
+        .expect("the launch is not blocked by the settings lock");
+    assert_eq!(worker(&core, &room).await.state, MemberState::Idle);
+    assert_eq!(h.fake.creates(&member).len(), 1);
+    tokio::time::timeout(WAIT, list_providers_with(&core, true))
+        .await
+        .expect("Check again is not blocked by the settings lock")
+        .unwrap();
+    let mut second = std::pin::pin!(set_api_key_fallback_with(
+        &core,
+        ProviderId::from(SECOND),
+        true
+    ));
+    tokio::select! {
+        biased;
+        _ = second.as_mut() => panic!("a writer ran while the lock was held"),
+        () = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        ProviderSettings::default()
+    );
+    drop(lock);
+    tokio::time::timeout(WAIT, second)
+        .await
+        .expect("the writer ends after the lock goes")
+        .unwrap();
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(SECOND, true)])
+    );
+    h.shut_down(&core).await;
+}
+
+/// Review of PR #366 (attack test): commands at the same time, in both
+/// poll orders, never turn a provider on. A stale map {A: on, B: on} with
+/// "A off" is always refused, and A ends off. An equal map {A: on} with
+/// "A off": A ends off and B never goes on. Two one-provider changes keep
+/// both values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commands_never_turn_a_provider_on() {
+    let h = Harness::new();
+    let (core, _second) = h.start_two().await;
+    let a = || ProviderId::from(PROVIDER);
+    let b = || ProviderId::from(SECOND);
+    for round in 0..12 {
+        // Stored {A: on, B: off}.
+        set_api_key_fallback_with(&core, a(), true).await.unwrap();
+        set_api_key_fallback_with(&core, b(), false).await.unwrap();
+        let stale =
+            set_provider_settings_with(&core, settings(&[(PROVIDER, true), (SECOND, true)]));
+        let off = set_api_key_fallback_with(&core, a(), false);
+        let (stale, off) = if round % 2 == 0 {
+            tokio::join!(stale, off)
+        } else {
+            let (off, stale) = tokio::join!(off, stale);
+            (stale, off)
+        };
+        assert_eq!(stale.unwrap_err().kind, ErrorKind::Invalid, "round {round}");
+        off.unwrap();
+        assert_eq!(
+            core.store().provider_settings().await.unwrap(),
+            settings(&[(PROVIDER, false), (SECOND, false)]),
+            "round {round}"
+        );
+        // An equal map {A: on} and "A off" at the same time.
+        set_api_key_fallback_with(&core, a(), true).await.unwrap();
+        let equal = set_provider_settings_with(&core, settings(&[(PROVIDER, true)]));
+        let off = set_api_key_fallback_with(&core, a(), false);
+        if round % 2 == 0 {
+            let (_equal, off) = tokio::join!(equal, off);
+            off.unwrap();
+        } else {
+            let (off, _equal) = tokio::join!(off, equal);
+            off.unwrap();
+        }
+        let stored = core.store().provider_settings().await.unwrap();
+        assert_ne!(
+            stored.api_key_fallback.get(&a()),
+            Some(&true),
+            "round {round}"
+        );
+        assert_ne!(
+            stored.api_key_fallback.get(&b()),
+            Some(&true),
+            "round {round}"
+        );
+        // Two providers at the same time: both values stay.
+        let (x, y) = tokio::join!(
+            set_api_key_fallback_with(&core, a(), true),
+            set_api_key_fallback_with(&core, b(), true)
+        );
+        x.unwrap();
+        y.unwrap();
+        assert_eq!(
+            core.store().provider_settings().await.unwrap(),
+            settings(&[(PROVIDER, true), (SECOND, true)]),
+            "round {round}"
+        );
+    }
+    h.shut_down(&core).await;
+}
+
+/// Review of PR #366 (attack test, P3-2): a stored value that does not
+/// parse reads as each opt-in off (it is not a failed read). The full map
+/// with `true` is refused and the value stays; a one-provider change writes
+/// a new map with only its own entry. A stored `true` of an unknown
+/// provider does not let a map turn a known provider on, and
+/// `set_api_key_fallback` for the unknown provider is `not_found`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_that_does_not_parse_or_an_unknown_provider() {
+    let key = ai_chatrooms::store::PROVIDER_SETTINGS_KEY;
+    let h = Harness::new();
+    let (core, _second) = h.start_two().await;
+    core.store()
+        .set_setting_text(key, "not json")
+        .await
+        .unwrap();
+    let error = set_provider_settings_with(&core, settings(&[(PROVIDER, true)]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(
+        core.store().setting(key).await.unwrap().as_deref(),
+        Some("not json")
+    );
+    set_api_key_fallback_with(&core, ProviderId::from(SECOND), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        core.store().provider_settings().await.unwrap(),
+        settings(&[(SECOND, true)])
+    );
+    core.store()
+        .set_setting_text(key, r#"{"apiKeyFallback":{"ghost":true}}"#)
+        .await
+        .unwrap();
+    set_provider_settings_with(&core, settings(&[("ghost", true), (PROVIDER, false)]))
+        .await
+        .unwrap();
+    let error = set_provider_settings_with(&core, settings(&[("ghost", true), (PROVIDER, true)]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    for status in core.providers().statuses() {
+        assert!(!status.api_key_fallback, "{}", status.id);
+    }
+    let error = set_api_key_fallback_with(&core, ProviderId::from("ghost"), true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    h.shut_down(&core).await;
+}
+
 /// Design-m4 6.3, "The login comes back": "Check again" sees the
 /// subscription and releases the key route. The member moves back by the
 /// same path, with `RouteChanged(Subscription)`.
