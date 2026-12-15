@@ -117,6 +117,7 @@ function renderWizard(props: Partial<WizardProps> & { api?: ReturnType<typeof ma
       onCancel={onCancel}
       initialView={props.initialView}
       defaults={props.defaults}
+      roomDefaults={props.roomDefaults}
     />,
   );
   return { ...view, api, onCreate, onCancel };
@@ -860,5 +861,81 @@ describe("defaults that arrive late (review round 1 of PR #302)", () => {
       ).toBe("edit_worktree");
     }
     expect(screen.queryByRole("complementary", { name: "Full auto warning" })).toBeNull();
+  });
+});
+
+describe("the defaults for new rooms (docs/design-m4.md, section 9; issue 5.1)", () => {
+  const ROOM_DEFAULTS = {
+    ...DEFAULT_ROOM_SETTINGS,
+    depthCap: 7,
+    concurrentTurns: 2,
+    turnBudget: 90,
+  };
+
+  function rerenderWith(
+    view: ReturnType<typeof renderWizard>,
+    roomDefaults: WizardProps["roomDefaults"],
+  ): void {
+    view.rerender(
+      <Wizard
+        providers={[READY_A, READY_B]}
+        templates={[SUMMARY]}
+        api={view.api}
+        onCreate={view.onCreate}
+        onCancel={view.onCancel}
+        roomDefaults={roomDefaults}
+      />,
+    );
+  }
+
+  async function start(view: ReturnType<typeof renderWizard>): Promise<NewRoom> {
+    await fillRoom();
+    nameAgent(1, "impl");
+    nameAgent(2, "reviewer");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    return lastSpec(view.onCreate);
+  }
+
+  test("the room defaults fill the guardrails of the new room", async () => {
+    const view = renderWizard({ roomDefaults: ROOM_DEFAULTS });
+    await settle();
+    expect(text("Depth cap").value).toBe("7");
+    expect(text("Turn budget").value).toBe("90");
+    const spec = await start(view);
+    expectAcceptedSpec(spec, ["a", "b"]);
+    expect(spec.settings).toEqual(ROOM_DEFAULTS);
+  });
+
+  test("with no room defaults the wizard uses the built-in values, and fills them when they arrive", async () => {
+    const view = renderWizard({ roomDefaults: null, templates: [SUMMARY] });
+    await settle();
+    expect(text("Depth cap").value).toBe(String(DEFAULT_ROOM_SETTINGS.depthCap));
+    rerenderWith(view, ROOM_DEFAULTS);
+    await settle();
+    expect(text("Depth cap").value).toBe("7");
+    const spec = await start(view);
+    expect(spec.settings).toEqual(ROOM_DEFAULTS);
+  });
+
+  test("a guardrail that the user changed stays when the room defaults arrive", async () => {
+    const view = renderWizard({ roomDefaults: null, templates: [SUMMARY] });
+    await settle();
+    fireEvent.change(text("Depth cap"), { target: { value: "3" } });
+    rerenderWith(view, ROOM_DEFAULTS);
+    await settle();
+    expect(text("Depth cap").value).toBe("3");
+    // The fill stops for the whole form: the user owns the guardrails now.
+    expect(text("Concurrent turns").value).toBe(String(DEFAULT_ROOM_SETTINGS.concurrentTurns));
+  });
+
+  test("the guardrails of a template win over the room defaults", async () => {
+    const view = renderWizard({ roomDefaults: ROOM_DEFAULTS, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    expect(text("Depth cap").value).toBe("5");
+    rerenderWith(view, { ...ROOM_DEFAULTS, depthCap: 8 });
+    await settle();
+    expect(text("Depth cap").value).toBe("5");
+    expect(text("Turn budget").value).toBe("200");
   });
 });

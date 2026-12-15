@@ -1,19 +1,21 @@
 // The settings group "Defaults for new agents" (PRD 6.4, 11.8, #52;
 // docs/design-m3.md, sections 12 and 13.5, decision 3; docs/design-m4.md,
-// section 14.3). The core keeps the defaults. A change does not change an
-// agent that exists. Issue 5.1 adds the role defaults (`roles`), with
-// `providers` and `loadModels`.
+// sections 9 and 14.3). The core keeps the defaults. A change does not change
+// an agent that exists. Issue 5.1 adds the role defaults (`roles`), with
+// `providers` and `loadModels`, and takes the help of each preset from the
+// catalog texts of each provider (`ProviderStatus.texts`, section 5.5).
 
 import { type FormEvent, type JSX, useId, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { ModelOptions } from "../../bindings/ModelOptions";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS } from "../agentForm/context";
-import { presetHelpLines, settingsNotes } from "../agentForm/providerText";
 import { THRESHOLD_MAX, THRESHOLD_MIN, thresholdError } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import { normalRoles, RoleDefaultsEditor, sameRoles } from "./RoleDefaultsEditor";
 import "./settings.css";
 
 /** The props of design-m4 14.3: the M3 group, plus the data of the role defaults. */
@@ -43,7 +45,8 @@ function sameDraft(a: Draft, b: Draft): boolean {
     a.workerPolicy === b.workerPolicy &&
     a.moderatorPolicy === b.moderatorPolicy &&
     a.worktree === b.worktree &&
-    thresholdOf(a.threshold) === thresholdOf(b.threshold)
+    thresholdOf(a.threshold) === thresholdOf(b.threshold) &&
+    sameRoles(a.roles, b.roles)
   );
 }
 
@@ -83,7 +86,7 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
     const { threshold: _text, ...rest } = draft;
     setBusy(true);
     try {
-      await props.onSave({ ...rest, compactThreshold: threshold });
+      await props.onSave({ ...rest, roles: normalRoles(rest.roles), compactThreshold: threshold });
       setStatus("The defaults are saved. They apply to each new agent.");
       setChecked(false);
     } catch (reason: unknown) {
@@ -129,10 +132,7 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
                   Each new agent runs on Full auto. {FULL_AUTO_WARNING}
                 </p>
               ) : (
-                [
-                  ...presetHelpLines(props.providers, draft.permissionPreset),
-                  ...settingsNotes(props.providers),
-                ].map((line) => <p key={line}>{line}</p>)
+                <PresetHelp providers={props.providers} preset={draft.permissionPreset} />
               )}
             </div>
           </div>
@@ -221,6 +221,13 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
             </p>
           </div>
 
+          <RoleDefaultsEditor
+            roles={draft.roles}
+            providers={props.providers}
+            loadModels={props.loadModels}
+            onChange={(roles) => change({ roles })}
+          />
+
           <div className="settings-actions">
             <button type="submit" className="primary" disabled={!dirty}>
               {busy ? "Saving…" : "Save"}
@@ -245,6 +252,61 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
           The defaults were not saved: {errorText(failure)}
         </p>
       )}
+    </>
+  );
+}
+
+/**
+ * The help of a preset on each provider, from the catalog texts
+ * (`texts.presetHelp`, `texts.settingsNote`). The same line of several
+ * providers shows one time. A line gets the provider names before it only
+ * when it does not start with the one name (review of PR #354, P3-3). A
+ * provider with no text shows nothing.
+ */
+function PresetHelp(props: { providers: ProviderStatus[]; preset: PermissionPreset }): JSX.Element {
+  const lines: { text: string; names: string[] }[] = [];
+  for (const status of props.providers) {
+    const help = status.texts.presetHelp[props.preset];
+    if (help === undefined || help.trim().length === 0) continue;
+    const line = lines.find((item) => item.text === help);
+    if (line === undefined) lines.push({ text: help, names: [status.displayName] });
+    else line.names.push(status.displayName);
+  }
+  const withHelp = lines.reduce((count, line) => count + line.names.length, 0);
+  // A note that several providers share shows one time (review of PR #354, round 2, P3-2).
+  const notes = [
+    ...new Set(
+      props.providers
+        .map((status) => status.texts.settingsNote)
+        .filter((note): note is string => note !== null && note.trim().length > 0),
+    ),
+  ];
+  return (
+    <>
+      {lines.map((line) => {
+        const plain =
+          (line.names.length > 1 && line.names.length === withHelp) ||
+          (line.names.length === 1 && line.text.startsWith(line.names[0] ?? "\u0000"));
+        return (
+          <p key={line.text}>
+            {!plain && (
+              <>
+                {line.names.map((name, index) => (
+                  <span key={name}>
+                    {index > 0 && ", "}
+                    <bdi>{name}</bdi>
+                  </span>
+                ))}
+                {": "}
+              </>
+            )}
+            {line.text}
+          </p>
+        );
+      })}
+      {notes.map((note) => (
+        <p key={`note-${note}`}>{note}</p>
+      ))}
     </>
   );
 }

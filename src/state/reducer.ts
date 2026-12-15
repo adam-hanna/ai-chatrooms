@@ -157,6 +157,25 @@ export type UiState = {
    * shape.
    */
   settingsErrors: Record<SettingsRead, CoreError | null>;
+  /**
+   * The change of the provider settings that runs, and the last result of
+   * each provider (issue 5.1): the API-key opt-in of one provider, Choose
+   * CLI or Use automatic. The controller runs one at a time, and the
+   * Providers group blocks each such control meanwhile. The state keeps the
+   * result also while the settings page is closed, until the user dismisses
+   * it or starts the next change.
+   */
+  providerChange: ProviderChangeState;
+};
+
+/** The kind of one change of the provider settings (issue 5.1). */
+export type ProviderChangeKind = "choose" | "clear" | "key-on" | "key-off";
+
+export type ProviderChangeState = {
+  /** The change that runs, or `null`. */
+  running: { provider: string; kind: ProviderChangeKind } | null;
+  /** The result of the last change of each provider. `error: null`: it worked. */
+  results: { [provider: string]: { kind: ProviderChangeKind; error: CoreError | null } };
 };
 
 export type Action =
@@ -236,7 +255,18 @@ export type Action =
   /** The result of an M4 settings read or save. It clears the error of that read. */
   | { type: "settingsValue"; value: SettingsValue }
   /** An M4 settings read starts (`error: null`) or failed. */
-  | { type: "settingsError"; read: SettingsRead; error: CoreError | null };
+  | { type: "settingsError"; read: SettingsRead; error: CoreError | null }
+  /** A change of the provider settings starts or ends (issue 5.1). */
+  | { type: "providerChangeStart"; provider: string; kind: ProviderChangeKind }
+  /** The change ends: its result replaces the result of its provider. */
+  | {
+      type: "providerChangeEnd";
+      provider: string;
+      kind: ProviderChangeKind;
+      error: CoreError | null;
+    }
+  /** The user dismisses the result of a provider. */
+  | { type: "providerChangeDismiss"; provider: string };
 
 /** One value of an M4 settings read, with its name. */
 export type SettingsValue = {
@@ -279,6 +309,7 @@ export const initialState: UiState = {
     roomDefaults: null,
     dataInfo: null,
   },
+  providerChange: { running: null, results: {} },
 };
 
 export function reduce(state: UiState, action: Action): UiState {
@@ -340,6 +371,28 @@ export function reduce(state: UiState, action: Action): UiState {
       };
     case "settingsError":
       return withSettingsError(state, action.read, action.error);
+    case "providerChangeStart":
+      // A new change clears each older result.
+      return {
+        ...state,
+        providerChange: { running: { provider: action.provider, kind: action.kind }, results: {} },
+      };
+    case "providerChangeEnd":
+      return {
+        ...state,
+        providerChange: {
+          running: null,
+          results: {
+            ...state.providerChange.results,
+            [action.provider]: { kind: action.kind, error: action.error },
+          },
+        },
+      };
+    case "providerChangeDismiss": {
+      if (state.providerChange.results[action.provider] === undefined) return state;
+      const { [action.provider]: _gone, ...results } = state.providerChange.results;
+      return { ...state, providerChange: { ...state.providerChange, results } };
+    }
   }
 }
 

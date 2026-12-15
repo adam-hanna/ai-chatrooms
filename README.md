@@ -17,7 +17,7 @@ Version 1 runs on macOS 15 (Sequoia) or later, on a Mac with Apple silicon (M1 o
 
 Agents run on your subscription login. The app does not need an API key, and it does not store a credential. The app removes API-key variables (for example `ANTHROPIC_API_KEY`) from the environment of each agent, so that an agent cannot use a key by accident.
 
-The app checks each CLI and its login when it starts. If you log in to a CLI while the app runs, quit the app and start it again.
+The app checks each CLI and its login when it starts. If you log in to a CLI while the app runs, click **Check again** in Settings, group "Providers", or quit the app and start it again.
 
 The app finds each CLI in this order: the `PATH` of your login shell, then `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. You do not have to start the app from a terminal.
 
@@ -65,6 +65,16 @@ To remove the app:
 2. Delete its data: `~/Library/Application Support/dev.aichatrooms.app/` (the database and the logs).
 3. Delete the data of its webview: `~/Library/WebKit/dev.aichatrooms.app/` and `~/Library/Caches/dev.aichatrooms.app/`.
 4. The worktrees of the agents stay in each repository that a room used, in `<repository>/.aichatrooms/worktrees/`, each with a branch `aichatrooms/<room>/<member>`. Merge or keep the work that you want first. Then, in that repository, remove each worktree with `git worktree remove <path>` and its branch with `git branch -D <branch>`, and delete the folder `.aichatrooms/`. Do not delete the repository itself.
+
+## Settings
+
+Open **Settings** to see and change these groups. A change of a default changes no agent and no room that exists.
+
+- **Providers.** For each CLI: its status, the path and how the app found it, the version, the login state with the login command, and the route of the next agent (subscription or API key). The app warns when it was not tested with the version of a CLI; the CLI stays usable. **Choose CLI…** opens a file panel, and the app uses the program that you choose; **Use automatic** removes your choice. A variable `AICHATROOMS_CLI_<NAME>` (for example in your shell profile) wins over your choice, and the path then shows "set by an environment variable". After you log in to a CLI in a terminal, or install or update a CLI, click **Check again**. **Use my API key when there is no subscription login** is off by default. Before it goes on, the app asks you, because each turn on the key costs money on your own API account. When you turn it off, no new turn starts on the key, and an agent that runs a turn on the key stops its key process at the end of that turn. The agent then starts again on the subscription, or shows that the login is needed. When an agent does not confirm in time, the app tells you the count.
+- **Defaults for new agents.** The permission preset, the context policies, the compaction threshold and the worktree toggle of each new agent. For each role preset (for example "implementer"), you can also set a provider, a model and an effort. When you choose that role in the agent form (New room or Add agent), the form sets each of these fields that you did not change in it, and one line under the model says what it set. A model that the provider no longer offers gives the default model of the provider, and a provider that cannot run an agent now is not set.
+- **Defaults for new rooms.** The guardrails of a new room: the depth cap, the turns for each agent in one hour, the concurrent turns, the turn budget, the duplicate window and the routing timeout. The New room wizard starts with these values, and you can change them for one room.
+- **Notifications.** Five toggles: an agent needs approval, an agent stops with an error, a guardrail holds a message, a room is quiet (off by default), and an agent now uses your API key. The app shows a notice only when its window is not in front, about 10 seconds after the event. A notice holds only the room name, the agent name and the kind. **Send a test notification** sends one notice. If nothing shows, turn on notifications for the app in the macOS notification settings.
+- **Data.** The path and the size of the database, the log folder, and **Show in Finder** for each. **Export room** (see below).
 
 ## Export a room
 
