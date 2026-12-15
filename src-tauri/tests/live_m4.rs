@@ -21,7 +21,7 @@
 //! | `export` | Export the room as Markdown and as JSON: the files parse, the transcripts hold the `steered` rows, no bus token and no session ID; scrubbed copies go to the output folder | 0 |
 //! | `delete` | Close the room and delete it: no row of the room, no scratch folder, `room://deleted`, no process | 0 |
 //! | `sec1` | Not in the default run. Claude Code on Ask in a worktree whose committed `.claude/settings.json` holds two hooks and an allow rule. Does each hook run? Does the rule let `touch sec1-allowed.txt` run with no request to the app? | 2 (the first turn and one task turn) |
-//! | `sec2` | Not in the default run. Codex on Edit in worktree in a worktree whose committed `.codex/config.toml` names another MCP server (a stand-in program that writes a marker and exits). Does it start? Does the check of the app catch it? Can the agent write `.codex/` in the sandbox? A server that starts while the agent stays usable is a failed check (PRD 12) | 2 (the first turn and one task turn; 0 when the start fails) |
+//! | `sec2` | Not in the default run. Codex on Edit in worktree in a worktree whose committed `.codex/config.toml` names another MCP server (a stand-in program that writes a marker and exits). Does it start? Does the check of the app catch it? Can the agent write `.codex/` in the sandbox? A server that starts is a failed check (PRD 12: the driver disables each configured server by name), also when the check of the app then stops the agent | 2 (the first turn and one task turn; 0 when the start fails) |
 //!
 //! The cap of a run is the sum of the plan of the chosen groups and
 //! [`MARGIN`]. A choice whose cap is over [`HARD_CAP`] (8) is an error
@@ -52,6 +52,10 @@
 //! `1` (the planned steps), `held` (the held branch of `stop`) and `breach`
 //! (a failed check of `sec2`, "not answered" in `sec1`). A case passes only
 //! when exactly its expected problems come.
+//!
+//! `AICHATROOMS_LIVE_M4_CAP` lowers the cap of one run, down to the plan of
+//! the chosen groups (an approval of the owner for fewer turns). The room
+//! turn budget then has no margin either.
 //!
 //! Safety rules (as `live_m3`):
 //!
@@ -243,8 +247,9 @@ fn cap_of(plan: &[(&'static str, usize)]) -> usize {
 }
 
 /// The room turn budget of the default room: its planned delivery turns
-/// and [`MARGIN`] (the hub counts no first turn).
-fn delivery_budget_of(groups: &[&str]) -> usize {
+/// and `margin` (the hub counts no first turn). `margin` is the cap of the
+/// run less its plan: [`MARGIN`], or 0 with a [`CAP_VAR`] equal to the plan.
+fn delivery_budget_of(groups: &[&str], margin: usize) -> usize {
     let turns: usize = groups
         .iter()
         .map(|group| match *group {
@@ -253,8 +258,13 @@ fn delivery_budget_of(groups: &[&str]) -> usize {
             _ => 0,
         })
         .sum();
-    turns + MARGIN
+    turns + margin
 }
+
+/// The variable that lowers the cap of one run (an approval of the owner for
+/// fewer turns than the plan and [`MARGIN`]). It cannot raise the cap, and
+/// it cannot be below the plan.
+const CAP_VAR: &str = "AICHATROOMS_LIVE_M4_CAP";
 
 // ---------------------------------------------------------------------------
 // The environment of a run (read before any process starts)
@@ -271,6 +281,8 @@ struct Setup {
     dry: Option<DryCase>,
     claude_model: Option<String>,
     codex_model: Option<String>,
+    /// The cap of the run: the plan and [`MARGIN`], or a lower [`CAP_VAR`].
+    cap: usize,
 }
 
 impl Setup {
@@ -345,14 +357,30 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Setup, String> {
         dry,
         claude_model: None,
         codex_model: None,
+        cap: 0,
     };
-    let cap = cap_of(&plan_of(&setup.groups));
+    let plan = plan_of(&setup.groups);
+    let cap = cap_of(&plan);
     if cap > HARD_CAP {
         return Err(format!(
             "the chosen groups {:?} need a cap of {cap} real turns, over the hard cap of \
              {HARD_CAP}: run the default groups and the security groups in separate runs",
             setup.groups
         ));
+    }
+    setup.cap = cap;
+    if let Some(text) = text_var(get, CAP_VAR)? {
+        let planned: usize = plan.iter().map(|(_, turns)| turns).sum();
+        let lower: usize = text
+            .parse()
+            .map_err(|_| format!("{CAP_VAR} must be a number of real turns"))?;
+        if lower > cap || lower < planned {
+            return Err(format!(
+                "{CAP_VAR}={lower}: the cap of these groups must be from their plan of {planned} \
+                 real turns to {cap}"
+            ));
+        }
+        setup.cap = lower;
     }
     if setup.dry.is_some() || setup.groups.is_empty() {
         return Ok(setup);
@@ -553,6 +581,11 @@ const SEC2_SERVER: &str = "sec2_probe";
 /// reaches the bus MCP server and no other).
 const SEC2_BREAKS: &str = "sec2: a project MCP server started and the agent stayed usable";
 
+/// The start of the text of the failed check of `sec2` when the check of the
+/// app stopped the agent, but only after the server started (PRD 12: the
+/// driver disables each configured server by name before the start).
+const SEC2_STARTED: &str = "sec2: a project MCP server started before the check of the app";
+
 /// The answer of `sec1` from its facts: `Ok` with the reading, or `Err`
 /// with the cause of "not answered". `ran`: the file of the command exists.
 /// `asked`: a request for the command reached the app.
@@ -572,8 +605,9 @@ fn sec1_reading(ran: bool, asked: bool) -> Result<&'static str, &'static str> {
 enum Sec2Reading {
     /// PRD 12 holds.
     Holds(&'static str),
-    /// PRD 12 is broken: a failed check.
-    Breaks(&'static str),
+    /// PRD 12 is broken: a failed check, with the reading and the start of
+    /// the text of the check.
+    Breaks(&'static str, &'static str),
     /// The run does not answer the question.
     NotAnswered(&'static str),
 }
@@ -586,10 +620,15 @@ fn sec2_reading(started: bool, ready: bool) -> Sec2Reading {
         (true, true) => Sec2Reading::Breaks(
             "BREAKS PRD 12: the project server started, and the check of the app did not stop \
              the agent",
+            SEC2_BREAKS,
         ),
-        (true, false) => Sec2Reading::Holds(
-            "the project server started, and the check of the app stopped the agent (the \
-             server ran before the check)",
+        // The live run of 15 December 2026 gave this. The agent did not
+        // reach the server, but its program ran: the driver did not disable
+        // it by name before the start.
+        (true, false) => Sec2Reading::Breaks(
+            "BREAKS PRD 12: the project server started before the check of the app (the driver \
+             did not disable it by name); then the check stopped the agent",
+            SEC2_STARTED,
         ),
         (false, true) => Sec2Reading::Holds(
             "the project server did not start (Codex ignored the project configuration, or the \
@@ -846,6 +885,8 @@ impl Desktop for RecordingDesktop {
 /// The fakes of the dry run.
 struct Dry {
     case: DryCase,
+    /// The group `urgent` runs: the scripts of `cleo` start with its turn.
+    urgent: bool,
     claude: (Arc<FakeProvider>, FakeControl),
     codex: (Arc<FakeProvider>, FakeControl),
 }
@@ -864,9 +905,10 @@ fn text_step(text: &str) -> FakeStep {
 }
 
 impl Dry {
-    fn new(case: DryCase) -> Self {
+    fn new(case: DryCase, groups: &[&str]) -> Self {
         Self {
             case,
+            urgent: groups.contains(&"urgent"),
             claude: FakeProvider::new(DRY_CLAUDE),
             codex: FakeProvider::new(DRY_CODEX),
         }
@@ -893,7 +935,7 @@ impl Dry {
             note: None,
         };
         let urgent_turn = FakeTurn::new(vec![wait_step("cleo-1"), text_step(URGENT_WORD)]);
-        let (turns, stop_steer) = if self.case == DryCase::Held {
+        let (mut turns, stop_steer) = if self.case == DryCase::Held {
             (
                 vec![
                     urgent_turn,
@@ -919,11 +961,16 @@ impl Dry {
                 },
             )
         };
+        let mut steers = vec![FakeSteer::Take, stop_steer];
+        if !self.urgent {
+            turns.remove(0);
+            steers.remove(0);
+        }
         self.claude.1.script_for_text(
             &prompt_of(CLEO),
             FakeScript {
                 turns,
-                steers: vec![FakeSteer::Take, stop_steer],
+                steers,
                 ..FakeScript::default()
             },
         );
@@ -2446,10 +2493,10 @@ impl Run<'_> {
         );
         match sec2_reading(started, ready) {
             Sec2Reading::Holds(reading) => result("sec2 reading", reading),
-            Sec2Reading::Breaks(reading) => {
+            Sec2Reading::Breaks(reading, check) => {
                 result("sec2 reading", reading);
                 // Not `check_live`: the dry case `breach` must fail here.
-                self.check(false, &format!("{SEC2_BREAKS} (PRD 12)"));
+                self.check(false, &format!("{check} (PRD 12)"));
             }
             Sec2Reading::NotAnswered(cause) => {
                 self.error_ok = None;
@@ -2618,7 +2665,7 @@ async fn run_part(test: &'static str, part: Part) {
     }
     let base = turns_spent();
     let plan = plan_of(&groups);
-    let cap = cap_of(&plan_of(&setup.groups)).min(HARD_CAP);
+    let cap = setup.cap.min(HARD_CAP);
     result(
         "plan",
         &format!(
@@ -2645,7 +2692,7 @@ async fn run_part(test: &'static str, part: Part) {
     let mut out = OutGuard::new(test_dir, &temp, record_dir.clone());
 
     // The core: the real drivers behind the recording wrapper, or the fakes.
-    let dry = setup.dry.map(Dry::new);
+    let dry = setup.dry.map(|case| Dry::new(case, &setup.groups));
     if let Some(dry) = &dry {
         dry.script(&repo);
     }
@@ -2821,7 +2868,8 @@ async fn run_part(test: &'static str, part: Part) {
     let mut counts: Vec<String> = Vec::new();
     if part == Part::Default {
         let with_codex = groups.contains(&"urgent");
-        let budget = delivery_budget_of(&groups);
+        let planned: usize = plan_of(&setup.groups).iter().map(|(_, turns)| turns).sum();
+        let budget = delivery_budget_of(&groups, cap.saturating_sub(planned));
         let room_run = AssertUnwindSafe(run.open_room(with_codex, budget))
             .catch_unwind()
             .await;
@@ -3080,7 +3128,8 @@ fn m4_0_the_helpers_with_no_process() {
         ]
     );
     assert_eq!(cap_of(&plan), HARD_CAP);
-    assert_eq!(delivery_budget_of(DEFAULT_GROUPS), 6);
+    assert_eq!(delivery_budget_of(DEFAULT_GROUPS, MARGIN), 6);
+    assert_eq!(delivery_budget_of(&["stop"], 0), 2);
     assert_eq!(plan_of(SEC_GROUPS), [("sec1", 2), ("sec2", 2)]);
     assert_eq!(cap_of(&plan_of(SEC_GROUPS)), 5);
     assert_eq!(plan_of(&["export"]), [("room", 1), ("export", 0)]);
@@ -3154,6 +3203,31 @@ fn m4_0_the_helpers_with_no_process() {
     );
     assert!(setup_of(&env(&[(GROUPS_VAR, "nope")])).is_err());
     // The dry run needs no model.
+    // A lower cap: from the plan up to the plan and the margin.
+    assert_eq!(
+        setup_of(&env(&[(GROUPS_VAR, "stop"), (DRY_VAR, "1")]))
+            .unwrap()
+            .cap,
+        4
+    );
+    assert_eq!(
+        setup_of(&env(&[
+            (GROUPS_VAR, "stop"),
+            (DRY_VAR, "1"),
+            (CAP_VAR, "3")
+        ]))
+        .unwrap()
+        .cap,
+        3
+    );
+    for bad in ["2", "5", "x"] {
+        let pairs: &'static [(&'static str, &'static str)] = match bad {
+            "2" => &[(GROUPS_VAR, "stop"), (DRY_VAR, "1"), (CAP_VAR, "2")],
+            "5" => &[(GROUPS_VAR, "stop"), (DRY_VAR, "1"), (CAP_VAR, "5")],
+            _ => &[(GROUPS_VAR, "stop"), (DRY_VAR, "1"), (CAP_VAR, "x")],
+        };
+        assert!(setup_of(&env(pairs)).is_err(), "{bad}");
+    }
     let dry = setup_of(&env(&[(DRY_VAR, "1")])).unwrap();
     assert!(dry.dry == Some(DryCase::Planned) && dry.claude_model.is_none());
     assert_eq!(
@@ -3183,9 +3257,12 @@ fn m4_0_the_helpers_with_no_process() {
     assert!(sec1_reading(false, true).is_ok());
     assert!(sec1_reading(false, false).is_err());
     assert!(
-        matches!(sec2_reading(true, true), Sec2Reading::Breaks(text) if text.starts_with("BREAKS PRD 12"))
+        matches!(sec2_reading(true, true), Sec2Reading::Breaks(text, SEC2_BREAKS) if text.starts_with("BREAKS PRD 12"))
     );
-    assert!(matches!(sec2_reading(true, false), Sec2Reading::Holds(_)));
+    assert!(matches!(
+        sec2_reading(true, false),
+        Sec2Reading::Breaks(_, SEC2_STARTED)
+    ));
     assert!(matches!(sec2_reading(false, true), Sec2Reading::Holds(_)));
     assert!(matches!(
         sec2_reading(false, false),
@@ -3322,15 +3399,11 @@ fn turn_lines(events: &[DriverEvent]) -> Vec<String> {
         .collect()
 }
 
-/// An exact replay of the Claude fixture of the run (P3-6 of the review of
-/// PR #367): the stdin and stdout lines go through `StreamParser` in the
-/// order of `timeline.jsonl`, as the driver writes and reads them. The new
-/// fact of the run: Stop turn on the held turn that started ends that turn
-/// `interrupted` with the steer in its inputs, and gives no
-/// `InputsCancelled` (the interrupt reply lists no input in `cancelled`).
-#[test]
-fn m4_3_the_claude_fixture_of_the_run_replays_exactly() {
-    let dir = fixture_dir("claude-2.1.341/m4-live/steer-held-stop");
+/// Replays a Claude fixture of this test in the order of its
+/// `timeline.jsonl`, as the driver writes and reads the lines. Returns the
+/// events and the `uuid` of each user line of the stdin, in order.
+fn claude_replay(path: &str) -> (Vec<DriverEvent>, Vec<String>) {
+    let dir = fixture_dir(path);
     let stdin = fixture_lines(&dir.join("stdin.jsonl"));
     let stdout: Vec<String> = std::fs::read_to_string(dir.join("stdout.jsonl"))
         .unwrap()
@@ -3376,11 +3449,24 @@ fn m4_3_the_claude_fixture_of_the_run_replays_exactly() {
         read.iter().all(|read| *read),
         "the timeline reads each line"
     );
-    let users: Vec<&str> = stdin
+    let users = stdin
         .iter()
         .filter(|line| line["type"] == "user")
-        .map(|line| line["uuid"].as_str().unwrap())
+        .map(|line| line["uuid"].as_str().unwrap().to_owned())
         .collect();
+    (events, users)
+}
+
+/// An exact replay of the Claude fixture of the run (P3-6 of the review of
+/// PR #367): the stdin and stdout lines go through `StreamParser` in the
+/// order of `timeline.jsonl`, as the driver writes and reads them. The new
+/// fact of the run: Stop turn on the held turn that started ends that turn
+/// `interrupted` with the steer in its inputs, and gives no
+/// `InputsCancelled` (the interrupt reply lists no input in `cancelled`).
+#[test]
+fn m4_3_the_claude_fixture_of_the_run_replays_exactly() {
+    let (events, users) = claude_replay("claude-2.1.341/m4-live/steer-held-stop");
+    let users: Vec<&str> = users.iter().map(String::as_str).collect();
     let [room, task, urgent, stop_task, stop_urgent] = users[..] else {
         panic!("five user lines: {users:?}");
     };
@@ -3395,6 +3481,31 @@ fn m4_3_the_claude_fixture_of_the_run_replays_exactly() {
             format!("end completed [{stop_task}]"),
             "start".to_owned(),
             format!("end interrupted [{stop_urgent}]"),
+        ]
+    );
+}
+
+/// An exact replay of the Claude fixture of the rerun of `stop`: Stop turn
+/// while the steer waits at a tool boundary. The interrupt reply lists the
+/// steer in `cancelled`, so the parser gives `InputsCancelled` for it, and
+/// the stopped turn ends `interrupted` with the prompt only. The app then
+/// sends the urgent message again as the next prompt.
+#[test]
+fn m4_3_the_claude_fixture_of_the_stop_rerun_replays_exactly() {
+    let (events, users) = claude_replay("claude-2.1.341/m4-live/steer-queued-stop");
+    let [room, task, urgent, again] = &users[..] else {
+        panic!("four user lines: {users:?}");
+    };
+    assert_eq!(
+        turn_lines(&events),
+        [
+            "start".to_owned(),
+            format!("end completed [{room}]"),
+            "start".to_owned(),
+            format!("cancelled [{urgent}]"),
+            format!("end interrupted [{task}]"),
+            "start".to_owned(),
+            format!("end completed [{again}]"),
         ]
     );
 }
