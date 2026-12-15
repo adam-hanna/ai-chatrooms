@@ -2229,9 +2229,15 @@ impl McpIsolation {
 /// entry of [`off_entry`] is valid whether or not a layer defines its name, so
 /// the driver turns off each name that it sees.
 ///
-/// The transport of each server is the transport of its entries: `Url` when
-/// an entry has `url` and no entry has `command`, else `Command`. Entries
-/// with both transports are not valid in Codex when they merge.
+/// The transport of each server comes from one group of entries, the first
+/// group that has the name: the layers that are not project layers (the
+/// user's own definition), then the project layers, then
+/// `config.mcp_servers`. In the group: `Url` when an entry has `url` and no
+/// entry has `command`, else `Command`. A project layer thus cannot change
+/// the transport of a server of the user: with the transport of the project
+/// layer, each load where that layer is off (the status list, #370) would
+/// have two transports and fail (review of #368). Entries with both
+/// transports in one group are not valid in Codex when they merge.
 ///
 /// The result has no `layers` list, or no layer that is not a project layer:
 /// an error. Without `layers`, the driver cannot see the project layers that
@@ -2240,10 +2246,12 @@ impl McpIsolation {
 /// result.
 pub fn mcp_isolation_from_config_read(result: &Value) -> Result<McpIsolation, ProtocolError> {
     const WHAT: &str = "the config/read result";
-    // Per name: (an entry has `command`, an entry has `url`).
-    let mut seen: std::collections::BTreeMap<String, (bool, bool)> =
-        std::collections::BTreeMap::new();
-    let mut add = |config: &Value| -> Result<(), ProtocolError> {
+    // Per group (0: not a project layer, 1: a project layer, 2:
+    // `config.mcp_servers`) and per name: (an entry has `command`, an entry
+    // has `url`).
+    type Kinds = std::collections::BTreeMap<String, (bool, bool)>;
+    let mut groups: [Kinds; 3] = Default::default();
+    let add = |seen: &mut Kinds, config: &Value| -> Result<(), ProtocolError> {
         let config = config
             .as_object()
             .ok_or(ProtocolError::shape(WHAT, "a `config` is not an object"))?;
@@ -2271,9 +2279,12 @@ pub fn mcp_isolation_from_config_read(result: &Value) -> Result<McpIsolation, Pr
             )),
         }
     };
-    add(result
-        .get("config")
-        .ok_or(ProtocolError::shape(WHAT, "no `config` object"))?)?;
+    add(
+        &mut groups[2],
+        result
+            .get("config")
+            .ok_or(ProtocolError::shape(WHAT, "no `config` object"))?,
+    )?;
     let layers = result
         .get("layers")
         .and_then(Value::as_array)
@@ -2285,12 +2296,18 @@ pub fn mcp_isolation_from_config_read(result: &Value) -> Result<McpIsolation, Pr
             .and_then(|name| name.get("type"))
             .and_then(Value::as_str)
             .ok_or(ProtocolError::shape(WHAT, "a layer has no `name.type`"))?;
-        if kind != "project" {
+        let group = if kind == "project" {
+            1
+        } else {
             other_layers += 1;
-        }
-        add(layer
-            .get("config")
-            .ok_or(ProtocolError::shape(WHAT, "a layer has no `config` object"))?)?;
+            0
+        };
+        add(
+            &mut groups[group],
+            layer
+                .get("config")
+                .ok_or(ProtocolError::shape(WHAT, "a layer has no `config` object"))?,
+        )?;
     }
     // Codex 0.177.4 always lists the system layer and the user layer.
     if other_layers == 0 {
@@ -2299,16 +2316,24 @@ pub fn mcp_isolation_from_config_read(result: &Value) -> Result<McpIsolation, Pr
             "`layers` has no layer that is not a project layer",
         ));
     }
+    let names: std::collections::BTreeSet<&String> =
+        groups.iter().flat_map(|group| group.keys()).collect();
     Ok(McpIsolation {
-        disabled_servers: seen
+        disabled_servers: names
             .into_iter()
-            .map(|(name, (command, url))| OffServer {
-                name,
-                transport: if url && !command {
-                    OffTransport::Url
-                } else {
-                    OffTransport::Command
-                },
+            .map(|name| {
+                let (command, url) = groups
+                    .iter()
+                    .find_map(|group| group.get(name).copied())
+                    .unwrap_or_default();
+                OffServer {
+                    name: name.clone(),
+                    transport: if url && !command {
+                        OffTransport::Url
+                    } else {
+                        OffTransport::Command
+                    },
+                }
             })
             .collect(),
     })
@@ -4128,9 +4153,12 @@ mod tests {
             params["config"]["mcp_servers"]["http_tool"],
             json!({ "url": OFF_URL, "enabled": false })
         );
-        // A name with both transports in two layers: not valid in Codex when
-        // the two merge, with or without the entry of the driver. The driver
-        // sends `command`.
+        // A name with both transports in two layers (review of #368): the
+        // entry of the user layer decides, so a repository cannot make the
+        // entry of the driver conflict with the user's own server. The
+        // driver entry is then valid with the user entry alone (each load
+        // where the project layer is off). A load with both layers is not
+        // valid in Codex itself.
         let both = json!({
             "config": { "mcp_servers": { "x": { "url": "https://example.com" } } },
             "layers": [
@@ -4140,15 +4168,66 @@ mod tests {
                   "config": { "mcp_servers": { "x": { "url": "https://example.com" } } } },
             ],
         });
+        let isolation = mcp_isolation_from_config_read(&both).unwrap();
         assert_eq!(
-            mcp_isolation_from_config_read(&both)
-                .unwrap()
-                .disabled_servers,
+            isolation.disabled_servers,
             [OffServer {
                 name: "x".into(),
-                transport: OffTransport::Command,
+                transport: OffTransport::Url,
             }]
         );
+        let params = thread_start_params(&config(), &isolation).unwrap();
+        let entry = &params["config"]["mcp_servers"]["x"];
+        assert_eq!(
+            codex_transport(&merge(&json!({ "url": "https://example.com" }), entry)),
+            Ok("streamable_http")
+        );
+        // The other way: a stdio server of the user and an HTTP server of
+        // the project, also through the pruned parse.
+        let reverse = json!({
+            "config": { "mcp_servers": { "x": { "command": "x" } } },
+            "layers": [
+                { "name": { "type": "user" },
+                  "config": { "mcp_servers": { "x": { "command": "x" } } } },
+                { "name": { "type": "project" },
+                  "config": { "mcp_servers": { "x": { "url": "https://example.com" } } } },
+            ],
+        });
+        let line = json!({ "id": 4, "result": reverse }).to_string();
+        let Ok(Incoming::Response {
+            result: Ok(kept), ..
+        }) = parse_line(&line)
+        else {
+            panic!("{line}")
+        };
+        for read in [&reverse, &kept] {
+            assert_eq!(
+                mcp_isolation_from_config_read(read)
+                    .unwrap()
+                    .disabled_servers,
+                [OffServer {
+                    name: "x".into(),
+                    transport: OffTransport::Command,
+                }]
+            );
+        }
+        // A name only in a project layer: that layer decides. A name only in
+        // `config.mcp_servers`: that entry decides.
+        let only = json!({
+            "config": { "mcp_servers": { "e": { "url": "https://e" } } },
+            "layers": [
+                { "name": { "type": "project" },
+                  "config": { "mcp_servers": { "p": { "url": "https://p" } } } },
+                { "name": { "type": "user" }, "config": {} },
+            ],
+        });
+        let transports: Vec<OffTransport> = mcp_isolation_from_config_read(&only)
+            .unwrap()
+            .disabled_servers
+            .iter()
+            .map(|server| server.transport)
+            .collect();
+        assert_eq!(transports, [OffTransport::Url, OffTransport::Url]);
         // The two values cannot start or reach anything.
         assert_eq!(OFF_COMMAND, "/dev/null");
         assert!(OFF_URL.starts_with("http://") && OFF_URL.contains(".invalid/"));
