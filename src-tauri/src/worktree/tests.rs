@@ -786,12 +786,17 @@ async fn ensure_refuses_a_folder_inside_a_repository() {
 }
 
 /// Sets a smudge filter for each file of the repository.
+///
+/// The filter is in the global file of the user (`GIT_CONFIG_GLOBAL` of the
+/// fixture): `git worktree add` runs only the filters of the user (issue
+/// #360).
 fn smudge(f: &Fixture, repo: &Path, command: &str, required: bool) {
-    f.sh(repo, &["config", "filter.test.smudge", command]);
+    f.sh(repo, &["config", "--global", "filter.test.smudge", command]);
     f.sh(
         repo,
         &[
             "config",
+            "--global",
             "filter.test.required",
             if required { "true" } else { "false" },
         ],
@@ -1120,9 +1125,13 @@ impl Markers {
     /// A program `<name>.sh` that appends a line to `<name>.ran`. With
     /// `filter`, it then copies its input to its output, as a filter does.
     fn program(&self, name: &str, filter: bool) -> String {
+        self.program_with(name, if filter { "exec cat" } else { "exit 0" })
+    }
+
+    /// [`Markers::program`] that then runs `tail`.
+    fn program_with(&self, name: &str, tail: &str) -> String {
         let path = self.dir.join(format!("{name}.sh"));
         let ran = self.dir.join(format!("{name}.ran"));
-        let tail = if filter { "exec cat" } else { "exit 0" };
         std::fs::write(
             &path,
             format!("#!/bin/sh\necho \"$*\" >> '{}'\n{tail}\n", ran.display()),
@@ -1287,6 +1296,16 @@ async fn a_dot_git_link_that_points_elsewhere_fails_closed() {
             let dot_git = dot_git.clone();
             Box::new(move || std::fs::write(&dot_git, "not a link\n").unwrap())
         }),
+        // A git folder that is not in `<common dir>/worktrees/`, with a
+        // `gitdir` file that points back to the `.git` file.
+        ("does not point to its own git folder", {
+            let (dot_git, fake) = (dot_git.clone(), f.root.join("fake-git-dir"));
+            Box::new(move || {
+                std::fs::create_dir_all(&fake).unwrap();
+                std::fs::write(fake.join("gitdir"), format!("{}\n", dot_git.display())).unwrap();
+                std::fs::write(&dot_git, format!("gitdir: {}\n", fake.display())).unwrap();
+            })
+        }),
     ];
     for (reason, plant) in cases {
         std::fs::remove_file(&dot_git).unwrap();
@@ -1360,19 +1379,16 @@ async fn a_nested_repository_in_the_worktree_is_never_entered() {
     assert_eq!(status.dirty, Some(true), "a staged gitlink is a change");
     assert_eq!(f.git.remove(&plan, false).await, Err(WorktreeError::Dirty));
     markers.assert_none_ran("a call entered the staged nested repository");
-    // A committed gitlink: the worktree is clean, and git refuses to remove
-    // a worktree with a submodule before its own clean check.
+    // A committed gitlink: the worktree is clean, but the changes of the
+    // nested repository are not known, so a delete needs force.
     f.sh(&plan.path, &["commit", "-q", "-m", "sub"]);
     touch_old(&plan.path);
     markers.clear();
     assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(false));
-    assert!(matches!(
+    assert_eq!(
         f.git.remove(&plan, false).await,
-        Err(WorktreeError::Git {
-            step: "worktree remove",
-            ..
-        })
-    ));
+        Err(WorktreeError::ChangesNotKnown)
+    );
     markers.assert_none_ran("a call entered the committed nested repository");
     // An untracked nested repository.
     f.sh(&plan.path, &["rm", "-q", "--cached", "sub"]);
@@ -1433,8 +1449,16 @@ async fn inspect_runs_no_program_of_the_repository() {
     // The files did not change: with no clean filter, git compares the
     // bytes of each file with the commit.
     assert!(!info.dirty, "{info:?}");
+    // Each file has a filter attribute: a change is not known.
     std::fs::write(repo.join("data.txt"), "changed").unwrap();
-    assert!(f.git.inspect(&repo).await.dirty);
+    let info = f.git.inspect(&repo).await;
+    assert!(!info.dirty);
+    assert_eq!(info.error.as_deref(), Some(git::UNKNOWN_CHANGES));
+    // A new file is a change that no filter explains.
+    std::fs::write(repo.join("new.txt"), "new").unwrap();
+    let info = f.git.inspect(&repo).await;
+    assert!(info.dirty);
+    assert_eq!(info.error, None);
     f.git.toplevel(&repo).await.unwrap();
     markers.assert_none_ran("inspect ran a program of the repository");
 }
@@ -1501,45 +1525,112 @@ async fn no_call_fires_a_hook_or_the_fsmonitor_of_any_configuration() {
     f.assert_each_run_ended().await;
 }
 
-/// The clean filter of the configuration does not run at `status` or at
-/// `git worktree remove`. `git worktree add` keeps the filters: the checkout
-/// needs them (git-lfs, git-crypt).
+/// A filter that changes the content, as git-lfs and git-crypt do (rot13).
+const ROT13: &str = "exec tr 'A-Za-z' 'N-ZA-Mn-za-m'";
+
+/// Review of PR #363, P1-1. A content filter of the user changes the bytes
+/// of a file. `git worktree add` runs the smudge filter of the user (the
+/// checkout needs it), and no other call runs a filter. Each file then
+/// differs from its blob when git reads it again with the clean filter off,
+/// so a clean worktree gives "not known", not dirty. A real change of a
+/// file with no filter attribute still gives dirty.
 #[tokio::test]
-async fn only_worktree_add_runs_a_filter() {
+async fn a_content_filter_gives_unknown_changes_and_never_runs() {
     let f = Fixture::new().await;
     let markers = Markers::new(&f);
-    let repo = filtered_repo(&f);
-    f.sh(
-        &repo,
-        &[
-            "config",
-            "filter.test.smudge",
-            &markers.program("smudge", true),
-        ],
+    let repo = f.repo("repo");
+    let clean = markers.program_with("clean", ROT13);
+    let smudge = markers.program_with("smudge", ROT13);
+    f.sh(&repo, &["config", "--global", "filter.rot.clean", &clean]);
+    f.sh(&repo, &["config", "--global", "filter.rot.smudge", &smudge]);
+    f.commit(&repo, ".gitattributes", "*.bin filter=rot\n");
+    f.commit(&repo, "data.bin", "secret text");
+    assert_eq!(f.sh(&repo, &["show", "HEAD:data.bin"]), "frperg grkg");
+    let plan = f.plan(&repo, "impl", None);
+    markers.clear();
+    f.git.ensure(&plan, true).await.unwrap();
+    assert_eq!(markers.ran(), ["smudge"], "the checkout needs the filter");
+    assert_eq!(
+        std::fs::read_to_string(plan.path.join("data.bin")).unwrap(),
+        "secret text"
     );
-    f.sh(
-        &repo,
-        &[
-            "config",
-            "filter.test.clean",
-            &markers.program("clean", true),
-        ],
+    touch_old(&plan.path);
+    touch_old(&repo);
+    markers.clear();
+    let status = f.git.status(&plan).await.unwrap();
+    assert!(status.exists);
+    assert_eq!(
+        status.dirty, None,
+        "a clean worktree is not known, not dirty"
     );
-    f.sh(&repo, &["config", "filter.test.required", "true"]);
+    let info = f.git.inspect(&repo).await;
+    assert!(!info.dirty);
+    assert_eq!(info.error.as_deref(), Some(git::UNKNOWN_CHANGES));
+    assert_eq!(
+        f.git.remove(&plan, false).await,
+        Err(WorktreeError::ChangesNotKnown)
+    );
+    // A real change of a file with no filter attribute.
+    std::fs::write(plan.path.join("README.md"), "changed").unwrap();
+    assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(true));
+    assert_eq!(f.git.remove(&plan, false).await, Err(WorktreeError::Dirty));
+    markers.assert_none_ran("a call other than worktree add ran a filter");
+    f.git.remove(&plan, true).await.unwrap();
+    assert!(!plan.path.exists());
+    markers.assert_none_ran("remove ran a filter");
+}
+
+/// Review of PR #363, P2-3: `git worktree add` does not run a filter that
+/// the configuration of the repository defines (an agent with write access
+/// to the git folder could write it). The file stays as its blob.
+#[tokio::test]
+async fn worktree_add_runs_no_filter_of_the_repository_configuration() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = f.repo("repo");
+    f.commit(&repo, ".gitattributes", "*.bin filter=rot\n");
+    f.commit(&repo, "data.bin", "frperg grkg");
+    let smudge = markers.program_with("smudge", ROT13);
+    f.sh(&repo, &["config", "filter.rot.smudge", &smudge]);
+    f.sh(&repo, &["config", "filter.rot.required", "true"]);
     markers.clear();
     let plan = f.plan(&repo, "impl", None);
     f.git.ensure(&plan, true).await.unwrap();
-    assert!(
-        markers.ran().contains(&"smudge".to_owned()),
-        "{:?}",
-        markers.ran()
+    assert_eq!(
+        std::fs::read_to_string(plan.path.join("data.bin")).unwrap(),
+        "frperg grkg"
     );
+    markers.assert_none_ran("worktree add ran a filter of the repository");
+}
+
+/// Review of PR #363, P2-1: the remove of a clean worktree makes its own
+/// check and then gives git `--force`, so git starts no `status` of its own.
+/// That run would get the settings of the repository only, not those of a
+/// clean filter in `config.worktree` of the worktree.
+#[tokio::test]
+async fn remove_starts_no_status_of_git_in_the_worktree() {
+    let f = Fixture::new().await;
+    let markers = Markers::new(&f);
+    let repo = f.repo("repo");
+    f.sh(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    let plan = f.plan(&repo, "impl", None);
+    f.git.ensure(&plan, true).await.unwrap();
+    f.sh(
+        &plan.path,
+        &[
+            "config",
+            "--worktree",
+            "filter.wt.clean",
+            &markers.program("clean", true),
+        ],
+    );
+    f.commit(&plan.path, ".gitattributes", "* filter=wt\n");
     touch_old(&plan.path);
     markers.clear();
     assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(false));
-    f.git.inspect(&repo).await;
     f.git.remove(&plan, false).await.unwrap();
-    markers.assert_none_ran("a call other than worktree add ran a filter");
+    assert!(!plan.path.exists());
+    markers.assert_none_ran("a remove ran the filter of the worktree");
 }
 
 /// The settings of each run also stop a transport: a fetch through the
@@ -1751,39 +1842,59 @@ async fn a_worktree_with_relative_links_passes_the_check() {
 
 #[test]
 fn neutralize_turns_off_each_filter_and_hook_name() {
-    let names = "core.bare\0filter.lfs.clean\0filter.lfs.smudge\0filter.a.b.process\0\
-                 hook.My.Hook.command\0hook.My.Hook.event\0hook.pre-commit.enabled\0\
-                 diff.x.textconv\0filter\0";
-    let settings = git::neutralize(names, true).unwrap();
-    assert_eq!(
-        settings,
-        [
-            "filter.a.b.clean=",
-            "filter.a.b.smudge=",
-            "filter.a.b.process=",
-            "filter.a.b.required=false",
-            "filter.lfs.clean=",
-            "filter.lfs.smudge=",
-            "filter.lfs.process=",
-            "filter.lfs.required=false",
-            "hook.My.Hook.enabled=false",
-            "hook.My.Hook.event=",
-        ]
-    );
-    // `git worktree add` keeps the filters.
-    assert_eq!(
-        git::neutralize(names, false).unwrap(),
-        ["hook.My.Hook.enabled=false", "hook.My.Hook.event="]
-    );
+    let listing = "local\0core.bare\0global\0filter.lfs.clean\0global\0filter.lfs.smudge\0\
+                   local\0filter.a.b.process\0worktree\0filter.w.clean\0system\0filter.s.smudge\0\
+                   global\0hook.My.Hook.command\0local\0hook.My.Hook.event\0\
+                   local\0hook.pre-commit.enabled\0local\0diff.x.textconv\0local\0filter\0";
+    let off = |name: &str| {
+        ["clean=", "smudge=", "process=", "required=false"]
+            .map(|rest| format!("filter.{name}.{rest}"))
+    };
+    let hooks = ["hook.My.Hook.enabled=false", "hook.My.Hook.event="];
+    let mut all: Vec<String> = ["a.b", "lfs", "s", "w"]
+        .iter()
+        .flat_map(|name| off(name))
+        .collect();
+    all.extend(hooks.map(str::to_owned));
+    assert_eq!(git::neutralize(listing, git::Filters::Off).unwrap(), all);
+    // `git worktree add` keeps only the filters of the system and global
+    // files of the user.
+    let mut add: Vec<String> = ["a.b", "w"].iter().flat_map(|name| off(name)).collect();
+    add.extend(hooks.map(str::to_owned));
+    assert_eq!(git::neutralize(listing, git::Filters::User).unwrap(), add);
     // A name that a `-c` setting cannot hold stops the run.
     assert_eq!(
-        git::neutralize("filter.a=b.clean\0", true),
+        git::neutralize("local\0filter.a=b.clean\0", git::Filters::Off),
         Err("a=b".to_owned())
     );
     assert_eq!(
-        git::neutralize("hook.x\u{FFFD}.command\0", false),
+        git::neutralize("global\0hook.x\u{FFFD}.command\0", git::Filters::User),
         Err("x\u{FFFD}".to_owned())
     );
+}
+
+#[test]
+fn the_status_output_gives_the_paths_that_a_filter_can_explain() {
+    assert_eq!(
+        git::filter_candidates(" M a.bin\0 M d/b c.bin\0"),
+        Some(vec!["a.bin", "d/b c.bin"])
+    );
+    assert_eq!(git::filter_candidates(""), Some(vec![]));
+    for output in [
+        "M  a.bin\0",
+        "MM a.bin\0",
+        "?? new\0",
+        " D gone\0",
+        "R  new\0old\0",
+        " T link\0",
+        " M a.bin\0A  b\0",
+    ] {
+        assert_eq!(git::filter_candidates(output), None, "{output:?}");
+    }
+    let filtered = git::filtered_paths(
+        "a.bin\0filter\0lfs\0b.txt\0filter\0unspecified\0c\0filter\0unset\0d\0filter\0set\0",
+    );
+    assert_eq!(filtered.into_iter().collect::<Vec<_>>(), ["a.bin", "d"]);
 }
 
 #[test]

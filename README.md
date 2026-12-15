@@ -46,6 +46,10 @@ When the working directory of an agent is in Documents, Desktop or Downloads, in
 
 The answer belongs to the signature of the app. An ad-hoc signature is different for each build. Thus after each update, macOS can ask again for each protected folder.
 
+### Git in the worktrees
+
+The app runs git in the worktrees of the agents with no hook, no `core.fsmonitor` program and no filter program of the repository. For a repository with content filters, such as Git LFS, the app thus cannot tell whether the filtered files changed: the member card then shows "Changes not known", and Delete worktree asks before it deletes the changes.
+
 ### Updates
 
 Version 1 has no automatic update. To update, download the DMG of the new release and drag the app to Applications again. Replace the old copy. The first start of the new copy needs the steps of "The first start" again, and macOS can ask again for folder access.

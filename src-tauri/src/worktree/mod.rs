@@ -48,6 +48,13 @@ pub enum WorktreeError {
     PathTaken(PathBuf),
     #[error("the worktree has uncommitted changes")]
     Dirty,
+    /// Issue #360: the app cannot tell whether the worktree has uncommitted
+    /// changes: only files with a content filter differ, or a folder holds
+    /// a nested repository. A delete needs `force`.
+    #[error(
+        "the app cannot tell whether the worktree has uncommitted changes (files with a content filter, or a nested repository); delete it with its changes"
+    )]
+    ChangesNotKnown,
     #[error("the worktree is in use: remove the agent or close the room first")]
     InUse,
     #[error("git failed at {step}: {message}")]

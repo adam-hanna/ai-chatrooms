@@ -13,8 +13,9 @@
 //! outside each sandbox, with the environment of the core. An agent can
 //! write the files of its worktree, and the wizard can name a folder that
 //! the user only unpacked. So no git run of the app runs a program or loads
-//! code that the configuration of a repository, a worktree or the user
-//! names, with one exception: the filters at `git worktree add`.
+//! code that the configuration of a repository or a worktree names. The one
+//! exception: the content filters of the system and global files of the
+//! user at `git worktree add`.
 //!
 //! [`command_args`] builds the arguments of each run, in one place:
 //! `--no-pager`, the settings of [`FIXED_CONFIG`] as `-c`, the settings of
@@ -29,10 +30,11 @@
 //! | `core.fsmonitor` | `-c core.fsmonitor=false` on each run. Also the global value of the user. |
 //! | `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=/dev/null`: git finds no hook. git reads `/dev/null` as the null device on each system. |
 //! | `hook.<name>.command` (configured hooks, git 2.54 and later) | `core.hooksPath` does not stop them. [`scan_config`] lists each name, and the run gets `hook.<name>.enabled=false` and `hook.<name>.event=` (an empty value clears the events). Each run that can fire a hook (all but the ref reads) gets the scan. |
-//! | `filter.<name>.clean`, `.smudge`, `.process` (with `.gitattributes` in the tree, `<git dir>/info/attributes`, `core.attributesFile`, `attr.tree`) | `status` and `git worktree remove` can run a clean filter. [`scan_config`] gives each filter name `clean=`, `smudge=`, `process=` (empty: off) and `required=false`. Exception: `git worktree add` keeps the filters, because the checkout needs them (git-lfs, git-crypt). They come from the configuration of the repository of the room, which the user chose and which no agent can write (PRD 6.4), or of the user. The review of #333 accepted this. |
+//! | `filter.<name>.clean`, `.smudge`, `.process` (with `.gitattributes` in the tree, `<git dir>/info/attributes`, `core.attributesFile`, `attr.tree`) | `status` can run a clean filter. [`scan_config`] gives each filter name `clean=`, `smudge=`, `process=` (empty: off) and `required=false`. Exception: at `git worktree add` a filter of the system or global file of the user stays ([`Filters::User`]), because the checkout needs it (git-lfs). With the clean filters off, a filtered file can differ with no change: [`dirty`] then gives "not known". |
 //! | `diff.external`, `diff.<driver>.command`, `diff.<driver>.textconv`, `GIT_EXTERNAL_DIFF` | Not reachable: the app runs no diff, log or show. `status --porcelain` does not use a diff driver. The variable is removed. |
 //! | `merge.<driver>.driver` | Not reachable: the app runs no merge. |
-//! | Submodules and nested repositories (`submodule.*`, a gitlink in the index, a nested `.git`) | `status --ignore-submodules=dirty`: git runs no command in a submodule and reads only its `HEAD`; a changed gitlink still counts as dirty (`all` would hide a staged gitlink). `-c submodule.recurse=false`. `git worktree remove` refuses a worktree with a submodule before its own clean check. |
+//! | Submodules and nested repositories (`submodule.*`, a gitlink in the index, a nested `.git`) | `status --ignore-submodules=dirty`: git runs no command in a submodule and reads only its `HEAD`; a changed gitlink still counts as dirty (`all` would hide a staged gitlink). `-c submodule.recurse=false`. A remove with no force refuses a worktree with a nested `.git` entry ([`WorktreeError::ChangesNotKnown`]). |
+//! | The clean check of `git worktree remove` | With no `--force`, git starts its own `status` with the settings of the scan of the repository only. The app makes its own check and then always gives git `--force`. |
 //! | The `.git` entry of an agent worktree | [`worktree_git_dir`] checks it before each run in the worktree: a regular file whose `gitdir:` is a folder of `<common dir>/worktrees/` that points back to it. Else the call fails with [`WorktreeError::UnsafeGitLink`]. The run then names that folder with `--git-dir` and `--work-tree`, so git never reads the `.git` entry. |
 //! | A discovered bare repository | `-c safe.bareRepository=explicit`. |
 //! | `safe.directory` | Not changed: it is a protection. The app does not widen it. |
@@ -201,8 +203,8 @@ enum Place<'a> {
 /// What a git run can do, and so which settings it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// Reads refs, configuration or the worktree list. It reads no file of
-    /// a checkout and fires no hook: only [`FIXED_CONFIG`].
+    /// Reads refs, configuration, attributes or the worktree list. It runs
+    /// no filter and fires no hook: only [`FIXED_CONFIG`].
     Refs,
     /// Reads the files of a checkout (`status`): also no filter and no
     /// configured hook ([`scan_config`]).
@@ -210,7 +212,8 @@ enum Kind {
     /// Changes refs or the worktree list: also no filter and no configured
     /// hook.
     Write,
-    /// `git worktree add`: no configured hook. The filters stay.
+    /// `git worktree add`: no configured hook, and only the filters of the
+    /// user ([`Filters::User`]).
     Add,
 }
 
@@ -253,7 +256,7 @@ impl<'a> Run<'a> {
     fn status(place: Place<'a>) -> Self {
         Self {
             place,
-            args: ["status", "--porcelain", "--ignore-submodules=dirty"]
+            args: ["status", "--porcelain", "-z", "--ignore-submodules=dirty"]
                 .into_iter()
                 .map(OsString::from)
                 .collect(),
@@ -300,14 +303,31 @@ fn command_args(place: Place<'_>, overrides: &[String], args: Vec<OsString>) -> 
     all
 }
 
-/// The settings that turn off each configured filter (with `filters`) and
-/// each configured hook, from the names of `git config --list`
-/// ([`scan_config`]). A name that a `-c` setting cannot hold (with `=`, or
-/// bytes that are not UTF-8) is an error: the run must not start.
-pub(super) fn neutralize(names: &str, filters: bool) -> Result<Vec<String>, String> {
+/// Which configured filters a run keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Filters {
+    /// No filter runs: `status`, `git worktree remove`, `update-ref`.
+    Off,
+    /// `git worktree add`: the filters of the system and global files of the
+    /// user stay (git-lfs). A filter that the configuration of the
+    /// repository or of the worktree defines is off, because an agent with
+    /// write access to the git folder could write it.
+    User,
+}
+
+/// The settings that turn off each configured hook and the filters of
+/// `filters`, from the output of `git config --null --name-only
+/// --show-scope --list` (pairs of scope and name; [`scan_config`]). A name
+/// that a `-c` setting cannot hold (with `=`, or bytes that are not UTF-8)
+/// is an error: the run must not start.
+pub(super) fn neutralize(listing: &str, filters: Filters) -> Result<Vec<String>, String> {
     let mut filter_names = BTreeSet::new();
     let mut hook_names = BTreeSet::new();
-    for key in names.split(['\0', '\n']).filter(|key| !key.is_empty()) {
+    let tokens: Vec<&str> = listing.split('\0').collect();
+    for pair in tokens.chunks(2) {
+        let [scope, key] = pair else {
+            continue;
+        };
         // git prints the section and the variable in lowercase, and the
         // subsection as it is.
         let Some((section, rest)) = key.split_once('.') else {
@@ -316,9 +336,11 @@ pub(super) fn neutralize(names: &str, filters: bool) -> Result<Vec<String>, Stri
         let Some((name, variable)) = rest.rsplit_once('.') else {
             continue;
         };
+        let user_scope = matches!(*scope, "system" | "global");
         match section {
             "filter"
-                if filters && matches!(variable, "clean" | "smudge" | "process" | "required") =>
+                if matches!(variable, "clean" | "smudge" | "process" | "required")
+                    && (filters == Filters::Off || !user_scope) =>
             {
                 filter_names.insert(name);
             }
@@ -352,18 +374,23 @@ pub(super) fn neutralize(names: &str, filters: bool) -> Result<Vec<String>, Stri
 }
 
 /// Lists the configuration of `place` (one `git config --list` with the
-/// fixed settings) and returns the settings of [`neutralize`]. The files
-/// that git reads for the configuration of a worktree are in the common git
-/// folder or are the files of the user, which no agent can write (PRD 6.4).
+/// fixed settings) and returns the settings of [`neutralize`].
+///
+/// Limit: the scan and the command are two git runs, so they read the
+/// configuration at two times. A filter or a hook that a writer adds
+/// between them is not off. The files of the configuration of a worktree
+/// are in the common git folder or are the files of the user; this design
+/// rests on the rule that no agent can write the git folder of the
+/// repository (`docs/design-m4.md`, section 12.1).
 async fn scan_config(
     git: &Git,
     place: Place<'_>,
     step: &'static str,
-    filters: bool,
+    filters: Filters,
 ) -> Result<Vec<String>, WorktreeError> {
     let scan = Run {
         place,
-        args: ["config", "--null", "--name-only", "--list"]
+        args: ["config", "--null", "--name-only", "--show-scope", "--list"]
             .into_iter()
             .map(OsString::from)
             .collect(),
@@ -406,7 +433,8 @@ pub(super) fn find_git(path_var: Option<&OsStr>, fallback: &Path) -> Option<Path
 async fn run(git: &Git, run: Run<'_>) -> Result<Output, WorktreeError> {
     let overrides = match run.kind {
         Kind::Refs => Vec::new(),
-        kind => scan_config(git, run.place, run.step, kind != Kind::Add).await?,
+        Kind::Add => scan_config(git, run.place, run.step, Filters::User).await?,
+        Kind::Content | Kind::Write => scan_config(git, run.place, run.step, Filters::Off).await?,
     };
     run_with(git, run, &overrides).await
 }
@@ -634,20 +662,146 @@ pub(super) async fn inspect(git: &Git, path: &Path) -> RepoInfo {
         }
         Err(error) => errors.push(error),
     }
+    let mut unknown = false;
     match dirty(git, Place::Dir(top)).await {
-        Ok(dirty) => info.dirty = dirty,
+        Ok(Changes::Clean) => {}
+        Ok(Changes::Changed) => info.dirty = true,
+        Ok(Changes::Unknown) => unknown = true,
         Err(error) => errors.push(error),
     }
     info.error = errors.first().map(ToString::to_string);
+    if unknown && info.error.is_none() {
+        info.error = Some(UNKNOWN_CHANGES.to_owned());
+    }
     info
+}
+
+/// The hint of `inspect` when the changes of the main checkout are not
+/// known (issue #360).
+pub(super) const UNKNOWN_CHANGES: &str = "The app cannot tell whether the files with a content \
+     filter (for example Git LFS) have uncommitted changes: it runs no filter program.";
+
+/// The answer of [`dirty`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Changes {
+    Clean,
+    /// A change that no content filter can explain.
+    Changed,
+    /// Only files with a `filter` attribute differ. With its clean filter
+    /// off, git compares the file with the blob of the index, so such a
+    /// file can differ with no change (issue #360).
+    Unknown,
+}
+
+/// The most paths that one `check-attr` run gets.
+const MAX_ATTR_PATHS: usize = 1000;
+
+/// The paths of the output of `git status --porcelain -z` that a clean
+/// filter could explain: each one is changed only in the work tree (` M`).
+/// `None` when an entry is a change that no filter explains: a staged
+/// change, a new, deleted or untracked file, a rename, a type change.
+pub(super) fn filter_candidates(output: &str) -> Option<Vec<&str>> {
+    let mut paths = Vec::new();
+    for entry in output.split('\0').filter(|token| !token.is_empty()) {
+        let code = entry.get(..2)?;
+        let path = entry.get(3..)?;
+        if code != " M" || path.is_empty() {
+            return None;
+        }
+        paths.push(path);
+    }
+    Some(paths)
+}
+
+/// The paths of the output of `git check-attr -z filter` whose `filter`
+/// attribute has a value.
+pub(super) fn filtered_paths(output: &str) -> BTreeSet<&str> {
+    let tokens: Vec<&str> = output.split('\0').collect();
+    tokens
+        .chunks(3)
+        .filter_map(|triple| match triple {
+            [path, "filter", value] if !matches!(*value, "unspecified" | "unset") => Some(*path),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Tells if the checkout at `place` has uncommitted changes, also untracked
 /// files. A submodule counts when its commit changed, not when its own files
 /// changed: git runs no command in it ([`Run::status`]).
-async fn dirty(git: &Git, place: Place<'_>) -> Result<bool, WorktreeError> {
+///
+/// `status` runs with each clean filter off. When each changed path has a
+/// `filter` attribute, the answer is [`Changes::Unknown`]: one more run,
+/// `git check-attr`, reads the attributes and runs no program.
+async fn dirty(git: &Git, place: Place<'_>) -> Result<Changes, WorktreeError> {
     let output = run_ok(git, Run::status(place)).await?;
-    Ok(!output.stdout.trim().is_empty())
+    if output.stdout.trim_matches('\0').trim().is_empty() {
+        return Ok(Changes::Clean);
+    }
+    let Some(paths) = filter_candidates(&output.stdout) else {
+        return Ok(Changes::Changed);
+    };
+    let checked = &paths[..paths.len().min(MAX_ATTR_PATHS)];
+    let mut args = vec![
+        OsString::from("check-attr"),
+        OsString::from("-z"),
+        OsString::from("filter"),
+        OsString::from("--"),
+    ];
+    args.extend(checked.iter().map(OsString::from));
+    let attributes = run_ok(
+        git,
+        Run {
+            place,
+            args,
+            step: "check-attr",
+            kind: Kind::Refs,
+        },
+    )
+    .await?;
+    let filtered = filtered_paths(&attributes.stdout);
+    Ok(if checked.iter().all(|path| filtered.contains(path)) {
+        Changes::Unknown
+    } else {
+        Changes::Changed
+    })
+}
+
+/// The most entries that [`has_nested_git`] reads.
+const MAX_WALK: usize = 200_000;
+
+/// Tells if a folder below `root` has a `.git` entry: a nested repository
+/// or a submodule. `git status` does not look into it, so its own changes
+/// are not known. Symbolic links are not followed. A tree with more than
+/// [`MAX_WALK`] entries, or a folder that cannot be read, counts as `true`.
+fn has_nested_git(root: &Path) -> bool {
+    let mut folders = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return true;
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_WALK {
+                return true;
+            }
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let is_root = folder == root;
+            if entry.file_name() == ".git" {
+                if is_root {
+                    continue;
+                }
+                return true;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(entry.path());
+            }
+        }
+    }
+    false
 }
 
 /// One entry of `git worktree list --porcelain`.
@@ -1379,16 +1533,16 @@ pub(super) async fn status(
     };
     let dirty = if exists {
         let git_dir = worktree_git_dir(&repo).map_err(|link| link.error(&plan.path))?;
-        Some(
-            dirty(
-                git,
-                Place::Worktree {
-                    git_dir: &git_dir,
-                    work_tree: &repo.path,
-                },
-            )
-            .await?,
-        )
+        let place = Place::Worktree {
+            git_dir: &git_dir,
+            work_tree: &repo.path,
+        };
+        match dirty(git, place).await? {
+            Changes::Clean => Some(false),
+            Changes::Changed => Some(true),
+            // Issue #360: not known (`docs/design-m4.md`, section 12.1).
+            Changes::Unknown => None,
+        }
     } else {
         None
     };
@@ -1439,10 +1593,24 @@ async fn remove_locked(
         git_dir: &git_dir,
         work_tree: &repo.path,
     };
-    if !force && dirty(git, place).await? {
-        return Err(WorktreeError::Dirty);
+    if !force {
+        // The clean check of the app. git then gets `--force`, so that it
+        // starts no `status` of its own, which would run with the settings
+        // of the repository only (issue #360).
+        match dirty(git, place).await? {
+            Changes::Changed => return Err(WorktreeError::Dirty),
+            Changes::Unknown => return Err(WorktreeError::ChangesNotKnown),
+            Changes::Clean => {}
+        }
+        let root = repo.path.clone();
+        let nested = tokio::task::spawn_blocking(move || has_nested_git(&root))
+            .await
+            .unwrap_or(true);
+        if nested {
+            return Err(WorktreeError::ChangesNotKnown);
+        }
     }
-    remove_entry(git, repo, plan, force).await?;
+    remove_entry(git, repo, plan, true).await?;
     // The folder of the room goes when it holds no other worktree.
     if let Some(room_dir) = repo.path.parent() {
         let _ = std::fs::remove_dir(room_dir);
