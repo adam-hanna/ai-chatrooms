@@ -116,6 +116,7 @@ Neither session stores these settings in full. A driver that leaves one out gets
 | `approvalPolicy` and `sandbox` | After a plain resume, the approval policy is the last value and the sandbox is the value of `thread/start` (#12) |
 | `config.projects."<cwd>".trust_level: "trusted"` | Without it, `thread/start` on Full auto writes a trust entry to the user's `config.toml` (#194) |
 | `config.projects."<folder>".trust_level` of the read for each other project folder of `config/read` | The thread then loads the same project layers as the read, and the disabled names match them (#368) |
+| `approvalsReviewer: "user"` (also on each `turn/start`) | A configuration layer or the account can set another reviewer; the approval requests must come to the app (#368 review) |
 | `model`, and the effort (`config.model_reasoning_effort`, or `effort` on the next `turn/start`) | The thread keeps the last values, also bad values (#10) |
 | The "Always allow" rules that the app keeps | `acceptForSession` is gone after a resume on a new process (#12) |
 
@@ -3051,12 +3052,12 @@ The live check `sec2` of `live_m4` (PR #367, codex-cli 0.177.4) found that a ser
 | Layer at the read | In the thread | Disabled names | `projects` entry |
 | --- | --- | --- | --- |
 | Not a project layer, on | On | Its names | None |
-| Not a project layer, off | Off | None | None |
+| Not a project layer, off | The start fails when it has servers: in 0.177.4 only a project layer can be off, so the driver cannot know whether it loads | None | None |
 | Project layer of the working directory, on or off | On (the working directory is trusted) | Its names | `"<cwd>": trusted` (#194) |
 | Project layer of another folder, on | On | Its names | `"<folder>": trusted` |
 | Project layer of another folder, off | Off | None (a disabled entry for a server that no loaded layer defines fails the start: "invalid transport") | `"<folder>": untrusted` |
 
-The names of `config.mcp_servers` go in the list too, as before. An entry for the folder of a layer comes first in the lookup of Codex, so the thread loads exactly the project layers of the read and the layer of the working directory. A layer of another folder thus keeps the trust that the files of the user give it, as before #368. A result with no `layers` list is an error, and no thread starts. A project layer with a server named `room` (the bus) is `InvalidConfig`, as for the user layer.
+The names of `config.mcp_servers` go in the list too, as before. A result with no layer that is not a project layer is an error (0.177.4 always lists the system layer and the user layer). An entry for the folder of a layer comes first in the lookup of Codex, so the thread loads exactly the project layers of the read and the layer of the working directory. A layer of another folder thus keeps the trust that the files of the user give it, as before #368. A result with no `layers` list is an error, and no thread starts. A project layer with a server named `room` (the bus) is `InvalidConfig`, as for the user layer.
 
 This covers a member with a worktree (the worktree is the project root, because it has a `.git` file), a member with no worktree in the root of the repository, a working directory below the root of a repository (the layers of the folders between), and `thread/resume` (Codex loads the layers again on each open: `load_for_resume` uses the same loader).
 
@@ -3064,9 +3065,10 @@ This covers a member with a worktree (the worktree is the project root, because 
 
 - A server that a configuration file gets between `config/read` and the open of the thread is not on the list: it starts. The same is true for a new `.codex` folder in a project folder. The check after the start finds the server, and the member goes to the error state. No request of the protocol reads the configuration and opens the thread in one step. A server that a file loses in that time fails the open with "invalid transport", and the driver reads again one time (#9).
 - After the open, Codex loads the MCP configuration of a loaded thread again only on its own triggers: `mcpServer/refresh`, a login change through the app-server, or a plugin change (`app-server/src/mcp_refresh.rs`). The driver sends none of these. Not tested: a change of a configuration file while a thread is loaded.
-- A folder spelling: Codex reports the `.codex` folder from the working directory as the driver sent it (normalized, not canonical). The driver compares the two paths as `Path` values. Not tested: a working directory with a symbolic link and a trust entry of the user for the other spelling.
+- A folder spelling: Codex reports the `.codex` folder from the working directory as the driver sent it (normalized, not canonical). The driver compares the two paths as `Path` values. For the trust, Codex looks up the canonical spelling of a folder first and the spelling of the request second.
+- The driver always turns off the servers of the layer of the working directory, because the thread `config` trusts that folder. In two cases the thread does not load that layer: a managed configuration gives the folder a trust level (Codex merges the managed configuration after the thread `config` when it computes the trust), or the user's configuration has a trust entry for the canonical spelling of a working directory that the app sends with another spelling (for example through a symbolic link). Codex then refuses the open with "invalid transport", the driver reads again one time, and the second refusal fails the start with `InvalidConfig` and a text that names these two causes. No server starts. Not tested live.
 
-**Other settings of a project layer** (from the same source; not tested live):
+**Other settings of a project layer** (from the same source; not tested live). This is not a full list. Issue #370 reviews the settings of a project layer that can change what an agent can do with no request.
 
 | Setting in `.codex/config.toml` of a project | State |
 | --- | --- |
@@ -3075,8 +3077,11 @@ This covers a member with a worktree (the worktree is the project root, because 
 | `model_provider`, `model_providers`, `openai_base_url`, `chatgpt_base_url`, `notify`, `profile`, `profiles`, `otel` | Codex removes them from each project layer (`PROJECT_LOCAL_CONFIG_DENYLIST`). |
 | `approval_policy`, `sandbox_mode`, `sandbox_workspace_write` | The driver sends `approvalPolicy` and `sandbox` on each open and `approvalPolicy` and `sandboxPolicy` on each `turn/start`. `approval_policy = "untrusted"` in any layer fails the open ("no longer supported"). |
 | Hooks | A hook of a project layer runs only when the user layer holds a trust hash for that hook (`codex-rs/hooks/src/engine/discovery.rs`, `config_rules.rs`). A project layer cannot set the hash. |
-| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. |
-| `shell_environment_policy` | It applies to the commands of the agent, in the sandbox of the preset. |
+| `approvals_reviewer` | The driver sends `approvalsReviewer: "user"` on each `thread/start`, `thread/resume` and `turn/start` (`ThreadStartParams`, `ThreadResumeParams`, `TurnStartParams`). The parameter comes before the configuration layers. The `thread/start` and `thread/resume` results report the reviewer of the thread (`approvalsReviewer`). Another value fails the start with `InvalidConfig`. A managed requirement that does not allow `user` fails the open. Not tested live. |
+| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. A rule applies to the commands of the agent. A command that an allow rule matches gets no approval request, and Codex runs it outside the sandbox (`core/src/exec_policy.rs`). Under review in #370. |
+| `shell_environment_policy` | It sets the environment of each command of the agent. This includes a command that the user accepts, which runs with no sandbox (PRD 12, "Allow once is wide on Codex"). Under review in #370. |
+| `plugins` | A project layer can turn an installed plugin on or off. The MCP servers of a plugin are in no `mcp_servers` table, so the driver cannot turn them off by name. The check after the start is the only barrier. Not tested. |
+| Not checked | `permissions` and `default_permissions` (permission profiles) against the `sandbox` of the open, `allow_login_shell`, `features.*` other than `apps`. The driver sends `sandboxPolicy` on each `turn/start`. |
 | Skills with MCP dependencies | Codex installs them only for a first-party client name. The client name of the app is `aichatrooms`. |
 
 ### Loaded threads (#205)

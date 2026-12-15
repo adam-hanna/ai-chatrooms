@@ -102,6 +102,20 @@ const BUS_FAILED: &str = "required MCP servers failed to initialize";
 /// removed before the start (#9). The driver reads the names again one time.
 const REMOVED_SERVER: &str = "invalid transport in mcp_servers.";
 
+/// The text of [`DriverError::InvalidConfig`] when the thread does not load a
+/// configuration layer that `config/read` showed, two times (#368).
+const LAYER_NOT_LOADED_TEXT: &str = "Codex did not load a configuration layer that it reported \
+     for the working directory, so the app cannot turn off its MCP servers. A trust level \
+     for the folder from a managed Codex configuration, or a trust entry in your Codex \
+     configuration for another spelling of the folder path (for example through a symbolic \
+     link), can cause this";
+
+/// The text of [`DriverError::InvalidConfig`] when the opened thread does not
+/// send its approval requests to the app (#368 review).
+const REVIEWER_TEXT: &str = "Codex does not send the approval requests of this thread to the \
+     app (the approvals reviewer is not \"user\"). A managed Codex configuration can require \
+     another reviewer";
+
 /// The driver of one Codex member.
 pub struct CodexDriver {
     member: MemberId,
@@ -645,6 +659,10 @@ async fn open_checked_thread(
             message: "the thread does not use the OpenAI model provider of the login".into(),
         });
     }
+    // The approval requests must come to the app (#368 review).
+    if thread.approvals_reviewer.as_deref() != Some(protocol::APPROVALS_REVIEWER) {
+        return Err(DriverError::InvalidConfig(REVIEWER_TEXT.into()));
+    }
     check_servers(server, key, &thread.id, options).await?;
     Ok(thread.id)
 }
@@ -695,6 +713,11 @@ async fn open_thread(
             .await?
         {
             Ok(result) => return Ok(result),
+            // The second "invalid transport": the thread did not load a layer
+            // that the read showed (#368). Its own text for the user.
+            Err(error) if retried && error.message.contains(REMOVED_SERVER) => {
+                return Err(DriverError::InvalidConfig(LAYER_NOT_LOADED_TEXT.into()));
+            }
             Err(error) if !retried && error.message.contains(REMOVED_SERVER) => {
                 tracing::debug!(
                     "a configured MCP server was removed; the driver reads the names again"

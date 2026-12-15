@@ -617,6 +617,7 @@ const RESULT: Keep = Keep::Object(
         ("nextCursor", TEXT),
         ("thread", THREAD),
         ("modelProvider", TEXT),
+        ("approvalsReviewer", TEXT),
         ("turn", ID_OBJECT),
         ("status", TEXT),
     ],
@@ -1433,6 +1434,7 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     params.insert("cwd".into(), json!(cwd));
     params.insert("approvalPolicy".into(), json!(approval_policy));
     params.insert("sandbox".into(), json!(sandbox));
+    params.insert("approvalsReviewer".into(), json!(APPROVALS_REVIEWER));
     params.insert("developerInstructions".into(), json!(cfg.instructions));
     if let Some(model) = &cfg.model {
         if model.is_empty() {
@@ -1443,6 +1445,16 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     params.insert("config".into(), Value::Object(config));
     Ok(params)
 }
+
+/// `approvalsReviewer` on each `thread/start`, `thread/resume` and
+/// `turn/start`: the approval requests come to the app, not to the automatic
+/// reviewer of Codex (`auto_review`). A configuration layer can set
+/// `approvals_reviewer`, and Codex can make `auto_review` the default of an
+/// account; the parameter comes before both (codex-cli 0.177.4,
+/// `ThreadStartParams`, `ThreadResumeParams`, `TurnStartParams`). The
+/// `thread/start` and `thread/resume` results report the reviewer that the
+/// thread uses: [`OpenedThread::approvals_reviewer`]. Not tested live.
+pub const APPROVALS_REVIEWER: &str = "user";
 
 /// The trust of the working directory for the thread `config` only (#194).
 ///
@@ -1464,6 +1476,9 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
 /// `disabled_servers` is a server of a layer that loads in the thread.
 fn project_trust(cwd: &str, pinned: &[ProjectTrust]) -> Value {
     let mut projects = Map::new();
+    // The entry of the working directory goes in last, so it wins over a pin
+    // with the same key. The reader never pins the working directory, so the
+    // order has no effect today.
     for pin in pinned {
         let level = if pin.trusted { "trusted" } else { "untrusted" };
         projects.insert(pin.folder.clone(), json!({ "trust_level": level }));
@@ -1591,6 +1606,7 @@ pub fn turn_start_params_with(
     let (approval_policy, _) = preset_settings(settings.preset);
     let mut params = turn_start_params(thread, input);
     params["approvalPolicy"] = json!(approval_policy);
+    params["approvalsReviewer"] = json!(APPROVALS_REVIEWER);
     params["sandboxPolicy"] = sandbox_policy(settings.preset);
     if let Some(model) = &settings.model {
         params["model"] = json!(model);
@@ -2139,8 +2155,11 @@ pub struct McpIsolation {
 ///   off, so its names are not sent: a disabled entry for a server that no
 ///   loaded layer defines fails `thread/start` ("invalid transport").
 ///
-/// The result has no `layers` list: an error. The driver cannot see the
-/// project layers that are off without it. The function reads only the layer
+/// The result has no `layers` list, or no layer that is not a project layer:
+/// an error. A layer that is off, is not a project layer and has servers: an
+/// error, because the driver cannot know whether it loads in the thread.
+/// Without `layers`, the driver cannot see the project layers that are off.
+/// The function reads only the layer
 /// type, the `.codex` folder of a project layer, the server names and whether
 /// `disabledReason` is set. Its errors hold no value of the result.
 pub fn mcp_isolation_from_config_read(
@@ -2154,6 +2173,7 @@ pub fn mcp_isolation_from_config_read(
         .and_then(Value::as_array)
         .ok_or(ProtocolError::shape(WHAT, "no `layers` list"))?;
     let mut project_trust = Vec::new();
+    let mut other_layers = 0;
     for layer in layers {
         let kind = layer
             .get("name")
@@ -2184,6 +2204,7 @@ pub fn mcp_isolation_from_config_read(
                 !off
             }
         } else {
+            other_layers += 1;
             !off
         };
         let config = layer
@@ -2195,6 +2216,16 @@ pub fn mcp_isolation_from_config_read(
             Some(Value::Object(servers)) => {
                 if loads {
                     names.extend(servers.keys().cloned());
+                } else if kind != "project" && !servers.is_empty() {
+                    // Only a project layer can be off in 0.177.4, and the
+                    // thread `config` changes only the trust of project
+                    // folders. A layer of another kind that is off can thus
+                    // load in the thread with servers that are not on the
+                    // list: fail closed.
+                    return Err(ProtocolError::shape(
+                        WHAT,
+                        "a layer that is off and is not a project layer has MCP servers",
+                    ));
                 }
             }
             Some(_) => {
@@ -2204,6 +2235,13 @@ pub fn mcp_isolation_from_config_read(
                 ));
             }
         }
+    }
+    // Codex 0.177.4 always lists the system layer and the user layer.
+    if other_layers == 0 {
+        return Err(ProtocolError::shape(
+            WHAT,
+            "`layers` has no layer that is not a project layer",
+        ));
     }
     names.sort();
     names.dedup();
@@ -2342,6 +2380,9 @@ pub struct OpenedThread {
     pub id: SessionId,
     /// `modelProvider`. The subscription route has `"openai"` (#32).
     pub model_provider: Option<String>,
+    /// `approvalsReviewer`: the reviewer of the approval requests of the
+    /// thread. The driver accepts only [`APPROVALS_REVIEWER`].
+    pub approvals_reviewer: Option<String>,
 }
 
 /// The reason of [`opened_thread`] for a `thread.id` that is not a text or
@@ -2365,6 +2406,10 @@ pub fn opened_thread(result: &Value) -> Result<OpenedThread, ProtocolError> {
         id: SessionId::from(id.as_str()),
         model_provider: result
             .get("modelProvider")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        approvals_reviewer: result
+            .get("approvalsReviewer")
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
@@ -3078,6 +3123,7 @@ mod tests {
                 "cwd": "/work/repo",
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
+                "approvalsReviewer": "user",
                 "developerInstructions": "the protocol card",
                 "model": "model-from-the-list",
                 "config": {
@@ -3332,7 +3378,11 @@ mod tests {
             model: None,
             effort: None,
         };
-        assert_eq!(turn_start_params_with(&thread, &input, &settings), recorded);
+        // The recording sent no `approvalsReviewer`; the driver sends `user`
+        // on each `turn/start` (#368 review).
+        let mut expected = recorded;
+        expected["approvalsReviewer"] = json!("user");
+        assert_eq!(turn_start_params_with(&thread, &input, &settings), expected);
     }
 
     #[test]
@@ -3868,7 +3918,8 @@ mod tests {
 
     /// The user layer and the other layers that are on: each name is turned
     /// off as before #368, also a name that only `config.mcp_servers` has. A
-    /// layer that is off and is not a project layer stays off in the thread.
+    /// layer that is off and is not a project layer: no names when it has no
+    /// servers, else an error (review of #368, P2-1).
     #[test]
     fn the_servers_of_the_user_layer_are_turned_off_as_before() {
         let cwd = Path::new("/work/repo");
@@ -3883,13 +3934,25 @@ mod tests {
                 ),
                 layer(
                     json!({ "type": "enterpriseManaged", "id": "a", "name": "b" }),
-                    &["cloud"],
+                    &[],
                     true,
                 ),
             ],
         );
         let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
         assert_eq!(names(&isolation), ["github", "mail", "managed", "profiled"]);
+        let result = read_result(
+            &["mail"],
+            vec![
+                user(&["mail"]),
+                layer(
+                    json!({ "type": "enterpriseManaged", "id": "a", "name": "b" }),
+                    &["cloud"],
+                    true,
+                ),
+            ],
+        );
+        assert!(mcp_isolation_from_config_read(&result, cwd).is_err());
         // The same names as the reader of #9, for a read with no project.
         let result = read_result(&["github", "mail"], vec![user(&["mail", "github"])]);
         assert_eq!(
@@ -3899,12 +3962,62 @@ mod tests {
             server_names_from_config_read(&result).unwrap()
         );
         // A project layer with the bus name: the start fails closed.
-        let result = read_result(&[], vec![project("/work/repo", &[SERVER_NAME], true)]);
+        let result = read_result(
+            &[],
+            vec![project("/work/repo", &[SERVER_NAME], true), user(&[])],
+        );
         let isolation = mcp_isolation_from_config_read(&result, cwd).unwrap();
         assert!(matches!(
             thread_start_params(&config(), &isolation),
             Err(DriverError::InvalidConfig(_))
         ));
+    }
+
+    /// Review of #368: each open and each turn asks for the user as the
+    /// reviewer of the approval requests, and the reader of the open result
+    /// gives the reviewer of the thread.
+    #[test]
+    fn each_open_and_each_turn_asks_for_the_user_as_the_approvals_reviewer() {
+        let thread = SessionId::from("t");
+        for params in [
+            thread_start_params(&config(), &disabled()).unwrap(),
+            thread_resume_params(&config(), &thread, &disabled()).unwrap(),
+        ] {
+            assert_eq!(params["approvalsReviewer"], "user");
+        }
+        let input = TurnInput {
+            id: InputId::from("in-1"),
+            text: "hello".into(),
+        };
+        for preset in [
+            PermissionPreset::Ask,
+            PermissionPreset::EditWorktree,
+            PermissionPreset::FullAuto,
+        ] {
+            let settings = TurnSettings {
+                preset,
+                model: None,
+                effort: None,
+            };
+            let params = turn_start_params_with(&thread, &input, &settings);
+            assert_eq!(params["approvalsReviewer"], "user", "{preset:?}");
+        }
+        // The recorded results of 0.158.0 report the reviewer.
+        let recorded = recorded_result("app-server-resume", "thread/resume");
+        assert_eq!(
+            opened_thread(&recorded)
+                .unwrap()
+                .approvals_reviewer
+                .as_deref(),
+            Some(APPROVALS_REVIEWER)
+        );
+        let other = json!({ "thread": { "id": "t" }, "approvalsReviewer": "auto_review" });
+        assert_eq!(
+            opened_thread(&other).unwrap().approvals_reviewer.as_deref(),
+            Some("auto_review")
+        );
+        let none = json!({ "thread": { "id": "t" } });
+        assert_eq!(opened_thread(&none).unwrap().approvals_reviewer, None);
     }
 
     #[test]
@@ -3926,6 +4039,12 @@ mod tests {
             json!({ "config": {}, "layers": [{ "name": { "type": "user" } }] }),
             json!({ "config": {}, "layers": [
                 { "name": { "type": "user" }, "config": { "mcp_servers": secret } }] }),
+            // No layer that is not a project layer (0.177.4 always sends the
+            // system layer and the user layer).
+            json!({ "config": {}, "layers": [] }),
+            json!({ "config": {}, "layers": [
+                { "name": { "type": "project", "dotCodexFolder": "/work/repo/.codex" },
+                  "config": {} }] }),
         ];
         for result in bad {
             let error = mcp_isolation_from_config_read(&result, cwd).unwrap_err();
@@ -3946,9 +4065,15 @@ mod tests {
     /// or the text of `disabledReason`.
     #[test]
     fn the_pruned_parse_keeps_the_layers_that_the_isolation_reads() {
+        // A parent layer that is off: a parse that dropped `disabledReason`
+        // would give it the trust `trusted` and take its names.
         let result = read_result(
             &["mail"],
-            vec![project("/work/repo", &["repo_tool"], true), user(&["mail"])],
+            vec![
+                project("/work/repo", &["repo_tool"], true),
+                project("/work", &["up_tool"], true),
+                user(&["mail"]),
+            ],
         );
         let line = json!({ "id": 3, "result": result }).to_string();
         let Ok(Incoming::Response {
@@ -4855,7 +4980,7 @@ mod tests {
         let resumed = recorded_result("app-server-resume", "thread/resume");
         assert_eq!(
             resumed.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["modelProvider", "thread"]
+            ["approvalsReviewer", "modelProvider", "thread"]
         );
         // `thread` keeps only `id`, `preview`, `cwd` and `updatedAt` (M3).
         assert!(
@@ -5254,7 +5379,8 @@ mod tests {
                 "params": { "threadId": "t", "turnId": "v1", "item": item } })
         };
         vec![
-            json!({ "id": 1, "result": { "thread": { "id": "t" }, "modelProvider": "openai" } }),
+            json!({ "id": 1, "result": { "thread": { "id": "t" }, "modelProvider": "openai",
+                "approvalsReviewer": "auto_review" } }),
             json!({ "id": 2, "result": { "turn": { "id": "v1" } } }),
             json!({ "id": 3, "result": { "status": "notLoaded" } }),
             json!({ "method": "thread/started", "params": { "thread": { "id": "t" } } }),

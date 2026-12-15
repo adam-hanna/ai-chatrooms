@@ -55,6 +55,9 @@
 #                        entry for a server of a layer that does not load
 #                        fails the open with "invalid transport".
 #   FAKE_CODEX_PROVIDER  `modelProvider` of an opened thread. Default: openai.
+#   FAKE_CODEX_REVIEWER  `approvalsReviewer` of an opened thread. Default: the
+#                        `approvalsReviewer` of the request, else `auto_review`
+#                        (the default that Codex 0.177.4 can give an account).
 #   FAKE_CODEX_MCP       ok (default); extra: `mail` is connected in
 #                        `mcpServerStatus/list`; extrastart: `mail` sends a
 #                        start status; nobus: the bus is not connected;
@@ -70,7 +73,9 @@
 #                        `thread/resume` sends the start statuses `starting`
 #                        of the bus and of `mail` and then fails with a
 #                        removed server, the second one works; nolayers:
-#                        `config/read` has `"layers": null` (an older CLI).
+#                        `config/read` has `"layers": null` (an older CLI);
+#                        ghostalways: each `thread/start` fails with a removed
+#                        server.
 #   FAKE_CODEX_INIT      refuse: `initialize` gets an error with a text that
 #                        names a configuration line and a path (#361).
 #   FAKE_CODEX_RESUME_OTHER  When set, `thread/resume` opens another thread.
@@ -244,6 +249,16 @@ running=
 
 send() {
 	printf '%s\n' "$1"
+}
+
+# The `approvalsReviewer` of the opened thread.
+reviewer() {
+	if [ -n "${FAKE_CODEX_REVIEWER:-}" ]; then
+		printf '%s' "$FAKE_CODEX_REVIEWER"
+		return
+	fi
+	asked=$(field "$line" approvalsReviewer)
+	printf '%s' "${asked:-auto_review}"
 }
 
 # The last string value of the key $2 in the line $1.
@@ -494,7 +509,7 @@ thread_open() {
 		if is_loaded "$thread"; then
 			# Codex keeps the old config: no start status.
 			printf '%s\n' "$thread" >>"$dir/loaded-resumes"
-			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalsReviewer\":\"$(reviewer)\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
 			return
 		fi
 		project_open || return
@@ -525,6 +540,10 @@ thread_open() {
 		send "{\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"error creating thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: room: handshake with $url failed\"}}"
 		return
 		;;
+	ghostalways)
+		send "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"failed to load configuration: invalid transport in mcp_servers.ghost\"}}"
+		return
+		;;
 	ghost)
 		if [ -z "$ghost_done" ]; then
 			ghost_done=1
@@ -534,7 +553,7 @@ thread_open() {
 		;;
 	esac
 	loaded="$loaded $thread"
-	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalsReviewer\":\"$(reviewer)\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
 	if [ "$1" = resume ]; then
 		send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
 		send "{\"method\":\"thread/goal/cleared\",\"params\":{\"threadId\":\"$thread\"},\"emittedAtMs\":1}"

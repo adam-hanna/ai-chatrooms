@@ -544,6 +544,18 @@ async fn start_fails_closed_for_each_failed_check() {
             vec![("FAKE_CODEX_MCP", "nolayers")],
             |error| matches!(error, DriverError::Protocol(text) if text.contains("layers")),
         ),
+        // The open fails two times with "invalid transport": the thread did
+        // not load a layer of the read. A text for the user (#368 review).
+        (vec![("FAKE_CODEX_MCP", "ghostalways")], |error| {
+            matches!(error, DriverError::InvalidConfig(text)
+                if text.contains("did not load a configuration layer") && !text.contains("ghost"))
+        }),
+        // The thread does not send its approval requests to the app (#368
+        // review): no thread starts.
+        (
+            vec![("FAKE_CODEX_REVIEWER", "auto_review")],
+            |error| matches!(error, DriverError::InvalidConfig(text) if text.contains("approval requests")),
+        ),
     ];
     for (vars, expected) in cases {
         let harness = Harness::new(&vars).await;
@@ -1154,7 +1166,7 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
     // A new process: resume the thread.
-    let (mut driver, _events) = harness.driver().await;
+    let (mut driver, mut events) = harness.driver().await;
     driver.resume(&cfg, &session).await.unwrap();
 
     let cwd = cfg.cwd.to_str().unwrap();
@@ -1189,6 +1201,17 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
     }
     // Only the bus started: the check passed on each open.
     assert_eq!(harness.requests("mcpServerStatus/list").len(), 2);
+    // Each open and each turn asks for the user as the approvals reviewer
+    // (#368 review). The fake gives `auto_review` to a request with none.
+    let (_, _, got) = turn(&mut driver, &mut events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    for params in opens {
+        assert_eq!(params["approvalsReviewer"], "user", "{params}");
+    }
+    assert_eq!(
+        harness.requests("turn/start")[0]["params"]["approvalsReviewer"],
+        "user"
+    );
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }
