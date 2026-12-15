@@ -2758,24 +2758,59 @@ fn l5_claude_json_stamp() -> Option<(u64, std::time::SystemTime)> {
 }
 
 /// The result text of the guard of `~/.claude.json`, and whether it changed.
+/// `claude_last`: the end of the last l5 step that started a Claude CLI. A
+/// change after it did not come from a Claude CLI of the run (the third run
+/// of 15 December 2026: the file changed about 5 minutes after the last
+/// Claude process of l5 stopped, while only `codex login status` ran).
 fn l5_claude_json_text(
     before: Option<(u64, std::time::SystemTime)>,
     after: Option<(u64, std::time::SystemTime)>,
+    claude_last: Option<std::time::SystemTime>,
 ) -> (bool, String) {
     if before == after {
-        (
+        return (
             false,
             "~/.claude.json has the same size and modification time (the file was not opened)"
                 .to_owned(),
-        )
-    } else {
-        (
-            true,
-            "WARNING: ~/.claude.json CHANGED during the l5 run (size or modification time; the \
-             file was not opened). A CLI wrote to the real HOME. Tell the orchestrator before \
-             any other run"
-                .to_owned(),
-        )
+        );
+    }
+    let late = match (after, claude_last) {
+        (Some((_, modified)), Some(last)) => modified
+            .duration_since(last)
+            .ok()
+            .filter(|late| *late > L5_GUARD_MARGIN),
+        _ => None,
+    };
+    let text = match late {
+        Some(late) => format!(
+            "WARNING: ~/.claude.json changed during the l5 run (size or modification time; the \
+             file was not opened). The change came {} s after the last l5 step that started a \
+             Claude CLI: no Claude CLI of the run ran then. Another program of the same user \
+             (for example a Claude Code session) can write this file. Compare with the child \
+             starts in core-{TEST_DIR}.log, and tell the orchestrator before any other run",
+            late.as_secs()
+        ),
+        None => "WARNING: ~/.claude.json CHANGED during the l5 run (size or modification time; \
+                 the file was not opened). A CLI of the run can have written to the real HOME. \
+                 Tell the orchestrator before any other run"
+            .to_owned(),
+    };
+    (true, text)
+}
+
+/// The margin of [`l5_claude_json_text`]: a change less than this after the
+/// last Claude step can come from that step.
+const L5_GUARD_MARGIN: Duration = Duration::from_secs(5);
+
+/// The end of the last l5 step that started a Claude CLI (a start, a turn
+/// or a credential check), for the guard of `~/.claude.json`.
+static L5_CLAUDE_LAST: std::sync::Mutex<Option<std::time::SystemTime>> =
+    std::sync::Mutex::new(None);
+
+/// Records the end of an l5 step that started a Claude CLI.
+fn l5_mark_claude_step() {
+    if let Ok(mut last) = L5_CLAUDE_LAST.lock() {
+        *last = Some(std::time::SystemTime::now());
     }
 }
 
@@ -3903,6 +3938,7 @@ async fn l5_steps(
         }
     }
     let live_after = l5.manager.live_children().len();
+    l5_mark_claude_step();
     ctx.answer(
         "L5.3",
         &format!(
@@ -3960,6 +3996,7 @@ async fn l5_steps(
     let methods = raw.methods.clone();
     raw.stop().await;
     l5.service.refresh().await;
+    l5_mark_claude_step();
     let reads_by_itself = before != after;
     ctx.answer(
         "L5.4",
@@ -3968,9 +4005,9 @@ async fn l5_steps(
              login {after}; the running process reads a changed login by itself: {}; \
              `account/updated` came: {}; the notifications of the process: {methods:?}; a new \
              process sees the subscription ({}). The factory starts a new shared process at a \
-             route change in either case (design-m4 6.3). When the running process reads the \
-             change, the open item of design-m4 6.3 applies: the Codex driver must react to \
-             `account/updated`",
+             route change and after a login problem in either case (design-m4 6.3). When the \
+             running process reads the change, the open item of design-m4 6.3 (a key stored \
+             while members run) applies",
             yes_no(reads_by_itself),
             yes_no(methods.contains_key("account/updated")),
             l5.statuses_text()
@@ -4114,17 +4151,26 @@ fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
     // The guard of ~/.claude.json compares the size and the modification
     // time only.
     let now = std::time::SystemTime::now();
-    let (changed, text) = l5_claude_json_text(Some((10, now)), Some((10, now)));
+    let (changed, text) = l5_claude_json_text(Some((10, now)), Some((10, now)), Some(now));
     assert!(!changed && !text.contains("WARNING"), "{text}");
     for after in [
         Some((11, now)),
         Some((10, now + Duration::from_secs(1))),
         None,
     ] {
-        let (changed, text) = l5_claude_json_text(Some((10, now)), after);
+        let (changed, text) = l5_claude_json_text(Some((10, now)), after, Some(now));
         assert!(changed && text.starts_with("WARNING"), "{text}");
+        assert!(text.contains("A CLI of the run can have written"), "{text}");
     }
-    assert!(!l5_claude_json_text(None, None).0);
+    // A change long after the last Claude step names the time and the other
+    // writers, and is still a warning.
+    let later = now + Duration::from_secs(300);
+    let (changed, text) = l5_claude_json_text(Some((10, now)), Some((11, later)), Some(now));
+    assert!(changed && text.starts_with("WARNING"), "{text}");
+    assert!(text.contains("300 s after the last l5 step"), "{text}");
+    let (_, text) = l5_claude_json_text(Some((10, now)), Some((11, later)), None);
+    assert!(text.contains("A CLI of the run can have written"), "{text}");
+    assert!(!l5_claude_json_text(None, None, None).0);
 }
 
 /// The helpers with no process and no CLI (CI runs this test). The trace
@@ -4708,7 +4754,8 @@ async fn m4_checks_l1_l2() {
         },
     );
     if let Some(before) = L5_CLAUDE_JSON.get() {
-        let (changed, text) = l5_claude_json_text(*before, l5_claude_json_stamp());
+        let claude_last = L5_CLAUDE_LAST.lock().ok().and_then(|last| *last);
+        let (changed, text) = l5_claude_json_text(*before, l5_claude_json_stamp(), claude_last);
         if changed {
             println!("\n!!!!!!!!!! LIVE {TEST}: {text} !!!!!!!!!!\n");
         }

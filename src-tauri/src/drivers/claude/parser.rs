@@ -2473,7 +2473,7 @@ mod tests {
     /// API key whose account has no credit gives an assistant line with
     /// `error: "billing_error"` (HTTP 400) and the `result` "Credit balance
     /// is too low" with `terminal_reason: "api_error"`. On the API-key route
-    /// it is `LoginNeeded` with the text of the key; on the subscription
+    /// it is `ApiKeyRefused` with the text of the app; on the subscription
     /// route it stays `Other` (#217: "credit" is not a limit).
     #[test]
     fn a_credit_refusal_on_the_key_route_is_a_refusal_of_the_key() {
@@ -2527,6 +2527,55 @@ mod tests {
                 })
             )));
         }
+    }
+
+    /// M4 (#325, L5.1): a paid turn on the API-key route, recorded live on
+    /// 15 December 2026 (`claude-2.1.341/api-key-turn/lines.jsonl`, IDs
+    /// zeroed): signal 2 of the turn (`apiKeySource: "ANTHROPIC_API_KEY"`,
+    /// `served_by_anthropic: true`) matches only the API-key route, and the
+    /// turn ends `Completed` with its usage. The turn has no
+    /// `rate_limit_event`: a turn on the key does not need one.
+    #[test]
+    fn a_paid_turn_on_the_key_route_has_the_signal_of_the_key() {
+        let path = fixtures_root().join("claude-2.1.341/api-key-turn/lines.jsonl");
+        let lines: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(!lines.iter().any(|line| line.contains("rate_limit_event")));
+        let mut parser = StreamParser::for_route(crate::model::Route::ApiKey);
+        parser.on_prompt_started(&InputId::from("in-1")).unwrap();
+        let parsed: Vec<Parsed> = lines.iter().flat_map(|line| parser.on_line(line)).collect();
+        assert!(
+            !parsed.iter().any(|item| matches!(
+                item,
+                Parsed::Invalid(_) | Parsed::Event(DriverEvent::Error { .. })
+            )),
+            "{parsed:?}"
+        );
+        let inits: Vec<&InitInfo> = parsed
+            .iter()
+            .filter_map(|item| match item {
+                Parsed::Init(init) => Some(init),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inits.len(), 1);
+        assert!(inits[0].route_signal(crate::model::Route::ApiKey));
+        assert!(!inits[0].route_signal(crate::model::Route::Subscription));
+        assert!(
+            parsed
+                .iter()
+                .any(|item| matches!(item, Parsed::Event(DriverEvent::Usage { output: 4, .. })))
+        );
+        assert!(parsed.iter().any(|item| matches!(
+            item,
+            Parsed::Event(DriverEvent::TurnCompleted {
+                stop: StopReason::Completed,
+                ..
+            })
+        )));
     }
 
     /// M4 (#371): a key that the API refused, on the API-key route (the

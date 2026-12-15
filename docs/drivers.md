@@ -3408,7 +3408,8 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 - Expired login, for the two CLIs. A safe test is not possible. The documented behaviour is above.
 - A long-lived session whose login expires in the middle.
 - A rate limit at the limit, for the two CLIs.
-- A turn with a real API key. Thus the value of `rate_limit_event`, `modelUsage` and `total_cost_usd` on a working API-key route is not known.
+- (Now tested.) A turn with a real API key: tested by L5 on 15 December 2026 ("L5: the API-key route (#325)"): a paid turn on the key gave no `rate_limit_event` (Claude Code) and no `account/rateLimits/updated` (Codex); the Claude `result` has `total_cost_usd` and `modelUsage` with `provider: "firstParty"` and `costBasis: "list"`.
+- Whether a running `codex app-server` reads a changed login by itself (L5.4, an optional owner step). The app does not depend on it ("L5: the API-key route (#325)", "The rule while L5.4 is not tested").
 - A login flow. No `login`, `logout` or `setup-token` command was run. It is not tested if `claude auth login` completes with no TTY, or if `account/login/start` works.
 - A claude.ai account or a ChatGPT account with no paid plan ("no subscription").
 - A turn with `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` or `_FOUNDRY`. A turn could use real cloud credentials of the user. Only the no-turn checks ran.
@@ -4423,37 +4424,52 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 
 ### L5: the API-key route (#325)
 
-**Status: partly proven.** L5 is a merge condition of issue #325 (design-m4 15.3). The orchestrator ran it two times on 15 December 2026 with the keys of the owner (Claude Code 2.1.341, codex-cli 0.177.4, models `haiku` and `gpt-5.6-luna`). Both keys were valid. Both accounts had no credit, so no paid turn completed. A successful paid turn is **not proven**. L5.4 is **not answered**: the owner was not at the machine for the ChatGPT login.
+**Status: proven, except L5.4.** L5 is a merge condition of issue #325 (design-m4 15.3). The orchestrator ran it three times on 15 December 2026 with the keys of the owner (Claude Code 2.1.341, codex-cli 0.177.4, models `haiku` and `gpt-5.6-luna`). A paid turn on the API-key route is **proven live** on both CLIs (run 3). L5.4 is **not tested**: the owner was not at the machine for the ChatGPT login in any run. The app does not depend on L5.4 (see "The rule while L5.4 is not tested" below). L5.4 stays an optional owner step.
 
 - Run 1 (`906775a`): 0 turns. The app read the Codex state `unknown` after `codex login --with-api-key`: 0.177.4 changed the text of `codex login status` (see "Codex: login state with no turn"). Fixed in `c1bc7a3`.
-- Run 2 (`c1bc7a3`): 2 of 2 turns spent, both failed on the account with no credit.
+- Run 2 (`c1bc7a3`): 2 of 2 turns spent. Both keys were valid, and both accounts had no credit: both turns failed. This found #371 (below).
+- Run 3 (`04472eb`): 2 of 2 turns spent. The owner added credit. Both turns completed.
 
-The scrubbed results of run 2:
+The scrubbed results (run 3, and the failed turns of run 2):
 
 | Check | Result |
 | --- | --- |
-| The logins of the owner are hidden | At the start: Claude Code `login_needed`, Codex `login_needed`; both opt-ins off. `~/.claude.json` did not change. |
+| The logins of the owner are hidden | At the start: Claude Code `login_needed`, Codex `login_needed`; both opt-ins off. |
 | Codex key login | `auth.json` is a file in the throwaway `CODEX_HOME`. `codex login status`: exit 0, shape "API key configured - <x> \| Authentication is checked when you send a request." The app reads `api_key`. |
 | Opt-in off | Both `ready` calls fail with the text that names the setting. |
 | Opt-in on | Both providers: route `ApiKey`, usable. |
-| L5.1, Claude Code, route signals (**proven live**) | Signal 1 (`initialize` `account`): `apiProvider "firstParty"`, `apiKeySource "ANTHROPIC_API_KEY"`, `tokenSource "none"`, no `subscriptionType`. Signal 2 (`system/init`): `apiKeySource "ANTHROPIC_API_KEY"`, `served_by_anthropic true`. `SessionReady { route: ApiKey }`. |
-| L5.1, the turn | An assistant line with `error: "billing_error"`, `api_error_status: 400`, `api_error_type: "invalid_request_error"`, `is_api_error_message: true`, text "Credit balance is too low"; then `result` with `subtype: "success"`, `is_error: true`, `terminal_reason: "api_error"`, `total_cost_usd: 0`, `modelUsage: {}`. No `rate_limit_event`. A direct API request with the same key: HTTP 400 "Your credit balance is too low to access the Anthropic API". The driver gave `Error(Other)` (fixed by #371, below). |
-| L5.2, Codex, route signals (**proven live**) | `account/read`: `account.type "apiKey"`. The thread: `modelProvider "openai"`. `SessionReady { route: ApiKey }`. |
-| L5.2, the turn | `thread/status/changed` `systemError`, then `error` with `codexErrorInfo: "usageLimitExceeded"`, `willRetry: false`, message "Quota exceeded. Check your plan and billing details.", and `turn/completed` `status: "failed"` with the same error. 0 `account/rateLimits/updated`. A direct API request with the same key: HTTP 429 `insufficient_quota` (`credit_balance_exhausted`). The driver gave `Error(RateLimited { resets_at: None })` (fixed by #371, below). |
-| L5.3, the opt-in off | Claude Code `LoginNeeded`, Codex `Other` (now `LoginNeeded`, below); both texts name the setting; 0 agent processes after; no turn after the opt-in went off. |
-| L5.4 | Not answered: the owner step did not come in 6 minutes. |
+| L5.1, Claude Code, route signals (**proven live**, runs 2 and 3) | Signal 1 (`initialize` `account`): `apiProvider "firstParty"`, `apiKeySource "ANTHROPIC_API_KEY"`, `tokenSource "none"`, no `subscriptionType`. Signal 2 (`system/init` of the turn): `apiKeySource "ANTHROPIC_API_KEY"`, `served_by_anthropic true`. `SessionReady { route: ApiKey }`. The driver checked the route of the start and of the turn. |
+| L5.1, the paid turn (**proven live**, run 3) | `result`: `subtype "success"`, `is_error false`, `terminal_reason "completed"`, `total_cost_usd` about 0.0048 (one short turn on `haiku`), `modelUsage` with `provider "firstParty"`, `costBasis "list"` and `costUSD`. `usage` has `fallback_credit: null`. **No `rate_limit_event`** in the turn. Driver events: `TurnStarted`, `TextDelta`, `Usage`, `TurnCompleted(Completed)`. Fixture: `tests/fixtures/claude-2.1.341/api-key-turn/lines.jsonl` (IDs zeroed). |
+| L5.1, no credit (run 2) | An assistant line with `error: "billing_error"`, `api_error_status: 400`, `api_error_type: "invalid_request_error"`, text "Credit balance is too low"; then `result` with `is_error: true`, `terminal_reason: "api_error"`, `total_cost_usd: 0`, `modelUsage: {}`. No `rate_limit_event`. Now `ApiKeyRefused` (#371, below). |
+| L5.2, Codex, route signals (**proven live**, runs 2 and 3) | `account/read`: `account.type "apiKey"`. The thread: `modelProvider "openai"`. `SessionReady { route: ApiKey }`. |
+| L5.2, the paid turn (**proven live**, run 3) | `turn/completed` `status "completed"`. `thread/tokenUsage/updated` with the token counts and `modelContextWindow`. No cost field. **0 `account/rateLimits/updated`** in the process. Driver events: `TurnStarted`, `TextDelta`, `Usage`, `TurnCompleted(Completed)`. The lines have the same kinds as on the subscription route, so no new fixture: the scrubbed `account/read` result is `REMOVED` in the record. |
+| L5.2, no credit (run 2) | `error` with `codexErrorInfo: "usageLimitExceeded"`, `willRetry: false`, "Quota exceeded. Check your plan and billing details.", then `turn/completed` `status: "failed"`. 0 `account/rateLimits/updated`. A direct API request with the same key gave HTTP 429 `insufficient_quota`. Now `ApiKeyRefused` (#371, below). |
+| L5.3, the opt-in off | Claude Code `LoginNeeded`, Codex `LoginNeeded` (run 3; `Other` in run 2, fixed); both texts name the setting; 0 agent processes after; no turn after the opt-in went off. |
+| L5.4 | Not tested: the owner step did not come in 6 minutes (runs 2 and 3). |
 | Clean-up and leaks | `codex logout` exit 0; the login folders are deleted; no file of the data folder, of the run or of the output folder holds a part of a key. |
+| The guard of `~/.claude.json` | Runs 1 and 2: no change. Run 3: `WARNING`, the modification time changed. The core log shows that the last Claude process of the run stopped about 5 minutes before the change; at the time of the change, only `codex login status` ran (the wait of L5.4). Thus a Claude CLI of the run did not write it. Another program of the same user can write this file, for example an interactive Claude Code session. The guard now prints the time from the last Claude step of `l5` to the change. |
+
+**Cost, usage and limits on the API-key route (run 3).** The app does not wait for a rate-limit signal on either route:
+
+- The context display uses the `Usage` event: Claude Code gives it from the `usage` of the `result`, and Codex from `thread/tokenUsage/updated`. Both came on the key route.
+- The rate-limit signals (`rate_limit_event` of Claude Code, `account/rateLimits/updated` of Codex) give only the reset time of a `RateLimited` error (#217: `on_rate_limit` in `drivers/claude/parser.rs`, `State::rate_reset` in `drivers/codex/server.rs`). With no signal, a `RateLimited` error has no reset time, and the supervisor holds the member for the backoff (`rate_limit_backoff` in `supervisor/machine/mod.rs`). A paid turn on the key gave neither signal.
+- Codex runs one shared process for each route, and `rate_reset` is in the state of one process. So a reset time of the subscription process never reaches a member on the key.
+- The app reads no cost field (`total_cost_usd`, `costUSD`, `costBasis`). It shows no cost and no plan meter.
 
 **How each CLI reports a refused key or an account with no credit (#371).** On the API-key route the driver gives `ErrorKind::ApiKeyRefused` with a text of the app (design-m4 6.3, "As built"):
 
 | CLI | No credit (valid key) | Refused key (invalid or revoked) |
 | --- | --- | --- |
-| Claude Code 2.1.341 | Tested live (above). The `result` text "Credit balance is too low". Fixture: `tests/fixtures/claude-2.1.341/api-key-refused/lines.jsonl` (IDs zeroed). | Spike #32 with a bogus key: `api_error_status: 401`, "Invalid API key · Fix external API key". Not tested live with a key that was valid and then revoked. |
-| codex-cli 0.177.4 | Tested live (above). `usageLimitExceeded` on the key route. Fixture: `tests/fixtures/codex-0.177.4/api-key-refused/lines.jsonl` (IDs zeroed). The CLI does not show the HTTP status or `insufficient_quota`, so the driver cannot tell "no credit" from another quota limit of the account: the text says "no credit or quota left". | HTTP 401 in `codexErrorInfo` (spike #32: `codex exec` with a bogus key; the text holds a masked key, so the app shows its own text). Not tested live on `codex app-server` with a stored key. |
+| Claude Code 2.1.341 | Tested live (run 2). The `result` text "Credit balance is too low". Fixture: `tests/fixtures/claude-2.1.341/api-key-refused/lines.jsonl` (IDs zeroed). | Spike #32 with a bogus key: `api_error_status: 401`, "Invalid API key · Fix external API key". Not tested live with a key that was valid and then revoked. |
+| codex-cli 0.177.4 | Tested live (run 2). `usageLimitExceeded` on the key route. Fixture: `tests/fixtures/codex-0.177.4/api-key-refused/lines.jsonl` (IDs zeroed). The CLI does not show the HTTP status or `insufficient_quota`, so the driver cannot tell "no credit" from another quota limit of the account: the text says "no credit or quota left". | HTTP 401 in `codexErrorInfo` (spike #32: `codex exec` with a bogus key; the text holds a masked key, so the app shows its own text). Not tested live on `codex app-server` with a stored key. |
 
 On the subscription route nothing changes: a Codex `usageLimitExceeded` is the plan limit (`RateLimited`), and a Claude "credit" text stays `Other` (#217).
 
-The next run needs accounts with credit (the owner added credit after run 2) to prove a successful paid turn: signal 2 of a paid turn, `rate_limit_event`, `total_cost_usd`, `modelUsage` and `account/rateLimits/updated` on the key route. L5.4 needs the owner at the machine.
+**Not tested** (L5):
+
+- L5.4: whether a running `codex app-server` reads a changed login by itself. It is an optional owner step of a later run (step 3 below). The app does not depend on it (below).
+- A refused key (HTTP 401) on the key route, live (the table above).
+- A `RateLimited` error on the key route.
 
 The group `l5` of `src-tauri/tests/live_m4_checks.rs`:
 
@@ -4462,7 +4478,7 @@ The group `l5` of `src-tauri/tests/live_m4_checks.rs`:
 | L5.1, Claude Code on `ANTHROPIC_API_KEY` | The route procedure of the app gives `ApiKey` with the keyed environment of Claude (only `ANTHROPIC_API_KEY` of the route variables). One turn through `ClaudeDriver` with its start check and its check of each turn. Signal 1 (the `account` of `initialize`: `apiProvider`, `apiKeySource`, `tokenSource`, and whether `subscriptionType` is there), signal 2 (`apiKeySource` and `served_by_anthropic` of `system/init`), the form of `rate_limit_event` (keys and types, and `status`), and the `result` (`subtype`, `is_error`, `terminal_reason`, `total_cost_usd`, `provider` and `costBasis` of `modelUsage`). |
 | L5.2, Codex on a stored key | `codex login --with-api-key` in the throwaway `CODEX_HOME`, then the route `ApiKey` with the stripped environment. One turn through `CodexDriver`. The route of `account/read`, `modelProvider` of the thread, the form of `account/rateLimits/updated`, and `turn/completed` (or an `error` with its `codexErrorInfo`). |
 | L5.3, the opt-in off | After the setting goes off, `ProviderService::ready` of each provider fails with the login error that names the setting. No agent process starts and no turn runs. |
-| L5.4, a new Codex login in a running `codex app-server` | A raw `codex app-server` starts on the stored key. The owner runs `codex login` (ChatGPT) in the same throwaway `CODEX_HOME`. The test asks `account/read` in the running process before and after, and counts the method names of the notifications of the process (for example `account/updated`). No turn. The factory starts a new shared process at each route change, whatever the answer (design-m4 6.3). The answer decides the open item of design-m4 6.3: see "The observation that decides L5.4" below. |
+| L5.4, a new Codex login in a running `codex app-server` | A raw `codex app-server` starts on the stored key. The owner runs `codex login` (ChatGPT) in the same throwaway `CODEX_HOME`. The test asks `account/read` in the running process before and after, and counts the method names of the notifications of the process (for example `account/updated`). No turn. The factory starts a new shared process at each route change, whatever the answer (design-m4 6.3). The app does not depend on the answer (see "The rule while L5.4 is not tested" above). The step is optional. |
 
 Safety rules of `l5`, in addition to the rules of the run below:
 
@@ -4495,10 +4511,10 @@ The steps of the owner:
      pnpm --dir <worktree> test:rust --test live_m4_checks -- --nocapture --test-threads=1
    ```
 
-3. When the test prints `LIVE OWNER STEP (L5.4)`, open a second terminal. Do not open it from the terminal of step 1: the second terminal must not have the keys. Run the printed command `CODEX_HOME='<folder>' codex login` there, and log in with ChatGPT. The test waits up to 6 minutes and spends no turn in this step. If the test ends before your login is complete, stop `codex login` with Ctrl-C in the second terminal.
+3. Optional (L5.4). When the test prints `LIVE OWNER STEP (L5.4)`, open a second terminal. Do not open it from the terminal of step 1: the second terminal must not have the keys. Run the printed command `CODEX_HOME='<folder>' codex login` there, and log in with ChatGPT. The test waits up to 6 minutes and spends no turn in this step. If the test ends before your login is complete, stop `codex login` with Ctrl-C in the second terminal. If you skip this step, the test waits 6 minutes and then ends the group: L5.1 to L5.3 keep their results, and L5.4 is "not answered".
 4. After the run, close the terminal of step 1. This removes the keys and the scrollback of the run.
 5. Read two lines of `results.md` in the output folder:
-   - `l5 guard of ~/.claude.json` must say "has the same size and modification time". A line with `WARNING` means that a CLI wrote to the real HOME: tell the orchestrator before any other run.
+   - `l5 guard of ~/.claude.json` must say "has the same size and modification time". A line with `WARNING` means that the file changed during the run: tell the orchestrator before any other run. When the line says that the change came long after the last Claude step of `l5`, a Claude CLI of the run did not write it (another program of the same user can write it, for example a Claude Code session). Close the other Claude Code sessions before the run to keep the guard clear.
    - `state files of the CLIs (not a failure)` must say that `[".claude.json"] did not change`.
 6. Send `results.md`. The orchestrator scrubs it (design-m4 11.2) before it goes into this file.
 
@@ -4514,9 +4530,17 @@ If the run stops before its end (Ctrl-C, a crash, a closed terminal), do the cle
 2. Check each PID that the run printed (the lines `LIVE l5 PIDs after …` and `LIVE l5: codex logout runs as pid …`). For each PID, run `ps -o pid,pgid,command -p <PID>`. If it shows a `claude`, `codex`, `bash` or `tee` line of the run, stop its process group with `kill -- -<PID>`. Never stop a process by its name, and never stop a PID that the run did not print.
 3. Close the terminal of step 1, and tell the orchestrator which step the run reached.
 
-The observation that decides L5.4. Read the line `RESULT L5.4` in `results.md`:
+**The rule while L5.4 is not tested.** The app does not depend on whether a running `codex app-server` reads a changed login by itself. The app's own check decides the route, and a process that can hold an old login gets no new driver:
 
-- "the running process reads a changed login by itself: no" (`account/read` gives the same route before and after the login): a running `codex app-server` keeps the login of its start. The restart of the shared process at a route change is necessary, and the open item of design-m4 6.3 is closed with no change.
-- "the running process reads a changed login by itself: yes" (the route before is `Some(ApiKey)` and after is `Some(Subscription)`): a running `codex app-server` reads a changed login with no restart. Then the open item of design-m4 6.3 applies. A `codex login --with-api-key` while members run on the subscription with the opt-in off would bill the key with no check until the next start. The Codex driver must then react to the account change (`account/updated`, if "`account/updated` came: yes") with a route check or a stop. A later issue builds it before M4 closes.
+- Each launch of a member (the first start, a Retry, an automatic restart) calls `ProviderService::ready` before `factory.create` (`supervisor/actor/mod.rs`). `ready` runs the credential check of the app (`codex login status` with the stripped environment) and chooses the route. "Check again" (`ProviderService::refresh`) runs the same check, and releases the key route when the subscription login is back (design-m4 6.3).
+- The Codex factory (`drivers/codex/factory.rs`, `CodexFactory::server`) gives a new driver a new process in two cases: the route differs from the route of the running process, or the running process reported a login problem (`AppServer::login_stale` in `drivers/codex/server.rs`). A login problem is a `LoginNeeded` or `ApiKeyRefused` error in a turn of any member of the process, or an `account/read` at a start that does not match the route of the app's check (`check_route` in `drivers/codex/driver.rs`). The new process reads the current login at its start. The old process serves its drivers until the last one goes. Test: `after_a_login_error_the_next_start_gets_a_new_process` (`tests/codex_driver.rs`).
+- So after `codex login` (a new subscription login, or a new key), "Check again" or Retry gives the agent a process with the new login, whatever L5.4 shows.
 
-L5.4 tests the change from a key to ChatGPT. The case of the open item is the opposite change (ChatGPT to a key). The test assumes that the CLI reads both changes in the same way.
+One case still depends on L5.4: a user who stores a key (`codex login --with-api-key`) while members run on the subscription with the opt-in off. Codex reads no route signal in a turn, so if a running process reads the new key by itself, its turns use the key with no check until the next start of each member. A route check before each turn (`account/read` with `refreshToken: false` before `turn/start`) closes this case whatever L5.4 shows. It is not built: it changes the table "The route of each turn" of design-m4 6.3, and the owner decides it.
+
+The observation of L5.4, when an owner runs it. Read the line `RESULT L5.4` in `results.md`:
+
+- "the running process reads a changed login by itself: no" (`account/read` gives the same route before and after the login): a running `codex app-server` keeps the login of its start. The rule above is necessary, and the case above cannot occur.
+- "the running process reads a changed login by itself: yes" (the route before is `Some(ApiKey)` and after is `Some(Subscription)`): a running `codex app-server` reads a changed login with no restart. Then the case above can occur, and the route check before each turn (or a reaction to `account/updated`, if "`account/updated` came: yes") is needed.
+
+L5.4 tests the change from a key to ChatGPT. The case above is the opposite change (ChatGPT to a key). The test assumes that the CLI reads both changes in the same way.
