@@ -411,6 +411,10 @@ impl BusEndpoints for BusServer {
     fn revoke(&self, member: &MemberId) {
         self.core.tokens.revoke(member);
     }
+
+    fn redact(&self, text: &str) -> String {
+        self.core.tokens.redact(text)
+    }
 }
 
 /// The values of `Host` that the server accepts.

@@ -918,7 +918,10 @@ impl ProviderService {
         path: &Path,
         env: &AgentEnv,
     ) -> CredentialState {
-        match tokio::time::timeout(CHECK_LIMIT, factory.credential_state(path, env)).await {
+        // Each check starts through `process/` (#362): the spawner of the
+        // core records it, and the stop procedure ends it at the limit.
+        let check = factory.credential_state(path, env, self.spawner.as_ref());
+        match tokio::time::timeout(CHECK_LIMIT, check).await {
             Ok(state) => state,
             Err(_) => {
                 tracing::warn!(
@@ -946,10 +949,34 @@ impl ProviderService {
 
 /// The end and the output of a CLI run.
 #[derive(Debug)]
-struct CliOutput {
-    exit: ExitInfo,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub struct CliOutput {
+    pub exit: ExitInfo,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Issue #361 (F12 of the review): runs the credential check of a factory
+/// (`args`) as a recorded child of `spawner`, like each other CLI run: the
+/// CLI of `provider` at `path` with exactly `env`, in `/`, in a new process
+/// group, with a `child_processes` row that the watchdog and the startup
+/// sweep know. After `limit`, the stop procedure of `process/` stops the
+/// CLI and each process that it started. The output keeps at most 1 MiB of
+/// each pipe; more is an error.
+///
+/// # Errors
+///
+/// A text when the CLI does not start, prints too much, or does not exit
+/// in time. The text holds no output of the CLI.
+pub async fn run_check(
+    spawner: &dyn ProcessSpawner,
+    provider: &ProviderId,
+    path: &Path,
+    args: &[&str],
+    env: &AgentEnv,
+    limit: Duration,
+) -> Result<CliOutput, String> {
+    let spec = cli_spec(provider, path, args, &Arc::new(env.clone()));
+    run_cli(spawner, spec, limit).await
 }
 
 /// The child of a CLI run: the CLI of `provider` with `args` and exactly the
@@ -1909,7 +1936,12 @@ mod tests {
             &self.descriptor
         }
 
-        async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState {
+        async fn credential_state(
+            &self,
+            executable: &Path,
+            env: &AgentEnv,
+            _spawner: &dyn ProcessSpawner,
+        ) -> CredentialState {
             let names = env
                 .iter()
                 .map(|(name, _)| name.to_string_lossy().into_owned())
@@ -2001,7 +2033,12 @@ mod tests {
             &self.descriptor
         }
 
-        async fn credential_state(&self, _executable: &Path, env: &AgentEnv) -> CredentialState {
+        async fn credential_state(
+            &self,
+            _executable: &Path,
+            env: &AgentEnv,
+            _spawner: &dyn ProcessSpawner,
+        ) -> CredentialState {
             if let Some(gate) = &self.gate {
                 gate.acquire().await.unwrap().forget();
             }

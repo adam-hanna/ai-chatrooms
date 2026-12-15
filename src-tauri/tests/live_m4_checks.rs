@@ -3826,7 +3826,11 @@ async fn l5_steps(
     let mut logged_in = false;
     while Instant::now() < deadline {
         let state = factory
-            .credential_state(&l5.codex_cli, &l5.service.env())
+            .credential_state(
+                &l5.codex_cli,
+                &l5.service.env(),
+                l5.manager.as_ref() as &dyn ProcessSpawner,
+            )
             .await;
         if state == CredentialState::Subscription {
             logged_in = true;

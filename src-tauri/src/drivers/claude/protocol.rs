@@ -45,6 +45,8 @@ use std::fmt;
 use serde::de;
 use serde_json::{Map, Value};
 
+pub(crate) use crate::bus_mcp::tokens::redact_token_paths;
+
 use crate::model::{Effort, InputId};
 
 /// The longest stdout line that [`parse_line`] reads. A longer line is
@@ -920,6 +922,12 @@ impl Prune {
     }
 }
 
+/// The bytes past a cut that [`Text::Redacted`] reads first: a whole token
+/// path (`/mcp/`, the token and one more byte), so that a token that the cut
+/// splits is still found.
+const REDACT_ROOM: usize =
+    crate::bus_mcp::tokens::PATH_PREFIX.len() + crate::bus_mcp::tokens::TOKEN_TEXT_LEN + 1;
+
 /// The first `max` bytes of `text`, cut at a character boundary.
 fn prefix(text: Cow<'_, str>, max: usize) -> String {
     if text.len() <= max {
@@ -1056,7 +1064,14 @@ impl Pruned<'_> {
             Text::Id if text.len() > MAX_KEPT_NAME_BYTES => Value::Array(Vec::new()),
             Text::Id | Text::Full => Value::String(text.into_owned()),
             Text::Prefix(max) => Value::String(prefix(text, max)),
-            Text::Redacted(max) => Value::String(redact_bus_urls(&prefix(text, max))),
+            // Issue #361: the redaction before the final cut, so that a cut
+            // never leaves a part of a token. The first cut keeps room for a
+            // whole token path, and keeps the memory bound of the parse.
+            Text::Redacted(max) => {
+                let room = max.saturating_add(REDACT_ROOM);
+                let redacted = redact_token_paths(&prefix(text, room));
+                Value::String(prefix(Cow::Owned(redacted), max))
+            }
             Text::Empty => Value::String(String::new()),
         })
     }
@@ -1890,7 +1905,7 @@ fn parse_control_response(
         "error" => {
             let message = soft(fields.opt_str("error"), problems).unwrap_or_default();
             Err(ControlFailure {
-                message: truncate(&redact_bus_urls(message), MAX_ERROR_BYTES),
+                message: truncate(&redact_token_paths(message), MAX_ERROR_BYTES),
                 code: soft(fields.opt_str("error_code"), problems).map(plain_name),
             })
         }
@@ -1924,30 +1939,6 @@ pub fn read_mcp_servers(
             })
         })
         .collect()
-}
-
-/// Replaces the part after each `/mcp/` with `<token>`. The path of a bus URL
-/// is `/mcp/<member token>` (`docs/design.md`, section 5.1).
-pub(crate) fn redact_bus_urls(text: &str) -> String {
-    const PATH: &str = "/mcp/";
-    const TOKEN_MARK: &str = "<token>";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(position) = rest.find(PATH) {
-        out.push_str(&rest[..position + PATH.len()]);
-        out.push_str(TOKEN_MARK);
-        rest = &rest[position + PATH.len()..];
-        // A text that is redacted already keeps its mark one time.
-        rest = rest.strip_prefix(TOKEN_MARK).unwrap_or(rest);
-        let end = rest
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ',')
-            })
-            .unwrap_or(rest.len());
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// `text`, cut at a character boundary to at most `max` bytes. A cut text ends
@@ -2371,25 +2362,34 @@ mod tests {
         }
 
         // A control error keeps its request ID; its text holds no token.
+        // Issue #361: a token is in the token format (64 lowercase hex).
+        let token = "5ec7".repeat(16);
         let (inbound, _) = read(json!({"type": "control_response", "response": {
-            "subtype": "error", "request_id": "r", "error": "no http://h/mcp/SECRET here",
-            "error_code": "a code with SECRET"}}));
+            "subtype": "error", "request_id": "r",
+            "error": format!("no http://h/mcp/{token} here"),
+            "error_code": format!("a code with {token}")}}));
         let Inbound::ControlResponse(reply) = inbound else {
             panic!("{inbound:?}");
         };
         let failure = reply.outcome.clone().unwrap_err();
         assert_eq!(failure.message, "no http://h/mcp/<token> here");
         assert_eq!(failure.code.as_deref(), Some("<other>"));
-        assert!(!format!("{reply:?}").contains("SECRET"));
+        assert!(!format!("{reply:?}").contains(&token));
     }
 
     #[test]
     fn redact_and_truncate_keep_the_text_safe() {
+        // Issue #361: only a part in the token format changes; a normal
+        // path stays.
+        let token = "5ec7".repeat(16);
         assert_eq!(
-            redact_bus_urls("a http://127.0.0.1:9/mcp/abc (x) /mcp/def\"g"),
+            redact_token_paths(&format!(
+                "a http://127.0.0.1:9/mcp/{token} (x) /mcp/{token}\"g"
+            )),
             "a http://127.0.0.1:9/mcp/<token> (x) /mcp/<token>\"g"
         );
-        assert_eq!(redact_bus_urls("/mcp/"), "/mcp/<token>");
+        assert_eq!(redact_token_paths("/mcp/"), "/mcp/");
+        assert_eq!(redact_token_paths("src/mcp/server.rs"), "src/mcp/server.rs");
         assert_eq!(truncate("short", 10), "short");
         let cut = truncate(&"é".repeat(100), 11);
         assert!(cut.len() <= 11 && cut.ends_with('…'), "{cut}");
@@ -2874,11 +2874,13 @@ mod tests {
     #[test]
     fn an_mcp_status_entry_keeps_no_token() {
         let long = "e".repeat(3 * MAX_KEPT_TEXT_BYTES);
+        // Issue #361: a token in the token format.
+        let token = "5ec7".repeat(16);
         let line = json!({"type": "control_response", "response": {"subtype": "success",
             "request_id": "mcp-0", "response": {"mcpServers": [
                 {"name": "room", "status": "failed",
-                    "error": "SSE error at http://127.0.0.1:4100/mcp/SECRETTOKEN (ECONNREFUSED)",
-                    "config": {"type": "http", "url": "http://127.0.0.1:4100/mcp/SECRETTOKEN"},
+                    "error": format!("SSE error at http://127.0.0.1:4100/mcp/{token} (ECONNREFUSED)"),
+                    "config": {"type": "http", "url": format!("http://127.0.0.1:4100/mcp/{token}")},
                     "serverInfo": {"name": "room-test"}, "tools": [{"name": "send"}]},
                 {"name": "other", "status": "failed", "error": long}]}}});
         let (inbound, problems) = read_line(&line.to_string()).unwrap();
@@ -2887,7 +2889,7 @@ mod tests {
             panic!("{inbound:?}");
         };
         let payload = reply.outcome.unwrap();
-        assert!(!payload.to_string().contains("SECRETTOKEN"), "{payload}");
+        assert!(!payload.to_string().contains(&token), "{payload}");
         let first = payload["mcpServers"][0].as_object().unwrap();
         let keys: Vec<&String> = first.keys().collect();
         assert_eq!(keys, ["error", "name", "status"]);

@@ -58,3 +58,108 @@
   unicode-bidi: isolate;
   overflow-wrap: anywhere;
 }
+
+/*
+ * M4: the room actions, Export and Delete room (docs/design-m4.md, sections
+ * 8.2 and 8.3). Each class starts with "room-actions".
+ */
+.room-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.room-actions-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.room-actions-status {
+  flex-basis: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The modal layer: it lies over the whole window and takes the clicks. */
+.room-actions-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-3);
+  background: rgb(0 0 0 / 40%);
+}
+
+.room-actions-dialog {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(36rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.room-actions-dialog h2 {
+  font-size: 1rem;
+  margin: 0;
+}
+
+.room-actions-dialog p {
+  margin: 0;
+}
+
+.room-actions-warning {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+  background: var(--color-warning-bg);
+}
+
+.room-actions-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.room-actions-format {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.room-actions-paths {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+}
+
+.room-actions-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.room-actions-dialog-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.room-actions-danger {
+  color: var(--color-error);
+}
+
+.room-actions-limits {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+}

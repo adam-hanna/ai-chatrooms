@@ -5,24 +5,23 @@
 //! `new_factory` takes (`docs/design-m4.md`, section 5.4).
 
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::driver::{ClaudeDriver, Limits};
 use super::launch::FLAGS;
 use crate::catalog::ProviderEntry;
 use crate::cli_env::AgentEnv;
+use crate::cli_env::service::run_check;
 use crate::drivers::{
     AgentDriver, Capabilities, CredentialState, DriverContext, DriverFactory, DriverResult,
     ProviderDescriptor,
 };
 use crate::model::ProviderId;
-use crate::process::{Graceful, IdentityCheck, StopTarget, platform, stop};
+use crate::process::ProcessSpawner;
 
 /// The ID of the provider.
 pub const PROVIDER_ID: &str = "claude";
@@ -34,10 +33,6 @@ pub const AUTH_STATUS_ARGS: &[&str] = &["auth", "status", "--json"];
 /// The time limit of the credential check. The command takes about 0.1 s.
 /// `cli_env` has a longer limit of its own around the whole check.
 pub const AUTH_STATUS_LIMIT: Duration = Duration::from_secs(5);
-
-/// The most output of the credential check that the factory reads, for each
-/// pipe.
-const MAX_AUTH_OUTPUT: u64 = 64 * 1024;
 
 /// The flags that work but that `claude --help` of 2.1.335 does not show as
 /// a flag of their own (PRD 13; the vendor CLI reference: "`claude --help`
@@ -138,12 +133,30 @@ impl DriverFactory for ClaudeFactory {
         super::driver::claude_capabilities()
     }
 
-    async fn credential_state(&self, executable: &Path, env: &AgentEnv) -> CredentialState {
-        match run_auth_status(executable, env, AUTH_STATUS_LIMIT).await {
-            Ok((code, stdout)) => {
-                let state = credential_from_status(&stdout);
+    /// `claude auth status --json`, as a recorded child of `spawner`, in
+    /// `/`, with the agent environment and [`AUTH_STATUS_LIMIT`]. After the
+    /// limit, the stop procedure of `process/` stops the command and each
+    /// process that it started (issue #361).
+    async fn credential_state(
+        &self,
+        executable: &Path,
+        env: &AgentEnv,
+        spawner: &dyn ProcessSpawner,
+    ) -> CredentialState {
+        let run = run_check(
+            spawner,
+            &self.descriptor.id,
+            executable,
+            AUTH_STATUS_ARGS,
+            env,
+            AUTH_STATUS_LIMIT,
+        )
+        .await;
+        match run {
+            Ok(output) => {
+                let state = credential_from_status(&output.stdout);
                 tracing::debug!(
-                    ?code,
+                    code = ?output.exit.code,
                     state = state.as_str(),
                     "claude: the credential check is complete"
                 );
@@ -206,89 +219,6 @@ pub fn credential_from_status(stdout: &[u8]) -> CredentialState {
         Some("none") => CredentialState::LoginNeeded,
         _ => CredentialState::Unknown,
     }
-}
-
-/// Runs `claude auth status --json` with the agent environment, in `/`, with
-/// no stdin and in a new process group. Returns the exit code and stdout.
-/// After `limit`, the stop procedure of `process/` stops the command and each
-/// process that it started. This is a short command of the credential check,
-/// not an agent (`docs/design.md`, section 4.5).
-async fn run_auth_status(
-    executable: &Path,
-    env: &AgentEnv,
-    limit: Duration,
-) -> Result<(Option<i32>, Vec<u8>), String> {
-    let mut command = tokio::process::Command::new(executable);
-    command
-        .args(AUTH_STATUS_ARGS)
-        .env_clear()
-        .envs(env.iter())
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    platform::new_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("cannot start the CLI: {error}"))?;
-    let leader = child
-        .id()
-        .and_then(platform::facts)
-        .map(|facts| facts.identity());
-    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err("the CLI has no pipes".to_owned());
-    };
-    let run = async {
-        let (stdout, _stderr) = tokio::join!(read_limited(stdout), read_limited(stderr));
-        let status = child
-            .wait()
-            .await
-            .map_err(|error| format!("cannot wait for the CLI: {error}"))?;
-        Ok::<_, String>((status.code(), stdout?))
-    };
-    match tokio::time::timeout(limit, run).await {
-        Ok(result) => result,
-        Err(_) => {
-            if let Some(leader) = leader
-                && platform::check(&leader) == IdentityCheck::Same
-            {
-                let target = StopTarget {
-                    leader,
-                    pgid: leader.pid,
-                    recorded_descendants: Vec::new(),
-                };
-                let stopped = tokio::task::spawn_blocking(move || {
-                    stop::stop_tree(&target, Graceful::No);
-                })
-                .await;
-                if let Err(error) = stopped {
-                    tracing::debug!(%error, "claude: the stop task of the credential check failed");
-                }
-            }
-            Err(format!(
-                "the CLI did not answer in {} ms",
-                limit.as_millis()
-            ))
-        }
-    }
-}
-
-/// Reads a pipe to its end and keeps at most [`MAX_AUTH_OUTPUT`] bytes.
-async fn read_limited<R: AsyncRead + Unpin>(pipe: R) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let mut pipe = pipe;
-    (&mut pipe)
-        .take(MAX_AUTH_OUTPUT)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|error| format!("cannot read the output: {error}"))?;
-    // Read the rest, so that a long output does not block the command.
-    let mut sink = tokio::io::sink();
-    tokio::io::copy(&mut pipe, &mut sink)
-        .await
-        .map_err(|error| format!("cannot read the output: {error}"))?;
-    Ok(bytes)
 }
 
 #[cfg(test)]

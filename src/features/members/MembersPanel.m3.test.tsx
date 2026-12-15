@@ -403,9 +403,10 @@ describe("Transcript and Edit", () => {
     const role = within(form).getByLabelText("Role") as HTMLInputElement;
     fireEvent.change(role, { target: { value: " reviewer of code " } });
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
+    // The role goes as the user typed it (#293): no trim.
     expect(onEdit).toHaveBeenCalledWith("impl", {
       ...SETTINGS,
-      role: "reviewer of code",
+      role: " reviewer of code ",
     });
     expect(screen.queryByRole("region", { name: "Edit impl" })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit impl" }));
@@ -463,7 +464,8 @@ describe("Transcript and Edit", () => {
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
     expect(onEdit).toHaveBeenCalledWith(
       "impl",
-      expect.objectContaining({ role: preset.role, prompt: preset.prompt.trim() }),
+      // The prompt goes as the form has it (#293): no trim.
+      expect.objectContaining({ role: preset.role, prompt: preset.prompt }),
     );
   });
 

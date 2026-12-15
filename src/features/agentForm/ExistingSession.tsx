@@ -12,7 +12,6 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { SessionOption } from "../../bindings/SessionOption";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { CODEX_TRUST_HELP } from "./providerText";
 
 /**
  * The session list of Add agent, "Existing session" (docs/design-m3.md,
@@ -96,6 +95,7 @@ export function ExistingSession(props: ExistingSessionProps): JSX.Element {
   const request = useRef(0);
 
   const usable = provider?.usable === true;
+  const adoptNote = provider?.texts.adoptNote?.trim() ?? "";
   const canList = usable && provider?.capabilities.listSessions === true;
   const providerId = provider?.id ?? "";
 
@@ -258,7 +258,9 @@ export function ExistingSession(props: ExistingSessionProps): JSX.Element {
         Two programs must not use one session at the same time. The app cannot check this.
       </p>
       <p className="hint">The agent works with no worktree, in the folder of the session.</p>
-      <p className="hint">{CODEX_TRUST_HELP}</p>
+      {/* The note of the provider about an adopted session, from the catalog
+          (docs/design-m4.md, section 5.5). */}
+      {adoptNote.length > 0 && <p className="hint">{adoptNote}</p>}
       {error !== null && (
         <p className="field-error" role="alert">
           {error}

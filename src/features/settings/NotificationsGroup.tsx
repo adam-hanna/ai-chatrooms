@@ -1,17 +1,143 @@
 // The settings group "Notifications" (PRD 7.5, 11.8; docs/design-m4.md,
-// sections 9, 10 and 14.3). Issue 5.1 builds it: five toggles and "Send a
-// test notification".
+// sections 9, 10 and 14.3; decision 6): five toggles and "Send a test
+// notification". Each toggle saves at once. The core reads the toggles at
+// each notice, so a change applies to the next notice.
 
-import type { JSX } from "react";
+import { type JSX, useId, useState } from "react";
 import type { NotificationSettings } from "../../bindings/NotificationSettings";
-import { NotBuiltGroup } from "./NotBuilt";
+import { errorText } from "../../core/coreText";
+import { type CoreError, toCoreError } from "../../core/errors";
+import "./settings.css";
 
 export type NotificationsGroupProps = {
   settings: NotificationSettings;
+  /** Rejects with a `CoreError`. */
   onSave(next: NotificationSettings): Promise<void>;
+  /** Rejects with a `CoreError`. */
   onTest(): Promise<void>;
 };
 
-export function NotificationsGroup(_props: NotificationsGroupProps): JSX.Element {
-  return <NotBuiltGroup title="Notifications" />;
+type Toggle = keyof NotificationSettings;
+
+/** The toggles in the order of the group, with their labels (design-m4 10). */
+export const NOTIFICATION_TOGGLES: readonly { key: Toggle; label: string; hint: string }[] = [
+  {
+    key: "approval",
+    label: "An agent needs approval",
+    hint: "A permission request waits in the approvals tray.",
+  },
+  {
+    key: "agentError",
+    label: "An agent stops with an error",
+    hint: "An agent goes to the error state.",
+  },
+  {
+    key: "guardrail",
+    label: "A guardrail holds a message",
+    hint: "The depth cap, the turn limit or the turn budget held work.",
+  },
+  {
+    key: "quiet",
+    label: "A room is quiet",
+    hint: "No agent works and no message waits. Off by default.",
+  },
+  {
+    key: "apiKeyRoute",
+    label: "An agent now uses your API key",
+    hint: "An agent moved to your API key because the subscription login is not found.",
+  },
+];
+
+/** What the group tells about the notices (design-m4 10.1 and 10.2). */
+export const NOTIFICATIONS_HINT =
+  "The app shows a notice only when its window is not in front. A notice comes about 10 seconds after the event, and the events of a room in that time give one notice. A notice holds only the room name, the agent name and the kind: no message, path or tool input.";
+
+/** The answer of a sent test notice. The core cannot see a denial of macOS. */
+export const TEST_SENT =
+  "The app sent a test notification. If nothing shows, turn on notifications for the app in the macOS notification settings.";
+
+export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element {
+  const id = useId();
+  const [saving, setSaving] = useState<Toggle | null>(null);
+  const [saveError, setSaveError] = useState<CoreError | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<
+    { kind: "sent" } | { kind: "failed"; error: CoreError } | null
+  >(null);
+
+  async function change(key: Toggle, on: boolean): Promise<void> {
+    if (saving !== null) return;
+    setSaving(key);
+    setSaveError(null);
+    try {
+      await props.onSave({ ...props.settings, [key]: on });
+    } catch (reason: unknown) {
+      setSaveError(toCoreError(reason));
+    } finally {
+      setSaving(null);
+    }
+  }
+
+  async function test(): Promise<void> {
+    if (testing) return;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      await props.onTest();
+      setTestResult({ kind: "sent" });
+    } catch (reason: unknown) {
+      setTestResult({ kind: "failed", error: toCoreError(reason) });
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const testError = testResult?.kind === "failed" ? testResult.error : null;
+
+  return (
+    <fieldset className="settings-group" aria-describedby={`${id}-hint`}>
+      <legend>Notifications</legend>
+      <p className="hint" id={`${id}-hint`}>
+        {NOTIFICATIONS_HINT}
+      </p>
+      {NOTIFICATION_TOGGLES.map((toggle) => (
+        <div className="settings-field" key={toggle.key}>
+          <label className="settings-check">
+            <input
+              type="checkbox"
+              checked={props.settings[toggle.key]}
+              aria-disabled={saving !== null}
+              aria-describedby={`${id}-${toggle.key}-hint`}
+              onChange={(event) => void change(toggle.key, event.target.checked)}
+            />
+            {toggle.label}
+          </label>
+          <p className="hint" id={`${id}-${toggle.key}-hint`}>
+            {toggle.hint}
+          </p>
+        </div>
+      ))}
+      <div aria-live="polite">{saving !== null && <p className="hint">Saving…</p>}</div>
+      {saveError !== null && (
+        <p className="field-error" role="alert">
+          The setting was not saved: {errorText(saveError)}
+        </p>
+      )}
+      <div className="settings-actions">
+        <button type="button" aria-disabled={testing} onClick={() => void test()}>
+          {testing ? "Sending…" : "Send a test notification"}
+        </button>
+      </div>
+      <div aria-live="polite">
+        {testResult?.kind === "sent" && <p className="hint">{TEST_SENT}</p>}
+      </div>
+      {testError !== null && (
+        <p className="field-error" role="alert">
+          {testError.kind === "invalid" || testError.kind === "unavailable"
+            ? errorText(testError)
+            : `The test notification was not sent: ${errorText(testError)}`}
+        </p>
+      )}
+    </fieldset>
+  );
 }

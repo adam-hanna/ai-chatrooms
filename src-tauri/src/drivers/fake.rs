@@ -77,7 +77,9 @@
 //!   [`FakeSteer::Take`] (the running turn takes the input, as Codex and a
 //!   Claude steer at a tool boundary do), [`FakeSteer::Hold`] (the CLI holds
 //!   the input as its next turn, as Claude does with no later tool
-//!   boundary), [`FakeSteer::Cancel`] (`InputsCancelled` at once, as an
+//!   boundary), [`FakeSteer::HoldPastInterrupt`] (as `Hold`, but the held
+//!   turn starts also after an interrupt: a late held turn, issue #352),
+//!   [`FakeSteer::Cancel`] (`InputsCancelled` at once, as an
 //!   error result of Codex), and [`FakeSteer::Fail`] (`steer` returns an
 //!   error and writes nothing). `steer` with no running turn, in a turn of
 //!   the CLI, or while a steer is held returns `NotSteerable`.
@@ -136,6 +138,7 @@ use crate::model::{
     Effort, InputId, MemberId, MessageKind, PermissionId, PermissionPreset, ProviderId, Route,
     SessionId, TurnId,
 };
+use crate::process::ProcessSpawner;
 use crate::state::{CoreToken, WeakCoreToken};
 
 /// The one model of the fake driver. `start` and `resume` refuse any other
@@ -236,6 +239,16 @@ pub enum FakeSteer {
     /// interrupt before that start cancels the input (`InputsCancelled`).
     /// Two held inputs share one turn, with the steps of the first.
     Hold {
+        gate: Option<String>,
+        steps: Vec<FakeStep>,
+    },
+    /// As [`FakeSteer::Hold`], but the held turn starts after the interrupt
+    /// (issue #352): an interrupt after the end of the running turn does not
+    /// cancel the held input. The new turn still waits for `gate`, then
+    /// starts and runs `steps` (a CLI that started the input before it read
+    /// the interrupt: rows 21 and 16 of section 7.6, a "late held turn"). An
+    /// interrupt while the running turn still runs cancels it, as `Hold`.
+    HoldPastInterrupt {
         gate: Option<String>,
         steps: Vec<FakeStep>,
     },
@@ -885,7 +898,12 @@ impl DriverFactory for FakeProvider {
         self.shared.lock().capabilities.clone()
     }
 
-    async fn credential_state(&self, _executable: &Path, env: &AgentEnv) -> CredentialState {
+    async fn credential_state(
+        &self,
+        _executable: &Path,
+        env: &AgentEnv,
+        _spawner: &dyn ProcessSpawner,
+    ) -> CredentialState {
         let mut state = self.shared.lock();
         state.credential_envs.push(env.clone());
         match state.credential_script.pop_front() {
@@ -1216,6 +1234,9 @@ struct LiveState {
     /// task that starts it.
     held_waiting: Vec<InputId>,
     held_task: Option<AbortHandle>,
+    /// M4 (issue #352): the held turn that waits starts also after an
+    /// interrupt ([`FakeSteer::HoldPastInterrupt`]).
+    held_past_interrupt: bool,
 }
 
 /// A permission request that waits for its answer.
@@ -1256,6 +1277,7 @@ impl LiveState {
         self.permissions.clear();
         // M4: `Exited` ends each held input; no turn starts for them.
         self.held_waiting.clear();
+        self.held_past_interrupt = false;
         if let Some(task) = self.held_task.take() {
             task.abort();
         }
@@ -1276,6 +1298,7 @@ impl LiveState {
         self.permissions.clear();
         self.held_waiting.clear();
         self.held_task = None;
+        self.held_past_interrupt = false;
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -1308,8 +1331,10 @@ struct RunningTurn {
     /// A turn that the CLI started by itself ([`FakeControl::cli_turn`]).
     cli: bool,
     /// M4: the steered inputs that the CLI holds as its next turn, with the
-    /// gate and the steps of that turn ([`FakeSteer::Hold`]).
-    held: Vec<(InputId, Option<String>, Vec<FakeStep>)>,
+    /// gate and the steps of that turn ([`FakeSteer::Hold`]), and whether
+    /// that turn starts also after an interrupt
+    /// ([`FakeSteer::HoldPastInterrupt`]).
+    held: Vec<(InputId, Option<String>, Vec<FakeStep>, bool)>,
 }
 
 /// M4: the turn of held steered inputs that starts after the turn that
@@ -1449,10 +1474,11 @@ impl Live {
                 // M4: the held inputs wait for their own turn, which the
                 // same task starts.
                 let mut held = running.held.into_iter();
-                if let Some((input, gate, steps)) = held.next() {
+                if let Some((input, gate, steps, past_interrupt)) = held.next() {
                     state.held_waiting.push(input);
                     state.held_waiting.extend(held.map(|(input, ..)| input));
                     state.held_task.clone_from(&running.task);
+                    state.held_past_interrupt = past_interrupt;
                     next = Some(HeldTurn { gate, steps });
                 }
                 Some(DriverEvent::TurnCompleted {
@@ -1477,6 +1503,7 @@ impl Live {
                 }
                 let inputs = std::mem::take(&mut state.held_waiting);
                 let task = state.held_task.take();
+                state.held_past_interrupt = false;
                 state.turn = Some(RunningTurn {
                     id: turn_id.clone(),
                     inputs,
@@ -1499,16 +1526,21 @@ impl Live {
     /// (`InputsCancelled`) first, as the interrupt with `cancel_queued` of
     /// the Claude driver does: the held inputs of the running turn, and the
     /// held inputs whose turn did not start yet (then with no running
-    /// turn).
+    /// turn). Issue #352: the held inputs of a
+    /// [`FakeSteer::HoldPastInterrupt`] turn that waits stay, and their
+    /// turn starts after the interrupt.
     async fn interrupt(&self) {
         self.close_permissions(SendGate::Driver).await;
         self.send_with(|state| {
             if !state.alive() {
                 return None;
             }
-            let mut inputs: Vec<InputId> = std::mem::take(&mut state.held_waiting);
-            if let Some(task) = state.held_task.take() {
-                task.abort();
+            let mut inputs: Vec<InputId> = Vec::new();
+            if !state.held_past_interrupt {
+                inputs = std::mem::take(&mut state.held_waiting);
+                if let Some(task) = state.held_task.take() {
+                    task.abort();
+                }
             }
             if let Some(running) = state.turn.as_mut() {
                 inputs.extend(running.held.drain(..).map(|(input, ..)| input));
@@ -1937,13 +1969,18 @@ impl FakeDriver {
         }
         let plan = self.shared.lock().script_run(&self.member, "").next_steer();
         match plan {
-            FakeSteer::Take | FakeSteer::Hold { .. } => {
+            FakeSteer::Take | FakeSteer::Hold { .. } | FakeSteer::HoldPastInterrupt { .. } => {
                 let mut state = self.live.lock();
                 let Some(running) = state.turn.as_mut() else {
                     return Err(DriverError::NotSteerable("no turn runs"));
                 };
                 match plan {
-                    FakeSteer::Hold { gate, steps } => running.held.push((input.id, gate, steps)),
+                    FakeSteer::Hold { gate, steps } => {
+                        running.held.push((input.id, gate, steps, false));
+                    }
+                    FakeSteer::HoldPastInterrupt { gate, steps } => {
+                        running.held.push((input.id, gate, steps, true));
+                    }
                     _ => running.inputs.push(input.id),
                 }
                 Ok(())

@@ -1,5 +1,5 @@
-// The groups of the settings page (docs/design-m4.md, sections 9 and 14.3).
-// Until issue 5.1 builds them, the M4 groups show a heading and "Not built yet.".
+// The groups of the settings page (docs/design-m4.md, sections 9 and 14.3):
+// the order, and the failed read of a group. Each group has its own test file.
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
@@ -18,7 +18,7 @@ afterEach(() => {
 
 const done = () => Promise.resolve();
 
-test("the page mounts each group in order, and the M4 groups are not built yet", async () => {
+test("the page mounts each group in order", async () => {
   render(
     <SettingsPage
       defaults={BUILT_IN_DEFAULTS}
@@ -27,10 +27,13 @@ test("the page mounts each group in order, and the M4 groups are not built yet",
       providersGroup={{
         statuses: [],
         settings: PROVIDER_SETTINGS,
+        change: { running: null, results: {} },
+        settingsReadFailed: false,
         onCheckAgain: done,
         onChooseCli: done,
         onClearCli: done,
         onSetApiKeyFallback: done,
+        onDismissResult: () => undefined,
       }}
       roomDefaultsGroup={{ defaults: DEFAULT_ROOM_SETTINGS, onSave: done }}
       notificationsGroup={{ settings: NOTIFICATION_SETTINGS, onSave: done, onTest: done }}
@@ -43,9 +46,9 @@ test("the page mounts each group in order, and the M4 groups are not built yet",
     />,
   );
   await settle();
-  const groups = screen
-    .getAllByRole("group")
-    .map((group) => group.querySelector("legend")?.textContent);
+  const groups = [...document.querySelectorAll("fieldset.settings-group > legend")].map(
+    (legend) => legend.textContent,
+  );
   expect(groups).toEqual([
     "Providers",
     "Defaults for new agents",
@@ -53,7 +56,6 @@ test("the page mounts each group in order, and the M4 groups are not built yet",
     "Notifications",
     "Data",
   ]);
-  expect(screen.getAllByText("Not built yet.")).toHaveLength(4);
 });
 
 test("a group whose value is not read yet does not show", async () => {
@@ -68,7 +70,8 @@ test("a group whose value is not read yet does not show", async () => {
   );
   await settle();
   expect(screen.getByRole("group", { name: "Defaults for new agents" })).toBeTruthy();
-  expect(screen.queryByText("Not built yet.")).toBeNull();
+  expect(screen.queryByRole("group", { name: "Providers" })).toBeNull();
+  expect(screen.queryByRole("group", { name: "Data" })).toBeNull();
 });
 
 test("a failed read shows its error text in the place of its group, and Try again reads again", async () => {
@@ -97,7 +100,6 @@ test("a failed read shows its error text in the place of its group, and Try agai
   expect(within(data).getByRole("alert").textContent).toContain("The settings could not be read");
   // No error and no value: the group does not show.
   expect(screen.queryByRole("group", { name: "Providers" })).toBeNull();
-  expect(screen.queryByText("Not built yet.")).toBeNull();
   fireEvent.click(within(rooms).getByRole("button", { name: "Try again" }));
   expect(retry).toHaveBeenCalledTimes(1);
 });
@@ -118,11 +120,14 @@ test("a failed read again shows its error above the group with its older value",
   );
   // With no call to read again, no button shows.
   expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
-  expect(screen.getByRole("group", { name: "Defaults for new rooms" })).toBeTruthy();
-  expect(screen.getAllByText("Not built yet.")).toHaveLength(1);
+  // The group shows below with its older value.
+  const rooms = screen.getByRole("group", { name: "Defaults for new rooms" });
+  expect(within(rooms).getByLabelText<HTMLInputElement>("Depth cap").value).toBe(
+    String(DEFAULT_ROOM_SETTINGS.depthCap),
+  );
 });
 
-test("a read that is not built yet (the kind internal) shows Not built yet, not an error", async () => {
+test("a failed read of the kind internal is an error with Try again: each group is built", async () => {
   render(
     <SettingsPage
       defaults={BUILT_IN_DEFAULTS}
@@ -135,9 +140,10 @@ test("a read that is not built yet (the kind internal) shows Not built yet, not 
   );
   await settle();
   const data = screen.getByRole("group", { name: "Data" });
-  expect(within(data).getByText("Not built yet.")).toBeTruthy();
-  expect(within(data).queryByRole("alert")).toBeNull();
-  expect(within(data).queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(within(data).getByRole("alert").textContent).toBe(
+    "The settings could not be read: not implemented",
+  );
+  expect(within(data).getByRole("button", { name: "Try again" })).toBeTruthy();
 });
 
 test("Escape closes the page only in a form of a group, as in M3", async () => {

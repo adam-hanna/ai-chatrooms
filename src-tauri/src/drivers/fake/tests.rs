@@ -724,6 +724,90 @@ async fn an_interrupt_cancels_a_held_steer_that_did_not_start() {
     h.driver.prompt(input("three")).await.unwrap();
 }
 
+/// Issue #352: `HoldPastInterrupt`. The held turn starts after the
+/// interrupt (rows 21 and 16 of section 7.6): the interrupt with no running
+/// turn cancels nothing, and the turn starts at its gate and lists the held
+/// input. While the running turn still runs, an interrupt cancels it as
+/// `Hold` does.
+#[tokio::test]
+async fn a_held_steer_past_the_interrupt_starts_after_it() {
+    let mut h = harness(steers(
+        vec![FakeStep::Wait("gate".into())],
+        vec![FakeSteer::HoldPastInterrupt {
+            gate: Some("held".into()),
+            steps: vec![FakeStep::End(StopReason::Interrupted)],
+        }],
+    ))
+    .await;
+    started(&mut h).await;
+    let first = input("one");
+    let steered = input("urgent");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    next(&mut h.events).await;
+    h.driver.steer(steered.clone()).await.unwrap();
+    h.control.release("gate");
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::TurnCompleted {
+            turn_id: turn.clone(),
+            stop: StopReason::Completed,
+            inputs: vec![first.id],
+        }
+    );
+    // The interrupt of row 21: no `InputsCancelled`, no event.
+    h.driver.interrupt().await.unwrap();
+    assert!(nothing_waits(&mut h.events).await);
+    // The held turn starts late, and its end lists the held input.
+    h.control.release("held");
+    let DriverEvent::TurnStarted { turn_id: held } = next(&mut h.events).await else {
+        panic!("the held turn starts after the interrupt");
+    };
+    assert_ne!(held, turn);
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::TurnCompleted {
+            turn_id: held,
+            stop: StopReason::Interrupted,
+            inputs: vec![steered.id],
+        }
+    );
+    assert!(nothing_waits(&mut h.events).await);
+    h.driver.prompt(input("two")).await.unwrap();
+    assert!(h.control.violations().is_empty());
+
+    // An interrupt while the running turn still runs cancels the held input.
+    let mut h = harness(steers(
+        vec![FakeStep::Wait("gate".into())],
+        vec![FakeSteer::HoldPastInterrupt {
+            gate: None,
+            steps: Vec::new(),
+        }],
+    ))
+    .await;
+    started(&mut h).await;
+    let first = input("one");
+    let steered = input("urgent");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    next(&mut h.events).await;
+    h.driver.steer(steered.clone()).await.unwrap();
+    h.driver.interrupt().await.unwrap();
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::InputsCancelled {
+            inputs: vec![steered.id]
+        }
+    );
+    assert_eq!(
+        next(&mut h.events).await,
+        DriverEvent::TurnCompleted {
+            turn_id: turn,
+            stop: StopReason::Interrupted,
+            inputs: vec![first.id],
+        }
+    );
+    assert!(nothing_waits(&mut h.events).await);
+}
+
 #[tokio::test]
 async fn an_interrupt_cancels_the_held_steer_and_keeps_the_taken_one() {
     let mut h = harness(steers(
@@ -1074,12 +1158,16 @@ async fn the_default_script_and_the_credential_state_come_from_the_control() {
     assert_eq!(provider.descriptor().id, ProviderId::from("fake"));
     let env = AgentEnv::default();
     assert_eq!(
-        provider.credential_state(Path::new("/x"), &env).await,
+        provider
+            .credential_state(Path::new("/x"), &env, &NoSpawner)
+            .await,
         CredentialState::Subscription
     );
     control.set_credential_state(CredentialState::LoginNeeded);
     assert_eq!(
-        provider.credential_state(Path::new("/x"), &env).await,
+        provider
+            .credential_state(Path::new("/x"), &env, &NoSpawner)
+            .await,
         CredentialState::LoginNeeded
     );
     control.default_script(FakeScript {
@@ -1143,7 +1231,7 @@ async fn the_credential_and_route_knobs_script_the_checks_and_session_ready() {
     let path = Path::new("/nonexistent/fake-cli");
     let mut states = Vec::new();
     for _ in 0..3 {
-        states.push(provider.credential_state(path, &env).await);
+        states.push(provider.credential_state(path, &env, &NoSpawner).await);
     }
     assert_eq!(
         states,
