@@ -13,4 +13,18 @@ base: string | null,
 /**
  * The commits of the branch that the base does not have.
  */
-ahead: number | null, dirty: boolean | null, };
+ahead: number | null, 
+/**
+ * `None` when the worktree is not on disk, and also when only files
+ * with a content filter differ: the app runs no filter program, so the
+ * changes are not known (issue #360; `docs/design-m4.md`, 12.1).
+ */
+dirty: boolean | null, 
+/**
+ * Issue #360: the content filters that the configuration of the
+ * repository defines (not the system or global file of the user) and
+ * that a file of the worktree uses. The app runs no such filter, so
+ * these files keep their stored bytes in the worktree. The names come
+ * from the repository: untrusted text.
+ */
+unconvertedFilters: Array<string>, };
