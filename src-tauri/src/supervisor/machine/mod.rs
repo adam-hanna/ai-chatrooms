@@ -3044,7 +3044,7 @@ impl Machine {
         };
         // M4 (`docs/design-m4.md`, section 7.6, rows 14, 15 and 15a): the
         // steered inputs of the turn, before the M1 effects.
-        let steer_end = steer::on_turn_completed(self, &turn_id, stop, inputs, out);
+        let steer_end = steer::on_turn_completed(self, &turn, &turn_id, stop, inputs, out);
         // `docs/design-m3.md`, section 7.3: the requests of the turn end
         // first. Section 10.2: a turn after Stop turn finishes its inputs as
         // `Interrupted`.
@@ -9110,6 +9110,12 @@ mod tests {
             /// The late held turn of the machine before the input of this
             /// step (rows 16 and 21).
             late_step: Option<TurnId>,
+            /// Issue #352 (section 7.7): the inputs of the `SteerTranscript`
+            /// effects of this step.
+            steer_rows: Vec<InputId>,
+            /// The inputs of `steer_rows` that a `FinishInputs` of this step
+            /// ended with `done` or a counted attempt.
+            steer_rows_finished: Vec<InputId>,
             // #286: the M3 operations and a crash of the core.
             /// The setup of the case.
             setup: Setup,
@@ -9389,6 +9395,8 @@ mod tests {
                     steer_plan: 0,
                     steer_timer: false,
                     late_step: None,
+                    steer_rows: Vec::new(),
+                    steer_rows_finished: Vec::new(),
                 }
             }
 
@@ -9433,8 +9441,11 @@ mod tests {
             fn interrupt_turn(&mut self) {
                 // M4 (rows 18 and 21): the interrupt cancels each held
                 // steered input that did not start, before the end of the
-                // stopped turn.
-                if !self.held.is_empty() && self.driver_live {
+                // stopped turn. Issue #352: with no running turn, the CLI
+                // can start the held turn after the interrupt (a late held
+                // turn, rows 21 and 16): the held inputs stay.
+                let late = self.cli_turn.is_none() && self.steer_plan & 0x04 != 0;
+                if !self.held.is_empty() && self.driver_live && !late {
                     self.queue.push_back(DriverEvent::InputsCancelled {
                         inputs: std::mem::take(&mut self.held),
                     });
@@ -9981,6 +9992,15 @@ mod tests {
                     }
                     _ => {}
                 }
+                // Issue #352: the end of the late held turn in this step.
+                let late_end = matches!(
+                    &input,
+                    Input::Driver(DriverEvent::TurnCompleted { turn_id, .. })
+                        if self.late_step.as_ref() == Some(turn_id)
+                );
+                self.steer_rows.clear();
+                self.steer_rows_finished.clear();
+                let held_before = self.m.steer.steer_held();
                 let effects = step(&mut self.m, input);
                 if was_stopped {
                     for effect in &effects {
@@ -9996,6 +10016,46 @@ mod tests {
                 let count = effects.len();
                 for (index, effect) in effects.iter().enumerate() {
                     self.check(effect, cause, is_turn_started, index + 1 == count);
+                }
+                // Issue #352 (section 7.7): each `steered` row belongs to an
+                // input that ended in this step with `done` or a counted
+                // attempt.
+                for input in &self.steer_rows {
+                    assert!(
+                        self.steer_rows_finished.contains(input),
+                        "a steered row of {input} with no finish that the model got: {effects:?}"
+                    );
+                }
+                // Issue #352, item 1: a Stop turn of the human during a held
+                // steer wins at row 16, also after the interrupt of row 21:
+                // the stop stays, and the machine interrupts the started
+                // turn.
+                if self.stop_was_asked
+                    && held_before
+                    && effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::BeginTurn { .. }))
+                {
+                    assert!(
+                        self.m.stop_asked() && effects.contains(&Effect::Interrupt),
+                        "the held turn after Stop turn runs with no stop: {:?}, {effects:?}",
+                        self.m
+                    );
+                }
+                // Issue #352, item 2: the M2 rate-limit rule holds for a late
+                // held turn. A failed end with a rate limit and no Stop turn
+                // makes the member `held` (or `error` after too many limits).
+                if late_end
+                    && self.rate_step
+                    && !self.stop_was_asked
+                    && !self.m.steer.steer_held()
+                    && self.m.cli_turn.is_none()
+                {
+                    assert!(
+                        matches!(self.m.state(), MemberState::Held | MemberState::Error),
+                        "a rate-limited late held turn gives no hold: {:?}, {effects:?}",
+                        self.m
+                    );
                 }
                 // The member is never `idle` while the first turn that the
                 // facts require did not run.
@@ -10325,6 +10385,27 @@ mod tests {
                                 // The same finish again, after a failure.
                                 continue;
                             }
+                            // Issue #352 (section 7.7): one `steered` row for
+                            // each delivery attempt that the model got. A
+                            // steered input that a turn lists and that ends
+                            // `done` or with a counted attempt has its row;
+                            // one that returns with no attempt has none.
+                            let got = matches!(
+                                outcome,
+                                InputOutcome::Done
+                                    | InputOutcome::Retry {
+                                        count_attempt: true
+                                    }
+                            );
+                            if self.steer_rows.contains(id) {
+                                assert!(got, "a steered row of {id} with {outcome:?}");
+                                self.steer_rows_finished.push(id.clone());
+                            } else if self.urgent.contains(id)
+                                && self.completed_inputs.contains(id)
+                                && matches!(cause, Cause::Completed(_))
+                            {
+                                assert!(!got, "no steered row of {id} with {outcome:?}");
+                            }
                             // M4 (section 7.6): an urgent input that no
                             // `TurnCompleted` lists did not run: it goes back
                             // with no attempt and no turn ID, from any input.
@@ -10634,8 +10715,16 @@ mod tests {
                         };
                         self.steer_now.push_back(Input::Steered(id.clone(), answer));
                     }
-                    Effect::SteerTranscript { turn, .. } => {
+                    Effect::SteerTranscript { turn, input } => {
                         assert!(self.begun.contains(turn), "{effect:?}");
+                        // The row comes before the finish of its input.
+                        assert!(
+                            self.completed_inputs.contains(input)
+                                && !self.finished.contains_key(input),
+                            "{effect:?}"
+                        );
+                        assert!(!self.steer_rows.contains(input), "two rows: {effect:?}");
+                        self.steer_rows.push(input.clone());
                     }
                     // #311 (`docs/design-m4.md`, section 13.1): the store
                     // clears the note that waits for the next start
@@ -11153,6 +11242,11 @@ mod tests {
                     8 | 9 => self.act(2, choice),
                     10 => self.act(11, choice),
                     // Stop turn, and the other commands of M3.
+                    // Issue #352: Stop turn more often while a steer is
+                    // held (rows 18 and 21, then 16).
+                    11 if self.m.steer.steer_held() && choice.is_multiple_of(2) => {
+                        self.give(Input::StopTurn);
+                    }
                     11 => self.give(m3_input(choice)),
                     12 => self.act(21, choice),
                     13 if choice.is_multiple_of(4) => self.act(10, choice),
@@ -11171,6 +11265,11 @@ mod tests {
                         }
                     }
                     18 if choice.is_multiple_of(16) => self.act(25, choice),
+                    // Issue #352: a rate limit ends the running turn `Failed`
+                    // (an odd choice), more often in a late held turn.
+                    18 if choice % 4 == 1 || self.m.steer.late_turn().is_some() => {
+                        self.usage_or_limit(choice | 1);
+                    }
                     // A text, a tool call, a usage, an error of the CLI.
                     19 if !choice.is_multiple_of(6) || choice.is_multiple_of(5) => {
                         self.act(12, choice)

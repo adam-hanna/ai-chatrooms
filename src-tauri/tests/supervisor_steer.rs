@@ -15,7 +15,7 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,14 +28,15 @@ use ai_chatrooms::commands::{
 use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeScript, FakeSteer, FakeSteerError, FakeStep, FakeTurn,
 };
-use ai_chatrooms::drivers::{Capabilities, DriverFactory};
+use ai_chatrooms::drivers::{Capabilities, DriverFactory, ErrorKind, StopReason};
 use ai_chatrooms::events::EventSink;
 use ai_chatrooms::model::{
     ApprovalAnswer, Delivery, DeliveryState, MemberId, MemberState, MessageDraft, NewAgent,
     NewRoom, PermissionId, PermissionPreset, ProviderId, RoomAction, RoomId, RoomSettings, Route,
-    TurnEventKind,
+    TurnEventKind, TurnId,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
+use ai_chatrooms::store::DATABASE_FILE;
 use ai_chatrooms::supervisor::actor::{Limits, TokioClock};
 use ai_chatrooms::supervisor::manager::SupervisorOptions;
 use common::{Sink, WAIT, eventually};
@@ -639,6 +640,228 @@ async fn a_held_steer_with_release_owed_runs_on_the_new_process() {
     let prompts = h.prompts(&member);
     assert!(prompts.last().unwrap().contains("URGENT-11"), "{prompts:?}");
     h.shut_down(&core).await;
+}
+
+// ---------------------------------------------------------------------------
+// A late held turn (rows 21 and 16; issue #352)
+// ---------------------------------------------------------------------------
+
+/// The time limit of a held steer in the late-turn tests. The test releases
+/// the held turn right after the interrupt of row 21, well before row 22.
+const LATE_LIMIT: Duration = Duration::from_secs(2);
+
+/// A core whose driver holds the steer past the interrupt
+/// (`FakeSteer::HoldPastInterrupt`): the held turn waits for the gate
+/// `late`, then runs `steps`. Returns when the task turn ended and the
+/// machine sent the interrupt of row 21.
+struct Late {
+    h: Harness,
+    core: Core,
+    room: RoomId,
+    member: MemberId,
+    urgent: i64,
+    /// The count of counted turns after the task turn.
+    counted: usize,
+}
+
+async fn late_hold(steps: Vec<FakeStep>, body: &str) -> Late {
+    let h = Harness::new(script(vec![FakeSteer::HoldPastInterrupt {
+        gate: Some("late".to_owned()),
+        steps,
+    }]));
+    let core = h
+        .start_with_limits(Limits {
+            start: LATE_LIMIT,
+            ..Limits::default()
+        })
+        .await;
+    let (room, member) = h.room(&core).await;
+    let task = h.running_turn(&core, &room, &member).await;
+    let urgent = h.steered(&core, &room, &member, body).await;
+    h.fake.release("t1");
+    wait_delivery(&h.sink, &core, &room, task, &member, DeliveryState::Done).await;
+    let counted = counted_turns(&core, &member).await;
+    // Row 21: the held turn did not start in its limit.
+    eventually(&h.sink, "the interrupt of row 21", async || {
+        interrupts(&h.fake, &member) == 1
+    })
+    .await;
+    assert_eq!(
+        delivery(&core, &room, urgent, &member).await.state,
+        DeliveryState::InTurn
+    );
+    Late {
+        h,
+        core,
+        room,
+        member,
+        urgent,
+        counted,
+    }
+}
+
+fn interrupts(fake: &FakeControl, member: &MemberId) -> usize {
+    fake.calls(member)
+        .iter()
+        .filter(|call| matches!(call, FakeCall::Interrupt))
+        .count()
+}
+
+/// `turns.counted` of the turn `turn`, read from the database.
+async fn turn_counted(data: &Path, turn: &TurnId) -> bool {
+    use sqlx::{ConnectOptions, Connection};
+    let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(data.join(DATABASE_FILE))
+        .read_only(true)
+        .connect()
+        .await
+        .unwrap();
+    let counted: bool = sqlx::query_scalar("SELECT counted FROM turns WHERE id = ?")
+        .bind(turn.as_str())
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    counted
+}
+
+/// The ID of the late held turn: the turn whose input is the steered text.
+async fn late_turn_id(core: &Core, member: &MemberId) -> TurnId {
+    read_transcript_with(core, member.clone(), None, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|turn| turn.input.contains(STEER_TEXT))
+        .expect("the late held turn")
+        .id
+}
+
+/// Rows 21 and 16: the held turn starts after the interrupt of the machine
+/// and completes. Its delivery is `done` with no attempt, and the turn
+/// counts (`turns.counted = 1`).
+#[tokio::test]
+async fn a_late_held_turn_that_completes_is_done_and_counts() {
+    let l = late_hold(vec![FakeStep::Text("late".into())], "URGENT-20").await;
+    l.h.fake.release("late");
+    let done = wait_delivery(
+        &l.h.sink,
+        &l.core,
+        &l.room,
+        l.urgent,
+        &l.member,
+        DeliveryState::Done,
+    )
+    .await;
+    assert_eq!(done.attempts, 0);
+    let late = late_turn_id(&l.core, &l.member).await;
+    assert_eq!(done.turn_id.as_ref(), Some(&late));
+    assert!(turn_counted(&l.h.data, &late).await);
+    assert_eq!(counted_turns(&l.core, &l.member).await, l.counted + 1);
+    assert_eq!(
+        l.h.prompts(&l.member).len(),
+        2,
+        "no prompt for the late turn"
+    );
+    wait_state(&l.h.sink, &l.core, &l.room, MemberState::Idle).await;
+    l.h.shut_down(&l.core).await;
+}
+
+/// Rows 21 and 16: the late held turn ends `Interrupted` (the late effect of
+/// the interrupt of the machine). Its input goes back to `pending` with no
+/// attempt, the turn does not count (`turns.counted = 0`), and the next
+/// normal turn takes the urgent message.
+#[tokio::test]
+async fn a_late_held_turn_that_the_interrupt_ends_returns_its_input_and_does_not_count() {
+    let l = late_hold(vec![FakeStep::End(StopReason::Interrupted)], "URGENT-21").await;
+    l.h.fake.release("late");
+    let done = wait_delivery(
+        &l.h.sink,
+        &l.core,
+        &l.room,
+        l.urgent,
+        &l.member,
+        DeliveryState::Done,
+    )
+    .await;
+    assert_eq!(done.attempts, 0);
+    let late = late_turn_id(&l.core, &l.member).await;
+    assert_ne!(done.turn_id.as_ref(), Some(&late));
+    assert!(!turn_counted(&l.h.data, &late).await);
+    // Only the normal turn that took the returned message counts.
+    assert_eq!(counted_turns(&l.core, &l.member).await, l.counted + 1);
+    let prompts = l.h.prompts(&l.member);
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains("URGENT-21"));
+    l.h.shut_down(&l.core).await;
+}
+
+/// Issue #352, item 2: the M2 rate-limit rule holds for a late held turn.
+/// Its input goes back to `pending` with no attempt, the turn does not
+/// count, and the member is `held` until the reset time, with no claim.
+#[tokio::test]
+async fn a_rate_limited_late_held_turn_holds_the_member() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let resets_at = i64::try_from(now).unwrap() + 3_600_000;
+    let l = late_hold(
+        vec![
+            FakeStep::Error {
+                message: "You hit your usage limit.".to_owned(),
+                kind: ErrorKind::RateLimited {
+                    resets_at: Some(resets_at),
+                },
+                recoverable: false,
+            },
+            FakeStep::End(StopReason::Failed),
+        ],
+        "URGENT-22",
+    )
+    .await;
+    l.h.fake.release("late");
+    wait_state(&l.h.sink, &l.core, &l.room, MemberState::Held).await;
+    let pending = delivery(&l.core, &l.room, l.urgent, &l.member).await;
+    assert_eq!(pending.state, DeliveryState::Pending);
+    assert_eq!(pending.attempts, 0);
+    let late = late_turn_id(&l.core, &l.member).await;
+    assert!(!turn_counted(&l.h.data, &late).await);
+    assert_eq!(counted_turns(&l.core, &l.member).await, l.counted);
+    assert_eq!(l.h.prompts(&l.member).len(), 2, "no turn against the limit");
+    l.h.shut_down(&l.core).await;
+}
+
+/// Issue #352, item 1: Stop turn of the human after the interrupt of row
+/// 21, while the steer is still held. The held turn starts late; the stop
+/// of the human wins: the machine interrupts the turn, and the Stop turn
+/// rules make its delivery `done` in that turn (design-m3 10.2), with no
+/// further prompt.
+#[tokio::test]
+async fn stop_turn_after_the_interrupt_of_the_machine_stops_the_late_held_turn() {
+    let l = late_hold(vec![FakeStep::Wait("never".into())], "URGENT-23").await;
+    stop_turn_with(&l.core, l.member.clone()).await.unwrap();
+    eventually(&l.h.sink, "the interrupt of Stop turn", async || {
+        interrupts(&l.h.fake, &l.member) == 2
+    })
+    .await;
+    l.h.fake.release("late");
+    let done = wait_delivery(
+        &l.h.sink,
+        &l.core,
+        &l.room,
+        l.urgent,
+        &l.member,
+        DeliveryState::Done,
+    )
+    .await;
+    assert_eq!(done.attempts, 0);
+    let late = late_turn_id(&l.core, &l.member).await;
+    assert_eq!(done.turn_id.as_ref(), Some(&late));
+    // The machine interrupted the late turn: three interrupts in all.
+    assert_eq!(interrupts(&l.h.fake, &l.member), 3);
+    assert_eq!(l.h.prompts(&l.member).len(), 2);
+    wait_state(&l.h.sink, &l.core, &l.room, MemberState::Idle).await;
+    l.h.shut_down(&l.core).await;
 }
 
 // ---------------------------------------------------------------------------
