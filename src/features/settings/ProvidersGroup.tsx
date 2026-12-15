@@ -13,6 +13,7 @@ import type { ProviderSettings } from "../../bindings/ProviderSettings";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { errorText, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import type { ProviderChangeKind, ProviderChangeState } from "../../state/reducer";
 import {
   credentialText,
   pathText,
@@ -28,11 +29,13 @@ export type ProvidersGroupProps = {
   statuses: ProviderStatus[];
   settings: ProviderSettings;
   /**
-   * A change of the provider settings runs in the app (`UiState.providerChange`,
-   * issue 5.1): each key toggle, each "Use my API key" button, Choose CLI and
-   * Use automatic are blocked.
+   * The change of the provider settings that runs in the app, and the last
+   * result of each provider (`UiState.providerChange`, issue 5.1). While a
+   * change runs, each key toggle, each "Use my API key" button, Choose CLI
+   * and Use automatic are blocked. The controller keeps both, so a closed
+   * and opened settings page still shows them.
    */
-  changing: boolean;
+  change: ProviderChangeState;
   /**
    * The last read of `settings` failed: the group cannot confirm the stored
    * value, so each key toggle stays blocked until a read succeeds.
@@ -51,6 +54,8 @@ export type ProvidersGroupProps = {
    * after a read of the stored value.
    */
   onSetApiKeyFallback(provider: string, on: boolean): Promise<void>;
+  /** Removes the last result of a provider. */
+  onDismissResult(provider: string): void;
 };
 
 /** The label of the toggle (design-m4 9). README.md uses the first words. */
@@ -87,23 +92,24 @@ export const CHANGE_RUNS = "Another change of the provider settings runs. Wait u
 export const SETTINGS_UNREAD =
   "The app could not read the stored setting. Click Try again above this group. The toggle stays blocked until the read works.";
 
-/** One change of the provider settings: one at a time in the whole group. */
-type Busy = "choose" | "clear" | "key-on" | "key-off";
+/** The result of the last change of one provider (`UiState.providerChange`). */
+type ProviderChangeResult = ProviderChangeState["results"][string];
 
-/** The result of the last change of one provider. */
-type Outcome = { kind: "done"; text: string } | { kind: "failed"; busy: Busy; error: CoreError };
+/** The text of a change that worked, by its kind. */
+const DONE_TEXT: Record<ProviderChangeKind, string> = {
+  choose: "The file panel is closed. The status above shows the CLI that the app uses.",
+  clear: "The app now finds the CLI by itself.",
+  "key-on":
+    "The setting is on. When the subscription login is not found, agents of this provider use your API key.",
+  "key-off":
+    "The setting is off. No new turn of this provider starts on your API key. After you log in again with your subscription, click Check again.",
+};
 
 export function ProvidersGroup(props: ProvidersGroupProps): JSX.Element {
   const id = useId();
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<CoreError | null>(null);
   const [checkDone, setCheckDone] = useState(false);
-  // One change at a time in the group (issue 5.1). The ref blocks a second
-  // click before React renders the state.
-  const [active, setActive] = useState<{ provider: string; busy: Busy } | null>(null);
-  const activeRef = useRef(false);
-  const [outcomes, setOutcomes] = useState<{ [provider: string]: Outcome }>({});
-
   async function checkAgain(): Promise<void> {
     if (checking) return;
     setChecking(true);
@@ -119,31 +125,18 @@ export function ProvidersGroup(props: ProvidersGroupProps): JSX.Element {
     }
   }
 
-  const blocked = active !== null || props.changing;
+  const running = props.change.running;
+  const blocked = running !== null;
 
-  /** Runs one change of a provider, when no change runs. */
-  async function change(
-    provider: string,
-    busy: Busy,
-    action: () => Promise<void>,
-    done: string,
-  ): Promise<void> {
-    if (activeRef.current || props.changing) return;
-    if ((busy === "key-on" || busy === "key-off") && props.settingsReadFailed) return;
-    activeRef.current = true;
-    setActive({ provider, busy });
-    setOutcomes(({ [provider]: _old, ...rest }) => rest);
-    let outcome: Outcome;
-    try {
-      await action();
-      outcome = { kind: "done", text: done };
-    } catch (reason: unknown) {
-      outcome = { kind: "failed", busy, error: toCoreError(reason) };
-    } finally {
-      activeRef.current = false;
-      setActive(null);
-    }
-    setOutcomes((current) => ({ ...current, [provider]: outcome }));
+  /**
+   * Starts one change of a provider, when no change runs. The controller
+   * keeps the change and its result in the state; a call that it refuses
+   * (a change runs) records nothing, so the group drops the rejection.
+   */
+  function change(kind: ProviderChangeKind, action: () => Promise<void>): void {
+    if (blocked) return;
+    if ((kind === "key-on" || kind === "key-off") && props.settingsReadFailed) return;
+    action().catch(() => undefined);
   }
 
   return (
@@ -179,36 +172,16 @@ export function ProvidersGroup(props: ProvidersGroupProps): JSX.Element {
             key={status.id}
             status={status}
             apiKeyOn={props.settings.apiKeyFallback[status.id] ?? false}
-            busy={active?.provider === status.id ? active.busy : null}
+            busy={running?.provider === status.id ? running.kind : null}
             blocked={blocked}
             settingsReadFailed={props.settingsReadFailed}
-            outcome={outcomes[status.id] ?? null}
-            onChooseCli={() =>
-              change(
-                status.id,
-                "choose",
-                () => props.onChooseCli(status.id),
-                "The file panel is closed. The status above shows the CLI that the app uses.",
-              )
-            }
-            onClearCli={() =>
-              change(
-                status.id,
-                "clear",
-                () => props.onClearCli(status.id),
-                "The app now finds the CLI by itself.",
-              )
-            }
+            result={props.change.results[status.id] ?? null}
+            onChooseCli={() => change("choose", () => props.onChooseCli(status.id))}
+            onClearCli={() => change("clear", () => props.onClearCli(status.id))}
             onSetApiKeyFallback={(on) =>
-              change(
-                status.id,
-                on ? "key-on" : "key-off",
-                () => props.onSetApiKeyFallback(status.id, on),
-                on
-                  ? "The setting is on. When the subscription login is not found, agents of this provider use your API key."
-                  : "The setting is off. No new turn of this provider starts on your API key. After you log in again with your subscription, click Check again.",
-              )
+              change(on ? "key-on" : "key-off", () => props.onSetApiKeyFallback(status.id, on))
             }
+            onDismiss={() => props.onDismissResult(status.id)}
           />
         ))
       )}
@@ -220,16 +193,18 @@ function ProviderSection(props: {
   status: ProviderStatus;
   apiKeyOn: boolean;
   /** The change of this provider that runs, or `null`. */
-  busy: Busy | null;
+  busy: ProviderChangeKind | null;
   /** A change of any provider runs. */
   blocked: boolean;
   settingsReadFailed: boolean;
-  outcome: Outcome | null;
-  onChooseCli(): Promise<void>;
-  onClearCli(): Promise<void>;
-  onSetApiKeyFallback(on: boolean): Promise<void>;
+  /** The result of the last change of this provider, or `null`. */
+  result: ProviderChangeResult | null;
+  onChooseCli(): void;
+  onClearCli(): void;
+  onSetApiKeyFallback(on: boolean): void;
+  onDismiss(): void;
 }): JSX.Element {
-  const { status, busy, outcome } = props;
+  const { status, busy, result } = props;
   const id = useId();
   const [confirming, setConfirming] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
@@ -264,12 +239,12 @@ function ProviderSection(props: {
     setConfirming(false);
     // The question goes; the focus goes to the toggle at once (P3-5).
     toggle.current?.focus();
-    void props.onSetApiKeyFallback(true);
+    props.onSetApiKeyFallback(true);
   }
 
   const keyText = busy === "key-on" ? "Turning on…" : busy === "key-off" ? "Turning off…" : null;
-  const keyError =
-    outcome?.kind === "failed" && (outcome.busy === "key-on" || outcome.busy === "key-off");
+  const failure = result?.error ?? null;
+  const keyResult = result !== null && (result.kind === "key-on" || result.kind === "key-off");
   // After a failed key change, the group says the stored value of the read
   // after the change (P2-1): the core can write and then fail.
   const stored = props.settingsReadFailed
@@ -359,7 +334,7 @@ function ProviderSection(props: {
           aria-disabled={props.blocked}
           aria-describedby={`${id}-cli-hint`}
           onClick={() => {
-            if (!props.blocked) void props.onChooseCli();
+            if (!props.blocked) props.onChooseCli();
           }}
         >
           {busy === "choose" ? "Choosing…" : "Choose CLI…"}
@@ -369,7 +344,7 @@ function ProviderSection(props: {
             type="button"
             aria-disabled={props.blocked}
             onClick={() => {
-              if (!props.blocked) void props.onClearCli();
+              if (!props.blocked) props.onClearCli();
             }}
           >
             {busy === "clear" ? "Removing…" : "Use automatic"}
@@ -395,7 +370,7 @@ function ProviderSection(props: {
                 setConfirming(true);
               } else {
                 setConfirming(false);
-                void props.onSetApiKeyFallback(false);
+                props.onSetApiKeyFallback(false);
               }
             }}
           />
@@ -436,14 +411,21 @@ function ProviderSection(props: {
       </div>
       <div aria-live="polite">
         {keyText !== null && <p className="hint">{keyText}</p>}
-        {outcome?.kind === "done" && <p className="hint">{outcome.text}</p>}
+        {result !== null && failure === null && <p className="hint">{DONE_TEXT[result.kind]}</p>}
       </div>
-      {outcome?.kind === "failed" && (
+      {result !== null && failure !== null && (
         <p className="field-error" role="alert">
-          {keyError
-            ? sentences(errorText(outcome.error), stored)
-            : `${outcome.busy === "choose" ? "The CLI was not changed:" : "The CLI path was not removed:"} ${errorText(outcome.error)}`}
+          {keyResult
+            ? sentences(errorText(failure), stored)
+            : `${result.kind === "choose" ? "The CLI was not changed:" : "The CLI path was not removed:"} ${errorText(failure)}`}
         </p>
+      )}
+      {result !== null && (
+        <div className="settings-actions">
+          <button type="button" onClick={props.onDismiss}>
+            Dismiss
+          </button>
+        </div>
       )}
     </section>
   );

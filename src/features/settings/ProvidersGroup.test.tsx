@@ -3,10 +3,11 @@
 // sends the actions of the user.
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { type JSX, useState } from "react";
+import { type JSX, useRef, useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { ProviderSettings } from "../../bindings/ProviderSettings";
 import { CoreError } from "../../core/errors";
+import type { ProviderChangeKind, ProviderChangeState } from "../../state/reducer";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import {
@@ -31,11 +32,63 @@ afterEach(() => {
 
 const NO_SETTINGS: ProviderSettings = { apiKeyFallback: {} };
 
-function renderGroup(change: Partial<ProvidersGroupProps> = {}) {
-  const props: ProvidersGroupProps = {
+const NO_CHANGE: ProviderChangeState = { running: null, results: {} };
+
+type StandInProps = Omit<ProvidersGroupProps, "change" | "onDismissResult"> & {
+  /** The state of the controller at the start (a change from before this page). */
+  change?: ProviderChangeState;
+};
+
+/**
+ * The group with a stand-in of the controller: it keeps the running change
+ * and the result of each provider as `UiState.providerChange` does, and
+ * refuses a change while one runs.
+ */
+function StandIn(props: StandInProps): JSX.Element {
+  const [change, setChange] = useState(props.change ?? NO_CHANGE);
+  const running = useRef(props.change?.running != null);
+  function only(provider: string, kind: ProviderChangeKind, run: () => Promise<void>) {
+    if (running.current) return Promise.reject(new CoreError("invalid", "a change runs"));
+    running.current = true;
+    setChange({ running: { provider, kind }, results: {} });
+    const end = (error: CoreError | null) => {
+      running.current = false;
+      setChange((current) => ({
+        running: null,
+        results: { ...current.results, [provider]: { kind, error } },
+      }));
+    };
+    return run().then(
+      () => end(null),
+      (reason: unknown) => {
+        end(reason instanceof CoreError ? reason : new CoreError("internal", String(reason)));
+        throw reason;
+      },
+    );
+  }
+  return (
+    <ProvidersGroup
+      {...props}
+      change={change}
+      onChooseCli={(id) => only(id, "choose", () => props.onChooseCli(id))}
+      onClearCli={(id) => only(id, "clear", () => props.onClearCli(id))}
+      onSetApiKeyFallback={(id, on) =>
+        only(id, on ? "key-on" : "key-off", () => props.onSetApiKeyFallback(id, on))
+      }
+      onDismissResult={(id) =>
+        setChange(({ running: now, results: { [id]: _gone, ...rest } }) => ({
+          running: now,
+          results: rest,
+        }))
+      }
+    />
+  );
+}
+
+function renderGroup(change: Partial<StandInProps> = {}) {
+  const props: StandInProps = {
     statuses: [provider("a")],
     settings: NO_SETTINGS,
-    changing: false,
     settingsReadFailed: false,
     onCheckAgain: vi.fn(() => Promise.resolve()),
     onChooseCli: vi.fn(() => Promise.resolve()),
@@ -43,7 +96,7 @@ function renderGroup(change: Partial<ProvidersGroupProps> = {}) {
     onSetApiKeyFallback: vi.fn(() => Promise.resolve()),
     ...change,
   };
-  const view = render(<ProvidersGroup {...props} />);
+  const view = render(<StandIn {...props} />);
   return { ...view, props };
 }
 
@@ -288,9 +341,8 @@ describe("Choose CLI", () => {
 });
 
 /**
- * A stand-in of the controller and the core for the toggles: the answer of a
- * change gives the stored settings and the statuses, and `changing` is true
- * while a change runs, as `UiState.providerChange` is.
+ * A stand-in of the core for the toggles: the answer of a change gives the
+ * stored settings and the statuses. `StandIn` keeps the change state.
  */
 function KeyHarness(props: {
   /** Gives the stored value after the change, or rejects (then `stored` gives it). */
@@ -303,7 +355,6 @@ function KeyHarness(props: {
   providers?: string[];
 }): JSX.Element {
   const [stored, setStored] = useState(props.start ?? {});
-  const [changing, setChanging] = useState(false);
   const [readFailed, setReadFailed] = useState(false);
   const statuses = (props.providers ?? ["a"]).map((id) =>
     provider(id, {
@@ -314,16 +365,14 @@ function KeyHarness(props: {
     }),
   );
   return (
-    <ProvidersGroup
+    <StandIn
       statuses={statuses}
       settings={{ apiKeyFallback: stored }}
-      changing={changing}
       settingsReadFailed={readFailed}
       onCheckAgain={() => Promise.resolve()}
       onChooseCli={() => Promise.resolve()}
       onClearCli={() => Promise.resolve()}
       onSetApiKeyFallback={async (id, next) => {
-        setChanging(true);
         try {
           await props.onSet(id, next);
           setStored((current) => ({ ...current, [id]: next }));
@@ -332,7 +381,6 @@ function KeyHarness(props: {
           throw reason;
         } finally {
           if (props.readFails === true) setReadFailed(true);
-          setChanging(false);
         }
       }}
     />
@@ -448,17 +496,23 @@ describe("Use my API key", () => {
     expect(onSet).toHaveBeenLastCalledWith("b", true);
   });
 
-  test("the prop changing blocks each toggle (a change from before this page)", async () => {
-    const { props } = renderGroup({ changing: true });
+  test("a change that runs from before this page blocks each toggle", async () => {
+    const { props } = renderGroup({
+      statuses: [provider("a"), provider("b")],
+      change: { running: { provider: "b", kind: "key-off" }, results: {} },
+    });
     await settle();
-    const toggle = screen.getByLabelText(API_KEY_LABEL);
+    const toggle = within(section("Provider a")).getByLabelText(API_KEY_LABEL);
     expect(toggle.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(toggle);
     await settle();
     expect(screen.queryByRole("group", { name: /^Turn on/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Choose CLI…" }));
+    fireEvent.click(within(section("Provider a")).getByRole("button", { name: "Choose CLI…" }));
     expect(props.onChooseCli).not.toHaveBeenCalled();
-    expect(screen.getByText(CHANGE_RUNS)).toBeTruthy();
+    expect(within(section("Provider a")).getByText(CHANGE_RUNS)).toBeTruthy();
+    // The provider of the change shows its own change, not "another change".
+    expect(within(section("Provider b")).getByText("Turning off…")).toBeTruthy();
+    expect(within(section("Provider b")).queryByText(CHANGE_RUNS)).toBeNull();
   });
 
   test("a failed read of the stored settings blocks each toggle and says why", async () => {

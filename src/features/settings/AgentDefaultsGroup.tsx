@@ -273,9 +273,14 @@ function PresetHelp(props: { providers: ProviderStatus[]; preset: PermissionPres
     else line.names.push(status.displayName);
   }
   const withHelp = lines.reduce((count, line) => count + line.names.length, 0);
-  const notes = props.providers.filter(
-    (status) => status.texts.settingsNote !== null && status.texts.settingsNote.trim().length > 0,
-  );
+  // A note that several providers share shows one time (review of PR #354, round 2, P3-2).
+  const notes = [
+    ...new Set(
+      props.providers
+        .map((status) => status.texts.settingsNote)
+        .filter((note): note is string => note !== null && note.trim().length > 0),
+    ),
+  ];
   return (
     <>
       {lines.map((line) => {
@@ -299,8 +304,8 @@ function PresetHelp(props: { providers: ProviderStatus[]; preset: PermissionPres
           </p>
         );
       })}
-      {notes.map((status) => (
-        <p key={`${status.id}-note`}>{status.texts.settingsNote}</p>
+      {notes.map((note) => (
+        <p key={`note-${note}`}>{note}</p>
       ))}
     </>
   );

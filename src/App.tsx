@@ -283,12 +283,13 @@ function settingsGroups(
             settings: providerSettings,
             // Issue 5.1: the controller builds the map of a key change from
             // a read at the time of the send, never from this render.
-            changing: state.providerChange,
+            change: state.providerChange,
             settingsReadFailed: errors.providerSettings !== null,
             onCheckAgain: actions.refreshProviders,
             onChooseCli: actions.chooseCliPath,
             onClearCli: actions.clearCliPath,
             onSetApiKeyFallback: actions.setApiKeyFallback,
+            onDismissResult: actions.dismissProviderResult,
           },
     roomDefaultsGroup:
       state.roomDefaults === null

@@ -27,12 +27,13 @@ test("the page mounts each group in order", async () => {
       providersGroup={{
         statuses: [],
         settings: PROVIDER_SETTINGS,
-        changing: false,
+        change: { running: null, results: {} },
         settingsReadFailed: false,
         onCheckAgain: done,
         onChooseCli: done,
         onClearCli: done,
         onSetApiKeyFallback: done,
+        onDismissResult: () => undefined,
       }}
       roomDefaultsGroup={{ defaults: DEFAULT_ROOM_SETTINGS, onSave: done }}
       notificationsGroup={{ settings: NOTIFICATION_SETTINGS, onSave: done, onTest: done }}

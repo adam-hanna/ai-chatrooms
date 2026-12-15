@@ -309,7 +309,10 @@ describe("the changes of the provider settings (issue 5.1)", () => {
     core.resolve("getProviderSettings", { apiKeyFallback: { a: true } });
     await flush();
     expect(core.calls("setProviderSettings")).toEqual([[{ apiKeyFallback: { a: false } }]]);
-    expect(controller.getState().providerChange).toBe(true);
+    expect(controller.getState().providerChange.running).toEqual({
+      provider: "a",
+      kind: "key-off",
+    });
     // The release of A runs. The user turns B on.
     await expect(controller.setApiKeyFallback("b", true)).rejects.toEqual(
       new CoreError("invalid", PROVIDER_CHANGE_RUNS),
@@ -321,7 +324,7 @@ describe("the changes of the provider settings (issue 5.1)", () => {
     await flush();
     core.resolve("getProviderSettings", { apiKeyFallback: { a: false } });
     await offA;
-    expect(controller.getState().providerChange).toBe(false);
+    expect(controller.getState().providerChange.running).toBeNull();
     // B again: the map comes from the core, so A stays off.
     const onB = controller.setApiKeyFallback("b", true);
     core.resolve("getProviderSettings", { apiKeyFallback: { a: false } });
@@ -382,7 +385,7 @@ describe("the changes of the provider settings (issue 5.1)", () => {
     expect(controller.getState().settingsErrors.providerSettings).toEqual(
       new CoreError("database", "locked"),
     );
-    expect(controller.getState().providerChange).toBe(false);
+    expect(controller.getState().providerChange.running).toBeNull();
   });
 
   test("a write that fails still reads the settings again", async () => {
@@ -402,6 +405,21 @@ describe("the changes of the provider settings (issue 5.1)", () => {
       new CoreError("unavailable", "The setting is off. 1 agent did not confirm in time."),
     );
     expect(controller.getState().providerSettings).toEqual({ apiKeyFallback: { a: false } });
+    // The result stays in the state (review of PR #354, round 2, P2-1).
+    expect(controller.getState().providerChange).toEqual({
+      running: null,
+      results: {
+        a: {
+          kind: "key-off",
+          error: new CoreError(
+            "unavailable",
+            "The setting is off. 1 agent did not confirm in time.",
+          ),
+        },
+      },
+    });
+    controller.dismissProviderResult("a");
+    expect(controller.getState().providerChange.results).toEqual({});
   });
 
   test("Choose CLI and Use automatic carry no key value, and wait for no other change", async () => {

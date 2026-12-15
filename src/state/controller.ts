@@ -107,6 +107,7 @@ import {
   type Action,
   eventsMissing,
   initialState,
+  type ProviderChangeKind,
   pageRun,
   type ReadName,
   reduce,
@@ -288,6 +289,8 @@ export type CoreActions = {
    * `settingsErrors.providerSettings`.
    */
   setApiKeyFallback(provider: string, on: boolean): Promise<void>;
+  /** Removes the last result of a provider change from the state (`UiState.providerChange`). */
+  dismissProviderResult(provider: string): void;
   /** Writes the guardrail defaults for new rooms. */
   saveRoomDefaults(settings: RoomSettings): Promise<void>;
   /** Writes the notification toggles. */
@@ -617,17 +620,27 @@ export function createCoreController(
    * while one runs rejects with `invalid` and sends nothing: no request
    * waits in a queue with a value from before the first change.
    */
-  async function providerChangeOnly(run: () => Promise<void>): Promise<void> {
+  async function providerChangeOnly(
+    provider: string,
+    kind: ProviderChangeKind,
+    run: () => Promise<void>,
+  ): Promise<void> {
     if (providerChanging) {
       throw new CoreError("invalid", PROVIDER_CHANGE_RUNS);
     }
     providerChanging = true;
-    dispatch({ type: "providerChange", running: true });
+    dispatch({ type: "providerChangeStart", provider, kind });
+    let error: CoreError | null = null;
     try {
       await run();
+    } catch (reason: unknown) {
+      error = toCoreError(reason);
+      throw error;
     } finally {
       providerChanging = false;
-      dispatch({ type: "providerChange", running: false });
+      // The result stays in the state, also when the settings page closed
+      // during the change (review of PR #354, round 2, P2-1).
+      dispatch({ type: "providerChangeEnd", provider, kind, error });
     }
   }
 
@@ -1456,10 +1469,13 @@ export function createCoreController(
         dispatch({ type: "agentDefaults", defaults: saved });
       }
     },
-    chooseCliPath: (provider) => providerChangeOnly(() => act(() => api.chooseCliPath(provider))),
-    clearCliPath: (provider) => providerChangeOnly(() => act(() => api.clearCliPath(provider))),
+    chooseCliPath: (provider) =>
+      providerChangeOnly(provider, "choose", () => act(() => api.chooseCliPath(provider))),
+    clearCliPath: (provider) =>
+      providerChangeOnly(provider, "clear", () => act(() => api.clearCliPath(provider))),
+    dismissProviderResult: (provider) => dispatch({ type: "providerChangeDismiss", provider }),
     setApiKeyFallback: (provider, on) =>
-      providerChangeOnly(async () => {
+      providerChangeOnly(provider, on ? "key-on" : "key-off", async () => {
         // The map comes from the core at the time of the send, not from the
         // state of the last render: another change (or a failed read) can
         // have made that old. A failed read sends nothing (issue 5.1).

@@ -204,14 +204,18 @@ describe("the preset help", () => {
             displayName: "Beta",
             texts: texts({ edit_worktree: "Edits run with no request.", ask: "Each edit asks." }),
           }),
-          provider("c", { displayName: "Gamma" }),
+          provider("c", {
+            displayName: "Gamma",
+            texts: texts({}, "Allow rules in your settings also apply."),
+          }),
         ]}
         loadModels={() => Promise.resolve(MODELS)}
         onSave={() => Promise.resolve()}
       />,
     );
     await settle();
-    // A line that starts with its provider name gets no second name.
+    // A line that starts with its provider name gets no second name. A note
+    // that two providers share shows one time.
     expect(helpLines()).toEqual([
       "Alpha asks before commands.",
       "Beta: Edits run with no request.",

@@ -161,4 +161,44 @@ describe("the API-key toggles of the app (issue 5.1, P0-1)", () => {
     await settle(() => core.resolve("chooseCliPath", null));
     expect(toggle("Provider a").getAttribute("aria-disabled")).toBe("false");
   });
+
+  test("closing Settings during off keeps the change: the timeout text and the stored value show when it opens again", async () => {
+    const core = await onProvidersGroup();
+    fireEvent.click(toggle("Provider a"));
+    await settle(() => core.resolve("getProviderSettings", { apiKeyFallback: { a: true } }));
+    expect(within(section("Provider a")).getByText("Turning off…")).toBeTruthy();
+    // The user leaves the page while the release runs.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Close" })));
+    expect(screen.queryByRole("group", { name: "Providers" })).toBeNull();
+    const text =
+      "The setting is off. 2 agents did not confirm in time; each one drops its key process when it reads the command.";
+    await settle(() => core.reject("setProviderSettings", { kind: "unavailable", message: text }));
+    await settle(() => core.resolve("getProviderSettings", { apiKeyFallback: { a: false } }));
+    // The page opens again and reads the settings.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Settings" })));
+    await settle(() => core.resolve("getProviderSettings", { apiKeyFallback: { a: false } }));
+    const a = section("Provider a");
+    expect(within(a).getByRole("alert").textContent).toBe(`${text} The stored setting is now off.`);
+    expect(toggle("Provider a").checked).toBe(false);
+    // Dismiss removes the result.
+    await settle(() => fireEvent.click(within(a).getByRole("button", { name: "Dismiss" })));
+    expect(within(section("Provider a")).queryByRole("alert")).toBeNull();
+  });
+
+  test("a change that still runs when Settings opens again shows as its own change", async () => {
+    const core = await onProvidersGroup();
+    fireEvent.click(toggle("Provider a"));
+    await settle(() => core.resolve("getProviderSettings", { apiKeyFallback: { a: true } }));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Close" })));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Settings" })));
+    await settle(() => core.resolve("getProviderSettings", { apiKeyFallback: { a: false } }));
+    expect(within(section("Provider a")).getByText("Turning off…")).toBeTruthy();
+    expect(toggle("Provider b").getAttribute("aria-disabled")).toBe("true");
+    await settle(() => core.resolve("setProviderSettings", [provider("a"), provider("b")]));
+    await settle(() => core.resolve("getProviderSettings", { apiKeyFallback: { a: false } }));
+    expect(
+      within(section("Provider a")).getByText(/^The setting is off\. No new turn/),
+    ).toBeTruthy();
+    expect(toggle("Provider b").getAttribute("aria-disabled")).toBe("false");
+  });
 });
