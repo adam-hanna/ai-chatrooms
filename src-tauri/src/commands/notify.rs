@@ -2,10 +2,11 @@
 //! sections 9 and 10; PRD 7.5, 11.8; decision 6).
 //!
 //! The settings are the `app_meta` key of section 4.3: the commands read
-//! and write it through the store. `send_test_notification` calls
-//! `Core::notices` (`notify::Notices`). Issue 4.2 gives the real notices;
-//! until then the command returns `NotImplemented` (the error kind
-//! `internal`).
+//! and write it through the store. The notifier reads them at each notice,
+//! so a change applies to the next notice. `send_test_notification` calls
+//! `Core::notices` (`notify::Notices`): the notifier that `state::start`
+//! gives to the core. A core with no notifier (a test core) returns the
+//! error kind `internal`.
 //!
 //! Each command waits for the core and calls a plain function `<name>_with`
 //! that takes the [`Core`]. Tests with no Tauri runtime call that function.
@@ -17,7 +18,6 @@ use crate::error::{CommandError, ErrorKind};
 use crate::model::NotificationSettings;
 use crate::notify::NotifyError;
 use crate::state::{Core, CoreState};
-use crate::store::StoreError;
 
 /// The notification settings.
 ///
@@ -100,7 +100,9 @@ pub async fn send_test_notification_with(core: &Core) -> Result<(), CommandError
     tracing::debug!(command = COMMAND, "command");
     match core.notices().send_test().await {
         Ok(()) => Ok(()),
-        Err(NotifyError::NotBuilt) => Err(store_error(COMMAND, StoreError::NotImplemented)),
+        Err(error @ NotifyError::NotBuilt) => {
+            Err(CommandError::new(ErrorKind::Internal, error.to_string()))
+        }
         Err(error @ NotifyError::Desktop(_)) => {
             tracing::warn!(command = COMMAND, %error, "the test notification failed");
             Err(CommandError::new(ErrorKind::Internal, error.to_string()))

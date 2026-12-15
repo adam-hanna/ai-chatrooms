@@ -1218,7 +1218,7 @@ const STUBS_M4_325: &[&str] = &["commands/providers.rs"];
 const STUBS_M4_327: &[&str] = &["store/read.rs", "commands/data.rs"];
 
 /// Issue #328 (4.2): the test notification.
-const STUBS_M4_328: &[&str] = &["commands/notify.rs"];
+const STUBS_M4_328: &[&str] = &[];
 
 /// Each file of a non-empty M4 stub list exists and still has a stub, so
 /// that the issue that builds it also empties its list.
