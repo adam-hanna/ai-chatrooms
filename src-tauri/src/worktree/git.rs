@@ -30,7 +30,7 @@
 //! | `core.fsmonitor` | `-c core.fsmonitor=false` on each run. Also the global value of the user. |
 //! | `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=/dev/null`: git finds no hook. git reads `/dev/null` as the null device on each system. |
 //! | `hook.<name>.command` (configured hooks, git 2.54 and later) | `core.hooksPath` does not stop them. [`scan_config`] lists each name, and the run gets `hook.<name>.enabled=false` and `hook.<name>.event=` (an empty value clears the events). Each run that can fire a hook (all but the ref reads) gets the scan. |
-//! | `filter.<name>.clean`, `.smudge`, `.process` (with `.gitattributes` in the tree, `<git dir>/info/attributes`, `core.attributesFile`, `attr.tree`) | `status` can run a clean filter. [`scan_config`] gives each filter name `clean=`, `smudge=`, `process=` (empty: off) and `required=false`. Exception: at `git worktree add` a filter of the system or global file of the user stays ([`Filters::User`]), because the checkout needs it (git-lfs). With the clean filters off, a filtered file can differ with no change: [`dirty`] then gives "not known". |
+//! | `filter.<name>.clean`, `.smudge`, `.process` (with `.gitattributes` in the tree, `<git dir>/info/attributes`, `core.attributesFile`, `attr.tree`) | `status` can run a clean filter. [`scan_config`] gives each filter name `clean=`, `smudge=`, `process=` (empty: off) and `required=false`. Exception: at `git worktree add` a filter of the system or global file of the user stays ([`Filters::User`]), because the checkout needs it (git-lfs). A filter of the repository configuration stays off there too; [`status`] names each one that a file uses ([`unconverted_filters`]). With the clean filters off, a filtered file can differ with no change: [`dirty`] then gives "not known". |
 //! | `diff.external`, `diff.<driver>.command`, `diff.<driver>.textconv`, `GIT_EXTERNAL_DIFF` | Not reachable: the app runs no diff, log or show. `status --porcelain` does not use a diff driver. The variable is removed. |
 //! | `merge.<driver>.driver` | Not reachable: the app runs no merge. |
 //! | Submodules and nested repositories (`submodule.*`, a gitlink in the index, a nested `.git`) | `status --ignore-submodules=dirty`: git runs no command in a submodule and reads only its `HEAD`; a changed gitlink still counts as dirty (`all` would hide a staged gitlink). `-c submodule.recurse=false`. A remove with no force refuses a worktree with a nested `.git` entry ([`WorktreeError::ChangesNotKnown`]). |
@@ -338,9 +338,19 @@ pub(super) fn neutralize(listing: &str, filters: Filters) -> Result<Vec<String>,
         };
         let user_scope = matches!(*scope, "system" | "global");
         match section {
+            // At `git worktree add`, a name is off when the configuration of
+            // the repository defines one of its programs (also when the
+            // file of the user defines the same name): the same rule as
+            // [`repository_filters`].
             "filter"
-                if matches!(variable, "clean" | "smudge" | "process" | "required")
-                    && (filters == Filters::Off || !user_scope) =>
+                if match filters {
+                    Filters::Off => {
+                        matches!(variable, "clean" | "smudge" | "process" | "required")
+                    }
+                    Filters::User => {
+                        !user_scope && matches!(variable, "clean" | "smudge" | "process")
+                    }
+                } =>
             {
                 filter_names.insert(name);
             }
@@ -373,6 +383,33 @@ pub(super) fn neutralize(listing: &str, filters: Filters) -> Result<Vec<String>,
     Ok(settings)
 }
 
+/// The names of the filter drivers that the configuration of the
+/// repository or of the worktree defines (each scope other than `system`
+/// and `global`), from the same listing as [`neutralize`]. At `git worktree
+/// add` these filters are off ([`Filters::User`]).
+pub(super) fn repository_filters(listing: &str) -> BTreeSet<String> {
+    let tokens: Vec<&str> = listing.split('\0').collect();
+    tokens
+        .chunks(2)
+        .filter_map(|pair| match pair {
+            [scope, key] if !matches!(*scope, "system" | "global") => {
+                let rest = key.strip_prefix("filter.")?;
+                let (name, variable) = rest.rsplit_once('.')?;
+                matches!(variable, "clean" | "smudge" | "process").then(|| name.to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The answer of [`scan_config`].
+struct Scan {
+    /// The `-c` settings of [`neutralize`].
+    overrides: Vec<String>,
+    /// [`repository_filters`].
+    repository_filters: BTreeSet<String>,
+}
+
 /// Lists the configuration of `place` (one `git config --list` with the
 /// fixed settings) and returns the settings of [`neutralize`].
 ///
@@ -387,7 +424,7 @@ async fn scan_config(
     place: Place<'_>,
     step: &'static str,
     filters: Filters,
-) -> Result<Vec<String>, WorktreeError> {
+) -> Result<Scan, WorktreeError> {
     let scan = Run {
         place,
         args: ["config", "--null", "--name-only", "--show-scope", "--list"]
@@ -401,11 +438,15 @@ async fn scan_config(
     if !output.success() {
         return Err(output.error("config"));
     }
-    neutralize(&output.stdout, filters).map_err(|name| WorktreeError::Git {
+    let overrides = neutralize(&output.stdout, filters).map_err(|name| WorktreeError::Git {
         step,
         message: format!(
             "the git configuration names a filter or a hook that the app cannot turn off: {name}"
         ),
+    })?;
+    Ok(Scan {
+        overrides,
+        repository_filters: repository_filters(&output.stdout),
     })
 }
 
@@ -431,12 +472,22 @@ pub(super) fn find_git(path_var: Option<&OsStr>, fallback: &Path) -> Option<Path
 /// run that does not end in its time limit is stopped and gives
 /// [`WorktreeError::Timeout`].
 async fn run(git: &Git, run: Run<'_>) -> Result<Output, WorktreeError> {
-    let overrides = match run.kind {
-        Kind::Refs => Vec::new(),
+    Ok(run_scanned(git, run).await?.0)
+}
+
+/// [`run`], and the names of [`repository_filters`] of its scan (empty for
+/// a run of [`Kind::Refs`]).
+async fn run_scanned(git: &Git, run: Run<'_>) -> Result<(Output, BTreeSet<String>), WorktreeError> {
+    let scan = match run.kind {
+        Kind::Refs => Scan {
+            overrides: Vec::new(),
+            repository_filters: BTreeSet::new(),
+        },
         Kind::Add => scan_config(git, run.place, run.step, Filters::User).await?,
         Kind::Content | Kind::Write => scan_config(git, run.place, run.step, Filters::Off).await?,
     };
-    run_with(git, run, &overrides).await
+    let output = run_with(git, run, &scan.overrides).await?;
+    Ok((output, scan.repository_filters))
 }
 
 /// [`run`] with the settings `overrides`.
@@ -694,7 +745,37 @@ enum Changes {
 }
 
 /// The most paths that one `check-attr` run gets.
-const MAX_ATTR_PATHS: usize = 1000;
+const MAX_ATTR_BATCH: usize = 500;
+
+/// The most bytes of the paths of one `check-attr` run, far below the
+/// argument limit of each system.
+const MAX_ATTR_BATCH_BYTES: usize = 64 * 1024;
+
+/// The most paths that [`dirty`] checks in all. With more candidate paths
+/// the answer is [`Changes::Changed`]: a path that is not checked never
+/// gives "not known".
+const MAX_ATTR_PATHS: usize = 10_000;
+
+/// The batches of `check-attr`: at most [`MAX_ATTR_BATCH`] paths and
+/// [`MAX_ATTR_BATCH_BYTES`] bytes each (a longer path goes alone).
+pub(super) fn attr_batches<'p>(paths: &'p [&'p str]) -> Vec<&'p [&'p str]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let full = index - start >= MAX_ATTR_BATCH || bytes + path.len() > MAX_ATTR_BATCH_BYTES;
+        if full && index > start {
+            batches.push(&paths[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes += path.len() + 1;
+    }
+    if start < paths.len() {
+        batches.push(&paths[start..]);
+    }
+    batches
+}
 
 /// The paths of the output of `git status --porcelain -z` that a clean
 /// filter could explain: each one is changed only in the work tree (` M`).
@@ -734,37 +815,96 @@ pub(super) fn filtered_paths(output: &str) -> BTreeSet<&str> {
 /// `filter` attribute, the answer is [`Changes::Unknown`]: one more run,
 /// `git check-attr`, reads the attributes and runs no program.
 async fn dirty(git: &Git, place: Place<'_>) -> Result<Changes, WorktreeError> {
-    let output = run_ok(git, Run::status(place)).await?;
+    Ok(dirty_scanned(git, place).await?.0)
+}
+
+/// [`dirty`], and the names of [`repository_filters`] of the scan of its
+/// `status` run.
+async fn dirty_scanned(
+    git: &Git,
+    place: Place<'_>,
+) -> Result<(Changes, BTreeSet<String>), WorktreeError> {
+    let (output, repository_filters) = run_scanned(git, Run::status(place)).await?;
+    if !output.success() {
+        return Err(output.error("status"));
+    }
     if output.stdout.trim_matches('\0').trim().is_empty() {
-        return Ok(Changes::Clean);
+        return Ok((Changes::Clean, repository_filters));
     }
     let Some(paths) = filter_candidates(&output.stdout) else {
-        return Ok(Changes::Changed);
+        return Ok((Changes::Changed, repository_filters));
     };
-    let checked = &paths[..paths.len().min(MAX_ATTR_PATHS)];
-    let mut args = vec![
-        OsString::from("check-attr"),
-        OsString::from("-z"),
-        OsString::from("filter"),
-        OsString::from("--"),
-    ];
-    args.extend(checked.iter().map(OsString::from));
-    let attributes = run_ok(
-        git,
-        Run {
-            place,
-            args,
-            step: "check-attr",
-            kind: Kind::Refs,
-        },
-    )
-    .await?;
-    let filtered = filtered_paths(&attributes.stdout);
-    Ok(if checked.iter().all(|path| filtered.contains(path)) {
-        Changes::Unknown
-    } else {
-        Changes::Changed
-    })
+    if paths.len() > MAX_ATTR_PATHS {
+        return Ok((Changes::Changed, repository_filters));
+    }
+    for batch in attr_batches(&paths) {
+        let mut args = vec![
+            OsString::from("check-attr"),
+            OsString::from("-z"),
+            OsString::from("filter"),
+            OsString::from("--"),
+        ];
+        args.extend(batch.iter().map(OsString::from));
+        let attributes = run_ok(
+            git,
+            Run {
+                place,
+                args,
+                step: "check-attr",
+                kind: Kind::Refs,
+            },
+        )
+        .await?;
+        let filtered = filtered_paths(&attributes.stdout);
+        if !batch.iter().all(|path| filtered.contains(path)) {
+            return Ok((Changes::Changed, repository_filters));
+        }
+    }
+    Ok((Changes::Unknown, repository_filters))
+}
+
+/// The most filter names that [`unconverted_filters`] checks.
+const MAX_FILTER_NAMES: usize = 16;
+
+/// The names of `names` (filters of the configuration of the repository)
+/// that a file of the checkout at `place` uses: one
+/// `git ls-files -z -- :(attr:filter=<name>)` for each name, which reads
+/// the index and the attributes and runs no program. A name that git cannot
+/// read in a pathspec, a failed run, and each name past
+/// [`MAX_FILTER_NAMES`] count as used.
+async fn unconverted_filters(
+    git: &Git,
+    place: Place<'_>,
+    names: &BTreeSet<String>,
+) -> Result<Vec<String>, WorktreeError> {
+    let mut used = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        if index >= MAX_FILTER_NAMES {
+            used.push(name.clone());
+            continue;
+        }
+        let output = run(
+            git,
+            Run {
+                place,
+                args: vec![
+                    OsString::from("ls-files"),
+                    OsString::from("-z"),
+                    OsString::from("--"),
+                    OsString::from(format!(":(attr:filter={name})")),
+                ],
+                step: "ls-files",
+                kind: Kind::Refs,
+            },
+        )
+        .await;
+        match output {
+            Ok(output) if output.success() && output.stdout.is_empty() => {}
+            Ok(_) | Err(WorktreeError::Git { .. }) => used.push(name.clone()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(used)
 }
 
 /// The most entries that [`has_nested_git`] reads.
@@ -1531,20 +1671,23 @@ pub(super) async fn status(
         }
         _ => None,
     };
-    let dirty = if exists {
+    let (dirty, unconverted) = if exists {
         let git_dir = worktree_git_dir(&repo).map_err(|link| link.error(&plan.path))?;
         let place = Place::Worktree {
             git_dir: &git_dir,
             work_tree: &repo.path,
         };
-        match dirty(git, place).await? {
+        let (changes, repository_filters) = dirty_scanned(git, place).await?;
+        let dirty = match changes {
             Changes::Clean => Some(false),
             Changes::Changed => Some(true),
             // Issue #360: not known (`docs/design-m4.md`, section 12.1).
             Changes::Unknown => None,
-        }
+        };
+        let unconverted = unconverted_filters(git, place, &repository_filters).await?;
+        (dirty, unconverted)
     } else {
-        None
+        (None, Vec::new())
     };
     Ok(WorktreeStatus {
         member_id: MemberId::from(String::new()),
@@ -1554,6 +1697,7 @@ pub(super) async fn status(
         base: plan.base.clone(),
         ahead,
         dirty,
+        unconverted_filters: unconverted,
     })
 }
 

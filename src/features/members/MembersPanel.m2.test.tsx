@@ -54,6 +54,7 @@ function status(memberId: string, change: Partial<WorktreeStatus> = {}): Worktre
     base: "main",
     ahead: 3,
     dirty: false,
+    unconvertedFilters: [],
     ...change,
   };
 }
@@ -423,6 +424,19 @@ describe("Delete worktree", () => {
       fireEvent.click(within(second).getByRole("button", { name: "Delete with the changes" })),
     );
     expect(onDeleteWorktree.mock.calls).toEqual([["old", true]]);
+  });
+
+  test("the filters of the repository that the app does not run show", async () => {
+    renderPanel({
+      members: [withWorktree("impl")],
+      worktreeStatus: (id) => Promise.resolve(status(id, { unconvertedFilters: ["crypt"] })),
+    });
+    await settle();
+    expect(
+      within(card("impl")).getByText(
+        'Files that use the filter "crypt" are not converted in this worktree',
+      ),
+    ).toBeTruthy();
   });
 
   test("after a refused delete, the next Delete asks a second time", async () => {

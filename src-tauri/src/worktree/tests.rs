@@ -1563,6 +1563,8 @@ async fn a_content_filter_gives_unknown_changes_and_never_runs() {
         status.dirty, None,
         "a clean worktree is not known, not dirty"
     );
+    // The filter of the global file of the user ran at worktree add.
+    assert_eq!(status.unconverted_filters, Vec::<String>::new());
     let info = f.git.inspect(&repo).await;
     assert!(!info.dirty);
     assert_eq!(info.error.as_deref(), Some(git::UNKNOWN_CHANGES));
@@ -1593,6 +1595,15 @@ async fn worktree_add_runs_no_filter_of_the_repository_configuration() {
     let smudge = markers.program_with("smudge", ROT13);
     f.sh(&repo, &["config", "filter.rot.smudge", &smudge]);
     f.sh(&repo, &["config", "filter.rot.required", "true"]);
+    // A filter of the repository that no file uses.
+    f.sh(
+        &repo,
+        &[
+            "config",
+            "filter.unused.clean",
+            &markers.program("unused", true),
+        ],
+    );
     markers.clear();
     let plan = f.plan(&repo, "impl", None);
     f.git.ensure(&plan, true).await.unwrap();
@@ -1600,7 +1611,38 @@ async fn worktree_add_runs_no_filter_of_the_repository_configuration() {
         std::fs::read_to_string(plan.path.join("data.bin")).unwrap(),
         "frperg grkg"
     );
+    // The member card names the filter that the app did not run.
+    let status = f.git.status(&plan).await.unwrap();
+    assert_eq!(status.unconverted_filters, ["rot"]);
+    assert_eq!(status.dirty, Some(false));
     markers.assert_none_ran("worktree add ran a filter of the repository");
+}
+
+/// Review round 2 of PR #363, P2-A: more changed paths than one batch of
+/// `git check-attr`. Each one is read: a real change of a file with no
+/// filter attribute after them still gives dirty, and only filtered paths
+/// give "not known".
+#[tokio::test]
+async fn more_changed_paths_than_one_batch_are_each_checked() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let count = 1201;
+    std::fs::write(repo.join(".gitattributes"), "*.bin filter=x\n").unwrap();
+    for index in 0..count {
+        std::fs::write(repo.join(format!("f{index:04}.bin")), "first").unwrap();
+    }
+    std::fs::write(repo.join("zz.txt"), "first").unwrap();
+    f.sh(&repo, &["add", "-A"]);
+    f.sh(&repo, &["commit", "-q", "-m", "many"]);
+    let plan = f.plan(&repo, "impl", None);
+    f.git.ensure(&plan, true).await.unwrap();
+    for index in 0..count {
+        std::fs::write(plan.path.join(format!("f{index:04}.bin")), "second").unwrap();
+    }
+    assert_eq!(f.git.status(&plan).await.unwrap().dirty, None);
+    // The last path in the order of git, in the third batch.
+    std::fs::write(plan.path.join("zz.txt"), "second").unwrap();
+    assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(true));
 }
 
 /// Review of PR #363, P2-1: the remove of a clean worktree makes its own
@@ -1845,21 +1887,27 @@ fn neutralize_turns_off_each_filter_and_hook_name() {
     let listing = "local\0core.bare\0global\0filter.lfs.clean\0global\0filter.lfs.smudge\0\
                    local\0filter.a.b.process\0worktree\0filter.w.clean\0system\0filter.s.smudge\0\
                    global\0hook.My.Hook.command\0local\0hook.My.Hook.event\0\
-                   local\0hook.pre-commit.enabled\0local\0diff.x.textconv\0local\0filter\0";
+                   local\0hook.pre-commit.enabled\0local\0diff.x.textconv\0local\0filter\0\
+                   global\0filter.g.clean\0local\0filter.g.required\0\
+                   global\0filter.both.smudge\0local\0filter.both.clean\0";
     let off = |name: &str| {
         ["clean=", "smudge=", "process=", "required=false"]
             .map(|rest| format!("filter.{name}.{rest}"))
     };
     let hooks = ["hook.My.Hook.enabled=false", "hook.My.Hook.event="];
-    let mut all: Vec<String> = ["a.b", "lfs", "s", "w"]
+    let mut all: Vec<String> = ["a.b", "both", "g", "lfs", "s", "w"]
         .iter()
         .flat_map(|name| off(name))
         .collect();
     all.extend(hooks.map(str::to_owned));
     assert_eq!(git::neutralize(listing, git::Filters::Off).unwrap(), all);
     // `git worktree add` keeps only the filters of the system and global
-    // files of the user.
-    let mut add: Vec<String> = ["a.b", "w"].iter().flat_map(|name| off(name)).collect();
+    // files of the user. A name that the repository also defines a program
+    // for is off; `required` alone runs nothing.
+    let mut add: Vec<String> = ["a.b", "both", "w"]
+        .iter()
+        .flat_map(|name| off(name))
+        .collect();
     add.extend(hooks.map(str::to_owned));
     assert_eq!(git::neutralize(listing, git::Filters::User).unwrap(), add);
     // A name that a `-c` setting cannot hold stops the run.
@@ -1871,6 +1919,35 @@ fn neutralize_turns_off_each_filter_and_hook_name() {
         git::neutralize("global\0hook.x\u{FFFD}.command\0", git::Filters::User),
         Err("x\u{FFFD}".to_owned())
     );
+}
+
+#[test]
+fn attribute_batches_hold_each_path_once_and_stay_small() {
+    let short: Vec<String> = (0..1201).map(|index| format!("f{index}")).collect();
+    let short: Vec<&str> = short.iter().map(String::as_str).collect();
+    let batches = git::attr_batches(&short);
+    assert_eq!(
+        batches.iter().map(|batch| batch.len()).collect::<Vec<_>>(),
+        [500, 500, 201]
+    );
+    let long = "x".repeat(40 * 1024);
+    let paths = [long.as_str(), long.as_str(), "a", long.as_str()];
+    let batches = git::attr_batches(&paths);
+    assert_eq!(
+        batches.iter().map(|batch| batch.len()).collect::<Vec<_>>(),
+        [1, 2, 1]
+    );
+    assert_eq!(batches.concat(), paths);
+    assert!(git::attr_batches(&[]).is_empty());
+}
+
+#[test]
+fn repository_filters_are_the_filters_of_the_repository_scopes() {
+    let listing = "global\0filter.lfs.clean\0local\0filter.crypt.smudge\0\
+                   worktree\0filter.w.process\0local\0filter.lfs.required\0\
+                   system\0filter.s.clean\0local\0core.bare\0";
+    let names = git::repository_filters(listing);
+    assert_eq!(names.into_iter().collect::<Vec<_>>(), ["crypt", "w"]);
 }
 
 #[test]

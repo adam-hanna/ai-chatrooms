@@ -20,6 +20,14 @@ import type { WorktreeRead } from "./useWorktreeStatus";
 /** The fact and the question when the core cannot tell if a worktree has changes. */
 export const UNKNOWN_CHANGES = "Changes not known (files with a content filter)";
 
+/** The fact for the filters of the repository that the app does not run. */
+export function unconvertedText(names: string[]): string {
+  const quoted = names.map((name) => `"${name}"`).join(", ");
+  return names.length === 1
+    ? `Files that use the filter ${quoted} are not converted in this worktree`
+    : `Files that use the filters ${quoted} are not converted in this worktree`;
+}
+
 /** One row of the facts of a member. */
 export type Fact = { term: string; value: string; untrusted?: boolean };
 
@@ -55,6 +63,15 @@ export function worktreeFacts(member: MemberView, read: WorktreeRead | undefined
       // Issue #360: only files with a content filter differ, and the app
       // runs no filter program (docs/design-m4.md, section 12.1).
       facts.push({ term: "Worktree", value: UNKNOWN_CHANGES });
+    }
+    if (status.exists && status.unconvertedFilters.length > 0) {
+      // Issue #360: the app runs no filter that the repository configuration
+      // defines. The names come from the repository.
+      facts.push({
+        term: "Filters",
+        value: unconvertedText(status.unconvertedFilters),
+        untrusted: true,
+      });
     }
   }
   return facts;
