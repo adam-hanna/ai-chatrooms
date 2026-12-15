@@ -2901,8 +2901,31 @@ fn name_value(value: &Value) -> String {
     }
 }
 
+/// The kind of a `codexErrorInfo`: the name of its variant (a string, or the
+/// one key of an object), with its `httpStatusCode` when it has one. Never
+/// a value of the vendor text.
+fn codex_error_kind(info: &Value) -> String {
+    let (name, status) = match info {
+        Value::String(_) => (name_value(info), None),
+        Value::Object(map) if map.len() == 1 => {
+            let (key, inner) = map.iter().next().expect("one key");
+            (
+                name_value(&json!(key)),
+                inner.get("httpStatusCode").and_then(Value::as_u64),
+            )
+        }
+        other => (name_value(other), None),
+    };
+    match status {
+        Some(code) => format!("{name} (HTTP {code})"),
+        None => name,
+    }
+}
+
 /// The facts of signal 1, signal 2, the `rate_limit_event` and the result of
-/// a recorded Claude turn (design-m4 15.3, L5).
+/// a recorded Claude turn (design-m4 15.3, L5). For an API error: the error
+/// kind, the HTTP status, the error type and the shape of the text (each
+/// word that is not plain letters becomes `<x>`), never a key.
 fn l5_claude_facts(lines: &[Value]) -> Vec<String> {
     let mut facts = Vec::new();
     for value in lines {
@@ -2934,6 +2957,27 @@ fn l5_claude_facts(lines: &[Value]) -> Vec<String> {
                 "rate_limit_event: status {}; form {}",
                 name_value(&value["rate_limit_info"]["status"]),
                 shape(value)
+            ));
+        }
+        if value["type"] == "assistant" && value["is_api_error_message"] == json!(true) {
+            facts.push(format!(
+                "API error message: error {}, api_error_status {}, api_error_type {}, text \"{}\"",
+                name_value(&value["error"]),
+                value["api_error_status"],
+                name_value(&value["api_error_type"]),
+                text_shape(
+                    value["message"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                )
+            ));
+        }
+        if value["type"] == "result" && value["is_error"] == json!(true) {
+            facts.push(format!(
+                "result error: api_error_status {}, api_error_type {}, text \"{}\"",
+                value["api_error_status"],
+                name_value(&value["api_error_type"]),
+                text_shape(value["result"].as_str().unwrap_or_default())
             ));
         }
         if value["type"] == "result" {
@@ -3000,14 +3044,19 @@ fn l5_codex_facts(lines: &[Value]) -> Vec<String> {
                 }
             }
             Some("turn/completed") => facts.push(format!(
-                "turn/completed: status {}, error {}",
+                "turn/completed: status {}, error kind {}",
                 name_value(&value["params"]["turn"]["status"]),
-                shape(&value["params"]["turn"]["error"])
+                codex_error_kind(&value["params"]["turn"]["error"]["codexErrorInfo"])
             )),
             Some("error") => facts.push(format!(
-                "error: codexErrorInfo {}, willRetry {}",
-                shape(&value["params"]["error"]["codexErrorInfo"]),
-                name_value(&value["params"]["willRetry"])
+                "error: codexErrorInfo {}, willRetry {}, text \"{}\"",
+                codex_error_kind(&value["params"]["error"]["codexErrorInfo"]),
+                name_value(&value["params"]["willRetry"]),
+                text_shape(
+                    value["params"]["error"]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                )
             )),
             _ => {}
         }
@@ -4033,6 +4082,34 @@ fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
          Account email: <x> | Key: <x>"
     );
     assert!(!shape.contains("INVAL") && !shape.contains('@'), "{shape}");
+
+    // The error kind of Codex and of Claude: names, statuses and shapes only.
+    assert_eq!(
+        codex_error_kind(&json!("usageLimitExceeded")),
+        "\"usageLimitExceeded\""
+    );
+    assert_eq!(
+        codex_error_kind(&json!({"httpConnectionFailed": {"httpStatusCode": 401}})),
+        "\"httpConnectionFailed\" (HTTP 401)"
+    );
+    let facts = l5_codex_facts(&[json!({"method": "error", "params": {
+        "error": {"message": "Quota exceeded. Check your plan and billing details.",
+                  "codexErrorInfo": "usageLimitExceeded"},
+        "willRetry": false}})]);
+    assert_eq!(
+        facts[0],
+        "error: codexErrorInfo \"usageLimitExceeded\", willRetry false, text \"Quota exceeded. \
+         Check your plan and billing details.\""
+    );
+    let facts = l5_claude_facts(&[json!({"type": "assistant", "is_api_error_message": true,
+        "error": "billing_error", "api_error_status": 400,
+        "api_error_type": "invalid_request_error",
+        "message": {"content": [{"type": "text", "text": "Credit balance is too low"}]}})]);
+    assert_eq!(
+        facts[0],
+        "API error message: error \"billing_error\", api_error_status 400, api_error_type \
+         \"invalid_request_error\", text \"Credit balance is too low\""
+    );
 
     // The guard of ~/.claude.json compares the size and the modification
     // time only.
