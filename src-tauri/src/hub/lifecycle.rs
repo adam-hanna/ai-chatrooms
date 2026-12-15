@@ -218,7 +218,12 @@ impl Hub {
             }
             RoomAction::Reopen => {
                 for agent in &agents {
-                    let status = MemberStatus::new(MemberState::Starting);
+                    // The status keeps the stored route, so that the new
+                    // actor gives no second `RouteChanged` (issue #347).
+                    let status = MemberStatus {
+                        route: agent.status.route,
+                        ..MemberStatus::new(MemberState::Starting)
+                    };
                     match self.writer.set_member_status(&agent.id, &status).await {
                         Ok(()) => {
                             let mut view = (*agent).clone();

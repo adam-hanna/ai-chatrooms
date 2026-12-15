@@ -2481,6 +2481,8 @@ async fn an_actor_that_panics_returns_its_inputs_with_an_attempt_and_retry_start
         let error = h.status(a).await.error.unwrap();
         assert_eq!(error.kind, MemberErrorKind::Other);
         assert_eq!(error.message, ACTOR_FAILED_TEXT);
+        // The cleanup keeps the stored route (issue #347).
+        assert_eq!(h.status(a).await.route, Some(Route::Subscription));
         // The cleanup revoked the bus token of the stopped actor.
         let url = h.bus.issued(a).last().unwrap().clone();
         assert!(h.bus.resolve(&url).is_none(), "the old URL still works");
