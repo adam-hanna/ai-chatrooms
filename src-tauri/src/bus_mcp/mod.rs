@@ -40,6 +40,14 @@ pub trait BusEndpoints: Send + Sync {
     fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError>;
     /// Revokes the token of the member.
     fn revoke(&self, member: &MemberId);
+    /// Issue #361 (PRD 12): `text` with each member token replaced by
+    /// `tokens::TOKEN_MARK`. The bus server replaces each live token of its
+    /// table, also with no path before it (`TokenTable::redact`). The
+    /// default replaces only a token path in the token format
+    /// (`tokens::redact_token_paths`).
+    fn redact(&self, text: &str) -> String {
+        tokens::redact_token_paths(text)
+    }
 }
 
 /// The result of a bus tool: the JSON value of the result, or a tool error.

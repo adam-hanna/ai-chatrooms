@@ -60,8 +60,9 @@ use super::protocol::{
     Assistant, AssistantBlock, CommandLifecycle, CompactTrigger, ControlRequest, ControlResponse,
     Fields, Inbound, LifecycleState, McpServer, ProtocolError, RESULT_LINE, RateLimitInfo,
     ResultBlock, Stream, StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User,
-    UserBlock, plain_name, read_line_counted, read_mcp_servers, redact_bus_urls, truncate,
+    UserBlock, plain_name, read_line_counted, read_mcp_servers, redact_token_paths, truncate,
 };
+use crate::bus_mcp::tokens::redact_json_texts;
 use crate::drivers::{
     CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, ModelInfo, StopReason,
 };
@@ -1177,9 +1178,15 @@ impl StreamParser {
             turn.context_tokens = Some(usage.context_tokens());
         }
         for block in assistant.content {
-            if let AssistantBlock::ToolUse { id, name, input } = block
+            if let AssistantBlock::ToolUse {
+                id,
+                name,
+                mut input,
+            } = block
                 && turn.tool_uses.insert(id.clone())
             {
+                // Issue #361: no member token in the transcript.
+                redact_json_texts(&mut input, &redact_token_paths);
                 out.push(Parsed::Event(DriverEvent::ToolCall { id, name, input }));
             }
         }
@@ -1549,6 +1556,7 @@ fn on_user(user: User, out: &mut Vec<Parsed>) {
             content,
         } = block
         {
+            // Issue #361: no member token in the transcript (`summary`).
             out.push(Parsed::Event(DriverEvent::ToolResult {
                 id: tool_use_id,
                 ok: !is_error,
@@ -1559,11 +1567,12 @@ fn on_user(user: User, out: &mut Vec<Parsed>) {
 }
 
 /// The text of a tool result for the transcript, at most
-/// [`MAX_SUMMARY_BYTES`].
+/// [`MAX_SUMMARY_BYTES`]. Issue #361: with no member token. The redaction
+/// comes before the cut, so that a cut never leaves a part of a token.
 fn summary(content: &ToolResultContent) -> String {
     match content {
         ToolResultContent::Empty => String::new(),
-        ToolResultContent::Text(text) => truncate(text, MAX_SUMMARY_BYTES),
+        ToolResultContent::Text(text) => truncate(&redact_token_paths(text), MAX_SUMMARY_BYTES),
         ToolResultContent::Blocks(blocks) => {
             // Join the parts only up to one byte past the limit, so that the
             // cut shows its mark: a list can have many parts.
@@ -1586,7 +1595,7 @@ fn summary(content: &ToolResultContent) -> String {
                     }
                 }
             }
-            truncate(&text, MAX_SUMMARY_BYTES)
+            truncate(&redact_token_paths(&text), MAX_SUMMARY_BYTES)
         }
     }
 }
@@ -1857,7 +1866,7 @@ pub fn bus_status(reply: &Value, server: &str) -> Result<BusStatus, ProtocolErro
                     None => None,
                 };
                 ServerState::Failed {
-                    error: error.map(|error| truncate(&redact_bus_urls(error), MAX_ERROR_BYTES)),
+                    error: error.map(|error| truncate(&redact_token_paths(error), MAX_ERROR_BYTES)),
                 }
             }
             other => ServerState::Other(plain_name(other)),
@@ -3567,7 +3576,10 @@ mod tests {
             refused.state,
             ServerState::Failed {
                 error: Some(
-                    "TypeError dialing http://127.0.0.1:9/mcp/<token> (ECONNREFUSED)".into()
+                    // The recording has `REDACTED` in place of the token.
+                    // Issue #361: only the token format is replaced, so the
+                    // text stays.
+                    "TypeError dialing http://127.0.0.1:9/mcp/REDACTED (ECONNREFUSED)".into()
                 )
             }
         );
@@ -3596,14 +3608,16 @@ mod tests {
 
     #[test]
     fn mcp_status_hides_each_token_and_refuses_a_bad_reply() {
+        // Issue #361: tokens in the token format (64 lowercase hex).
+        let (one, two) = ("5ec7".repeat(16), "c0de".repeat(16));
         let reply = json!({"mcpServers": [
             {"name": SERVER_NAME, "status": "failed",
-                "error": "no answer from http://127.0.0.1:4100/mcp/SECRET123, \"http://x/mcp/SECRET456\""},
+                "error": format!("no answer from http://127.0.0.1:4100/mcp/{one}, \"http://x/mcp/{two}\"")},
             {"name": "claude.ai Gmail", "status": "needs-auth"},
         ]});
         let status = bus_status(&reply, SERVER_NAME).unwrap();
         let text = format!("{status:?}");
-        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains(&one) && !text.contains(&two), "{text}");
         assert_eq!(status.other_servers, ["claude.ai Gmail"]);
         for (state, expected) in [
             ("pending", ServerState::Pending),
@@ -4923,6 +4937,47 @@ mod tests {
             render(&feed(&mut parser, line)),
             ["end t1 completed [in-1]"]
         );
+    }
+
+    /// Issue #361 (PRD 12, F18 of the review): a bus URL in a tool input or
+    /// a tool result (for example the agent prints its MCP configuration)
+    /// leaves the driver with no member token.
+    #[test]
+    fn tool_inputs_and_results_hold_no_member_token() {
+        let (mut parser, _) = running();
+        let token = "ab".repeat(32);
+        let url = format!("http://127.0.0.1:4100/mcp/{token}");
+        let parsed = feed(
+            &mut parser,
+            assistant_line(
+                "m",
+                json!([{"type": "tool_use", "id": "toolu_t", "name": "Bash",
+                    "input": {"command": format!("curl {url}"), "list": [url.clone()]}}]),
+                None,
+            ),
+        );
+        let got = events(&parsed);
+        let [DriverEvent::ToolCall { input, .. }] = got.as_slice() else {
+            panic!("{parsed:?}");
+        };
+        assert_eq!(
+            input,
+            &json!({"command": "curl http://127.0.0.1:4100/mcp/<token>",
+                "list": ["http://127.0.0.1:4100/mcp/<token>"]})
+        );
+        let config = json!({"mcpServers": {"room": {"type": "http", "url": url}}}).to_string();
+        let parsed = feed(
+            &mut parser,
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_t",
+                 "content": [{"type": "text", "text": config}]}]}}),
+        );
+        let got = events(&parsed);
+        let [DriverEvent::ToolResult { summary, .. }] = got.as_slice() else {
+            panic!("{parsed:?}");
+        };
+        assert!(!summary.contains(&token), "{summary}");
+        assert!(summary.contains("/mcp/<token>"), "{summary}");
     }
 
     #[test]

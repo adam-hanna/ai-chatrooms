@@ -455,6 +455,62 @@ pub fn open_private_append_file(path: &std::path::Path) -> std::io::Result<std::
     Ok(file)
 }
 
+/// Issue #361 (PRD 12, F5 of the review): makes the database file `path`
+/// with mode 0600 when it does not exist, and gives mode 0600 to the
+/// database file and to its `-wal` and `-shm` files when their mode is
+/// wider. Call it before SQLite opens the database.
+///
+/// SQLite makes the `-wal` and `-shm` files itself, also again after a
+/// checkpoint or a close removes them. The Unix VFS gives each new one
+/// exactly the permission bits of the database file: it reads them
+/// (`findCreateFileMode`, and the shared memory open) and sets them with
+/// `fchmod`, so the umask does not change them. A database file with mode
+/// 0600 thus gives a `-wal` and a `-shm` with mode 0600 each time, with no
+/// step after the open. SQLite keeps the mode of an existing `-wal` or
+/// `-shm` that has content (for example after a crash of an older build):
+/// this call tightens it.
+///
+/// A database file that is a symbolic link is followed, as SQLite follows
+/// it: the mode of the target and of the `-wal` and `-shm` next to the
+/// target are set. A data directory that is a link works as any folder. A
+/// missing `-wal` or `-shm` is not an error.
+pub fn prepare_private_database(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let tighten = |file: &std::fs::File| -> std::io::Result<()> {
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    };
+    // SQLite opens the target of a link and puts its `-wal` and `-shm`
+    // next to the target.
+    let path = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
+    // `create(true)` with no truncate: an existing database keeps its
+    // content. A new empty file is a new database for SQLite.
+    let database = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)?;
+    tighten(&database)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::File::open(std::path::PathBuf::from(name)) {
+            Ok(file) => tighten(&file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Issue #319: gives the directory `path`, which the app owns, mode 0700
 /// when its mode is wider (best effort). Do not use it for a folder that
 /// the user chose, such as the data directory.
@@ -633,6 +689,14 @@ pub(crate) fn session_id(pid: u32) -> Option<u32> {
 pub(crate) fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// The permission bits of a file (no link is followed). Tests check the
+/// mode of the database files with it.
+#[cfg(test)]
+pub(crate) fn mode_of(path: &std::path::Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
 }
 
 /// Makes a symbolic link at `link` to `target`. Tests use it.

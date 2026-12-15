@@ -24,8 +24,17 @@ The app finds each CLI in this order: the `PATH` of your login shell, then `~/.l
 ### Install the app
 
 1. Download the DMG file (`AI-Chatrooms_<version>_aarch64.dmg`) and `SHA256SUMS` of the release.
-2. Optional: check the download. In Terminal, in the download folder, run `shasum -a 256 -c SHA256SUMS`. The result must be `OK`.
-3. Open the DMG file. Drag **AI Chatrooms** to the **Applications** folder. Then eject the DMG.
+2. Optional: check the download. In Terminal, in the download folder, run `shasum -a 256 -c SHA256SUMS`. The result must be `OK`. This finds a damaged download only. It does not prove that the release is authentic: a person who can replace the DMG can also replace `SHA256SUMS`.
+3. Optional: check that the release workflow of this repository built the DMG. Install the GitHub CLI (`gh`) and log in, then run:
+
+   ```sh
+   gh attestation verify AI-Chatrooms_<version>_aarch64.dmg \
+     --repo adam-hanna/ai-chatrooms \
+     --signer-workflow adam-hanna/ai-chatrooms/.github/workflows/release.yml
+   ```
+
+   The command checks the signed build provenance that the workflow made for the DMG. Its output must say that the verification succeeded. A DMG that somebody changed after the build fails this check. The check proves where and from which commit the DMG was built. It does not prove anything about the code of that commit.
+4. Open the DMG file. Drag **AI Chatrooms** to the **Applications** folder. Then eject the DMG.
 
 ### The first start (ad-hoc signature)
 
@@ -38,7 +47,7 @@ Version 1 has an ad-hoc signature. It does not have a Developer ID signature fro
 
 From then on, the app opens with a double-click.
 
-If macOS says that the app "is damaged and can't be opened", the download is not complete or was changed. Delete the app, download the DMG again, and check it with `SHA256SUMS`.
+If macOS says that the app "is damaged and can't be opened", the download is not complete or was changed. Delete the app, download the DMG again, and check it with `SHA256SUMS` and `gh attestation verify` ("Install the app", steps 2 and 3).
 
 ### Folder access
 
