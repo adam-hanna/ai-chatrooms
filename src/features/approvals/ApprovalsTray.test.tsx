@@ -94,7 +94,7 @@ describe("the button and the fields", () => {
     expect(note?.textContent).toBe("Warning: After Allow, this command runs with no sandbox.");
     // The exact action that Always allow matches (decision 5).
     expect(request.textContent).toContain(
-      "Always allow lets impl use commandExecution again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason of a Codex command.",
+      "Always allow lets impl use commandExecution again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command.",
     );
     expect(within(request).getByRole("region", { name: "Exact input" }).textContent).toBe(
       JSON.stringify({ command: "touch x", cwd: "/work/repo", reason: "needed" }),

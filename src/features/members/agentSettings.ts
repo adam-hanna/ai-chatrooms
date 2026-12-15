@@ -62,20 +62,27 @@ export function agentOfMember(member: MemberView, prompt: string): NewAgent {
 /**
  * The settings that `edit_member` gets from the value of the form. It
  * replaces all of them, so each field comes from the form. The role and the
- * prompt are trimmed, as Add agent trims them. A form with no policy or no
+ * prompt go as the user typed them: the UI does not change user text (#293,
+ * docs/design-m4.md, section 13.3). Only a text of white space only goes as
+ * an empty text, so that no role is " ". A form with no policy or no
  * threshold keeps the value of the member.
  */
 export function settingsOf(agent: NewAgent, member: MemberView): AgentSettings {
   const model = agent.model?.trim() ?? "";
   return {
-    role: agent.role.trim(),
-    prompt: agent.prompt.trim(),
+    role: blankToEmpty(agent.role),
+    prompt: blankToEmpty(agent.prompt),
     model: model.length === 0 ? null : model,
     effort: agent.effort,
     permissionPreset: agent.permissionPreset,
     contextPolicy: agent.contextPolicy ?? member.contextPolicy,
     compactThreshold: agent.compactThreshold ?? member.compactThreshold,
   };
+}
+
+/** The text as typed, or `""` when it is white space only. */
+function blankToEmpty(text: string): string {
+  return text.trim().length === 0 ? "" : text;
 }
 
 /** The error of a threshold, or `null`. `null` is "the default" and has no error. */

@@ -370,6 +370,7 @@ export function eventMembers(kind: RoomEventKind): string[] {
     case "restarted":
     case "restart_failed":
     case "member_edited":
+    case "route_changed":
       return [kind.member];
     case "full_auto_notice":
       return kind.members;
