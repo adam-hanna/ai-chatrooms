@@ -719,6 +719,13 @@ async fn the_startup_closes_each_open_request() {
     tokio::time::timeout(WAIT, core.abort())
         .await
         .expect("the abort waits for each task of the core");
+    // The process of a real crash ends, and SQLite frees its locks at once.
+    // Here the old core stays in this process: a write that the abort
+    // stopped can keep the write lock of its connection until sqlx closes
+    // that connection in the background. Then the startup close of the new
+    // core waits for the busy timeout of each try and gives up at its time
+    // limit (CI run 49443376368). Close the old connections first.
+    core.store().close().await;
     drop(core);
     assert_eq!(h.fake.violations(), Vec::<String>::new());
 

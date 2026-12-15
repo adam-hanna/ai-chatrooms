@@ -1,0 +1,3 @@
+[marker {marker}] [room {room}] {count} for you ({recipient}). {read}
+{messages}
+Reply with the send tool if a reply is needed.
