@@ -24,6 +24,7 @@ pub mod filter;
 pub mod groups;
 pub mod guard;
 pub mod record;
+pub mod stand_in_bus;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
