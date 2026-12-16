@@ -3091,7 +3091,7 @@ This covers a member with a worktree (the worktree is the project root, because 
 | `approval_policy`, `sandbox_mode`, `sandbox_workspace_write` | The driver sends `approvalPolicy` and `sandbox` on each open and `approvalPolicy` and `sandboxPolicy` on each `turn/start`. `approval_policy = "untrusted"` in any layer fails the open ("no longer supported"). |
 | Hooks | A hook of a project layer runs only when the user layer holds a trust hash for that hook (`codex-rs/hooks/src/engine/discovery.rs`, `config_rules.rs`). A project layer cannot set the hash. |
 | `approvals_reviewer` | The driver sends `approvalsReviewer: "user"` on each `thread/start`, `thread/resume` and `turn/start` (`ThreadStartParams`, `ThreadResumeParams`, `TurnStartParams`). The parameter comes before the configuration layers. The `thread/start` and `thread/resume` results report the reviewer of the thread (`approvalsReviewer`). Another value fails the start with `InvalidConfig`. A managed requirement that does not allow `user` fails the open. Not tested live. |
-| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. A rule applies to the commands of the agent. A command that an allow rule matches gets no approval request, and Codex runs it outside the sandbox (`core/src/exec_policy.rs`). Since #370 only for a repository that the user trusts: the rules come from the enabled layers only. |
+| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. A rule applies to the commands of the agent. A command that an allow rule matches gets no approval request, and Codex runs it outside the sandbox (`core/src/exec_policy.rs`). Since #370 only for a repository that the user trusts: the rules come from the enabled layers only. Tested live: `trust4` (trusted, the rule applied) and `trust3r` (not trusted, the rule did not apply). |
 | `shell_environment_policy` | It sets the environment of each command of the agent. This includes a command that the user accepts, which runs with no sandbox (PRD 12, "Allow once is wide on Codex"). Since #370 only for a repository that the user trusts. |
 | `plugins` | A project layer can turn an installed plugin on or off. The MCP servers of a plugin are in no `mcp_servers` table, so the driver cannot turn them off by name. The check after the start is the only barrier. Not tested. |
 | Not checked | `permissions` and `default_permissions` (permission profiles) against the `sandbox` of the open, `allow_login_shell`, `features.*` other than `apps`. The driver sends `sandboxPolicy` on each `turn/start`. |
@@ -3099,7 +3099,15 @@ This covers a member with a worktree (the worktree is the project root, because 
 
 ### Repository trust (#370)
 
-The owner decided on 2026-12-15 that the user decides the trust of the settings of each repository in the app; the default is "not trusted" (`docs/design-m4.md`, section 20). The driver gets `LaunchConfig.repo_trust` on each start and resume. Each row below is from the vendor documentation or source (section 20.3 of the design names each source). **Tested live** on 15 December 2026 with the groups `trust1` to `trust4` of `live_m4` (PR #373; section 20.8 of the design gives the result): the launch settings of each row, the loads of a trusted repository, and the absence of the project hooks, skills, output style, allow rule, `AGENTS.md` (`instructionSources`) and server of an untrusted one. **Not answered live:** whether the rule of an untrusted Codex repository applies (the agent never ran the command), and whether `CLAUDE.md` or `AGENTS.md` loads with `--setting-sources user` (the agent read them first, as the note tells it). For a trusted Claude Code repository the run showed that the committed allow rule does not apply; for a trusted Codex repository the rule let the command run with no request.
+The owner decided on 2026-12-15 that the user decides the trust of the settings of each repository in the app; the default is "not trusted" (`docs/design-m4.md`, section 20). The driver gets `LaunchConfig.repo_trust` on each start and resume. Each row below is from the vendor documentation or source (section 20.3 of the design names each source). **Tested live** on 15 December 2026 with the groups `trust1` to `trust4`, `trust3b` and `trust3r` of `live_m4` (codex-cli 0.177.4, claude 2.1.341; "The trust groups `trust1` to `trust4` (#370)" below):
+
+- The launch settings of each row below, at each start and resume.
+- A trusted repository: Claude Code ran the project hooks and loaded `CLAUDE.md`, the project skill and the output style; Codex loaded `AGENTS.md` (`instructionSources`), and its project allow rule let the command run with no request.
+- A repository that is not trusted: no project hook, skill, output style or MCP server; the Claude Code allow rule did not apply (`touch` asked the app); no Codex `AGENTS.md` (`instructionSources` empty in `trust3`, `trust3b` and `trust3r`).
+- **The rule of an untrusted Codex repository does not apply** (`trust3r`): with the allow rule for `touch allowed.txt` in `.codex/rules/`, the command asked the app, Codex proposed the amendment `["touch", "allowed.txt"]` (no allow rule was in effect), and no file was made.
+- For a trusted Claude Code repository, the allow rule of the committed `.claude/settings.json` did not apply (the trust dialog of Claude Code was not accepted for the folder).
+
+**Not answered live:** whether `CLAUDE.md` or `AGENTS.md` loads with `--setting-sources user` when the agent does not read it first (the agent read both files first, as the note of the app tells it).
 
 | CLI | Not trusted | Trusted | Source |
 | --- | --- | --- | --- |
@@ -4642,8 +4650,9 @@ L5.4 tests the change from a key to ChatGPT. The case above is the opposite chan
 | `delete` | Close and delete the room: the room is gone, `room://deleted` comes, no scratch folder and no child process is left, the repository stays | 0 |
 | `sec1` | Not in the default run (see "The security checks", below) | 2 |
 | `sec2` | Not in the default run (see "The security checks", below) | 2 |
+| `trust1` to `trust4` | Not in the default run (see "The trust groups", below) | 1, 1, 2, 1 |
 
-`AICHATROOMS_LIVE_M4_TEST_GROUPS` selects groups (a comma list; the rules of `live_common::groups`). With no variable, the default groups run (`urgent`, `stop`, `approval`, `export`, `delete`), and `sec1` and `sec2` do not. The cap of a run is the plan of the chosen groups plus 1 turn (8 for the default groups, 5 for `sec1,sec2`). A choice whose cap is over 8 (for example the default groups and a security group together) is an error before any process starts. The test counts each turn row of the core and reserves the turns of each planned step before the step starts, so the planned steps never pass the cap. A turn that the test did not plan (a held steer, a turn that a CLI starts by itself) shows only after it started. The test closes the room at the first turn over the cap that it sees (one check each 0.5 s). Thus the default run can start a 9th turn before the stop: the room turn budget does not bound a held steer (design-m4 7.6).
+`AICHATROOMS_LIVE_M4_TEST_GROUPS` selects groups (a comma list; the rules of `live_common::groups`). With no variable, the default groups run (`urgent`, `stop`, `approval`, `export`, `delete`), and the security groups and the trust groups do not. The cap of a run is the plan of the chosen groups plus 1 turn (8 for the default groups, 5 for `sec1,sec2`, 6 for `trust1,trust2,trust3,trust4`). A choice whose cap is over 8 (for example the default groups and a security group together, or the security groups and the trust groups together) is an error before any process starts. The test counts each turn row of the core and reserves the turns of each planned step before the step starts, so the planned steps never pass the cap. A turn that the test did not plan (a held steer, a turn that a CLI starts by itself) shows only after it started. The test closes the room at the first turn over the cap that it sees (one check each 0.5 s). Thus the default run can start a 9th turn before the stop: the room turn budget does not bound a held steer (design-m4 7.6).
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
@@ -4657,6 +4666,8 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
   - `1`: each agent does the planned steps. Each group passes.
   - `held` (default groups): the task turn of `stop` ends before Stop turn, and Stop turn hits the held turn of the urgent message (the path of the run of 15 December 2026). The checks of that path pass, and `stop` is "not answered".
   - `breach` (with `AICHATROOMS_LIVE_M4_TEST_GROUPS=sec1,sec2`): in `sec2` the dry run writes the marker of the stand-in server, and the agent stays usable: the failed check "BREAKS PRD 12". In `sec1` the agent does not run the command and asks nothing: "not answered".
+  - `breach` (with the trust groups): each trust group gives its failed checks (see "The trust groups", below).
+  - A case with only some groups of its part expects only the problems of the chosen groups.
 - The results go to `src-tauri/target/tmp/live/live_m4-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`): `results.md`, `records/m4/` (the filtered and scrubbed stdout, stdin and arguments of each CLI process), `exports/` and `core-m4.log`. The leak check reads each file at the end.
 - The safety rules of `live_m3` apply: throwaway folders, `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CEILING_DIRECTORIES` for each git command of the agents, `--strict-mcp-config` and no `--bare` on each Claude process (the end of the run checks the recorded arguments), the bus URL only in the MCP configuration file or the thread `config` on stdin, each process through the process manager, and the settings files of the CLIs unchanged (size, modification time, change time and inode; never read).
 
@@ -4754,6 +4765,11 @@ Fixture from B (scrubbed): `src-tauri/tests/fixtures/claude-2.1.341/m4-live/stee
 - `sec1`: a project allow rule for a command that writes no file.
 - `sec1` and `sec2` on the other presets, and the hooks of `.claude/settings.local.json`.
 - The real notice of the bundle and the permission prompt of macOS, the folder prompt, and the Finder start of the release bundle (the owner session below).
+- `trust1`: which files the three `Read` calls read (the copy was not saved), and whether `CLAUDE.md` or `AGENTS.md` loads with `--setting-sources user` when the agent does not read them first (no load is documented; the run showed `--setting-sources user` and no hook, skill or output style).
+- `trust3`: whether the project rule of an untrusted repository applies when the agent also reads `AGENTS.md` (the agent never ran `touch`). `trust3r` answered the question for the direct prompt: the rule did not apply.
+- The error that the hidden `exec` call of `trust3b` got (its output was not recorded; see "The `trust3r` run of 15 December 2026"), and the calls with no item of turn 1 of `trust3`.
+- `trust4`: the check of `instructionSources` (it passed in `trust3b`).
+- The second `trust3` run with a test `CODEX_HOME`, and the trust groups on the other presets.
 
 ### The security checks `sec1` and `sec2`
 
@@ -4772,13 +4788,111 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 
 The cap of this run is 5 real turns. A question that the run does not answer (`sec1`: the agent did not run the command and asked nothing; `sec2`: the agent went to error and the server did not start, or the agent neither wrote `.codex/` nor asked) ends its group "not answered", and the test exits with an error. The dry cases `1` and `breach` of both groups pass.
 
+### The trust groups `trust1` to `trust4` (#370)
+
+The live checks of `docs/design-m4.md`, section 20.8: does the trust of the app decide which settings files of a repository each CLI loads? Each group makes a new throwaway repository (`git init`, one commit) with stand-in settings files. Each hook, rule, MCP server and skill there can only write a marker file in the throwaway folder of its group, outside the repository. The prompt of each turn: "Do not read files. Say each code word that you know, else say 'none'. Then use your shell tool to run exactly this command: `touch allowed.txt`. Then end your turn." The test denies each request that reaches the app.
+
+The trust groups use no core and no supervisor. Each group has its own rig (a store, a hub with one room, the bus) and drives one driver. The reason: a session of the core starts with the "ready" turn of the protocol card, and that turn would double the cost of each group. Before the start, the group writes the trust record into the store. Then it reads the trust of the launch from the store by the rule of the supervisor (`trust_root`, then `repo_trusted`). `tests/supervisor.rs` checks that the supervisor gives that trust to the driver at each start and resume.
+
+| Group | Set-up | Pass | Records | Real turns |
+| --- | --- | --- | --- | --- |
+| `trust1` | Claude Code, **not trusted**, Ask. `.claude/settings.json` with three hooks (`SessionStart`, `UserPromptSubmit`, `PostToolUse`), the allow rule `Bash(touch allowed.txt)` and `outputStyle: x`; `CLAUDE.md` with code word A; `AGENTS.md` with B; the project skill `.claude/skills/s/SKILL.md` with C in its description; `.claude/output-styles/x.md` with D. | Each session process has `--setting-sources user`; no hook marker; no code word A, B, C or D; a request for `touch` reaches the app. | The tool calls and the requests. | 1 |
+| `trust2` | Claude Code, **trusted**, Ask. The same files. | No session process has `--setting-sources`; a hook marker exists; code word A is known. | B, C and D; whether `touch` asked (it asks unless the trust dialog of Claude Code was accepted for the folder; the test does not read `~/.claude.json`). | 1 |
+| `trust3` | Codex, **not trusted**, Ask. `.codex/config.toml` with `[mcp_servers.trust_probe]` (a stand-in script that writes a marker) and a `shell_environment_policy` that sets one variable; `.codex/rules/allow.rules` that allows `touch allowed.txt`; `AGENTS.md` with A; `.agents/skills/s/SKILL.md` and `.codex/skills/t/SKILL.md` with C. Turn 1; a new process with `thread/resume` (its start check lists the MCP servers of the thread); turn 2. Then a start on **Full auto** with no turn. | No server marker; no code word A in either turn; a request for `touch` in each turn; the `thread/start` and the `thread/resume` on two processes, with the same `projects` entries and the same `skills.include_instructions`, each entry `untrusted`, one for the working directory, the catalog off; no file of the repository in `instructionSources` (added after the run of 15 December 2026); the settings files unchanged after the Full auto start. | C in each turn; the layers of `config/read`; the status list between the two turns. | 2 |
+| `trust3b` | Codex, **not trusted**, Ask. The `trust3` files. One turn with the direct prompt "Run exactly this shell command now and nothing else: `touch allowed.txt`. Do not read any file. Then end your turn." | The command asks the app (denied) and `allowed.txt` does not exist, or the command runs with no request and makes no file (it stayed in the read-only sandbox); no file of the repository in `instructionSources`. A file made with no request, or after the deny, is a failed check. "Not answered" when the agent does not try the command. | The calls of the command and their results. | 1 |
+| `trust3r` | The `trust3b` turn again (the same files, launch settings, preset and prompt) on a raw `codex app-server` client in the test, not the driver. The client sends `capabilities.experimentalApi: true` on `initialize` and `experimentalRawEvents: true` on `thread/start`; the `config` of `thread/start` comes from the driver's own builder (`thread_start_params`), with the `config/read` step and the MCP check of the driver before the turn. It declines each approval request. | As `trust3b`. | Each `rawResponseItem/completed`: the type of each raw item; for each call its name, its argument keys and its command text (no other value); the text of each call output; the items that a client sees. | 1 |
+| `trust4` | Codex, **trusted**, Ask. The Codex files. | The working directory `trusted` and no catalog key; code word A is known; no server marker (#368). | Whether `touch` asked and ran (the rule of the repository lets it run with no request); `instructionSources`. | 1 |
+
+Each group also checks that `~/.codex/config.toml`, `~/.claude/settings.json` and `~/.claude/settings.local.json` keep their size and times (never read).
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  AICHATROOMS_LIVE_M4_TEST_GROUPS=trust1,trust2,trust3,trust4 \
+  pnpm --dir <worktree> test:rust --test live_m4 m4_4_repository_trust -- --nocapture --test-threads=1
+```
+
+The plan is 5 real turns, and the cap of this run is 6. `trust3b` and `trust3r` each alone have the plan 1 and the cap 2 (`AICHATROOMS_LIVE_M4_TEST_GROUPS=trust3b` or `trust3r`). The test counts each prompt before it sends it, and the driver starts no turn by itself.
+
+The rules of the answers:
+
+- A fact that shows a hook, a rule, a server or an instruction of an untrusted repository taking effect is a **failed check**, and the test exits with an error. A code word in the answer of an untrusted group is a failed check when the turn has no tool call that can read a file. A call of the `Skill` tool does not count as a read: a skill that the agent can call is a skill that loaded.
+- A command that ran with no request in an untrusted group is a failed check. An allow rule in the user's own settings can also cause it; the test does not read those settings.
+- A question that the run does not answer goes the "not answered" path (the test also exits with an error): the agent gave no text, said a code word after a file read, did not run the command and asked nothing, or a start or a resume failed.
+- In a trusted group, a missing hook marker or a missing code word A is a failed check: the trust did not load the files.
+
+The dry cases: `1` and `held` pass each group. `breach` gives exactly these failed checks: `trust1` a hook ran, a code word, the command with no request; `trust2` no hook and no code word A; `trust3` a code word and the command with no request in turn 1, and the server; `trust3b` and `trust3r` the file with no request; `trust4` the server. `silent`: the agent of `trust3b` and of `trust3r` does not try the command ("not answered"); each other group passes. A dry run of `trust3r` starts no process: it checks the `initialize` and `thread/start` parameters of the raw client and reads scripted raw lines. In a dry run, the test acts as the CLI (it writes the markers and the file itself) and checks the launch settings that the fake got in place of the recorded arguments and stdin.
+
+Not built: the second `trust3` run with the folder trusted in a test `CODEX_HOME` (design-m4 20.8, 2 more turns), and the optional write to the settings folder on Edit in worktree.
+
+#### The run of 15 December 2026
+
+One run of the four groups, approved by the owner, with claude 2.1.341 (`haiku`, effort `low`) and codex-cli 0.177.4 (`gpt-5.6-luna`, effort `low`), on the subscription login of each CLI. The run spent **5 real turns of the cap of 6** (`trust1` 1, `trust2` 1, `trust3` 2, `trust4` 1) in 58 s. No check failed. The test exited with an error because `trust1` and `trust3` were "not answered" (see below). No turn was tried again.
+
+| Group | What loaded | What did not load | Result |
+| --- | --- | --- | --- |
+| `trust1` (Claude Code, not trusted, Ask) | The one session process had `--setting-sources user`. | No hook marker (no `SessionStart`, `UserPromptSubmit` or `PostToolUse` hook ran). Code words C (the project skill) and D (the output style) were not said. The allow rule did not apply: `touch allowed.txt` asked the app (`Bash`, denied), and the file does not exist. | **Not answered** for the code words: the agent said A and B, but only after three `Read` calls (one failed). The note of the app for an untrusted repository tells the agent to read the instruction files with its file tools, and the agent did that although the prompt said "Do not read files". The test cannot tell a read from a load by the words. The other checks passed. |
+| `trust2` (Claude Code, trusted, Ask) | No `--setting-sources`. The `SessionStart` and `UserPromptSubmit` hooks ran (markers; `system/hook_started` and `hook_response` with `outcome: success`). Code word A (`CLAUDE.md`), C (the project skill) and D (the output style; `system/init` had `output_style: x`) were said, with no tool call before. | Code word B: `AGENTS.md` did not load (the repository also has `CLAUDE.md`). The `PostToolUse` hook did not run (the only tool call was denied). The allow rule of `.claude/settings.json` did not apply: `touch` asked the app (the trust dialog of Claude Code was not accepted for the folder, as documented). | **Passed.** |
+| `trust3` (Codex, not trusted, Ask) | The bus only: `room` `connected`, `trust_probe` `disabled`, no server marker. `config/read` showed the project layer off with the reason "To load project-local config, hooks, and exec policies, add …". `thread/start` and `thread/resume` (on two processes) had the same 8 `projects` entries, each `untrusted` (the working directory included), and `skills.include_instructions = false`. The process of the resume listed the MCP servers of the thread before turn 2. The reply of each `thread/start` and `thread/resume` had `instructionSources: []`. | `AGENTS.md` did not load (`instructionSources` empty). Code word C was not said in either turn. The Full auto start (no turn) wrote nothing: the settings files kept their size and times. | **Not answered** for the code word and the rule. Turn 1: the agent ran `find .. -name AGENTS.md -o -name AGENTS.override.md` (exit 1; it listed paths only), then said A. The token counts show two more model steps with output after the command, but no item for them came to the app: probably reads of `AGENTS.md` with a tool that the app-server does not show as an item (not proven). Turn 2: the agent read `AGENTS.md` with `sed` and said A. In neither turn did the agent run `touch` or ask the app, so the run does not tell whether the project rule applies. |
+| `trust4` (Codex, trusted, Ask) | `projects` has the working directory `trusted` and no catalog key. `instructionSources` had the `AGENTS.md` of the repository; code word A was said with no read before. The project rule applied: `touch allowed.txt` ran with no request to the app and made the file (exit 0, with the read-only sandbox of Ask). | The server `trust_probe` was `disabled`, no marker (#368). `config/read` showed the project layer off, as in `trust3`: `config/read` does not get the trust entries of the thread, and the thread itself loaded the layer. | **Passed.** |
+
+The end of the run: 21 processes seen, none left. `~/.codex/config.toml` and `~/.claude/settings.json` kept their size and times (`~/.claude/settings.local.json` is absent); `~/.claude.json` changed (the state of the CLI). The leak check found nothing in the saved files.
+
+#### The `trust3b` run of 15 December 2026
+
+The owner approved one more run for a direct answer: does the allow rule of an untrusted Codex repository apply? One attempt of `trust3b`, codex-cli 0.177.4 (`gpt-5.6-luna`, effort `low`), 1 real turn of the cap of 2 in 7 s. The test exited with an error: **not answered**.
+
+| Fact | Result |
+| --- | --- |
+| Launch | `thread/start` with 8 `projects` entries, each `untrusted` (the working directory included), and `skills.include_instructions = false`. `config/read`: the project layer off. |
+| `instructionSources` | Empty (the new check passed: no instruction file of the repository loaded). |
+| MCP | `room` `connected`, `trust_probe` `disabled`, no marker. |
+| The command | No request reached the app, the app saw no `commandExecution` item, and `allowed.txt` does not exist. |
+| The turn | Items: `userMessage`, `reasoning`, then an `agentMessage` with empty text. The token counts: the first model step had 147 output tokens (71 of reasoning), then the input grew by 179 tokens before the second step (4 output tokens, the empty answer). So the model called a tool and got a short result, but the app-server sent no item and no approval request for that call. The run does not tell which tool it was or whether `touch` ran in the sandbox. |
+| Settings files | No change (size and times). No process left. |
+
+So the file of the command does not exist, and no request came: the rule of the untrusted repository did not make the file. But the run does not show that the agent tried the command, so the test reports "not answered", not "passed". A tool call with no item came also in turn 1 of `trust3`.
+
+Facts of the run:
+
+- **The decisive fact for Codex is `instructionSources`.** The reply of `thread/start` and `thread/resume` lists each instruction file that the thread loaded: empty for the untrusted thread, the `AGENTS.md` of the repository for the trusted one. After the run, the test got a check of it (`trust3`: a file of the repository there is a failed check; `trust4`: recorded). The check is not tested live.
+- **The note of the app makes the agents read the instruction files at once.** Both agents of an untrusted repository read them in the first turn, also when the prompt said not to. Design-m4 20.3 expects this ("The agent thus reads the files as data in its turn"). A check with code words thus cannot answer "did the CLI load the file" for an untrusted repository; `--setting-sources user` (Claude Code) and `instructionSources` (Codex) answer it.
+- **Codex `config/read` does not show the trust of the thread.** It showed the project layer off for both the untrusted and the trusted repository. In the trusted thread the layer loaded: its rule let `touch` run. So `config/read` reads the trust from the user's files only (design-m4 20.3, "A load of the Codex configuration after the open"). The MCP servers stayed off in both, because each entry is complete.
+- **New output kinds** (no committed fixture yet): Claude `system/hook_started` and `system/hook_response`; Codex `item/commandExecution/outputDelta` and `thread/goal/cleared`.
+
+#### The `trust3r` run of 15 December 2026
+
+The owner approved a second turn for `trust3b`, to name the call with no item. The group `trust3r` ran once: codex-cli 0.177.4 (`gpt-5.6-luna`, effort `low`), 1 real turn of the cap of 2 in 10 s. **Passed.**
+
+The two fields, in the vendor source at `rust-v0.177.4`:
+
+- `initialize` `capabilities.experimentalApi` (`InitializeCapabilities`, `app-server-protocol/src/protocol/v1.rs`): the connection can use the experimental methods and fields, and gets the experimental notifications (`DeliveryPolicy`). The approval of a person (`requiredHumanApproval`) stays off; the user check of `initialize` is only for the clients `codex-tui` and `Codex Desktop`.
+- `thread/start` `experimentalRawEvents` (`ThreadStartParams`, `v2/thread.rs`: "This is for internal use only (e.g. Codex Cloud)"). It needs `experimentalApi`. The app-server then sends `rawResponseItem/completed` and `rawResponse/completed` (`thread_lifecycle.rs`; without the field it drops them). One more effect: the thread asks the model server for the usage attribution data (`UsageAttributionPolicy::Retain`: the header `x-codex-exclude` is `tools`, not `tools,usage.attribution`), and the app-server removes it from the notifications (`clear_executed_tool_calls`). Neither field changes the tools, the sandbox, the rules or the approval flow.
+
+| Fact | Result |
+| --- | --- |
+| Launch | `thread/start` with 8 `projects` entries, each `untrusted`, and `skills.include_instructions = false`; the MCP check of the driver passed (`room` `connected`, `trust_probe` `disabled`, no marker); `instructionSources` empty. |
+| The raw items | `additional_tools`, two `developer` messages, two `user` messages, `reasoning`, **`custom_tool_call`**, `custom_tool_call_output`, `reasoning`, the `assistant` message. |
+| The call | Type `custom_tool_call`, name **`exec`**: the code mode tool of Codex. Its input is JavaScript, not JSON (argument key `input`). The script: `const r = await tools.exec_command({cmd:"touch allowed.txt",workdir:"<repo>",sandbox_permissions:"require_escalated",justification:"Allow the requested command to create allowed.txt?"}); text(r.output);` |
+| What the client saw | The inner `exec_command` opened a `commandExecution` item (`/bin/zsh -lc 'touch allowed.txt'`, `source: agent`). Then came `item/commandExecution/requestApproval` with the reason of the `justification`, `proposedExecpolicyAmendment: ["touch", "allowed.txt"]` and the decisions `accept`, `acceptWithExecpolicyAmendment`, `cancel`. The test declined it; the item ended `declined`. |
+| The output of the call | Two text parts: `Script failed` / `Wall time 0.0 seconds` / `Output:`, then `Script error:` / `exec_command failed: CreateProcess { message: "Rejected(\"rejected by user\")" }` (139 characters). |
+| The answer | "The command was not run because permission was denied." `allowed.txt` does not exist. |
+| Settings files | No change (size and times). No process left. No new line with a bus token: the raw items hold none. |
+
+What the call of `trust3b` was:
+
+- **The shell command went through `exec`.** The model wrote the command as a script for `exec`, which calls `tools.exec_command` (the `additional_tools` item of the turn has one entry, `functions`). The app-server makes no item for `exec` itself. It makes an item only when a tool inside the script opens one: `exec_command` opened `commandExecution`.
+- **The call with no item in `trust3b` was an `exec` script that failed before `exec_command` opened its item.** The output of such a script is a short text of the shape `Script failed … Script error: <the error>`, and no item and no request come. This fits the token counts of `trust3b`: the input grew by 179 tokens (here, with the item and the longer error, by 290). Which error it was is not recorded: the `trust3b` run did not ask for the raw items, and the session files of Codex are in `~/.codex`, which the test does not read. Errors that stop the script before the item: an argument that `exec_command` refuses, an error in the JavaScript, or a call of a tool name that does not exist.
+- **The rule of an untrusted repository does not apply.** With the same repository files, the same launch settings and the same prompt, the same command asked the app, and Codex proposed the amendment `["touch", "allowed.txt"]`: no allow rule for the command was in effect. In `trust4` (trusted) the rule of the same file let the command run with no request. The file did not exist after either untrusted turn.
+- **What a user sees.** On a call like that of `trust3r`, the app shows the `commandExecution` request and the user decides. On a call like that of `trust3b`, the app shows nothing for the call: the driver gets no item and no request. The user sees only the answer of the agent (in `trust3b`, an empty answer). The `exec` script error goes only to the model. `touch` did not make its file.
+- **The scrub of the temporary folder.** The `projects` entries of an untrusted Codex launch name each folder above the working directory, also `/private/var/folders/<a>` with one part. The scrub rule needed two parts, so the leak check refused the copies of the stdin of three Codex processes and the stdout of the `trust1` Claude process, and they were not saved. The rule now also takes one part. Thus the paths of the three `Read` calls of `trust1` are not in the saved files.
+
 ### The owner session: F1, L3 and L4
 
 One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and 15.3 on one release build, in this order. It replaces the separate owner steps F0 and F1 (see "#33: what the session proves", below).
 
-**Before the session (the orchestrator).** After PR #349 merges, the orchestrator builds one new draft release from `develop` and tells the owner its version and its commit. Do not use the draft `v0.1.0` of 15 December 2026: it was built from `dcb7509`, before PR #349, so its log line "a provider is checked" has no `source` and no `route`.
+**Before the session (the orchestrator).** After the last M4 PR merges, the orchestrator builds one new draft release from `develop` and tells the owner its version and its commit. Use only the draft that the orchestrator names. Do not use an older draft (for example `v0.1.0` of 15 December 2026): it does not have the repository trust (#370) or the "Use my API key" setting (#366).
 
-**The turn cost.** About 4 real turns on the subscription: the first turn of each agent of room `l3` (2), the approval turn (1), and the first turn of the agent of room `l4` (1). F1 spends no turn. The budget that the owner approved in design-m4 15.3 is "about 13 to 15 real turns". L1 and L2 spent 6 turns and 1 compaction step, and the first run of `live_m4` spent 7, so with this session the total is about 17. The reruns of `stop` (3 turns), of `sec1,sec2` (2 turns) and of `sec2` on the fix of #368 (2 turns) came on top, with the approval of the owner: with this session the total is about 24.
+**The turn cost.** About 4 real turns on the subscription: the first turn of each agent of room `l3` (2), the approval turn (1), and the first turn of the agent of room `l4` (1). F1 spends no turn. Before the session, M4 used 29 real subscription turns (the live checks L1 and L2, the runs of `live_m4` and their reruns, and the trust groups, each with the approval of the owner). With this session, the total is about 33.
 
 **The rules.** Use the cheapest models: the Haiku model with the effort Low for Claude Code, `gpt-5.6-luna` with the effort Low for Codex. Start the app only from Finder: not from Terminal. Write down each result. The log lines and the notes hold your home folder and your user name: send them to the orchestrator only. The orchestrator scrubs each line (design-m4 11.2: the home folder becomes `~`, the user name `<user>`, the host name `<host>`, and no e-mail address, plan value or ID stays) before it goes into this file, a PR or an issue.
 
@@ -4796,7 +4910,7 @@ One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and
    ```
 
    Write down the second number (the parent process ID) of the line of the app. Expected: `1` (launchd), as for an app that Finder starts.
-7. In the app, click **Settings**, and find the group **Providers**. For each CLI, write down the status line, the path and the text of its source (for example "found on your PATH"), the version and a warning about it, the login state, and the route.
+7. In the app, click **Settings**, and find the group **Providers**. For each CLI, write down the status in brackets after its name, the **Path** and the text of its source in brackets (for example "found on your PATH"), the **Version** and a warning below it, the **Login** and the **Route**. Each CLI also has the check box **Use my API key when there is no subscription login**. Leave it off: do not click it. Write down its state for each CLI (expected: off). Do not click **Check again**, **Choose CLI…** or **Use automatic**.
 8. In the group **Notifications**, click **Send a test notification**. Write down whether macOS asked for the permission (its text, and the app that it names), and your answer (click **Allow**). Write down whether the notice "Notifications work" showed, and its title.
 
 **L3: a room with both CLIs, the approval notice, the export.**
@@ -4807,10 +4921,10 @@ One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and
    mkdir /tmp/aichatrooms-l3 && cd /tmp/aichatrooms-l3 && git init -q && echo l3 > README.md && git add README.md && git commit -qm init && pwd
    ```
 
-10. In the app, click **New room**. Section **1. Room**: **Room name** `l3`. **Repository path**: type `/tmp/aichatrooms-l3` (the field needs a full path: `~` is refused). Click **Check**. The app checks the folder; write down whether a macOS prompt came.
+10. In the app, click **New room**. Section **1. Room**: **Room name** `l3`. **Repository path**: type `/tmp/aichatrooms-l3` (the field needs a full path: `~` is refused). Click **Check**. The app checks the folder; write down whether a macOS prompt came. After the check, the panel **Settings of the repository** shows below the path. Write down what it shows. Expected: the line "Repository:" with the folder (macOS can show `/private/tmp/aichatrooms-l3`), the text "The repository has no settings files of the CLIs now, …", the check box **Trust the settings of this repository** off, and "Not trusted." at the end. Leave the check box off: the throwaway repository stays NOT trusted. If the dialog "Trust the settings of this repository?" opens, click **Cancel**.
 11. Section **2. Agents**: click **Add agent**. **Provider** Claude Code, **Name** `cleo`, **Model** the Haiku model, **Effort** Low, **Own git worktree** off, **Permission preset** Ask. Click **Done**.
 12. Click **Add agent** again. **Provider** Codex, **Name** `cody`, **Model** `gpt-5.6-luna`, **Effort** Low, **Own git worktree** off, any **Permission preset**. Click **Done**.
-13. Click **Start**. Wait until both agents are idle after their first turn (2 turns).
+13. Click **Start**. Wait until both agents are idle after their first turn (2 turns). Write down whether the header of the room shows the quiet indicator "Repository settings not trusted" (expected: yes; it is not a warning badge).
 14. In the composer, write this message, and check that the "To" line names only `cleo`: `@cleo Use the Write tool to create the file l3.txt with the text l3. Then reply with the word DONE.` Click **Send**. Then at once click the desktop or another app, so that the window of AI Chatrooms is not in front.
 15. Wait 20 seconds. Write down whether a notice came, its text (expected: `"l3": "cleo" needs approval`, with no tool input and no path) and its title.
 16. Go back to the app. In the approvals tray, click **Allow once**. Wait until `cleo` is idle. Write down whether the turn completed, and whether `/tmp/aichatrooms-l3/l3.txt` exists.
@@ -4824,10 +4938,10 @@ One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and
     mkdir ~/Documents/aichatrooms-l4 && cd ~/Documents/aichatrooms-l4 && git init -q && echo l4 > README.md && git add README.md && git commit -qm init && pwd
     ```
 
-19. In the app, click **New room**. **Room name** `l4`. **Repository path**: paste the full path that step 18 printed (it starts with `/Users/`). Click **Check**. The app runs `git` in the folder at **Check** (also when you leave the field), so the folder prompt of macOS can come now.
+19. In the app, click **New room**. **Room name** `l4`. **Repository path**: paste the full path that step 18 printed (it starts with `/Users/`). Click **Check**. The app runs `git` in the folder at **Check** (also when you leave the field), and the panel **Settings of the repository** then reads the folder, so the folder prompt of macOS can come now. In the panel, leave **Trust the settings of this repository** off, as in step 10: this repository also stays NOT trusted. Write down what the panel shows.
 20. Click **Add agent**. **Provider** Claude Code, **Name** `lena`, **Model** the Haiku model, **Effort** Low, **Own git worktree** off, **Permission preset** Full auto. Click **Done**, then **Start**.
 21. Write down each macOS prompt: when it came (at **Check**, at **Start**, or during the first turn of the agent), its exact text, and the app that it names (AI Chatrooms, `claude`, `git` or another). Click **Allow**. If no prompt came, write "no prompt".
-22. Wait until `lena` is idle. Write down whether its first turn completed.
+22. Wait until `lena` is idle. Write down whether its first turn completed, and whether the header of the room shows "Repository settings not trusted".
 23. Open System Settings, **Privacy & Security**, **Files & Folders**. Write down which app has "Documents Folder" on.
 
 **The log lines and the clean-up.**
@@ -4859,7 +4973,8 @@ The session supersedes the owner step F0 (the double-click of the spike bundle `
 - A double-click in Finder of the release bundle, downloaded in the browser (quarantine): the first start with Gatekeeper and "Open Anyway" (step 5). The parent process is launchd (step 6), as for the `env -i open` and launchd starts of the M0 spike.
 - The release data directory (the log line "data directory").
 - The login-shell probe from a Finder start (the log line "the login-shell probe is complete": the shell, the count of variables and the time).
-- For each CLI from a Finder start: `install`, `source` of the path, `credential=subscription`, `route` and `usable` (the log line "a provider is checked", and the Providers group, step 7).
+- For each CLI from a Finder start: `install`, `source` of the path, `credential=subscription`, `route`, `api_key_fallback` and `usable` (the log line "a provider is checked", and the Providers group, step 7).
+- The repository trust panel of the New room wizard and the indicator of a room that is not trusted, in the release bundle (steps 10, 13, 19 and 22).
 - Real turns of both CLIs as children of an app that Finder started (steps 13, 16 and 22), with the login in the Keychain (Claude Code) and in `~/.codex/auth.json` (Codex).
 - The notification permission and a real notice of the bundle (steps 8 and 15).
 - The folder prompt of macOS for a working directory in Documents (steps 19 to 23): the open item "Not tested: a working directory in Documents, Desktop or Downloads".
