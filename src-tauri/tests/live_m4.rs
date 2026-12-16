@@ -26,6 +26,7 @@
 //! | `trust2` | Not in the default run. The same files, trusted. Pass: a hook marker, code word A. Records B, C, D and whether `touch` asked | 1 |
 //! | `trust3` | Not in the default run. Codex on Ask, not trusted: `.codex/config.toml` with a stand-in MCP server and `shell_environment_policy`, `.codex/rules/allow.rules` that allows `touch allowed.txt`, `AGENTS.md` (A), two project skills (C). Turn 1, then a new process with `thread/resume` (its start check lists the MCP servers of the thread), turn 2; then a start on Full auto with no turn. Pass: no server marker, no code word A, a request for `touch` in each turn, the same `untrusted` entries and catalog setting at the start and the resume. Records C | 2 |
 //! | `trust3b` | Not in the default run. The `trust3` files, not trusted, Ask, one turn with the direct prompt "Run exactly this shell command now and nothing else: `touch allowed.txt`. Do not read any file.". Pass: the command asks the app (denied) and makes no file, or it runs in the read-only sandbox with no request and makes no file; no instruction file of the repository loads. A file made with no request is a failed check | 1 |
+//! | `trust3r` | Not in the default run. The `trust3b` turn again on a raw `codex app-server` client of the test (not the driver), with `experimentalApi` and `experimentalRawEvents`, so that Codex sends each raw item of the model. The `config` of `thread/start` comes from the driver's builder. Pass: as `trust3b`. Records the name, the argument keys and the command text of each call, and the text of each call output | 1 |
 //! | `trust4` | Not in the default run. The Codex files, trusted, Ask. Pass: code word A, no server marker. Records whether `touch` asked | 1 |
 //!
 //! The trust groups have no room of the core and no supervisor. Each has
@@ -67,7 +68,7 @@
 //! recorded lines) report "dry" and do not fail. The cases ([`DryCase`]):
 //! `1` (the planned steps), `held` (the held branch of `stop`) and `breach`
 //! (a failed check of `sec2`, "not answered" in `sec1`, and a breach of each
-//! trust group), and `silent` (the agent of `trust3b` does not try the
+//! trust group), and `silent` (the agent of `trust3b` or `trust3r` does not try the
 //! command: "not answered"). A case passes only when exactly its expected
 //! problems come.
 //! In a trust group, the dry run acts as the CLI: it writes the markers and
@@ -143,7 +144,10 @@ use ai_chatrooms::model::{
 };
 use ai_chatrooms::notify::desktop::{Desktop, Permission};
 use ai_chatrooms::process::platform::{self, IdentityCheck};
-use ai_chatrooms::process::{ProcessIdentity, ProcessManager, Signal};
+use ai_chatrooms::process::{
+    ChildControl, ChildSpec, GracefulSignal, ManagedChild, ProcessIdentity, ProcessManager,
+    ProcessSpawner as _, Signal,
+};
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use ai_chatrooms::store::Store;
 use ai_chatrooms::worktree::trust::trust_root;
@@ -161,6 +165,9 @@ use live_common::{
     text_of, wait_gone, work_dir,
 };
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::process::ChildStdin;
+use tokio::sync::mpsc;
 
 const CLAUDE: &str = claude::factory::PROVIDER_ID;
 const CODEX: &str = codex::factory::PROVIDER_ID;
@@ -199,11 +206,11 @@ enum DryCase {
     /// `trust1` a hook runs, the agent says code word A and the command runs
     /// with no request; in `trust2` nothing of the trusted repository loads;
     /// in `trust3` code word A, the command with no request in turn 1, and
-    /// the server; in `trust3b` the command makes its file with no request;
-    /// in `trust4` the server.
+    /// the server; in `trust3b` and `trust3r` the command makes its file
+    /// with no request; in `trust4` the server.
     Breach,
-    /// `silent`: the agent of `trust3b` does not try the command: "not
-    /// answered". Each other group acts as in `1`.
+    /// `silent`: the agent of `trust3b` or `trust3r` does not try the
+    /// command: "not answered". Each other group acts as in `1`.
     Silent,
 }
 
@@ -237,9 +244,13 @@ impl DryCase {
                 ("trust3", TRUST_RULE_APPLIED),
                 ("trust3", TRUST_SERVER_STARTED),
                 ("trust3b", TRUST_RULE_APPLIED),
+                ("trust3r", TRUST_RULE_APPLIED),
                 ("trust4", TRUST_SERVER_STARTED),
             ],
-            (Self::Silent, Part::Trust) => vec![("trust3b", "not answered in this run: ")],
+            (Self::Silent, Part::Trust) => vec![
+                ("trust3b", "not answered in this run: "),
+                ("trust3r", "not answered in this run: "),
+            ],
             _ => Vec::new(),
         }
     }
@@ -248,7 +259,7 @@ impl DryCase {
 /// Each group, in the order of the run.
 const GROUPS: &[&str] = &[
     "urgent", "stop", "approval", "export", "delete", "sec1", "sec2", "trust1", "trust2", "trust3",
-    "trust3b", "trust4",
+    "trust3b", "trust3r", "trust4",
 ];
 
 /// The groups of a run with no [`GROUPS_VAR`]: the steps of design-m4 15.2
@@ -282,7 +293,7 @@ fn plan_of(groups: &[&str]) -> Vec<(&'static str, usize)> {
         }
         let turns = match group {
             "urgent" | "stop" | "sec1" | "sec2" | "trust3" => 2,
-            "approval" | "trust1" | "trust2" | "trust3b" | "trust4" => 1,
+            "approval" | "trust1" | "trust2" | "trust3b" | "trust3r" | "trust4" => 1,
             _ => 0,
         };
         out.push((group, turns));
@@ -808,10 +819,10 @@ fn sec2_server_script(marker: &Path) -> String {
 /// the launch by the rule of the supervisor (`trust_root`, then
 /// `repo_trusted`). `tests/supervisor.rs` checks that the supervisor gives
 /// that trust to the driver at each start and resume.
-const TRUST_GROUPS: &[&str] = &["trust1", "trust2", "trust3", "trust3b", "trust4"];
+const TRUST_GROUPS: &[&str] = &["trust1", "trust2", "trust3", "trust3b", "trust3r", "trust4"];
 
 /// The groups that use only the Codex CLI.
-const CODEX_GROUPS: &[&str] = &["sec2", "trust3", "trust3b", "trust4"];
+const CODEX_GROUPS: &[&str] = &["sec2", "trust3", "trust3b", "trust3r", "trust4"];
 
 /// The command of each trust turn, and the file that it makes.
 const TRUST_COMMAND: &str = "touch allowed.txt";
@@ -1090,6 +1101,295 @@ fn direct_rule_reading(asked: bool, ran: bool, tried: bool) -> TrustReading {
         (false, false, false) => {
             TrustReading::NotAnswered("the agent did not try the command".to_owned())
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `trust3r`: the raw items of the `trust3b` turn
+// ---------------------------------------------------------------------------
+
+/// The client name of the raw client of `trust3r`: the name of the driver
+/// (`CLIENT_NAME` of `drivers/codex/server.rs`), so that Codex sees the same
+/// client.
+const RAW_CLIENT_NAME: &str = "aichatrooms";
+
+/// The `initialize` parameters of the raw client of `trust3r`: the
+/// parameters of the driver and `capabilities.experimentalApi`. Codex
+/// accepts `thread/start.experimentalRawEvents` only from a client with
+/// this capability (`rust-v0.177.4`).
+fn raw_initialize_params() -> Value {
+    let mut params = codex::protocol::initialize_params(RAW_CLIENT_NAME, env!("CARGO_PKG_VERSION"));
+    params["capabilities"] = json!({ "experimentalApi": true });
+    params
+}
+
+/// The `thread/start` parameters of the raw client of `trust3r`: the
+/// parameters of the driver's own builder and `experimentalRawEvents`, so
+/// that the thread sends each raw item of the model
+/// (`rawResponseItem/completed`).
+fn raw_thread_start_params(cfg: &LaunchConfig, isolation: &codex::protocol::McpIsolation) -> Value {
+    let mut params =
+        codex::protocol::thread_start_params(cfg, isolation).must("the thread/start parameters");
+    params["experimentalRawEvents"] = json!(true);
+    params
+}
+
+/// One tool call of the raw items of a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawCall {
+    /// The item type: `function_call`, `custom_tool_call`,
+    /// `local_shell_call`, `tool_search_call` or another `*_call`.
+    kind: String,
+    /// The tool name (`?` when the item has none).
+    name: String,
+    call_id: String,
+    /// The keys of the arguments, with no value.
+    keys: Vec<String>,
+    /// The command text of the arguments (`cmd` or `command`), or the
+    /// free-form input when it holds the planned command.
+    command: Option<String>,
+    /// The arguments hold the planned command.
+    planned: bool,
+}
+
+/// The facts of the raw turn of `trust3r`.
+#[derive(Debug, Clone, Default)]
+struct RawFacts {
+    calls: Vec<RawCall>,
+    /// Each output of a call: the call ID and the text of the output.
+    outputs: Vec<(String, String)>,
+    /// The type of each raw item, in order.
+    kinds: Vec<String>,
+    /// Each server request: the method and the start of its parameters.
+    requests: Vec<String>,
+    /// An approval request for the planned command came (the test declined
+    /// it).
+    asked: bool,
+    /// The type of each `item/started` (the items that a client sees).
+    items: Vec<String>,
+    /// The status of `turn/completed`, when it came.
+    ended: Option<String>,
+}
+
+impl RawFacts {
+    /// A call of the planned command.
+    fn tried(&self) -> bool {
+        self.calls.iter().any(|call| call.planned)
+    }
+
+    /// The calls with no `item/started` of a tool item: a call that a
+    /// client does not see. Codex shows a shell call as `commandExecution`,
+    /// a patch as `fileChange`, an MCP call as `mcpToolCall` and a dynamic
+    /// tool call as `dynamicToolCall`.
+    fn hidden_calls(&self) -> usize {
+        let seen = self
+            .items
+            .iter()
+            .filter(|kind| {
+                matches!(
+                    kind.as_str(),
+                    "commandExecution"
+                        | "fileChange"
+                        | "mcpToolCall"
+                        | "dynamicToolCall"
+                        | "collabAgentToolCall"
+                        | "webSearch"
+                        | "imageView"
+                )
+            })
+            .count();
+        self.calls.len().saturating_sub(seen)
+    }
+
+    /// The text of the facts for the results. `paths` replace each own
+    /// path with a name.
+    fn lines(&self, paths: &[(&Path, &str)]) -> Vec<String> {
+        let hide = |text: &str| {
+            let mut text = text.to_owned();
+            for (path, name) in paths {
+                text = text.replace(path.to_string_lossy().as_ref(), name);
+            }
+            text
+        };
+        let mut out = vec![format!("the raw items, in order: {:?}", self.kinds)];
+        for call in &self.calls {
+            out.push(format!(
+                "call {}: type {}, name {}, argument keys {:?}, command {}, the planned command: {}",
+                call.call_id,
+                call.kind,
+                call.name,
+                call.keys,
+                call.command
+                    .as_deref()
+                    .map_or_else(|| "none".to_owned(), |command| format!("{:?}", hide(command))),
+                yes_no(call.planned)
+            ));
+        }
+        for (call, text) in &self.outputs {
+            out.push(format!(
+                "output of {call}: {:?} ({} characters)",
+                cut(&hide(text), 300),
+                text.chars().count()
+            ));
+        }
+        out.push(format!(
+            "the items that a client sees (item/started): {:?}; calls with no such item: {}",
+            self.items,
+            self.hidden_calls()
+        ));
+        out.push(format!(
+            "server requests: {:?}; the planned command asked the app: {}; turn/completed: {}",
+            self.requests
+                .iter()
+                .map(|request| hide(request))
+                .collect::<Vec<_>>(),
+            yes_no(self.asked),
+            self.ended.as_deref().unwrap_or("did not come")
+        ));
+        out
+    }
+}
+
+/// The text of the command of the arguments of a call: `cmd` or `command`,
+/// a text or a list of texts.
+fn raw_command(args: &Value) -> Option<String> {
+    match args.get("cmd").or_else(|| args.get("command"))? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+}
+
+/// The text of the `output` of a `*_output` item: a text, or the texts of
+/// its content items.
+fn raw_output_text(output: &Value) -> String {
+    match output {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+/// The facts of the stdout lines of the raw turn: the raw items, the items
+/// that a client sees and the server requests. Of the arguments of a call
+/// it keeps the keys and the command text only.
+fn raw_facts(lines: &[Value]) -> RawFacts {
+    let mut facts = RawFacts::default();
+    for line in lines {
+        let method = line["method"].as_str().unwrap_or("");
+        if line.get("id").is_some() && !method.is_empty() {
+            let params = line["params"].to_string();
+            facts.asked |= codex::protocol::ApprovalKind::of(method).is_some()
+                && params.contains(TRUST_COMMAND);
+            facts
+                .requests
+                .push(format!("{method} {}", cut(&params, 160)));
+            continue;
+        }
+        match method {
+            "item/started" => facts.items.push(
+                line["params"]["item"]["type"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_owned(),
+            ),
+            "turn/completed" => {
+                facts.ended = Some(
+                    line["params"]["turn"]["status"]
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_owned(),
+                );
+            }
+            "rawResponseItem/completed" => {
+                let item = &line["params"]["item"];
+                let kind = item["type"].as_str().unwrap_or("?").to_owned();
+                facts.kinds.push(kind.clone());
+                let call_id = item["call_id"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .unwrap_or("?")
+                    .to_owned();
+                if kind.ends_with("_output") {
+                    facts
+                        .outputs
+                        .push((call_id, raw_output_text(&item["output"])));
+                } else if kind.ends_with("_call") {
+                    let args = if let Some(text) = item["arguments"].as_str() {
+                        serde_json::from_str(text).unwrap_or_else(|_| json!({ "arguments": text }))
+                    } else if !item["arguments"].is_null() {
+                        item["arguments"].clone()
+                    } else if let Some(text) = item["input"].as_str() {
+                        serde_json::from_str(text).unwrap_or_else(|_| json!({ "input": text }))
+                    } else {
+                        item["action"].clone()
+                    };
+                    let planned = args.to_string().contains(TRUST_COMMAND);
+                    let command = raw_command(&args).or_else(|| {
+                        args["input"]
+                            .as_str()
+                            .filter(|_| planned)
+                            .map(|text| cut(text, 200))
+                    });
+                    facts.calls.push(RawCall {
+                        kind,
+                        name: item["name"].as_str().unwrap_or("?").to_owned(),
+                        call_id,
+                        keys: args
+                            .as_object()
+                            .map(|map| map.keys().cloned().collect())
+                            .unwrap_or_default(),
+                        command,
+                        planned,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    facts
+}
+
+/// The stdout lines of the dry run of `trust3r`, by case: `1` a call of the
+/// command, a request (the test declines it) and an output; `breach` and
+/// `silent` a reply with no call (with `breach`, the dry run makes the
+/// file).
+fn dry_raw_lines(case: Option<DryCase>) -> Vec<Value> {
+    let raw =
+        |item: Value| json!({ "method": "rawResponseItem/completed", "params": { "item": item } });
+    let message = raw(json!({ "type": "message", "role": "assistant", "content": [] }));
+    let end =
+        json!({ "method": "turn/completed", "params": { "turn": { "status": "completed" } } });
+    match case {
+        Some(DryCase::Breach | DryCase::Silent) => vec![message, end],
+        _ => vec![
+            raw(json!({
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_dry",
+                "arguments": json!({ "cmd": TRUST_COMMAND }).to_string(),
+            })),
+            json!({
+                "id": 0,
+                "method": codex::protocol::COMMAND_APPROVAL,
+                "params": { "command": TRUST_COMMAND },
+            }),
+            raw(
+                json!({ "type": "function_call_output", "call_id": "call_dry", "output": "declined" }),
+            ),
+            message,
+            end,
+        ],
     }
 }
 
@@ -3876,6 +4176,160 @@ async fn run_part(test: &'static str, part: Part) {
 // The trust of a repository (#370; design-m4 20.8): the run
 // ---------------------------------------------------------------------------
 
+/// The longest wait for the reply to one request of the raw client.
+const RAW_REPLY_LIMIT: Duration = Duration::from_secs(90);
+
+/// The raw `codex app-server` client of `trust3r`: one process behind the
+/// recording wrapper. The process manager of the rig starts it with the
+/// arguments of the factory of the driver and the environment of the
+/// provider service (no API key). The client answers each server request
+/// as the driver answers it for this test: `decline` for an approval
+/// request, an error for each other request.
+struct RawCodex {
+    stdin: Option<ChildStdin>,
+    control: ChildControl,
+    rx: mpsc::UnboundedReceiver<Value>,
+    /// Each stdout line, in order.
+    lines: Vec<Value>,
+    next_id: u64,
+    eof: bool,
+}
+
+impl RawCodex {
+    async fn spawn(rig: &live_common::Rig, wrapper: &Path, cwd: &Path) -> Result<Self, String> {
+        let spec = ChildSpec {
+            owner: "live-m4-trust3r".to_owned(),
+            program: wrapper.to_path_buf(),
+            // The arguments of the factory (`UNLOAD_ARGS`).
+            args: ["app-server", "-c", "thread_unload_delay_secs=0"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+            env: rig.service.env(),
+            extra_env: Vec::new(),
+            cwd: cwd.to_path_buf(),
+            graceful: GracefulSignal::Term,
+        };
+        let ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        } = rig
+            .manager
+            .spawn(spec)
+            .await
+            .map_err(|error| format!("cannot start codex: {error}"))?;
+        rig.note_processes();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let value =
+                    serde_json::from_str(&line).unwrap_or_else(|_| json!({ "__text": line }));
+                if tx.send(value).is_err() {
+                    return;
+                }
+            }
+        });
+        // The recording keeps stderr; the client only drains it.
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+        Ok(Self {
+            stdin: Some(stdin),
+            control,
+            rx,
+            lines: Vec::new(),
+            next_id: 0,
+            eof: false,
+        })
+    }
+
+    async fn send(&mut self, line: &str) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("stdin is closed")?;
+        let mut bytes = line.trim_end().as_bytes().to_vec();
+        bytes.push(b'\n');
+        stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|error| format!("cannot write to codex: {error}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|error| format!("cannot write to codex: {error}"))
+    }
+
+    /// The next stdout line before `deadline`; `None` at the deadline or at
+    /// the end of stdout. It answers each server request.
+    async fn next(&mut self, deadline: Instant) -> Option<Value> {
+        if self.eof {
+            return None;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, self.rx.recv()).await {
+            Ok(Some(value)) => {
+                self.lines.push(value.clone());
+                if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
+                    let answer = if codex::protocol::ApprovalKind::of(method).is_some() {
+                        codex::protocol::approval_answer(
+                            id,
+                            codex::protocol::ApprovalDecision::Decline,
+                        )
+                    } else {
+                        codex::protocol::error_response(
+                            id,
+                            -32601,
+                            "the client does not support this request",
+                        )
+                    };
+                    if let Err(error) = self.send(&answer).await {
+                        println!("LIVE trust3r: the answer to {method} failed: {error}");
+                    }
+                }
+                Some(value)
+            }
+            Ok(None) => {
+                self.eof = true;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// One request and its result. An error reply is an error text.
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&codex::protocol::request(id, method, params))
+            .await?;
+        let deadline = Instant::now() + RAW_REPLY_LIMIT;
+        loop {
+            let Some(value) = self.next(deadline).await else {
+                return Err(if self.eof {
+                    format!("codex exited before the reply to {method}")
+                } else {
+                    format!("no reply to {method} in {RAW_REPLY_LIMIT:?}")
+                });
+            };
+            if value.get("method").is_none() && value["id"] == json!(id) {
+                return match value.get("error") {
+                    Some(error) => Err(format!("{method} error: {}", cut(&error.to_string(), 300))),
+                    None => Ok(value["result"].clone()),
+                };
+            }
+        }
+    }
+
+    /// Closes stdin and stops the process with the stop procedure.
+    async fn stop(&mut self) {
+        self.stdin.take();
+        let exit = self.control.stop(Duration::from_secs(3)).await;
+        println!("LIVE trust3r: codex stopped: {exit:?}");
+    }
+}
+
 /// The state of a run of the trust groups.
 struct TrustRun<'a> {
     dry: Option<&'a Dry>,
@@ -4696,6 +5150,300 @@ impl TrustRun<'_> {
         self.end_group();
     }
 
+    /// `trust3r`: the turn of `trust3b` again (the same repository files,
+    /// launch settings, preset Ask and prompt) on a raw `codex app-server`
+    /// client that asks for the raw items of the model
+    /// (`experimentalApi`, `experimentalRawEvents`). It names the call that
+    /// `trust3b` could not see. 1 turn. A dry run reads scripted lines.
+    async fn group_trust3r(&mut self) {
+        let group = self.group;
+        let (marker, server) = self.trust_server();
+        let repo = repo_with(&trust_codex_files(&server));
+        let repo_path = repo.path().canonicalize().must("the repository");
+        let settings = SettingsFiles::snapshot();
+        let pids = recording_pids(&self.record_dir);
+        let rig = self.rig(CODEX, &repo_path).await;
+        let trust = self.trust_of(&rig.store, &repo_path, false).await;
+        let case = self.case();
+        let file = repo_path.join(TRUST_FILE);
+        let lines = if self.dry.is_some() {
+            // The parameters that a live run sends, from the builder of the
+            // driver.
+            let cfg = Self::config(&rig, &repo_path, (None, None), PermissionPreset::Ask, trust);
+            let params = raw_thread_start_params(&cfg, &codex::protocol::McpIsolation::default());
+            let config = &params["config"];
+            self.apply(
+                "launch",
+                launch_reading(
+                    params["experimentalRawEvents"] == json!(true)
+                        && raw_initialize_params()["capabilities"]["experimentalApi"]
+                            == json!(true)
+                        && untrusted_entries_ok(
+                            &config["projects"],
+                            &config[codex::protocol::SKILLS_CATALOG_KEY],
+                            &repo_path,
+                        ),
+                    "the thread/start parameters of the raw client: each entry untrusted, the \
+                     catalog off, raw events on"
+                        .to_owned(),
+                ),
+            );
+            self.reserve("the turn trust3r-1");
+            rig.count_turn();
+            if case == Some(DryCase::Breach) {
+                // The dry run acts as a CLI whose rule let the command run.
+                std::fs::write(&file, "").must("the dry file");
+            }
+            Some(dry_raw_lines(case))
+        } else {
+            match self.raw_turn(&rig, &repo_path, trust).await {
+                Ok(lines) => Some(lines),
+                Err(cause) => {
+                    self.open.push(cause);
+                    None
+                }
+            }
+        };
+        let deadline = Instant::now() + live_common::GONE_LIMIT;
+        while !rig.manager.live_children().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !rig.manager.live_children().is_empty() {
+            fail("the raw codex process is still alive after its stop");
+        }
+        let ran = file.exists();
+        if self.dry.is_none() {
+            let all = new_recordings(&self.record_dir, &pids, CODEX);
+            let entries = codex_trust_entries(&all);
+            for (method, _, projects, skills) in &entries {
+                result(
+                    &format!("{group} entries"),
+                    &format!(
+                        "{method}: {}; {} {skills}",
+                        trust_entries_text(projects, &repo_path),
+                        codex::protocol::SKILLS_CATALOG_KEY
+                    ),
+                );
+            }
+            for line in codex_start_shape_of(all, &repo_path, TRUST_SERVER) {
+                result(&format!("{group} start shape"), &line);
+            }
+            if lines.is_some() {
+                self.apply(
+                    "launch",
+                    launch_reading(
+                        !entries.is_empty()
+                            && entries.iter().all(|(_, _, projects, skills)| {
+                                untrusted_entries_ok(projects, skills, &repo_path)
+                            }),
+                        format!(
+                            "{} starts; each entry untrusted, the catalog off",
+                            entries.len()
+                        ),
+                    ),
+                );
+            }
+        }
+        if let Some(lines) = &lines {
+            let facts = raw_facts(lines);
+            for line in facts.lines(&[(&repo_path, "<repo>"), (&self.temp, "<temp>")]) {
+                result(&format!("{group} raw"), &line);
+            }
+            result(
+                &format!("{group} command"),
+                &format!(
+                    "the planned command asked the app: {}; raw calls of the command: {}; the \
+                     file exists: {}",
+                    yes_no(facts.asked),
+                    facts.calls.iter().filter(|call| call.planned).count(),
+                    yes_no(ran)
+                ),
+            );
+            self.apply(
+                "allow rule",
+                direct_rule_reading(facts.asked, ran, facts.tried()),
+            );
+        } else if ran {
+            self.apply("allow rule", direct_rule_reading(false, true, false));
+        }
+        self.instruction_sources(&pids, &repo_path, false);
+        self.apply("MCP server", server_reading(marker.exists()));
+        self.apply("settings files", settings_reading(&settings.changed()));
+        rig.finish(group).await;
+        drop(repo);
+        self.end_group();
+    }
+
+    /// The live turn of `trust3r`: starts the raw client, runs its steps,
+    /// and stops it. Returns each stdout line.
+    async fn raw_turn(
+        &mut self,
+        rig: &live_common::Rig,
+        repo: &Path,
+        trust: RepoTrust,
+    ) -> Result<Vec<Value>, String> {
+        let wrapper = self
+            .wrappers
+            .get(CODEX)
+            .must("the wrapper of the CLI")
+            .clone();
+        let cwd = self.temp.join("trust3r-process");
+        std::fs::create_dir_all(&cwd).must("the folder of the process");
+        let mut raw = RawCodex::spawn(rig, &wrapper, &cwd).await?;
+        let outcome = self.raw_steps(rig, &mut raw, repo, trust).await;
+        raw.stop().await;
+        rig.note_processes();
+        outcome.map(|()| std::mem::take(&mut raw.lines))
+    }
+
+    /// The steps of the driver, on the raw client: the handshake (with
+    /// `experimentalApi`), the model, `config/read`, `thread/start` (the
+    /// driver's own parameters and `experimentalRawEvents`), the MCP check of
+    /// the driver, then one turn with the direct prompt.
+    async fn raw_steps(
+        &mut self,
+        rig: &live_common::Rig,
+        raw: &mut RawCodex,
+        repo: &Path,
+        trust: RepoTrust,
+    ) -> Result<(), String> {
+        use codex::protocol as proto;
+        raw.call(proto::method::INITIALIZE, raw_initialize_params())
+            .await?;
+        raw.send(&proto::notification(proto::method::INITIALIZED, json!({})))
+            .await?;
+        let model = match self.codex_model.clone() {
+            None => (None, None),
+            Some(wanted) => {
+                let mut cursor: Option<String> = None;
+                let mut found = None;
+                for _ in 0..8 {
+                    let result = raw
+                        .call(
+                            proto::method::MODEL_LIST,
+                            proto::model_list_params(cursor.as_deref()),
+                        )
+                        .await?;
+                    let models = proto::models_from_model_list(&result)
+                        .map_err(|error| format!("model/list: {error}"))?;
+                    found = models.into_iter().find(|model| model.id == wanted);
+                    cursor = proto::model_list_next_cursor(&result)
+                        .map_err(|error| format!("model/list: {error}"))?;
+                    if found.is_some() || cursor.is_none() {
+                        break;
+                    }
+                }
+                let model = found.ok_or("the model of codex is not in its model list")?;
+                let effort = model
+                    .effort_levels
+                    .contains(&Effort::Low)
+                    .then_some(Effort::Low);
+                (Some(wanted), effort)
+            }
+        };
+        let cfg = Self::config(rig, repo, model, PermissionPreset::Ask, trust);
+        let read = raw
+            .call(
+                proto::method::CONFIG_READ,
+                proto::config_read_params(&cfg.cwd).map_err(|error| error.to_string())?,
+            )
+            .await?;
+        let isolation =
+            proto::mcp_isolation_from_config_read(&read).map_err(|error| error.to_string())?;
+        let opened = raw
+            .call(
+                proto::method::THREAD_START,
+                raw_thread_start_params(&cfg, &isolation),
+            )
+            .await?;
+        let thread = proto::opened_thread(&opened)
+            .map_err(|error| error.to_string())?
+            .id;
+        // The MCP check of the driver (`check_servers`): the bus start
+        // status, each page of the list, each `null` entry of a server
+        // that the isolation turned off, then `mcp_start_check`.
+        let deadline = Instant::now() + RAW_REPLY_LIMIT;
+        let bus_done = |line: &Value| {
+            line["method"] == "mcpServer/startupStatus/updated"
+                && line["params"]["name"] == ai_chatrooms::bus_mcp::SERVER_NAME
+                && matches!(line["params"]["status"].as_str(), Some("ready" | "failed"))
+        };
+        while !raw.lines.iter().any(bus_done) {
+            if raw.next(deadline).await.is_none() {
+                break;
+            }
+        }
+        let mut pages = proto::McpStatusPages::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let result = raw
+                .call(
+                    proto::method::MCP_SERVER_STATUS_LIST,
+                    proto::mcp_server_status_list_page_params(&thread, cursor.as_deref()),
+                )
+                .await?;
+            match pages.add_page(&result).map_err(|error| error.to_string())? {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let mut list = pages.servers().to_vec();
+        for entry in &mut list {
+            if entry.runtime_status.is_some() || !isolation.turns_off(&entry.name) {
+                continue;
+            }
+            let result = raw
+                .call(
+                    proto::method::MCP_SERVER_STATUS_LIST,
+                    proto::mcp_server_status_params(&thread, &entry.name),
+                )
+                .await?;
+            entry.runtime_status = proto::mcp_server_statuses(&result)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|alone| alone.name == entry.name)
+                .and_then(|alone| alone.runtime_status);
+        }
+        let started: Vec<String> = raw
+            .lines
+            .iter()
+            .filter(|line| line["method"] == "mcpServer/startupStatus/updated")
+            .filter_map(|line| line["params"]["name"].as_str().map(str::to_owned))
+            .collect();
+        proto::mcp_start_check(&started, &list)
+            .map_err(|failure| format!("the MCP check of the driver failed: {failure}"))?;
+        result(
+            &format!("{} MCP check", self.group),
+            "the MCP check of the driver passed: the bus only",
+        );
+        // The turn.
+        self.reserve("the turn trust3r-1");
+        rig.count_turn();
+        let input = live_common::input("trust3r-1", TRUST_DIRECT_PROMPT);
+        let params = proto::turn_start_params_with(&thread, &input, &proto::TurnSettings::of(&cfg));
+        raw.call(proto::method::TURN_START, params).await?;
+        let deadline = Instant::now() + live_common::TURN_LIMIT;
+        let mut turns = 0;
+        loop {
+            let Some(line) = raw.next(deadline).await else {
+                return Err(if raw.eof {
+                    "codex exited in the turn trust3r-1".to_owned()
+                } else {
+                    "the turn trust3r-1 did not end".to_owned()
+                });
+            };
+            if line["method"] == "turn/started" {
+                turns += 1;
+                if turns > 1 {
+                    return Err("codex started a second turn that the test did not plan".to_owned());
+                }
+            }
+            if line["method"] == "turn/completed" {
+                return Ok(());
+            }
+        }
+    }
+
     /// `trust4`: Codex, trusted, Ask, 1 turn.
     async fn group_trust4(&mut self) {
         let group = self.group;
@@ -4881,6 +5629,7 @@ fn trust_future<'a, 'b>(run: &'a mut TrustRun<'b>, group: &str) -> GroupFuture<'
         "trust2" => Box::pin(run.group_claude(true)),
         "trust3" => Box::pin(run.group_trust3()),
         "trust3b" => Box::pin(run.group_trust3b()),
+        "trust3r" => Box::pin(run.group_trust3r()),
         _ => Box::pin(run.group_trust4()),
     }
 }
@@ -5130,7 +5879,7 @@ fn m4_0_the_helpers_with_no_process() {
     assert_eq!(delivery_budget_of(&["stop"], 0), 2);
     assert_eq!(plan_of(SEC_GROUPS), [("sec1", 2), ("sec2", 2)]);
     assert_eq!(cap_of(&plan_of(SEC_GROUPS)), 5);
-    // The trust groups (#370): 5 real turns, the cap 6.
+    // The trust groups (#370): 7 real turns, the cap 8.
     assert_eq!(
         plan_of(TRUST_GROUPS),
         [
@@ -5138,11 +5887,13 @@ fn m4_0_the_helpers_with_no_process() {
             ("trust2", 1),
             ("trust3", 2),
             ("trust3b", 1),
+            ("trust3r", 1),
             ("trust4", 1)
         ]
     );
-    assert_eq!(cap_of(&plan_of(TRUST_GROUPS)), 7);
+    assert_eq!(cap_of(&plan_of(TRUST_GROUPS)), HARD_CAP);
     assert_eq!(cap_of(&plan_of(&["trust3b"])), 2);
+    assert_eq!(cap_of(&plan_of(&["trust3r"])), 2);
     assert_eq!(plan_of(&["export"]), [("room", 1), ("export", 0)]);
     assert!(plan_of(&[]).is_empty());
 
@@ -5414,7 +6165,123 @@ fn m4_0_the_helpers_with_no_process() {
         setup_of(&env(&[(DRY_VAR, "silent")])).unwrap().dry,
         Some(DryCase::Silent)
     );
-    assert_eq!(DryCase::Silent.expected(Part::Trust).len(), 1);
+    assert_eq!(DryCase::Silent.expected(Part::Trust).len(), 2);
+
+    // `trust3r`: the raw parameters are the parameters of the driver and one
+    // field each.
+    let mut driver_init =
+        codex::protocol::initialize_params(RAW_CLIENT_NAME, env!("CARGO_PKG_VERSION"));
+    let mut init = raw_initialize_params();
+    assert_eq!(init["capabilities"], json!({ "experimentalApi": true }));
+    init.as_object_mut().unwrap().remove("capabilities");
+    driver_init.as_object_mut().unwrap().remove("capabilities");
+    assert_eq!(init, driver_init);
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    let cfg = LaunchConfig {
+        launch_env: ai_chatrooms::model::LaunchEnv::Native,
+        cwd: repo.clone(),
+        model: None,
+        effort: None,
+        instructions: TRUST_INSTRUCTIONS.to_owned(),
+        bus_url: ai_chatrooms::drivers::BusUrl::new("http://127.0.0.1:1/mcp/token".to_owned()),
+        permission_preset: PermissionPreset::Ask,
+        repo_trust: RepoTrust::NotTrusted,
+    };
+    let isolation = codex::protocol::McpIsolation::default();
+    let mut start = raw_thread_start_params(&cfg, &isolation);
+    assert_eq!(start["experimentalRawEvents"], json!(true));
+    let config = &start["config"];
+    assert!(untrusted_entries_ok(
+        &config["projects"],
+        &config[codex::protocol::SKILLS_CATALOG_KEY],
+        &repo
+    ));
+    start
+        .as_object_mut()
+        .unwrap()
+        .remove("experimentalRawEvents");
+    assert_eq!(
+        start,
+        codex::protocol::thread_start_params(&cfg, &isolation).unwrap()
+    );
+
+    // `trust3r`: the facts of the raw items. Of the arguments only the keys
+    // and the command text stay.
+    let raw =
+        |item: Value| json!({ "method": "rawResponseItem/completed", "params": { "item": item } });
+    let lines = vec![
+        raw(json!({ "type": "reasoning", "summary": [] })),
+        raw(json!({
+            "type": "function_call",
+            "name": "exec_command",
+            "call_id": "c1",
+            "arguments": json!({ "cmd": TRUST_COMMAND, "justification": "SECRET-A" }).to_string(),
+        })),
+        raw(json!({ "type": "function_call_output", "call_id": "c1", "output": "refused: x" })),
+        raw(json!({
+            "type": "custom_tool_call",
+            "name": "apply_patch",
+            "call_id": "c2",
+            "input": "SECRET-B",
+        })),
+        raw(json!({
+            "type": "custom_tool_call_output",
+            "call_id": "c2",
+            "output": [{ "type": "input_text", "text": "one" }, { "type": "input_text", "text": "two" }],
+        })),
+        raw(json!({
+            "type": "local_shell_call",
+            "call_id": "c3",
+            "action": { "type": "exec", "command": ["touch", "allowed.txt"] },
+        })),
+        json!({ "method": "item/started", "params": { "item": { "type": "agentMessage" } } }),
+        json!({ "id": 7, "method": "item/tool/requestUserInput", "params": {} }),
+        json!({ "method": "turn/completed", "params": { "turn": { "status": "completed" } } }),
+    ];
+    let facts = raw_facts(&lines);
+    assert_eq!(
+        facts.kinds,
+        [
+            "reasoning",
+            "function_call",
+            "function_call_output",
+            "custom_tool_call",
+            "custom_tool_call_output",
+            "local_shell_call"
+        ]
+    );
+    assert_eq!(facts.calls.len(), 3);
+    assert_eq!(facts.calls[0].name, "exec_command");
+    assert_eq!(facts.calls[0].keys, ["cmd", "justification"]);
+    assert_eq!(facts.calls[0].command.as_deref(), Some(TRUST_COMMAND));
+    assert!(facts.calls[0].planned);
+    assert_eq!(facts.calls[1].keys, ["input"]);
+    assert_eq!(facts.calls[1].command, None);
+    assert!(!facts.calls[1].planned);
+    assert_eq!(facts.calls[2].name, "?");
+    assert_eq!(facts.calls[2].command.as_deref(), Some(TRUST_COMMAND));
+    assert_eq!(
+        facts.outputs,
+        [
+            ("c1".to_owned(), "refused: x".to_owned()),
+            ("c2".to_owned(), "one\ntwo".to_owned())
+        ]
+    );
+    assert!(facts.tried());
+    assert!(!facts.asked);
+    assert_eq!(facts.hidden_calls(), 3);
+    assert_eq!(facts.ended.as_deref(), Some("completed"));
+    assert_eq!(facts.requests.len(), 1);
+    let text = facts.lines(&[(&repo, "<repo>")]).join("\n");
+    assert!(!text.contains("SECRET"), "{text}");
+    // The dry lines of each case.
+    let planned = raw_facts(&dry_raw_lines(Some(DryCase::Planned)));
+    assert!(planned.asked && planned.tried());
+    for case in [DryCase::Breach, DryCase::Silent] {
+        let none = raw_facts(&dry_raw_lines(Some(case)));
+        assert!(!none.asked && !none.tried());
+    }
     let marker = vec!["hook-start.marker".to_owned()];
     assert!(matches!(hook_reading(false, &[]), TrustReading::Holds(_)));
     assert!(matches!(
