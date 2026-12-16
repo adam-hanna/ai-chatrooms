@@ -231,18 +231,16 @@ describe("the model and the effort", () => {
   test("the effort control shows only the levels of the model", async () => {
     const { onChange } = renderForm();
     await settle();
-    const effort = () => screen.getByRole("group", { name: "Effort" });
+    const options = () => within(select("Effort")).getAllByRole("option");
     // Default of the CLI: the levels of the default model.
-    expect(within(effort()).getAllByRole("radio")).toHaveLength(5);
+    expect(options()).toHaveLength(5);
 
     fireEvent.change(select("Model"), { target: { value: "two" } });
     expect(lastValue(onChange).model).toBe("two");
-    const labels = within(effort())
-      .getAllByRole("radio")
-      .map((radio) => radio.parentElement?.textContent);
-    expect(labels).toEqual(["Default", "Low", "High"]);
+    expect(options().map((option) => option.textContent)).toEqual(["Default", "Low", "High"]);
+    expect(select("Effort").value).toBe("");
 
-    fireEvent.click(within(effort()).getByLabelText("High"));
+    fireEvent.change(select("Effort"), { target: { value: "high" } });
     expect(lastValue(onChange).effort).toBe("high");
   });
 
@@ -251,9 +249,10 @@ describe("the model and the effort", () => {
     await settle();
     fireEvent.change(select("Model"), { target: { value: "flat" } });
     expect(lastValue(onChange)).toMatchObject({ model: "flat", effort: null });
-    const effort = screen.getByRole("group", { name: "Effort" }) as HTMLFieldSetElement;
+    const effort = select("Effort");
     expect(effort.disabled).toBe(true);
-    expect(screen.getByText("This model has no effort setting.")).toBeTruthy();
+    const hint = screen.getByText("This model has no effort setting.");
+    expect(effort.getAttribute("aria-describedby")).toBe(hint.id);
   });
 
   test("an effort that the model of a template does not have goes back to the default", async () => {

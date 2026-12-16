@@ -571,9 +571,11 @@ describe("review round 1 of PR #302", () => {
     });
     await settle();
     expect(onChange).not.toHaveBeenCalled();
-    const stored = screen.getByLabelText("High (not in the list)") as HTMLInputElement;
-    expect(stored.checked).toBe(true);
-    fireEvent.click(screen.getByLabelText("Low"));
+    const effort = screen.getByLabelText("Effort") as HTMLSelectElement;
+    const stored = screen.getByRole("option", { name: "High (not in the list)" });
+    expect((stored as HTMLOptionElement).selected).toBe(true);
+    expect(effort.value).toBe("high");
+    fireEvent.change(effort, { target: { value: "low" } });
     expect(lastOf(onChange).effort).toBe("low");
   });
 

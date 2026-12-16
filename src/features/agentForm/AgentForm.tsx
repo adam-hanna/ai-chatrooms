@@ -688,36 +688,35 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           {nextTurn}
         </div>
 
-        <fieldset className="agent-form-field agent-form-effort" disabled={noEffort}>
-          <legend>Effort</legend>
-          <div className="agent-form-segments">
-            <SegmentOption
-              name={`${id}-effort`}
-              label="Default"
-              checked={value.effort === null}
-              onSelect={() => chooseEffort(null)}
-            />
+        <div className="agent-form-field">
+          <label htmlFor={`${id}-effort`}>Effort</label>
+          <select
+            id={`${id}-effort`}
+            value={value.effort ?? ""}
+            disabled={noEffort}
+            aria-describedby={describedBy(noEffort && `${id}-effort-none`)}
+            onChange={(event) => {
+              const chosen = EFFORTS.find((effort) => effort === event.target.value) ?? null;
+              chooseEffort(chosen);
+            }}
+          >
+            <option value="">Default</option>
             {effortChoices.map((effort) => (
-              <SegmentOption
-                key={effort}
-                name={`${id}-effort`}
-                label={EFFORT_LABELS[effort]}
-                checked={value.effort === effort}
-                onSelect={() => chooseEffort(effort)}
-              />
+              <option key={effort} value={effort}>
+                {EFFORT_LABELS[effort]}
+              </option>
             ))}
             {effortUnknown && value.effort !== null && (
-              <SegmentOption
-                name={`${id}-effort`}
-                label={`${EFFORT_LABELS[value.effort]} (not in the list)`}
-                checked
-                onSelect={() => {}}
-              />
+              <option value={value.effort}>{EFFORT_LABELS[value.effort]} (not in the list)</option>
             )}
-          </div>
-          {noEffort && <p className="hint">This model has no effort setting.</p>}
+          </select>
+          {noEffort && (
+            <p className="hint" id={`${id}-effort-none`}>
+              This model has no effort setting.
+            </p>
+          )}
           {nextTurn}
-        </fieldset>
+        </div>
 
         <div className="agent-form-field agent-form-wide">
           <label htmlFor={`${id}-prompt`}>Prompt</label>
