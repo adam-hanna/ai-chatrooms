@@ -424,7 +424,7 @@ pub const DEFAULT_MODERATOR_NAME: &str = "moderator";
 pub const MODERATOR_ROLE: &str = "moderator";
 ```
 
-`routing_timeout_secs` keeps its name and its range. `AgentDefaults` does not change: the role key `moderator` exists in `roles`, and `moderator_policy` exists.
+`routing_timeout_secs` keeps its name and its range. The hub checks the two new limits in `validate_settings` (`hub/validate.rs`) with the M2 limits, for `create_room` and `update_room` (issue 0.1a). `AgentDefaults` does not change: the role key `moderator` exists in `roles`, and `moderator_policy` exists.
 
 ### 6.3 Views and drafts (`model/view.rs`)
 
@@ -466,15 +466,30 @@ pub struct PostReceipt { /* M1 */
 }
 pub struct RoutingDecisionView { /* M2 */ #[serde(default)] pub notice_seq: Option<Seq> }
 pub struct RoomSummary { /* M1 to M4 */
-    pub waiting: u32,            // messages in needs_routing
+    #[serde(default)] pub waiting: u32,            // messages in needs_routing
     // needs_routing (M2) keeps its name: the count of messages in needs_human
-    pub moderator_turns: u32,    // counted delivery turns of the moderator since M5
-    pub turns_used: u32,         // counted delivery turns of the room (the M2 counter)
+    #[serde(default)] pub moderator_turns: u32,    // counted delivery turns of the moderator since M5
+    #[serde(default)] pub turns_used: u32,         // counted delivery turns of the room (the M2 counter)
 }
 pub struct MemberView { /* M1 to M4 */
     /// The bytes of its prompt, for the size line of the dialog.
     #[serde(default)] pub prompt_bytes: u32,
 }
+// Choices of issue 0.1a:
+impl RoomSummary {
+    /// `from_room` keeps its signature: it copies `moderator_turns` and
+    /// `turns_used` from the `Room` and sets `waiting` to 0. The caller that
+    /// has the count (`waiting_count`, issue 0.1b) sets it with this method.
+    #[must_use] pub fn with_waiting(self, waiting: u32) -> RoomSummary;
+}
+// `MemberView::from_member` fills `prompt_bytes` (the byte length of the
+// prompt, `u32::MAX` above it). No other code sets it.
+pub struct ProviderStatus { /* M3, M4 */
+    /// The `moderatorDefault` of the catalog entry (section 14). `None`: no
+    /// entry or no field.
+    #[serde(default)] pub moderator_default: Option<ModeratorDefault>,
+}
+pub struct ModeratorDefault { pub model: String, #[serde(default)] pub effort: Option<Effort> }
 ```
 
 `RoomSummary.has_moderator` exists. `MemberView.is_moderator` exists: the UI needs no other fact about the launch of the moderator, because each moderator runs under section 10.1. `MemberView.worktree_path` and `branch` exist: a moderator has them only when the app replaced a moderator of an earlier version (section 13.6).
@@ -678,7 +693,7 @@ impl Store {
 
 Changed:
 
-- `RoutingDecision` gets `notice_seq: Option<Seq>`. `Member` gets `roster_at: u32` and `replace_count: u32`. `Room` gets `moderator_turns: u32`. The session row of the supervisor gets `replace_count: u32`: the open of a session takes the value as an argument. The actor gives the `replace_count` of the member row that it read for its launch settings, never a new read: so a session that started with the settings of an earlier replace also has the count of that replace, and the hub refuses it (section 10.2).
+- `RoutingDecision` gets `notice_seq: Option<Seq>`. `Member` gets `roster_at: u32` and `replace_count: u32`. `Room` gets `moderator_turns: u32`. The session row of the supervisor gets `replace_count: u32`: the open of a session takes the value as an argument. The signature (issue 0.1a): `SupervisorStore::open_session(&self, member, vendor, origin, route, replace_count: u32)`, the new argument last, and `SessionRow.replace_count: u32`. The actor gives the `replace_count` of the member row that it read for its launch settings, never a new read: so a session that started with the settings of an earlier replace also has the count of that replace, and the hub refuses it (section 10.2).
 - **The switch of the gate reaches the store** (section 9.5). Four store rules of M5 change what a test of M1 to M4 sees, so each one has the two forms below. With the switch off, the store is the store of M4, row for row.
 
   ```rust
@@ -700,10 +715,13 @@ Changed:
   | `recover` | The M1 and M2 rows | A gate delivery that it fails sends its undecided message to `needs_human` with the room event, in its transaction |
   | `pending_counts`, `room_snapshot` (the query `PENDING_COUNTS`) | A re-flagged delivery is not counted | A re-flagged delivery is counted: it is a normal `pending` row |
 
+  Issue 0.1a also adds the two read methods `HubWriter::gate(&self) -> bool` and `Store::gate(&self) -> bool`, for the tests and for the code of the two forms. Issue 4.1 removes them with the switch. `NewDelivery` and `Decided` are in `store/hub.rs`, and `store/mod.rs` exports them with `HubWriter`.
+
   No signature changes, so no call of these five methods changes in a test: `finish_inputs` still returns the changed deliveries, and the hub reads the message of each changed gate delivery after the commit for its events and for the wake. Who sets the switch: `spawn_hub_with` calls `writer.set_gate(options.gate)` and uses `store.with_gate(options.gate)` for the handle of the hub; `Core::start_with` sets both from the switch of `CoreConfig`, before `recover` and before the first clone of the store. A test that turns the gate on and reads `pending_counts` or calls `recover` on a handle of its own sets the switch on that handle.
 - **Store rules with no switch**, because no test of M1 to M4 can see them: the rules of a replaced session (in `claim_deliveries`, `finish_inputs` and `recover`: they read, in their transaction, if the open session row of the member has a lower `replace_count` than the member row; no row has a count above 0 before issue 3.1); and the new methods `decide_gate`, `set_moderator` and `escalate`, which only the hub with the gate on calls. For a replaced session: the claim takes no row, each `finish_inputs` returns a gate delivery of an undecided message to `pending` with `reflagged = 0` and attempts 0, and `recover` does the same and never fails such a row.
 - The M2 method `reflag` has a caller only with the switch off. Issue 4.1 removes it.
 - The M2 rules `close_decided` and `decided_routing_row!` stay: a gate delivery of a decided message goes to `done` at each `Retry`, at `recover` and at a remove. `decide_gate` does the work of `close_decided` for the `pending` rows of the decided message.
+- The insert of a member row (`create_room`, `add_member`) writes `roster_at` and `replace_count` of the `Member` that it gets, and `create_room` writes `moderator_turns` of the `Room`. Issue 0.1a writes the values of the caller, which are 0 until issue 1.3 sets the rule of this line.
 - `add_member`: `roster_at` = the new `roster_rev`. `edit_member`: a new prompt also adds 1 to `roster_rev`, and a new role or prompt sets `roster_at`. `create_room`: `roster_at` = 0.
 - `append_reply` and `decide` (M2) have a caller only with the switch off. Issue 4.1 removes them.
 - `messages_before` (the catch-up) gets the reader, and leaves out the messages of section 7.4.
@@ -816,15 +834,16 @@ One contract: **with the switch off, the hub, the store and the supervisor are t
 
 | Issue | What changes | Why |
 | --- | --- | --- |
-| 0.1a | The schema tests of `store/mod.rs` that compare a full column list (`routing_decisions`, `members`, `sessions`, `rooms`). The test of `src/features/timeline/Controls.tsx`: the names of the two drafts | The migration; `DecisionDraft` |
+| 0.1a | The schema tests of `store/mod.rs` that compare a full column list (`routing_decisions`, `members`, `sessions`, `rooms`). The test of `src/features/timeline/Controls.tsx`: the names of the two drafts. Found by issue 0.1a: the M2 and M4 migration tests of `store/hub.rs` that read `roster_rev` or count the room events of a migrated room (the M5 migration adds 1 to `roster_rev` and writes a `gate_notice`); the JSON tests of `model/settings.rs` and `model/view.rs` that compare a full object (`settings_and_hold_have_camel_case_fields`, `member_view_has_the_camel_case_fields_of_the_design`, `room_summary_gives_the_last_seq`); the schema test of `send` in `bus_mcp/tools.rs` (its kind list leaves out `decision`); `each_other_kind_from_an_agent_passes` of `hub/validate.rs` and the property test of `hub/routing.rs` (the hub refuses `decision` as `system`); the drafts `dismiss` of `src/state/controller.m2.test.ts`, `src/features/room/RoomView.test.tsx` and `src/core/commands.test.ts`; the full `RoomSettings` and `NewRoom` of `src/features/settings/RoomDefaultsGroup.test.tsx` and `src/features/wizard/Wizard.test.tsx` (the two new limits, `moderator: null`) | The migration; `DecisionDraft`; the new fields |
 | 0.1b | The line that builds `HubOptions` with a struct literal in `tests/hub_guardrails.rs`, `tests/hub_routing.rs`, `tests/hub_property.rs` and `tests/supervisor.rs` (the new field, `false`). The UI tests of the Moderator check box in `src/features/agentForm/` and `src/features/wizard/` | The new field; the check box goes |
 | 1.3 | Each test that compares the card text or a turn input text with an expected text, and each test and model part that expects the roster revision after an edit of a prompt (also the roster revision of the models of `tests/hub_property.rs`). The PR lists each one by name | The templates; a new prompt adds 1 to `roster_rev` |
 | 3.2 | Each test that calls `route` or `dismiss` over the bus: the tool name becomes `redirect` or `refuse`, with a reason. The PR lists each one by name | The tool names |
 | None before 4.1 | `tests/hub_routing.rs`, `an_undecided_message_is_flagged_again_one_time`; the `pending_count` and the claim of the M2 model of `tests/hub_property.rs`; each test of the re-flag, of a failed `needs_routing` delivery, of `recover` and of the claim limit | The four store rules of section 8.2 have the switch, and it is off. Issue 4.1 changes these tests and model parts to the M5 rules |
 
-**What issue 4.1 removes.** `HubOptions.gate`, `SupervisorOptions.gate`, the switch of `CoreConfig`, `HubWriter::set_gate`, `Store::with_gate` and their two fields; the "switch off" form of each row of the table above and of the four store rules of section 8.2; and the M2 code that only those forms call: `HubWriter::{decide, append_reply, reflag}`, the reply decision and `moderation::moderator_removed`. No other code of `store/` or `state.rs` goes. A test of issue 4.1 (`no_gate_switch_is_left`) fails while `src-tauri/src` holds `set_gate`, `with_gate`, a field `gate` of one of the three option types, or one of the three M2 methods. After issue 4.1, no code path has the M2 rules.
+**What issue 4.1 removes.** `HubOptions.gate`, `SupervisorOptions.gate`, the switch of `CoreConfig`, `HubWriter::set_gate`, `Store::with_gate` and their two fields, the read methods `HubWriter::gate` and `Store::gate`, and `FakeControl::set_gate` (section 19.2); the "switch off" form of each row of the table above and of the four store rules of section 8.2; and the M2 code that only those forms call: `HubWriter::{decide, append_reply, reflag}`, the reply decision and `moderation::moderator_removed`. No other code of `store/` or `state.rs` goes. A test of issue 4.1 (`no_gate_switch_is_left`) fails while `src-tauri/src` holds `set_gate`, `with_gate`, a field `gate` of one of the three option types, or one of the three M2 methods. After issue 4.1, no code path has the M2 rules.
 
 - The app of the owner never runs a release with the switch: M5 is one release.
+- A development database that the M5 migration changed before the merge of issue 1.3 has the new `roster_rev`, but its roster lines have no prompts yet. Its agents thus do not get the prompts of the other agents "one time" at 1.3 (section 12.3). Only such databases: a release goes from M4 to M5 in one step. Delete `.dev-data/` to start again.
 - **Do not use a `develop` build for real work between the merge of issue 1.3 and the merge of issue 4.1.** In that time the card of each new session describes the gate, and the hub of `develop` has the gate off: an agent reads rules that the app does not apply. From issue 0.1b a new room also has a moderator row that the M4 hub treats as an M2 moderator. The orchestrator tells the owner when that time starts and when it ends.
 
 ## 10. Supervisor
@@ -1243,6 +1262,7 @@ In M2 to M4 a message of the human with no recipient went to the moderator as `n
 - The provider of the step, with no role default: the first usable provider in the order of the catalog.
 - The proposed catalog values: for each provider, the model of its list that the vendor describes as the faster, lower-cost model for everyday work, not its smallest model. Issue 5.3 adds the values: it reads the model lists of that day and names the two IDs in its PR. The owner confirms them there. The field is data: no flag, no route variable (`docs/design-m4.md`, section 5.1).
 - The step shows this text under the model: "Each message between agents costs one turn of the moderator. A fast model keeps the wait short."
+- Issue 0.1a reads the field: `catalog` checks `moderatorDefault.model` with the model-name check of the catalog, and `cli_env` copies the field to `ProviderStatus.moderator_default` (section 6.3). `providers.json` gets no value before issue 5.3.
 - Why not the smallest model: the moderator also assigns work, writes the summary for a late joiner and proposes the close.
 
 ## 15. UI
@@ -1527,8 +1547,9 @@ New invariants, checked after each operation (`check_rows`) and after the drain 
 
 The fake reaches the bus over HTTP as today (`FakeStep::Tool`), so a scripted moderator calls `allow`, `redirect` and `refuse` with no new step. New:
 
-- `FakeStep::DecideEach(FakeDecision)`: for each gate item of the prompt of this turn (the fake reads the headers with the reference parser), call one tool. `FakeDecision { Allow, Redirect { to, reason }, Refuse { reason }, Nothing }`. The scenario and the supervisor tests use it, so a script needs no `seq`.
-- `FakeControl::set_decision(member, FakeDecision)`: the default decision of a moderator with no script step. A `FakeProvider` moderator allows each item by default, so the M1 to M4 scenario tests keep their flows when issue 4.1 turns the gate on.
+- `FakeStep::DecideEach(FakeDecision)`: for each gate item of the prompt of this turn, call one tool. The fake reads the headers with its own small reader, `drivers::fake::gate_items(text) -> Vec<Seq>`: the marker of the first line, then each header `<<<{marker} #{seq} ...` that ends with `, waits for your decision>>>` or `, waits for your decision, second time>>>` (section 11.3). The reference parser of `supervisor/turn_input.rs` is test code of the library, so `drivers/fake.rs` cannot call it (issue 0.1a). `FakeDecision { Allow, Redirect { to, reason }, Refuse { reason }, Nothing }`. The scenario and the supervisor tests use it, so a script needs no `seq`.
+- `FakeControl::set_decision(member, FakeDecision)`: the default decision of a moderator with no script step. The fake does not know `is_moderator`: the default applies to each turn whose input has a gate item, and only the moderator gets such an input. The fake puts one call for each gate item that no scripted `Tool` step of the turn decides (`allow`, `redirect` or `refuse` with that `seq`) before the first `End` step of the turn. `FakeDecision::Nothing` puts no call.
+- `FakeControl::set_gate(bool)` (M5, temporary, issue 0.1a; review of PR #399, P2-5): the default above applies only with this switch on. Off (the default), a member with no `set_decision` decides nothing. Why: the header text of the gate has no switch (issue 1.3), so from the merge of 1.3 to the merge of 4.1 an M2 test moderator with an undecided item would else get one `allow` call for each item (the M2 tools `route` and `dismiss` are not decision tools of the fake), which the M4 hub refuses. A test that turns the gate of the hub on also calls `set_gate(true)`: the switch of `CoreConfig` (issue 0.1b) sets it for the `FakeProvider` of the core. Issue 4.1 removes the method, and the default is then always `Allow`. A `FakeProvider` moderator allows each item by default, so the M1 to M4 scenario tests keep their flows when issue 4.1 turns the gate on.
 - The existing `FakeStep::PermissionRequest` proves the deny rule: the fake records `FakeCall::AnswerPermission(id, Deny)`.
 
 ### 19.3 The M5 scenario (`tests/m5_scenario.rs`, FakeProvider)
@@ -1684,7 +1705,7 @@ Why this order: the contracts are two PRs, as in M4, so that each one gets a goo
 
 ### 23.1 File ownership
 
-The table has one row for each file or folder that an M5 issue edits, and one column for each wave. A cell names the issue that owns the file in that wave. **No cell has two issues**, with three named exceptions. In wave 0, `a → b` means that 0.1a merges before 0.1b starts. The two last rows have cells with the word "shared": `docs/design-m5.md` (each issue changes only the contract that it builds), and `tests/m1_scenario.rs` in waves 1 to 3. The rule that makes the second one safe: issue 0.1b makes the list `M5_STUB_FILES` with one line for each later issue (`STUBS_M5_<issue>`), one entry on each line, in the order of the issues (the "Lists" rule of `AGENTS.md`). Each issue of waves 1 to 3 edits only its own line, and no other part of the file, so git merges two such edits with no conflict. A path with no prefix is under `src-tauri/src/`. `tests/` is `src-tauri/tests/`. The drafts give the part of a file where an issue owns only a part.
+The table has one row for each file or folder that an M5 issue edits, and one column for each wave. A cell names the issue that owns the file in that wave. **No cell has two issues**, with three named exceptions. In wave 0, `a → b` means that 0.1a merges before 0.1b starts. The two last rows have cells with the word "shared": `docs/design-m5.md` (each issue changes only the contract that it builds), and `tests/m1_scenario.rs` in waves 1 to 3. The rule that makes the second one safe: issue 0.1a made the list `M5_STUB_FILES` with one line (`STUBS_M5_<issue>`) for each issue that fills a stub of 0.1a (0.1b, 1.1, 2.1, 3.1), and issue 0.1b adds one line for each later issue that fills a stub of 0.1b. One entry on each line, in the order of the issues (the "Lists" rule of `AGENTS.md`). Each issue of waves 1 to 3 edits only its own line, and no other part of the file, so git merges two such edits with no conflict. A path with no prefix is under `src-tauri/src/`. `tests/` is `src-tauri/tests/`. The drafts give the part of a file where an issue owns only a part.
 
 | File | W0 | W1 | W2 | W3 | W4 | W5 | W6 |
 | --- | --- | --- | --- | --- | --- | --- | --- |

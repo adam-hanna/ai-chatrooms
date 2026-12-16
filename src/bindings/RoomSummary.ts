@@ -35,4 +35,19 @@ hasModerator: boolean,
 /**
  * M3: the count of active agents in `needs_approval`.
  */
-needsApproval: number, };
+needsApproval: number, 
+/**
+ * The count of messages in `needs_routing`: they wait for the moderator.
+ * `needs_routing` above keeps its name and counts `needs_human`.
+ */
+waiting: number, 
+/**
+ * The counted delivery turns of the moderator since M5
+ * (`rooms.moderator_turns`).
+ */
+moderatorTurns: number, 
+/**
+ * The counted delivery turns of the room (`rooms.turns_used`, the M2
+ * counter of the turn budget).
+ */
+turnsUsed: number, };

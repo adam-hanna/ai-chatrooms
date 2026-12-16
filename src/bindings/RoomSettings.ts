@@ -24,4 +24,14 @@ duplicateWindowSecs: number,
  * The time after which a message that the moderator did not decide goes
  * to the human.
  */
-routingTimeoutSecs: number, };
+routingTimeoutSecs: number, 
+/**
+ * M5: the turn limit of the moderator in one hour (decision P8 of
+ * `docs/design-m5.md`). An M4 row reads the default.
+ */
+moderatorTurnsPerHour: number, 
+/**
+ * M5: the most undecided messages of one agent (decision P8). An M4 row
+ * reads the default.
+ */
+waitingPerAgent: number, };

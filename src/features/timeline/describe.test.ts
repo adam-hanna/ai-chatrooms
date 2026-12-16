@@ -121,7 +121,14 @@ describe("messageMatches and eventMatches", () => {
     from: A.id,
     to: [],
     kind: "task",
-    decision: { decidedBy: B.id, action: "route", to: [C.id], note: null, decidedAt: 1 },
+    decision: {
+      decidedBy: B.id,
+      action: "route",
+      to: [C.id],
+      note: null,
+      decidedAt: 1,
+      noticeSeq: null,
+    },
   });
 
   test("a member matches as sender, recipient, decider or route target", () => {
@@ -154,7 +161,14 @@ describe("decisionParts", () => {
 
   test("names the human as you, and lists the recipients", () => {
     const parts = decisionParts(
-      { decidedBy: HUMAN.id, action: "route", to: [A.id, B.id, C.id], note: null, decidedAt: 1 },
+      {
+        decidedBy: HUMAN.id,
+        action: "route",
+        to: [A.id, B.id, C.id],
+        note: null,
+        decidedAt: 1,
+        noticeSeq: null,
+      },
       members,
       null,
     );
@@ -163,7 +177,7 @@ describe("decisionParts", () => {
 
   test("an unknown member shows as unknown member", () => {
     const parts = decisionParts(
-      { decidedBy: "m-x", action: "dismiss", to: [], note: "x", decidedAt: 1 },
+      { decidedBy: "m-x", action: "dismiss", to: [], note: "x", decidedAt: 1, noticeSeq: null },
       members,
       null,
     );

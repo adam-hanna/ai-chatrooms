@@ -111,6 +111,7 @@ impl Harness {
                     ..agent(name)
                 })
                 .collect(),
+            moderator: None,
         }
     }
 
@@ -492,6 +493,7 @@ async fn close_then_reopen_keeps_the_sessions_and_the_pending_deliveries() {
                 &SessionId(format!("vendor-{id}")),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();

@@ -14,7 +14,9 @@
       "concurrentTurns": 3,
       "turnBudget": null,
       "duplicateWindowSecs": 60,
-      "routingTimeoutSecs": 300
+      "routingTimeoutSecs": 300,
+      "moderatorTurnsPerHour": 120,
+      "waitingPerAgent": 5
     },
     "pauseReason": null,
     "quiet": false,
@@ -22,7 +24,10 @@
     "readSeq": 0,
     "closeProposal": null,
     "hasModerator": false,
-    "needsApproval": 0
+    "needsApproval": 0,
+    "waiting": 0,
+    "moderatorTurns": 0,
+    "turnsUsed": 0
   },
   "members": [
     {
@@ -50,7 +55,8 @@
       "queued": null,
       "contextPolicy": "compact",
       "compactThreshold": 75,
-      "adopted": false
+      "adopted": false,
+      "promptBytes": 0
     },
     {
       "id": "m-new-impl",
@@ -77,7 +83,8 @@
       "queued": null,
       "contextPolicy": "compact",
       "compactThreshold": 75,
-      "adopted": false
+      "adopted": false,
+      "promptBytes": 0
     }
   ]
 }

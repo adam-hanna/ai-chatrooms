@@ -85,6 +85,7 @@ const TEMPLATE_SPEC: NewRoom = {
       compactThreshold: null,
     },
   ],
+  moderator: null,
 };
 
 const TEMPLATE: RoomTemplate = { id: "t1", name: "Review pair", spec: TEMPLATE_SPEC };
@@ -235,6 +236,8 @@ describe("a new room from scratch", () => {
       repoPath: "/repo",
       baseBranch: "develop",
       settings: DEFAULT_ROOM_SETTINGS,
+      // M5: issue 0.1b sends the moderator of the defaults.
+      moderator: null,
       agents: [
         {
           name: "impl",

@@ -832,6 +832,8 @@ mod tests {
                     seq: 7,
                     delivered_to: vec!["impl".into()],
                     to_human: false,
+                    notice_seq: None,
+                    waiting: None,
                 }))
                 .unwrap();
         });
@@ -912,6 +914,9 @@ mod tests {
                 close_proposal: None,
                 has_moderator: false,
                 needs_approval: 0,
+                moderator_turns: 0,
+                turns_used: 0,
+                waiting: 0,
             },
             members: Vec::new(),
         };
@@ -955,6 +960,7 @@ mod tests {
             agents: Vec::new(),
             base_branch: None,
             settings: Default::default(),
+            moderator: None,
         };
         assert_eq!(hub.create_room(spec).await.unwrap(), expected);
         assert_eq!(
@@ -1177,8 +1183,8 @@ mod tests {
         };
         assert!(hub.add_member(room.clone(), member).await.is_err());
         hub.remove_member(MemberId::from("m")).await.unwrap();
-        let decision = DecisionDraft::Dismiss {
-            reason: "no".into(),
+        let decision = DecisionDraft::Refuse {
+            reason: Some("no".into()),
         };
         assert!(matches!(
             hub.decide(

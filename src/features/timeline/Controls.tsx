@@ -131,16 +131,18 @@ export function RoutingControls(props: {
       if (!canRoute) {
         return;
       }
+      // M5 (docs/design-m5.md, section 6.3): the M2 form sends the draft
+      // `redirect`. Issue 3.3 makes the M5 forms.
       decision = {
-        action: "route",
+        action: "redirect",
         to: [...chosen],
-        note: note.trim().length === 0 ? null : note,
+        reason: note.trim().length === 0 ? null : note,
       };
     } else if (open === "dismiss") {
       if (!canDismiss) {
         return;
       }
-      decision = { action: "dismiss", reason };
+      decision = { action: "refuse", reason };
     } else {
       return;
     }

@@ -739,6 +739,7 @@ impl ProviderService {
             api_key_fallback: opt_in,
             texts: Default::default(),
             catalog_note: None,
+            moderator_default: None,
         };
         let Some(entry) = entry else {
             // Each factory of the build has an entry (`tests/catalog_builtin.rs`).
@@ -1279,9 +1280,12 @@ fn fill_from_catalog(
     let Some(entry) = entry else {
         status.version_tested = None;
         status.texts = Default::default();
+        status.moderator_default = None;
         return;
     };
     status.texts = entry.texts.clone();
+    // M5 (proposed, P12; `docs/design-m5.md`, section 14).
+    status.moderator_default = entry.moderator_default.clone();
     status.version_tested = match &status.install {
         ProviderInstall::Installed { version, .. } => entry.version_tested(version),
         _ => None,
@@ -1389,6 +1393,7 @@ mod tests {
                 tested_versions: Vec::new(),
                 fallback_models: Vec::new(),
                 texts: Default::default(),
+                moderator_default: None,
             };
             self.entries
                 .lock()
@@ -1591,6 +1596,42 @@ mod tests {
         }
     }
 
+    /// M5 (proposed, P12): the fill function copies `moderatorDefault` of
+    /// the catalog (`docs/design-m5.md`, section 14).
+    #[tokio::test]
+    async fn the_catalog_fills_the_moderator_default() {
+        let fixture = Fixture::new().await;
+        fixture.fake_cli("bin/aichatrooms-fake-cli-t", FAKE_HELP);
+        let (with, _) = fake(fixture.descriptor("with", "aichatrooms-fake-cli-t", &[], &[]));
+        let (without, _) = fake(fixture.descriptor("without", "aichatrooms-fake-cli-t", &[], &[]));
+        let (no_entry, _) = fake(descriptor("no-entry", &[], &[]));
+        let default = crate::model::ModeratorDefault {
+            model: "fast-1".to_owned(),
+            effort: Some(crate::model::Effort::Low),
+        };
+        fixture
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&ProviderId::from("with"))
+            .unwrap()
+            .moderator_default = Some(default.clone());
+        let options = ProviderOptions {
+            probe: Probe::Given(fixture.env(&["bin"], &[])),
+            cli_paths: BTreeMap::new(),
+            check_cli: true,
+            catalog: Catalog::default(),
+        };
+        let service = fixture.start(vec![with, without, no_entry], options).await;
+        let statuses = service.statuses();
+        assert_eq!(
+            status_of(&statuses, "with").moderator_default,
+            Some(default)
+        );
+        assert_eq!(status_of(&statuses, "without").moderator_default, None);
+        assert_eq!(status_of(&statuses, "no-entry").moderator_default, None);
+    }
+
     #[tokio::test]
     async fn statuses_for_installed_not_found_configured_path_missing_and_a_missing_flag() {
         let fixture = Fixture::new().await;
@@ -1646,6 +1687,7 @@ mod tests {
             api_key_fallback: false,
             texts: Default::default(),
             catalog_note: None,
+            moderator_default: None,
         };
         assert_eq!(status_of(&statuses, "installed"), &installed_status);
 

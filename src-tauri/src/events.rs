@@ -638,6 +638,9 @@ mod tests {
             close_proposal: None,
             has_moderator: false,
             needs_approval: 0,
+            moderator_turns: 0,
+            turns_used: 0,
+            waiting: 0,
         }
     }
 
@@ -662,6 +665,7 @@ mod tests {
             api_key_fallback: false,
             texts: Default::default(),
             catalog_note: None,
+            moderator_default: None,
         }]));
         let names: Vec<&str> = sink.events().iter().map(UiEvent::name).collect();
         assert_eq!(names, [ROOM_CHANGED, PROVIDERS_CHANGED]);

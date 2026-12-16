@@ -2,5 +2,7 @@
 
 /**
  * The action of a routing decision: the column `routing_decisions.action`.
+ * `Route`, `Reply` and `Dismiss` occur only in rows of M2 to M4. M5 writes
+ * `Allow`, `Redirect` and `Refuse` (`docs/design-m5.md`, section 6.1).
  */
-export type DecisionAction = "route" | "reply" | "dismiss";
+export type DecisionAction = "route" | "reply" | "dismiss" | "allow" | "redirect" | "refuse";

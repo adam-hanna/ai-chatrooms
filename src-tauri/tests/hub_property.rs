@@ -683,6 +683,7 @@ impl Harness {
                 .collect(),
             base_branch: None,
             settings,
+            moderator: None,
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let room = snapshot.room.id;
@@ -3234,6 +3235,8 @@ fn settings_of(pick: SettingsPick) -> RoomSettings {
         turn_budget: budgets[usize::from(pick.budget) % budgets.len()],
         duplicate_window_secs: if pick.duplicate { 60 } else { 0 },
         routing_timeout_secs: if pick.short_timeout { 30 } else { 300 },
+        moderator_turns_per_hour: 120,
+        waiting_per_agent: 5,
     }
 }
 
@@ -4288,6 +4291,7 @@ impl Runner2 {
                     &SessionId::from(format!("session-{index}")),
                     SessionOrigin::Started,
                     Route::Subscription,
+                    0,
                 )
                 .await
                 .unwrap();
@@ -5914,12 +5918,12 @@ impl Runner2 {
     async fn decide_seq(&mut self, by: Caller, seq: Seq, route: Option<&[To]>, note: bool) {
         let note = note.then(|| self.body("note-"));
         let decision = match route {
-            Some(names) => DecisionDraft::Route {
+            Some(names) => DecisionDraft::Redirect {
                 to: names.iter().map(|to| self.to_name(*to)).collect(),
-                note: note.clone(),
+                reason: note.clone(),
             },
-            None => DecisionDraft::Dismiss {
-                reason: "no one needs it".to_owned(),
+            None => DecisionDraft::Refuse {
+                reason: Some("no one needs it".to_owned()),
             },
         };
         // `Self::caller` resolved `Moderator`.
@@ -7109,6 +7113,7 @@ impl Runner2 {
                 &SessionId::from(vendor.as_str()),
                 origin,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();

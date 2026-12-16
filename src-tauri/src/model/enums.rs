@@ -121,6 +121,10 @@ pub enum MessageKind {
     Fyi,
     /// Only the app makes it. An agent and the human cannot send it (PRD 9).
     System,
+    /// M5: the decision notice. Only the hub makes it, at a redirect or a
+    /// refusal (`docs/design-m5.md`, section 5.4). `send` and `post_message`
+    /// refuse it.
+    Decision,
 }
 text_enum!(MessageKind {
     Message => "message",
@@ -129,6 +133,7 @@ text_enum!(MessageKind {
     Question => "question",
     Fyi => "fyi",
     System => "system",
+    Decision => "decision",
 });
 
 /// The routing state of a message (PRD 7.2, PRD 10).
@@ -449,6 +454,8 @@ text_enum!(HoldReason {
 });
 
 /// The action of a routing decision: the column `routing_decisions.action`.
+/// `Route`, `Reply` and `Dismiss` occur only in rows of M2 to M4. M5 writes
+/// `Allow`, `Redirect` and `Refuse` (`docs/design-m5.md`, section 6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
@@ -456,8 +463,41 @@ pub enum DecisionAction {
     Route,
     Reply,
     Dismiss,
+    /// M5: a gate decision that delivers the message to its named agents.
+    Allow,
+    /// M5: a gate decision that delivers the message to other members.
+    Redirect,
+    /// M5: a gate decision that delivers the message to no member.
+    Refuse,
 }
-text_enum!(DecisionAction { Route => "route", Reply => "reply", Dismiss => "dismiss" });
+text_enum!(DecisionAction {
+    Route => "route",
+    Reply => "reply",
+    Dismiss => "dismiss",
+    Allow => "allow",
+    Redirect => "redirect",
+    Refuse => "refuse",
+});
+
+/// M5: why a message waits at the gate, for the receipt of a post
+/// (`docs/design-m5.md`, sections 5.1 and 7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    /// The moderator decides it (rule 6).
+    Moderator,
+    /// It waits, and the stored state of the moderator is `error`, `held` or
+    /// `stopped` (rule 6).
+    ModeratorUnavailable,
+    /// The room has no moderator, and the human decides it (rule 7).
+    NoModerator,
+}
+text_enum!(WaitReason {
+    Moderator => "moderator",
+    ModeratorUnavailable => "moderator_unavailable",
+    NoModerator => "no_moderator",
+});
 
 /// A change of the state of a room that the human asks for (PRD F7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -544,6 +584,7 @@ mod tests {
         check(PauseReason::ALL);
         check(HoldReason::ALL);
         check(DecisionAction::ALL);
+        check(WaitReason::ALL);
         check(RoomAction::ALL);
         check(CatchUpKind::ALL);
         check(super::super::ContextPolicy::ALL);
@@ -565,5 +606,16 @@ mod tests {
         assert_eq!(PermissionPreset::FullAuto.as_str(), "full_auto");
         assert_eq!(MemberState::NeedsApproval.as_str(), "needs_approval");
         assert_eq!(CredentialState::LoginNeeded.as_str(), "login_needed");
+        // M5 (`docs/design-m5.md`, sections 6.1 and 7.1): the stored and the
+        // bus texts.
+        assert_eq!(MessageKind::Decision.as_str(), "decision");
+        assert_eq!(DecisionAction::Allow.as_str(), "allow");
+        assert_eq!(DecisionAction::Redirect.as_str(), "redirect");
+        assert_eq!(DecisionAction::Refuse.as_str(), "refuse");
+        assert_eq!(
+            WaitReason::ModeratorUnavailable.as_str(),
+            "moderator_unavailable"
+        );
+        assert_eq!(WaitReason::NoModerator.as_str(), "no_moderator");
     }
 }

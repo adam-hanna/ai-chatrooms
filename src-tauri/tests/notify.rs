@@ -199,6 +199,7 @@ impl Harness {
             base_branch: None,
             settings: RoomSettings::default(),
             agents: vec![agent("impl"), agent("review")],
+            moderator: None,
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         self.store.room(&snapshot.room.id).await.unwrap().unwrap()
@@ -798,6 +799,7 @@ async fn a_real_core_sends_one_approval_notice_and_its_shutdown_ends_in_time() {
         agents: vec![spec_agent],
         base_branch: None,
         settings: RoomSettings::default(),
+        moderator: None,
     };
     let room = create_room_with(&core, spec).await.unwrap().room.id;
     let state = async || get_room_with(&core, room.clone()).await.unwrap().members[0].state;

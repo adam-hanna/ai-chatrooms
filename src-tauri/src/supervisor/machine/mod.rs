@@ -8297,6 +8297,7 @@ mod tests {
                     }],
                     base_branch: None,
                     settings: Default::default(),
+                    moderator: None,
                 })
                 .await
                 .unwrap();

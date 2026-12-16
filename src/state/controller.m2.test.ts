@@ -319,6 +319,7 @@ describe("the wizard", () => {
     baseBranch: null,
     settings: DEFAULT_ROOM_SETTINGS,
     agents: [],
+    moderator: null,
   };
   const template = { id: "t-1", name: "Loop", agentCount: 2, brief: "" };
 
@@ -371,14 +372,12 @@ describe("the room calls", () => {
     await expect(paused).resolves.toBeUndefined();
     void controller.updateRoom(ROOM_ID, { brief: "New brief", settings: null });
     void controller.answerClose(ROOM_ID, true);
-    void controller.decideMessage(ROOM_ID, 4, { action: "dismiss", reason: "no" });
+    void controller.decideMessage(ROOM_ID, 4, { action: "refuse", reason: "no" });
     void controller.addMember(ROOM_ID, NEW_MEMBER);
     await flush();
     expect(core.calls("updateRoom")).toEqual([[ROOM_ID, { brief: "New brief", settings: null }]]);
     expect(core.calls("answerClose")).toEqual([[ROOM_ID, true]]);
-    expect(core.calls("decideMessage")).toEqual([
-      [ROOM_ID, 4, { action: "dismiss", reason: "no" }],
-    ]);
+    expect(core.calls("decideMessage")).toEqual([[ROOM_ID, 4, { action: "refuse", reason: "no" }]]);
     expect(core.calls("addMember")).toEqual([[ROOM_ID, NEW_MEMBER]]);
   });
 

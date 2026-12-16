@@ -64,6 +64,9 @@ describe("Defaults for new rooms", () => {
       turnBudget: null,
       duplicateWindowSecs: 0,
       routingTimeoutSecs: 600,
+      // M5: the two limits with no field yet keep their values (issue 4.2).
+      moderatorTurnsPerHour: 120,
+      waitingPerAgent: 5,
     });
     expect(screen.getByText("The defaults are saved. They apply to each new room.")).toBeTruthy();
   });

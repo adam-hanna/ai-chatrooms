@@ -124,6 +124,7 @@ impl Harness {
             agents,
             base_branch: None,
             settings: RoomSettings::default(),
+            moderator: None,
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot

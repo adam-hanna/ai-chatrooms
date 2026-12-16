@@ -30,8 +30,11 @@ import {
 } from "./mentions";
 import "./composer.css";
 
-/** The kinds that the human can send. Only the app sends `system` (PRD 9). */
-export type HumanKind = Exclude<MessageKind, "system">;
+/**
+ * The kinds that the human can send. Only the app sends `system` (PRD 9),
+ * and only the hub makes `decision` (docs/design-m5.md, section 15.5).
+ */
+export type HumanKind = Exclude<MessageKind, "system" | "decision">;
 
 /** The label of each kind that the human can send, in the order of the list. */
 export const HUMAN_KIND_LABELS: Record<HumanKind, string> = {

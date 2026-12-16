@@ -159,6 +159,7 @@ impl Harness {
                     ..agent("lead")
                 },
             ],
+            moderator: None,
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         self.sink.take();

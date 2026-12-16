@@ -578,6 +578,7 @@ fn room_row(id: &str, name: &str, brief: &str, repo: Option<&str>, created_at: i
         roster_rev: 0,
         brief_rev: 0,
         close_proposal: None,
+        moderator_turns: 0,
     }
 }
 
@@ -607,6 +608,8 @@ fn human_row(id: &str, room: &str) -> Member {
         compact_threshold: ai_chatrooms::model::DEFAULT_COMPACT_THRESHOLD,
         prompt_rev: 0,
         adopt_session: None,
+        replace_count: 0,
+        roster_at: 0,
     }
 }
 
@@ -636,6 +639,8 @@ fn agent_row(id: &str, name: &str, role: &str, status: MemberStatus) -> Member {
         compact_threshold: ai_chatrooms::model::DEFAULT_COMPACT_THRESHOLD,
         prompt_rev: 0,
         adopt_session: None,
+        replace_count: 0,
+        roster_at: 0,
     }
 }
 
@@ -959,7 +964,7 @@ fn valid_args(command: &str) -> Value {
         "answer_close" => json!({ "roomId": ROOM, "accept": false }),
         "continue_message" => json!({ "roomId": ROOM, "seq": 1 }),
         "decide_message" => json!({ "roomId": ROOM, "seq": 1,
-            "decision": { "action": "dismiss", "reason": "done" } }),
+            "decision": { "action": "refuse", "reason": "done" } }),
         "delete_template" | "get_template" => json!({ "id": "t1" }),
         "delete_worktree" => json!({ "memberId": REVIEWER, "force": false }),
         "inspect_repo" => json!({ "path": "/repo" }),
@@ -1011,7 +1016,8 @@ fn valid_args(command: &str) -> Value {
         "set_api_key_fallback" => json!({ "provider": FAKE, "on": false }),
         "set_room_defaults" => json!({ "settings": {
             "depthCap": 8, "turnsPerAgentPerHour": 30, "concurrentTurns": 2, "turnBudget": null,
-            "duplicateWindowSecs": 60, "routingTimeoutSecs": 120 } }),
+            "duplicateWindowSecs": 60, "routingTimeoutSecs": 120,
+            "moderatorTurnsPerHour": 120, "waitingPerAgent": 5 } }),
         // Issue #370.
         "get_repo_trust" => json!({ "path": "/repo" }),
         "set_repo_trust" => json!({ "path": "/repo", "trusted": false }),
@@ -1345,8 +1351,8 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
             .unwrap();
         // #219 builds the moderator flow. Message 1 of the room is
         // addressed, and the room has no close proposal.
-        let decision = DecisionDraft::Dismiss {
-            reason: "done".into(),
+        let decision = DecisionDraft::Refuse {
+            reason: Some("done".into()),
         };
         let refused = [
             (
@@ -2713,6 +2719,9 @@ impl Gate {
             close_proposal: None,
             has_moderator: false,
             needs_approval: 0,
+            moderator_turns: 0,
+            turns_used: 0,
+            waiting: 0,
         };
         sink.emit(UiEvent::RoomChanged(room));
         self.inside.recv_timeout(LIMIT).unwrap();
