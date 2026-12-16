@@ -1309,43 +1309,73 @@ async fn a_turn_with_a_bus_tool_call_a_failed_turn_and_a_login_error() {
 
 /// `docs/design-m4.md`, section 6.3, "The login comes back": whether a
 /// running `codex app-server` reads a new login by itself is not tested
-/// (L5.4), so the app does not depend on it. After a login error in a turn,
-/// the factory gives the process to no new driver: the next start (a Retry)
-/// gets a new process, which reads the current login. The old process still
+/// (L5.4), so the app does not depend on it. After a login error in a turn
+/// (on the subscription), or a refused API key (on the key route, #371), the
+/// factory gives the process to no new driver: the next start (a Retry) gets
+/// a new process, which reads the current login. The old process still
 /// serves the driver that holds it.
 #[tokio::test]
 async fn after_a_login_error_the_next_start_gets_a_new_process() {
-    let harness = Harness::new(&[]).await;
-    let (mut failed, mut failed_events, _) = started(&harness).await;
-    let (mut other, mut other_events, _) = started(&harness).await;
-    let first = harness.factory.server_pid().await.unwrap();
-    assert_eq!(harness.pids(), [first]);
+    for (account, route, word, kind) in [
+        (
+            "chatgpt",
+            Route::Subscription,
+            "login",
+            ErrorKind::LoginNeeded,
+        ),
+        (
+            "apikey",
+            Route::ApiKey,
+            "usagelimit",
+            ErrorKind::ApiKeyRefused,
+        ),
+    ] {
+        let harness = Harness::new(&[("FAKE_CODEX_ACCOUNT", account)]).await;
+        let start = || async {
+            let (mut ctx, mut events) = harness.context();
+            ctx.route = route;
+            let mut driver = harness.factory.create(ctx).await.unwrap();
+            let session = driver.start(&harness.config()).await.unwrap();
+            assert_eq!(
+                next(&mut events).await,
+                DriverEvent::SessionReady {
+                    session_id: session,
+                    route,
+                }
+            );
+            (driver, events)
+        };
+        let (mut failed, mut failed_events) = start().await;
+        let (mut other, mut other_events) = start().await;
+        let first = harness.factory.server_pid().await.unwrap();
+        assert_eq!(harness.pids(), [first]);
 
-    let (_, _, got) = turn(&mut failed, &mut failed_events, "login").await;
-    assert!(got.iter().any(|event| matches!(
-        event,
-        DriverEvent::Error {
-            kind: ErrorKind::LoginNeeded,
-            ..
-        }
-    )));
-    assert_eq!(harness.factory.server_pid().await, None);
-    failed.shutdown().await.unwrap();
+        let (_, _, got) = turn(&mut failed, &mut failed_events, word).await;
+        assert!(
+            got.iter().any(|event| matches!(
+                event,
+                DriverEvent::Error { kind: got, .. } if *got == kind
+            )),
+            "{kind:?}: {got:?}"
+        );
+        assert_eq!(harness.factory.server_pid().await, None, "{kind:?}");
+        failed.shutdown().await.unwrap();
 
-    // The Retry: a new driver on the same route starts a new process.
-    let (mut retried, mut retried_events, _) = started(&harness).await;
-    let second = harness.factory.server_pid().await.unwrap();
-    assert_ne!(second, first);
-    assert_eq!(harness.pids(), [first, second]);
-    let (_, _, got) = turn(&mut retried, &mut retried_events, "hello").await;
-    assert_eq!(completed_of(&got).1, StopReason::Completed);
+        // The Retry: a new driver on the same route starts a new process.
+        let (mut retried, mut retried_events) = start().await;
+        let second = harness.factory.server_pid().await.unwrap();
+        assert_ne!(second, first);
+        assert_eq!(harness.pids(), [first, second]);
+        let (_, _, got) = turn(&mut retried, &mut retried_events, "hello").await;
+        assert_eq!(completed_of(&got).1, StopReason::Completed);
 
-    // The other member keeps its process until it stops.
-    let (_, _, got) = turn(&mut other, &mut other_events, "hello").await;
-    assert_eq!(completed_of(&got).1, StopReason::Completed);
-    other.shutdown().await.unwrap();
-    retried.shutdown().await.unwrap();
-    harness.assert_clean().await;
+        // The other member keeps its process until it stops.
+        let (_, _, got) = turn(&mut other, &mut other_events, "hello").await;
+        assert_eq!(completed_of(&got).1, StopReason::Completed);
+        other.shutdown().await.unwrap();
+        retried.shutdown().await.unwrap();
+        harness.assert_clean().await;
+    }
 }
 
 /// #217: a usage limit with no rate-limit notification gives `RateLimited`

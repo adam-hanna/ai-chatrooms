@@ -1066,6 +1066,9 @@ struct Member {
     /// `Shared::login_stale` of the process. `None` only in the unit tests
     /// that make a member with no process.
     login_stale: Option<Arc<AtomicBool>>,
+    /// The driver runs on the API-key route (#371). Each new parser of the
+    /// member gets it (`reset_thread`).
+    key_route: bool,
 }
 
 /// An approval request of the server that waits for its answer (M3).
@@ -1117,7 +1120,14 @@ impl Member {
             interrupted_turn: None,
             compaction_done: None,
             login_stale: None,
+            key_route: false,
         }
+    }
+
+    /// Sets the route of the driver, for this parser and each later one.
+    fn set_key_route(&mut self, key_route: bool) {
+        self.key_route = key_route;
+        self.parser.set_key_route(key_route);
     }
 
     /// Forgets the thread, its events that wait, its turn and its parser.
@@ -1126,6 +1136,8 @@ impl Member {
         self.thread = None;
         self.opening = false;
         self.parser = ThreadParser::new();
+        // #371: the route of the driver stays with the member.
+        self.parser.set_key_route(self.key_route);
         self.turn_requested = false;
         self.early = EarlyTurns::default();
         self.last_vendor_turn = None;
@@ -3384,9 +3396,7 @@ impl AppServer {
             let key = state.next_member;
             state.next_member += 1;
             let mut member = Member::new(Arc::clone(&queue));
-            member
-                .parser
-                .set_key_route(route == crate::model::Route::ApiKey);
+            member.set_key_route(route == crate::model::Route::ApiKey);
             member.login_stale = Some(Arc::clone(&self.shared.login_stale));
             state.members.insert(key, member);
             key
