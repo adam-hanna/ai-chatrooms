@@ -1007,6 +1007,8 @@ fn valid_args(command: &str) -> Value {
             "approval": true, "agentError": true, "guardrail": true, "quiet": false,
             "apiKeyRoute": true } }),
         "set_provider_settings" => json!({ "settings": { "apiKeyFallback": {} } }),
+        // Issue #357. Off: a known provider, and nothing turns the key on.
+        "set_api_key_fallback" => json!({ "provider": FAKE, "on": false }),
         "set_room_defaults" => json!({ "settings": {
             "depthCap": 8, "turnsPerAgentPerHour": 30, "concurrentTurns": 2, "turnBudget": null,
             "duplicateWindowSecs": 60, "routingTimeoutSecs": 120 } }),

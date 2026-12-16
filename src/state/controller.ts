@@ -182,7 +182,8 @@ export type CoreApi = {
   chooseCliPath(provider: string): Promise<string | null>;
   clearCliPath(provider: string): Promise<void>;
   getProviderSettings(): Promise<ProviderSettings>;
-  setProviderSettings(settings: ProviderSettings): Promise<ProviderStatus[]>;
+  /** `set_api_key_fallback` (issue #357): the core changes one entry only. */
+  setApiKeyFallback(provider: string, on: boolean): Promise<ProviderStatus[]>;
   getRoomDefaults(): Promise<RoomSettings>;
   setRoomDefaults(settings: RoomSettings): Promise<void>;
   getNotificationSettings(): Promise<NotificationSettings>;
@@ -1488,14 +1489,11 @@ export function createCoreController(
     dismissProviderResult: (provider) => dispatch({ type: "providerChangeDismiss", provider }),
     setApiKeyFallback: (provider, on) =>
       providerChangeOnly(provider, on ? "key-on" : "key-off", async () => {
-        // The map comes from the core at the time of the send, not from the
-        // state of the last render: another change (or a failed read) can
-        // have made that old. A failed read sends nothing (issue 5.1).
-        const stored = await readSettingsValue("providerSettings");
-        const settings: ProviderSettings = {
-          ...stored,
-          apiKeyFallback: { ...stored.apiKeyFallback, [provider]: on },
-        };
+        // The command carries only this provider and its new value: the
+        // core reads the stored map and changes one entry under its lock of
+        // the provider settings (issue #357). No value of another provider
+        // goes from the UI to the core.
+        //
         // The answer is the statuses after the release of the API-key route
         // and a refresh (docs/design-m4.md, section 6.3). It replaces the
         // statuses as a read of the providers does: a newer read or save
@@ -1506,7 +1504,7 @@ export function createCoreController(
           await call(() =>
             gated(["providers"], async () => {
               const mark = gates.providers.mark();
-              const statuses = await api.setProviderSettings(settings);
+              const statuses = await api.setApiKeyFallback(provider, on);
               if (ticket > providersApplied) {
                 providersApplied = ticket;
                 dispatch({ type: "providers", providers: statuses });

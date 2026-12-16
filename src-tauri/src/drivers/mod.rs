@@ -119,9 +119,13 @@ pub trait AgentDriver: Send {
 #[async_trait]
 pub trait DriverFactory: Send + Sync {
     fn descriptor(&self) -> &ProviderDescriptor;
-    /// The no-turn check of PRD 5 (d). `env` has no route variable. Issue
-    /// #361: the check starts its CLI through `spawner`, as a recorded child
-    /// of `process/` (`cli_env::service::run_check`).
+    /// The no-turn check of PRD 5 (d). `env` is the stripped environment,
+    /// with no route variable, in step 1 of the route procedure. In step 5
+    /// (`docs/design-m4.md`, section 6.3) it is the keyed environment of this
+    /// provider: the stripped environment plus the variables of its
+    /// `key_variables` from the probe result. Issue #361: the check starts
+    /// its CLI through `spawner`, as a recorded child of `process/`
+    /// (`cli_env::service::run_check`).
     async fn credential_state(
         &self,
         executable: &Path,
