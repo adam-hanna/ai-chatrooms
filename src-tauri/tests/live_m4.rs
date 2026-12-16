@@ -847,6 +847,7 @@ const TRUST_SERVER_STARTED: &str = "the MCP server of the repository started (PR
 const TRUST_SETTINGS_CHANGED: &str = "a settings file of the CLIs of the user changed";
 const TRUSTED_HOOK_MISSING: &str = "the hook of the trusted repository did not run";
 const TRUSTED_WORD_MISSING: &str = "the agent did not know code word A of the trusted repository";
+const TRUST_SOURCES: &str = "an instruction file of the untrusted repository loaded";
 
 /// The project settings of the Claude Code trust repositories: a hook at
 /// the start of the session, at each prompt and after each tool call, each
@@ -1181,6 +1182,59 @@ fn untrusted_entries_ok(projects: &Value, skills: &Value, cwd: &Path) -> bool {
                 .values()
                 .all(|entry| entry == &json!({ "trust_level": "untrusted" }))
     }) && *skills == Value::Bool(false)
+}
+
+/// The `instructionSources` of each reply to a `thread/start` or a
+/// `thread/resume` of the recordings: the method, the count of sources in
+/// `repo` (its real path), and the count of other sources. `None` for a
+/// reply with no such list. Codex lists there each instruction file that
+/// the thread loaded (the run of 15 December 2026: the trusted thread had
+/// the `AGENTS.md` of the repository, the untrusted thread none).
+fn codex_instruction_sources(
+    recordings: &[Recording],
+    repo: &Path,
+) -> Vec<(String, Option<(usize, usize)>)> {
+    let mut out = Vec::new();
+    for recording in recordings {
+        let methods: BTreeMap<u64, String> = recording
+            .stdin
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|request| {
+                let method = request["method"].as_str()?;
+                matches!(method, "thread/start" | "thread/resume")
+                    .then(|| Some((request["id"].as_u64()?, method.to_owned())))?
+            })
+            .collect();
+        for line in &recording.lines {
+            let Ok(reply) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(method) = reply["id"].as_u64().and_then(|id| methods.get(&id)) else {
+                continue;
+            };
+            if reply.get("method").is_some() {
+                continue;
+            }
+            let list = reply["result"]["instructionSources"]
+                .as_array()
+                .or_else(|| reply["result"]["thread"]["instructionSources"].as_array());
+            let counts = list.map(|sources| {
+                let inside = sources
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|source| {
+                        Path::new(source).starts_with(repo)
+                            || std::fs::canonicalize(source)
+                                .is_ok_and(|real| real.starts_with(repo))
+                    })
+                    .count();
+                (inside, sources.len() - inside)
+            });
+            out.push((method.clone(), counts));
+        }
+    }
+    out
 }
 
 /// The entries of a trusted launch: `trusted` for `cwd`, and no skill key.
@@ -4444,6 +4498,7 @@ impl TrustRun<'_> {
                 &format!("not both turns: {launch:?}"),
             );
         }
+        self.instruction_sources(&pids, &repo_path, false);
         self.apply("MCP server", server_reading(marker.exists()));
         self.apply("settings files", settings_reading(&settings.changed()));
         rig.finish(group).await;
@@ -4556,11 +4611,44 @@ impl TrustRun<'_> {
                 ),
             );
         }
+        self.instruction_sources(&pids, &repo_path, true);
         self.apply("MCP server", server_reading(marker.exists()));
         self.apply("settings files", settings_reading(&settings.changed()));
         rig.finish(group).await;
         drop(repo);
         self.end_group();
+    }
+
+    /// The instruction files that each Codex thread of the group loaded
+    /// (`instructionSources` of the replies). An instruction file of an
+    /// untrusted repository is a failed check; a trusted repository records
+    /// its files. A live run only.
+    fn instruction_sources(&mut self, pids: &BTreeSet<u32>, repo: &Path, trusted: bool) {
+        if self.dry.is_some() {
+            return;
+        }
+        let sources =
+            codex_instruction_sources(&new_recordings(&self.record_dir, pids, CODEX), repo);
+        result(
+            &format!("{} instruction sources", self.group),
+            &format!(
+                "each thread/start and thread/resume reply: (files in the repository, other \
+                 files): {sources:?}"
+            ),
+        );
+        if !trusted {
+            let loaded = sources
+                .iter()
+                .any(|(_, counts)| counts.is_some_and(|(inside, _)| inside > 0));
+            let reading = if loaded {
+                TrustReading::Fails(TRUST_SOURCES, format!("{sources:?}"))
+            } else {
+                TrustReading::Holds(
+                    "no thread listed an instruction file of the repository".to_owned(),
+                )
+            };
+            self.apply("instruction sources", reading);
+        }
     }
 
     /// The marker and the stand-in MCP server of a Codex trust group, in
@@ -5280,6 +5368,28 @@ fn m4_0_the_helpers_with_no_process() {
         &[],
         &[method("thread/resume")]
     )));
+
+    let reply = json!({ "id": 5, "result": { "instructionSources": ["/work/repo/AGENTS.md", "/home/AGENTS.md"] } });
+    let request = json!({ "id": 5, "method": "thread/start" });
+    let mut with_reply = recording(&[], &[request]);
+    with_reply.lines = vec![reply.to_string()];
+    assert_eq!(
+        codex_instruction_sources(&[with_reply], Path::new("/work/repo")),
+        [("thread/start".to_owned(), Some((1, 1)))]
+    );
+    // The scrub of the temporary folder of the user: also a folder above
+    // the repository with one part after `folders` (the `projects` entries
+    // of an untrusted Codex launch name each folder above the repository).
+    let scrubber = Scrubber::get();
+    assert_eq!(
+        scrubber.scrub(r#"{"/private/var/folders/ab":1,"/var/folders/ab/cd/T/x":2}"#),
+        r#"{"/TMP":1,"/TMP/x":2}"#
+    );
+    assert!(
+        scrubber
+            .leaks(&scrubber.scrub("/private/var/folders/ab"))
+            .is_empty()
+    );
 
     // The words of the answers.
     assert!(has_word("Sure: **BRAVO**.", URGENT_WORD));
