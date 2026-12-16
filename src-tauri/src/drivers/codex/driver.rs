@@ -969,6 +969,7 @@ mod tests {
             instructions: String::new(),
             bus_url: BusUrl::new("http://127.0.0.1:1/mcp/t".into()),
             permission_preset: PermissionPreset::FullAuto,
+            repo_trust: crate::model::RepoTrust::Trusted,
         }
     }
 

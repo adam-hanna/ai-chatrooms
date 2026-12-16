@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::driver::CodexDriver;
+use super::protocol;
 pub use super::server::CodexOptions;
 use super::server::{AppServer, TaskCounter};
 use crate::catalog::ProviderEntry;
@@ -81,6 +82,7 @@ pub fn new_factory_with(entry: ProviderEntry, options: CodexOptions) -> Arc<Code
             // key route exists only for a stored key (`docs/design-m4.md`,
             // section 6.3).
             key_variables: &[],
+            project_files: protocol::PROJECT_FILES,
         },
         options,
         server: Mutex::new((Weak::new(), Route::Subscription)),

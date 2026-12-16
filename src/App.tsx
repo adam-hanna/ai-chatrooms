@@ -349,6 +349,9 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
     // M4 (docs/design-m4.md, sections 8.2 and 8.3).
     exportRoom: (format) => actions.exportRoom(roomId, format),
     deleteRoom: () => actions.deleteRoom(roomId),
+    // Issue #370 (docs/design-m4.md, section 20.6).
+    getRepoTrust: (path) => actions.getRepoTrust(path),
+    setRepoTrust: (path, trusted) => actions.setRepoTrust(path, trusted),
   };
 }
 

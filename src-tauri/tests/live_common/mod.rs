@@ -676,6 +676,19 @@ impl Rig {
         agents: &[&str],
         extra: &[(&str, &str)],
     ) -> Self {
+        Self::with_options(factory, agents, provider_options(extra), true).await
+    }
+
+    /// [`Rig::new`] with the provider options of the caller (for example
+    /// the path of a recording wrapper of the CLI). With `live` false (a
+    /// dry run with a `FakeProvider` factory) it does not check the
+    /// install, the flags and the login of a real CLI.
+    pub async fn with_options(
+        factory: Arc<dyn DriverFactory>,
+        agents: &[&str],
+        options: ProviderOptions,
+        live: bool,
+    ) -> Self {
         let settings = SettingsFiles::snapshot();
         let provider = factory.descriptor().id.clone();
         let data = tempfile::tempdir().unwrap();
@@ -692,7 +705,7 @@ impl Rig {
             store.clone(),
             Arc::clone(&sink) as Arc<dyn EventSink>,
             Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
-            provider_options(extra),
+            options,
         )
         .await;
         let status = service
@@ -700,30 +713,9 @@ impl Rig {
             .into_iter()
             .find(|status| status.id == provider)
             .unwrap();
-        let version = match &status.install {
-            ProviderInstall::Installed { version, .. } => version.clone(),
-            other => panic!(
-                "the CLI of {provider} is not installed or not found ({other:?}); install it and \
-                 log in with the subscription"
-            ),
-        };
-        assert!(
-            status.missing_flags.is_empty(),
-            "the CLI of {provider} ({version}) does not have the flags {:?}",
-            status.missing_flags
-        );
-        assert_eq!(
-            status.credential,
-            CredentialState::Subscription,
-            "the CLI of {provider} is not logged in with the subscription; run `{}`",
-            status.login_command
-        );
-        assert!(status.usable, "{provider} is not usable: {status:?}");
-        println!(
-            "LIVE {provider}: version {version}, no missing flag, credential subscription, \
-             probe_failed {}",
-            status.probe_failed
-        );
+        if live {
+            Self::check_live_status(&provider, &status);
+        }
         let ready = service.ready(&provider).await.unwrap();
         let env = service.env();
         assert_no_route_variable(&env, factory.descriptor().route_variables);
@@ -796,6 +788,38 @@ impl Rig {
         }
     }
 
+    /// Fails with a clear text when the CLI is not installed, does not have
+    /// a flag of the driver, or is not on the subscription login.
+    fn check_live_status(
+        provider: &ai_chatrooms::model::ProviderId,
+        status: &ai_chatrooms::model::ProviderStatus,
+    ) {
+        let version = match &status.install {
+            ProviderInstall::Installed { version, .. } => version.clone(),
+            other => panic!(
+                "the CLI of {provider} is not installed or not found ({other:?}); install it and \
+                 log in with the subscription"
+            ),
+        };
+        assert!(
+            status.missing_flags.is_empty(),
+            "the CLI of {provider} ({version}) does not have the flags {:?}",
+            status.missing_flags
+        );
+        assert_eq!(
+            status.credential,
+            CredentialState::Subscription,
+            "the CLI of {provider} is not logged in with the subscription; run `{}`",
+            status.login_command
+        );
+        assert!(status.usable, "{provider} is not usable: {status:?}");
+        println!(
+            "LIVE {provider}: version {version}, no missing flag, credential subscription, \
+             probe_failed {}",
+            status.probe_failed
+        );
+    }
+
     /// The member ID of the agent `name`.
     pub fn member(&self, name: &str) -> MemberId {
         self.agents
@@ -832,6 +856,7 @@ impl Rig {
             instructions: instructions.to_owned(),
             bus_url: self.bus_url(member),
             permission_preset: PermissionPreset::FullAuto,
+            repo_trust: ai_chatrooms::model::RepoTrust::Trusted,
         }
     }
 

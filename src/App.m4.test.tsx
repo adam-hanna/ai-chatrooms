@@ -8,6 +8,7 @@ import { App } from "./App";
 import { CoreError } from "./core/errors";
 import { resetSeen, seen } from "./features/room/testDoubles";
 import { DEFAULT_ROOM_SETTINGS } from "./features/roomSettings/limits";
+import { APPLIES_AT_START, NOT_TRUSTED_INDICATOR, TRUST_LABEL } from "./features/trust/RepoTrust";
 import { type CommandName, DATA_INFO, FakeCore, INFO } from "./state/fakeCore";
 import {
   flushPromises,
@@ -128,5 +129,27 @@ describe("M4: the glue of the shell", () => {
     await settle(() => core.resolve("getDataInfo", DATA_INFO));
     expect(seen.settings?.groupErrors?.dataGroup).toBeNull();
     expect(seen.settings?.dataGroup).not.toBeNull();
+  });
+
+  test("issue #370: a room on a repository that is not trusted shows the quiet indicator, and the switch in Room settings changes it", async () => {
+    const core = await startRoom();
+    const repo = summary().repoPath ?? "";
+    expect(core.calls("getRepoTrust")).toEqual([[repo]]);
+    const notTrusted = { path: repo, root: repo, trusted: false, settings: [], instructions: [] };
+    await settle(() => core.resolve("getRepoTrust", notTrusted));
+    // The indicator is quiet text, no warning badge.
+    const indicator = screen.getByText(NOT_TRUSTED_INDICATOR);
+    expect(indicator.className).toBe("repo-trust-indicator");
+    expect(indicator.closest(".member-warning")).toBeNull();
+
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Room settings" })));
+    await settle(() => core.resolve("getRepoTrust", notTrusted));
+    screen.getByText(APPLIES_AT_START);
+    await settle(() => fireEvent.click(screen.getByRole("checkbox", { name: TRUST_LABEL })));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Trust" })));
+    expect(core.calls("setRepoTrust")).toEqual([[repo, true]]);
+    await settle(() => core.resolve("setRepoTrust", { ...notTrusted, trusted: true }));
+    expect(screen.queryByText(NOT_TRUSTED_INDICATOR)).toBeNull();
+    expect(screen.getByRole("checkbox", { name: TRUST_LABEL })).toHaveProperty("checked", true);
   });
 });

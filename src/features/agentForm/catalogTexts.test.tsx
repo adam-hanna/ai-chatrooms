@@ -24,9 +24,13 @@ afterEach(() => {
   cleanup();
 });
 
-/** The text of the old constant `CLAUDE_SETTINGS_HELP` (M3), which moved to the catalog. */
+/**
+ * The text of the old constant `CLAUDE_SETTINGS_HELP` (M3), which moved to
+ * the catalog. Issue #370 changed it: the project files load only for a
+ * repository that the user trusts.
+ */
 const SETTINGS_NOTE =
-  "Allow rules in your Claude settings, and in .claude/settings.json of the repository, also apply.";
+  "Allow rules in your Claude settings also apply. A repository that you trust loads its hooks, CLAUDE.md, skills and output styles, and the allow rules of an untracked .claude/settings.local.json; the allow rules of its .claude/settings.json do not apply unless you also trusted the folder in Claude Code itself.";
 
 type CatalogEntry = { displayName: string; texts: ProviderTexts };
 

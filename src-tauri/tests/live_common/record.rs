@@ -529,7 +529,10 @@ impl Scrubber {
             // A token is 64 hex characters. A longer run is also removed,
             // so that two tokens next to each other go too.
             hex_token: Regex::new(r"[0-9a-fA-F]{64,}").unwrap(),
-            tmp: Regex::new(r#"(/private)?/var/folders/[^/\s"]+/[^/\s"]+(/T\b)?"#).unwrap(),
+            // Also a folder with one part after `folders`: the `projects`
+            // entries of an untrusted Codex launch name each folder above
+            // the working directory (the trust run of 15 December 2026).
+            tmp: Regex::new(r#"(/private)?/var/folders/[^/\s"]+(/[^/\s"]+)?(/T\b)?"#).unwrap(),
             tmp_dash: Regex::new(r"(-private)?-var-folders-[A-Za-z0-9_-]*?-T-").unwrap(),
             email: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
                 .unwrap(),

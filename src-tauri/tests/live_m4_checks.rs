@@ -3558,6 +3558,7 @@ impl L5 {
             instructions: INSTRUCTIONS.to_owned(),
             bus_url,
             permission_preset: PermissionPreset::Ask,
+            repo_trust: ai_chatrooms::model::RepoTrust::Trusted,
         };
         let run = async {
             driver
