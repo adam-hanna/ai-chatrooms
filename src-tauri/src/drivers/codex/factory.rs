@@ -350,6 +350,35 @@ mod tests {
             login_state(Some(1), "API key configured - sk-INVAL***st-00\n"),
             CredentialState::Unknown
         );
+        // Review of PR #349 (P2-2): a known text counts only at the start of
+        // a line. In the middle of a line, or after other text, it is
+        // `Unknown`, with the exit code of that text.
+        for (code, text) in [
+            (0, "Logged in using ChatGPT"),
+            (0, "Logged in using an API key - sk-FAKE***00"),
+            (0, "API key configured - sk-FAKE***00"),
+            (0, "Logged in using access token"),
+            (0, "Logged in using Amazon Bedrock API key"),
+            (1, "Not logged in"),
+        ] {
+            for line in [
+                format!("warning: {text}\n"),
+                format!("note: the old state was {text}\n"),
+                format!(" {text}\n"),
+            ] {
+                assert_eq!(
+                    login_state(Some(code), &line),
+                    CredentialState::Unknown,
+                    "{line:?}"
+                );
+            }
+            // At the start of a line after another line, it counts.
+            assert_ne!(
+                login_state(Some(code), &format!("warning: x\n{text}\n")),
+                CredentialState::Unknown,
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -325,7 +325,7 @@ pub enum ErrorKind {
     },
     /// M4 (#371): on the API-key route, the provider refused the key (an
     /// invalid or revoked key), or it accepted the key and its account
-    /// cannot pay (no credit, no quota). A wait does not help. The driver
+    /// cannot pay (no credit, no quota). No automatic retry. The driver
     /// fills `message` with the cause that the CLI output shows, and never
     /// with a part of the key. Always `recoverable: false`. The member stops
     /// with `MemberErrorKind::ApiKeyRefused`, and its messages wait.

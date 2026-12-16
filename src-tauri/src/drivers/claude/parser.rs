@@ -4237,6 +4237,49 @@ mod tests {
         }
     }
 
+    /// #371, review of PR #349 (P2-1): on the API-key route only the credit
+    /// text, the status 401 and the text "Invalid API key" are a refused
+    /// key. A 429 stays `RateLimited` (with the reset time of a refused
+    /// `rate_limit_event`), and a server error (500, 529) stays `Other`.
+    #[test]
+    fn a_rate_limit_and_a_server_error_on_the_key_route_are_not_a_refused_key() {
+        fn key_running() -> (StreamParser, TurnId) {
+            let mut parser = StreamParser::for_route(crate::model::Route::ApiKey);
+            let turn = parser.on_prompt_started(&InputId::from("in-1")).unwrap();
+            (parser, turn)
+        }
+        let line = |status: u64, text: &str| {
+            result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                "api_error_status": status, "result": text}))
+        };
+        let (mut parser, turn) = key_running();
+        let parsed = feed(&mut parser, line(429, "API Error: Request rejected"));
+        assert_eq!(
+            failed_with(&parsed, &turn),
+            ErrorKind::RateLimited { resets_at: None }
+        );
+        let (mut parser, turn) = key_running();
+        feed(
+            &mut parser,
+            rate_limit_event("rejected", Some(1_900_000_000)),
+        );
+        let parsed = feed(&mut parser, line(429, "API Error: Request rejected"));
+        assert_eq!(
+            failed_with(&parsed, &turn),
+            ErrorKind::RateLimited {
+                resets_at: Some(1_900_000_000_000)
+            }
+        );
+        for (status, text) in [
+            (500, "API Error: 500 Internal server error"),
+            (529, "API Error: 529 Overloaded"),
+        ] {
+            let (mut parser, turn) = key_running();
+            let parsed = feed(&mut parser, line(status, text));
+            assert_eq!(failed_with(&parsed, &turn), ErrorKind::Other, "{status}");
+        }
+    }
+
     /// #217: no log line of the parser holds a value of a limit line, at any
     /// level. The "Never log" rules: the lines can hold the session, and an
     /// error text can name the plan.

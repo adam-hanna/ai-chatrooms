@@ -3823,6 +3823,16 @@ mod tests {
         }
     }
 
+    /// #371: the driver refused to use the API key (no credit, or a
+    /// refused key). The text comes from the driver.
+    fn key_refused_event() -> DriverEvent {
+        DriverEvent::Error {
+            message: "The API refused your API key".to_owned(),
+            kind: ErrorKind::ApiKeyRefused,
+            recoverable: false,
+        }
+    }
+
     fn retry(count_attempt: bool) -> InputOutcome {
         InputOutcome::Retry { count_attempt }
     }
@@ -4978,6 +4988,67 @@ mod tests {
             vec![]
         );
         assert_eq!(m.state(), MemberState::Error);
+    }
+
+    /// #371: a refused API key (no credit, or a refused key) stops the
+    /// member as a login error does, with its own kind and the text of the
+    /// driver: no hold, the input goes back to `pending` with no counted
+    /// attempt, the `TurnCompleted { Failed }` counts nothing, and no claim
+    /// comes until a Retry.
+    #[test]
+    fn a_refused_api_key_stops_the_member_as_a_login_error_does() {
+        for (event, kind) in [
+            (login_event(), MemberErrorKind::LoginNeeded),
+            (key_refused_event(), MemberErrorKind::ApiKeyRefused),
+        ] {
+            let DriverEvent::Error { message, .. } = &event else {
+                panic!("not an error: {event:?}");
+            };
+            let message = message.clone();
+            let mut m = running_resumed();
+            let effects = run(&mut m, Input::Driver(event));
+            assert!(
+                matches!(effects.first(), Some(Effect::Transcript(item)) if item.turn == turn("t1")),
+                "{effects:?}"
+            );
+            assert!(effects.contains(&Effect::FinishInputs {
+                inputs: vec![input(1)],
+                turn: Some(turn("t1")),
+                outcome: retry(false)
+            }));
+            let index = effects
+                .iter()
+                .position(|effect| matches!(effect, Effect::SetStatus(_)))
+                .unwrap();
+            assert_eq!(error_status(&effects, index), kind);
+            let status = m.status();
+            assert_eq!(status.state, MemberState::Error);
+            assert_eq!(status.hold, None);
+            assert_eq!(
+                status.error.map(|error| (error.kind, error.message)),
+                Some((kind, message))
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Claim(_) | Effect::WakeAt { .. })),
+                "{effects:?}"
+            );
+            // The end of the turn counts nothing, and a new message waits.
+            assert_eq!(
+                run(&mut m, completed("t1", StopReason::Failed, vec![input(1)])),
+                vec![]
+            );
+            assert_eq!(run(&mut m, Input::Wake), vec![]);
+            assert_eq!(run(&mut m, Input::Timer), vec![]);
+            assert_eq!(m.state(), MemberState::Error);
+            // Retry launches the session again, with a new check.
+            let effects = run(&mut m, Input::Retry);
+            assert!(
+                effects.contains(&Effect::Resume(session("s0"))),
+                "{effects:?}"
+            );
+        }
     }
 
     #[test]
@@ -9804,8 +9875,10 @@ mod tests {
                     }
                     Input::Driver(DriverEvent::Exited { .. }) => Cause::Exited,
                     Input::Prompted(_, Err(DriverError::Exited { .. })) => Cause::PromptExited,
+                    // #371: a refused API key is a credential event as a
+                    // login error is.
                     Input::Driver(DriverEvent::Error {
-                        kind: ErrorKind::LoginNeeded,
+                        kind: ErrorKind::LoginNeeded | ErrorKind::ApiKeyRefused,
                         ..
                     }) => Cause::LoginEvent,
                     Input::Started(_)
@@ -10012,6 +10085,19 @@ mod tests {
                 self.steer_rows.clear();
                 self.steer_rows_finished.clear();
                 let held_before = self.m.steer.steer_held();
+                // #371: the member error of a credential event.
+                let credential = match &input {
+                    Input::Driver(DriverEvent::Error {
+                        kind: ErrorKind::LoginNeeded,
+                        ..
+                    }) => Some(MemberErrorKind::LoginNeeded),
+                    Input::Driver(DriverEvent::Error {
+                        kind: ErrorKind::ApiKeyRefused,
+                        ..
+                    }) => Some(MemberErrorKind::ApiKeyRefused),
+                    _ => None,
+                };
+                let error_before = self.m.state() == MemberState::Error;
                 let effects = step(&mut self.m, input);
                 if was_stopped {
                     for effect in &effects {
@@ -10027,6 +10113,23 @@ mod tests {
                 let count = effects.len();
                 for (index, effect) in effects.iter().enumerate() {
                     self.check(effect, cause, is_turn_started, index + 1 == count);
+                }
+                // #371: a credential event stops the member with its own
+                // kind: no hold, and no claim until a Retry.
+                if let Some(kind) = credential
+                    && !error_before
+                {
+                    let status = self.m.status();
+                    assert_eq!(status.state, MemberState::Error, "{effects:?}");
+                    assert_eq!(status.error.map(|error| error.kind), Some(kind));
+                    assert_eq!(status.hold, None);
+                    assert!(
+                        !effects.iter().any(|effect| matches!(
+                            effect,
+                            Effect::Claim(_) | Effect::WakeAt { .. }
+                        )),
+                        "{effects:?}"
+                    );
                 }
                 // Issue #352 (section 7.7): each `steered` row belongs to an
                 // input that ended in this step with `done` or a counted
@@ -11106,7 +11209,8 @@ mod tests {
                     12 => {
                         if self.driver_live {
                             let event = match choice % 6 {
-                                0 => login_event(),
+                                0 if (choice / 6).is_multiple_of(2) => login_event(),
+                                0 => key_refused_event(),
                                 1 => DriverEvent::Error {
                                     message: "x".to_owned(),
                                     kind: ErrorKind::Other,

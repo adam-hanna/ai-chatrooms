@@ -1286,11 +1286,14 @@ fn error_kind(info: Option<&Value>, message: &str, recoverable: bool) -> ErrorKi
 /// M4 (#371): the text of an API key that the server accepted, on an account
 /// with no credit or quota ([`ThreadParser::key_refusal`]). `vendor` is the
 /// text of the CLI ("Quota exceeded. Check your plan and billing details.").
+/// The CLI does not show the HTTP status, so the text does not say whether a
+/// wait helps (review of PR #349, P3-1): a quota that a wait ends is not
+/// excluded (`docs/drivers.md`, "L5", "Not tested").
 fn no_credit_text(vendor: &str) -> String {
     format!(
         "The OpenAI API accepted your API key, but its account has no credit or quota left \
-         ({}). Add credit to that account, or log in with your ChatGPT subscription (`codex \
-         login`), then click Retry. A wait does not help. To stop using the key, turn off 'Use \
+         ({}). Add credit to that account or raise its quota, or log in with your ChatGPT \
+         subscription (`codex login`), then click Retry. To stop using the key, turn off 'Use \
          my API key' in Settings, Providers.",
         vendor.trim().trim_end_matches('.')
     )
@@ -2461,6 +2464,62 @@ mod tests {
         assert!(parser.take_interrupts().contains(&"c2".to_owned()));
     }
 
+    /// Review of PR #349 (P2-3): a refused API key belongs to the session,
+    /// as a login error does (`ErrorKind::is_credential`). On the key route
+    /// it reaches the member also during a compaction and after the end of
+    /// its turn; another error there does not.
+    #[test]
+    fn a_refused_key_in_a_compaction_or_after_its_turn_still_reaches_the_member() {
+        let error_of = |turn: &str, info: &str| {
+            json!({ "threadId": "t", "turnId": turn, "willRetry": false,
+                "error": { "message": "Quota exceeded.", "codexErrorInfo": info } })
+        };
+        let kinds = |events: Vec<DriverEvent>| -> Vec<ErrorKind> {
+            events
+                .into_iter()
+                .filter_map(|event| match event {
+                    DriverEvent::Error { kind, .. } => Some(kind),
+                    _ => None,
+                })
+                .collect()
+        };
+        // During a compaction.
+        let mut parser = counter_parser();
+        parser.set_key_route(true);
+        parser.expect_compaction();
+        parser
+            .on_notification("turn/started", &started("c1"))
+            .unwrap();
+        let events = parser
+            .on_notification("error", &error_of("c1", "usageLimitExceeded"))
+            .unwrap();
+        assert_eq!(kinds(events), [ErrorKind::ApiKeyRefused]);
+        let events = parser
+            .on_notification("error", &error_of("c1", "other"))
+            .unwrap();
+        assert!(kinds(events).is_empty());
+        // After the end of its turn.
+        let mut parser = counter_parser();
+        parser.set_key_route(true);
+        parser
+            .on_turn_start_result(&input("in-1"), &json!({ "turn": { "id": "v1" } }))
+            .unwrap();
+        parser
+            .on_notification("turn/started", &started("v1"))
+            .unwrap();
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        let events = parser
+            .on_notification("error", &error_of("v1", "usageLimitExceeded"))
+            .unwrap();
+        assert_eq!(kinds(events), [ErrorKind::ApiKeyRefused]);
+        let events = parser
+            .on_notification("error", &error_of("v1", "other"))
+            .unwrap();
+        assert!(kinds(events).is_empty());
+    }
+
     #[test]
     fn app_server_logged_out_gives_the_route_problem_and_login_needed() {
         assert_eq!(
@@ -3018,8 +3077,8 @@ mod tests {
                     message,
                     "The OpenAI API accepted your API key, but its account has no credit or quota \
                      left (Quota exceeded. Check your plan and billing details). Add credit to \
-                     that account, or log in with your ChatGPT subscription (`codex login`), then \
-                     click Retry. A wait does not help. To stop using the key, turn off 'Use my \
+                     that account or raise its quota, or log in with your ChatGPT subscription \
+                     (`codex login`), then click Retry. To stop using the key, turn off 'Use my \
                      API key' in Settings, Providers."
                 );
             } else {

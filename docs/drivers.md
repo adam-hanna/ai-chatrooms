@@ -4532,7 +4532,7 @@ On the subscription route nothing changes: a Codex `usageLimitExceeded` is the p
 
 - L5.4: whether a running `codex app-server` reads a changed login by itself. It is an optional owner step of a later run (step 3 below). The app does not depend on it (below).
 - A refused key (HTTP 401) on the key route, live (the table above).
-- A `RateLimited` error on the key route.
+- A `RateLimited` error on the key route. For Codex this includes whether a final `usageLimitExceeded` on the key route can be a limit that a wait ends: the CLI does not show the HTTP status. Until it is known, the Codex text of `ApiKeyRefused` does not say that a wait does not help.
 
 The group `l5` of `src-tauri/tests/live_m4_checks.rs`:
 

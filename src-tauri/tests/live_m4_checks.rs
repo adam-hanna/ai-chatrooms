@@ -2722,10 +2722,88 @@ fn l5_codex_logout(
     }
 }
 
-/// The shape of a CLI text for a record: each word of plain ASCII letters
-/// (with an end mark `.`, `,`, `:` or `;`) and each `-` stays; each other
-/// word (a masked key, a number, a path, an e-mail, an ID) becomes `<x>`.
-/// The lines are joined with ` | `. A key or a part of one never stays.
+/// The words that [`text_shape`] keeps: the words of the login and error
+/// texts of the two CLIs, and common short words. Each other word becomes
+/// `<x>`, so that a name (of a person, an account or an organization) never
+/// stays (review of PR #349, P3-2).
+const SHAPE_WORDS: &[&str] = &[
+    "a",
+    "access",
+    "account",
+    "again",
+    "amazon",
+    "an",
+    "and",
+    "api",
+    "are",
+    "at",
+    "authentication",
+    "aws",
+    "balance",
+    "bedrock",
+    "billing",
+    "chatgpt",
+    "check",
+    "checked",
+    "checking",
+    "configured",
+    "credit",
+    "details",
+    "email",
+    "error",
+    "exceeded",
+    "external",
+    "fix",
+    "for",
+    "has",
+    "identity",
+    "in",
+    "invalid",
+    "is",
+    "key",
+    "keys",
+    "later",
+    "left",
+    "limit",
+    "logged",
+    "login",
+    "low",
+    "no",
+    "not",
+    "of",
+    "on",
+    "or",
+    "personal",
+    "plan",
+    "please",
+    "quota",
+    "rate",
+    "reached",
+    "request",
+    "retrieving",
+    "send",
+    "status",
+    "the",
+    "to",
+    "token",
+    "too",
+    "try",
+    "unauthorized",
+    "unexpected",
+    "usage",
+    "using",
+    "when",
+    "with",
+    "workload",
+    "you",
+    "your",
+];
+
+/// The shape of a CLI text for a record: each word of [`SHAPE_WORDS`] (any
+/// case, with an end mark `.`, `,`, `:` or `;`) and each `-` stays; each
+/// other word (a name, a masked key, a number, a path, an e-mail, an ID)
+/// becomes `<x>`. The lines are joined with ` | `. A key, a part of one or
+/// a name never stays.
 fn text_shape(text: &str) -> String {
     text.lines()
         .filter(|line| !line.trim().is_empty())
@@ -2734,7 +2812,9 @@ fn text_shape(text: &str) -> String {
                 .map(|word| {
                     let core = word.trim_end_matches(['.', ',', ':', ';']);
                     if word == "-"
-                        || (!core.is_empty() && core.chars().all(|c| c.is_ascii_alphabetic()))
+                        || SHAPE_WORDS
+                            .iter()
+                            .any(|known| core.eq_ignore_ascii_case(known))
                     {
                         word.to_owned()
                     } else {
@@ -4119,6 +4199,11 @@ fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
          Account email: <x> | Key: <x>"
     );
     assert!(!shape.contains("INVAL") && !shape.contains('@'), "{shape}");
+    // A name in plain letters does not stay.
+    assert_eq!(
+        text_shape("Logged in using ChatGPT as Jane Example of Acme\n"),
+        "Logged in using ChatGPT <x> <x> <x> of <x>"
+    );
 
     // The error kind of Codex and of Claude: names, statuses and shapes only.
     assert_eq!(
