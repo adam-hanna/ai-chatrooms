@@ -681,6 +681,10 @@ export function Wizard(props: WizardProps): JSX.Element {
                 {errors.agents}
               </p>
             )}
+            {draft.moderator !== undefined && draft.moderator !== null && (
+              <p className="hint">This room gets the moderator "{draft.moderator.name}".</p>
+            )}
+            {errors.moderator !== undefined && <p className="field-error">{errors.moderator}</p>}
           </section>
 
           <section className="wizard-card" aria-labelledby={`${id}-guardrails-title`}>

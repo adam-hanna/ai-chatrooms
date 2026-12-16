@@ -16,7 +16,7 @@ use tauri::State;
 use super::support::{hub_error, ready, room_not_found, store_error};
 use super::worktrees::check_worktree_repo;
 use crate::error::CommandError;
-use crate::hub::PostOrigin;
+use crate::hub::{HubError, PostOrigin};
 use crate::model::{
     MemberId, MemberView, MessageDraft, MessageView, NewRoom, PostReceipt, RoomId, RoomSnapshot,
     RoomSummary, RoutingDecision, Seq,
@@ -89,7 +89,9 @@ pub async fn create_room(
 /// The body of [`create_room`]. The hub checks the spec and writes the room.
 /// When an agent has a worktree, the command first checks that the
 /// repository path is the top-level folder of a git repository
-/// (`docs/design-m2.md`, section 10): the hub runs no git.
+/// (`docs/design-m2.md`, section 10): the hub runs no git. M5 (section 13.2
+/// of `docs/design-m5.md`): the provider of `spec.moderator` must be a
+/// provider of the app. The hub has no catalog, so the command checks it.
 ///
 /// # Errors
 ///
@@ -97,6 +99,20 @@ pub async fn create_room(
 pub async fn create_room_with(core: &Core, spec: NewRoom) -> Result<RoomSnapshot, CommandError> {
     const COMMAND: &str = "create_room";
     tracing::debug!(command = COMMAND, agents = spec.agents.len(), "command");
+    if let Some(moderator) = &spec.moderator
+        && core
+            .providers()
+            .capabilities(&moderator.settings.provider)
+            .is_none()
+    {
+        return Err(hub_error(
+            COMMAND,
+            HubError::InvalidRoom(
+                "the provider of the moderator is not a provider of the app; select a provider"
+                    .to_owned(),
+            ),
+        ));
+    }
     if spec.agents.iter().any(|agent| agent.worktree) {
         check_worktree_repo(core, COMMAND, &spec.repo_path).await?;
     }

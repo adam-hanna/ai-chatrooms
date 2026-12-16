@@ -202,6 +202,13 @@ pub fn spawn_supervisor_with(
     deps: SupervisorDeps,
     options: SupervisorOptions,
 ) -> JoinHandle<()> {
+    tokio::spawn(manager_with(deps, options).run(rx))
+}
+
+/// The manager of [`spawn_supervisor_with`], before its task starts. The
+/// context that each actor gets holds the options, also the gate switch
+/// (M5, `docs/design-m5.md`, section 9.5).
+fn manager_with(deps: SupervisorDeps, options: SupervisorOptions) -> Manager {
     let ctx = ActorContext {
         store: deps.store,
         hub: deps.hub,
@@ -217,7 +224,7 @@ pub fn spawn_supervisor_with(
         workspace_locks: WorkspaceLocks::default(),
         gate: options.gate,
     };
-    let manager = Manager {
+    Manager {
         ctx,
         token: deps.core_token,
         actors: HashMap::new(),
@@ -234,8 +241,7 @@ pub fn spawn_supervisor_with(
         models: ModelLists::default(),
         forgets: Vec::new(),
         member_tasks: HashMap::new(),
-    };
-    tokio::spawn(manager.run(rx))
+    }
 }
 
 /// What a scan of the rooms finds.
@@ -1850,8 +1856,54 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
     }
 
+    /// Section 9.5: the default of the switch is off, and the manager gives
+    /// the switch of its options to the context of the actors.
+    #[tokio::test]
+    async fn the_switch_of_the_options_reaches_the_context_of_the_actors() {
+        assert!(!SupervisorOptions::default().gate);
+        assert!(!SupervisorOptions::new(Arc::new(TokioClock::new()), Limits::default()).gate);
+        for gate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, _hub_rx, _provider, _fake) = test_context(&dir).await;
+            let deps = SupervisorDeps {
+                store: ctx.store.clone(),
+                hub: ctx.hub.clone(),
+                providers: Arc::clone(&ctx.providers),
+                bus: Arc::clone(&ctx.bus),
+                spawner: Arc::clone(&ctx.spawner),
+                events: Arc::clone(&ctx.events),
+                scratch_root: ctx.scratch_root.clone(),
+                core_token: CoreToken::detached(),
+                git: Arc::new(crate::worktree::Git::new(
+                    ctx.providers.env(),
+                    Arc::clone(&ctx.spawner),
+                )),
+            };
+            let manager = manager_with(deps, SupervisorOptions::default().with_gate(gate));
+            assert_eq!(manager.ctx.gate, gate);
+        }
+    }
+
     /// A bus that logs each revoke, with the log of the steps.
-    struct LogBus(Arc<std::sync::Mutex<Vec<String>>>);
+    struct LogBus(
+        Arc<std::sync::Mutex<Vec<String>>>,
+        /// The inbox of an actor that the test watches. A revoke while a
+        /// command waits in it (a `Stop` that the manager sent before the
+        /// revoke) logs "after a stop". The record is on the side of the
+        /// sender, so the order of the manager shows, not the order in which
+        /// the actor task reads its inbox.
+        std::sync::Mutex<Option<mpsc::Sender<MemberCommand>>>,
+    );
+
+    impl LogBus {
+        fn new(log: &Arc<std::sync::Mutex<Vec<String>>>) -> Arc<Self> {
+            Arc::new(Self(Arc::clone(log), std::sync::Mutex::new(None)))
+        }
+
+        fn watch(&self, inbox: mpsc::Sender<MemberCommand>) {
+            *self.1.lock().unwrap() = Some(inbox);
+        }
+    }
 
     impl crate::bus_mcp::BusEndpoints for LogBus {
         fn issue(
@@ -1863,7 +1915,18 @@ mod tests {
             ))
         }
         fn revoke(&self, member: &MemberId) {
-            self.0.lock().unwrap().push(format!("revoke {member}"));
+            let waiting = self
+                .1
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|inbox| inbox.capacity() < inbox.max_capacity());
+            let line = if waiting {
+                format!("revoke {member} after a stop")
+            } else {
+                format!("revoke {member}")
+            };
+            self.0.lock().unwrap().push(line);
         }
     }
 
@@ -1921,8 +1984,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _clock) = m4_manager(&dir).await;
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        manager.ctx.bus = Arc::new(LogBus(Arc::clone(&log)));
+        let bus = LogBus::new(&log);
+        manager.ctx.bus = Arc::clone(&bus) as Arc<dyn crate::bus_mcp::BusEndpoints>;
         let (member, release, old_task) = logging_actor(&mut manager, "m", &log);
+        bus.watch(manager.actors[&member].0.inbox());
         let other = fake_actor(&mut manager, "other", Fake::Answers);
         let other_task = manager.actors[&other].1;
 
@@ -1984,7 +2049,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _clock) = m4_manager(&dir).await;
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        manager.ctx.bus = Arc::new(LogBus(Arc::clone(&log)));
+        manager.ctx.bus = LogBus::new(&log);
         let member = MemberId::from("m");
         manager.member_replaced(member.clone());
         assert_eq!(log.lock().unwrap().clone(), ["revoke m"]);
@@ -1999,7 +2064,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut manager, _clock) = m4_manager(&dir).await;
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        manager.ctx.bus = Arc::new(LogBus(Arc::clone(&log)));
+        manager.ctx.bus = LogBus::new(&log);
         let (member, release, _) = logging_actor(&mut manager, "m", &log);
         let (reply, _answer) = oneshot::channel();
         manager.forget_room(RoomId::from("room"), vec![member.clone()], reply);

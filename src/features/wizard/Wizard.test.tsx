@@ -10,6 +10,7 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { rolePreset } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
@@ -955,4 +956,108 @@ describe("the defaults for new rooms (docs/design-m4.md, section 9; issue 5.1)",
     expect(text("Depth cap").value).toBe("5");
     expect(text("Turn budget").value).toBe("200");
   });
+});
+
+describe("the moderator of a new room (docs/design-m5.md, section 13.3; issue 0.1b)", () => {
+  const MODERATOR_SPEC: NewRoom = {
+    ...TEMPLATE_SPEC,
+    agents: TEMPLATE_SPEC.agents.map((agent) => ({ ...agent, isModerator: false })),
+    moderator: {
+      name: "chair",
+      settings: {
+        provider: "b",
+        model: null,
+        effort: null,
+        prompt: "Keep the agents on the brief.",
+        contextPolicy: null,
+        compactThreshold: null,
+      },
+    },
+  };
+
+  function withTemplate(spec: NewRoom) {
+    return renderWizard({
+      api: makeApi({ getTemplate: () => Promise.resolve({ ...TEMPLATE, spec }) }),
+      templates: [SUMMARY],
+    });
+  }
+
+  async function applyTemplateAndStart(): Promise<HTMLElement | null> {
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    return screen.queryByText("Correct these fields:")?.parentElement ?? null;
+  }
+
+  function summaryItems(summary: HTMLElement | null): string[] {
+    if (summary === null) throw new Error("no error summary");
+    return within(summary)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent ?? "");
+  }
+
+  test("the default prompt of the moderator is the preset of the role moderator", () => {
+    expect(rolePreset("moderator")?.prompt).toBe(DEFAULT_MODERATOR_PROMPT);
+  });
+
+  test("an agent with the name of the default moderator has an error at its row", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "moderator");
+    nameAgent(2, "reviewer");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(onCreate).not.toHaveBeenCalled();
+    const summary = screen.getByText("Correct these fields:").parentElement as HTMLElement;
+    expect(summaryItems(summary)).toEqual(['Agent 1: Another agent has the name "moderator".']);
+  });
+
+  test("the moderator of a template shows as a hint and goes to the core", async () => {
+    const { onCreate } = withTemplate(MODERATOR_SPEC);
+    expect(await applyTemplateAndStart()).toBeNull();
+    expect(screen.getByText('This room gets the moderator "chair".')).toBeTruthy();
+    expect(lastSpec(onCreate).moderator).toEqual(MODERATOR_SPEC.moderator);
+  });
+
+  test("an agent with the name of the moderator of a template has an error", async () => {
+    const spec: NewRoom = {
+      ...MODERATOR_SPEC,
+      agents: MODERATOR_SPEC.agents.map((agent, index) =>
+        index === 0 ? { ...agent, name: "chair" } : agent,
+      ),
+    };
+    const { onCreate } = withTemplate(spec);
+    expect(summaryItems(await applyTemplateAndStart())).toEqual([
+      'Agent 1: Another agent has the name "chair".',
+    ]);
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  test("a moderator of a template with an unknown provider or a reserved name has an error", async () => {
+    const cases: [NewRoom["moderator"], string][] = [
+      [
+        { name: "chair", settings: { ...requireModerator().settings, provider: "gone" } },
+        "Moderator: Choose a provider.",
+      ],
+      [{ ...requireModerator(), name: "human" }, 'Moderator: The name "human" is reserved.'],
+      [
+        { ...requireModerator(), name: "Bad Name" },
+        "Moderator: Use 1 to 24 lowercase letters, digits and hyphens.",
+      ],
+    ];
+    for (const [moderator, error] of cases) {
+      const { onCreate, unmount } = withTemplate({ ...MODERATOR_SPEC, moderator });
+      expect(summaryItems(await applyTemplateAndStart())).toEqual([error]);
+      expect(onCreate).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
+  function requireModerator(): NonNullable<NewRoom["moderator"]> {
+    const moderator = MODERATOR_SPEC.moderator;
+    if (moderator === null) throw new Error("no moderator");
+    return moderator;
+  }
 });

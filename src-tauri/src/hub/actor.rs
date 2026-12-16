@@ -52,7 +52,7 @@ use tokio::task::JoinHandle;
 use super::guardrails::{self, ClaimFacts, ClaimGate};
 use super::members::agent_fields;
 use super::routing::{cap_applies, depth, moderator_of, route, wait_reason};
-use super::validate::{validate_draft, validate_new_room};
+use super::validate::{validate_create_room, validate_draft};
 use super::{
     Claim, HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PartialRevs, PostOrigin, Reply,
     SupervisorLink,
@@ -110,21 +110,35 @@ pub fn spawn_hub(
 /// `options` reaches the store. The writer gets `set_gate`, and the store
 /// handle of the hub gets `with_gate`.
 pub fn spawn_hub_with(
-    mut writer: HubWriter,
+    writer: HubWriter,
     store: Store,
     link: Arc<dyn SupervisorLink>,
     events: Arc<dyn EventSink>,
     options: HubOptions,
 ) -> (HubHandle, JoinHandle<()>) {
     let (handle, rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
-    writer.set_gate(options.gate);
-    let store = store.with_gate(options.gate);
-    let mut hub = Hub::new(writer, store, link, events, options.clock);
-    hub.gate = options.gate;
+    let hub = hub_with(writer, store, link, events, options);
     let task = tokio::spawn(async move {
         drop(hub.run(rx).await);
     });
     (handle, task)
+}
+
+/// The hub of [`spawn_hub_with`], before its task starts. The gate switch of
+/// `options` goes to the hub, to its writer and to its store handle (M5,
+/// `docs/design-m5.md`, section 9.5).
+fn hub_with(
+    mut writer: HubWriter,
+    store: Store,
+    link: Arc<dyn SupervisorLink>,
+    events: Arc<dyn EventSink>,
+    options: HubOptions,
+) -> Hub {
+    writer.set_gate(options.gate);
+    let store = store.with_gate(options.gate);
+    let mut hub = Hub::new(writer, store, link, events, options.clock);
+    hub.gate = options.gate;
+    hub
 }
 
 /// The effects of a command, after its commit and before its answer, in
@@ -762,7 +776,7 @@ impl Hub {
             .into_iter()
             .map(|room| room.name)
             .collect();
-        validate_new_room(&spec, &existing)?;
+        validate_create_room(&spec, &existing, self.gate)?;
 
         let room = Room {
             id: RoomId::new_v7(),
@@ -3834,6 +3848,38 @@ mod tests {
     // ---- M5 (`docs/design-m5.md`): the contracts of issue 0.1b ----
 
     /// A room whose first agent is the moderator (the M2 form of a create).
+    /// Section 9.5: the default of the switch is off, and the hub of
+    /// `spawn_hub_with` has the switch of its options in the three places
+    /// where it is read: the hub, its writer and its store handle. The store
+    /// handle of the caller does not change.
+    #[tokio::test]
+    async fn the_switch_of_the_options_reaches_the_hub_its_writer_and_its_store() {
+        assert!(!HubOptions::default().gate);
+        for gate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+            let writer = store.take_hub_writer().unwrap();
+            let hub = hub_with(
+                writer,
+                store.clone(),
+                Arc::new(RecordingLink::default()),
+                Arc::new(RecordingSink::new()),
+                HubOptions {
+                    gate,
+                    ..HubOptions::default()
+                },
+            );
+            assert_eq!(
+                (hub.gate, hub.writer.gate(), hub.store.gate()),
+                (gate, gate, gate)
+            );
+            assert!(
+                !store.gate(),
+                "the store handle of the caller is not changed"
+            );
+        }
+    }
+
     async fn moderated_room(h: &Harness, agents: &[&str]) -> Room {
         let mut spec = h.spec("billing", agents);
         spec.agents[0].is_moderator = true;

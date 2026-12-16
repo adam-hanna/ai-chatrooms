@@ -343,6 +343,13 @@ pub enum ErrorKind {
     /// with a part of the key. Always `recoverable: false`. The member stops
     /// with `MemberErrorKind::ApiKeyRefused`, and its messages wait.
     ApiKeyRefused,
+    /// M5 (`docs/design-m5.md`, section 18): this member started a helper
+    /// agent although the app turned them off, so the app stopped the
+    /// process of the provider. The driver sends it with `recoverable:
+    /// false` and the text of section 18, and sends no `Exited` after it.
+    /// The supervisor returns the inputs of the open turn with no attempt and
+    /// puts the member in `error` (`MemberErrorKind::Other`) until Retry.
+    HelperAgentStarted,
 }
 
 impl ErrorKind {

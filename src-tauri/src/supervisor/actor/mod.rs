@@ -1754,7 +1754,12 @@ impl Actor {
         let messages = if count > 0 {
             self.ctx
                 .store
-                .messages_before(&self.room.id, self.member.joined_seq, count)
+                .messages_before(
+                    &self.room.id,
+                    &self.member.id,
+                    self.member.joined_seq,
+                    count,
+                )
                 .await
                 .map_err(read_failed)?
         } else {
@@ -2427,6 +2432,8 @@ impl Actor {
                     ErrorKind::Other => "other",
                     ErrorKind::RateLimited { .. } => "rate_limited",
                     ErrorKind::ApiKeyRefused => "api_key_refused",
+                    // M5 (`docs/design-m5.md`, section 18).
+                    ErrorKind::HelperAgentStarted => "helper_agent_started",
                 };
                 let payload = json!({
                     "message": message,

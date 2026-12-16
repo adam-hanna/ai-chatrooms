@@ -9,7 +9,7 @@ use tauri::State;
 
 use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::{CommandError, ErrorKind};
-use crate::hub::validate::validate_new_room;
+use crate::hub::validate::{check_new_moderator, validate_new_room};
 use crate::model::{
     NewAgent, NewRoom, PermissionPreset, RoomId, RoomTemplate, TemplateId, TemplateSummary,
 };
@@ -132,6 +132,9 @@ pub async fn save_template_with(
         TEMPLATE_PLACEHOLDER_ROOM_NAME.clone_into(&mut checked.name);
     }
     validate_new_room(&checked, &[]).map_err(|error| hub_error(COMMAND, error))?;
+    // M5 (`docs/design-m5.md`, section 13.2): the moderator of the template,
+    // when it has one, by the rules of a create.
+    check_new_moderator(&checked).map_err(|error| hub_error(COMMAND, error))?;
     let template = core
         .store()
         .save_template(name, &spec, replace)

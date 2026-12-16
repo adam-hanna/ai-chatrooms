@@ -23,16 +23,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ai_chatrooms::cli_env::ProviderOptions;
-use ai_chatrooms::commands::{create_room_with, get_room_with, post_message_with};
+use ai_chatrooms::commands::{
+    create_room_with, get_room_with, list_rooms_with, post_message_with, retry_member_with,
+};
 use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn,
 };
-use ai_chatrooms::drivers::{BusUrl, DriverFactory};
+use ai_chatrooms::drivers::{BusUrl, DriverFactory, ErrorKind};
+use ai_chatrooms::error::ErrorKind as CommandErrorKind;
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::{HubError, PostOrigin, SupervisorLink};
 use ai_chatrooms::model::{
-    DecisionDraft, DeliveryState, MemberId, MemberState, MessageDraft, NewAgent, NewRoom,
-    PermissionPreset, ProviderId, RoomId, RoomSettings,
+    DecisionDraft, DeliveryState, MemberErrorKind, MemberId, MemberState, MessageDraft,
+    ModeratorSettings, NewAgent, NewModerator, NewRoom, PermissionPreset, ProviderId, RoomId,
+    RoomSettings,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
 use ai_chatrooms::store::DATABASE_FILE;
@@ -83,6 +87,11 @@ impl Harness {
     }
 
     async fn start(&self) -> Core {
+        self.start_with_gate(false).await
+    }
+
+    /// The core with this switch of the gate (section 9.5).
+    async fn start_with_gate(&self, gate: bool) -> Core {
         let config = CoreConfig::new(
             "test",
             "0",
@@ -96,7 +105,8 @@ impl Harness {
                 BTreeMap::new(),
                 &[ProviderId::from(PROVIDER_A), ProviderId::from(PROVIDER_B)],
             ),
-        );
+        )
+        .with_gate(gate, &[&self.a, &self.b]);
         let core = Core::start_with(config).await.unwrap();
         self.a.hold_core_token(core.weak_token());
         self.b.hold_core_token(core.weak_token());
@@ -734,4 +744,272 @@ async fn four_stops_of_the_app_fail_no_delivery_and_no_member() {
         states(&h.sink, &lead)
     );
     h.shut_down(&core).await;
+}
+
+/// Section 18: a delivery turn that ends with two exits after four stops of
+/// the app. The stops use no automatic restart, so the two exits restart
+/// the member (two of the three automatic restarts), and the next turn
+/// completes. Each exit in a turn counts one attempt (design 4.2); the stops
+/// count none.
+#[tokio::test]
+async fn exits_after_stops_of_the_app_still_get_their_automatic_restarts() {
+    let h = Harness::new();
+    let mut turns = vec![FakeTurn::new(vec![FakeStep::StoppedByApp]); 4];
+    turns.extend(vec![FakeTurn::new(vec![FakeStep::Exit(Some(1))]); 2]);
+    h.a.script_for_text(
+        &prompt_of("lead"),
+        FakeScript {
+            turns,
+            ..FakeScript::default()
+        },
+    );
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["lead"]).await;
+    let lead = ids["lead"].clone();
+
+    let seq = post(&core, &room, "lead", "stops, then exits").await;
+    eventually(&h.sink, "the message is done", async || {
+        core.store()
+            .deliveries(&room, seq)
+            .await
+            .unwrap()
+            .iter()
+            .any(|delivery| delivery.recipient == lead && delivery.state == DeliveryState::Done)
+    })
+    .await;
+    h.wait_state(&core, &room, "lead", MemberState::Idle).await;
+
+    let delivery = core
+        .store()
+        .deliveries(&room, seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|delivery| delivery.recipient == lead)
+        .unwrap();
+    assert_eq!(delivery.attempts, 2, "each exit counts one attempt");
+    assert_eq!(resumes(&h.a, &lead), 6);
+    assert!(
+        !states(&h.sink, &lead).contains(&MemberState::Error),
+        "{:?}",
+        states(&h.sink, &lead)
+    );
+    h.shut_down(&core).await;
+}
+
+/// The text of the error of section 18, as the driver of issue 1.2 sends it.
+const HELPER_TEXT: &str = "Codex started a helper agent although the app turned them off. The app \
+     stopped Codex to end the helper agent. The other Codex agents start again by themselves. \
+     Click Retry to start this agent again.";
+
+/// Section 18, the second row: the member whose thread started a helper
+/// agent. Its driver sends `Error { HelperAgentStarted, recoverable: false }`
+/// and no `Exited`. The member goes to `error` with the text, its delivery
+/// returns to `pending` with no attempt, nothing starts it again, and Retry
+/// resumes it and delivers the message.
+#[tokio::test]
+async fn a_helper_agent_puts_its_member_in_error_until_retry() {
+    let h = Harness::new();
+    h.a.script_for_text(
+        &prompt_of("lead"),
+        FakeScript {
+            turns: vec![FakeTurn::new(vec![
+                FakeStep::Error {
+                    message: HELPER_TEXT.to_owned(),
+                    kind: ErrorKind::HelperAgentStarted,
+                    recoverable: false,
+                },
+                // The process is gone: no event follows. The drop of the
+                // driver ends this step.
+                FakeStep::Wait("never".to_owned()),
+            ])],
+            ..FakeScript::default()
+        },
+    );
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["lead"]).await;
+    let lead = ids["lead"].clone();
+
+    let seq = post(&core, &room, "lead", "the message of the helper turn").await;
+    h.wait_state(&core, &room, "lead", MemberState::Error).await;
+    let member = get_room_with(&core, room.clone())
+        .await
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|member| member.id == lead)
+        .unwrap();
+    let error = member.error.expect("the member has the error");
+    assert_eq!(error.kind, MemberErrorKind::Other);
+    assert_eq!(error.message, HELPER_TEXT);
+    eventually(&h.sink, "the delivery is pending again", async || {
+        core.store()
+            .deliveries(&room, seq)
+            .await
+            .unwrap()
+            .iter()
+            .any(|delivery| {
+                delivery.recipient == lead
+                    && delivery.state == DeliveryState::Pending
+                    && delivery.attempts == 0
+            })
+    })
+    .await;
+    assert_eq!(resumes(&h.a, &lead), 0, "nothing starts the member again");
+    assert_eq!(starts(&h.a, &lead), 1);
+
+    retry_member_with(&core, lead.clone()).await.unwrap();
+    eventually(&h.sink, "the message is done after Retry", async || {
+        core.store()
+            .deliveries(&room, seq)
+            .await
+            .unwrap()
+            .iter()
+            .any(|delivery| delivery.recipient == lead && delivery.state == DeliveryState::Done)
+    })
+    .await;
+    h.wait_state(&core, &room, "lead", MemberState::Idle).await;
+    let delivery = core
+        .store()
+        .deliveries(&room, seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|delivery| delivery.recipient == lead)
+        .unwrap();
+    assert_eq!(delivery.attempts, 0, "the helper turn counts no attempt");
+    assert_eq!(resumes(&h.a, &lead), 1, "Retry resumes the session");
+    h.shut_down(&core).await;
+}
+
+// ---------------------------------------------------------------------------
+// The switch of the gate (`docs/design-m5.md`, section 9.5)
+// ---------------------------------------------------------------------------
+
+/// The switch of `CoreConfig` reaches the store of the core, the fakes and
+/// the hub that the core starts. Only the hub with the switch on sends
+/// `RoomChanged` with the new turn count when a counted turn ends (section
+/// 16): the hub of M4 sends the count later, with the quiet flag. The unit
+/// tests `the_switch_of_the_options_reaches_the_hub_its_writer_and_its_store`
+/// (`hub/actor.rs`) and `the_switch_of_the_options_reaches_the_context_of_the_actors`
+/// (`supervisor/manager.rs`) check the other places.
+#[tokio::test]
+async fn the_switch_of_the_core_reaches_the_hub_that_it_starts() {
+    for gate in [false, true] {
+        let h = Harness::new();
+        let core = h.start_with_gate(gate).await;
+        assert_eq!(core.store().gate(), gate);
+        assert_eq!((h.a.gate(), h.b.gate()), (gate, gate));
+        let (room, ids) = h.room(&core, &["lead"]).await;
+        let lead = ids["lead"].clone();
+        let seq = post(&core, &room, "lead", "a counted turn").await;
+        eventually(&h.sink, "the message is done", async || {
+            core.store()
+                .deliveries(&room, seq)
+                .await
+                .unwrap()
+                .iter()
+                .any(|delivery| delivery.recipient == lead && delivery.state == DeliveryState::Done)
+        })
+        .await;
+        h.wait_state(&core, &room, "lead", MemberState::Idle).await;
+        let at_the_finish = h
+            .sink
+            .events()
+            .into_iter()
+            .filter(|event| {
+                matches!(event, UiEvent::RoomChanged(summary)
+                    if summary.id == room && summary.turns_used == 1 && !summary.quiet)
+            })
+            .count();
+        assert_eq!(at_the_finish, usize::from(gate), "gate {gate}");
+        h.shut_down(&core).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The moderator of a create (`docs/design-m5.md`, section 13.2)
+// ---------------------------------------------------------------------------
+
+fn new_moderator(name: &str, provider: &str) -> NewModerator {
+    NewModerator {
+        name: name.to_owned(),
+        settings: ModeratorSettings {
+            provider: ProviderId::from(provider),
+            model: None,
+            effort: None,
+            prompt: "Keep the agents on the brief.".to_owned(),
+            context_policy: None,
+            compact_threshold: None,
+        },
+    }
+}
+
+/// `create_room` refuses a spec whose moderator cannot be stored, with
+/// `invalid` and a text that tells what to correct, for each value of the
+/// switch. No room row stays. A valid moderator makes the room with the
+/// moderator row.
+#[tokio::test]
+async fn create_room_refuses_a_moderator_that_is_not_valid_with_each_switch_value() {
+    for gate in [false, true] {
+        let h = Harness::new();
+        let core = h.start_with_gate(gate).await;
+        let spec = |agents: &[&str], moderator: NewModerator| NewRoom {
+            name: "m5".to_owned(),
+            brief: String::new(),
+            repo_path: h.repo.to_string_lossy().into_owned(),
+            agents: agents.iter().map(|name| agent(name)).collect(),
+            base_branch: None,
+            settings: RoomSettings::default(),
+            moderator: Some(moderator),
+        };
+        let mut marked = spec(&["lead"], new_moderator("moderator", PROVIDER_A));
+        marked.agents[0].is_moderator = true;
+        let cases = [
+            (
+                spec(
+                    &["lead", "moderator"],
+                    new_moderator("moderator", PROVIDER_A),
+                ),
+                "the moderator and an agent have the name \"moderator\"",
+            ),
+            (
+                spec(&["lead"], new_moderator("human", PROVIDER_A)),
+                "the moderator name \"human\" is reserved",
+            ),
+            (
+                spec(&["lead"], new_moderator("Bad Name!", PROVIDER_A)),
+                "the moderator name \"Bad Name!\" is not valid",
+            ),
+            (
+                spec(&["lead"], new_moderator("moderator", "no-such-provider")),
+                "the provider of the moderator is not a provider of the app",
+            ),
+            (marked, "a room has one moderator"),
+        ];
+        for (spec, text) in cases {
+            let error = create_room_with(&core, spec).await.unwrap_err();
+            assert_eq!(
+                error.kind,
+                CommandErrorKind::Invalid,
+                "gate {gate}: {error:?}"
+            );
+            assert!(error.message.contains(text), "gate {gate}: {error:?}");
+        }
+        assert!(list_rooms_with(&core).await.unwrap().is_empty());
+
+        let snapshot = create_room_with(
+            &core,
+            spec(&["lead"], new_moderator("moderator", PROVIDER_B)),
+        )
+        .await
+        .unwrap();
+        let moderator = snapshot
+            .members
+            .iter()
+            .find(|member| member.name == "moderator")
+            .expect("the moderator row");
+        assert!(moderator.is_moderator);
+        h.shut_down(&core).await;
+    }
 }

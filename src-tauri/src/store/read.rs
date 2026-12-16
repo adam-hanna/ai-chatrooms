@@ -478,15 +478,21 @@ impl Store {
     /// The catch-up: the last `count` messages of the room with
     /// `seq < before`, in `seq` order.
     ///
+    /// M5 (`docs/design-m5.md`, section 8.2): `reader` is the member that
+    /// gets the catch-up. Issue 3.2 leaves out the messages of section 7.4
+    /// for it. Until then the read is the M4 read and does not use `reader`.
+    ///
     /// # Errors
     ///
     /// Returns a [`super::StoreError`].
     pub async fn messages_before(
         &self,
         room: &RoomId,
+        reader: &MemberId,
         before: Seq,
         count: u32,
     ) -> StoreResult<Vec<Message>> {
+        let _ = reader;
         let rows = sqlx::query(concat!(
             "SELECT * FROM (SELECT ",
             message_columns!(),
@@ -2104,7 +2110,15 @@ mod tests {
         let before = |seq, count| {
             let store = store.clone();
             let id = alpha.id.clone();
-            async move { seqs(&store.messages_before(&id, seq, count).await.unwrap()) }
+            let reader = a.id.clone();
+            async move {
+                seqs(
+                    &store
+                        .messages_before(&id, &reader, seq, count)
+                        .await
+                        .unwrap(),
+                )
+            }
         };
         assert_eq!(before(6, 3).await, vec![3, 4, 5]);
         assert_eq!(before(3, 5).await, vec![1, 2]);
@@ -2212,7 +2226,7 @@ mod tests {
             not_implemented(&store.recent_messages_of(&id, &h.id, 0).await),
             not_implemented(&store.turn_slots(&id).await),
             not_implemented(&store.turn_starts(&h.id, 0).await),
-            not_implemented(&store.messages_before(&id, 1, 1).await),
+            not_implemented(&store.messages_before(&id, &h.id, 1, 1).await),
             not_implemented(&store.templates().await),
             not_implemented(&store.template(&template).await),
             not_implemented(&store.save_template("t", &spec, false).await),

@@ -165,6 +165,7 @@ pub(super) async fn adopt_first_turn(actor: &mut Actor) -> Result<(String, Strin
     };
     let catch_up = catch_up_input(
         &actor.ctx.store,
+        &actor.member.id,
         &actor.member.name,
         &room,
         &roster,
@@ -194,6 +195,7 @@ pub(super) async fn start_fresh_first_turn(
         .map_err(read_failed)?;
     let catch_up = catch_up_input(
         &actor.ctx.store,
+        &actor.member.id,
         &actor.member.name,
         &room,
         &roster,
@@ -227,6 +229,7 @@ async fn read_room(store: &Store, id: &RoomId) -> Result<Room, DriverError> {
 /// active members (`docs/design-m2.md`, section 7.4).
 async fn catch_up_input(
     store: &Store,
+    reader: &crate::model::MemberId,
     recipient: &str,
     room: &Room,
     members: &[crate::model::Member],
@@ -236,7 +239,7 @@ async fn catch_up_input(
 ) -> Result<CatchUpInput, DriverError> {
     let messages = if count > 0 {
         store
-            .messages_before(&room.id, before, count)
+            .messages_before(&room.id, reader, before, count)
             .await
             .map_err(read_failed)?
     } else {

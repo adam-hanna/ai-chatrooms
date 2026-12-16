@@ -8,12 +8,20 @@ export type RolePreset = {
   prompt: string;
 };
 
+/**
+ * M5 (docs/design-m5.md, section 13.3): the default prompt of the moderator.
+ * The one copy of the text: the preset of the role `moderator` and the default
+ * moderator of the wizard (`DEFAULT_MODERATOR_PROMPT` of `wizard/draft.ts`)
+ * use it.
+ */
+export const MODERATOR_PROMPT =
+  "You are the moderator of this room. Keep the agents on the brief. Allow a message when it helps the work of its recipient. Redirect a message to the agent that owns the subject. Refuse a message that repeats, that is off the brief, or that only thanks. Do not write code yourself.";
+
 /** The presets, in the order of the select. */
 export const ROLE_PRESETS: readonly RolePreset[] = [
   {
     role: "moderator",
-    prompt:
-      "You are the moderator of this room. Read each message that has no clear recipient, and route it to the agent that can do the work, or answer it yourself. Keep the agents on the brief. Do not write code yourself.",
+    prompt: MODERATOR_PROMPT,
   },
   {
     role: "implementer",

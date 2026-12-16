@@ -4736,7 +4736,7 @@ async fn a_late_joiner_gets_the_catch_up_as_its_first_turn() {
     let members = h.store.members(&room.id).await.unwrap();
     let messages = h
         .store
-        .messages_before(&room.id, row.joined_seq, 2)
+        .messages_before(&room.id, &late, row.joined_seq, 2)
         .await
         .unwrap();
     assert_eq!(

@@ -11,7 +11,14 @@ import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { SettingRange } from "../../bindings/SettingRange";
 import { policyFor } from "../agentForm/context";
-import { type AgentErrors, agentErrors, hasErrors } from "../agentForm/validate";
+import { MODERATOR_PROMPT } from "../agentForm/rolePresets";
+import {
+  type AgentErrors,
+  agentErrors,
+  agentNameError,
+  hasErrors,
+  providerError,
+} from "../agentForm/validate";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 
@@ -157,9 +164,11 @@ export type WizardDraft = {
 /** M5: the default name of the moderator (`DEFAULT_MODERATOR_NAME` of the core). */
 export const DEFAULT_MODERATOR_NAME = "moderator";
 
-/** M5: the default prompt of the moderator (docs/design-m5.md, section 13.3). */
-export const DEFAULT_MODERATOR_PROMPT =
-  "You are the moderator of this room. Keep the agents on the brief. Allow a message when it helps the work of its recipient. Redirect a message to the agent that owns the subject. Refuse a message that repeats, that is off the brief, or that only thanks. Do not write code yourself.";
+/**
+ * M5: the default prompt of the moderator (docs/design-m5.md, section 13.3):
+ * the preset prompt of the role `moderator`, from its one copy.
+ */
+export const DEFAULT_MODERATOR_PROMPT = MODERATOR_PROMPT;
 
 /**
  * M5 (docs/design-m5.md, section 13.3): the moderator of a new room until the
@@ -183,11 +192,38 @@ export function defaultModerator(providers: readonly ProviderStatus[]): NewModer
   };
 }
 
+/**
+ * M5: the moderator that the room of the draft gets: the moderator of the
+ * template, else the default moderator. `null` for a draft of an earlier
+ * version with a marked agent (that agent is the moderator), or when no
+ * provider is usable.
+ */
+export function moderatorOf(
+  draft: WizardDraft,
+  providers: readonly ProviderStatus[],
+): NewModerator | null {
+  if (draft.moderator !== undefined && draft.moderator !== null) return draft.moderator;
+  if (draft.agents.some((item) => item.agent.isModerator)) return null;
+  return defaultModerator(providers);
+}
+
+/**
+ * M5: the name of the moderator of the draft, or `null`. It does not need a
+ * usable provider: an agent cannot have this name in any case.
+ */
+export function moderatorName(draft: WizardDraft): string | null {
+  if (draft.moderator !== undefined && draft.moderator !== null) return draft.moderator.name;
+  if (draft.agents.some((item) => item.agent.isModerator)) return null;
+  return DEFAULT_MODERATOR_NAME;
+}
+
 /** The errors of the draft. An agent error has the key of its agent. */
 export type DraftErrors = {
   name?: string;
   repoPath?: string;
   agents?: string;
+  /** M5: an error of the moderator of a template (its name or provider). */
+  moderator?: string;
   settings: Partial<Record<SettingKey, string>>;
   agent: Record<number, AgentErrors>;
 };
@@ -313,9 +349,14 @@ function agentOf(agent: NewAgent): NewAgent {
   };
 }
 
-/** The names of the other agents of the draft. */
+/**
+ * The names that an agent of the draft cannot have: the names of the other
+ * agents, and (M5) the name of the moderator of the room.
+ */
 export function otherNames(draft: WizardDraft, key: number): string[] {
-  return draft.agents.filter((item) => item.key !== key).map((item) => item.agent.name);
+  const names = draft.agents.filter((item) => item.key !== key).map((item) => item.agent.name);
+  const moderator = moderatorName(draft);
+  return moderator === null ? names : [...names, moderator];
 }
 
 /** Tells if the draft errors have an error. */
@@ -324,6 +365,7 @@ export function draftHasErrors(errors: DraftErrors): boolean {
     errors.name !== undefined ||
     errors.repoPath !== undefined ||
     errors.agents !== undefined ||
+    errors.moderator !== undefined ||
     Object.keys(errors.settings).length > 0 ||
     Object.keys(errors.agent).length > 0
   );
@@ -370,6 +412,18 @@ export function checkDraft(
     }
   }
 
+  // M5: the moderator of a template, by the checks of the core
+  // (`check_new_moderator`). An agent with the name of the moderator has the
+  // error at its own row (`otherNames`).
+  const moderator = moderatorOf(draft, providers);
+  if (draft.moderator !== undefined && draft.moderator !== null) {
+    const found = draft.agents.some((item) => item.agent.isModerator)
+      ? "The room has a moderator. Remove the moderator mark of the agent."
+      : (agentNameError(draft.moderator.name) ??
+        providerError(draft.moderator.settings.provider, providers));
+    if (found !== null) errors.moderator = found;
+  }
+
   for (const field of SETTING_FIELDS) {
     const error = settingError(
       draft.settings[field.key],
@@ -396,9 +450,7 @@ export function checkDraft(
       // M5 (docs/design-m5.md, section 13.3): the moderator of the template,
       // else the default moderator. A spec of an earlier version with a
       // marked agent keeps that agent as its one moderator.
-      moderator:
-        draft.moderator ??
-        (draft.agents.some((item) => item.agent.isModerator) ? null : defaultModerator(providers)),
+      moderator,
     },
   };
 }
@@ -409,6 +461,7 @@ export function errorList(draft: WizardDraft, errors: DraftErrors): string[] {
   if (errors.name !== undefined) list.push(`Room name: ${errors.name}`);
   if (errors.repoPath !== undefined) list.push(`Repository path: ${errors.repoPath}`);
   if (errors.agents !== undefined) list.push(`Agents: ${errors.agents}`);
+  if (errors.moderator !== undefined) list.push(`Moderator: ${errors.moderator}`);
   draft.agents.forEach((item, index) => {
     const found = errors.agent[item.key];
     if (found === undefined) return;
