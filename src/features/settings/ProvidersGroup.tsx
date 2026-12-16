@@ -48,10 +48,10 @@ export type ProvidersGroupProps = {
   /** Removes the CLI path setting ("Use automatic"). Rejects with a `CoreError`. */
   onClearCli(provider: string): Promise<void>;
   /**
-   * Writes the opt-in of decision 1 for one provider. The controller builds
-   * the settings from a read at the time of the send. Off returns after the
-   * release of the key route (design-m4 6.3). Rejects with a `CoreError`,
-   * after a read of the stored value.
+   * Writes the opt-in of decision 1 for one provider
+   * (`set_api_key_fallback`: the core changes only the entry of this
+   * provider). Off returns after the release of the key route (design-m4
+   * 6.3). Rejects with a `CoreError`, after a read of the stored value.
    */
   onSetApiKeyFallback(provider: string, on: boolean): Promise<void>;
   /** Removes the last result of a provider. */
@@ -226,8 +226,10 @@ function ProviderSection(props: {
     status.credential !== "subscription" &&
     status.install.state === "installed" &&
     login.length > 0;
-  const canClear =
-    status.source === "setting" || status.install.state === "configured_path_missing";
+  // Only the setting `cli.path.<id>` can be removed. A missing file that the
+  // override variable names has `source: "override"` (design-m4 6.3, "As
+  // built"): Use automatic would not change it.
+  const canClear = status.source === "setting";
 
   function cancel(): void {
     setConfirming(false);

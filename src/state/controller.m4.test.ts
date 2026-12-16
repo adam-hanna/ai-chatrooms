@@ -213,7 +213,8 @@ describe("the saves and the calls of M4", () => {
     await flush();
     const save = controller.setApiKeyFallback("a", true);
     await flush();
-    expect(core.calls("setProviderSettings")).toEqual([[{ apiKeyFallback: { a: true } }]]);
+    // Only the provider and its value go to the core (issue #357).
+    expect(core.calls("setApiKeyFallback")).toEqual([["a", true]]);
     // As at a read of the providers, an event during the call waits, and
     // comes after the answer.
     const event = [provider("a", { catalogNote: "event" })];
@@ -222,12 +223,12 @@ describe("the saves and the calls of M4", () => {
     const seen: unknown[] = [];
     controller.subscribe(() => seen.push(controller.getState().providers));
     const answer = [provider("a", { catalogNote: "answer" }), provider("b")];
-    core.resolve("setProviderSettings", answer);
+    core.resolve("setApiKeyFallback", answer);
     await save;
     expect(seen).toContainEqual(answer);
     expect(controller.getState().providers).toEqual(event);
-    // The page, the read before the write and the read after it.
-    expect(core.log.filter((step) => step === "getProviderSettings")).toHaveLength(3);
+    // The page and the read after the write: no read before it.
+    expect(core.log.filter((step) => step === "getProviderSettings")).toHaveLength(2);
   });
 
   test("each other call goes to its command", async () => {
@@ -289,10 +290,10 @@ describe("room://deleted", () => {
   });
 });
 
-// Issue 5.1, review of PR #354 (P0-1): `set_provider_settings` writes the
-// whole map, so the UI must never send a value of another provider that it
-// read before a change. The controller runs one change at a time, builds the
-// map from a read at the time of the send, and reads again after it.
+// Issue 5.1, review of PR #354 (P0-1), and issue #357: the UI never sends a
+// value of another provider. The controller runs one change at a time, sends
+// only the provider and its new value (`set_api_key_fallback`: the core
+// changes one entry under its lock), and reads the settings again after it.
 describe("the changes of the provider settings (issue 5.1)", () => {
   async function onSettingsPage() {
     const ready = await started();
@@ -302,13 +303,12 @@ describe("the changes of the provider settings (issue 5.1)", () => {
     return ready;
   }
 
-  test("A off in flight, then B on: B is refused and sends nothing; a later B carries a: false", async () => {
+  test("A off in flight, then B on: B is refused and sends nothing; a later B sends only B", async () => {
     const { core, controller } = await onSettingsPage();
     // The core stores {a: true} at the start of this case.
     const offA = controller.setApiKeyFallback("a", false);
-    core.resolve("getProviderSettings", { apiKeyFallback: { a: true } });
     await flush();
-    expect(core.calls("setProviderSettings")).toEqual([[{ apiKeyFallback: { a: false } }]]);
+    expect(core.calls("setApiKeyFallback")).toEqual([["a", false]]);
     expect(controller.getState().providerChange.running).toEqual({
       provider: "a",
       kind: "key-off",
@@ -318,41 +318,38 @@ describe("the changes of the provider settings (issue 5.1)", () => {
       new CoreError("invalid", PROVIDER_CHANGE_RUNS),
     );
     // Nothing is read, nothing is sent, nothing waits in a queue.
-    expect(core.log.filter((step) => step === "setProviderSettings")).toHaveLength(1);
-    expect(core.log.filter((step) => step === "getProviderSettings")).toHaveLength(2);
-    core.resolve("setProviderSettings", [provider("a")]);
+    expect(core.log.filter((step) => step === "setApiKeyFallback")).toHaveLength(1);
+    expect(core.log.filter((step) => step === "getProviderSettings")).toHaveLength(1);
+    core.resolve("setApiKeyFallback", [provider("a")]);
     await flush();
     core.resolve("getProviderSettings", { apiKeyFallback: { a: false } });
     await offA;
     expect(controller.getState().providerChange.running).toBeNull();
-    // B again: the map comes from the core, so A stays off.
+    // B again: only B goes to the core, so A stays as the core has it.
     const onB = controller.setApiKeyFallback("b", true);
-    core.resolve("getProviderSettings", { apiKeyFallback: { a: false } });
     await flush();
-    expect(core.calls("setProviderSettings")).toEqual([
-      [{ apiKeyFallback: { a: false, b: true } }],
-    ]);
-    core.resolve("setProviderSettings", [provider("a"), provider("b")]);
+    expect(core.calls("setApiKeyFallback")).toEqual([["b", true]]);
+    core.resolve("setApiKeyFallback", [provider("a"), provider("b")]);
     await flush();
     core.resolve("getProviderSettings", { apiKeyFallback: { a: false, b: true } });
     await onB;
+    expect(controller.getState().providerSettings).toEqual({
+      apiKeyFallback: { a: false, b: true },
+    });
   });
 
-  test("the map comes from the core, not from an old state after a failed read", async () => {
+  test("a failed read after a change keeps its error until a read works", async () => {
     const { core, controller } = await onSettingsPage();
-    // The state holds {a: true}.
     const first = controller.setApiKeyFallback("a", true);
-    core.resolve("getProviderSettings", { apiKeyFallback: {} });
     await flush();
-    core.resolve("setProviderSettings", [provider("a")]);
+    core.resolve("setApiKeyFallback", [provider("a")]);
     await flush();
     core.resolve("getProviderSettings", { apiKeyFallback: { a: true } });
     await first;
     // A off: the write works, but the read after it fails.
     const offA = controller.setApiKeyFallback("a", false);
-    core.resolve("getProviderSettings", { apiKeyFallback: { a: true } });
     await flush();
-    core.resolve("setProviderSettings", [provider("a")]);
+    core.resolve("setApiKeyFallback", [provider("a")]);
     await flush();
     core.reject("getProviderSettings", { kind: "database", message: "locked" });
     await offA;
@@ -362,30 +359,32 @@ describe("the changes of the provider settings (issue 5.1)", () => {
     expect(controller.getState().settingsErrors.providerSettings).toEqual(
       new CoreError("database", "locked"),
     );
-    // A toggle of B still builds its map from a new read of the core.
+    // A later change sends only its own provider, and its read clears the error.
     const onB = controller.setApiKeyFallback("b", true);
-    core.resolve("getProviderSettings", { apiKeyFallback: { a: false } });
     await flush();
-    expect(core.calls("setProviderSettings")).toEqual([
-      [{ apiKeyFallback: { a: false, b: true } }],
-    ]);
-    core.resolve("setProviderSettings", []);
+    expect(core.calls("setApiKeyFallback")).toEqual([["b", true]]);
+    core.resolve("setApiKeyFallback", []);
     await flush();
     core.resolve("getProviderSettings", { apiKeyFallback: { a: false, b: true } });
     await onB;
     expect(controller.getState().settingsErrors.providerSettings).toBeNull();
   });
 
-  test("a failed read before the write sends nothing and rejects", async () => {
+  test("a refused change (the core cannot read its settings) still reads the settings again", async () => {
+    // The core reads the stored map under its lock; a failed read writes
+    // nothing and fails the command (issue #357).
     const { core, controller } = await onSettingsPage();
     const onB = controller.setApiKeyFallback("b", true);
-    core.reject("getProviderSettings", { kind: "database", message: "locked" });
+    await flush();
+    core.reject("setApiKeyFallback", { kind: "database", message: "locked" });
+    await flush();
+    core.resolve("getProviderSettings", { apiKeyFallback: {} });
     await expect(onB).rejects.toEqual(new CoreError("database", "locked"));
-    expect(core.calls("setProviderSettings")).toEqual([]);
-    expect(controller.getState().settingsErrors.providerSettings).toEqual(
-      new CoreError("database", "locked"),
-    );
+    expect(controller.getState().providerSettings).toEqual({ apiKeyFallback: {} });
     expect(controller.getState().providerChange.running).toBeNull();
+    expect(controller.getState().providerChange.results).toEqual({
+      b: { kind: "key-on", error: new CoreError("database", "locked") },
+    });
   });
 
   test("a write that fails still reads the settings again", async () => {
@@ -393,9 +392,8 @@ describe("the changes of the provider settings (issue 5.1)", () => {
     // not end in time (docs/design-m4.md, section 6.3).
     const { core, controller } = await onSettingsPage();
     const offA = controller.setApiKeyFallback("a", false);
-    core.resolve("getProviderSettings", { apiKeyFallback: { a: true } });
     await flush();
-    core.reject("setProviderSettings", {
+    core.reject("setApiKeyFallback", {
       kind: "unavailable",
       message: "The setting is off. 1 agent did not confirm in time.",
     });
@@ -447,9 +445,7 @@ describe("the changes of the provider settings (issue 5.1)", () => {
       new CoreError("invalid", PROVIDER_CHANGE_RUNS),
     );
     expect(core.log.filter((step) => step === "chooseCliPath")).toHaveLength(1);
-    core.resolve("getProviderSettings", { apiKeyFallback: { a: true } });
-    await flush();
-    core.resolve("setProviderSettings", []);
+    core.resolve("setApiKeyFallback", []);
     await flush();
     core.resolve("getProviderSettings", { apiKeyFallback: { a: false } });
     await offA;

@@ -1,8 +1,9 @@
 //! Commands about the providers (`docs/design.md`, section 8.2).
 //!
 //! M4 (`docs/design-m4.md`, sections 6 and 14.1, issue 3.2):
-//! `choose_cli_path`, `clear_cli_path`, `get_provider_settings` and
-//! `set_provider_settings`, and the `release_key_route` call of
+//! `choose_cli_path`, `clear_cli_path`, `get_provider_settings`,
+//! `set_provider_settings` and `set_api_key_fallback` (issue #357), and the
+//! `release_key_route` call of
 //! `list_providers { refresh: true }`. No command takes a path: the core
 //! opens the file panel itself (section 6.5).
 //!
@@ -16,7 +17,7 @@ use tauri::{AppHandle, Manager as _, Runtime, State};
 
 use super::support::{ready, store_error, supervisor_error};
 
-use crate::cli_env::service::CliPathError;
+use crate::cli_env::service::{CliPathError, SettingsLock};
 use crate::error::{CommandError, ErrorKind};
 use crate::model::{
     CredentialState, ModelOption, ModelOptions, ProviderId, ProviderSettings, ProviderStatus,
@@ -286,7 +287,9 @@ pub async fn get_provider_settings_with(core: &Core) -> Result<ProviderSettings,
 
 /// M4: writes the provider settings. For each provider that is off, it
 /// calls `SupervisorHandle::release_key_route` and returns after it (section
-/// 6.3). Returns the statuses after a refresh.
+/// 6.3). Returns the statuses after a refresh. The map replaces the stored
+/// one: a provider that the map does not name goes off. It cannot turn an
+/// opt-in on: [`set_api_key_fallback`] does that (issue #357).
 ///
 /// # Errors
 ///
@@ -300,29 +303,24 @@ pub async fn set_provider_settings(
 }
 
 /// The body of [`set_provider_settings`] (`docs/design-m4.md`, section 6.3,
-/// "The command"). The order is the guarantee:
+/// "The command" and "One change at a time"). It holds the lock of the
+/// provider settings (`ProviderService::lock_settings`) from its read to the
+/// end of its refresh.
 ///
-/// 1. Write the setting. From now on each `ProviderService::ready` reads the
-///    new value, so an actor that starts or launches again after this step
-///    never gets the key.
-/// 2. For each provider that is off in the new settings, call
-///    `release_key_route` and wait for it (the review of PR #349, P2-1: also
-///    when the stored value was off before, so that a retry after a
-///    timeout, or a second "off" while the first one waits, returns only
-///    after a release). The calls run at the same time. When they return,
-///    no turn, compaction, handoff turn or apply step starts on the key. A
-///    turn that started before it ends as normal (it was already paid), and
-///    its member drops the driver at its end. A release does nothing to a
-///    member with no driver or with a driver on the subscription.
-/// 3. Refresh the statuses and return them.
+/// The rule of issue #357: this command never turns an opt-in on. A map with
+/// `true` for a provider whose stored value is not `true` is refused with
+/// `invalid` and writes nothing. Only [`set_api_key_fallback`], the explicit
+/// action of the user for one provider, turns an opt-in on. A stale map of
+/// another caller thus cannot turn a provider on. A `true` that equals the
+/// stored value, and each `false` (or a missing entry), is allowed; a
+/// provider that the map does not name goes off and is released. The
+/// command reads the stored value only when the map has a `true`: a save
+/// that turns each provider off works also when the store cannot be read. A
+/// failed read with a `true` in the map fails the command and writes
+/// nothing.
 ///
-/// A release that does not end in `Limits::start` gives an `unavailable`
-/// error: "The settings are saved. <n> agents did not confirm in time that
-/// they stopped using the API key of <providers> ('Use my API key' is off
-/// for them); …". It names only the providers whose release was late, so it
-/// is true also when the same save turned another provider on (the review
-/// of PR #354). The settings stay saved, and each command stays in the
-/// inbox of its actor.
+/// Then the steps of [`write_release_refresh`], with each provider that is
+/// off in the new settings released.
 ///
 /// # Errors
 ///
@@ -333,20 +331,165 @@ pub async fn set_provider_settings_with(
 ) -> Result<Vec<ProviderStatus>, CommandError> {
     const COMMAND: &str = "set_provider_settings";
     tracing::debug!(command = COMMAND, "command");
-    core.store()
-        .set_provider_settings(&settings)
+    let lock = core.providers().lock_settings().await;
+    let on: Vec<&ProviderId> = settings
+        .api_key_fallback
+        .iter()
+        .filter(|(_, on)| **on)
+        .map(|(provider, _)| provider)
+        .collect();
+    if !on.is_empty() {
+        let stored = lock
+            .read()
+            .await
+            .map_err(|error| store_error(COMMAND, error))?;
+        let refused: Vec<&ProviderId> = on
+            .into_iter()
+            .filter(|provider| {
+                !stored
+                    .api_key_fallback
+                    .get(*provider)
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .collect();
+        if !refused.is_empty() {
+            tracing::debug!(
+                command = COMMAND,
+                providers = refused.len(),
+                "the command failed: the map turns an API-key opt-in on"
+            );
+            return Err(CommandError::new(
+                ErrorKind::Invalid,
+                turn_on_refused_text(core, &refused),
+            ));
+        }
+    }
+    write_release_refresh(core, COMMAND, lock, &settings, |_| true).await
+}
+
+/// M4: turns the opt-in "Use my API key" of one provider on or off
+/// (decision 1, section 6.3, issue #357). Returns the statuses after the
+/// release (off only) and a refresh.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn set_api_key_fallback(
+    core: State<'_, CoreState>,
+    provider: ProviderId,
+    on: bool,
+) -> Result<Vec<ProviderStatus>, CommandError> {
+    set_api_key_fallback_with(&*ready(&core, "set_api_key_fallback").await?, provider, on).await
+}
+
+/// The body of [`set_api_key_fallback`]. Under the lock of the provider
+/// settings it reads the stored settings, changes the entry of `provider`
+/// only, and then does the steps of [`write_release_refresh`]: off releases
+/// the key route of `provider` (also when it was off before, as
+/// [`set_provider_settings_with`] does); on releases nothing. The entries of
+/// the other providers are the stored ones at the time of the write, so a
+/// change of one provider never loses or changes the value of another.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]: `not_found` for an unknown provider (nothing
+/// is read or written); a store error when the read fails (nothing is
+/// written); `unavailable` when a release did not end in time (the setting
+/// is saved).
+pub async fn set_api_key_fallback_with(
+    core: &Core,
+    provider: ProviderId,
+    on: bool,
+) -> Result<Vec<ProviderStatus>, CommandError> {
+    const COMMAND: &str = "set_api_key_fallback";
+    tracing::debug!(command = COMMAND, provider = %provider, on, "command");
+    if core.providers().capabilities(&provider).is_none() {
+        tracing::debug!(command = COMMAND, provider = %provider, "the command failed: unknown provider");
+        return Err(CommandError::new(
+            ErrorKind::NotFound,
+            format!("unknown provider {provider}"),
+        ));
+    }
+    let lock = core.providers().lock_settings().await;
+    let mut settings = lock
+        .read()
         .await
         .map_err(|error| store_error(COMMAND, error))?;
+    settings.api_key_fallback.insert(provider.clone(), on);
+    write_release_refresh(core, COMMAND, lock, &settings, |id| id == &provider).await
+}
+
+/// The text of a refused `set_provider_settings` that turns an opt-in on.
+fn turn_on_refused_text(core: &Core, refused: &[&ProviderId]) -> String {
+    let statuses = core.providers().statuses();
+    let names: Vec<String> = refused
+        .iter()
+        .map(|provider| {
+            statuses
+                .iter()
+                .find(|status| &status.id == *provider)
+                .map_or_else(
+                    || provider.to_string(),
+                    |status| status.display_name.clone(),
+                )
+        })
+        .collect();
+    format!(
+        "The settings are not saved: 'Use my API key' is off for {} in the saved settings. \
+         Only the toggle of one provider turns it on (set_api_key_fallback).",
+        names.join(", ")
+    )
+}
+
+/// The common steps of the two commands that write the provider settings
+/// (`docs/design-m4.md`, section 6.3, "The command"). It holds `lock` until
+/// it returns. The order is the guarantee:
+///
+/// 1. Write the setting. From now on each `ProviderService::ready` reads the
+///    new value, so an actor that starts or launches again after this step
+///    never gets the key.
+/// 2. For each known provider that is off in the new settings and that
+///    `release` selects, call `release_key_route` and wait for it (the
+///    review of PR #349, P2-1: also when the stored value was off before, so
+///    that a retry after a timeout, or a second "off" while the first one
+///    waits, returns only after a release). The calls run at the same time.
+///    When they return, no turn, compaction, handoff turn or apply step
+///    starts on the key. A turn that started before it ends as normal (it
+///    was already paid), and its member drops the driver at its end. A
+///    release does nothing to a member with no driver or with a driver on
+///    the subscription.
+/// 3. Refresh the statuses and return them.
+///
+/// A release that does not end in `Limits::start` gives an `unavailable`
+/// error: "The settings are saved. <n> agents did not confirm in time that
+/// they stopped using the API key of <providers> ('Use my API key' is off
+/// for them); …". It names only the providers whose release was late, so it
+/// is true also when the same save turned another provider on (the review
+/// of PR #354). The settings stay saved, and each command stays in the
+/// inbox of its actor.
+async fn write_release_refresh(
+    core: &Core,
+    command: &'static str,
+    lock: SettingsLock<'_>,
+    settings: &ProviderSettings,
+    release: impl Fn(&ProviderId) -> bool,
+) -> Result<Vec<ProviderStatus>, CommandError> {
+    lock.write(settings)
+        .await
+        .map_err(|error| store_error(command, error))?;
     let off: Vec<(ProviderId, String)> = core
         .providers()
         .statuses()
         .into_iter()
         .filter(|status| {
-            !settings
-                .api_key_fallback
-                .get(&status.id)
-                .copied()
-                .unwrap_or(false)
+            release(&status.id)
+                && !settings
+                    .api_key_fallback
+                    .get(&status.id)
+                    .copied()
+                    .unwrap_or(false)
         })
         .map(|status| (status.id, status.display_name))
         .collect();
@@ -362,13 +505,14 @@ pub async fn set_provider_settings_with(
         match result {
             Ok(()) => {}
             Err(SupervisorError::Timeout(count)) => late.push((name, count)),
-            Err(error) => return Err(supervisor_error(COMMAND, error)),
+            Err(error) => return Err(supervisor_error(command, error)),
         }
     }
     let statuses = core.providers().refresh_now().await;
+    drop(lock);
     if let Some(text) = release_timeout_text(&late) {
         tracing::warn!(
-            command = COMMAND,
+            command,
             providers = late.len(),
             "agents did not confirm the release of the key route in time"
         );
