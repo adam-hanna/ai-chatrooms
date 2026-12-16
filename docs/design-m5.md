@@ -1377,13 +1377,13 @@ The PR of this document makes these changes. Each changed PRD passage names its 
 | 6 | PRD 7 | 7.1 (`decision`, the depth of a notice), 7.2 and 7.3 (new), 7.4 (the gate delivery, the M5 input forms after the M1 example), 7.5 (the new rows) |
 | 7 | PRD 8 | 8.2 (the folder of the moderator), 8.3 (the M5 card after the current blocks, which the template tests still read), 8.4 (the prompts in the re-injection) |
 | 8 | PRD 9 | The tool table: `allow`, `redirect`, `refuse`; `send`, `members`, `read_log` |
-| 9 | PRD 10 | The three columns, the new values, and the note on M5 |
+| 9 | PRD 10 | The five columns, the new values, and the note on M5 |
 | 10 | PRD 11 | 11.1 to 11.4, 11.6 and 11.8 |
 | 11 | PRD 12 | The gate, the moderator with no repository access, the helper agents |
 | 12 | PRD 13, 14 | The row "M5 Moderated rooms"; "A change of the moderator in a running room" leaves "After v1"; the test requirements; the risks |
 | 13 | `AGENTS.md` | "Current state" (the M5 row), the vocabulary, the rules (the gate, the notice, one moderator, the moderator with no repository work, the helper agents), the test rules, the live test files |
 
-Three PRD blocks stay as they are in this PR, because tests compare them with the templates and the renderer: the first code block of 8.3, the block after "The moderator's card adds:", and the example of 7.4. The issue that changes the templates replaces them with the M5 text that follows them.
+Three PRD blocks stay as they are in this PR, because tests compare them with the templates and the renderer: the first code block of 8.3, the block after "The moderator's card adds:", and the example of 7.4. Issue 1.3, which changes the templates, replaces the two blocks of 8.3 with the M5 blocks that follow them. The example of 7.4 stays: an input with no gate item and no new prompt has the M1 form.
 
 ## 22. Open points for the owner
 
@@ -1433,7 +1433,7 @@ File ownership check (the full lists are in the drafts):
 
 - Wave 0, step 1: 0.1a owns `model/**`, `src/bindings/**`, the new migration, `store/{mod,rows}.rs` and the signatures in `store/{hub,read}.rs`, `catalog/**` (the field), `cli_env/service.rs` (the fill of the field), `drivers/fake.rs`, `drivers/fake/tests.rs`, and the smallest edits that keep the tree compiling in `hub/moderation.rs`, `bus_mcp/tools.rs` and `src/features/**`. 0.2 owns `tests/live_m5_checks.rs`, `docs/drivers.md`, new fixtures.
 - Wave 0, step 2: 0.1b owns `hub/{mod,actor}.rs`, the stubs in `hub/{moderation,lifecycle,members,guardrails,batch}.rs`, `supervisor/{mod,manager}.rs`, `supervisor/machine/mod.rs`, `supervisor/actor/mod.rs`, `supervisor/turn_input.rs` (the rename of the variant only), `state.rs` (the switch), `command_list.rs`, `commands/{members,moderation}.rs`, `src/core/**`, `src/state/**`, `src/features/wizard/draft.ts` (the default moderator), `src/features/agentForm/AgentForm.tsx` (the check box goes), `tests/m1_scenario.rs`.
-- Wave 1: `hub/{routing,moderation,guardrails}.rs`, the draft checks of `hub/validate.rs`, `store/{hub,read}.rs`, `templates/notice.txt`, `tests/hub_gate.rs`; `drivers/codex/**`, `tests/codex_driver.rs`; `supervisor/{card,turn_input}.rs`, `hub/batch.rs`, `templates/{protocol_card,moderator_card}.txt`, the three PRD blocks.
+- Wave 1: `hub/{routing,moderation,guardrails}.rs`, the draft checks of `hub/validate.rs`, `store/{hub,read}.rs`, `templates/notice.txt`, `tests/hub_gate.rs`; `drivers/codex/**`, `tests/codex_driver.rs`; `supervisor/{card,turn_input}.rs`, `hub/batch.rs`, `templates/{protocol_card,moderator_card}.txt`, the two card blocks of PRD 8.3.
 - Wave 2: `hub/{lifecycle,members}.rs`, the room and member checks of `hub/validate.rs`, the member writes of `store/hub.rs`, `store/templates.rs`, `commands/{members,rooms,templates,worktrees}.rs`, `tests/hub_moderator.rs`; `supervisor/actor/**`, `supervisor/machine/approval.rs`, `supervisor/manager.rs` (the replace only), `tests/supervisor_moderator.rs`; `bus_mcp/**`.
 - Wave 3: `src/features/{agentForm,members}/**`, `src/features/roomSettings/Modal.tsx`; `src/features/{timeline,room,composer,sidebar}/**`, `src/features/roomSettings/**` but `Modal.tsx`; `hub/actor.rs` and `state.rs` (the switch goes), each test file of M1 to M4 under `src-tauri/tests/` and each test module under `src-tauri/src/` that the rules change.
 - Wave 4: `src/features/{wizard,settings,templates}/**`; `tests/m5_scenario.rs`, `tests/common/**`; `tests/hub_property.rs`.
