@@ -806,7 +806,7 @@ async function runSwitches(
     chooseCliPath: unused,
     clearCliPath: unused,
     getProviderSettings: unused,
-    setProviderSettings: unused,
+    setApiKeyFallback: unused,
     getRoomDefaults: unused,
     setRoomDefaults: unused,
     getNotificationSettings: unused,

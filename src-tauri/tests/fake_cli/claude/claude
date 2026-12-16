@@ -274,7 +274,7 @@ on_initialize() {
     esac
     account='"account":{"email":"fake.user@example.com","organization":"Fake Org","subscriptionType":"<subscriptionType>","apiProvider":"firstParty"}'
     case "$scenario" in
-        route_api_key) account='"account":{"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY","tokenSource":"claude.ai"}' ;;
+        route_api_key | route_api_key_credit) account='"account":{"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY","tokenSource":"claude.ai"}' ;;
         route_bedrock) account='"account":{"apiProvider":"bedrock"}' ;;
         no_credential) account='"account":{"apiProvider":"firstParty","tokenSource":"none"}' ;;
     esac
@@ -467,6 +467,13 @@ on_user() {
             ;;
         route_change)
             replay | sed 's/"apiKeySource":"none"/"apiKeySource":"ANTHROPIC_API_KEY"/'
+            ;;
+        route_api_key_credit)
+            # #371: the init of a turn on the key, then the lines of the L5
+            # run on an account with no credit.
+            replay | sed -n '1p' | sed 's/"apiKeySource":"none"/"apiKeySource":"ANTHROPIC_API_KEY"/'
+            sed "s/00000000-0000-0000-0000-000000000000/$session/g" \
+                "$here/../../fixtures/claude-2.1.341/api-key-refused/lines.jsonl"
             ;;
         stray_then_slow_result)
             replay | sed -n '1,2p'

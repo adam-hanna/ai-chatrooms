@@ -1722,6 +1722,38 @@ mod tests {
         );
     }
 
+    /// #371: a release that waits for the end of a turn on the key, then a
+    /// refused API key in that turn: the member stops in `error` with its
+    /// own kind, the driver is dropped, and the owed release ends. Retry
+    /// launches the session again with a new check of the route.
+    #[test]
+    fn a_refused_key_while_a_release_is_owed_drops_the_driver() {
+        let mut m = running_on_key();
+        assert!(release(&mut m).is_empty());
+        assert!(m.session.release_owed);
+        let effects = main(step(
+            &mut m,
+            Input::Driver(DriverEvent::Error {
+                message: "refused".into(),
+                kind: crate::drivers::ErrorKind::ApiKeyRefused,
+                recoverable: false,
+            }),
+        ));
+        assert!(effects.contains(&Effect::DropDriver), "{effects:?}");
+        assert!(!has(&effects, starts_work), "{effects:?}");
+        assert_eq!(m.state(), MemberState::Error);
+        assert_eq!(
+            m.status().error.map(|error| error.kind),
+            Some(crate::model::MemberErrorKind::ApiKeyRefused)
+        );
+        assert!(!m.session.release_owed);
+        assert!(release(&mut m).is_empty());
+        assert_eq!(
+            main(step(&mut m, Input::Retry)),
+            vec![Effect::Resume(SessionId::from("s0"))]
+        );
+    }
+
     /// `error` with a call pending: `advance` drops the driver when the call
     /// ends, and nothing starts work on it.
     #[test]

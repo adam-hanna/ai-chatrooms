@@ -95,6 +95,10 @@ pub struct ProviderService {
     /// Held while the file panel of "Choose CLI…" is open: one panel at a
     /// time (the review of PR #349, P3-4).
     panel: tokio::sync::Mutex<()>,
+    /// Held by each write of the provider settings (issue #357): one
+    /// command that changes them at a time, from its read to its refresh.
+    /// `ready` and the supervisor never take it (see [`Self::lock_settings`]).
+    settings_lock: tokio::sync::Mutex<()>,
     store: Store,
     events: Arc<dyn EventSink>,
     /// The spawner of the core: each CLI run is a recorded child.
@@ -111,6 +115,39 @@ pub struct ProviderService {
     ready_override: Mutex<Option<(Arc<AgentEnv>, Route)>>,
     /// The result of the last refresh, in the order of `factories`.
     checks: Mutex<Vec<Check>>,
+}
+
+/// The right to read and write the provider settings, from
+/// [`ProviderService::lock_settings`]. The provider settings commands write
+/// only through it.
+pub struct SettingsLock<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    store: &'a Store,
+}
+
+impl SettingsLock<'_> {
+    /// The stored provider settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::store::StoreError`] when the read fails. Unlike
+    /// `ready`, a writer does not read an error as "each opt-in off": a
+    /// write built on a failed read could lose a value.
+    pub async fn read(&self) -> crate::store::StoreResult<crate::model::ProviderSettings> {
+        self.store.provider_settings().await
+    }
+
+    /// Writes the provider settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::store::StoreError`].
+    pub async fn write(
+        &self,
+        settings: &crate::model::ProviderSettings,
+    ) -> crate::store::StoreResult<()> {
+        self.store.set_provider_settings(settings).await
+    }
 }
 
 /// Where the last refresh found the CLI of one provider.
@@ -195,6 +232,7 @@ impl ProviderService {
             refresh_lock: tokio::sync::Mutex::new(()),
             refreshes: AtomicU64::new(0),
             panel: tokio::sync::Mutex::new(()),
+            settings_lock: tokio::sync::Mutex::new(()),
             store,
             events,
             spawner,
@@ -246,6 +284,22 @@ impl ProviderService {
     /// panel is open: a second click opens no second panel.
     pub fn panel(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.panel.try_lock().ok()
+    }
+
+    /// The lock of the provider settings (decision 1; `docs/design-m4.md`,
+    /// section 6.3, "One change at a time"). Each command that writes the
+    /// settings holds it from its read of the stored value to the end of
+    /// its refresh, so that two writes never mix and the answer of each
+    /// command shows its own change. A second command waits for the first:
+    /// at most the time limit of the releases (`Limits::start`) plus one
+    /// refresh. The supervisor never waits for this lock: `ready` reads the
+    /// settings from the store with no lock, so a launch during a long
+    /// release is never blocked, and a release can never wait for a command.
+    pub async fn lock_settings(&self) -> SettingsLock<'_> {
+        SettingsLock {
+            _guard: self.settings_lock.lock().await,
+            store: &self.store,
+        }
     }
 
     /// The test hook of the join: the count of refreshes that ended.

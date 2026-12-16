@@ -3091,7 +3091,7 @@ This covers a member with a worktree (the worktree is the project root, because 
 | `approval_policy`, `sandbox_mode`, `sandbox_workspace_write` | The driver sends `approvalPolicy` and `sandbox` on each open and `approvalPolicy` and `sandboxPolicy` on each `turn/start`. `approval_policy = "untrusted"` in any layer fails the open ("no longer supported"). |
 | Hooks | A hook of a project layer runs only when the user layer holds a trust hash for that hook (`codex-rs/hooks/src/engine/discovery.rs`, `config_rules.rs`). A project layer cannot set the hash. |
 | `approvals_reviewer` | The driver sends `approvalsReviewer: "user"` on each `thread/start`, `thread/resume` and `turn/start` (`ThreadStartParams`, `ThreadResumeParams`, `TurnStartParams`). The parameter comes before the configuration layers. The `thread/start` and `thread/resume` results report the reviewer of the thread (`approvalsReviewer`). Another value fails the start with `InvalidConfig`. A managed requirement that does not allow `user` fails the open. Not tested live. |
-| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. A rule applies to the commands of the agent. A command that an allow rule matches gets no approval request, and Codex runs it outside the sandbox (`core/src/exec_policy.rs`). Since #370 only for a repository that the user trusts: the rules come from the enabled layers only. |
+| Rules (`.codex/rules/*.rules`) | They load with the layer, as before #368. A rule applies to the commands of the agent. A command that an allow rule matches gets no approval request, and Codex runs it outside the sandbox (`core/src/exec_policy.rs`). Since #370 only for a repository that the user trusts: the rules come from the enabled layers only. Tested live: `trust4` (trusted, the rule applied) and `trust3r` (not trusted, the rule did not apply). |
 | `shell_environment_policy` | It sets the environment of each command of the agent. This includes a command that the user accepts, which runs with no sandbox (PRD 12, "Allow once is wide on Codex"). Since #370 only for a repository that the user trusts. |
 | `plugins` | A project layer can turn an installed plugin on or off. The MCP servers of a plugin are in no `mcp_servers` table, so the driver cannot turn them off by name. The check after the start is the only barrier. Not tested. |
 | Not checked | `permissions` and `default_permissions` (permission profiles) against the `sandbox` of the open, `allow_login_shell`, `features.*` other than `apps`. The driver sends `sandboxPolicy` on each `turn/start`. |
@@ -3099,11 +3099,19 @@ This covers a member with a worktree (the worktree is the project root, because 
 
 ### Repository trust (#370)
 
-The owner decided on 2026-12-15 that the user decides the trust of the settings of each repository in the app; the default is "not trusted" (`docs/design-m4.md`, section 20). The driver gets `LaunchConfig.repo_trust` on each start and resume. Each row below is from the vendor documentation or source (section 20.3 of the design names each source). **Not tested live** (live checks T1 to T4, section 20.8).
+The owner decided on 2026-12-15 that the user decides the trust of the settings of each repository in the app; the default is "not trusted" (`docs/design-m4.md`, section 20). The driver gets `LaunchConfig.repo_trust` on each start and resume. Each row below is from the vendor documentation or source (section 20.3 of the design names each source). **Tested live** on 15 December 2026 with the groups `trust1` to `trust4`, `trust3b` and `trust3r` of `live_m4` (codex-cli 0.177.4, claude 2.1.341; "The trust groups `trust1` to `trust4` (#370)" below):
+
+- The launch settings of each row below, at each start and resume.
+- A trusted repository: Claude Code ran the project hooks and loaded `CLAUDE.md`, the project skill and the output style; Codex loaded `AGENTS.md` (`instructionSources`), and its project allow rule let the command run with no request.
+- A repository that is not trusted: no project hook, skill, output style or MCP server; the Claude Code allow rule did not apply (`touch` asked the app); no Codex `AGENTS.md` (`instructionSources` empty in `trust3`, `trust3b` and `trust3r`).
+- **The rule of an untrusted Codex repository does not apply** (`trust3r`): with the allow rule for `touch allowed.txt` in `.codex/rules/`, the command asked the app, Codex proposed the amendment `["touch", "allowed.txt"]` (no allow rule was in effect), and no file was made.
+- For a trusted Claude Code repository, the allow rule of the committed `.claude/settings.json` did not apply (the trust dialog of Claude Code was not accepted for the folder).
+
+**Not answered live:** whether `CLAUDE.md` or `AGENTS.md` loads with `--setting-sources user` when the agent does not read it first (the agent read both files first, as the note of the app tells it).
 
 | CLI | Not trusted | Trusted | Source |
 | --- | --- | --- | --- |
-| Claude Code | `--setting-sources user` on each start and resume, each preset. No project or local settings file, no project `CLAUDE.md`, `CLAUDE.local.md`, rules, skills, commands or subagents (documented); `AGENTS.md` and `.claude/output-styles/` expected not to load (not documented). The user settings stay, with their deny rules and hooks; the auto memory of the project folder and the global configuration file still load. | No `--setting-sources` (as before). In `-p` mode the hooks, `env` and helpers apply; the allow rules of `.claude/settings.json` only after the CLI's own trust dialog was accepted for the folder; the allow rules of an untracked `.claude/settings.local.json` apply. | CLI reference, settings, permissions ("What runs before you trust a folder"), Agent SDK `settingSources`, memory; M0 spike above (`--setting-sources user`: no project `CLAUDE.md`, user skills kept, bus connected). |
+| Claude Code | `--setting-sources user` on each start and resume, each preset. No project or local settings file, no project `CLAUDE.md`, `CLAUDE.local.md`, rules, skills, commands or subagents (documented); `AGENTS.md` and `.claude/output-styles/` expected not to load (not documented). The user settings stay, with their deny rules and hooks; the auto memory of the project folder and the global configuration file still load. | No `--setting-sources` (as before). In `-p` mode the hooks, `env` and helpers apply; the allow rules of `.claude/settings.json` only after the CLI's own trust dialog was accepted for the folder; the allow rules of an untracked `.claude/settings.local.json` apply (documented, not tested live). | CLI reference, settings, permissions ("What runs before you trust a folder"), Agent SDK `settingSources`, memory; M0 spike above (`--setting-sources user`: no project `CLAUDE.md`, user skills kept, bus connected). |
 | Claude Code, instructions | The instruction file of the app ends with a note: read `CLAUDE.md`, `.claude/CLAUDE.md` and `AGENTS.md` with the file tools. | No note. | — |
 | Codex | `projects.<folder>.trust_level = "untrusted"` in the thread `config` for the working directory and each folder above it, each in the request spelling and in its own real path, and each folder above the real path of the working directory. Each folder of a project layer is one of them. `skills.include_instructions = false`: no catalog of skills (also not of the user's own skills; an explicit `$<name>` mention still loads a skill). No project layer loads: no `.codex/config.toml`, rules, hooks, project `shell_environment_policy`; no project `AGENTS.md`; no shell snapshot. No write to `~/.codex/config.toml` on any preset. | As before #370: the working directory `trusted` (#194). | codex-cli 0.177.4: `config/src/loader/mod.rs`, `ProjectTrustContext::decision_for_dir`, `normalized_project_trust_keys`, `core/src/exec_policy.rs`, `core/src/agents_md.rs`, the trust write of `thread_processor.rs` (only with no level). |
 | Codex, MCP isolation | The same as trusted: each name of each layer gets a complete entry that is off. The entry is valid also when its layer does not load. The check after the start stays. | As in "Project layers (#368)" above. | As above. |
@@ -3333,6 +3341,18 @@ The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable
 | Stored API key | 0 | `Logged in using an API key - sk-INVAL***ke-32` |
 | No credential (also with a key variable in the environment) | 1 | `Not logged in` |
 
+The table above is 0.158.0. Codex 0.177.4 changed the text of a stored API key. The L5 run of 15 December 2026 found it: the app read the state `unknown` after `codex login --with-api-key`, and the group stopped before any turn. The strings of 0.177.4 below come from the vendor source (`codex-rs/cli/src/login.rs`, `run_login_status`, at the tag `rust-v0.177.4`). They are not a recording. `tests/fixtures/codex-0.177.4/login-status/cases.json` holds them, and `login_state` reads each of them:
+
+| Case (0.177.4) | Exit code | stderr | State in the app |
+| --- | --- | --- | --- |
+| Stored API key | 0 | `API key configured - <first 8 characters>***<last 5 characters>`, then `Authentication is checked when you send a request.` | `api_key` |
+| ChatGPT login | 0 | `Logged in using ChatGPT` | `subscription` |
+| No credential | 1 | `Not logged in` | `login_needed` |
+| An access token, a personal access token, Amazon Bedrock (API key or AWS access keys), workload identity | 0 | `Logged in using access token`, `… personal access token`, `… Amazon Bedrock API key`, `… Amazon Bedrock AWS access keys`, `Logged in using workload identity` (with more lines) | `other_credential` (refused) |
+| An error of the check | 1 | `Error checking login status: …` or `Unexpected error retrieving API key: …` | `unknown` |
+
+The output of a stored key holds 13 characters of the key. The app never logs it. The `l5` group records only the exit code and the shape of the text (each word that is not plain letters becomes `<x>`).
+
 `codex login status` does not show that `codex exec` will use `CODEX_API_KEY`. Thus the app must always remove that variable.
 
 ##### Codex: a stray key and other route changes
@@ -3477,7 +3497,8 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 - Expired login, for the two CLIs. A safe test is not possible. The documented behaviour is above.
 - A long-lived session whose login expires in the middle.
 - A rate limit at the limit, for the two CLIs.
-- A turn with a real API key. Thus the value of `rate_limit_event`, `modelUsage` and `total_cost_usd` on a working API-key route is not known.
+- (Now tested.) A turn with a real API key: tested by L5 on 15 December 2026 ("L5: the API-key route (#325)"): a paid turn on the key gave no `rate_limit_event` (Claude Code) and no `account/rateLimits/updated` (Codex); the Claude `result` has `total_cost_usd` and `modelUsage` with `provider: "firstParty"` and `costBasis: "list"`.
+- Whether a running `codex app-server` reads a changed login by itself (L5.4, an optional owner step). The app does not depend on it ("L5: the API-key route (#325)", "The rule while L5.4 is not tested").
 - A login flow. No `login`, `logout` or `setup-token` command was run. It is not tested if `claude auth login` completes with no TTY, or if `account/login/start` works.
 - A claude.ai account or a ChatGPT account with no paid plan ("no subscription").
 - A turn with `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` or `_FOUNDRY`. A turn could use real cloud credentials of the user. Only the no-turn checks ran.
@@ -4492,7 +4513,52 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 
 ### L5: the API-key route (#325)
 
-**Status: not run.** L5 is a merge condition of issue #325 (design-m4 15.3). The owner runs it, with the owner's own API keys. Its 2 turns are paid by those keys, not by the subscription. A follow-up commit adds the scrubbed result here. If the signals differ from design-m4 6.3, the PR of #325 changes 6.3 and the driver checks before the merge.
+**Status: proven, except L5.4.** L5 is a merge condition of issue #325 (design-m4 15.3). The orchestrator ran it three times on 15 December 2026 with the keys of the owner (Claude Code 2.1.341, codex-cli 0.177.4, models `haiku` and `gpt-5.6-luna`). A paid turn on the API-key route is **proven live** on both CLIs (run 3). L5.4 is **not tested**: the owner was not at the machine for the ChatGPT login in any run. The app does not depend on L5.4 (see "The rule while L5.4 is not tested" below). L5.4 stays an optional owner step.
+
+- Run 1 (`906775a`): 0 turns. The app read the Codex state `unknown` after `codex login --with-api-key`: 0.177.4 changed the text of `codex login status` (see "Codex: login state with no turn"). Fixed in `c1bc7a3`.
+- Run 2 (`c1bc7a3`): 2 of 2 turns spent. Both keys were valid, and both accounts had no credit: both turns failed. This found #371 (below).
+- Run 3 (`04472eb`): 2 of 2 turns spent. The owner added credit. Both turns completed.
+
+The scrubbed results (run 3, and the failed turns of run 2):
+
+| Check | Result |
+| --- | --- |
+| The logins of the owner are hidden | At the start: Claude Code `login_needed`, Codex `login_needed`; both opt-ins off. |
+| Codex key login | `auth.json` is a file in the throwaway `CODEX_HOME`. `codex login status`: exit 0, shape "API key configured - <x> \| Authentication is checked when you send a request." The app reads `api_key`. |
+| Opt-in off | Both `ready` calls fail with the text that names the setting. |
+| Opt-in on | Both providers: route `ApiKey`, usable. |
+| L5.1, Claude Code, route signals (**proven live**, runs 2 and 3) | Signal 1 (`initialize` `account`): `apiProvider "firstParty"`, `apiKeySource "ANTHROPIC_API_KEY"`, `tokenSource "none"`, no `subscriptionType`. Signal 2 (`system/init` of the turn): `apiKeySource "ANTHROPIC_API_KEY"`, `served_by_anthropic true`. `SessionReady { route: ApiKey }`. The driver checked the route of the start and of the turn. |
+| L5.1, the paid turn (**proven live**, run 3) | `result`: `subtype "success"`, `is_error false`, `terminal_reason "completed"`, `total_cost_usd` about 0.0048 (one short turn on `haiku`), `modelUsage` with `provider "firstParty"`, `costBasis "list"` and `costUSD`. `usage` has `fallback_credit: null`. **No `rate_limit_event`** in the turn. Driver events: `TurnStarted`, `TextDelta`, `Usage`, `TurnCompleted(Completed)`. Fixture: `tests/fixtures/claude-2.1.341/api-key-turn/lines.jsonl` (IDs zeroed). |
+| L5.1, no credit (run 2) | An assistant line with `error: "billing_error"`, `api_error_status: 400`, `api_error_type: "invalid_request_error"`, text "Credit balance is too low"; then `result` with `is_error: true`, `terminal_reason: "api_error"`, `total_cost_usd: 0`, `modelUsage: {}`. No `rate_limit_event`. Now `ApiKeyRefused` (#371, below). |
+| L5.2, Codex, route signals (**proven live**, runs 2 and 3) | `account/read`: `account.type "apiKey"`. The thread: `modelProvider "openai"`. `SessionReady { route: ApiKey }`. |
+| L5.2, the paid turn (**proven live**, run 3) | `turn/completed` `status "completed"`. `thread/tokenUsage/updated` with the token counts and `modelContextWindow`. No cost field. **0 `account/rateLimits/updated`** in the process. Driver events: `TurnStarted`, `TextDelta`, `Usage`, `TurnCompleted(Completed)`. The lines have the same kinds as on the subscription route, so no new fixture: the scrubbed `account/read` result is `REMOVED` in the record. |
+| L5.2, no credit (run 2) | `error` with `codexErrorInfo: "usageLimitExceeded"`, `willRetry: false`, "Quota exceeded. Check your plan and billing details.", then `turn/completed` `status: "failed"`. 0 `account/rateLimits/updated`. A direct API request with the same key gave HTTP 429 `insufficient_quota`. Now `ApiKeyRefused` (#371, below). |
+| L5.3, the opt-in off | Claude Code `LoginNeeded`, Codex `LoginNeeded` (run 3; `Other` in run 2, fixed); both texts name the setting; 0 agent processes after; no turn after the opt-in went off. |
+| L5.4 | Not tested: the owner step did not come in 6 minutes (runs 2 and 3). |
+| Clean-up and leaks | `codex logout` exit 0; the login folders are deleted; no file of the data folder, of the run or of the output folder holds a part of a key. |
+| The guard of `~/.claude.json` | Runs 1 and 2: no change. Run 3: `WARNING`, the modification time changed. The core log shows that the last Claude process of the run stopped about 5 minutes before the change; at the time of the change, only `codex login status` ran (the wait of L5.4). Thus a Claude CLI of the run did not write it. Another program of the same user can write this file, for example an interactive Claude Code session. The guard now prints the time from the last Claude step of `l5` to the change. |
+
+**Cost, usage and limits on the API-key route (run 3).** The app does not wait for a rate-limit signal on either route:
+
+- The context display uses the `Usage` event: Claude Code gives it from the `usage` of the `result`, and Codex from `thread/tokenUsage/updated`. Both came on the key route.
+- The rate-limit signals (`rate_limit_event` of Claude Code, `account/rateLimits/updated` of Codex) give only the reset time of a `RateLimited` error (#217: `on_rate_limit` in `drivers/claude/parser.rs`, `State::rate_reset` in `drivers/codex/server.rs`). With no signal, a `RateLimited` error has no reset time, and the supervisor holds the member for the backoff (`rate_limit_backoff` in `supervisor/machine/mod.rs`). A paid turn on the key gave neither signal.
+- Codex runs one shared process for each route, and `rate_reset` is in the state of one process. So a reset time of the subscription process never reaches a member on the key.
+- The app reads no cost field (`total_cost_usd`, `costUSD`, `costBasis`). It shows no cost and no plan meter.
+
+**How each CLI reports a refused key or an account with no credit (#371).** On the API-key route the driver gives `ErrorKind::ApiKeyRefused` with a text of the app (design-m4 6.3, "As built"):
+
+| CLI | No credit (valid key) | Refused key (invalid or revoked) |
+| --- | --- | --- |
+| Claude Code 2.1.341 | Tested live (run 2). The `result` text "Credit balance is too low". Fixture: `tests/fixtures/claude-2.1.341/api-key-refused/lines.jsonl` (IDs zeroed). | Spike #32 with a bogus key: `api_error_status: 401`, "Invalid API key · Fix external API key". Not tested live with a key that was valid and then revoked. |
+| codex-cli 0.177.4 | Tested live (run 2). `usageLimitExceeded` on the key route. Fixture: `tests/fixtures/codex-0.177.4/api-key-refused/lines.jsonl` (IDs zeroed). The CLI does not show the HTTP status or `insufficient_quota`, so the driver cannot tell "no credit" from another quota limit of the account: the text says "no credit or quota left". | HTTP 401 in `codexErrorInfo` (spike #32: `codex exec` with a bogus key; the text holds a masked key, so the app shows its own text). Not tested live on `codex app-server` with a stored key. |
+
+On the subscription route nothing changes: a Codex `usageLimitExceeded` is the plan limit (`RateLimited`), and a Claude "credit" text stays `Other` (#217).
+
+**Not tested** (L5):
+
+- L5.4: whether a running `codex app-server` reads a changed login by itself. It is an optional owner step of a later run (step 3 below). The app does not depend on it (below).
+- A refused key (HTTP 401) on the key route, live (the table above).
+- A `RateLimited` error on the key route. For Codex this includes whether a final `usageLimitExceeded` on the key route can be a limit that a wait ends: the CLI does not show the HTTP status. Until it is known, the Codex text of `ApiKeyRefused` does not say that a wait does not help.
 
 The group `l5` of `src-tauri/tests/live_m4_checks.rs`:
 
@@ -4501,7 +4567,7 @@ The group `l5` of `src-tauri/tests/live_m4_checks.rs`:
 | L5.1, Claude Code on `ANTHROPIC_API_KEY` | The route procedure of the app gives `ApiKey` with the keyed environment of Claude (only `ANTHROPIC_API_KEY` of the route variables). One turn through `ClaudeDriver` with its start check and its check of each turn. Signal 1 (the `account` of `initialize`: `apiProvider`, `apiKeySource`, `tokenSource`, and whether `subscriptionType` is there), signal 2 (`apiKeySource` and `served_by_anthropic` of `system/init`), the form of `rate_limit_event` (keys and types, and `status`), and the `result` (`subtype`, `is_error`, `terminal_reason`, `total_cost_usd`, `provider` and `costBasis` of `modelUsage`). |
 | L5.2, Codex on a stored key | `codex login --with-api-key` in the throwaway `CODEX_HOME`, then the route `ApiKey` with the stripped environment. One turn through `CodexDriver`. The route of `account/read`, `modelProvider` of the thread, the form of `account/rateLimits/updated`, and `turn/completed` (or an `error` with its `codexErrorInfo`). |
 | L5.3, the opt-in off | After the setting goes off, `ProviderService::ready` of each provider fails with the login error that names the setting. No agent process starts and no turn runs. |
-| L5.4, a new Codex login in a running `codex app-server` | A raw `codex app-server` starts on the stored key. The owner runs `codex login` (ChatGPT) in the same throwaway `CODEX_HOME`. The test asks `account/read` in the running process before and after, and counts the method names of the notifications of the process (for example `account/updated`). No turn. The factory starts a new shared process at each route change, whatever the answer (design-m4 6.3). The answer decides the open item of design-m4 6.3: see "The observation that decides L5.4" below. |
+| L5.4, a new Codex login in a running `codex app-server` | A raw `codex app-server` starts on the stored key. The owner runs `codex login` (ChatGPT) in the same throwaway `CODEX_HOME`. The test asks `account/read` in the running process before and after, and counts the method names of the notifications of the process (for example `account/updated`). No turn. The factory starts a new shared process at each route change, whatever the answer (design-m4 6.3). The app does not depend on the answer (see "The rule while L5.4 is not tested" above). The step is optional. |
 
 Safety rules of `l5`, in addition to the rules of the run below:
 
@@ -4534,10 +4600,10 @@ The steps of the owner:
      pnpm --dir <worktree> test:rust --test live_m4_checks -- --nocapture --test-threads=1
    ```
 
-3. When the test prints `LIVE OWNER STEP (L5.4)`, open a second terminal. Do not open it from the terminal of step 1: the second terminal must not have the keys. Run the printed command `CODEX_HOME='<folder>' codex login` there, and log in with ChatGPT. The test waits up to 6 minutes and spends no turn in this step. If the test ends before your login is complete, stop `codex login` with Ctrl-C in the second terminal.
+3. Optional (L5.4). When the test prints `LIVE OWNER STEP (L5.4)`, open a second terminal. Do not open it from the terminal of step 1: the second terminal must not have the keys. Run the printed command `CODEX_HOME='<folder>' codex login` there, and log in with ChatGPT. The test waits up to 6 minutes and spends no turn in this step. If the test ends before your login is complete, stop `codex login` with Ctrl-C in the second terminal. If you skip this step, the test waits 6 minutes and then ends the group: L5.1 to L5.3 keep their results, and L5.4 is "not answered".
 4. After the run, close the terminal of step 1. This removes the keys and the scrollback of the run.
 5. Read two lines of `results.md` in the output folder:
-   - `l5 guard of ~/.claude.json` must say "has the same size and modification time". A line with `WARNING` means that a CLI wrote to the real HOME: tell the orchestrator before any other run.
+   - `l5 guard of ~/.claude.json` must say "has the same size and modification time". A line with `WARNING` means that the file changed during the run: tell the orchestrator before any other run. When the line says that the change came long after the last Claude step of `l5`, a Claude CLI of the run did not write it (another program of the same user can write it, for example a Claude Code session). Close the other Claude Code sessions before the run to keep the guard clear.
    - `state files of the CLIs (not a failure)` must say that `[".claude.json"] did not change`.
 6. Send `results.md`. The orchestrator scrubs it (design-m4 11.2) before it goes into this file.
 
@@ -4553,12 +4619,20 @@ If the run stops before its end (Ctrl-C, a crash, a closed terminal), do the cle
 2. Check each PID that the run printed (the lines `LIVE l5 PIDs after …` and `LIVE l5: codex logout runs as pid …`). For each PID, run `ps -o pid,pgid,command -p <PID>`. If it shows a `claude`, `codex`, `bash` or `tee` line of the run, stop its process group with `kill -- -<PID>`. Never stop a process by its name, and never stop a PID that the run did not print.
 3. Close the terminal of step 1, and tell the orchestrator which step the run reached.
 
-The observation that decides L5.4. Read the line `RESULT L5.4` in `results.md`:
+**The rule while L5.4 is not tested.** The app does not depend on whether a running `codex app-server` reads a changed login by itself. The app's own check decides the route, and a process that can hold an old login gets no new driver:
 
-- "the running process reads a changed login by itself: no" (`account/read` gives the same route before and after the login): a running `codex app-server` keeps the login of its start. The restart of the shared process at a route change is necessary, and the open item of design-m4 6.3 is closed with no change.
-- "the running process reads a changed login by itself: yes" (the route before is `Some(ApiKey)` and after is `Some(Subscription)`): a running `codex app-server` reads a changed login with no restart. Then the open item of design-m4 6.3 applies. A `codex login --with-api-key` while members run on the subscription with the opt-in off would bill the key with no check until the next start. The Codex driver must then react to the account change (`account/updated`, if "`account/updated` came: yes") with a route check or a stop. A later issue builds it before M4 closes.
+- Each launch of a member (the first start, a Retry, an automatic restart) calls `ProviderService::ready` before `factory.create` (`supervisor/actor/mod.rs`). `ready` runs the credential check of the app (`codex login status` with the stripped environment) and chooses the route. "Check again" (`ProviderService::refresh`) runs the same check, and releases the key route when the subscription login is back (design-m4 6.3).
+- The Codex factory (`drivers/codex/factory.rs`, `CodexFactory::server`) gives a new driver a new process in two cases: the route differs from the route of the running process, or the running process reported a login problem (`AppServer::login_stale` in `drivers/codex/server.rs`). A login problem is a `LoginNeeded` or `ApiKeyRefused` error in a turn of any member of the process, or an `account/read` at a start that does not match the route of the app's check (`check_route` in `drivers/codex/driver.rs`). The new process reads the current login at its start. The old process serves its drivers until the last one goes. Test: `after_a_login_error_the_next_start_gets_a_new_process` (`tests/codex_driver.rs`).
+- So after `codex login` (a new subscription login, or a new key), "Check again" or Retry gives the agent a process with the new login, whatever L5.4 shows.
 
-L5.4 tests the change from a key to ChatGPT. The case of the open item is the opposite change (ChatGPT to a key). The test assumes that the CLI reads both changes in the same way.
+One case still depends on L5.4: a user who stores a key (`codex login --with-api-key`) while members run on the subscription with the opt-in off. Codex reads no route signal in a turn, so if a running process reads the new key by itself, its turns use the key with no check until the next start of each member. A route check before each turn (`account/read` with `refreshToken: false` before `turn/start`) closes this case whatever L5.4 shows. It is not built: it changes the table "The route of each turn" of design-m4 6.3, and the owner decides it.
+
+The observation of L5.4, when an owner runs it. Read the line `RESULT L5.4` in `results.md`:
+
+- "the running process reads a changed login by itself: no" (`account/read` gives the same route before and after the login): a running `codex app-server` keeps the login of its start. The rule above is necessary, and the case above cannot occur.
+- "the running process reads a changed login by itself: yes" (the route before is `Some(ApiKey)` and after is `Some(Subscription)`): a running `codex app-server` reads a changed login with no restart. Then the case above can occur, and the route check before each turn (or a reaction to `account/updated`, if "`account/updated` came: yes") is needed.
+
+L5.4 tests the change from a key to ChatGPT. The case above is the opposite change (ChatGPT to a key). The test assumes that the CLI reads both changes in the same way.
 
 ## The M4 live test (#332)
 
@@ -4816,9 +4890,9 @@ What the call of `trust3b` was:
 
 One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and 15.3 on one release build, in this order. It replaces the separate owner steps F0 and F1 (see "#33: what the session proves", below).
 
-**Before the session (the orchestrator).** After PR #349 merges, the orchestrator builds one new draft release from `develop` and tells the owner its version and its commit. Do not use the draft `v0.1.0` of 15 December 2026: it was built from `dcb7509`, before PR #349, so its log line "a provider is checked" has no `source` and no `route`.
+**Before the session (the orchestrator).** After the last M4 PR merges, the orchestrator builds one new draft release from `develop` and tells the owner its version and its commit. Use only the draft that the orchestrator names. Do not use an older draft (for example `v0.1.0` of 15 December 2026): it does not have the repository trust (#370) or the "Use my API key" setting (#366).
 
-**The turn cost.** About 4 real turns on the subscription: the first turn of each agent of room `l3` (2), the approval turn (1), and the first turn of the agent of room `l4` (1). F1 spends no turn. The budget that the owner approved in design-m4 15.3 is "about 13 to 15 real turns". L1 and L2 spent 6 turns and 1 compaction step, and the first run of `live_m4` spent 7, so with this session the total is about 17. The reruns of `stop` (3 turns), of `sec1,sec2` (2 turns) and of `sec2` on the fix of #368 (2 turns) came on top, with the approval of the owner: with this session the total is about 24.
+**The turn cost.** About 4 real turns on the subscription: the first turn of each agent of room `l3` (2), the approval turn (1), and the first turn of the agent of room `l4` (1). F1 spends no turn. Before the session, M4 used 29 real subscription turns (the live checks L1 and L2, the runs of `live_m4` and their reruns, and the trust groups, each with the approval of the owner). With this session, the total is about 33.
 
 **The rules.** Use the cheapest models: the Haiku model with the effort Low for Claude Code, `gpt-5.6-luna` with the effort Low for Codex. Start the app only from Finder: not from Terminal. Write down each result. The log lines and the notes hold your home folder and your user name: send them to the orchestrator only. The orchestrator scrubs each line (design-m4 11.2: the home folder becomes `~`, the user name `<user>`, the host name `<host>`, and no e-mail address, plan value or ID stays) before it goes into this file, a PR or an issue.
 
@@ -4836,7 +4910,7 @@ One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and
    ```
 
    Write down the second number (the parent process ID) of the line of the app. Expected: `1` (launchd), as for an app that Finder starts.
-7. In the app, click **Settings**, and find the group **Providers**. For each CLI, write down the status line, the path and the text of its source (for example "found on your PATH"), the version and a warning about it, the login state, and the route.
+7. In the app, click **Settings**, and find the group **Providers**. For each CLI, write down the status in brackets after its name, the **Path** and the text of its source in brackets (for example "found on your PATH"), the **Version** and a warning below it, the **Login** and the **Route**. Each CLI also has the check box **Use my API key when there is no subscription login**. Leave it off: do not click it. Write down its state for each CLI (expected: off). Do not click **Check again**, **Choose CLI…** or **Use automatic**.
 8. In the group **Notifications**, click **Send a test notification**. Write down whether macOS asked for the permission (its text, and the app that it names), and your answer (click **Allow**). Write down whether the notice "Notifications work" showed, and its title.
 
 **L3: a room with both CLIs, the approval notice, the export.**
@@ -4847,10 +4921,10 @@ One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and
    mkdir /tmp/aichatrooms-l3 && cd /tmp/aichatrooms-l3 && git init -q && echo l3 > README.md && git add README.md && git commit -qm init && pwd
    ```
 
-10. In the app, click **New room**. Section **1. Room**: **Room name** `l3`. **Repository path**: type `/tmp/aichatrooms-l3` (the field needs a full path: `~` is refused). Click **Check**. The app checks the folder; write down whether a macOS prompt came.
+10. In the app, click **New room**. Section **1. Room**: **Room name** `l3`. **Repository path**: type `/tmp/aichatrooms-l3` (the field needs a full path: `~` is refused). Click **Check**. The app checks the folder; write down whether a macOS prompt came. After the check, the panel **Settings of the repository** shows below the path. Write down what it shows. Expected: the line "Repository:" with the folder (macOS can show `/private/tmp/aichatrooms-l3`), the text "The repository has no settings files of the CLIs now, …", the check box **Trust the settings of this repository** off, and "Not trusted." at the end. Leave the check box off: the throwaway repository stays NOT trusted. If the dialog "Trust the settings of this repository?" opens, click **Cancel**.
 11. Section **2. Agents**: click **Add agent**. **Provider** Claude Code, **Name** `cleo`, **Model** the Haiku model, **Effort** Low, **Own git worktree** off, **Permission preset** Ask. Click **Done**.
 12. Click **Add agent** again. **Provider** Codex, **Name** `cody`, **Model** `gpt-5.6-luna`, **Effort** Low, **Own git worktree** off, any **Permission preset**. Click **Done**.
-13. Click **Start**. Wait until both agents are idle after their first turn (2 turns).
+13. Click **Start**. Wait until both agents are idle after their first turn (2 turns). Write down whether the header of the room shows the quiet indicator "Repository settings not trusted" (expected: yes; it is not a warning badge).
 14. In the composer, write this message, and check that the "To" line names only `cleo`: `@cleo Use the Write tool to create the file l3.txt with the text l3. Then reply with the word DONE.` Click **Send**. Then at once click the desktop or another app, so that the window of AI Chatrooms is not in front.
 15. Wait 20 seconds. Write down whether a notice came, its text (expected: `"l3": "cleo" needs approval`, with no tool input and no path) and its title.
 16. Go back to the app. In the approvals tray, click **Allow once**. Wait until `cleo` is idle. Write down whether the turn completed, and whether `/tmp/aichatrooms-l3/l3.txt` exists.
@@ -4864,10 +4938,10 @@ One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and
     mkdir ~/Documents/aichatrooms-l4 && cd ~/Documents/aichatrooms-l4 && git init -q && echo l4 > README.md && git add README.md && git commit -qm init && pwd
     ```
 
-19. In the app, click **New room**. **Room name** `l4`. **Repository path**: paste the full path that step 18 printed (it starts with `/Users/`). Click **Check**. The app runs `git` in the folder at **Check** (also when you leave the field), so the folder prompt of macOS can come now.
+19. In the app, click **New room**. **Room name** `l4`. **Repository path**: paste the full path that step 18 printed (it starts with `/Users/`). Click **Check**. The app runs `git` in the folder at **Check** (also when you leave the field), and the panel **Settings of the repository** then reads the folder, so the folder prompt of macOS can come now. In the panel, leave **Trust the settings of this repository** off, as in step 10: this repository also stays NOT trusted. Write down what the panel shows.
 20. Click **Add agent**. **Provider** Claude Code, **Name** `lena`, **Model** the Haiku model, **Effort** Low, **Own git worktree** off, **Permission preset** Full auto. Click **Done**, then **Start**.
 21. Write down each macOS prompt: when it came (at **Check**, at **Start**, or during the first turn of the agent), its exact text, and the app that it names (AI Chatrooms, `claude`, `git` or another). Click **Allow**. If no prompt came, write "no prompt".
-22. Wait until `lena` is idle. Write down whether its first turn completed.
+22. Wait until `lena` is idle. Write down whether its first turn completed, and whether the header of the room shows "Repository settings not trusted".
 23. Open System Settings, **Privacy & Security**, **Files & Folders**. Write down which app has "Documents Folder" on.
 
 **The log lines and the clean-up.**
@@ -4899,7 +4973,8 @@ The session supersedes the owner step F0 (the double-click of the spike bundle `
 - A double-click in Finder of the release bundle, downloaded in the browser (quarantine): the first start with Gatekeeper and "Open Anyway" (step 5). The parent process is launchd (step 6), as for the `env -i open` and launchd starts of the M0 spike.
 - The release data directory (the log line "data directory").
 - The login-shell probe from a Finder start (the log line "the login-shell probe is complete": the shell, the count of variables and the time).
-- For each CLI from a Finder start: `install`, `source` of the path, `credential=subscription`, `route` and `usable` (the log line "a provider is checked", and the Providers group, step 7).
+- For each CLI from a Finder start: `install`, `source` of the path, `credential=subscription`, `route`, `api_key_fallback` and `usable` (the log line "a provider is checked", and the Providers group, step 7).
+- The repository trust panel of the New room wizard and the indicator of a room that is not trusted, in the release bundle (steps 10, 13, 19 and 22).
 - Real turns of both CLIs as children of an app that Finder started (steps 13, 16 and 22), with the login in the Keychain (Claude Code) and in `~/.codex/auth.json` (Codex).
 - The notification permission and a real notice of the bundle (steps 8 and 15).
 - The folder prompt of macOS for a working directory in Documents (steps 19 to 23): the open item "Not tested: a working directory in Documents, Desktop or Downloads".

@@ -119,9 +119,13 @@ pub trait AgentDriver: Send {
 #[async_trait]
 pub trait DriverFactory: Send + Sync {
     fn descriptor(&self) -> &ProviderDescriptor;
-    /// The no-turn check of PRD 5 (d). `env` has no route variable. Issue
-    /// #361: the check starts its CLI through `spawner`, as a recorded child
-    /// of `process/` (`cli_env::service::run_check`).
+    /// The no-turn check of PRD 5 (d). `env` is the stripped environment,
+    /// with no route variable, in step 1 of the route procedure. In step 5
+    /// (`docs/design-m4.md`, section 6.3) it is the keyed environment of this
+    /// provider: the stripped environment plus the variables of its
+    /// `key_variables` from the probe result. Issue #361: the check starts
+    /// its CLI through `spawner`, as a recorded child of `process/`
+    /// (`cli_env::service::run_check`).
     async fn credential_state(
         &self,
         executable: &Path,
@@ -332,6 +336,22 @@ pub enum ErrorKind {
     RateLimited {
         resets_at: Option<UnixMillis>,
     },
+    /// M4 (#371): on the API-key route, the provider refused the key (an
+    /// invalid or revoked key), or it accepted the key and its account
+    /// cannot pay (no credit, no quota). No automatic retry. The driver
+    /// fills `message` with the cause that the CLI output shows, and never
+    /// with a part of the key. Always `recoverable: false`. The member stops
+    /// with `MemberErrorKind::ApiKeyRefused`, and its messages wait.
+    ApiKeyRefused,
+}
+
+impl ErrorKind {
+    /// M4 (#371): an error of the credential of the session (a login or the
+    /// API key), not of one turn. It belongs to the session: it also counts
+    /// after the end of its turn.
+    pub fn is_credential(&self) -> bool {
+        matches!(self, Self::LoginNeeded | Self::ApiKeyRefused)
+    }
 }
 
 /// An event of a driver, in the order in which the CLI produced it.

@@ -77,7 +77,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -448,7 +448,7 @@ impl EventQueue {
             DriverEvent::Usage { .. } => Class::Usage,
             DriverEvent::Compacted { .. } => Class::Compacted,
             DriverEvent::Error {
-                kind: ErrorKind::LoginNeeded,
+                kind: ErrorKind::LoginNeeded | ErrorKind::ApiKeyRefused,
                 ..
             } => Class::Login,
             DriverEvent::Error {
@@ -1063,6 +1063,12 @@ struct Member {
     interrupted_turn: Option<String>,
     /// The waiter of `AppServer::compact` (M3).
     compaction_done: Option<oneshot::Sender<CompactionEnd>>,
+    /// `Shared::login_stale` of the process. `None` only in the unit tests
+    /// that make a member with no process.
+    login_stale: Option<Arc<AtomicBool>>,
+    /// The driver runs on the API-key route (#371). Each new parser of the
+    /// member gets it (`reset_thread`).
+    key_route: bool,
 }
 
 /// An approval request of the server that waits for its answer (M3).
@@ -1113,7 +1119,15 @@ impl Member {
             interrupt_at_start: false,
             interrupted_turn: None,
             compaction_done: None,
+            login_stale: None,
+            key_route: false,
         }
+    }
+
+    /// Sets the route of the driver, for this parser and each later one.
+    fn set_key_route(&mut self, key_route: bool) {
+        self.key_route = key_route;
+        self.parser.set_key_route(key_route);
     }
 
     /// Forgets the thread, its events that wait, its turn and its parser.
@@ -1122,6 +1136,8 @@ impl Member {
         self.thread = None;
         self.opening = false;
         self.parser = ThreadParser::new();
+        // #371: the route of the driver stays with the member.
+        self.parser.set_key_route(self.key_route);
         self.turn_requested = false;
         self.early = EarlyTurns::default();
         self.last_vendor_turn = None;
@@ -1181,6 +1197,16 @@ impl Member {
     /// event starts an overflow episode. The end of a turn, and the exit,
     /// close the open approval requests of the turn first.
     fn deliver(&mut self, event: DriverEvent) -> Option<(SessionId, String)> {
+        if let DriverEvent::Error { kind, .. } = &event
+            && kind.is_credential()
+            && let Some(stale) = &self.login_stale
+        {
+            // `docs/design-m4.md`, section 6.3, "The login comes back": the
+            // account is the same for each thread of the process, and the
+            // process can keep the login that it read at its start (L5.4 is
+            // not tested). The factory gives this process to no new driver.
+            stale.store(true, Ordering::SeqCst);
+        }
         match &event {
             DriverEvent::TurnCompleted { turn_id, .. } => {
                 let turn = turn_id.clone();
@@ -2708,6 +2734,12 @@ struct Shared {
     unloads: watch::Sender<u64>,
     tasks: TaskCounter,
     options: CodexOptions,
+    /// The process reported a login problem: a login error or a refused API
+    /// key in a turn, or an `account/read` at a start that does not match
+    /// the route of the app's own check (`docs/design-m4.md`, section 6.3,
+    /// "The login comes back"). The factory then starts a new process for
+    /// the next driver, which reads the current login at its start.
+    login_stale: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -3284,6 +3316,7 @@ impl AppServer {
             unloads: watch::Sender::new(0),
             tasks: tasks.clone(),
             options,
+            login_stale: Arc::new(AtomicBool::new(false)),
         });
         let writer_task = tasks.spawn(write_stdin(stdin, lines, backlog));
         let stderr_task = tasks.spawn(drain_stderr(stderr));
@@ -3301,6 +3334,17 @@ impl AppServer {
 
     pub(crate) fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// `true` after the process reported a login problem
+    /// ([`Shared::login_stale`]). The process still serves its drivers.
+    pub(crate) fn login_stale(&self) -> bool {
+        self.shared.login_stale.load(Ordering::SeqCst)
+    }
+
+    /// Marks a login problem of the process ([`Shared::login_stale`]).
+    pub(crate) fn mark_login_stale(&self) {
+        self.shared.login_stale.store(true, Ordering::SeqCst);
     }
 
     /// `false` when the process ended, stops, or failed its handshake.
@@ -3332,9 +3376,13 @@ impl AppServer {
     }
 
     /// Adds a driver. Its events go to `events` through a forwarder task.
+    /// M4: `route` is the route of the driver; on the API-key route its
+    /// parser reads a quota refusal as a refusal of the key
+    /// (`ThreadParser::set_key_route`).
     pub(crate) fn add_member(
         &self,
         events: mpsc::Sender<DriverEvent>,
+        route: crate::model::Route,
     ) -> DriverResult<MemberHandle> {
         let queue = Arc::new(EventQueue::new(
             &self.shared.options,
@@ -3347,7 +3395,10 @@ impl AppServer {
             }
             let key = state.next_member;
             state.next_member += 1;
-            state.members.insert(key, Member::new(Arc::clone(&queue)));
+            let mut member = Member::new(Arc::clone(&queue));
+            member.set_key_route(route == crate::model::Route::ApiKey);
+            member.login_stale = Some(Arc::clone(&self.shared.login_stale));
+            state.members.insert(key, member);
             key
         };
         let forwarder = self.shared.tasks.spawn(forward(Arc::clone(&queue), events));
@@ -5061,6 +5112,7 @@ mod tests {
             unloads: watch::Sender::new(0),
             tasks: TaskCounter::default(),
             options: CodexOptions::default(),
+            login_stale: Arc::new(AtomicBool::new(false)),
         });
         (shared, lines)
     }
@@ -5280,6 +5332,7 @@ mod tests {
             unloads: watch::Sender::new(0),
             tasks: TaskCounter::default(),
             options,
+            login_stale: Arc::new(AtomicBool::new(false)),
         });
         (shared, lines)
     }

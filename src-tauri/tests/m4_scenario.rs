@@ -50,8 +50,8 @@
 //! The second test is step 7 (the API-key route) with the knobs of the fake:
 //! the scripted route of `SessionReady` and the scripted credential check,
 //! through `release_key_route`. The third test is step 7 through the commands
-//! of PR #349 (`set_provider_settings`, "Check again"); it is ignored until
-//! that PR merges.
+//! of PR #349 and issue #357 (`set_api_key_fallback`,
+//! `set_provider_settings`, "Check again").
 
 mod common;
 
@@ -69,8 +69,8 @@ use ai_chatrooms::commands::{
     export_room_with, get_agent_defaults_with, get_member_settings_with, get_room_defaults_with,
     get_room_with, list_approvals_with, list_models_with, list_providers_with, post_message_with,
     read_messages_with, read_transcript_with, retry_member_with, set_agent_defaults_with,
-    set_notification_settings_with, set_provider_settings_with, set_room_defaults_with,
-    set_room_state_with, stop_turn_with,
+    set_api_key_fallback_with, set_notification_settings_with, set_provider_settings_with,
+    set_room_defaults_with, set_room_state_with, stop_turn_with,
 };
 use ai_chatrooms::drivers::fake::{
     FAKE_MODEL, FakeBus, FakeCall, FakeControl, FakeProvider, FakeScript, FakeSteer, FakeStep,
@@ -1779,18 +1779,13 @@ async fn the_api_key_route_ends_after_the_running_turn_and_comes_back() {
     h.shut_down(&core).await;
 }
 
-/// Step 7 of section 15.1 through the commands of issue 3.2 (PR #349):
-/// a `FakeProvider` whose credential check gives `ApiKey`, the opt-in on
-/// (`set_provider_settings`), the opt-in off while a turn runs and a
-/// delivery waits, and "Check again" (`list_providers` with a refresh) when
-/// the login is back. On `develop` before PR #349 the command is a stub that
-/// returns `NotImplemented`.
-///
-/// The orchestrator removes the `ignore` in the branch of PR #349, or
-/// directly after the merge of PR #349. The review of PR #365 ran this test
-/// on the head of PR #349, and it passed.
+/// Step 7 of section 15.1 through the commands of issue 3.2 (PR #349) and
+/// issue #357: a `FakeProvider` whose credential check gives `ApiKey`, the
+/// opt-in on (`set_api_key_fallback`: only that command turns it on), the
+/// opt-in off through the full map (`set_provider_settings`) while a turn
+/// runs and a delivery waits, and "Check again" (`list_providers` with a
+/// refresh) when the login is back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs PR #349 (issue 3.2): set_provider_settings and the route procedure"]
 async fn the_api_key_route_through_the_commands_of_issue_3_2() {
     let settings = |on: bool| ProviderSettings {
         api_key_fallback: BTreeMap::from([(ProviderId::from(P_KEY), on)]),
@@ -1802,7 +1797,12 @@ async fn the_api_key_route_through_the_commands_of_issue_3_2() {
     set_notification_settings_with(&core, notification_settings())
         .await
         .unwrap();
-    set_provider_settings_with(&core, settings(true))
+    // A full map cannot turn the opt-in on (issue #357).
+    let refused = set_provider_settings_with(&core, settings(true))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Invalid, "{refused:?}");
+    set_api_key_fallback_with(&core, ProviderId::from(P_KEY), true)
         .await
         .expect("the opt-in goes on");
     let spec = NewRoom {

@@ -99,6 +99,7 @@ export const COMMANDS = {
   saveTemplate: "save_template",
   sendTestNotification: "send_test_notification",
   setAgentDefaults: "set_agent_defaults",
+  setApiKeyFallback: "set_api_key_fallback",
   setNotificationSettings: "set_notification_settings",
   setProviderSettings: "set_provider_settings",
   setRepoTrust: "set_repo_trust",
@@ -419,9 +420,22 @@ export function getProviderSettings(): Promise<ProviderSettings> {
 /**
  * Writes the provider settings. Returns the statuses of the providers after the
  * release of the API-key route and a refresh (docs/design-m4.md, section 6.3).
+ * The map replaces the stored one: a provider that the map does not name goes
+ * off. The core refuses (`invalid`) a map that turns an opt-in on: use
+ * `setApiKeyFallback` for that (issue #357).
  */
 export function setProviderSettings(settings: ProviderSettings): Promise<ProviderStatus[]> {
   return call<ProviderStatus[]>(COMMANDS.setProviderSettings, { settings });
+}
+
+/**
+ * Turns "Use my API key" of one provider on or off. The core changes only the
+ * entry of this provider, under its lock of the provider settings. Returns the
+ * statuses after the release of the API-key route (off) and a refresh
+ * (docs/design-m4.md, section 6.3; issue #357).
+ */
+export function setApiKeyFallback(provider: ProviderId, on: boolean): Promise<ProviderStatus[]> {
+  return call<ProviderStatus[]>(COMMANDS.setApiKeyFallback, { provider, on });
 }
 
 /** Returns the guardrail defaults for new rooms. */

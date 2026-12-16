@@ -57,6 +57,7 @@ import {
   saveTemplate,
   sendTestNotification,
   setAgentDefaults,
+  setApiKeyFallback,
   setNotificationSettings,
   setProviderSettings,
   setRepoTrust,
@@ -226,6 +227,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await clearCliPath("p");
   await getProviderSettings();
   await setProviderSettings(providerSettings);
+  await setApiKeyFallback("p", true);
   await getRoomDefaults();
   await setRoomDefaults(DEFAULT_ROOM_SETTINGS);
   await getNotificationSettings();
@@ -284,6 +286,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "clear_cli_path", args: { provider: "p" } },
     { cmd: "get_provider_settings", args: {} },
     { cmd: "set_provider_settings", args: { settings: providerSettings } },
+    { cmd: "set_api_key_fallback", args: { provider: "p", on: true } },
     { cmd: "get_room_defaults", args: {} },
     { cmd: "set_room_defaults", args: { settings: DEFAULT_ROOM_SETTINGS } },
     { cmd: "get_notification_settings", args: {} },
