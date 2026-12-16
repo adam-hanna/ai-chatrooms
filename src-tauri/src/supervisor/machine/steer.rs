@@ -844,7 +844,9 @@ mod tests {
     use super::*;
     use crate::drivers::{Capabilities, PermissionRequest};
     use crate::hub::TurnItem;
-    use crate::model::{ApprovalId, MemberKind, MessageKind, PermissionId, Route, SessionId};
+    use crate::model::{
+        ApprovalId, HoldReason, MemberKind, MessageKind, PermissionId, Route, SessionId,
+    };
 
     fn counter() -> InputIdSource {
         let mut n = 0u32;
@@ -971,7 +973,11 @@ mod tests {
 
     /// `running` with the steered input `in-2` (seq 2) in the turn `t1`.
     fn steered() -> Machine {
-        let mut m = running();
+        steered_on(Route::Subscription)
+    }
+
+    fn steered_on(route: Route) -> Machine {
+        let mut m = running_on(route);
         assert_eq!(run(&mut m, Input::Urgent), vec![Effect::ClaimUrgent(id(2))]);
         assert_eq!(
             run(&mut m, Input::UrgentClaimed(id(2), Some(batch(2)))),
@@ -984,7 +990,11 @@ mod tests {
 
     /// Row 15: the turn `t1` ended with `in-2` held.
     fn held() -> Machine {
-        let mut m = steered();
+        held_on(Route::Subscription)
+    }
+
+    fn held_on(route: Route) -> Machine {
+        let mut m = steered_on(route);
         let effects = run(&mut m, completed("t1", StopReason::Completed, vec![id(1)]));
         assert!(
             effects.contains(&Effect::FinishInputs {
@@ -1322,7 +1332,11 @@ mod tests {
     /// starts after the interrupt of the machine. It runs with no stop flag:
     /// the interrupt of the machine sets none (issue #352).
     fn late_turn() -> Machine {
-        let mut m = held();
+        late_turn_on(Route::Subscription)
+    }
+
+    fn late_turn_on(route: Route) -> Machine {
+        let mut m = held_on(route);
         assert_eq!(
             run(&mut m, Input::Timer),
             vec![
@@ -1535,6 +1549,64 @@ mod tests {
             completed("t2", StopReason::Interrupted, vec![id(2)]),
         );
         assert!(has_claim(&effects), "{effects:?}");
+    }
+
+    /// Issue #400: a rate-limited late held turn on the key route, with a
+    /// release of the route during the turn. The end of the turn sets the
+    /// M2 hold (#352), then the release drops the driver and launches it
+    /// again in the same step (section 6.3). The hold stays over the launch,
+    /// as for a reload (section 16, issue 1.3, "The gate launches the new
+    /// driver"; #248): the member is `held` again at the end of the launch,
+    /// and claims only at the `Timer` of the hold.
+    #[test]
+    fn a_rate_limited_late_turn_keeps_its_hold_over_the_release_of_the_key_route() {
+        let mut m = late_turn_on(Route::ApiKey);
+        run(&mut m, rate_limited());
+        let effects = run(&mut m, Input::ReleaseKeyRoute);
+        assert!(!effects.contains(&Effect::DropDriver), "{effects:?}");
+        let effects = run(&mut m, completed("t2", StopReason::Failed, vec![id(2)]));
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![id(2)],
+                turn: Some(turn("t2")),
+                outcome: InputOutcome::Retry {
+                    count_attempt: false
+                },
+            }),
+            "{effects:?}"
+        );
+        let wake_at = effects
+            .iter()
+            .position(|e| matches!(e, Effect::WakeAt { .. }));
+        let drop_at = effects.iter().position(|e| *e == Effect::DropDriver);
+        assert!(
+            wake_at.is_some() && drop_at.is_some() && wake_at < drop_at,
+            "{effects:?}"
+        );
+        assert!(
+            effects.contains(&Effect::Resume(SessionId::from("s0"))),
+            "{effects:?}"
+        );
+        assert!(!has_claim(&effects), "{effects:?}");
+        assert_eq!(m.state(), MemberState::Starting);
+
+        // The launch ends: `held` again with the rate-limited hold, and no
+        // claim.
+        let mut effects = run(&mut m, Input::Resumed(Ok(())));
+        effects.extend(run(
+            &mut m,
+            Input::Driver(DriverEvent::SessionReady {
+                session_id: SessionId::from("s0"),
+                route: Route::Subscription,
+            }),
+        ));
+        assert!(!has_claim(&effects), "{effects:?}");
+        assert_eq!(m.state(), MemberState::Held);
+        assert_eq!(
+            m.hold.map(|hold| hold.reason),
+            Some(HoldReason::RateLimited)
+        );
+        assert!(has_claim(&run(&mut m, Input::Timer)));
     }
 
     fn rows(effects: &[Effect]) -> Vec<InputId> {
