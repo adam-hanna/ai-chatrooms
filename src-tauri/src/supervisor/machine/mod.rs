@@ -8549,9 +8549,9 @@ mod tests {
             /// gives, one after each third input. 0: none, as in M1 to M3.
             m4_inputs: u8,
             /// M5 (`docs/design-m5.md`, section 18): the most `StoppedByApp`
-            /// events that the driver gives in place of an exit. The Codex
-            /// driver bounds them (one for each Codex member with no action
-            /// of the human), so the run bounds them too.
+            /// events that the driver gives in place of an exit. The driver
+            /// bounds them (one for each member on the process with no action
+            /// of the human, section 18), so the run bounds them too.
             app_stops: u8,
         }
 

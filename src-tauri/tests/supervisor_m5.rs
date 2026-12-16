@@ -5,6 +5,7 @@
 //!   actor with `end_session: false` and starts one new actor after the old
 //!   one ended. The start of the new actor ends the old session row (the
 //!   start fact).
+//! - The rule of a replaced session in the hub (`SessionReplaced`).
 //! - A stop of the app (`DriverEvent::StoppedByApp`): no attempt counted and
 //!   no automatic restart used.
 //!
@@ -28,10 +29,10 @@ use ai_chatrooms::drivers::fake::{
 };
 use ai_chatrooms::drivers::{BusUrl, DriverFactory};
 use ai_chatrooms::events::{EventSink, UiEvent};
-use ai_chatrooms::hub::SupervisorLink;
+use ai_chatrooms::hub::{HubError, PostOrigin, SupervisorLink};
 use ai_chatrooms::model::{
-    DeliveryState, MemberId, MemberState, MessageDraft, NewAgent, NewRoom, PermissionPreset,
-    ProviderId, RoomId, RoomSettings,
+    DecisionDraft, DeliveryState, MemberId, MemberState, MessageDraft, NewAgent, NewRoom,
+    PermissionPreset, ProviderId, RoomId, RoomSettings,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
 use ai_chatrooms::store::DATABASE_FILE;
@@ -500,6 +501,130 @@ async fn a_member_with_no_open_session_row_starts_a_new_session_with_its_count()
     let core = h.start().await;
     wait_open_session(&h, &core, &room, "lead", &lead, 3).await;
     assert_eq!(sessions(&h.data, &lead).await, [(0, false), (3, true)]);
+    h.shut_down(&core).await;
+}
+
+// ---------------------------------------------------------------------------
+// The rule of a replaced session in the hub (`docs/design-m5.md`, 10.2)
+// ---------------------------------------------------------------------------
+
+/// Runs one SQL write of the test on the database of the core.
+async fn write(data: &Path, sql: &str, value: u32, member: &MemberId) {
+    use sqlx::Connection;
+    let mut db = db(data).await;
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .bind(value)
+        .bind(member.as_str())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+}
+
+fn draft(to: &str, body: &str) -> MessageDraft {
+    MessageDraft {
+        to: vec![to.to_owned()],
+        body: body.to_owned(),
+        kind: None,
+        reply_to: None,
+        urgent: false,
+    }
+}
+
+/// Section 10.2, step 2: the hub refuses the messages, the decisions and
+/// the close proposals of a session that was replaced, by the two stored
+/// counts (set here by SQL). Equal counts, a member with no open session
+/// row, another member and the human pass. No row changes for a refusal.
+#[tokio::test]
+async fn a_replaced_session_cannot_send_decide_or_propose_a_close() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["lead", "dev"]).await;
+    let lead = ids["lead"].clone();
+    let dev = ids["dev"].clone();
+    let seq = post(&core, &room, "dev", "a message").await;
+    assert_eq!(sessions(&h.data, &lead).await, [(0, true)]);
+    write(
+        &h.data,
+        "UPDATE members SET replace_count = ? WHERE id = ?",
+        1,
+        &lead,
+    )
+    .await;
+    let count = || async {
+        get_room_with(&core, room.clone())
+            .await
+            .unwrap()
+            .room
+            .last_seq
+    };
+    let before = count().await;
+
+    let hub = core.hub();
+    let posted = hub
+        .post(PostOrigin::Member(lead.clone()), draft("dev", "old"))
+        .await;
+    assert!(
+        matches!(posted, Err(HubError::SessionReplaced)),
+        "{posted:?}"
+    );
+    let decided = hub
+        .decide(
+            PostOrigin::Member(lead.clone()),
+            room.clone(),
+            seq,
+            DecisionDraft::Allow,
+        )
+        .await;
+    assert!(
+        matches!(decided, Err(HubError::SessionReplaced)),
+        "{decided:?}"
+    );
+    let close = hub.propose_close(lead.clone(), "done".to_owned()).await;
+    assert!(matches!(close, Err(HubError::SessionReplaced)), "{close:?}");
+    assert_eq!(
+        HubError::SessionReplaced.to_string(),
+        "this session was replaced; end your turn"
+    );
+    assert_eq!(count().await, before, "a refusal writes no message");
+
+    // Another member and the human pass.
+    hub.post(PostOrigin::Member(dev.clone()), draft("lead", "from dev"))
+        .await
+        .unwrap();
+    post(&core, &room, "lead", "from the human").await;
+
+    // Equal counts pass.
+    write(
+        &h.data,
+        "UPDATE sessions SET replace_count = ? WHERE member_id = ? AND ended_at IS NULL",
+        1,
+        &lead,
+    )
+    .await;
+    hub.post(PostOrigin::Member(lead.clone()), draft("dev", "new"))
+        .await
+        .unwrap();
+
+    // No open session row: the new session before its first `TurnStarted`
+    // passes.
+    write(
+        &h.data,
+        "UPDATE members SET replace_count = ? WHERE id = ?",
+        2,
+        &lead,
+    )
+    .await;
+    write(
+        &h.data,
+        "UPDATE sessions SET ended_at = started_at + ? WHERE member_id = ?",
+        0,
+        &lead,
+    )
+    .await;
+    hub.post(PostOrigin::Member(lead.clone()), draft("dev", "first turn"))
+        .await
+        .unwrap();
     h.shut_down(&core).await;
 }
 
