@@ -168,14 +168,15 @@ describe("Add agent, a refused adoption", () => {
 });
 
 describe("the Edit dialog", () => {
-  test("name, provider, worktree and moderator are read-only; the rules show", async () => {
+  test("name, provider and worktree are read-only; the rules show", async () => {
     renderPanel();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
     const form = within(screen.getByRole("region", { name: "Edit impl" }));
     expect((form.getByLabelText("Name") as HTMLInputElement).readOnly).toBe(true);
     expect((form.getByLabelText("Provider") as HTMLSelectElement).disabled).toBe(true);
     expect((form.getByLabelText("Own git worktree") as HTMLInputElement).disabled).toBe(true);
-    expect((form.getByLabelText("Moderator") as HTMLInputElement).disabled).toBe(true);
+    // M5 (docs/design-m5.md, section 15): the form has no Moderator check box.
+    expect(form.queryByLabelText("Moderator")).toBeNull();
     expect((form.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("Write code.");
     expect(form.getByRole("region", { name: "Always allow rules" })).toBeTruthy();
     expect(form.getByText('{"command":"ls"}')).toBeTruthy();

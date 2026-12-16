@@ -14,6 +14,7 @@ import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
+import type { NewModerator } from "../../bindings/NewModerator";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSummary } from "../../bindings/RoomSummary";
@@ -65,39 +66,55 @@ import "./members.css";
  * (`EditAgent`). `defaults` and `sessions` go to the form of Add agent,
  * `rules` to the form of Edit.
  */
-export function MembersPanel(props: {
-  members: MemberView[];
-  providers: ProviderStatus[];
-  activity: Record<string, MemberActivity>;
-  onRetry: (memberId: string) => Promise<void>;
-  room: RoomSummary;
-  repo: RepoInfo | null;
-  listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
-  worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
-  onAddAgent: (member: NewMember) => Promise<void>;
-  onRemove: (memberId: string) => Promise<void>;
-  onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
-  onSaveTemplate: (name: string, replace: boolean) => Promise<void>;
-  templateNames: readonly string[];
-  // M3 (docs/design-m3.md, section 13.5). Each call rejects with a
-  // `CoreError`. An `undefined` call hides its action.
-  onCompact?: ((memberId: string, keep: string | null) => Promise<void>) | undefined;
-  onRestart?: ((memberId: string) => Promise<void>) | undefined;
-  onStopTurn?: ((memberId: string) => Promise<void>) | undefined;
-  onStartFresh?: ((memberId: string) => Promise<void>) | undefined;
-  onEdit?: ((memberId: string, settings: AgentSettings) => Promise<void>) | undefined;
-  /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
-  readSettings?: ((memberId: string) => Promise<AgentSettings>) | undefined;
-  onOpenTranscript?: ((memberId: string) => void) | undefined;
-  /** The defaults for new agents, or `undefined` before the first read. */
-  defaults?: AgentDefaults | undefined;
-  /** The last read of the defaults failed. */
-  defaultsFailed?: boolean | undefined;
-  /** Add agent, "Existing session": the sessions of a provider. */
-  sessions?: SessionsApi | undefined;
-  /** The Edit dialog: the "Always allow" rules of a member. */
-  rules?: RulesApi | undefined;
-}): JSX.Element {
+/**
+ * M5 (docs/design-m5.md, section 15.7): the props of the moderator dialog.
+ * `RoomView` passes them. Issue 2.3 uses them; until then the panel declares
+ * them and does not use them. They are optional, so that a test that
+ * renders the panel with no moderator still builds.
+ */
+export type ModeratorDialogProps = {
+  /** Add moderator and Replace. */
+  onSetModerator: (moderator: NewModerator) => Promise<void>;
+  /** `RoomView` sets it from the banner button (issue 3.3). */
+  addModeratorOpen: boolean;
+  onAddModeratorClose: () => void;
+};
+
+export function MembersPanel(
+  props: {
+    members: MemberView[];
+    providers: ProviderStatus[];
+    activity: Record<string, MemberActivity>;
+    onRetry: (memberId: string) => Promise<void>;
+    room: RoomSummary;
+    repo: RepoInfo | null;
+    listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
+    worktreeStatus: (memberId: string) => Promise<WorktreeStatus>;
+    onAddAgent: (member: NewMember) => Promise<void>;
+    onRemove: (memberId: string) => Promise<void>;
+    onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
+    onSaveTemplate: (name: string, replace: boolean) => Promise<void>;
+    templateNames: readonly string[];
+    // M3 (docs/design-m3.md, section 13.5). Each call rejects with a
+    // `CoreError`. An `undefined` call hides its action.
+    onCompact?: ((memberId: string, keep: string | null) => Promise<void>) | undefined;
+    onRestart?: ((memberId: string) => Promise<void>) | undefined;
+    onStopTurn?: ((memberId: string) => Promise<void>) | undefined;
+    onStartFresh?: ((memberId: string) => Promise<void>) | undefined;
+    onEdit?: ((memberId: string, settings: AgentSettings) => Promise<void>) | undefined;
+    /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
+    readSettings?: ((memberId: string) => Promise<AgentSettings>) | undefined;
+    onOpenTranscript?: ((memberId: string) => void) | undefined;
+    /** The defaults for new agents, or `undefined` before the first read. */
+    defaults?: AgentDefaults | undefined;
+    /** The last read of the defaults failed. */
+    defaultsFailed?: boolean | undefined;
+    /** Add agent, "Existing session": the sessions of a provider. */
+    sessions?: SessionsApi | undefined;
+    /** The Edit dialog: the "Always allow" rules of a member. */
+    rules?: RulesApi | undefined;
+  } & Partial<ModeratorDialogProps>,
+): JSX.Element {
   const { members, providers, activity, onRetry, room } = props;
   const headingId = useId();
   const { announcements, retry } = useStateAnnouncements(members, onRetry);

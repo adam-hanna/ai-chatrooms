@@ -580,7 +580,13 @@ fn launch(
             Some(clock) => clock,
             None => Arc::new(SystemClock),
         };
-        let (hub, task) = spawn_hub_with(writer, store, link, events, HubOptions { clock });
+        let (hub, task) = spawn_hub_with(
+            writer,
+            store,
+            link,
+            events,
+            HubOptions { clock, gate: false },
+        );
         (hub, task, report)
     }
 }
@@ -5611,8 +5617,11 @@ impl Runner2 {
             let message = self.model.msg(item.seq);
             let label = if del.needs_routing {
                 needs_routing += 1;
-                ItemRouting::NeedsRouting {
+                ItemRouting::Waits {
                     again: del.reflagged,
+                    to: Vec::new(),
+                    depth: message.depth,
+                    cut: None,
                 }
             } else if let Some(by) = del.routed_by {
                 ItemRouting::RoutedBy {

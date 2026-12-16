@@ -1232,8 +1232,8 @@ const STUBS_M4_328: &[&str] = &[];
 /// stubs. A file can be in two lists: it keeps a stub until both are empty.
 const M5_STUB_FILES: &[&[&str]] = &[STUBS_M5_0_1B, STUBS_M5_1_1, STUBS_M5_2_1, STUBS_M5_3_1];
 
-/// Issue 0.1b: `waiting_count` and `open_session_replace_count`.
-const STUBS_M5_0_1B: &[&str] = &["store/read.rs"];
+/// Issue 0.1b: `waiting_count` and `open_session_replace_count` (built).
+const STUBS_M5_0_1B: &[&str] = &[];
 
 /// Issue 1.1: `waiting_of`, `undecided_of` and `refused_of`.
 const STUBS_M5_1_1: &[&str] = &["store/read.rs"];
@@ -1242,8 +1242,9 @@ const STUBS_M5_1_1: &[&str] = &["store/read.rs"];
 /// hub.
 const STUBS_M5_2_1: &[&str] = &["store/hub.rs", "hub/moderation.rs"];
 
-/// Issue 3.1: `set_moderator`.
-const STUBS_M5_3_1: &[&str] = &["store/hub.rs"];
+/// Issue 3.1: `set_moderator` of the store, and `members::set_moderator` of
+/// the hub (issue 0.1b).
+const STUBS_M5_3_1: &[&str] = &["store/hub.rs", "hub/members.rs"];
 
 /// Each file of a non-empty M4 or M5 stub list exists and still has a stub,
 /// so that the issue that builds it also empties its list.

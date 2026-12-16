@@ -10,8 +10,42 @@ use tauri::State;
 use super::support::{hub_error, ready, store_error, supervisor_error};
 use crate::error::CommandError;
 use crate::hub::HubError;
-use crate::model::{AgentSettings, Member, MemberId, MemberKind, MemberView};
+use crate::model::{AgentSettings, Member, MemberId, MemberKind, MemberView, NewModerator, RoomId};
 use crate::state::{Core, CoreState};
+
+/// M5 (`docs/design-m5.md`, sections 9.1 and 13.4): adds the moderator of a
+/// room that has none, or replaces the settings of the moderator.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn set_moderator(
+    core: State<'_, CoreState>,
+    room_id: RoomId,
+    moderator: NewModerator,
+) -> Result<MemberView, CommandError> {
+    set_moderator_with(&*ready(&core, "set_moderator").await?, room_id, moderator).await
+}
+
+/// The body of [`set_moderator`]. The hub checks the settings and the room
+/// (issue 3.1 of M5).
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+pub async fn set_moderator_with(
+    core: &Core,
+    room_id: RoomId,
+    moderator: NewModerator,
+) -> Result<MemberView, CommandError> {
+    const COMMAND: &str = "set_moderator";
+    tracing::debug!(command = COMMAND, room = %room_id, name = %moderator.name, "command");
+    core.hub()
+        .set_moderator(room_id, moderator)
+        .await
+        .map_err(|error| hub_error(COMMAND, error))
+}
 
 /// Starts a member in the state `error` again.
 ///

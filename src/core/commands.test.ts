@@ -6,6 +6,7 @@ import type { AppInfo } from "../bindings/AppInfo";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { NewAgent } from "../bindings/NewAgent";
 import type { NewMember } from "../bindings/NewMember";
+import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import {
@@ -58,6 +59,7 @@ import {
   sendTestNotification,
   setAgentDefaults,
   setApiKeyFallback,
+  setModerator,
   setNotificationSettings,
   setProviderSettings,
   setRepoTrust,
@@ -241,6 +243,19 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   // Issue #370.
   await getRepoTrust("/repo");
   await setRepoTrust("/repo", true);
+  // M5 (docs/design-m5.md, section 9.1).
+  const moderator: NewModerator = {
+    name: "moderator",
+    settings: {
+      provider: "p",
+      model: null,
+      effort: null,
+      prompt: "route the work",
+      contextPolicy: null,
+      compactThreshold: null,
+    },
+  };
+  await setModerator("r1", moderator);
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -299,6 +314,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "delete_room", args: { roomId: "r1" } },
     { cmd: "get_repo_trust", args: { path: "/repo" } },
     { cmd: "set_repo_trust", args: { path: "/repo", trusted: true } },
+    { cmd: "set_moderator", args: { roomId: "r1", moderator } },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

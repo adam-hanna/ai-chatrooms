@@ -60,13 +60,13 @@ impl Hub {
                     kind: message.kind,
                     reply_to: message.reply_to,
                     body: message.body.clone(),
-                    routing: item_routing(delivery, roster),
+                    routing: item_routing(delivery, message.depth, roster),
                 }
             })
             .collect();
         let needs_routing = items
             .iter()
-            .filter(|item| matches!(item.routing, ItemRouting::NeedsRouting { .. }))
+            .filter(|item| matches!(item.routing, ItemRouting::Waits { .. }))
             .count();
 
         // The context of the room and of the agent now, and what the agent
@@ -239,10 +239,17 @@ fn raise(seen: ContextRevs, carried: PartialRevs) -> ContextRevs {
 /// 7.2). A delivery of rule 4 needs routing; a delivery that a decision made
 /// names who routed it. A route turns a `needs_routing` row into a routed
 /// row (section 5.4), so a row is never both.
-fn item_routing(delivery: &Delivery, roster: &[Member]) -> ItemRouting {
+///
+/// M5 (`docs/design-m5.md`, section 6.4): a gate delivery gives
+/// `ItemRouting::Waits`. Issue 1.3 fills `to` and `cut`; until then they are
+/// empty and the turn input keeps the M2 text.
+fn item_routing(delivery: &Delivery, depth: u32, roster: &[Member]) -> ItemRouting {
     if delivery.needs_routing {
-        return ItemRouting::NeedsRouting {
+        return ItemRouting::Waits {
             again: delivery.reflagged,
+            to: Vec::new(),
+            depth,
+            cut: None,
         };
     }
     match &delivery.routed_by {
@@ -267,6 +274,9 @@ fn roster_entries(roster: &[Member]) -> Vec<RosterEntry> {
             role: row.role.clone(),
             kind: row.kind,
             is_moderator: row.is_moderator,
+            // M5 (section 12.3): issue 1.3 gives the prompts that are new
+            // for the reader.
+            prompt: None,
         })
         .collect()
 }
@@ -722,7 +732,12 @@ mod tests {
         assert_eq!(first.needs_routing, 1);
         assert_eq!(
             first.items[0].routing,
-            ItemRouting::NeedsRouting { again: false }
+            ItemRouting::Waits {
+                again: false,
+                to: Vec::new(),
+                depth: 1,
+                cut: None
+            }
         );
         // The turn ends with no decision: the re-flag brings it again with
         // the next delivery of the moderator. It starts no turn by itself
@@ -742,7 +757,12 @@ mod tests {
         assert_eq!(second.items[0].seq, first.items[0].seq);
         assert_eq!(
             second.items[0].routing,
-            ItemRouting::NeedsRouting { again: true }
+            ItemRouting::Waits {
+                again: true,
+                to: Vec::new(),
+                depth: 1,
+                cut: None
+            }
         );
         h.finish("lead", "b", DONE).await;
         // The moderator routes it with a note.

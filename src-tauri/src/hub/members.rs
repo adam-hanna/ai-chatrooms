@@ -6,6 +6,10 @@
 //! M4 (`docs/design-m4.md`, sections 7.4 and 8.3): `ClaimUrgent` and
 //! `DeleteRoom`. `MemberEvent` also takes `RouteChanged` (section 6.3).
 //!
+//! M5 (`docs/design-m5.md`, sections 9.1, 13.4, 13.6 and 13.8): the hooks
+//! `set_moderator` and `upgrade_room`. Issue 0.1b made them as stubs, and
+//! issue 3.1 writes them.
+//!
 //! `actor.rs` dispatches each command to this file. Each command keeps the
 //! rules of that file: it reads the rows that it needs before its write, and
 //! after its commit it does no step that can fail the command. The order
@@ -21,8 +25,8 @@ use crate::events::UiEvent;
 use crate::model::{
     AgentSettings, ContextPolicy, ContextRequest, ContextRevs, ContextTrigger,
     DEFAULT_COMPACT_THRESHOLD, InputId, Member, MemberId, MemberKind, MemberView, NewAgent,
-    NewMember, PermissionPreset, RoomDeleted, RoomEvent, RoomEventKind, RoomEventView, RoomId,
-    RoomState, SessionId, clamp_compact_threshold,
+    NewMember, NewModerator, PermissionPreset, Room, RoomDeleted, RoomEvent, RoomEventKind,
+    RoomEventView, RoomId, RoomState, SessionId, clamp_compact_threshold,
 };
 use crate::store::DeletedRoom;
 
@@ -76,6 +80,45 @@ fn event_member(kind: &RoomEventKind) -> Option<&MemberId> {
 }
 
 impl Hub {
+    /// M5 (`docs/design-m5.md`, section 13.4): `SetModerator`. Adds the
+    /// moderator of a room that has none (signal `member_added`), or
+    /// replaces the settings of the moderator (signal `member_replaced`), in
+    /// one transaction of `HubWriter::set_moderator`.
+    ///
+    /// # Errors
+    ///
+    /// Stub until issue 3.1: [`HubError::NotImplemented`].
+    pub(super) async fn set_moderator(
+        &mut self,
+        room: &RoomId,
+        moderator: NewModerator,
+    ) -> Result<(MemberView, After), HubError> {
+        let _ = (room, moderator);
+        Err(HubError::NotImplemented("set_moderator"))
+    }
+
+    /// M5 (`docs/design-m5.md`, sections 13.6 and 13.8): the upgrade of a
+    /// room that is not closed, at the start of the hub task and at a
+    /// Reopen, before the deadlines. First each undecided message of the
+    /// human becomes a normal message, then the replace of a moderator of an
+    /// earlier version (no signal: no actor of it runs at these two points).
+    /// With the gate switch off it does nothing. It adds its events to
+    /// `after`. The callers log an error.
+    ///
+    /// # Errors
+    ///
+    /// A [`HubError`] of the store (issue 3.1).
+    ///
+    /// Stub until issue 3.1: it does nothing.
+    pub(super) async fn upgrade_room(
+        &mut self,
+        room: &Room,
+        after: &mut After,
+    ) -> Result<(), HubError> {
+        let _ = (room, after, self.gate);
+        Ok(())
+    }
+
     /// The adopted session of a new member (section 9.2): the vendor ID
     /// that goes into `members.adopt_session`, with the working directory
     /// that the command checked against the CLI. `None` for a member that

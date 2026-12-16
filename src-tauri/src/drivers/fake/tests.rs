@@ -128,7 +128,9 @@ async fn until_end(events: &mut mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent>
         let event = next(events).await;
         let end = matches!(
             event,
-            DriverEvent::TurnCompleted { .. } | DriverEvent::Exited { .. }
+            DriverEvent::TurnCompleted { .. }
+                | DriverEvent::Exited { .. }
+                | DriverEvent::StoppedByApp
         );
         seen.push(event);
         if end {
@@ -445,6 +447,34 @@ async fn exit_sends_exited_and_no_turn_completed() {
     let violations = h.control.violations();
     assert_eq!(violations.len(), 1, "{violations:?}");
     assert!(violations[0].contains("knew of Exited"), "{violations:?}");
+}
+
+/// M5 (`docs/design-m5.md`, section 18): the step `StoppedByApp` ends the
+/// turn with `StoppedByApp` as the last event, and no `Exited` and no
+/// `TurnCompleted`. A call after it fails as after an exit.
+#[tokio::test]
+async fn stopped_by_app_sends_stopped_by_app_and_no_exited() {
+    let mut h = harness(turn(vec![
+        FakeStep::Text("a".into()),
+        FakeStep::StoppedByApp,
+        FakeStep::Text("never".into()),
+    ]))
+    .await;
+    started(&mut h).await;
+    h.driver.prompt(input("x")).await.unwrap();
+    let events = until_end(&mut h.events).await;
+    assert!(matches!(events[0], DriverEvent::TurnStarted { .. }));
+    assert_eq!(events[1], DriverEvent::TextDelta { text: "a".into() });
+    assert_eq!(events[2], DriverEvent::StoppedByApp);
+    assert_eq!(events.len(), 3);
+    assert!(
+        nothing_waits(&mut h.events).await,
+        "StoppedByApp is the last event"
+    );
+    assert!(matches!(
+        h.driver.prompt(input("y")).await,
+        Err(DriverError::Exited { .. })
+    ));
 }
 
 #[tokio::test]

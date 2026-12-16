@@ -8,6 +8,39 @@ use crate::model::{
     RoomState, UnixMillis,
 };
 
+/// M5 (`docs/design-m5.md`, sections 5.1 and 16): the waiting limit. `waiting`
+/// is the count of undecided messages of the sender. Pure.
+///
+/// # Errors
+///
+/// [`HubError::WaitingLimit`] when the sender has `waiting_per_agent`
+/// undecided messages.
+///
+/// Stub until issue 1.1: `Ok`.
+pub fn check_waiting(waiting: usize, settings: &RoomSettings) -> Result<(), HubError> {
+    let _ = (waiting, settings);
+    Ok(())
+}
+
+/// M5 (`docs/design-m5.md`, section 5.1): the refused resend. The body (byte
+/// for byte) and the set of recipients equal a message of `refused` whose
+/// decision is `refuse` and is younger than `REFUSED_RESEND_WINDOW`. Pure.
+///
+/// # Errors
+///
+/// [`HubError::RefusedBefore`] with the `seq` of the refused message.
+///
+/// Stub until issue 1.1: `Ok`.
+pub fn check_refused_resend(
+    body: &str,
+    to: &[MemberId],
+    refused: &[Message],
+    now: UnixMillis,
+) -> Result<(), HubError> {
+    let _ = (body, to, refused, now);
+    Ok(())
+}
+
 /// The window of the turn rate: one hour (PRD 7.5, "Turns per agent per
 /// hour").
 pub const TURN_RATE_WINDOW: UnixMillis = 3_600_000;
@@ -75,6 +108,10 @@ pub struct ClaimFacts {
     /// The `pending` deliveries of the member. With none, the claim takes
     /// nothing, so no guardrail holds it.
     pub pending: u32,
+    /// M5 (`docs/design-m5.md`, section 16): the member is the moderator: its
+    /// own turn limit, and no turn slot (issue 1.1). The actor sets it only
+    /// with the gate switch on, so `false` gives the rules of M4.
+    pub is_moderator: bool,
 }
 
 /// What the claim gate decides.
@@ -230,6 +267,7 @@ mod tests {
             member_turn_starts: Vec::new(),
             slots_taken: Vec::new(),
             pending,
+            is_moderator: false,
         }
     }
 

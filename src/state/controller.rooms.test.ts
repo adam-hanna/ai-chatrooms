@@ -776,6 +776,7 @@ async function runSwitches(
     updateRoom: unused,
     addMember: unused,
     removeMember: unused,
+    setModerator: unused,
     decideMessage: unused,
     continueMessage: unused,
     answerClose: unused,

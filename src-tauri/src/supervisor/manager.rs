@@ -140,6 +140,11 @@ pub struct SupervisorOptions {
     /// The worktree step of the start. `None`: `SupervisorDeps::git`. A
     /// test can give a fake.
     pub workspace: Option<Arc<dyn Workspace>>,
+    /// M5, temporary (`docs/design-m5.md`, section 9.5): the name of the
+    /// launch rule of the moderator (section 10.1, issue 2.2). `false`: a
+    /// moderator starts as an agent of M4. The default and the app use
+    /// `false`. Issue 4.1 removes the field.
+    pub gate: bool,
 }
 
 impl Default for SupervisorOptions {
@@ -157,6 +162,7 @@ impl SupervisorOptions {
             limits,
             wall: Arc::new(SystemClock),
             workspace: None,
+            gate: false,
         }
     }
 
@@ -171,6 +177,13 @@ impl SupervisorOptions {
     #[must_use]
     pub fn with_workspace(mut self, workspace: Arc<dyn Workspace>) -> Self {
         self.workspace = Some(workspace);
+        self
+    }
+
+    /// M5, temporary: the same options with this gate switch (section 9.5).
+    #[must_use]
+    pub fn with_gate(mut self, gate: bool) -> Self {
+        self.gate = gate;
         self
     }
 }
@@ -202,6 +215,7 @@ pub fn spawn_supervisor_with(
         wall: options.wall,
         workspace: options.workspace.unwrap_or(deps.git as Arc<dyn Workspace>),
         workspace_locks: WorkspaceLocks::default(),
+        gate: options.gate,
     };
     let manager = Manager {
         ctx,
@@ -389,6 +403,10 @@ impl Manager {
                     Some(SupervisorCommand::ReleaseKeyRoute { provider, reply }) => {
                         self.release_key_route(provider, reply);
                     }
+                    // M5 (`docs/design-m5.md`, section 10.2).
+                    Some(SupervisorCommand::MemberReplaced(member)) => {
+                        self.member_replaced(member);
+                    }
                     Some(command) => self.on_m3_command(command),
                 },
                 Some(joined) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
@@ -533,6 +551,48 @@ impl Manager {
         }
     }
 
+    /// M5 (`docs/design-m5.md`, section 10.2, step 3): a replace of the
+    /// moderator, in this order, with no wait in the loop:
+    ///
+    /// 1. Revoke the bus token of the member. It is the only revoke of a
+    ///    replace.
+    /// 2. An actor of the member runs, or stops already: send it a stop with
+    ///    `end_session: false` (when it does not stop already), and record
+    ///    one pending start. No task ends a session row: `end_session_of`
+    ///    would run at the same time as the new actor, and could revoke the
+    ///    new token or end the new session row.
+    /// 3. `on_task_end` runs the pending start one time, when the old actor
+    ///    task ended. The new actor ends the old session row (the start fact
+    ///    of `actor/`).
+    /// 4. No actor of the member runs: start one at once.
+    ///
+    /// A second call while the old actor stops keeps the one pending start.
+    /// A second call after the new actor started is a full replace of that
+    /// actor. So the actor that starts after the last call reads the row of
+    /// the last replace.
+    fn member_replaced(&mut self, member: MemberId) {
+        // M4 (section 8.3): no new actor on rows that go.
+        if self.forgetting(&member) {
+            tracing::debug!(member = %member, "the room of the member goes; no replace");
+            return;
+        }
+        tracing::info!(member = %member, "the supervisor replaces the session of a member");
+        self.ctx.bus.revoke(&member);
+        if let Some((link, _)) = self.actors.get(&member) {
+            if !self.stopping.contains_key(&member) {
+                self.stopping.insert(member.clone(), false);
+                if !link.stop(false) {
+                    // The task ended; `on_task_end` runs the pending start.
+                    tracing::debug!(member = %member, "a replace for an actor that ended");
+                }
+            }
+            self.pending_starts.insert(member);
+            return;
+        }
+        // A crashed actor: `start_actor` waits for its cleanup.
+        self.start_actor(member);
+    }
+
     /// Ends the open session row of a member with no actor, and revokes its
     /// bus token. Tries again after a backoff delay until it succeeds. The
     /// task runs in the `JoinSet` with a core token.
@@ -634,8 +694,9 @@ impl Manager {
             | SupervisorCommand::ListModels { .. }
             | SupervisorCommand::Urgent(_)
             | SupervisorCommand::ForgetRoom { .. }
-            | SupervisorCommand::ReleaseKeyRoute { .. } => {
-                tracing::error!("an M1, M2 or M4 command in the M3 branch is ignored");
+            | SupervisorCommand::ReleaseKeyRoute { .. }
+            | SupervisorCommand::MemberReplaced(_) => {
+                tracing::error!("an M1, M2, M4 or M5 command in the M3 branch is ignored");
             }
         }
     }
@@ -1787,6 +1848,170 @@ mod tests {
             .unwrap();
         drop(handle);
         let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
+    }
+
+    /// A bus that logs each revoke, with the log of the steps.
+    struct LogBus(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::bus_mcp::BusEndpoints for LogBus {
+        fn issue(
+            &self,
+            _member: &crate::bus_mcp::MemberRef,
+        ) -> Result<crate::drivers::BusUrl, crate::bus_mcp::BusError> {
+            Err(crate::bus_mcp::BusError::Serve(
+                "no bus in this test".to_owned(),
+            ))
+        }
+        fn revoke(&self, member: &MemberId) {
+            self.0.lock().unwrap().push(format!("revoke {member}"));
+        }
+    }
+
+    /// An actor task that logs each stop and ends when `release` gets a
+    /// value after its first stop.
+    fn logging_actor(
+        manager: &mut Manager,
+        member: &str,
+        log: &Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (MemberId, oneshot::Sender<()>, tokio::task::Id) {
+        let member = MemberId::from(member);
+        let (link, mut inbox, _signals) = MemberLink::new(8);
+        let (release, released) = oneshot::channel::<()>();
+        let id = member.clone();
+        let log = Arc::clone(log);
+        let handle = manager.tasks.spawn(async move {
+            while let Some(command) = inbox.recv().await {
+                if let MemberCommand::Stop { end_session } = command {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("stop {id} end_session={end_session}"));
+                    break;
+                }
+            }
+            let _ = released.await;
+            TaskEnd::Actor(id, ActorExit::Stopped)
+        });
+        let task = handle.id();
+        manager.owners.insert(task, Owner::Actor(member.clone()));
+        manager.member_tasks.insert(task, handle);
+        manager.actors.insert(member.clone(), (link, task));
+        (member, release, task)
+    }
+
+    /// Waits until the log has `count` lines.
+    async fn log_lines(log: &Arc<std::sync::Mutex<Vec<String>>>, count: usize) -> Vec<String> {
+        for _ in 0..1000 {
+            let lines = log.lock().unwrap().clone();
+            if lines.len() >= count {
+                return lines;
+            }
+            tokio::task::yield_now().await;
+        }
+        log.lock().unwrap().clone()
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.2, step 3): the manager revokes
+    /// the token before it sends the stop, stops with `end_session: false`,
+    /// starts no task that ends a session row, and starts the new actor
+    /// only after the old task ended. A second call while the old actor
+    /// stops keeps the one pending start. The actor of another member still
+    /// runs.
+    #[tokio::test]
+    async fn member_replaced_revokes_then_stops_and_starts_after_the_old_task_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _clock) = m4_manager(&dir).await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        manager.ctx.bus = Arc::new(LogBus(Arc::clone(&log)));
+        let (member, release, old_task) = logging_actor(&mut manager, "m", &log);
+        let other = fake_actor(&mut manager, "other", Fake::Answers);
+        let other_task = manager.actors[&other].1;
+
+        manager.member_replaced(member.clone());
+        assert_eq!(
+            log_lines(&log, 2).await,
+            ["revoke m", "stop m end_session=false"],
+            "the revoke comes before the stop"
+        );
+        assert!(manager.pending_starts.contains(&member));
+        assert_eq!(manager.stopping.get(&member), Some(&false));
+
+        // The second call while the old actor stops: one more revoke, no
+        // second stop, still one pending start and one actor.
+        manager.member_replaced(member.clone());
+        assert_eq!(
+            log_lines(&log, 3).await,
+            ["revoke m", "stop m end_session=false", "revoke m"]
+        );
+        assert_eq!(manager.actors[&member].1, old_task, "no second actor");
+        assert!(
+            !manager
+                .owners
+                .values()
+                .any(|owner| matches!(owner, Owner::EndSession(_))),
+            "no task ends a session row"
+        );
+
+        // The old task ends: the pending start runs one time.
+        release.send(()).unwrap();
+        end_one(&mut manager).await;
+        assert!(manager.pending_starts.is_empty());
+        assert!(manager.stopping.is_empty());
+        let (_, new_task) = manager.actors[&member];
+        assert_ne!(new_task, old_task, "a new actor started");
+        assert_eq!(manager.actors[&other].1, other_task, "the other actor runs");
+        assert_eq!(
+            manager
+                .owners
+                .values()
+                .filter(|owner| matches!(owner, Owner::Actor(id) if *id == member))
+                .count(),
+            1,
+            "the member is not started two times"
+        );
+        assert!(
+            !manager
+                .owners
+                .values()
+                .any(|owner| matches!(owner, Owner::EndSession(_))),
+            "no task ends a session row"
+        );
+    }
+
+    /// M5 (section 10.2, step 3): with no actor of the member, the manager
+    /// revokes the token and starts an actor at once.
+    #[tokio::test]
+    async fn member_replaced_with_no_actor_starts_one_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _clock) = m4_manager(&dir).await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        manager.ctx.bus = Arc::new(LogBus(Arc::clone(&log)));
+        let member = MemberId::from("m");
+        manager.member_replaced(member.clone());
+        assert_eq!(log.lock().unwrap().clone(), ["revoke m"]);
+        assert!(manager.actors.contains_key(&member));
+        assert!(manager.pending_starts.is_empty());
+    }
+
+    /// M5 (section 10.2) and M4 (section 8.3): no replace for a member of a
+    /// room that goes.
+    #[tokio::test]
+    async fn member_replaced_starts_nothing_for_a_room_that_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _clock) = m4_manager(&dir).await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        manager.ctx.bus = Arc::new(LogBus(Arc::clone(&log)));
+        let (member, release, _) = logging_actor(&mut manager, "m", &log);
+        let (reply, _answer) = oneshot::channel();
+        manager.forget_room(RoomId::from("room"), vec![member.clone()], reply);
+        manager.member_replaced(member.clone());
+        assert!(manager.pending_starts.is_empty());
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("revoke"))
+        );
+        drop(release);
     }
 
     /// Section 6.3: `release_key_route` returns after each actor answered.

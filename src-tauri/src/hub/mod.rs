@@ -20,9 +20,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
     AgentSettings, ContextRequest, ContextRevs, ContextTrigger, DecisionDraft, Hold, InputId,
-    MemberId, MemberKind, MemberStatus, MemberView, MessageDraft, MessageKind, NewMember, NewRoom,
-    PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId, RoomPatch, RoomSnapshot, RoomState,
-    RoomSummary, RoutingState, Seq, TurnId,
+    MemberId, MemberKind, MemberStatus, MemberView, MessageDraft, MessageKind, NewMember,
+    NewModerator, NewRoom, PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId, RoomPatch,
+    RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq, TurnId,
 };
 use crate::store::{DeletedRoom, InputOutcome, StoreError};
 
@@ -95,8 +95,10 @@ pub enum HubCommand {
         member: MemberId,
         reply: Reply<()>,
     },
-    /// A route or a dismiss, from the bus (the moderator) or the UI (the
-    /// human).
+    /// A gate decision (`docs/design-m5.md`, section 5.3): `allow`,
+    /// `redirect` or `refuse`, from the bus (the moderator) or the UI (the
+    /// human). With the gate switch off, `redirect` and `refuse` run the M2
+    /// route and dismiss (section 9.5).
     Decide {
         origin: PostOrigin,
         room: RoomId,
@@ -170,6 +172,20 @@ pub enum HubCommand {
     DeleteRoom {
         room: RoomId,
         reply: Reply<DeletedRoom>,
+    },
+    // M5 (`docs/design-m5.md`, section 9.1): `members.rs`.
+    /// Adds the moderator of a room that has none, or replaces the settings
+    /// of the moderator (section 13.4).
+    SetModerator {
+        room: RoomId,
+        moderator: NewModerator,
+        reply: Reply<MemberView>,
+    },
+    /// M5 (section 13.6, "When"): one round trip. The hub answers it after
+    /// the steps of its start (the upgrade of each room, the deadlines), so
+    /// `Core::start_with` starts the manager of the supervisor after them.
+    Ready {
+        reply: Reply<()>,
     },
 }
 
@@ -284,10 +300,37 @@ pub enum ItemRouting {
     /// No label.
     #[default]
     Plain,
-    /// A delivery of rule 4 to the moderator. `again`: the second time.
-    NeedsRouting { again: bool },
+    /// M5 (`docs/design-m5.md`, section 6.4): a gate delivery to the
+    /// moderator. It replaces `NeedsRouting { again }` of M2. `again`: the
+    /// second time. `to`: the named members of the message, `depth`: its
+    /// depth, `cut`: the part of the body that the item shows (section
+    /// 11.3). Until issue 1.3 the hub gives `to` empty and `cut` `None`, and
+    /// the turn input keeps the M2 text.
+    Waits {
+        again: bool,
+        to: Vec<Addressee>,
+        depth: u32,
+        cut: Option<Cut>,
+    },
     /// The moderator routed the message to the recipient.
     RoutedBy { name: String, note: Option<String> },
+}
+
+/// M5 (`docs/design-m5.md`, section 6.4): one named member of a gate item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Addressee {
+    pub name: String,
+    pub kind: MemberKind,
+    /// The member is the reader of the turn input.
+    pub you: bool,
+}
+
+/// M5 (`docs/design-m5.md`, section 6.4): the cut of the body of a gate
+/// item, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    pub shown: usize,
+    pub total: usize,
 }
 
 /// One member of the roster line of a turn input.
@@ -297,6 +340,10 @@ pub struct RosterEntry {
     pub role: String,
     pub kind: MemberKind,
     pub is_moderator: bool,
+    /// M5 (`docs/design-m5.md`, sections 6.4 and 12.3): `Some` when the
+    /// prompt of this member is new for the reader of the input. `None`
+    /// until issue 1.3.
+    pub prompt: Option<String>,
 }
 
 /// The link from the hub to the supervisor. Each method returns at once.
@@ -326,6 +373,15 @@ pub trait SupervisorLink: Send + Sync {
     /// of the same member. The default does nothing, as
     /// [`Self::member_edited`].
     fn urgent(&self, member: MemberId) {
+        let _ = member;
+    }
+    /// M5 (`docs/design-m5.md`, sections 9.1 and 10.2): the moderator row
+    /// changed its provider or its settings by a replace: revoke its bus
+    /// token, stop its actor, and start a new actor, which ends the old
+    /// session row and opens a new session with the launch settings of now.
+    /// Returns at once. The default does nothing, as
+    /// [`Self::member_edited`].
+    fn member_replaced(&self, member: MemberId) {
         let _ = member;
     }
 }
@@ -383,11 +439,12 @@ pub enum HubError {
     /// The duplicate send guardrail (PRD 7.5).
     #[error("you sent the same message to the same members {seconds} s ago; do not send it again")]
     DuplicateSend { seconds: u64 },
-    #[error("only the moderator can route or dismiss a message")]
+    /// M5: the text of `docs/design-m5.md`, section 9.4.
+    #[error("only the moderator can decide a message")]
     NotModerator,
     /// The message is not `needs_routing` or `needs_human`, and has no
-    /// decision.
-    #[error("message #{seq} needs no routing now (it is {state})")]
+    /// decision. M5: the text of `docs/design-m5.md`, section 9.4.
+    #[error("message #{seq} does not wait for a decision (it is {state})")]
     NotUndecided { seq: Seq, state: RoutingState },
     /// `by` is the name of the member that decided.
     #[error("message #{seq} is already decided by \"{by}\"")]
@@ -420,6 +477,37 @@ pub enum HubError {
     /// A second adopt of one vendor session (section 9.2).
     #[error("the app already uses this session; choose another session")]
     SessionInUse,
+    // M5 (`docs/design-m5.md`, section 9.4).
+    /// A room has exactly one moderator: a create needs one, and the
+    /// moderator is replaced, never removed.
+    #[error("a room has one moderator; replace it, do not remove it")]
+    ModeratorRequired,
+    /// `allow` of a message whose named agents are gone, or that names
+    /// nobody.
+    #[error("message #{seq} names no agent that can get it; use redirect or refuse")]
+    NothingToAllow { seq: Seq },
+    /// The order rule (decision P5).
+    #[error(
+        "decide message #{earlier} first: it is an earlier message of the same sender that waits"
+    )]
+    DecideEarlierFirst { seq: Seq, earlier: Seq },
+    /// The moderator gave no reason for `redirect` or `refuse`.
+    #[error("give the reason in one or two short sentences; the sender gets it")]
+    ReasonRequired,
+    /// The waiting limit of an agent (section 16).
+    #[error("{limit} of your messages wait for the moderator; send no more until it decides them")]
+    WaitingLimit { limit: u32 },
+    /// The refused resend (section 5.1).
+    #[error("this message was refused as #{seq}; do not send it again")]
+    RefusedBefore { seq: Seq },
+    /// The prompt limit of a room (section 12.2).
+    #[error(
+        "the prompts of the room have {bytes} bytes; the limit is {limit}. Each agent reads each prompt: make a prompt shorter"
+    )]
+    RosterTooLarge { bytes: usize, limit: usize },
+    /// A bus call of a session that was replaced (section 10.2).
+    #[error("this session was replaced; end your turn")]
+    SessionReplaced,
 }
 
 /// The handle of the hub task. Clones send to the same task.
@@ -787,6 +875,35 @@ impl HubHandle {
             .await
     }
 
+    /// M5 (`docs/design-m5.md`, section 13.4): adds the moderator of a room
+    /// that has none, or replaces the settings of the moderator.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`]: `NotImplemented` until issue 3.1.
+    pub async fn set_moderator(
+        &self,
+        room: RoomId,
+        moderator: NewModerator,
+    ) -> Result<MemberView, HubError> {
+        self.request(|reply| HubCommand::SetModerator {
+            room,
+            moderator,
+            reply,
+        })
+        .await
+    }
+
+    /// M5 (`docs/design-m5.md`, section 13.6, "When"): returns when the hub
+    /// answered one command, so after the steps of its start.
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::Stopped`] when the hub task stopped.
+    pub async fn ready(&self) -> Result<(), HubError> {
+        self.request(|reply| HubCommand::Ready { reply }).await
+    }
+
     /// Asks the hub to handle its queue and stop. Returns when it stopped, or
     /// at once when it already stopped.
     pub async fn shutdown(&self) {
@@ -1048,14 +1165,14 @@ mod tests {
             ),
             (
                 HubError::NotModerator,
-                "only the moderator can route or dismiss a message",
+                "only the moderator can decide a message",
             ),
             (
                 HubError::NotUndecided {
                     seq: 4,
                     state: RoutingState::Addressed,
                 },
-                "message #4 needs no routing now (it is addressed)",
+                "message #4 does not wait for a decision (it is addressed)",
             ),
             (
                 HubError::AlreadyDecided {
@@ -1095,6 +1212,108 @@ mod tests {
         for (error, text) in cases {
             assert_eq!(error.to_string(), text);
         }
+    }
+
+    #[test]
+    fn the_error_texts_are_the_texts_of_design_m5_9_4() {
+        let cases: [(HubError, &str); 11] = [
+            (
+                HubError::ModeratorRequired,
+                "a room has one moderator; replace it, do not remove it",
+            ),
+            (
+                HubError::NothingToAllow { seq: 41 },
+                "message #41 names no agent that can get it; use redirect or refuse",
+            ),
+            (
+                HubError::DecideEarlierFirst {
+                    seq: 41,
+                    earlier: 39,
+                },
+                "decide message #39 first: it is an earlier message of the same sender that waits",
+            ),
+            (
+                HubError::ReasonRequired,
+                "give the reason in one or two short sentences; the sender gets it",
+            ),
+            (
+                HubError::WaitingLimit { limit: 5 },
+                "5 of your messages wait for the moderator; send no more until it decides them",
+            ),
+            (
+                HubError::RefusedBefore { seq: 12 },
+                "this message was refused as #12; do not send it again",
+            ),
+            (
+                HubError::RosterTooLarge {
+                    bytes: 70_000,
+                    limit: 65_536,
+                },
+                "the prompts of the room have 70000 bytes; the limit is 65536. Each agent reads each prompt: make a prompt shorter",
+            ),
+            (
+                HubError::SessionReplaced,
+                "this session was replaced; end your turn",
+            ),
+            (
+                HubError::NotUndecided {
+                    seq: 4,
+                    state: RoutingState::Routed,
+                },
+                "message #4 does not wait for a decision (it is routed)",
+            ),
+            (
+                HubError::NotModerator,
+                "only the moderator can decide a message",
+            ),
+            (
+                HubError::AllNotAllowed,
+                "only the human and the moderator can send to all; name the members",
+            ),
+        ];
+        for (error, text) in cases {
+            assert_eq!(error.to_string(), text);
+        }
+    }
+
+    /// M5: `set_moderator` sends its command, and the caller gets the reply.
+    #[tokio::test]
+    async fn set_moderator_sends_its_command() {
+        use crate::model::{ModeratorSettings, ProviderId};
+
+        let (hub, mut rx) = HubHandle::channel(4);
+        let answerer = tokio::spawn(async move {
+            let Some(HubCommand::SetModerator {
+                room,
+                moderator,
+                reply,
+            }) = rx.recv().await
+            else {
+                panic!("the first command is not SetModerator");
+            };
+            assert_eq!(room, RoomId::from("r"));
+            assert_eq!(moderator.name, "moderator");
+            reply
+                .send(Err(HubError::NotImplemented("set_moderator")))
+                .unwrap();
+        });
+        let moderator = NewModerator {
+            name: "moderator".into(),
+            settings: ModeratorSettings {
+                provider: ProviderId::from("p"),
+                model: None,
+                effort: None,
+                prompt: "decide".into(),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        };
+        let error = hub
+            .set_moderator(RoomId::from("r"), moderator)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HubError::NotImplemented("set_moderator")));
+        answerer.await.unwrap();
     }
 
     /// Each M2 method sends its command, and the caller gets the reply.

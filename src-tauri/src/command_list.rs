@@ -59,6 +59,7 @@ command_list! {
     send_test_notification,
     set_agent_defaults,
     set_api_key_fallback,
+    set_moderator,
     set_notification_settings,
     set_provider_settings,
     set_repo_trust,

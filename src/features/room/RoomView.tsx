@@ -9,6 +9,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
+import type { NewModerator } from "../../bindings/NewModerator";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
@@ -24,7 +25,7 @@ import { isRemoved } from "../../state/members";
 import { eventsMissing, type RoomCache, type TranscriptCache } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
 import { Composer } from "../composer/Composer";
-import { MembersPanel } from "../members/MembersPanel";
+import { MembersPanel, type ModeratorDialogProps } from "../members/MembersPanel";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { roomWarnings } from "../members/presetWarning";
 import { RoomActions } from "../roomSettings/RoomActions";
@@ -157,6 +158,8 @@ export type RoomCalls = {
   // of the repository of the room, and of the folder of an adopted session.
   getRepoTrust: (path: string) => Promise<RepoTrustInfo>;
   setRepoTrust: (path: string, trusted: boolean) => Promise<RepoTrustInfo>;
+  // M5 (docs/design-m5.md, section 15.7): Add moderator and Replace.
+  setModerator: (moderator: NewModerator) => Promise<void>;
 };
 
 export type RoomViewProps = {
@@ -227,6 +230,9 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   const { summary, room, onSend, calls } = props;
   const heading = useRef<HTMLHeadingElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // M5 (docs/design-m5.md, section 15.7): the Add moderator dialog is open.
+  // Issue 3.3 adds the banner button that opens it.
+  const [addModeratorOpen, setAddModeratorOpen] = useState(false);
   // A closed room has no settings (`update_room` needs `running` or
   // `paused`). Close them, so that Reopen does not bring them back.
   useEffect(() => {
@@ -292,6 +298,11 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     onDeleteWorktree: calls.deleteWorktree,
     onSaveTemplate: calls.saveTemplate,
     templateNames: props.templateNames ?? NO_NAMES,
+  };
+  const membersM5: ModeratorDialogProps = {
+    onSetModerator: calls.setModerator,
+    addModeratorOpen,
+    onAddModeratorClose: () => setAddModeratorOpen(false),
   };
   const sessions = useMemo<MembersM3Props["sessions"]>(
     () => ({
@@ -462,6 +473,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           onRetry={props.onRetry}
           {...membersRoom}
           {...membersM3}
+          {...membersM5}
         />
       </aside>
       {transcript !== null && drawerMember !== null && (

@@ -429,6 +429,14 @@ pub enum DriverEvent {
     InputsCancelled {
         inputs: Vec<InputId>,
     },
+    /// M5 (`docs/design-m5.md`, section 18). The app stopped the process of
+    /// this driver on purpose, for a cause in another member. It is not an
+    /// error of this member. It is the last event of the driver, as `Exited`
+    /// is, and the driver sends no `Exited` for this stop. Send it before a
+    /// pending call returns an error: the supervisor counts no attempt and
+    /// uses no automatic restart for it, and starts the member again on the
+    /// normal path of a start.
+    StoppedByApp,
 }
 
 /// An error of a driver call.

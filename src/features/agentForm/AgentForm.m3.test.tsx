@@ -299,26 +299,6 @@ describe("the context policy and the threshold", () => {
     expect(agentErrors({ ...agent, compactThreshold: null }, [LISTS], GIT)).toEqual({});
   });
 
-  test("the moderator toggle gives the moderator policy, and keeps a policy that the user chose", async () => {
-    const defaults: AgentDefaults = {
-      ...BUILT_IN_DEFAULTS,
-      workerPolicy: "compact",
-      moderatorPolicy: "restart",
-    };
-    const { onChange } = renderForm({ defaults });
-    await settle();
-    const policy = () => control<HTMLSelectElement>("When the context is full").value;
-    // The policy of the role stays `null` and follows the toggle.
-    fireEvent.click(control("Moderator"));
-    expect(lastOf(onChange)).toMatchObject({ isModerator: true, contextPolicy: null });
-    expect(policy()).toBe("restart");
-    fireEvent.click(control("Moderator"));
-    expect(policy()).toBe("compact");
-    fireEvent.change(control("When the context is full"), { target: { value: "manual" } });
-    fireEvent.click(control("Moderator"));
-    expect(lastOf(onChange)).toMatchObject({ isModerator: true, contextPolicy: "manual" });
-  });
-
   test("withModerator keeps a policy that is not set, and moves a default one", () => {
     const agent = { ...emptyAgent("a"), contextPolicy: null };
     expect(withModerator(agent, true, BUILT_IN_DEFAULTS).contextPolicy).toBeNull();
@@ -359,12 +339,13 @@ describe("edit mode", () => {
     "Write code.",
   );
 
-  test("the name, the provider, the moderator and the worktree are read-only", async () => {
+  test("the name, the provider and the worktree are read-only", async () => {
     renderForm({ mode: "edit", value: edited, memberId: "m-1" });
     await settle();
     expect(control<HTMLInputElement>("Name").readOnly).toBe(true);
     expect(control<HTMLSelectElement>("Provider").disabled).toBe(true);
-    expect(control<HTMLInputElement>("Moderator").disabled).toBe(true);
+    // M5 (docs/design-m5.md, section 15): the form has no Moderator check box.
+    expect(screen.queryByLabelText("Moderator")).toBeNull();
     expect(control<HTMLInputElement>("Own git worktree").disabled).toBe(true);
     expect(control<HTMLTextAreaElement>("Prompt").value).toBe("Write code.");
     expect(screen.getAllByText("Applies at the next turn.").length).toBeGreaterThanOrEqual(5);

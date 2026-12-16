@@ -352,6 +352,8 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
     // Issue #370 (docs/design-m4.md, section 20.6).
     getRepoTrust: (path) => actions.getRepoTrust(path),
     setRepoTrust: (path, trusted) => actions.setRepoTrust(path, trusted),
+    // M5 (docs/design-m5.md, section 15.7).
+    setModerator: (moderator) => actions.setModerator(roomId, moderator),
   };
 }
 

@@ -774,6 +774,44 @@ pub fn check_refused_resend(body: &str, to: &[MemberId], refused: &[Message], no
 pub struct ClaimFacts { /* M2 */ pub is_moderator: bool }   // section 16: its own turn limit, no slot
 ```
 
+**The signatures in the code (issue 0.1b).** Issue 0.1b put the hooks in the code with these signatures. The later issues fill the bodies and keep the signatures:
+
+```rust
+// hub/mod.rs
+pub enum HubCommand { /* ... */
+    /// One round trip: the hub answers it after the steps of its start
+    /// (section 13.6, "When"). `Core::start_with` calls `HubHandle::ready`
+    /// before it starts the manager of the supervisor.
+    Ready { reply: Reply<()> },
+}
+impl HubHandle { pub async fn set_moderator(&self, room: RoomId, moderator: NewModerator) -> Result<MemberView, HubError>;
+                 pub async fn ready(&self) -> Result<(), HubError>; }
+// hub/routing.rs
+pub fn route(draft: &CheckedDraft, moderator: Option<&MemberId>, gate: bool) -> Result<Routing, HubError>;
+pub fn wait_reason(routing: &Routing, moderator: Option<&Member>) -> Option<WaitReason>;   // the stored row of the active moderator
+// hub/members.rs (impl Hub)
+async fn set_moderator(&mut self, room: &RoomId, moderator: NewModerator) -> Result<(MemberView, After), HubError>;
+async fn upgrade_room(&mut self, room: &Room, after: &mut After) -> Result<(), HubError>;   // the callers log an error
+// hub/moderation.rs (impl Hub). With the gate on: no write, and the return value 0.
+async fn after_finish(&mut self, member: &Member, inputs: &[InputId], outcome: InputOutcome,
+                      open: &[(Delivery, Message)], changed: &[Delivery], after: &mut After) -> u32;
+// hub/actor.rs (impl Hub)
+async fn session_replaced(&self, member: &MemberId) -> Result<bool, HubError>;
+async fn summary(&self, room: &Room, roster: &[Member], needs_human: u32) -> RoomSummary;   // with `waiting`; each RoomChanged of the hub
+// supervisor/machine/approval.rs (impl Machine): check 3 of section 10.1
+fn on_request_denied(&mut self, entry: Request, out: &mut Vec<Effect>) -> Option<Request>;   // None: answered
+// state.rs, drivers/fake.rs
+pub struct CoreConfig { /* ... */ pub gate: bool }
+impl CoreConfig { pub fn with_gate(self, gate: bool, fakes: &[&FakeControl]) -> Self; }   // also FakeControl::set_gate
+impl FakeControl { pub fn gate(&self) -> bool; }
+impl SupervisorOptions { pub fn with_gate(self, gate: bool) -> Self; }
+```
+
+- The hub task fills `ClaimFacts.is_moderator` with `gate && recipient.is_moderator`. So `claim_gate` needs no switch: `false` gives the rules of M4.
+- The hook of check 3 of section 10.1 is in `machine/approval.rs`, next to the other checks of `on_request`, not in `machine/mod.rs`.
+- With the gate on, the post flow of `hub/actor.rs` also does not run the reply decision of M2 (decision P3), and sends `RoomChanged` for a new message in `needs_routing` (the count `waiting`). The finish flow sends `RoomChanged` for a counted turn (`turnsUsed`, `moderatorTurns`).
+- `hub/batch.rs` gives `ItemRouting::Waits` with the `depth` of the message, and `to` empty and `cut` `None` until issue 1.3. `RosterEntry.prompt` is `None` until issue 1.3.
+
 ### 9.2 The hub never waits
 
 - `Decide` and `SetModerator` call no supervisor method that can wait. `SetModerator` commits, then calls `member_added` (a new row) or `member_replaced` (a replace), which return at once.
@@ -827,7 +865,7 @@ One contract: **with the switch off, the hub, the store and the supervisor are t
 | `members::upgrade_room` | Nothing | Sections 13.6 and 13.8 | 3.1 |
 | The launch of a member with `is_moderator` | As each agent (M4) | Section 10.1. The supervisor still does not know the gate: the switch is only the name of the M5 launch rule | 2.2 |
 
-- `spawn_hub`, the default options and the app use `false` until issue 4.1. The M5 tests of waves 1 to 3 turn the switch on with `spawn_hub_with` and the supervisor options, and `CoreConfig` gets one switch for the tests that run the core: it sets `HubOptions.gate`, `SupervisorOptions.gate`, `HubWriter::set_gate` and `Store::with_gate`.
+- `spawn_hub`, the default options and the app use `false` until issue 4.1. The M5 tests of waves 1 to 3 turn the switch on with `spawn_hub_with` and the supervisor options, and `CoreConfig` gets one switch for the tests that run the core: it sets `HubOptions.gate`, `SupervisorOptions.gate`, `HubWriter::set_gate` and `Store::with_gate`. `CoreConfig::with_gate(gate, fakes)` also sets `FakeControl::set_gate` of the fakes that the test gives. The supervisor gives the switch to each actor (`ActorContext.gate`), for the launch rule of issue 2.2.
 - **What has no switch**, and is on from its own issue: the migration, the new types, the card and the turn input texts (issue 1.3), the roster writes of `store/hub.rs` (issue 1.3), the bus tool names (issue 3.2), the rules of a replaced session (issues 0.1b and 2.1: no row has a `replace_count` above 0 before issue 3.1), the new store methods `decide_gate`, `set_moderator` and `escalate` (only the hub with the gate on calls them), the event `StoppedByApp` and the Codex keys (issues 0.1b and 1.2), and the UI.
 
 **The tests and the model parts of M1 to M4 that change before issue 4.1.** This list is complete. Each other test of M1 to M4 passes with no change of its assertions until issue 4.1, and an issue that finds one more stops and tells the orchestrator.

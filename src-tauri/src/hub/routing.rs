@@ -11,7 +11,7 @@
 //! rules need: the active moderator. The depth cap of PRD 7.5 applies after
 //! the routing ([`cap_applies`]).
 
-use crate::model::{Member, MemberId, MemberKind, Message, MessageKind, RoutingState};
+use crate::model::{Member, MemberId, MemberKind, Message, MessageKind, RoutingState, WaitReason};
 use crate::store::NewMessage;
 
 use super::HubError;
@@ -47,11 +47,20 @@ pub struct Routing {
 /// `to` is empty also when the sender named only itself, because the sender's
 /// own name is ignored. `moderator` is the active moderator of the room.
 ///
+/// M5 (`docs/design-m5.md`, sections 4.1 and 9.5): `gate` is the switch of
+/// the gate. Issue 1.1 adds the rules of section 4.1 for `gate: true`. Until
+/// then the function ignores it and applies the rules of M2.
+///
 /// # Errors
 ///
 /// [`HubError::NoRecipient`]: the human sent a `to` with no member and a kind
 /// that is not `fyi`, in a room with no moderator.
-pub fn route(draft: &CheckedDraft, moderator: Option<&MemberId>) -> Result<Routing, HubError> {
+pub fn route(
+    draft: &CheckedDraft,
+    moderator: Option<&MemberId>,
+    gate: bool,
+) -> Result<Routing, HubError> {
+    let _ = gate;
     let addressees = draft
         .addressees()
         .iter()
@@ -97,6 +106,19 @@ pub fn route_again(
         });
     }
     Ok(routing)
+}
+
+/// M5 (`docs/design-m5.md`, section 5.1, step 6): the `waiting` value of the
+/// receipt of a post, from its routing and the stored row of the active
+/// moderator. Pure. `moderator` (rule 6, with the moderator in `error`,
+/// `held` or `stopped`: `moderator_unavailable`), or `no_moderator` (rule 7).
+/// `None` for a message that does not wait. The hub calls it only with the
+/// gate switch on.
+///
+/// Stub until issue 1.1: `None`.
+pub fn wait_reason(routing: &Routing, moderator: Option<&Member>) -> Option<WaitReason> {
+    let _ = (routing, moderator);
+    None
 }
 
 /// The moderator of a room: its active agent with `is_moderator`
@@ -230,7 +252,7 @@ mod tests {
     fn send(sender: &str, draft: &MessageDraft) -> Result<(CheckedDraft, Routing), HubError> {
         let roster = roster();
         let checked = validate_draft(draft, &room(10), &named(&roster, sender), &roster)?;
-        let routing = route(&checked, None)?;
+        let routing = route(&checked, None, false)?;
         Ok((checked, routing))
     }
 
@@ -251,7 +273,7 @@ mod tests {
     ) -> Result<(CheckedDraft, Routing), HubError> {
         let roster = moderated_roster();
         let checked = validate_draft(draft, &room(10), &named(&roster, sender), &roster)?;
-        let routing = route(&checked, Some(&id("lead")))?;
+        let routing = route(&checked, Some(&id("lead")), false)?;
         Ok((checked, routing))
     }
 
@@ -348,7 +370,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            route(&checked, None).unwrap().recipients,
+            route(&checked, None, false).unwrap().recipients,
             ids(&["impl", "tester"])
         );
     }
@@ -578,7 +600,7 @@ mod tests {
         let checked =
             validate_draft(&draft(&[], "x"), &room(1), &named(&roster, "impl"), &roster).unwrap();
         assert_eq!(
-            route(&checked, None).unwrap().routing_state,
+            route(&checked, None, false).unwrap().routing_state,
             RoutingState::NeedsHuman
         );
     }
@@ -701,7 +723,10 @@ mod tests {
             &roster,
         )
         .unwrap();
-        assert!(matches!(route(&checked, None), Err(HubError::NoRecipient)));
+        assert!(matches!(
+            route(&checked, None, false),
+            Err(HubError::NoRecipient)
+        ));
     }
 
     // ----- depth -----
@@ -835,7 +860,7 @@ mod tests {
             let bare: Vec<&str> = to.iter().map(|n| n.strip_prefix('@').unwrap_or(n)).collect();
 
             let result = validate_draft(&draft, &room(10), &sender_member, &roster)
-                .and_then(|checked| route(&checked, None).map(|routing| (checked, routing)));
+                .and_then(|checked| route(&checked, None, false).map(|routing| (checked, routing)));
 
             // Each reject has its reason in the draft.
             let first_bad = bare.iter().find(|n| {

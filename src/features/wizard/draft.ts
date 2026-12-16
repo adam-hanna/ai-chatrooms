@@ -4,6 +4,7 @@
 
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { NewAgent } from "../../bindings/NewAgent";
+import type { NewModerator } from "../../bindings/NewModerator";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
@@ -145,7 +146,42 @@ export type WizardDraft = {
   baseBranch: string | null;
   settings: SettingsDraft;
   agents: AgentDraft[];
+  /**
+   * M5: the moderator of a template. `null` or absent: the room gets the
+   * default moderator (`defaultModerator`). The wizard has no moderator step
+   * yet (docs/design-m5.md, section 15.1).
+   */
+  moderator?: NewModerator | null;
 };
+
+/** M5: the default name of the moderator (`DEFAULT_MODERATOR_NAME` of the core). */
+export const DEFAULT_MODERATOR_NAME = "moderator";
+
+/** M5: the default prompt of the moderator (docs/design-m5.md, section 13.3). */
+export const DEFAULT_MODERATOR_PROMPT =
+  "You are the moderator of this room. Keep the agents on the brief. Allow a message when it helps the work of its recipient. Redirect a message to the agent that owns the subject. Refuse a message that repeats, that is off the brief, or that only thanks. Do not write code yourself.";
+
+/**
+ * M5 (docs/design-m5.md, section 13.3): the moderator of a new room until the
+ * wizard has its moderator step. The name `moderator`, the first usable
+ * provider and the default prompt. `null` when no provider is usable: then
+ * no agent is valid either.
+ */
+export function defaultModerator(providers: readonly ProviderStatus[]): NewModerator | null {
+  const provider = providers.find((status) => status.usable);
+  if (provider === undefined) return null;
+  return {
+    name: DEFAULT_MODERATOR_NAME,
+    settings: {
+      provider: provider.id,
+      model: null,
+      effort: null,
+      prompt: DEFAULT_MODERATOR_PROMPT,
+      contextPolicy: null,
+      compactThreshold: null,
+    },
+  };
+}
 
 /** The errors of the draft. An agent error has the key of its agent. */
 export type DraftErrors = {
@@ -221,6 +257,7 @@ export function emptyDraft(): WizardDraft {
     baseBranch: null,
     settings: settingsDraft(DEFAULT_ROOM_SETTINGS),
     agents: [],
+    moderator: null,
   };
 }
 
@@ -356,9 +393,12 @@ export function checkDraft(
       baseBranch: draft.baseBranch,
       settings: settingsOf(draft.settings),
       agents: draft.agents.map((item) => agentOf(item.agent)),
-      // M5: issue 0.1b sends the moderator of the defaults (docs/design-m5.md,
-      // section 13.3). With the gate switch off, a room needs none.
-      moderator: null,
+      // M5 (docs/design-m5.md, section 13.3): the moderator of the template,
+      // else the default moderator. A spec of an earlier version with a
+      // marked agent keeps that agent as its one moderator.
+      moderator:
+        draft.moderator ??
+        (draft.agents.some((item) => item.agent.isModerator) ? null : defaultModerator(providers)),
     },
   };
 }

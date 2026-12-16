@@ -457,6 +457,7 @@ pub fn brief(event: &DriverEvent) -> String {
             kind, recoverable, ..
         } => format!("Error({kind:?}, recoverable={recoverable})"),
         DriverEvent::Exited { code } => format!("Exited({code:?})"),
+        DriverEvent::StoppedByApp => "StoppedByApp".to_owned(),
         DriverEvent::InputsCancelled { inputs } => format!("InputsCancelled({})", inputs.len()),
     }
 }

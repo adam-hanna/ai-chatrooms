@@ -333,6 +333,10 @@ pub struct MachineSetup {
     /// (`docs/design-m4.md`, section 7.6, rows 15, 21 and 22). The machine
     /// has no clock: it gives `WakeAt { at: None, after: start_limit }`.
     pub start_limit: Duration,
+    /// M5 (`docs/design-m5.md`, section 10.1): the member is the moderator,
+    /// and each permission request is denied at once. The actor sets it
+    /// from `is_moderator` (issue 2.2; `false` until then).
+    pub deny_requests: bool,
 }
 
 impl Default for MachineSetup {
@@ -344,6 +348,7 @@ impl Default for MachineSetup {
             rules: Vec::new(),
             last_route: None,
             start_limit: crate::supervisor::actor::Limits::default().start,
+            deny_requests: false,
         }
     }
 }
@@ -393,6 +398,8 @@ pub struct Machine {
     restarts: u32,
     /// `Exited` arrived while a call was pending. It takes effect at the result.
     exit_seen: Option<Option<i32>>,
+    /// M5: the event of `exit_seen` was `StoppedByApp` (section 18).
+    app_stop: bool,
     /// `Retry` arrived in `error` while a call was pending.
     retry_pending: bool,
     turn: Option<Turn>,
@@ -588,6 +595,7 @@ impl Machine {
             restarting: false,
             restarts: 0,
             exit_seen: None,
+            app_stop: false,
             retry_pending: false,
             turn: None,
             cli_turn: None,
@@ -1157,6 +1165,7 @@ impl fmt::Debug for RedactedEvent<'_> {
                 .debug_struct("InputsCancelled")
                 .field("inputs", &SafeIds(inputs))
                 .finish(),
+            DriverEvent::StoppedByApp => f.write_str("StoppedByApp"),
         }
     }
 }
@@ -1522,6 +1531,7 @@ fn event_name(event: &DriverEvent) -> &'static str {
         DriverEvent::Error { .. } => "Error",
         DriverEvent::Exited { .. } => "Exited",
         DriverEvent::InputsCancelled { .. } => "InputsCancelled",
+        DriverEvent::StoppedByApp => "StoppedByApp",
     }
 }
 
@@ -1801,6 +1811,7 @@ impl Machine {
         self.on_launch();
         self.restarting = restarting;
         self.exit_seen = None;
+        self.app_stop = false;
         self.new_session = None;
         self.adopting = self.open_session.is_none() && self.adopt.is_some();
         let resume = self.open_session.is_some() || self.adopting;
@@ -2067,6 +2078,7 @@ impl Machine {
                 // The exit of the old driver does not matter now: the
                 // driver is dropped for the new session.
                 self.exit_seen = None;
+                self.app_stop = false;
                 self.on_handoff_done(out);
                 if self.state == MemberState::Error {
                     // A `Retry` starts the new session with its kind.
@@ -3314,6 +3326,17 @@ impl Machine {
                     self.on_exit(code, out);
                 }
             }
+            // M5 (`docs/design-m5.md`, section 18): as `Exited`, but no
+            // attempt and no automatic restart. A pending call returns
+            // first: the flag makes its `on_exit` a stop of the app.
+            DriverEvent::StoppedByApp => {
+                self.app_stop = true;
+                if self.call.is_some() {
+                    self.exit_seen = Some(None);
+                } else {
+                    self.on_exit(None, out);
+                }
+            }
             DriverEvent::Error {
                 kind: kind @ (ErrorKind::LoginNeeded | ErrorKind::ApiKeyRefused),
                 ref message,
@@ -3503,8 +3526,48 @@ impl Machine {
     /// ran, so its inputs return with no attempt counted (issue #150). The
     /// restart bound still applies: each exit uses one automatic restart.
     fn on_exit(&mut self, code: Option<i32>, out: &mut Vec<Effect>) {
+        if std::mem::take(&mut self.app_stop) {
+            self.on_app_stop(out);
+            return;
+        }
         let began = self.turn.as_ref().is_some_and(|turn| turn.begun);
         self.restart(RestartCause::Exit(code), began, out);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 18): the app stopped the process of
+    /// the driver on purpose, for a cause in another member
+    /// (`DriverEvent::StoppedByApp`). It is not the M1 rule of a process
+    /// that exited: the open turn ends as stopped, its inputs return with no
+    /// attempt (`Retry { count_attempt: false }`), and the member starts
+    /// again on the normal path of a start (`Resume`, or `Start` with no
+    /// session row) in a new process. It uses no automatic restart, and the
+    /// count of restarts with no progress does not change. An automatic
+    /// restart that ran stays one.
+    fn on_app_stop(&mut self, out: &mut Vec<Effect>) {
+        self.exit_seen = None;
+        self.app_stop = false;
+        self.launch = None;
+        self.new_session = None;
+        self.abort_turn(StopReason::Interrupted, false, out);
+        Self::log(out, "the app stopped the process; the member starts again");
+        // As `restart`: a rate-limited hold stays a hold (issue #248).
+        if self.state == MemberState::Held
+            && self.claim.is_none()
+            && !self.want_claim
+            && let Some(hold) = self
+                .hold
+                .filter(|hold| hold.reason == HoldReason::RateLimited)
+        {
+            self.kept_rate_hold = Some(hold);
+        }
+        if self.state != MemberState::Starting {
+            self.state = MemberState::Starting;
+            self.error = None;
+            self.hold = None;
+            self.set_status(out);
+        }
+        let restarting = self.restarting;
+        self.launch(restarting, out);
     }
 
     /// `prompt` returned `TurnRunning` (issue #161) with no `TurnStarted`
@@ -3527,6 +3590,7 @@ impl Machine {
     /// the log text, and the error kind and text at the end of the bound.
     fn restart(&mut self, cause: RestartCause, count_attempt: bool, out: &mut Vec<Effect>) {
         self.exit_seen = None;
+        self.app_stop = false;
         self.launch = None;
         self.new_session = None;
         self.abort_turn(StopReason::Failed, count_attempt, out);
@@ -3611,6 +3675,7 @@ impl Machine {
         self.launch = None;
         self.new_session = None;
         self.exit_seen = None;
+        self.app_stop = false;
         self.restarting = false;
         self.want_claim = false;
         self.state = MemberState::Error;
@@ -3675,6 +3740,7 @@ impl Machine {
         self.launch = None;
         self.new_session = None;
         self.exit_seen = None;
+        self.app_stop = false;
         self.restarting = false;
         self.retry_pending = false;
         self.want_claim = false;
@@ -6207,6 +6273,7 @@ mod tests {
                     role: token.to_owned(),
                     kind: MemberKind::Agent,
                     is_moderator: false,
+                    prompt: None,
                 }]),
                 brief: None,
                 needs_routing: 0,
@@ -8462,6 +8529,8 @@ mod tests {
             urgents: usize,
             /// M4: the `Timer` inputs of a held steer (rows 21 and 22).
             steer_timers: usize,
+            /// M5: the `StoppedByApp` events of the run.
+            app_stops: usize,
             /// The state at the end of the run.
             final_state: Option<MemberState>,
             ended: bool,
@@ -8479,6 +8548,11 @@ mod tests {
             /// (`Urgent`, `ReleaseKeyRoute`, `InputsCancelled`) that the run
             /// gives, one after each third input. 0: none, as in M1 to M3.
             m4_inputs: u8,
+            /// M5 (`docs/design-m5.md`, section 18): the most `StoppedByApp`
+            /// events that the driver gives in place of an exit. The Codex
+            /// driver bounds them (one for each Codex member with no action
+            /// of the human), so the run bounds them too.
+            app_stops: u8,
         }
 
         /// M4: an input of the human or of the core that issues 1.3 and 3.1
@@ -8525,6 +8599,17 @@ mod tests {
             let mut next = 0;
             let mut given = 0;
             let mut m4_left = setup.m4_inputs;
+            let mut app_stops_left = setup.app_stops;
+            // M5: the end of the process, as an exit or as a stop of the app.
+            let mut end = |choice: u8, outcome: &mut Outcome| {
+                if app_stops_left > 0 && choice & 0x20 != 0 {
+                    app_stops_left -= 1;
+                    outcome.app_stops += 1;
+                    Input::Driver(DriverEvent::StoppedByApp)
+                } else {
+                    exited()
+                }
+            };
             for _ in 0..20_000 {
                 if let Some(input) = inputs.pop() {
                     given += 1;
@@ -8783,7 +8868,7 @@ mod tests {
                     match choice % 5 {
                         0 => {
                             held.clear();
-                            inputs.push(exited());
+                            inputs.push(end(choice, &mut outcome));
                         }
                         1 => inputs.push(completed(turn_id.as_str(), StopReason::Failed, listed)),
                         2 => inputs.push(completed(
@@ -8835,7 +8920,7 @@ mod tests {
                     inputs.push(Input::Wake);
                 } else if choice.is_multiple_of(3) {
                     // The process exits while the member waits.
-                    inputs.push(exited());
+                    inputs.push(end(choice, &mut outcome));
                 } else {
                     // At rest: idle, no call, no claim, no turn.
                     assert_eq!(m.state(), MemberState::Idle, "{m:?}");
@@ -8860,9 +8945,12 @@ mod tests {
             let per_progress = 2 * (as_usize(MAX_RESTARTS_WITHOUT_PROGRESS) + 1);
             let turns_per_delivery =
                 as_usize(MAX_DELIVERY_ATTEMPTS) + as_usize(RATE_LIMITS_BEFORE_ERROR) + 2;
-            let bound = (usize::try_from(setup.deliveries).unwrap_or(0) + outcome.urgents + 1)
-                * turns_per_delivery
-                * (per_progress + 1);
+            let items = usize::try_from(setup.deliveries).unwrap_or(0) + outcome.urgents + 1;
+            // M5 (section 18): a stop of the app counts no attempt and no
+            // restart. Each one adds at most one launch, one first turn and
+            // one more turn of each delivery.
+            let bound = items * turns_per_delivery * (per_progress + 1)
+                + outcome.app_stops * (items + 2) * (per_progress + 1);
             prop_assert!(
                 outcome.launches <= bound,
                 "{} launches, bound {}",
@@ -8917,7 +9005,7 @@ mod tests {
                 stop_at in proptest::option::of((1usize..200, any::<bool>())),
                 choices in proptest::collection::vec(any::<u8>(), 1..40),
             ) {
-                let setup = Setup { with_session, deliveries, holds, stop_at, m4_inputs: 0 };
+                let setup = Setup { with_session, deliveries, holds, stop_at, ..Setup::default() };
                 check(setup, &choices)?;
             }
 
@@ -8932,7 +9020,22 @@ mod tests {
                 m4_inputs in 0u8..12,
                 choices in proptest::collection::vec(any::<u8>(), 1..40),
             ) {
-                let setup = Setup { with_session, deliveries, holds, stop_at: None, m4_inputs };
+                let setup = Setup { with_session, deliveries, holds, stop_at: None, m4_inputs, app_stops: 0 };
+                check(setup, &choices)?;
+            }
+
+            /// M5 (`docs/design-m5.md`, section 18): the machine termination
+            /// property with `StoppedByApp`. A bounded count of stops of the
+            /// app keeps the bound, with no automatic restart used for them.
+            #[test]
+            fn stops_of_the_app_keep_the_bound(
+                with_session in any::<bool>(),
+                deliveries in 0i64..6,
+                holds in 0u32..6,
+                app_stops in 0u8..8,
+                choices in proptest::collection::vec(any::<u8>(), 1..40),
+            ) {
+                let setup = Setup { with_session, deliveries, holds, app_stops, ..Setup::default() };
                 check(setup, &choices)?;
             }
         }
@@ -9126,6 +9229,9 @@ mod tests {
             /// The machine handles an exit in this step, so the rule of issue
             /// #150 applies to its `FinishInputs`.
             exit_step: bool,
+            /// M5 (`docs/design-m5.md`, section 18): the end of the driver
+            /// was `StoppedByApp`. Its `FinishInputs` counts no attempt.
+            app_stop_seen: bool,
             /// The result of a `prompt` call is `LoginNeeded`. A login error
             /// counts no attempt (PRD 7.4), also when the process exited
             /// during the call: the machine then goes to `error` for the
@@ -9455,6 +9561,7 @@ mod tests {
                     stopped: false,
                     counter: 0,
                     exit_in_prompt: false,
+                    app_stop_seen: false,
                     login_step: false,
                     exit_step: false,
                     turn_running_step: false,
@@ -9674,6 +9781,7 @@ mod tests {
                 self.must_fail.clear();
                 self.session_fail = false;
                 self.exit_in_prompt = false;
+                self.app_stop_seen = false;
                 self.fresh_asked = false;
                 self.rate_limited = false;
                 self.timer = false;
@@ -9874,7 +9982,9 @@ mod tests {
                     Input::Driver(DriverEvent::TurnCompleted { stop, .. }) => {
                         Cause::Completed(*stop)
                     }
-                    Input::Driver(DriverEvent::Exited { .. }) => Cause::Exited,
+                    Input::Driver(DriverEvent::Exited { .. } | DriverEvent::StoppedByApp) => {
+                        Cause::Exited
+                    }
                     Input::Prompted(_, Err(DriverError::Exited { .. })) => Cause::PromptExited,
                     // #371: a refused API key is a credential event as a
                     // login error is.
@@ -9964,8 +10074,11 @@ mod tests {
                 // Issue #150: the machine handles an exit at an `Exited` event,
                 // at `Prompted(Err(Exited))`, and at the result of a `prompt`
                 // call during which an `Exited` came.
+                if matches!(input, Input::Driver(DriverEvent::StoppedByApp)) {
+                    self.app_stop_seen = true;
+                }
                 self.exit_step = match &input {
-                    Input::Driver(DriverEvent::Exited { .. }) => {
+                    Input::Driver(DriverEvent::Exited { .. } | DriverEvent::StoppedByApp) => {
                         if matches!(self.pending, Some(Pending::Prompt(_))) {
                             self.exit_in_prompt = true;
                         }
@@ -10327,6 +10440,7 @@ mod tests {
                             self.fresh_asked = false;
                         }
                         self.driver_exited = false;
+                        self.app_stop_seen = false;
                         assert!(!self.driver_live, "{effect:?} with a live driver");
                         if let Effect::Resume(id) = effect {
                             // #286: an adoption resumes the session of
@@ -10453,10 +10567,12 @@ mod tests {
                             );
                         }
                         if self.exit_step {
+                            // M5 (section 18): a stop of the app counts no
+                            // attempt.
                             assert_eq!(
                                 *outcome,
                                 InputOutcome::Retry {
-                                    count_attempt: began
+                                    count_attempt: began && !self.app_stop_seen
                                 },
                                 "an exit counts an attempt only after TurnStarted"
                             );
@@ -11187,8 +11303,14 @@ mod tests {
                             self.held.clear();
                             self.waiting = None;
                             self.own_turn = None;
-                            self.queue.push_back(DriverEvent::Exited {
-                                code: Some(i32::from(choice)),
+                            // M5 (section 18): bit 7 makes the end a stop of
+                            // the app.
+                            self.queue.push_back(if choice & 0x80 != 0 {
+                                DriverEvent::StoppedByApp
+                            } else {
+                                DriverEvent::Exited {
+                                    code: Some(i32::from(choice)),
+                                }
                             });
                         }
                     }

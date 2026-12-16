@@ -109,6 +109,7 @@ export function fakeRoomCalls(change: Partial<RoomCalls> = {}): RoomCalls {
     continueMessage: () => Promise.resolve(),
     answerClose: () => Promise.resolve(),
     addAgent: () => Promise.resolve(),
+    setModerator: () => Promise.resolve(),
     removeMember: () => Promise.resolve(),
     deleteWorktree: () => Promise.resolve(),
     saveTemplate: () => Promise.resolve(),

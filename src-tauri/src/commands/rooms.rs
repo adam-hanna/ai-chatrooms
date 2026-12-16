@@ -60,7 +60,13 @@ pub async fn list_rooms_with(core: &Core) -> Result<Vec<RoomSummary>, CommandErr
             .needs_human_count(&room.id)
             .await
             .map_err(|error| store_error(COMMAND, error))?;
-        summaries.push(RoomSummary::from_room(room, &members, needs_human));
+        // M5 (`docs/design-m5.md`, section 6.3): the count of the messages
+        // that wait for the moderator.
+        let waiting = store
+            .waiting_count(&room.id)
+            .await
+            .map_err(|error| store_error(COMMAND, error))?;
+        summaries.push(RoomSummary::from_room(room, &members, needs_human).with_waiting(waiting));
     }
     Ok(summaries)
 }
@@ -138,6 +144,12 @@ pub async fn get_room_with(core: &Core, room_id: RoomId) -> Result<RoomSnapshot,
         .needs_human_count(&room_id)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
+    // M5 (`docs/design-m5.md`, section 6.3).
+    let waiting = core
+        .store()
+        .waiting_count(&room_id)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?;
     let pending: HashMap<MemberId, u32> = rows.pending.into_iter().collect();
     let members = rows
         .members
@@ -148,7 +160,7 @@ pub async fn get_room_with(core: &Core, room_id: RoomId) -> Result<RoomSnapshot,
         })
         .collect();
     Ok(RoomSnapshot {
-        room: RoomSummary::from_room(&rows.room, &rows.members, needs_human),
+        room: RoomSummary::from_room(&rows.room, &rows.members, needs_human).with_waiting(waiting),
         members,
     })
 }

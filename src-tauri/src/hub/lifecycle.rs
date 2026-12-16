@@ -84,7 +84,7 @@ impl Hub {
         let members = self.store.members(room).await?;
         let needs_human = self.store.needs_human_count(room).await?;
         if brief.is_none() && settings.is_none() {
-            let summary = RoomSummary::from_room(&row, &members, needs_human);
+            let summary = self.summary(&row, &members, needs_human).await;
             return Ok((summary, After::default()));
         }
 
@@ -119,7 +119,7 @@ impl Hub {
         if timeout_changed && let Err(error) = self.rearm_room(&updated).await {
             tracing::warn!(room = %room, %error, "cannot apply the new routing timeout; the old deadlines stay");
         }
-        let summary = RoomSummary::from_room(&updated, &members, needs_human);
+        let summary = self.summary(&updated, &members, needs_human).await;
         let summary = self.changed(summary, &mut after).await;
         Ok((summary, after))
     }
@@ -217,6 +217,12 @@ impl Hub {
                 self.deadlines.retain(|(_, of, _)| of != room);
             }
             RoomAction::Reopen => {
+                // M5 (`docs/design-m5.md`, sections 9.1, 13.6 and 13.8): the
+                // upgrade of the room, before the deadlines and before the
+                // supervisor starts the agents.
+                if let Err(error) = self.upgrade_room(&updated, &mut after).await {
+                    tracing::error!(room = %room, %error, "cannot upgrade a reopened room");
+                }
                 for agent in &agents {
                     // The status keeps the stored route, so that the new
                     // actor gives no second `RouteChanged` (issue #347).
@@ -253,7 +259,7 @@ impl Hub {
                 self.seen_at_start(&updated, &members).await;
             }
         }
-        let summary = RoomSummary::from_room(&updated, &members, needs_human);
+        let summary = self.summary(&updated, &members, needs_human).await;
         let summary = self.changed(summary, &mut after).await;
         Ok((summary, after))
     }
@@ -390,13 +396,9 @@ impl Hub {
         after.events.push(UiEvent::MemberChanged(view.clone()));
         let mut roster = roster;
         roster.push(joiner.clone());
-        after
-            .events
-            .push(UiEvent::RoomChanged(RoomSummary::from_room(
-                &updated,
-                &roster,
-                needs_human,
-            )));
+        after.events.push(UiEvent::RoomChanged(
+            self.summary(&updated, &roster, needs_human).await,
+        ));
         let kind = RoomEventKind::MemberJoined {
             member: joiner.id.clone(),
             catch_up: catch_up.kind,
@@ -510,13 +512,9 @@ impl Hub {
             .into_iter()
             .map(|m| if m.id == *member { removed.clone() } else { m })
             .collect();
-        after
-            .events
-            .push(UiEvent::RoomChanged(RoomSummary::from_room(
-                &room,
-                &roster,
-                needs_human,
-            )));
+        after.events.push(UiEvent::RoomChanged(
+            self.summary(&room, &roster, needs_human).await,
+        ));
         let kind = RoomEventKind::MemberLeft {
             member: member.clone(),
         };
@@ -602,11 +600,9 @@ impl Hub {
         self.writer.set_read_seq(room, target).await?;
         row.read_seq = target;
         let after = After {
-            events: vec![UiEvent::RoomChanged(RoomSummary::from_room(
-                &row,
-                &members,
-                needs_human,
-            ))],
+            events: vec![UiEvent::RoomChanged(
+                self.summary(&row, &members, needs_human).await,
+            )],
             ..After::default()
         };
         Ok(((), after))

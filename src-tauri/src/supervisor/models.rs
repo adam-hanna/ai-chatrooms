@@ -357,6 +357,7 @@ mod tests {
                 Arc::clone(&spawner) as Arc<dyn ProcessSpawner>,
             )),
             workspace_locks: crate::supervisor::actor::WorkspaceLocks::default(),
+            gate: false,
         };
         Setup {
             _dir: dir,

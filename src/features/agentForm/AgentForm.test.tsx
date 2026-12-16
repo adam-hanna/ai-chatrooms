@@ -339,40 +339,18 @@ describe("the role", () => {
   });
 });
 
-describe("the moderator toggle", () => {
-  test("with no moderator in the room, the toggle sets the role at once", async () => {
-    const { onChange } = renderForm();
-    await settle();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Moderator" }));
-    expect(lastValue(onChange).isModerator).toBe(true);
-  });
-
-  test("with a moderator in the room, the toggle moves the role after a confirmation", async () => {
-    const { onChange } = renderForm({ roomHasModerator: true });
-    await settle();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Moderator" }));
-    expect(onChange).not.toHaveBeenCalled();
-    const confirm = screen.getByRole("group", { name: "Move the moderator role" });
-    const button = within(confirm).getByRole("button", { name: "Make moderator" });
-    expect(document.activeElement).toBe(button);
-
-    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
-    expect(onChange).not.toHaveBeenCalled();
-    expect(screen.queryByRole("group", { name: "Move the moderator role" })).toBeNull();
-
-    fireEvent.click(screen.getByRole("checkbox", { name: "Moderator" }));
-    fireEvent.click(screen.getByRole("button", { name: "Make moderator" }));
-    expect(lastValue(onChange).isModerator).toBe(true);
-  });
-
-  test("Add agent cannot take the role from the moderator of the room", async () => {
+describe("the moderator", () => {
+  // M5 (docs/design-m5.md, section 15): the moderator has its own dialog. The
+  // agent form has no Moderator check box, also with a moderator in the room
+  // and in Add agent.
+  test("the form has no Moderator check box", async () => {
     renderForm({
       roomHasModerator: true,
       catchUp: { value: { kind: "none", count: 0 }, moderatorPresent: true },
     });
     await settle();
-    const toggle = screen.getByRole("checkbox", { name: "Moderator" }) as HTMLInputElement;
-    expect(toggle.disabled).toBe(true);
+    expect(screen.queryByRole("checkbox", { name: "Moderator" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Move the moderator role" })).toBeNull();
   });
 });
 

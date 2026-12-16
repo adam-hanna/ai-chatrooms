@@ -788,6 +788,7 @@ impl Harness {
                 Arc::clone(&events),
                 ai_chatrooms::hub::HubOptions {
                     clock: Arc::clone(wall) as Arc<dyn WallClock>,
+                    gate: false,
                 },
             ),
             None => ai_chatrooms::hub::spawn_hub(writer, store.clone(), link, Arc::clone(&events)),
@@ -4753,6 +4754,7 @@ async fn a_late_joiner_gets_the_catch_up_as_its_first_turn() {
                 role: m.role.clone(),
                 kind: m.kind,
                 is_moderator: m.is_moderator,
+                prompt: None,
             })
             .collect(),
         items: messages
