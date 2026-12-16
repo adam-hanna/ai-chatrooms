@@ -124,7 +124,7 @@ type Calls = {
   chooseCliPath: [provider: string];
   clearCliPath: [provider: string];
   getProviderSettings: [];
-  setProviderSettings: [settings: ProviderSettings];
+  setApiKeyFallback: [provider: string, on: boolean];
   getRoomDefaults: [];
   setRoomDefaults: [settings: RoomSettings];
   getNotificationSettings: [];
@@ -181,7 +181,7 @@ type Results = {
   chooseCliPath: string | null;
   clearCliPath: undefined;
   getProviderSettings: ProviderSettings;
-  setProviderSettings: ProviderStatus[];
+  setApiKeyFallback: ProviderStatus[];
   getRoomDefaults: RoomSettings;
   setRoomDefaults: undefined;
   getNotificationSettings: NotificationSettings;
@@ -265,7 +265,7 @@ export class FakeCore {
     chooseCliPath: [],
     clearCliPath: [],
     getProviderSettings: [],
-    setProviderSettings: [],
+    setApiKeyFallback: [],
     getRoomDefaults: [],
     setRoomDefaults: [],
     getNotificationSettings: [],
@@ -333,7 +333,7 @@ export class FakeCore {
     chooseCliPath: (provider) => this.call("chooseCliPath", provider),
     clearCliPath: (provider) => this.call("clearCliPath", provider),
     getProviderSettings: () => this.call("getProviderSettings"),
-    setProviderSettings: (settings) => this.call("setProviderSettings", settings),
+    setApiKeyFallback: (provider, on) => this.call("setApiKeyFallback", provider, on),
     getRoomDefaults: () => this.call("getRoomDefaults"),
     setRoomDefaults: (settings) => this.call("setRoomDefaults", settings),
     getNotificationSettings: () => this.call("getNotificationSettings"),

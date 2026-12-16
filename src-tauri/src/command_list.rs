@@ -57,6 +57,7 @@ command_list! {
     save_template,
     send_test_notification,
     set_agent_defaults,
+    set_api_key_fallback,
     set_notification_settings,
     set_provider_settings,
     set_room_defaults,
