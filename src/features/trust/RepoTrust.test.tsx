@@ -123,6 +123,17 @@ describe("the trust panel", () => {
     expect(onChange).toHaveBeenLastCalledWith(info({ trusted: true }), true);
   });
 
+  test("the second click of a double click on the switch does not trust", async () => {
+    const calls = api();
+    await settle(() => render(<RepoTrustPanel path={PATH} api={calls} existing={true} />));
+    await settle(() => fireEvent.click(trustSwitch(), { detail: 1 }));
+    await settle(() =>
+      fireEvent.click(screen.getByRole("button", { name: "Trust" }), { detail: 2 }),
+    );
+    expect(calls.setRepoTrust).not.toHaveBeenCalled();
+    screen.getByRole("dialog");
+  });
+
   test("a double click on Trust sends one change", async () => {
     const answer = deferred<RepoTrustInfo>();
     const calls = api({ setRepoTrust: () => answer.promise });

@@ -37,7 +37,7 @@
           "full_auto": "Nothing asks before an edit or a command. The safety checks of the CLI are off, and no sandbox limits the agent. Nothing stops a write outside the repository path."
         },
         "settingsNote": null,
-        "adoptNote": "The project settings of the folder of a Codex session (.codex/config.toml, hooks, rules) and its AGENTS.md load only when you trust that folder in this app. Then a rule of that folder can let a matching command run with no approval request.",
+        "adoptNote": "The project settings of the folder of a Codex session (.codex/config.toml, hooks, rules) and its AGENTS.md load only when you trust that folder in this app. Then a rule of that folder can let a matching command run with no approval request and outside the sandbox.",
         "approvalNote": null
       }
     }

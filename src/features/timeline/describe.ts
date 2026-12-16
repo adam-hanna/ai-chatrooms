@@ -318,7 +318,7 @@ export function eventParts(
     // Issue #370 (docs/design-m4.md, section 20.7).
     case "repo_trust_notice":
       return [
-        "This version asks you to trust the settings of each repository. The settings of this room's repository are not trusted, so from its next start each agent starts without the settings files and instruction files of the repository. Room settings has the switch.",
+        "This version asks you to trust the settings of each repository. No repository is trusted yet, so from its next start each agent of this room starts without the settings files and instruction files of its repository. Room settings has the switch.",
       ];
     // M4 (docs/design-m4.md, section 6.3).
     case "route_changed":

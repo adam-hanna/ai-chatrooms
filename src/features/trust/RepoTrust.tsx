@@ -22,7 +22,7 @@ export const TRUST_LABEL = "Trust the settings of this repository";
 
 /** What the trust allows. */
 export const TRUST_ALLOWS =
-  "When you trust a repository, the CLIs of the agents load its settings files and instruction files. Its hooks can run programs on your computer. Its command rules can let matching commands run with no approval request, also on the presets Ask and Edit in worktree. Trust only a repository whose settings you know.";
+  "When you trust a repository, the CLIs of the agents load its settings files and instruction files. Its hooks can run programs on your computer. Its command rules can let matching commands run with no approval request and outside the sandbox, also on the presets Ask and Edit in worktree. Trust only a repository whose settings you know.";
 
 /**
  * Which files load (review P2-5): the files of the working folder of each
@@ -306,7 +306,15 @@ function TrustQuestion(props: {
         {TRUST_ALLOWS} {TRUST_WHICH_FILES}
       </p>
       <div className="room-actions-dialog-buttons">
-        <button type="button" aria-disabled={props.busy} onClick={props.onTrust}>
+        {/* The second click of a double click on the switch can land here
+            when the dialog opens under the pointer: it does not trust. */}
+        <button
+          type="button"
+          aria-disabled={props.busy}
+          onClick={(event) => {
+            if (event.detail < 2) props.onTrust();
+          }}
+        >
           {props.busy ? "Saving…" : "Trust"}
         </button>
         {/* Not `disabled` while busy: a disabled control loses the focus. */}

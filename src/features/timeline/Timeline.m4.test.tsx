@@ -80,7 +80,7 @@ describe("the trust notice of the migration (issue #370)", () => {
   test("one line that names the switch, and no member", () => {
     const kind: RoomEventKind = { type: "repo_trust_notice" };
     expect(lines([roomEvent(1, kind)])).toEqual([
-      "This version asks you to trust the settings of each repository. The settings of this room's repository are not trusted, so from its next start each agent starts without the settings files and instruction files of the repository. Room settings has the switch.",
+      "This version asks you to trust the settings of each repository. No repository is trusted yet, so from its next start each agent of this room starts without the settings files and instruction files of its repository. Room settings has the switch.",
     ]);
     expect(eventMembers(kind)).toEqual([]);
   });
