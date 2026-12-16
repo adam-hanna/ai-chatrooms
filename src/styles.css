@@ -104,7 +104,13 @@ textarea {
   color: inherit;
 }
 
-input,
+/*
+ * The text fields fill their column. A check box or a radio button keeps its
+ * own size: with width 100% it fills the row of its label, and the label text
+ * goes far to the right of the box (issue #376). :where keeps the specificity
+ * of a plain "input", so that a feature rule still overrides this rule.
+ */
+input:where(:not([type="checkbox"], [type="radio"])),
 select,
 textarea {
   width: 100%;

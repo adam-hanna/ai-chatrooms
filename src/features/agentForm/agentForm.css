@@ -43,21 +43,35 @@
   font-size: 0.85rem;
 }
 
+/*
+ * A row of segments (the session mode). The row never wraps, because a
+ * wrapped row breaks the border (issue #376). In a narrow column, each
+ * segment becomes narrower and its text goes on more lines.
+ */
 .agent-form-segments {
-  display: inline-flex;
-  flex-wrap: wrap;
+  display: flex;
+  flex-wrap: nowrap;
+  width: fit-content;
+  max-width: 100%;
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
   overflow: hidden;
 }
 
 .agent-form-segment {
-  display: inline-flex;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-1) var(--space-2);
   border-left: 1px solid var(--color-border);
+  overflow-wrap: anywhere;
   cursor: pointer;
+}
+
+.agent-form-segment input {
+  flex: none;
 }
 
 .agent-form-segment:first-child {
@@ -72,11 +86,6 @@
 .agent-form-segment:focus-within {
   outline: 2px solid var(--color-focus);
   outline-offset: -2px;
-}
-
-.agent-form-effort:disabled .agent-form-segment {
-  cursor: default;
-  color: var(--color-muted);
 }
 
 .agent-form-check,

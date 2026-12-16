@@ -318,7 +318,7 @@ describe("the role default fill (section 9)", () => {
     await settle();
     chooseRole("reviewer");
     await settle();
-    fireEvent.click(screen.getByLabelText("Low"));
+    fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "low" } });
     await settle(() => list.resolve({ models: MODELS_B, fromFallback: false }));
     expect(last(onChange)).toMatchObject({ provider: "b", model: "b-2", effort: "low" });
   });
