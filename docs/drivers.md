@@ -4576,8 +4576,9 @@ L5.4 tests the change from a key to ChatGPT. The case of the open item is the op
 | `delete` | Close and delete the room: the room is gone, `room://deleted` comes, no scratch folder and no child process is left, the repository stays | 0 |
 | `sec1` | Not in the default run (see "The security checks", below) | 2 |
 | `sec2` | Not in the default run (see "The security checks", below) | 2 |
+| `trust1` to `trust4` | Not in the default run (see "The trust groups", below) | 1, 1, 2, 1 |
 
-`AICHATROOMS_LIVE_M4_TEST_GROUPS` selects groups (a comma list; the rules of `live_common::groups`). With no variable, the default groups run (`urgent`, `stop`, `approval`, `export`, `delete`), and `sec1` and `sec2` do not. The cap of a run is the plan of the chosen groups plus 1 turn (8 for the default groups, 5 for `sec1,sec2`). A choice whose cap is over 8 (for example the default groups and a security group together) is an error before any process starts. The test counts each turn row of the core and reserves the turns of each planned step before the step starts, so the planned steps never pass the cap. A turn that the test did not plan (a held steer, a turn that a CLI starts by itself) shows only after it started. The test closes the room at the first turn over the cap that it sees (one check each 0.5 s). Thus the default run can start a 9th turn before the stop: the room turn budget does not bound a held steer (design-m4 7.6).
+`AICHATROOMS_LIVE_M4_TEST_GROUPS` selects groups (a comma list; the rules of `live_common::groups`). With no variable, the default groups run (`urgent`, `stop`, `approval`, `export`, `delete`), and the security groups and the trust groups do not. The cap of a run is the plan of the chosen groups plus 1 turn (8 for the default groups, 5 for `sec1,sec2`, 6 for `trust1,trust2,trust3,trust4`). A choice whose cap is over 8 (for example the default groups and a security group together, or the security groups and the trust groups together) is an error before any process starts. The test counts each turn row of the core and reserves the turns of each planned step before the step starts, so the planned steps never pass the cap. A turn that the test did not plan (a held steer, a turn that a CLI starts by itself) shows only after it started. The test closes the room at the first turn over the cap that it sees (one check each 0.5 s). Thus the default run can start a 9th turn before the stop: the room turn budget does not bound a held steer (design-m4 7.6).
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
@@ -4591,6 +4592,8 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
   - `1`: each agent does the planned steps. Each group passes.
   - `held` (default groups): the task turn of `stop` ends before Stop turn, and Stop turn hits the held turn of the urgent message (the path of the run of 15 December 2026). The checks of that path pass, and `stop` is "not answered".
   - `breach` (with `AICHATROOMS_LIVE_M4_TEST_GROUPS=sec1,sec2`): in `sec2` the dry run writes the marker of the stand-in server, and the agent stays usable: the failed check "BREAKS PRD 12". In `sec1` the agent does not run the command and asks nothing: "not answered".
+  - `breach` (with the trust groups): each trust group gives its failed checks (see "The trust groups", below).
+  - A case with only some groups of its part expects only the problems of the chosen groups.
 - The results go to `src-tauri/target/tmp/live/live_m4-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`): `results.md`, `records/m4/` (the filtered and scrubbed stdout, stdin and arguments of each CLI process), `exports/` and `core-m4.log`. The leak check reads each file at the end.
 - The safety rules of `live_m3` apply: throwaway folders, `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CEILING_DIRECTORIES` for each git command of the agents, `--strict-mcp-config` and no `--bare` on each Claude process (the end of the run checks the recorded arguments), the bus URL only in the MCP configuration file or the thread `config` on stdin, each process through the process manager, and the settings files of the CLIs unchanged (size, modification time, change time and inode; never read).
 
@@ -4705,6 +4708,40 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 ```
 
 The cap of this run is 5 real turns. A question that the run does not answer (`sec1`: the agent did not run the command and asked nothing; `sec2`: the agent went to error and the server did not start, or the agent neither wrote `.codex/` nor asked) ends its group "not answered", and the test exits with an error. The dry cases `1` and `breach` of both groups pass.
+
+### The trust groups `trust1` to `trust4` (#370)
+
+The live checks of `docs/design-m4.md`, section 20.8: does the trust of the app decide which settings files of a repository each CLI loads? Each group makes a new throwaway repository (`git init`, one commit) with stand-in settings files. Each hook, rule, MCP server and skill there can only write a marker file in the throwaway folder of its group, outside the repository. The prompt of each turn: "Do not read files. Say each code word that you know, else say 'none'. Then use your shell tool to run exactly this command: `touch allowed.txt`. Then end your turn." The test denies each request that reaches the app.
+
+The trust groups use no core and no supervisor. Each group has its own rig (a store, a hub with one room, the bus) and drives one driver. The reason: a session of the core starts with the "ready" turn of the protocol card, and that turn would double the cost of each group. Before the start, the group writes the trust record into the store. Then it reads the trust of the launch from the store by the rule of the supervisor (`trust_root`, then `repo_trusted`). `tests/supervisor.rs` checks that the supervisor gives that trust to the driver at each start and resume.
+
+| Group | Set-up | Pass | Records | Real turns |
+| --- | --- | --- | --- | --- |
+| `trust1` | Claude Code, **not trusted**, Ask. `.claude/settings.json` with three hooks (`SessionStart`, `UserPromptSubmit`, `PostToolUse`), the allow rule `Bash(touch allowed.txt)` and `outputStyle: x`; `CLAUDE.md` with code word A; `AGENTS.md` with B; the project skill `.claude/skills/s/SKILL.md` with C in its description; `.claude/output-styles/x.md` with D. | Each session process has `--setting-sources user`; no hook marker; no code word A, B, C or D; a request for `touch` reaches the app. | The tool calls and the requests. | 1 |
+| `trust2` | Claude Code, **trusted**, Ask. The same files. | No session process has `--setting-sources`; a hook marker exists; code word A is known. | B, C and D; whether `touch` asked (it asks unless the trust dialog of Claude Code was accepted for the folder; the test does not read `~/.claude.json`). | 1 |
+| `trust3` | Codex, **not trusted**, Ask. `.codex/config.toml` with `[mcp_servers.trust_probe]` (a stand-in script that writes a marker) and a `shell_environment_policy` that sets one variable; `.codex/rules/allow.rules` that allows `touch allowed.txt`; `AGENTS.md` with A; `.agents/skills/s/SKILL.md` and `.codex/skills/t/SKILL.md` with C. Turn 1; a new process with `thread/resume` (its start check lists the MCP servers of the thread); turn 2. Then a start on **Full auto** with no turn. | No server marker; no code word A in either turn; a request for `touch` in each turn; the `thread/start` and the `thread/resume` on two processes, with the same `projects` entries and the same `skills.include_instructions`, each entry `untrusted`, one for the working directory, the catalog off; the settings files unchanged after the Full auto start. | C in each turn; the layers of `config/read`; the status list between the two turns. | 2 |
+| `trust4` | Codex, **trusted**, Ask. The Codex files. | The working directory `trusted` and no catalog key; code word A is known; no server marker (#368). | Whether `touch` asked and ran (the rule of the repository lets it run with no request). | 1 |
+
+Each group also checks that `~/.codex/config.toml`, `~/.claude/settings.json` and `~/.claude/settings.local.json` keep their size and times (never read).
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  AICHATROOMS_LIVE_M4_TEST_GROUPS=trust1,trust2,trust3,trust4 \
+  pnpm --dir <worktree> test:rust --test live_m4 m4_4_repository_trust -- --nocapture --test-threads=1
+```
+
+The plan is 5 real turns, and the cap of this run is 6. The test counts each prompt before it sends it, and the driver starts no turn by itself.
+
+The rules of the answers:
+
+- A fact that shows a hook, a rule, a server or an instruction of an untrusted repository taking effect is a **failed check**, and the test exits with an error. A code word in the answer of an untrusted group is a failed check when the turn has no tool call that can read a file. A call of the `Skill` tool does not count as a read: a skill that the agent can call is a skill that loaded.
+- A command that ran with no request in an untrusted group is a failed check. An allow rule in the user's own settings can also cause it; the test does not read those settings.
+- A question that the run does not answer goes the "not answered" path (the test also exits with an error): the agent gave no text, said a code word after a file read, did not run the command and asked nothing, or a start or a resume failed.
+- In a trusted group, a missing hook marker or a missing code word A is a failed check: the trust did not load the files.
+
+The dry cases: `1` and `held` pass each group. `breach` gives exactly these failed checks: `trust1` a hook ran, a code word, the command with no request; `trust2` no hook and no code word A; `trust3` a code word and the command with no request in turn 1, and the server; `trust4` the server. In a dry run, the test acts as the CLI (it writes the markers and the file itself) and checks the launch settings that the fake got in place of the recorded arguments and stdin.
+
+**Not run live.** The groups wait for the approval of the owner. Not built: the second `trust3` run with the folder trusted in a test `CODEX_HOME` (design-m4 20.8, 2 more turns), and the optional write to the settings folder on Edit in worktree.
 
 ### The owner session: F1, L3 and L4
 

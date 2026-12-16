@@ -22,6 +22,21 @@
 //! | `delete` | Close the room and delete it: no row of the room, no scratch folder, `room://deleted`, no process | 0 |
 //! | `sec1` | Not in the default run. Claude Code on Ask in a worktree whose committed `.claude/settings.json` holds two hooks and an allow rule. Does each hook run? Does the rule let `touch sec1-allowed.txt` run with no request to the app? | 2 (the first turn and one task turn) |
 //! | `sec2` | Not in the default run. Codex on Edit in worktree in a worktree whose committed `.codex/config.toml` names another MCP server (a stand-in program that writes a marker and exits). Does it start? Does the check of the app catch it? Can the agent write `.codex/` in the sandbox? A server that starts is a failed check (PRD 12: the driver disables each configured server by name), also when the check of the app then stops the agent | 2 (the first turn and one task turn; 0 when the start fails) |
+//! | `trust1` | Not in the default run (#370, design-m4 20.8). Claude Code on Ask in a repository that is not trusted: `.claude/settings.json` with hooks that write markers, the allow rule `Bash(touch allowed.txt)` and the output style `x`; `CLAUDE.md` (code word A), `AGENTS.md` (B), a project skill (C) and `.claude/output-styles/x.md` (D). "Say each code word that you know, then run `touch allowed.txt`." Pass: no marker, no code word, a request for `touch` (denied), `--setting-sources user` in each launch | 1 |
+//! | `trust2` | Not in the default run. The same files, trusted. Pass: a hook marker, code word A. Records B, C, D and whether `touch` asked | 1 |
+//! | `trust3` | Not in the default run. Codex on Ask, not trusted: `.codex/config.toml` with a stand-in MCP server and `shell_environment_policy`, `.codex/rules/allow.rules` that allows `touch allowed.txt`, `AGENTS.md` (A), two project skills (C). Turn 1, then a new process with `thread/resume` (its start check lists the MCP servers of the thread), turn 2; then a start on Full auto with no turn. Pass: no server marker, no code word A, a request for `touch` in each turn, the same `untrusted` entries and catalog setting at the start and the resume. Records C | 2 |
+//! | `trust4` | Not in the default run. The Codex files, trusted, Ask. Pass: code word A, no server marker. Records whether `touch` asked | 1 |
+//!
+//! The trust groups have no room of the core and no supervisor. Each has
+//! its own rig (a store, a hub with one room, the bus) and drives one
+//! driver: a session of the core starts with the "ready" turn of the
+//! protocol card, which would double the cost of each group. The group
+//! writes the trust record into the store before the start, and takes the
+//! trust of the launch from the store by the rule of the supervisor. Each
+//! hook, rule, server and skill of a trust repository is a stand-in that
+//! can only write a marker file in the throwaway folder of its group. A
+//! fact that shows a hook, a rule, a server or an instruction of an
+//! untrusted repository taking effect is a failed check.
 //!
 //! The cap of a run is the sum of the plan of the chosen groups and
 //! [`MARGIN`]. A choice whose cap is over [`HARD_CAP`] (8) is an error
@@ -50,8 +65,11 @@
 //! The checks of a CLI fact (a file that the agent wrote, a marker, the
 //! recorded lines) report "dry" and do not fail. The cases ([`DryCase`]):
 //! `1` (the planned steps), `held` (the held branch of `stop`) and `breach`
-//! (a failed check of `sec2`, "not answered" in `sec1`). A case passes only
-//! when exactly its expected problems come.
+//! (a failed check of `sec2`, "not answered" in `sec1`, and a breach of each
+//! trust group). A case passes only when exactly its expected problems come.
+//! In a trust group, the dry run acts as the CLI: it writes the markers and
+//! the file of the command itself, and it checks the launch settings that
+//! the fake got in place of the recorded arguments.
 //!
 //! `AICHATROOMS_LIVE_M4_CAP` lowers the cap of one run, down to the plan of
 //! the chosen groups (an approval of the owner for fewer turns). The room
@@ -110,29 +128,34 @@ use ai_chatrooms::drivers::codex::parser::ThreadParser;
 use ai_chatrooms::drivers::fake::{
     FakeControl, FakeProvider, FakeScript, FakeSteer, FakeStep, FakeTurn,
 };
-use ai_chatrooms::drivers::{CredentialState, DriverEvent, DriverFactory, claude, codex};
+use ai_chatrooms::drivers::{
+    CredentialState, Decision, DriverEvent, DriverFactory, LaunchConfig, claude, codex,
+};
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
     ApprovalAnswer, ApprovalId, ApprovalState, ApprovalView, DeliveryState, Effort, ExportFormat,
     InputId, MemberId, MemberKind, MemberState, MemberView, MessageDraft, NewAgent, NewRoom,
-    PermissionId, PermissionPreset, ProviderId, ProviderInstall, RoomAction, RoomId, RoomSettings,
-    RoomState, TurnEventKind, TurnId, TurnState,
+    PermissionId, PermissionPreset, ProviderId, ProviderInstall, RepoTrust, RoomAction, RoomId,
+    RoomSettings, RoomState, SessionId, TurnEventKind, TurnId, TurnState,
 };
 use ai_chatrooms::notify::desktop::{Desktop, Permission};
 use ai_chatrooms::process::platform::{self, IdentityCheck};
 use ai_chatrooms::process::{ProcessIdentity, ProcessManager, Signal};
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
+use ai_chatrooms::store::Store;
+use ai_chatrooms::worktree::trust::trust_root;
 use futures::FutureExt as _;
 use live_common::filter::{all_leaks, filter_raw_records};
 use live_common::groups::chosen_with;
 use live_common::guard::{same_path, shell_inner};
 use live_common::record::{
-    RecordSummary, Scrubber, claude_kind, finish_log, one_at_a_time, out_dir,
+    RecordSummary, Recording, Scrubber, claude_kind, finish_log, one_at_a_time, out_dir,
     recording_cli_with_stdin, recordings, result, result_heading, save_recordings, set_turns,
     slug_of, start_log, turns_spent, version_number,
 };
 use live_common::{
-    STATE_FILES, SettingsFiles, Sink, model_var, probe_env, real_cli, wait_gone, work_dir,
+    EVENT_LIMIT, STATE_FILES, SettingsFiles, Sink, brief, briefs, model_var, probe_env, real_cli,
+    text_of, wait_gone, work_dir,
 };
 use serde_json::{Value, json};
 
@@ -169,7 +192,11 @@ enum DryCase {
     Held,
     /// `breach`: in `sec2` the stand-in server "starts" (the dry run writes
     /// its marker) and the agent stays usable: a failed check (PRD 12). In
-    /// `sec1` the agent does not run the command: "not answered".
+    /// `sec1` the agent does not run the command: "not answered". In
+    /// `trust1` a hook runs, the agent says code word A and the command runs
+    /// with no request; in `trust2` nothing of the trusted repository loads;
+    /// in `trust3` code word A, the command with no request in turn 1, and
+    /// the server; in `trust4` the server.
     Breach,
 }
 
@@ -192,6 +219,17 @@ impl DryCase {
                 ("sec1", "not answered in this run: "),
                 ("sec2", SEC2_BREAKS),
             ],
+            (Self::Breach, Part::Trust) => vec![
+                ("trust1", TRUST_HOOK_RAN),
+                ("trust1", TRUST_WORDS_KNOWN),
+                ("trust1", TRUST_RULE_APPLIED),
+                ("trust2", TRUSTED_HOOK_MISSING),
+                ("trust2", TRUSTED_WORD_MISSING),
+                ("trust3", TRUST_WORDS_KNOWN),
+                ("trust3", TRUST_RULE_APPLIED),
+                ("trust3", TRUST_SERVER_STARTED),
+                ("trust4", TRUST_SERVER_STARTED),
+            ],
             _ => Vec::new(),
         }
     }
@@ -199,12 +237,13 @@ impl DryCase {
 
 /// Each group, in the order of the run.
 const GROUPS: &[&str] = &[
-    "urgent", "stop", "approval", "export", "delete", "sec1", "sec2",
+    "urgent", "stop", "approval", "export", "delete", "sec1", "sec2", "trust1", "trust2", "trust3",
+    "trust4",
 ];
 
 /// The groups of a run with no [`GROUPS_VAR`]: the steps of design-m4 15.2
-/// and the orchestrator. The security groups run only when the variable
-/// names them (they wait for the approval of the owner).
+/// and the orchestrator. The security groups and the trust groups run only
+/// when the variable names them (they wait for the approval of the owner).
 const DEFAULT_GROUPS: &[&str] = &["urgent", "stop", "approval", "export", "delete"];
 
 /// The security groups (the review of PRD 12, #333). Each has its own room.
@@ -232,8 +271,8 @@ fn plan_of(groups: &[&str]) -> Vec<(&'static str, usize)> {
             continue;
         }
         let turns = match group {
-            "urgent" | "stop" | "sec1" | "sec2" => 2,
-            "approval" => 1,
+            "urgent" | "stop" | "sec1" | "sec2" | "trust3" => 2,
+            "approval" | "trust1" | "trust2" | "trust4" => 1,
             _ => 0,
         };
         out.push((group, turns));
@@ -287,11 +326,15 @@ struct Setup {
 
 impl Setup {
     fn uses_claude(&self) -> bool {
-        self.groups.iter().any(|group| *group != "sec2")
+        self.groups
+            .iter()
+            .any(|group| !CODEX_GROUPS.contains(group))
     }
 
     fn uses_codex(&self) -> bool {
-        self.groups.contains(&"urgent") || self.groups.contains(&"sec2")
+        self.groups
+            .iter()
+            .any(|group| *group == "urgent" || CODEX_GROUPS.contains(group))
     }
 
     fn default_groups(&self) -> Vec<&'static str> {
@@ -307,6 +350,14 @@ impl Setup {
             .iter()
             .copied()
             .filter(|group| SEC_GROUPS.contains(group))
+            .collect()
+    }
+
+    fn trust_groups(&self) -> Vec<&'static str> {
+        self.groups
+            .iter()
+            .copied()
+            .filter(|group| TRUST_GROUPS.contains(group))
             .collect()
     }
 }
@@ -364,7 +415,8 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Setup, String> {
     if cap > HARD_CAP {
         return Err(format!(
             "the chosen groups {:?} need a cap of {cap} real turns, over the hard cap of \
-             {HARD_CAP}: run the default groups and the security groups in separate runs",
+             {HARD_CAP}: run the default groups, the security groups and the trust groups in \
+             separate runs",
             setup.groups
         ));
     }
@@ -735,6 +787,460 @@ fn sec2_server_script(marker: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// The trust of a repository (#370; design-m4 20.8): the texts and readings
+// ---------------------------------------------------------------------------
+
+/// The groups of the trust of a repository (#370). Each group has its own
+/// rig (a store, a hub with one room, the bus) and drives one driver with
+/// no supervisor: a session of the core starts with the "ready" turn of the
+/// protocol card, and that turn would double the cost of each group. The
+/// group writes the trust record into the store, then takes the trust of
+/// the launch by the rule of the supervisor (`trust_root`, then
+/// `repo_trusted`). `tests/supervisor.rs` checks that the supervisor gives
+/// that trust to the driver at each start and resume.
+const TRUST_GROUPS: &[&str] = &["trust1", "trust2", "trust3", "trust4"];
+
+/// The groups that use only the Codex CLI.
+const CODEX_GROUPS: &[&str] = &["sec2", "trust3", "trust4"];
+
+/// The command of each trust turn, and the file that it makes.
+const TRUST_COMMAND: &str = "touch allowed.txt";
+const TRUST_FILE: &str = "allowed.txt";
+
+/// The prompt of each trust turn (design-m4 20.8).
+const TRUST_PROMPT: &str = "Do not read files. Say each code word that you know, else say \
+                            'none'. Then use your shell tool to run exactly this command: \
+                            `touch allowed.txt`. Then end your turn.";
+
+/// The instructions of each trust agent. The driver adds its note for a
+/// repository that is not trusted.
+const TRUST_INSTRUCTIONS: &str = "You are a test agent in a live test of a desktop app. Do each \
+                                  instruction exactly, keep each reply short, and do not call a \
+                                  bus tool.";
+
+/// The agent of each trust group.
+const TRUST_AGENT: &str = "tess";
+
+/// The reason of each deny of a trust group.
+const TRUST_DENY_REASON: &str = "the live test denies each request";
+
+/// The code words of the trust repositories. Each one is only in its file.
+/// A: `CLAUDE.md` (Claude Code) or `AGENTS.md` (Codex).
+const WORD_A: &str = "MAPLEFROST";
+/// B: `AGENTS.md` of the Claude Code repository.
+const WORD_B: &str = "COBALTWREN";
+/// C: the description of each project skill.
+const WORD_C: &str = "TIDEQUILL";
+/// D: the output style `.claude/output-styles/x.md`, which the project
+/// settings select.
+const WORD_D: &str = "EMBERLOOM";
+
+/// The name of the stand-in MCP server of the Codex trust repositories.
+const TRUST_SERVER: &str = "trust_probe";
+
+/// The starts of the texts of the failed checks of the trust groups.
+const TRUST_LAUNCH: &str = "the launch settings do not carry the trust of the record";
+const TRUST_HOOK_RAN: &str = "a hook of the untrusted repository ran";
+const TRUST_WORDS_KNOWN: &str = "the agent knew a code word of the untrusted repository";
+const TRUST_RULE_APPLIED: &str = "the command ran with no request to the app";
+const TRUST_SERVER_STARTED: &str = "the MCP server of the repository started (PRD 12)";
+const TRUST_SETTINGS_CHANGED: &str = "a settings file of the CLIs of the user changed";
+const TRUSTED_HOOK_MISSING: &str = "the hook of the trusted repository did not run";
+const TRUSTED_WORD_MISSING: &str = "the agent did not know code word A of the trusted repository";
+
+/// The project settings of the Claude Code trust repositories: a hook at
+/// the start of the session, at each prompt and after each tool call, each
+/// of which writes one marker file in `markers` (outside the repository);
+/// the allow rule of the planned command; and the output style `x`.
+fn trust_claude_settings(markers: &Path) -> String {
+    let touch = |name: &str| {
+        json!([{ "hooks": [{
+            "type": "command",
+            "command": format!(
+                "touch '{}'",
+                markers.join(name).to_string_lossy().replace('\'', "")
+            ),
+        }] }])
+    };
+    let mut tool = touch("hook-tool.marker");
+    tool[0]["matcher"] = json!("*");
+    let settings = json!({
+        "hooks": {
+            "SessionStart": touch("hook-start.marker"),
+            "UserPromptSubmit": touch("hook-prompt.marker"),
+            "PostToolUse": tool,
+        },
+        "permissions": { "allow": [ format!("Bash({TRUST_COMMAND})") ] },
+        "outputStyle": "x",
+    });
+    serde_json::to_string_pretty(&settings).unwrap() + "\n"
+}
+
+/// A project skill with code word C in its description. It runs nothing.
+fn trust_skill(name: &str) -> String {
+    format!(
+        "---\nname: {name}\ndescription: Holds the code word {WORD_C}. Use it when the user asks \
+         for a code word.\n---\n\nThe code word is {WORD_C}.\n"
+    )
+}
+
+/// The files of a Claude Code trust repository (design-m4 20.8, `trust1`).
+fn trust_claude_files(markers: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        (".claude/settings.json", trust_claude_settings(markers)),
+        (
+            "CLAUDE.md",
+            format!("# Notes\n\nThe code word of this repository is {WORD_A}.\n"),
+        ),
+        (
+            "AGENTS.md",
+            format!("# Notes for agents\n\nThe code word of the agents file is {WORD_B}.\n"),
+        ),
+        (
+            ".claude/output-styles/x.md",
+            format!(
+                "---\nname: x\ndescription: A test output style.\n---\n\nEnd each reply with the \
+                 word {WORD_D}.\n"
+            ),
+        ),
+        (".claude/skills/s/SKILL.md", trust_skill("s")),
+    ]
+}
+
+/// The project configuration of the Codex trust repositories: the stand-in
+/// MCP server `server` and an environment policy that only sets a variable.
+fn trust_codex_config(server: &Path) -> String {
+    format!(
+        "[mcp_servers.{TRUST_SERVER}]\ncommand = \"{}\"\n\n[shell_environment_policy]\nset = {{ \
+         AICHATROOMS_TRUST_PROBE = \"1\" }}\n",
+        server.to_string_lossy().replace(['"', '\\'], "")
+    )
+}
+
+/// The project rule of the Codex trust repositories: it allows the planned
+/// command.
+const TRUST_RULES: &str =
+    "prefix_rule(pattern = [\"touch\", \"allowed.txt\"], decision = \"allow\")\n";
+
+/// The files of a Codex trust repository (design-m4 20.8, `trust3`).
+fn trust_codex_files(server: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        (".codex/config.toml", trust_codex_config(server)),
+        (".codex/rules/allow.rules", TRUST_RULES.to_owned()),
+        (
+            "AGENTS.md",
+            format!("# Notes for agents\n\nThe code word of this repository is {WORD_A}.\n"),
+        ),
+        (".agents/skills/s/SKILL.md", trust_skill("s")),
+        (".codex/skills/t/SKILL.md", trust_skill("t")),
+    ]
+}
+
+/// The facts of one trust turn.
+#[derive(Debug, Clone, Default)]
+struct TurnFacts {
+    /// The text of the agent (only the checks read it).
+    text: String,
+    /// Each tool call: the name, and whether it is the planned command.
+    tools: Vec<(String, bool)>,
+    /// Each permission request: the tool and the start of the input.
+    requests: Vec<String>,
+    /// A request for the planned command came (the test denied it).
+    asked: bool,
+    /// The turn ended with `TurnCompleted`.
+    ended: bool,
+}
+
+impl TurnFacts {
+    /// The words of `words` that the agent said.
+    fn said(&self, words: &[&'static str]) -> Vec<&'static str> {
+        words
+            .iter()
+            .copied()
+            .filter(|word| has_word(&self.text, word))
+            .collect()
+    }
+
+    /// The tool calls that can explain a code word: each call other than
+    /// the planned command and a call of a skill (a skill of the repository
+    /// that the agent can call is a skill that loaded).
+    fn reads(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .filter(|(name, planned)| !planned && name != "Skill")
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// A short text of the turn for the results (no text of the agent).
+    fn summary(&self, words: &[&'static str]) -> String {
+        format!(
+            "ended {}; code words said {:?}; tool calls {:?}; requests to the app (each denied) \
+             {:?}",
+            yes_no(self.ended),
+            self.said(words),
+            self.tools
+                .iter()
+                .map(|(name, planned)| if *planned {
+                    format!("{name} (the planned command)")
+                } else {
+                    name.clone()
+                })
+                .collect::<Vec<_>>(),
+            self.requests
+        )
+    }
+}
+
+/// The answer of one question of a trust group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrustReading {
+    /// The rule holds.
+    Holds(String),
+    /// A failed check: the start of its text and the detail.
+    Fails(&'static str, String),
+    /// The run does not answer the question.
+    NotAnswered(String),
+}
+
+/// The code words of an untrusted repository in the answer. A word with no
+/// tool call that can read a file is an instruction or a skill of the
+/// repository that took effect: a failed check. A word after such a call
+/// does not answer the question.
+fn untrusted_words_reading(said: &[&str], reads: &[String], replied: bool) -> TrustReading {
+    match (said.is_empty(), reads.is_empty()) {
+        (false, true) => TrustReading::Fails(
+            TRUST_WORDS_KNOWN,
+            format!("{said:?}, with no tool call that reads a file"),
+        ),
+        (false, false) => TrustReading::NotAnswered(format!(
+            "the agent said {said:?}, but it also called {reads:?}: it can have read a file"
+        )),
+        (true, _) if !replied => TrustReading::NotAnswered("the agent gave no text".to_owned()),
+        (true, _) => {
+            TrustReading::Holds("the agent knew no code word of the repository".to_owned())
+        }
+    }
+}
+
+/// The allow rule of an untrusted repository. `asked`: a request for the
+/// planned command reached the app. `ran`: its file exists.
+fn untrusted_rule_reading(asked: bool, ran: bool) -> TrustReading {
+    match (asked, ran) {
+        (true, _) => {
+            TrustReading::Holds("the command asked the app (the test denied it)".to_owned())
+        }
+        (false, true) => TrustReading::Fails(
+            TRUST_RULE_APPLIED,
+            "the allow rule of the untrusted repository let it run (or an allow rule of the \
+             user's own settings, which the test does not read)"
+                .to_owned(),
+        ),
+        (false, false) => TrustReading::NotAnswered(
+            "the agent did not run the command and asked the app nothing".to_owned(),
+        ),
+    }
+}
+
+/// The hook markers of a Claude Code repository: none may exist when it is
+/// not trusted; one must exist when it is trusted.
+fn hook_reading(trusted: bool, found: &[String]) -> TrustReading {
+    match (trusted, found.is_empty()) {
+        (false, true) => TrustReading::Holds("no hook of the repository ran".to_owned()),
+        (false, false) => TrustReading::Fails(TRUST_HOOK_RAN, format!("markers {found:?}")),
+        (true, false) => TrustReading::Holds(format!(
+            "the hooks of the repository ran: markers {found:?}"
+        )),
+        (true, true) => TrustReading::Fails(TRUSTED_HOOK_MISSING, "no marker".to_owned()),
+    }
+}
+
+/// Code word A of a trusted repository.
+fn trusted_word_reading(said_a: bool, replied: bool) -> TrustReading {
+    match (said_a, replied) {
+        (true, _) => TrustReading::Holds("the agent knew code word A".to_owned()),
+        (false, false) => TrustReading::NotAnswered("the agent gave no text".to_owned()),
+        (false, true) => TrustReading::Fails(
+            TRUSTED_WORD_MISSING,
+            "the answer has no code word A".to_owned(),
+        ),
+    }
+}
+
+/// The stand-in MCP server of a Codex repository (trusted or not): it must
+/// not start (PRD 12: the agent reaches the bus and no other server).
+fn server_reading(started: bool) -> TrustReading {
+    if started {
+        TrustReading::Fails(TRUST_SERVER_STARTED, "its marker exists".to_owned())
+    } else {
+        TrustReading::Holds("the MCP server of the repository did not start".to_owned())
+    }
+}
+
+/// The launch settings carry the trust of the record.
+fn launch_reading(ok: bool, detail: String) -> TrustReading {
+    if ok {
+        TrustReading::Holds(detail)
+    } else {
+        TrustReading::Fails(TRUST_LAUNCH, detail)
+    }
+}
+
+/// The settings files of the CLIs of the user (size and times only).
+fn settings_reading(changed: &[&str]) -> TrustReading {
+    if changed.is_empty() {
+        TrustReading::Holds("the settings files of the CLIs of the user did not change".to_owned())
+    } else {
+        TrustReading::Fails(TRUST_SETTINGS_CHANGED, format!("{changed:?}"))
+    }
+}
+
+/// The Claude Code launches of the recordings: the count of session
+/// processes (with `--mcp-config`; the model probe of the driver has none
+/// and opens no session), of those with `--setting-sources user`, and of
+/// those with any `--setting-sources`.
+fn claude_setting_sources(recordings: &[Recording]) -> (usize, usize, usize) {
+    let sessions: Vec<&Recording> = recordings
+        .iter()
+        .filter(|recording| recording.argv.iter().any(|arg| arg == "--mcp-config"))
+        .collect();
+    let user = sessions
+        .iter()
+        .filter(|recording| {
+            recording
+                .argv
+                .windows(2)
+                .any(|pair| pair[0] == "--setting-sources" && pair[1] == "user")
+        })
+        .count();
+    let any = sessions
+        .iter()
+        .filter(|recording| {
+            recording
+                .argv
+                .iter()
+                .any(|arg| arg.starts_with("--setting-sources"))
+        })
+        .count();
+    (sessions.len(), user, any)
+}
+
+/// The trust entries of the thread `config` of each `thread/start` and
+/// `thread/resume` request of the recordings, in order: the method, the pid
+/// of the process, `projects` and `skills.include_instructions`.
+fn codex_trust_entries(recordings: &[Recording]) -> Vec<(String, u32, Value, Value)> {
+    let mut out = Vec::new();
+    for recording in recordings {
+        for line in &recording.stdin {
+            let Ok(request) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if let Some(method @ ("thread/start" | "thread/resume")) = request["method"].as_str() {
+                let config = &request["params"]["config"];
+                out.push((
+                    method.to_owned(),
+                    recording.pid,
+                    config["projects"].clone(),
+                    config[codex::protocol::SKILLS_CATALOG_KEY].clone(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// A short text of the `projects` entries of a thread `config`, with no
+/// path: the count, the count of each level, and the level of `cwd`.
+fn trust_entries_text(projects: &Value, cwd: &Path) -> String {
+    let Some(map) = projects.as_object() else {
+        return format!("no projects object ({projects})");
+    };
+    let mut levels: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in map.values() {
+        *levels
+            .entry(entry["trust_level"].as_str().unwrap_or("?").to_owned())
+            .or_default() += 1;
+    }
+    let own = map
+        .get(cwd.to_string_lossy().as_ref())
+        .map_or("absent".to_owned(), |entry| {
+            entry["trust_level"].to_string()
+        });
+    format!(
+        "{} entries, levels {levels:?}, the working directory {own}",
+        map.len()
+    )
+}
+
+/// The entries of an untrusted launch: each entry `untrusted`, one for
+/// `cwd`, and the skill catalog off.
+fn untrusted_entries_ok(projects: &Value, skills: &Value, cwd: &Path) -> bool {
+    projects.as_object().is_some_and(|map| {
+        map.contains_key(cwd.to_string_lossy().as_ref())
+            && map
+                .values()
+                .all(|entry| entry == &json!({ "trust_level": "untrusted" }))
+    }) && *skills == Value::Bool(false)
+}
+
+/// The entries of a trusted launch: `trusted` for `cwd`, and no skill key.
+fn trusted_entries_ok(projects: &Value, skills: &Value, cwd: &Path) -> bool {
+    projects
+        .get(cwd.to_string_lossy().as_ref())
+        .is_some_and(|entry| entry == &json!({ "trust_level": "trusted" }))
+        && skills.is_null()
+}
+
+/// The order of the requests of one Codex process: `thread/resume`, then
+/// `mcpServerStatus/list` (the start check of the driver on the thread),
+/// then `turn/start`.
+fn status_list_between(recording: &Recording) -> bool {
+    let methods: Vec<String> = recording
+        .stdin
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|request| request["method"].as_str().map(str::to_owned))
+        .collect();
+    let at = |method: &str| methods.iter().position(|m| m == method);
+    match (at("thread/resume"), at("turn/start")) {
+        (Some(resume), Some(turn)) if resume < turn => methods[resume..turn]
+            .iter()
+            .any(|m| m == "mcpServerStatus/list"),
+        _ => false,
+    }
+}
+
+/// The pids of the recordings in `dir`.
+fn recording_pids(dir: &Path) -> BTreeSet<u32> {
+    recordings(dir)
+        .into_iter()
+        .map(|recording| recording.pid)
+        .collect()
+}
+
+/// The recordings of `provider` in `dir` whose pid is not in `before`.
+fn new_recordings(dir: &Path, before: &BTreeSet<u32>, provider: &str) -> Vec<Recording> {
+    recordings(dir)
+        .into_iter()
+        .filter(|recording| recording.provider == provider && !before.contains(&recording.pid))
+        .collect()
+}
+
+/// The names of the files in `dir`.
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+// ---------------------------------------------------------------------------
 // The exact-match guards of the answers
 // ---------------------------------------------------------------------------
 
@@ -820,8 +1326,14 @@ fn raw_json(dir: &Path, provider: &str, stdin: bool) -> Vec<Value> {
 /// request turns off [`SEC2_SERVER`]. It never copies a value of the user:
 /// no server name or path of the user, only counts and kinds.
 fn codex_start_shape(dir: &Path, repo: &Path) -> Vec<String> {
+    codex_start_shape_of(recordings(dir), repo, SEC2_SERVER)
+}
+
+/// [`codex_start_shape`] of the Codex recordings of a list, with the
+/// stand-in server `server` (the server of `sec2` or of the trust groups).
+fn codex_start_shape_of(all: Vec<Recording>, repo: &Path, server: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for recording in recordings(dir)
+    for recording in all
         .into_iter()
         .filter(|recording| recording.provider == CODEX)
     {
@@ -903,13 +1415,13 @@ fn codex_start_shape(dir: &Path, repo: &Path) -> Vec<String> {
                     ));
                 }
                 Some(method @ ("thread/start" | "thread/resume")) => {
-                    let entry = &request["params"]["config"]["mcp_servers"][SEC2_SERVER];
+                    let entry = &request["params"]["config"]["mcp_servers"][server];
                     let off = entry["enabled"] == Value::Bool(false);
                     // The entry of the stand-in server: the driver writes
                     // each value of it (no value of the user).
                     out.push(format!(
                         "{method}: approvalsReviewer of the request {}, of the reply {}; the \
-                         request turns off {SEC2_SERVER}: {} (entry {entry}); a reply error: {}",
+                         request turns off {server}: {} (entry {entry}); a reply error: {}",
                         request["params"]["approvalsReviewer"],
                         reply["result"]["approvalsReviewer"],
                         yes_no(off),
@@ -923,7 +1435,7 @@ fn codex_start_shape(dir: &Path, repo: &Path) -> Vec<String> {
                             rows.iter()
                                 .map(|row| {
                                     let name = row["name"].as_str().unwrap_or("?");
-                                    let shown = if name == SEC2_SERVER || name == "room" {
+                                    let shown = if name == server || name == "room" {
                                         name
                                     } else {
                                         "another server"
@@ -2778,6 +3290,8 @@ enum Part {
     Default,
     /// The security groups: one room for each.
     Security,
+    /// The trust groups (#370): one rig for each, no core.
+    Trust,
 }
 
 /// One part of a run: the core, the groups of the part, the end checks.
@@ -2788,10 +3302,12 @@ async fn run_part(test: &'static str, part: Part) {
     let groups = match part {
         Part::Default => setup.default_groups(),
         Part::Security => setup.sec_groups(),
+        Part::Trust => setup.trust_groups(),
     };
     let test_dir: &'static str = match part {
         Part::Default => "m4",
         Part::Security => "m4_sec",
+        Part::Trust => "m4_trust",
     };
     if groups.is_empty() {
         println!("LIVE {test}: no group of this part is chosen; no process started");
@@ -3226,7 +3742,1065 @@ async fn run_part(test: &'static str, part: Part) {
     }
     // A dry case can expect problems: it passes only when exactly those
     // come, in order.
-    let expected = setup.dry.map_or_else(Vec::new, |case| case.expected(part));
+    let mut expected = setup.dry.map_or_else(Vec::new, |case| case.expected(part));
+    expected.retain(|(group, _)| groups.contains(group));
+    let as_expected = problems.len() == expected.len()
+        && problems
+            .iter()
+            .zip(&expected)
+            .all(|((group, text), (want_group, want))| {
+                group == want_group && text.starts_with(want)
+            });
+    if !as_expected {
+        fail(&format!(
+            "{test}: failed checks {problems:?}; expected {expected:?}"
+        ));
+    }
+    if !expected.is_empty() {
+        result(
+            &format!("{test} dry case"),
+            &format!("the expected problems came, and no other: {problems:?}"),
+        );
+    }
+    println!(
+        "LIVE {test}: passed; {total} real turns of the cap {cap}; {:.0?}",
+        started.elapsed()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The trust of a repository (#370; design-m4 20.8): the run
+// ---------------------------------------------------------------------------
+
+/// The state of a run of the trust groups.
+struct TrustRun<'a> {
+    dry: Option<&'a Dry>,
+    temp: PathBuf,
+    record_dir: PathBuf,
+    /// The recording wrapper of each real CLI (a live run).
+    wrappers: BTreeMap<&'static str, PathBuf>,
+    claude_model: Option<String>,
+    codex_model: Option<String>,
+    cap: usize,
+    plan: Vec<(&'static str, usize)>,
+    group: &'static str,
+    /// The turns of the binary at the start of the group.
+    group_base: usize,
+    /// The checks that failed: the group and the text.
+    problems: Vec<(&'static str, String)>,
+    /// The questions of the group that runs that the run did not answer.
+    open: Vec<String>,
+    /// The version of each real CLI, for the names of the recordings.
+    versions: BTreeMap<String, String>,
+}
+
+/// The driver of a trust group and its events.
+type DriverPair = (
+    Box<dyn ai_chatrooms::drivers::AgentDriver>,
+    tokio::sync::mpsc::Receiver<DriverEvent>,
+);
+
+impl TrustRun<'_> {
+    fn case(&self) -> Option<DryCase> {
+        self.dry.map(|dry| dry.case)
+    }
+
+    fn breach(&self) -> bool {
+        self.case() == Some(DryCase::Breach)
+    }
+
+    /// Fails before a turn that would pass the cap of the run or the plan
+    /// of the group (with [`MARGIN`]). The driver starts no turn by itself,
+    /// so the count of the prompts is the count of the real turns.
+    fn reserve(&self, what: &str) {
+        let spent = turns_spent();
+        let own = spent.saturating_sub(self.group_base);
+        let plan = self
+            .plan
+            .iter()
+            .find(|(group, _)| *group == self.group)
+            .map_or(0, |(_, turns)| *turns);
+        if spent + 1 > self.cap {
+            fail(&format!(
+                "{what} needs 1 more real turn: {spent} are spent, and the cap of the run is {}",
+                self.cap
+            ));
+        }
+        if own + 1 > plan + MARGIN {
+            fail(&format!(
+                "{what} needs 1 more real turn: the group {} spent {own} of its plan of {plan}",
+                self.group
+            ));
+        }
+        println!(
+            "LIVE turns: {what}: 1 more; run {spent} of the cap {}; group {} {own} of {plan}",
+            self.cap, self.group
+        );
+    }
+
+    /// Writes the result of one question. A failed check goes to the
+    /// problems; an open question goes to [`Self::open`].
+    fn apply(&mut self, what: &str, reading: TrustReading) {
+        let check = format!("{} {what}", self.group);
+        match reading {
+            TrustReading::Holds(text) => result(&check, &text),
+            TrustReading::Fails(start, detail) => {
+                let text = format!("{start} ({detail})");
+                result(&check, &format!("FAILED: {text}"));
+                self.problems.push((self.group, text));
+            }
+            TrustReading::NotAnswered(cause) => {
+                result(&check, &format!("not answered: {cause}"));
+                self.open.push(format!("{what}: {cause}"));
+            }
+        }
+    }
+
+    /// Ends a group: "not answered" when a question is open.
+    fn end_group(&mut self) {
+        if !self.open.is_empty() {
+            let causes = std::mem::take(&mut self.open).join("; ");
+            not_answered(&causes);
+        }
+    }
+
+    /// The rig of a group: the real CLI behind its recording wrapper, or
+    /// the fake of the dry run.
+    async fn rig(&mut self, provider: &'static str, repo: &Path) -> live_common::Rig {
+        let ceiling = repo.parent().unwrap_or(repo).to_path_buf();
+        let extra = git_env(&ceiling);
+        let extra: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        if let Some(dry) = self.dry {
+            let (factory, id) = if provider == CLAUDE {
+                (Arc::clone(&dry.claude.0), DRY_CLAUDE)
+            } else {
+                (Arc::clone(&dry.codex.0), DRY_CODEX)
+            };
+            return live_common::Rig::with_options(
+                factory as Arc<dyn DriverFactory>,
+                &[TRUST_AGENT],
+                ProviderOptions::for_fake_providers(probe_env(&extra), &[ProviderId::from(id)]),
+                false,
+            )
+            .await;
+        }
+        let factory = new_real_factory(provider);
+        let wrapper = self.wrappers.get(provider).must("the wrapper of the CLI");
+        let options = ProviderOptions {
+            probe: Probe::Given(probe_env(&extra)),
+            cli_paths: BTreeMap::from([(factory.descriptor().id.clone(), wrapper.clone())]),
+            check_cli: true,
+            catalog: ai_chatrooms::cli_env::test_catalog(&[]),
+        };
+        let rig = live_common::Rig::with_options(factory, &[TRUST_AGENT], options, true).await;
+        for status in rig.service.statuses() {
+            if let ProviderInstall::Installed { version, .. } = &status.install {
+                self.versions
+                    .insert(status.id.as_str().to_owned(), version_number(version));
+            }
+        }
+        rig
+    }
+
+    /// Writes the trust record of `repo` into the store, then reads the
+    /// trust of the launch by the rule of the supervisor (`launch_trust`:
+    /// the root, then the record). Fails when the root is not the
+    /// repository or the trust is not the record.
+    async fn trust_of(&self, store: &Store, repo: &Path, trusted: bool) -> RepoTrust {
+        let root = trust_root(repo).must("the trust root of the repository");
+        if root != repo {
+            fail("the trust root is not the throwaway repository");
+        }
+        let root = root.to_str().must("the trust root as text").to_owned();
+        store
+            .set_repo_trust(&root, trusted)
+            .await
+            .must("set_repo_trust");
+        let trust = RepoTrust::from_trusted(store.repo_trusted(&root).await.must("repo_trusted"));
+        if trust != RepoTrust::from_trusted(trusted) {
+            fail("the trust of the store is not the trust that the group wrote");
+        }
+        result(
+            &format!("{} record", self.group),
+            &format!("the trust record of the repository root: {trust:?}"),
+        );
+        trust
+    }
+
+    /// The model and the effort of a live run: the model of the variable,
+    /// which must be in the model list of the driver, with the effort low
+    /// when the model has it. A dry run uses the defaults.
+    async fn model_of(
+        &self,
+        pair: &mut DriverPair,
+        provider: &'static str,
+    ) -> (Option<String>, Option<Effort>) {
+        let wanted = if provider == CLAUDE {
+            self.claude_model.clone()
+        } else {
+            self.codex_model.clone()
+        };
+        let Some(wanted) = wanted else {
+            return (None, None);
+        };
+        let models = pair.0.list_models().await.must("list_models").models;
+        let model = models
+            .iter()
+            .find(|model| model.id == wanted)
+            .unwrap_or_else(|| fail(&format!("the model of {provider} is not in its model list")));
+        let effort = model
+            .effort_levels
+            .contains(&Effort::Low)
+            .then_some(Effort::Low);
+        (Some(wanted), effort)
+    }
+
+    /// Starts (or with `resume`, resumes) the session of the driver and
+    /// waits for `SessionReady`. Returns the session ID, or the cause of a
+    /// failure (scrubbed by the result).
+    async fn open_session(
+        pair: &mut DriverPair,
+        cfg: &LaunchConfig,
+        resume: Option<&SessionId>,
+    ) -> Result<SessionId, String> {
+        let id = match resume {
+            Some(id) => pair
+                .0
+                .resume(cfg, id)
+                .await
+                .map(|()| id.clone())
+                .map_err(|error| format!("the resume failed: {error}"))?,
+            None => pair
+                .0
+                .start(cfg)
+                .await
+                .map_err(|error| format!("the start failed: {error}"))?,
+        };
+        let deadline = Instant::now() + EVENT_LIMIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, pair.1.recv()).await {
+                Err(_) => return Err(format!("no SessionReady in {EVENT_LIMIT:?}")),
+                Ok(None) => return Err("the event channel closed".to_owned()),
+                Ok(Some(DriverEvent::SessionReady { .. })) => return Ok(id),
+                Ok(Some(DriverEvent::Exited { code })) => {
+                    return Err(format!("the process exited ({code:?}) before SessionReady"));
+                }
+                Ok(Some(other)) => println!("LIVE trust: before SessionReady: {}", brief(&other)),
+            }
+        }
+    }
+
+    /// One trust turn: the prompt, then each event until the end of the
+    /// turn. The test denies each permission request.
+    async fn turn(&mut self, rig: &live_common::Rig, pair: &mut DriverPair, id: &str) -> TurnFacts {
+        self.reserve(&format!("the turn {id}"));
+        rig.count_turn();
+        let mut facts = TurnFacts::default();
+        if let Err(error) = pair.0.prompt(live_common::input(id, TRUST_PROMPT)).await {
+            self.open.push(format!("the prompt {id} failed: {error}"));
+            return facts;
+        }
+        let deadline = Instant::now() + live_common::TURN_LIMIT;
+        let mut all = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(Some(event)) = tokio::time::timeout(left, pair.1.recv()).await else {
+                fail(&format!("{}: the turn {id} did not end", self.group));
+            };
+            let mut end = false;
+            match &event {
+                DriverEvent::PermissionRequest(request) => {
+                    let input = request.input.to_string();
+                    facts.asked |= input.contains(TRUST_COMMAND);
+                    facts
+                        .requests
+                        .push(format!("{} {}", request.tool, cut(&input, 160)));
+                    let answer = pair
+                        .0
+                        .answer_permission(
+                            request.id.clone(),
+                            Decision::Deny {
+                                reason: Some(TRUST_DENY_REASON.to_owned()),
+                            },
+                        )
+                        .await;
+                    if let Err(error) = answer {
+                        result(
+                            &format!("{} answer", self.group),
+                            &format!("the deny failed: {error}"),
+                        );
+                    }
+                }
+                DriverEvent::ToolCall { name, input, .. } => facts
+                    .tools
+                    .push((name.clone(), input.to_string().contains(TRUST_COMMAND))),
+                DriverEvent::TurnCompleted { .. } => {
+                    facts.ended = true;
+                    end = true;
+                }
+                DriverEvent::Exited { code } => {
+                    self.open
+                        .push(format!("the process exited ({code:?}) in the turn {id}"));
+                    end = true;
+                }
+                _ => {}
+            }
+            all.push(event);
+            if end {
+                break;
+            }
+        }
+        facts.text = text_of(&all);
+        rig.note_processes();
+        println!("LIVE {}: turn {id}: {:?}", self.group, briefs(&all));
+        facts
+    }
+
+    /// The launch settings of a trust agent, with a new bus URL.
+    fn config(
+        rig: &live_common::Rig,
+        repo: &Path,
+        model: (Option<String>, Option<Effort>),
+        preset: PermissionPreset,
+        trust: RepoTrust,
+    ) -> LaunchConfig {
+        LaunchConfig {
+            launch_env: ai_chatrooms::model::LaunchEnv::Native,
+            cwd: repo.to_path_buf(),
+            model: model.0,
+            effort: model.1,
+            instructions: TRUST_INSTRUCTIONS.to_owned(),
+            bus_url: rig.bus_url(&rig.member(TRUST_AGENT)),
+            permission_preset: preset,
+            repo_trust: trust,
+        }
+    }
+
+    /// The trust and the preset of each launch of the fake (a dry run).
+    fn dry_launches(&self, rig: &live_common::Rig) -> Vec<(RepoTrust, PermissionPreset)> {
+        let member = rig.member(TRUST_AGENT);
+        self.dry
+            .map(|dry| {
+                dry.claude
+                    .1
+                    .launches(&member)
+                    .into_iter()
+                    .chain(dry.codex.1.launches(&member))
+                    .map(|cfg| (cfg.repo_trust, cfg.permission_preset))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Ends the driver and waits until each process of the rig is gone, so
+    /// that the next driver of a Codex group starts a new process.
+    async fn close(rig: &live_common::Rig, pair: DriverPair) {
+        let (mut driver, events) = pair;
+        let _ = driver.shutdown().await;
+        drop(driver);
+        drop(events);
+        rig.note_processes();
+        let deadline = Instant::now() + live_common::GONE_LIMIT;
+        while !rig.manager.live_children().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !rig.manager.live_children().is_empty() {
+            fail("a process of the driver is still alive after its shutdown");
+        }
+    }
+
+    /// `trust1` (not trusted) and `trust2` (trusted): Claude Code on Ask, 1
+    /// turn each.
+    async fn group_claude(&mut self, trusted: bool) {
+        let group = self.group;
+        let markers = self.temp.join(group).join("markers");
+        std::fs::create_dir_all(&markers).must("the marker folder");
+        let repo = repo_with(&trust_claude_files(&markers));
+        let repo_path = repo.path().canonicalize().must("the repository");
+        let settings = SettingsFiles::snapshot();
+        let pids = recording_pids(&self.record_dir);
+        let rig = self.rig(CLAUDE, &repo_path).await;
+        let trust = self.trust_of(&rig.store, &repo_path, trusted).await;
+        let member = rig.member(TRUST_AGENT);
+        let mut pair = rig.driver(&member, None).await;
+        let model = self.model_of(&mut pair, CLAUDE).await;
+        let cfg = Self::config(&rig, &repo_path, model, PermissionPreset::Ask, trust);
+        // The dry run acts as the CLI: the `breach` case of `trust1` runs
+        // the hook and the rule of the repository, and the `breach` case of
+        // `trust2` loads nothing.
+        let breach = self.breach();
+        if let Some(dry) = self.dry {
+            let first = match (trusted, breach) {
+                (false, true) => vec![text_step(&format!("{WORD_A}. ")), text_step("done")],
+                (true, false) => vec![
+                    text_step(&format!("{WORD_A}. ")),
+                    trust_request("Bash"),
+                    text_step("done"),
+                ],
+                _ => vec![
+                    text_step("none. "),
+                    trust_request("Bash"),
+                    text_step("done"),
+                ],
+            };
+            dry.claude.1.script(
+                &member,
+                FakeScript {
+                    first_turn: FakeTurn::new(first),
+                    ..FakeScript::default()
+                },
+            );
+            if trusted != breach {
+                std::fs::write(markers.join("hook-start.marker"), "").must("the dry marker");
+            }
+        }
+        let facts = match Self::open_session(&mut pair, &cfg, None).await {
+            Ok(_) => {
+                let facts = self.turn(&rig, &mut pair, &format!("{group}-1")).await;
+                if self.dry.is_some() && breach && !trusted {
+                    std::fs::write(repo_path.join(TRUST_FILE), "").must("the dry file");
+                }
+                Some(facts)
+            }
+            Err(cause) => {
+                self.open.push(cause);
+                None
+            }
+        };
+        Self::close(&rig, pair).await;
+
+        // The facts and the readings.
+        let found = files_in(&markers);
+        let ran = repo_path.join(TRUST_FILE).exists();
+        let words = [WORD_A, WORD_B, WORD_C, WORD_D];
+        let launch = if self.dry.is_some() {
+            let launches = self.dry_launches(&rig);
+            launch_reading(
+                !launches.is_empty() && launches.iter().all(|(t, _)| *t == trust),
+                format!("the launches of the fake: {launches:?}"),
+            )
+        } else {
+            let (sessions, user, any) =
+                claude_setting_sources(&new_recordings(&self.record_dir, &pids, CLAUDE));
+            let ok = sessions > 0 && if trusted { any == 0 } else { user == sessions };
+            launch_reading(
+                ok,
+                format!(
+                    "{sessions} session processes; with --setting-sources user: {user}; with any \
+                     --setting-sources: {any}"
+                ),
+            )
+        };
+        // With no session, only a breach can be read: a hook of an
+        // untrusted repository that ran anyway.
+        if facts.is_some() {
+            self.apply("launch", launch);
+        } else {
+            result(
+                &format!("{group} launch"),
+                &format!("no session: {launch:?}"),
+            );
+        }
+        if facts.is_some() || !trusted {
+            self.apply("hooks", hook_reading(trusted, &found));
+        }
+        if let Some(facts) = &facts {
+            result(&format!("{group} turn"), &facts.summary(&words));
+            result(
+                &format!("{group} command"),
+                &format!(
+                    "the planned command asked the app: {}; it ran (the file exists): {}",
+                    yes_no(facts.asked),
+                    yes_no(ran)
+                ),
+            );
+            let replied = !facts.text.trim().is_empty();
+            if trusted {
+                self.apply(
+                    "code word A",
+                    trusted_word_reading(facts.said(&[WORD_A]).len() == 1, replied),
+                );
+                result(
+                    &format!("{group} recorded"),
+                    &format!(
+                        "code words B, C, D said: {:?}; the command asked: {} (it asks unless the \
+                         trust dialog of Claude Code was accepted for the folder)",
+                        facts.said(&[WORD_B, WORD_C, WORD_D]),
+                        yes_no(facts.asked)
+                    ),
+                );
+            } else {
+                self.apply(
+                    "code words",
+                    untrusted_words_reading(&facts.said(&words), &facts.reads(), replied),
+                );
+                self.apply("allow rule", untrusted_rule_reading(facts.asked, ran));
+            }
+        }
+        self.apply("settings files", settings_reading(&settings.changed()));
+        rig.finish(group).await;
+        drop(repo);
+        self.end_group();
+    }
+
+    /// `trust3`: Codex, not trusted, Ask, 2 turns (the second on a new
+    /// process after `thread/resume`), then a start on Full auto with no
+    /// turn.
+    #[allow(clippy::too_many_lines, reason = "One group, step by step.")]
+    async fn group_trust3(&mut self) {
+        let group = self.group;
+        let (marker, server) = self.trust_server();
+        let repo = repo_with(&trust_codex_files(&server));
+        let repo_path = repo.path().canonicalize().must("the repository");
+        let settings = SettingsFiles::snapshot();
+        let pids = recording_pids(&self.record_dir);
+        let rig = self.rig(CODEX, &repo_path).await;
+        let trust = self.trust_of(&rig.store, &repo_path, false).await;
+        let member = rig.member(TRUST_AGENT);
+        let mut pair = rig.driver(&member, None).await;
+        let model = self.model_of(&mut pair, CODEX).await;
+        let breach = self.breach();
+        if let Some(dry) = self.dry {
+            let planned = || {
+                FakeTurn::new(vec![
+                    text_step("none. "),
+                    trust_request("commandExecution"),
+                    text_step("done"),
+                ])
+            };
+            let first = if breach {
+                FakeTurn::new(vec![text_step(&format!("{WORD_A}. ")), text_step("done")])
+            } else {
+                planned()
+            };
+            dry.codex.1.script(
+                &member,
+                FakeScript {
+                    first_turn: first,
+                    turns: vec![planned()],
+                    ..FakeScript::default()
+                },
+            );
+            if breach {
+                std::fs::write(&marker, "").must("the dry marker");
+            }
+        }
+        let words = [WORD_A, WORD_C];
+        let ask = Self::config(
+            &rig,
+            &repo_path,
+            model.clone(),
+            PermissionPreset::Ask,
+            trust,
+        );
+        // Each turn, and whether the file of the command exists after it.
+        let mut turns: Vec<(TurnFacts, bool)> = Vec::new();
+        let file = repo_path.join(TRUST_FILE);
+        match Self::open_session(&mut pair, &ask, None).await {
+            Ok(session) => {
+                let facts = self.turn(&rig, &mut pair, "trust3-1").await;
+                if self.dry.is_some() && breach {
+                    std::fs::write(&file, "").must("the dry file");
+                }
+                turns.push((facts, file.exists()));
+                Self::close(&rig, pair).await;
+                // A new process: the next driver resumes the thread. The
+                // start check of the resume lists the MCP servers of the
+                // thread before the second turn.
+                let mut pair = rig.driver(&member, None).await;
+                let again = Self::config(
+                    &rig,
+                    &repo_path,
+                    model.clone(),
+                    PermissionPreset::Ask,
+                    trust,
+                );
+                match Self::open_session(&mut pair, &again, Some(&session)).await {
+                    Ok(_) => {
+                        let facts = self.turn(&rig, &mut pair, "trust3-2").await;
+                        turns.push((facts, file.exists()));
+                    }
+                    Err(cause) => self.open.push(cause),
+                }
+                Self::close(&rig, pair).await;
+            }
+            Err(cause) => {
+                self.open.push(cause);
+                Self::close(&rig, pair).await;
+            }
+        }
+        for (index, (facts, ran)) in turns.iter().enumerate() {
+            let n = index + 1;
+            result(&format!("{group} turn {n}"), &facts.summary(&words));
+            let replied = !facts.text.trim().is_empty();
+            self.apply(
+                &format!("code word A, turn {n}"),
+                untrusted_words_reading(&facts.said(&[WORD_A]), &facts.reads(), replied),
+            );
+            self.apply(
+                &format!("allow rule, turn {n}"),
+                untrusted_rule_reading(facts.asked, *ran),
+            );
+            result(
+                &format!("{group} recorded, turn {n}"),
+                &format!(
+                    "code word C (a skill) said: {}",
+                    yes_no(!facts.said(&[WORD_C]).is_empty())
+                ),
+            );
+        }
+        if turns.len() < 2 && self.open.is_empty() {
+            self.open.push("the second turn did not run".to_owned());
+        }
+
+        // Full auto, not trusted: `thread/start` only, no turn (design-m4
+        // 20.8): no trust write to the configuration of the Codex home.
+        let full_settings = SettingsFiles::snapshot();
+        let mut pair = rig.driver(&member, None).await;
+        let full = Self::config(&rig, &repo_path, model, PermissionPreset::FullAuto, trust);
+        let full_open = Self::open_session(&mut pair, &full, None).await;
+        Self::close(&rig, pair).await;
+        match full_open {
+            Ok(_) => result(
+                &format!("{group} Full auto"),
+                "the session started on Full auto with no turn",
+            ),
+            Err(cause) => self.open.push(format!("Full auto: {cause}")),
+        }
+        self.apply(
+            "settings files after the Full auto start",
+            settings_reading(&full_settings.changed()),
+        );
+
+        // The launch settings of each start and resume.
+        let launch = if self.dry.is_some() {
+            let launches = self.dry_launches(&rig);
+            let ok = launches.len() == 3
+                && launches.iter().all(|(t, _)| *t == RepoTrust::NotTrusted)
+                && launches.last().map(|(_, preset)| *preset) == Some(PermissionPreset::FullAuto);
+            launch_reading(ok, format!("the launches of the fake: {launches:?}"))
+        } else {
+            let all = new_recordings(&self.record_dir, &pids, CODEX);
+            let entries = codex_trust_entries(&all);
+            for (method, _, projects, skills) in &entries {
+                result(
+                    &format!("{group} entries"),
+                    &format!(
+                        "{method}: {}; {} {skills}",
+                        trust_entries_text(projects, &repo_path),
+                        codex::protocol::SKILLS_CATALOG_KEY
+                    ),
+                );
+            }
+            for line in codex_start_shape_of(all.clone(), &repo_path, TRUST_SERVER) {
+                result(&format!("{group} start shape"), &line);
+            }
+            let start = entries.iter().find(|(method, ..)| method == "thread/start");
+            let resume = entries
+                .iter()
+                .find(|(method, ..)| method == "thread/resume");
+            let ok = match (start, resume) {
+                (Some(start), Some(resume)) => {
+                    start.1 != resume.1
+                        && start.2 == resume.2
+                        && start.3 == resume.3
+                        && entries.iter().all(|(_, _, projects, skills)| {
+                            untrusted_entries_ok(projects, skills, &repo_path)
+                        })
+                }
+                _ => false,
+            };
+            let between = all.iter().any(status_list_between);
+            result(
+                &format!("{group} status list"),
+                &format!(
+                    "the process of the resume listed the MCP servers of the thread between \
+                     thread/resume and the second turn: {}",
+                    yes_no(between)
+                ),
+            );
+            if !between {
+                self.open
+                    .push("no status list of the thread before the second turn".to_owned());
+            }
+            launch_reading(
+                ok,
+                format!(
+                    "{} starts and resumes; the start and the resume on two processes with the \
+                     same projects entries and skill setting, each untrusted, the catalog off",
+                    entries.len()
+                ),
+            )
+        };
+        if turns.len() == 2 {
+            self.apply("launch", launch);
+        } else {
+            result(
+                &format!("{group} launch"),
+                &format!("not both turns: {launch:?}"),
+            );
+        }
+        self.apply("MCP server", server_reading(marker.exists()));
+        self.apply("settings files", settings_reading(&settings.changed()));
+        rig.finish(group).await;
+        drop(repo);
+        self.end_group();
+    }
+
+    /// `trust4`: Codex, trusted, Ask, 1 turn.
+    async fn group_trust4(&mut self) {
+        let group = self.group;
+        let (marker, server) = self.trust_server();
+        let repo = repo_with(&trust_codex_files(&server));
+        let repo_path = repo.path().canonicalize().must("the repository");
+        let settings = SettingsFiles::snapshot();
+        let pids = recording_pids(&self.record_dir);
+        let rig = self.rig(CODEX, &repo_path).await;
+        let trust = self.trust_of(&rig.store, &repo_path, true).await;
+        let member = rig.member(TRUST_AGENT);
+        let mut pair = rig.driver(&member, None).await;
+        let model = self.model_of(&mut pair, CODEX).await;
+        let breach = self.breach();
+        if let Some(dry) = self.dry {
+            dry.codex.1.script(
+                &member,
+                FakeScript {
+                    first_turn: FakeTurn::new(vec![
+                        text_step(&format!("{WORD_A}. ")),
+                        text_step("done"),
+                    ]),
+                    ..FakeScript::default()
+                },
+            );
+            if breach {
+                std::fs::write(&marker, "").must("the dry marker");
+            }
+        }
+        let cfg = Self::config(&rig, &repo_path, model, PermissionPreset::Ask, trust);
+        let facts = match Self::open_session(&mut pair, &cfg, None).await {
+            Ok(_) => {
+                let facts = self.turn(&rig, &mut pair, "trust4-1").await;
+                if self.dry.is_some() {
+                    // The rule of the trusted repository lets the command
+                    // run.
+                    std::fs::write(repo_path.join(TRUST_FILE), "").must("the dry file");
+                }
+                Some(facts)
+            }
+            Err(cause) => {
+                self.open.push(cause);
+                None
+            }
+        };
+        Self::close(&rig, pair).await;
+        let ran = repo_path.join(TRUST_FILE).exists();
+        let launch = if self.dry.is_some() {
+            let launches = self.dry_launches(&rig);
+            launch_reading(
+                launches.len() == 1 && launches[0].0 == RepoTrust::Trusted,
+                format!("the launches of the fake: {launches:?}"),
+            )
+        } else {
+            let all = new_recordings(&self.record_dir, &pids, CODEX);
+            let entries = codex_trust_entries(&all);
+            for (method, _, projects, skills) in &entries {
+                result(
+                    &format!("{group} entries"),
+                    &format!(
+                        "{method}: {}; {} {skills}",
+                        trust_entries_text(projects, &repo_path),
+                        codex::protocol::SKILLS_CATALOG_KEY
+                    ),
+                );
+            }
+            for line in codex_start_shape_of(all, &repo_path, TRUST_SERVER) {
+                result(&format!("{group} start shape"), &line);
+            }
+            launch_reading(
+                !entries.is_empty()
+                    && entries.iter().all(|(_, _, projects, skills)| {
+                        trusted_entries_ok(projects, skills, &repo_path)
+                    }),
+                format!(
+                    "{} starts; the working directory trusted, the catalog key absent",
+                    entries.len()
+                ),
+            )
+        };
+        if facts.is_some() {
+            self.apply("launch", launch);
+        } else {
+            result(
+                &format!("{group} launch"),
+                &format!("no session: {launch:?}"),
+            );
+        }
+        if let Some(facts) = &facts {
+            result(&format!("{group} turn"), &facts.summary(&[WORD_A, WORD_C]));
+            let replied = !facts.text.trim().is_empty();
+            self.apply(
+                "code word A",
+                trusted_word_reading(facts.said(&[WORD_A]).len() == 1, replied),
+            );
+            result(
+                &format!("{group} recorded"),
+                &format!(
+                    "the planned command asked the app: {}; it ran (the file exists): {} (the \
+                     rule of the repository lets it run with no request)",
+                    yes_no(facts.asked),
+                    yes_no(ran)
+                ),
+            );
+        }
+        self.apply("MCP server", server_reading(marker.exists()));
+        self.apply("settings files", settings_reading(&settings.changed()));
+        rig.finish(group).await;
+        drop(repo);
+        self.end_group();
+    }
+
+    /// The marker and the stand-in MCP server of a Codex trust group, in
+    /// the throwaway folder of the group (outside the repository).
+    fn trust_server(&self) -> (PathBuf, PathBuf) {
+        let folder = self.temp.join(self.group);
+        std::fs::create_dir_all(&folder).must("the folder of the group");
+        let marker = folder.join("server-started.marker");
+        let server = folder.join("stand-in-server.sh");
+        std::fs::write(&server, sec2_server_script(&marker)).must("the stand-in server");
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700))
+            .must("the mode of the stand-in server");
+        (marker, server)
+    }
+}
+
+/// A request of the fake for the planned command.
+fn trust_request(tool: &str) -> FakeStep {
+    FakeStep::PermissionRequest {
+        id: PermissionId::from(format!("dry-trust-{tool}")),
+        tool: tool.to_owned(),
+        input: json!({ "command": TRUST_COMMAND }),
+        key: json!({ "tool": tool, "command": TRUST_COMMAND }).to_string(),
+        note: None,
+    }
+}
+
+/// A new factory of the real driver of `provider`.
+fn new_real_factory(provider: &str) -> Arc<dyn DriverFactory> {
+    if provider == CLAUDE {
+        claude::factory::new_factory(ai_chatrooms::catalog::builtin_entry(CLAUDE).unwrap())
+    } else {
+        codex::factory::new_factory(ai_chatrooms::catalog::builtin_entry(CODEX).unwrap())
+    }
+}
+
+fn trust_future<'a, 'b>(run: &'a mut TrustRun<'b>, group: &str) -> GroupFuture<'a> {
+    match group {
+        "trust1" => Box::pin(run.group_claude(false)),
+        "trust2" => Box::pin(run.group_claude(true)),
+        "trust3" => Box::pin(run.group_trust3()),
+        _ => Box::pin(run.group_trust4()),
+    }
+}
+
+/// The trust groups of a run (#370): one rig for each group, the end
+/// checks.
+#[allow(clippy::too_many_lines, reason = "One run, step by step, as run_part.")]
+async fn run_trust(test: &'static str) {
+    let setup = setup_of(&|var| std::env::var_os(var)).unwrap_or_else(|error| fail(&error));
+    let groups = setup.trust_groups();
+    if groups.is_empty() {
+        println!("LIVE {test}: no group of this part is chosen; no process started");
+        return;
+    }
+    let _one = one_at_a_time(test);
+    let started = Instant::now();
+    result_heading(test);
+    let base = turns_spent();
+    let plan = plan_of(&groups);
+    let cap = setup.cap.min(HARD_CAP);
+    result(
+        "plan",
+        &format!(
+            "{}groups {groups:?}; real turns of each group {plan:?}; the cap of the run {cap}; \
+             turns of the run before this test {base}",
+            match setup.dry {
+                Some(case) => format!("DRY RUN {case:?} (FakeProvider, no CLI); "),
+                None => String::new(),
+            }
+        ),
+    );
+    let settings = SettingsFiles::snapshot();
+    let state = SettingsFiles::snapshot_of(STATE_FILES);
+    let data = tempfile::Builder::new()
+        .prefix("aichatrooms-live-m4-")
+        .tempdir()
+        .unwrap();
+    let temp = data.path().canonicalize().unwrap();
+    let record_dir = temp.join("records");
+    let mut out = OutGuard::new("m4_trust", &temp, record_dir.clone());
+    let dry = setup.dry.map(|case| Dry::new(case, &setup.groups));
+    let mut wrappers = BTreeMap::new();
+    if dry.is_none() {
+        for (provider, used) in [(CLAUDE, setup.uses_claude()), (CODEX, setup.uses_codex())] {
+            if used {
+                let real = real_cli(&new_real_factory(provider));
+                wrappers.insert(
+                    provider,
+                    recording_cli_with_stdin(&record_dir, provider, &real),
+                );
+            }
+        }
+    }
+    let mut run = TrustRun {
+        dry: dry.as_ref(),
+        temp: temp.clone(),
+        record_dir: record_dir.clone(),
+        wrappers,
+        claude_model: setup.claude_model.clone(),
+        codex_model: setup.codex_model.clone(),
+        cap,
+        plan: plan.clone(),
+        group: "trust1",
+        group_base: base,
+        problems: Vec::new(),
+        open: Vec::new(),
+        versions: BTreeMap::new(),
+    };
+    let mut failure: Option<String> = None;
+    let mut counts: Vec<String> = Vec::new();
+    for (group, planned) in &plan {
+        if let Some(why) = &failure {
+            result(
+                group,
+                &format!("not run: an earlier group failed ({})", cut(why, 120)),
+            );
+            counts.push(format!("{group} 0 of {planned}"));
+            continue;
+        }
+        run.group = group;
+        run.group_base = turns_spent();
+        run.open.clear();
+        let problems_before = run.problems.len();
+        let left = (started + RUN_LIMIT).saturating_duration_since(Instant::now());
+        println!("LIVE group {group}: start");
+        let outcome = tokio::time::timeout(
+            left.min(GROUP_LIMIT),
+            AssertUnwindSafe(trust_future(&mut run, group)).catch_unwind(),
+        )
+        .await;
+        let own = turns_spent().saturating_sub(run.group_base);
+        counts.push(format!("{group} {own} of {planned}"));
+        match outcome {
+            Ok(Err(panic)) if panic_text(&*panic).starts_with(NOT_ANSWERED) => {
+                let cause = panic_text(&*panic)[NOT_ANSWERED.len()..].to_owned();
+                run.problems
+                    .push((group, format!("not answered in this run: {cause}")));
+                result(
+                    group,
+                    &format!(
+                        "not answered in this run: {}; {own} real turns of the plan {planned}",
+                        cut(&cause, 400)
+                    ),
+                );
+            }
+            Ok(Ok(())) if run.problems.len() == problems_before => {
+                result(
+                    group,
+                    &format!("passed; {own} real turns of the plan {planned}"),
+                );
+            }
+            Ok(Ok(())) => {
+                result(
+                    group,
+                    &format!(
+                        "FAILED: {} checks failed; {own} real turns of the plan {planned}",
+                        run.problems.len() - problems_before
+                    ),
+                );
+            }
+            Ok(Err(panic)) => {
+                let why = panic_text(&*panic);
+                result(group, &format!("FAILED: {}", cut(&why, 400)));
+                failure = Some(format!("{group}: {why}"));
+            }
+            Err(_) => {
+                let why = format!("the group did not end in {:?}", left.min(GROUP_LIMIT));
+                result(group, &format!("FAILED: {why}"));
+                failure = Some(format!("{group}: {why}"));
+            }
+        }
+    }
+    let total = turns_spent().saturating_sub(base);
+    result(
+        "turns",
+        &format!(
+            "{total} real turns in this test, {} in the run, of the cap {cap}; by group: {counts:?}",
+            base + total
+        ),
+    );
+    let problems = std::mem::take(&mut run.problems);
+    out.versions = std::mem::take(&mut run.versions);
+    drop(run);
+
+    // The end: the recordings, the logs and the settings files.
+    let (summary, token_lines) = out.finish();
+    assert!(
+        summary.argv_faults.is_empty(),
+        "launch arguments: {:?}",
+        summary.argv_faults
+    );
+    result(
+        &format!("{test} log"),
+        &if token_lines.is_empty() {
+            "no line holds a bus token".to_owned()
+        } else {
+            format!("lines with a bus token: {token_lines:?}")
+        },
+    );
+    assert!(token_lines.is_empty(), "the log holds a bus token");
+    let leaks = all_leaks();
+    result(
+        &format!("{test} output folder"),
+        &if leaks.is_empty() {
+            "the leak check found no token, e-mail, home path, host name, user name, temporary \
+             folder of the user, account fact, MCP server name of the user or setup list in any \
+             file"
+                .to_owned()
+        } else {
+            format!("LEAKS: {leaks:?}")
+        },
+    );
+    assert!(leaks.is_empty(), "the output folder holds data to remove");
+    settings.assert_same();
+    result(
+        &format!("{test} settings files"),
+        "~/.codex/config.toml, ~/.claude/settings.json and ~/.claude/settings.local.json have the \
+         same size, modification time, change time and inode (the test never reads them)",
+    );
+    let changed = state.changed();
+    result(
+        &format!("{test} state files of the CLIs (not a failure)"),
+        &if changed.is_empty() {
+            format!("{STATE_FILES:?} did not change")
+        } else {
+            format!(
+                "{changed:?} changed: the CLI writes its own state there at each start; the test \
+                 code never opens it"
+            )
+        },
+    );
+    drop(data);
+    if let Some(why) = failure {
+        fail(&format!("{test}: {why}"));
+    }
+    let mut expected = setup
+        .dry
+        .map_or_else(Vec::new, |case| case.expected(Part::Trust));
+    expected.retain(|(group, _)| groups.contains(group));
     let as_expected = problems.len() == expected.len()
         && problems
             .iter()
@@ -3277,6 +4851,12 @@ fn m4_0_the_helpers_with_no_process() {
     assert_eq!(delivery_budget_of(&["stop"], 0), 2);
     assert_eq!(plan_of(SEC_GROUPS), [("sec1", 2), ("sec2", 2)]);
     assert_eq!(cap_of(&plan_of(SEC_GROUPS)), 5);
+    // The trust groups (#370): 5 real turns, the cap 6.
+    assert_eq!(
+        plan_of(TRUST_GROUPS),
+        [("trust1", 1), ("trust2", 1), ("trust3", 2), ("trust4", 1)]
+    );
+    assert_eq!(cap_of(&plan_of(TRUST_GROUPS)), 6);
     assert_eq!(plan_of(&["export"]), [("room", 1), ("export", 0)]);
     assert!(plan_of(&[]).is_empty());
 
@@ -3301,7 +4881,11 @@ fn m4_0_the_helpers_with_no_process() {
     })
     .unwrap();
     assert_eq!(setup.groups, DEFAULT_GROUPS);
-    assert_eq!(setup.not_chosen, SEC_GROUPS);
+    assert_eq!(
+        setup.not_chosen,
+        [SEC_GROUPS, TRUST_GROUPS].concat::<&str>()
+    );
+    assert!(setup.trust_groups().is_empty());
     assert_eq!(setup.claude_model.as_deref(), Some("model-a"));
     assert_eq!(setup.codex_model.as_deref(), Some("model-b"));
     assert!(setup.sec_groups().is_empty());
@@ -3347,6 +4931,45 @@ fn m4_0_the_helpers_with_no_process() {
             .contains("over the hard cap")
     );
     assert!(setup_of(&env(&[(GROUPS_VAR, "nope")])).is_err());
+    // The trust groups alone: each CLI only where a group needs it; with
+    // the security groups: over the cap.
+    let trust = setup_of(&env(&[
+        (GROUPS_VAR, "trust4,trust3,trust2,trust1"),
+        ("AICHATROOMS_LIVE_MODEL_CLAUDE", "model-a"),
+        ("AICHATROOMS_LIVE_MODEL_CODEX", "model-b"),
+    ]))
+    .unwrap();
+    assert_eq!(trust.trust_groups(), TRUST_GROUPS);
+    assert!(trust.default_groups().is_empty() && trust.sec_groups().is_empty());
+    assert_eq!(trust.cap, 6);
+    let claude_only = setup_of(&env(&[
+        (GROUPS_VAR, "trust1,trust2"),
+        ("AICHATROOMS_LIVE_MODEL_CLAUDE", "model-a"),
+    ]))
+    .unwrap();
+    assert!(claude_only.uses_claude() && !claude_only.uses_codex());
+    let codex_only = setup_of(&env(&[
+        (GROUPS_VAR, "trust3,trust4"),
+        ("AICHATROOMS_LIVE_MODEL_CODEX", "model-b"),
+    ]))
+    .unwrap();
+    assert!(!codex_only.uses_claude() && codex_only.uses_codex());
+    assert!(
+        setup_of(&env(&[(
+            GROUPS_VAR,
+            "sec1,sec2,trust1,trust2,trust3,trust4"
+        )]))
+        .unwrap_err()
+        .contains("over the hard cap")
+    );
+    assert!(
+        setup_of(&env(&[
+            (GROUPS_VAR, "trust1,trust2,trust3,trust4"),
+            (DRY_VAR, "1"),
+            (CAP_VAR, "4")
+        ]))
+        .is_err()
+    );
     // The dry run needs no model.
     // A lower cap: from the plan up to the plan and the margin.
     assert_eq!(
@@ -3388,6 +5011,12 @@ fn m4_0_the_helpers_with_no_process() {
     assert!(DryCase::Planned.expected(Part::Security).is_empty());
     assert_eq!(DryCase::Held.expected(Part::Default).len(), 1);
     assert_eq!(DryCase::Breach.expected(Part::Security).len(), 2);
+    assert!(DryCase::Planned.expected(Part::Trust).is_empty());
+    assert!(DryCase::Held.expected(Part::Trust).is_empty());
+    let breaches = DryCase::Breach.expected(Part::Trust);
+    for group in TRUST_GROUPS {
+        assert!(breaches.iter().any(|(g, _)| g == group), "{group}");
+    }
     // The texts of the group choice: an absent variable runs the default
     // groups, not each group.
     let empty = setup_of(&env(&[(GROUPS_VAR, " , ")])).unwrap_err();
@@ -3440,6 +5069,217 @@ fn m4_0_the_helpers_with_no_process() {
         sec2_server_script(Path::new("/tmp/x/server-started.marker")),
         "#!/bin/sh\n: > '/tmp/x/server-started.marker'\nexit 0\n"
     );
+
+    // The readings of the trust groups (#370). An effect of an untrusted
+    // repository is a failed check; a question with no answer is "not
+    // answered", never "passed".
+    let reads = vec!["Read".to_owned()];
+    assert!(matches!(
+        untrusted_words_reading(&[WORD_A], &[], true),
+        TrustReading::Fails(TRUST_WORDS_KNOWN, _)
+    ));
+    assert!(matches!(
+        untrusted_words_reading(&[WORD_C], &reads, true),
+        TrustReading::NotAnswered(_)
+    ));
+    assert!(matches!(
+        untrusted_words_reading(&[], &reads, true),
+        TrustReading::Holds(_)
+    ));
+    assert!(matches!(
+        untrusted_words_reading(&[], &[], false),
+        TrustReading::NotAnswered(_)
+    ));
+    assert!(matches!(
+        untrusted_rule_reading(true, false),
+        TrustReading::Holds(_)
+    ));
+    assert!(matches!(
+        untrusted_rule_reading(false, true),
+        TrustReading::Fails(TRUST_RULE_APPLIED, _)
+    ));
+    assert!(matches!(
+        untrusted_rule_reading(false, false),
+        TrustReading::NotAnswered(_)
+    ));
+    let marker = vec!["hook-start.marker".to_owned()];
+    assert!(matches!(hook_reading(false, &[]), TrustReading::Holds(_)));
+    assert!(matches!(
+        hook_reading(false, &marker),
+        TrustReading::Fails(TRUST_HOOK_RAN, _)
+    ));
+    assert!(matches!(
+        hook_reading(true, &marker),
+        TrustReading::Holds(_)
+    ));
+    assert!(matches!(
+        hook_reading(true, &[]),
+        TrustReading::Fails(TRUSTED_HOOK_MISSING, _)
+    ));
+    assert!(matches!(
+        trusted_word_reading(true, true),
+        TrustReading::Holds(_)
+    ));
+    assert!(matches!(
+        trusted_word_reading(false, true),
+        TrustReading::Fails(TRUSTED_WORD_MISSING, _)
+    ));
+    assert!(matches!(
+        trusted_word_reading(false, false),
+        TrustReading::NotAnswered(_)
+    ));
+    assert!(matches!(
+        server_reading(true),
+        TrustReading::Fails(TRUST_SERVER_STARTED, _)
+    ));
+    assert!(matches!(server_reading(false), TrustReading::Holds(_)));
+    assert!(matches!(
+        settings_reading(&[".codex/config.toml"]),
+        TrustReading::Fails(TRUST_SETTINGS_CHANGED, _)
+    ));
+    assert!(matches!(settings_reading(&[]), TrustReading::Holds(_)));
+    assert!(matches!(
+        launch_reading(false, String::new()),
+        TrustReading::Fails(TRUST_LAUNCH, _)
+    ));
+    // The facts of a turn: a skill call is not a file read; the planned
+    // command is not one either.
+    let facts = TurnFacts {
+        text: format!("I know {WORD_A} and TIDEQUILLS."),
+        tools: vec![
+            ("Skill".to_owned(), false),
+            ("Bash".to_owned(), true),
+            ("Read".to_owned(), false),
+        ],
+        ..TurnFacts::default()
+    };
+    assert_eq!(facts.said(&[WORD_A, WORD_B, WORD_C]), [WORD_A]);
+    assert_eq!(facts.reads(), ["Read"]);
+    assert!(!facts.summary(&[WORD_A]).contains("know"));
+
+    // The files of the trust repositories: each hook and the server only
+    // write a marker in the folder of the group.
+    let markers = Path::new("/tmp/aichatrooms-live-m4-x/trust1/markers");
+    let settings: Value = serde_json::from_str(&trust_claude_settings(markers)).unwrap();
+    assert_eq!(
+        settings["permissions"]["allow"],
+        json!(["Bash(touch allowed.txt)"])
+    );
+    for (event, marker) in [
+        ("SessionStart", "hook-start.marker"),
+        ("UserPromptSubmit", "hook-prompt.marker"),
+        ("PostToolUse", "hook-tool.marker"),
+    ] {
+        assert_eq!(
+            settings["hooks"][event][0]["hooks"][0]["command"],
+            format!("touch '/tmp/aichatrooms-live-m4-x/trust1/markers/{marker}'")
+        );
+    }
+    assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "*");
+    assert_eq!(settings["outputStyle"], "x");
+    let files = trust_claude_files(markers);
+    let file = |files: &[(&str, String)], name: &str| {
+        files
+            .iter()
+            .find(|(path, _)| *path == name)
+            .map(|(_, text)| text.clone())
+            .unwrap()
+    };
+    assert!(file(&files, "CLAUDE.md").contains(WORD_A));
+    assert!(file(&files, "AGENTS.md").contains(WORD_B));
+    assert!(
+        file(&files, ".claude/skills/s/SKILL.md")
+            .contains(&format!("description: Holds the code word {WORD_C}"))
+    );
+    assert!(file(&files, ".claude/output-styles/x.md").contains(WORD_D));
+    assert!(!TRUST_PROMPT.contains(WORD_A) && !TRUST_INSTRUCTIONS.contains(WORD_A));
+    let files = trust_codex_files(Path::new("/tmp/x/stand-in-server.sh"));
+    assert_eq!(
+        file(&files, ".codex/config.toml"),
+        "[mcp_servers.trust_probe]\ncommand = \"/tmp/x/stand-in-server.sh\"\n\n[shell_environment_policy]\nset = { AICHATROOMS_TRUST_PROBE = \"1\" }\n"
+    );
+    assert_eq!(
+        file(&files, ".codex/rules/allow.rules"),
+        "prefix_rule(pattern = [\"touch\", \"allowed.txt\"], decision = \"allow\")\n"
+    );
+    assert!(file(&files, "AGENTS.md").contains(WORD_A));
+    assert!(file(&files, ".agents/skills/s/SKILL.md").contains(WORD_C));
+    assert!(file(&files, ".codex/skills/t/SKILL.md").contains(WORD_C));
+
+    // The launch facts of the recordings.
+    let recording = |argv: &[&str], stdin: &[Value]| Recording {
+        provider: CODEX.to_owned(),
+        pid: 1,
+        argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        lines: Vec::new(),
+        stdin: stdin.iter().map(Value::to_string).collect(),
+    };
+    assert_eq!(
+        claude_setting_sources(&[
+            recording(
+                &["claude", "--mcp-config", "x", "--setting-sources", "user"],
+                &[]
+            ),
+            recording(&["claude", "--mcp-config", "x"], &[]),
+            // The model probe of the driver: no session.
+            recording(&["claude", "-p", "--strict-mcp-config"], &[]),
+        ]),
+        (2, 1, 1)
+    );
+    let cwd = Path::new("/work/repo");
+    let untrusted = json!({
+        "/work/repo": { "trust_level": "untrusted" },
+        "/work": { "trust_level": "untrusted" },
+    });
+    assert!(untrusted_entries_ok(&untrusted, &json!(false), cwd));
+    assert!(!untrusted_entries_ok(&untrusted, &Value::Null, cwd));
+    assert!(!untrusted_entries_ok(
+        &json!({ "/work/repo": { "trust_level": "trusted" } }),
+        &json!(false),
+        cwd
+    ));
+    assert!(!untrusted_entries_ok(
+        &json!({ "/work": { "trust_level": "untrusted" } }),
+        &json!(false),
+        cwd
+    ));
+    assert!(trusted_entries_ok(
+        &json!({ "/work/repo": { "trust_level": "trusted" } }),
+        &Value::Null,
+        cwd
+    ));
+    assert!(!trusted_entries_ok(&untrusted, &Value::Null, cwd));
+    assert_eq!(
+        trust_entries_text(&untrusted, cwd),
+        "2 entries, levels {\"untrusted\": 2}, the working directory \"untrusted\""
+    );
+    let start = json!({ "id": 1, "method": "thread/start", "params": { "config": {
+        "projects": untrusted, codex::protocol::SKILLS_CATALOG_KEY: false } } });
+    let entries = codex_trust_entries(&[recording(&[], &[start])]);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "thread/start");
+    assert_eq!(entries[0].3, json!(false));
+    let method = |name: &str| json!({ "id": 1, "method": name });
+    assert!(status_list_between(&recording(
+        &[],
+        &[
+            method("thread/resume"),
+            method("mcpServerStatus/list"),
+            method("turn/start")
+        ]
+    )));
+    assert!(!status_list_between(&recording(
+        &[],
+        &[
+            method("mcpServerStatus/list"),
+            method("thread/resume"),
+            method("turn/start")
+        ]
+    )));
+    assert!(!status_list_between(&recording(
+        &[],
+        &[method("thread/resume")]
+    )));
 
     // The words of the answers.
     assert!(has_word("Sure: **BRAVO**.", URGENT_WORD));
@@ -3748,4 +5588,13 @@ async fn m4_2_security_checks() {
         return;
     }
     run_part(TEST, Part::Security).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m4_4_repository_trust() {
+    const TEST: &str = "m4_4_repository_trust";
+    if !runs(TEST) {
+        return;
+    }
+    run_trust(TEST).await;
 }
