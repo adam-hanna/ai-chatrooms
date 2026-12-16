@@ -33,8 +33,9 @@
 #                        line that it reads to `stdin.log`, and the Codex ID of
 #                        each turn that it interrupted to `interrupted`.
 #                        Necessary.
-#   FAKE_CODEX_LOGIN     `login status`: chatgpt (default), apikey, none, hang,
-#                        other.
+#   FAKE_CODEX_LOGIN     `login status`: chatgpt (default), apikey (the text
+#                        of 0.158.0), apikey-0.177 (the text of 0.177.4),
+#                        none, hang, other.
 #   FAKE_CODEX_ACCOUNT   `account/read`: chatgpt (default), apikey, none, other.
 #   FAKE_CODEX_SERVERS   The MCP server names of `config/read`, with spaces
 #                        between them. Default: "mail github". They are in the
@@ -187,6 +188,10 @@ login)
 		;;
 	apikey)
 		printf 'Logged in using an API key - sk-FAKE***00\n' >&2
+		exit 0
+		;;
+	apikey-0.177)
+		printf 'API key configured - sk-FAKE***00\nAuthentication is checked when you send a request.\n' >&2
 		exit 0
 		;;
 	none)

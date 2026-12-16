@@ -1,25 +1,28 @@
 //! Commands about the providers (`docs/design.md`, section 8.2).
 //!
-//! M4 (`docs/design-m4.md`, sections 6 and 14.1): `choose_cli_path`,
-//! `clear_cli_path`, `get_provider_settings` and `set_provider_settings`.
-//! `get_provider_settings` reads the store key of section 4.3. Issue 3.2
-//! builds the other three, and the `release_key_route` call of
-//! `list_providers { refresh: true }`; until then each of the three returns
-//! `NotImplemented` (the error kind `internal`). No command takes a path:
-//! the core opens the file panel itself (section 6.5).
+//! M4 (`docs/design-m4.md`, sections 6 and 14.1, issue 3.2):
+//! `choose_cli_path`, `clear_cli_path`, `get_provider_settings` and
+//! `set_provider_settings`, and the `release_key_route` call of
+//! `list_providers { refresh: true }`. No command takes a path: the core
+//! opens the file panel itself (section 6.5).
 //!
 //! Each command waits for the core and calls a plain function `<name>_with`
 //! that takes the [`Core`]. Tests with no Tauri runtime (issue #75) call that
 //! function.
 
-use tauri::State;
+use std::path::PathBuf;
+
+use tauri::{AppHandle, Manager as _, Runtime, State};
 
 use super::support::{ready, store_error, supervisor_error};
 
-use crate::error::CommandError;
-use crate::model::{ModelOption, ModelOptions, ProviderId, ProviderSettings, ProviderStatus};
+use crate::cli_env::service::CliPathError;
+use crate::error::{CommandError, ErrorKind};
+use crate::model::{
+    CredentialState, ModelOption, ModelOptions, ProviderId, ProviderSettings, ProviderStatus,
+};
 use crate::state::{Core, CoreState};
-use crate::store::StoreError;
+use crate::supervisor::SupervisorError;
 
 /// Returns the status of each provider. With `refresh: true` it finds and
 /// checks each CLI again first.
@@ -36,25 +39,49 @@ pub async fn list_providers(
 }
 
 /// The body of [`list_providers`]. `refresh: false` returns the statuses of
-/// the last refresh and runs nothing. `refresh: true` runs
+/// the last refresh and runs nothing. `refresh: true` ("Check again") runs
 /// `ProviderService::refresh`, which has its own time limits and sends
-/// `providers://changed` (`docs/design.md`, section 6).
+/// `providers://changed` (`docs/design.md`, section 6). A click while a
+/// refresh runs joins that refresh (`docs/design-m4.md`, section 6.2).
+///
+/// M4 (section 6.3, "The login comes back"): after a refresh, each provider
+/// whose check with the stripped environment gives the subscription gets
+/// `release_key_route`. A member of that provider that runs on the key then
+/// drops its driver at the first moment with no turn and starts again on the
+/// subscription. A driver on the subscription is not touched.
 ///
 /// # Errors
 ///
 /// Returns a [`CommandError`]. The provider service gives no error: a provider
-/// that fails a check has a status that says why.
+/// that fails a check has a status that says why. A release that does not
+/// end in time is logged: the statuses are still the answer, and each actor
+/// reads the command when it can.
 pub async fn list_providers_with(
     core: &Core,
     refresh: bool,
 ) -> Result<Vec<ProviderStatus>, CommandError> {
-    tracing::debug!(command = "list_providers", refresh, "command");
+    const COMMAND: &str = "list_providers";
+    tracing::debug!(command = COMMAND, refresh, "command");
     let providers = core.providers();
-    Ok(if refresh {
-        providers.refresh().await
-    } else {
-        providers.statuses()
-    })
+    if !refresh {
+        return Ok(providers.statuses());
+    }
+    let statuses = providers.refresh().await;
+    for status in &statuses {
+        if status.credential != CredentialState::Subscription {
+            continue;
+        }
+        if let Err(error) = core
+            .supervisors()
+            .release_key_route(status.id.clone())
+            .await
+        {
+            // `supervisor_error` logs the failure. The command still answers
+            // with the statuses.
+            let _ = supervisor_error(COMMAND, error);
+        }
+    }
+    Ok(statuses)
 }
 
 /// Returns the models of a provider for the agent form (PRD 6.3, 11.6). With
@@ -108,35 +135,103 @@ pub async fn list_models_with(
 
 /// M4: the user chooses the CLI of a provider in a file panel that the core
 /// opens (`docs/design-m4.md`, sections 6.2 and 6.5). Returns the path, or
-/// `None` when the user cancelled.
+/// `None` when the user cancelled. The command takes no path: the webview
+/// never gives the core a program to start.
 ///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
 #[tauri::command]
-pub async fn choose_cli_path(
+pub async fn choose_cli_path<R: Runtime>(
+    app: AppHandle<R>,
     core: State<'_, CoreState>,
     provider: ProviderId,
 ) -> Result<Option<String>, CommandError> {
-    choose_cli_path_with(&*ready(&core, "choose_cli_path").await?, provider).await
+    let core = ready(&core, "choose_cli_path").await?;
+    choose_cli_path_with(&core, provider, move || pick_file(&app)).await
 }
 
-/// The body of [`choose_cli_path`].
+/// The file panel of the dialog plugin (the Rust side). The webview has no
+/// dialog permission. `None` when the user cancelled, or when the plugin is
+/// not there (a test runtime).
+fn pick_file<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    let dialog = app.try_state::<tauri_plugin_dialog::Dialog<R>>()?;
+    dialog
+        .file()
+        .set_title("Choose the CLI")
+        .blocking_pick_file()?
+        .into_path()
+        .ok()
+}
+
+/// The body of [`choose_cli_path`]. `panel` opens the file panel and returns
+/// the chosen file; it runs off the async threads (`spawn_blocking`), so a
+/// test gives a stand-in panel. The core checks that the file is an
+/// executable file, writes `cli.path.<provider id>` and refreshes the
+/// statuses (`ProviderService::set_cli_path`).
 ///
 /// # Errors
 ///
-/// Returns a [`CommandError`].
-pub async fn choose_cli_path_with(
+/// Returns a [`CommandError`]: `not_found` for an unknown provider, `invalid`
+/// for a file that is not executable or while a panel is open.
+pub async fn choose_cli_path_with<F>(
     core: &Core,
     provider: ProviderId,
-) -> Result<Option<String>, CommandError> {
+    panel: F,
+) -> Result<Option<String>, CommandError>
+where
+    F: FnOnce() -> Option<PathBuf> + Send + 'static,
+{
     const COMMAND: &str = "choose_cli_path";
     tracing::debug!(command = COMMAND, provider = %provider, "command");
-    let _ = core;
-    Err(store_error(COMMAND, StoreError::NotImplemented))
+    if core.providers().capabilities(&provider).is_none() {
+        return Err(cli_path_error(
+            COMMAND,
+            CliPathError::UnknownProvider(provider),
+        ));
+    }
+    // One panel at a time. The override variable of a provider still wins
+    // over the chosen file: the status then shows `source: override`.
+    let Some(_panel) = core.providers().panel() else {
+        return Err(CommandError::new(
+            ErrorKind::Invalid,
+            "A file panel is already open.",
+        ));
+    };
+    let chosen = tokio::task::spawn_blocking(panel).await.map_err(|error| {
+        tracing::warn!(command = COMMAND, %error, "the file panel failed");
+        CommandError::new(ErrorKind::Internal, "the file panel failed")
+    })?;
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+    core.providers()
+        .set_cli_path(&provider, &path)
+        .await
+        .map(Some)
+        .map_err(|error| cli_path_error(COMMAND, error))
 }
 
-/// M4: removes the CLI path setting of a provider (section 6.2).
+/// Maps an error of the CLI path setting.
+fn cli_path_error(command: &'static str, error: CliPathError) -> CommandError {
+    match error {
+        CliPathError::Store(error) => store_error(command, error),
+        CliPathError::UnknownProvider(_) => {
+            tracing::debug!(command, %error, "the command failed");
+            CommandError::new(ErrorKind::NotFound, error.to_string())
+        }
+        CliPathError::NotExecutable(_) | CliPathError::NotText => {
+            tracing::debug!(command, %error, "the command failed");
+            CommandError::new(
+                ErrorKind::Invalid,
+                format!("The chosen file cannot be used as the CLI: {error}."),
+            )
+        }
+    }
+}
+
+/// M4: removes the CLI path setting of a provider and refreshes the
+/// statuses (section 6.2, "Use automatic").
 ///
 /// # Errors
 ///
@@ -157,8 +252,10 @@ pub async fn clear_cli_path(
 pub async fn clear_cli_path_with(core: &Core, provider: ProviderId) -> Result<(), CommandError> {
     const COMMAND: &str = "clear_cli_path";
     tracing::debug!(command = COMMAND, provider = %provider, "command");
-    let _ = core;
-    Err(store_error(COMMAND, StoreError::NotImplemented))
+    core.providers()
+        .clear_cli_path(&provider)
+        .await
+        .map_err(|error| cli_path_error(COMMAND, error))
 }
 
 /// M4: the provider settings (decision 1, section 6.3).
@@ -187,8 +284,8 @@ pub async fn get_provider_settings_with(core: &Core) -> Result<ProviderSettings,
         .map_err(|error| store_error(COMMAND, error))
 }
 
-/// M4: writes the provider settings. When an opt-in goes off, it calls
-/// `SupervisorHandle::release_key_route` and returns after it (section
+/// M4: writes the provider settings. For each provider that is off, it
+/// calls `SupervisorHandle::release_key_route` and returns after it (section
 /// 6.3). Returns the statuses after a refresh.
 ///
 /// # Errors
@@ -202,7 +299,30 @@ pub async fn set_provider_settings(
     set_provider_settings_with(&*ready(&core, "set_provider_settings").await?, settings).await
 }
 
-/// The body of [`set_provider_settings`].
+/// The body of [`set_provider_settings`] (`docs/design-m4.md`, section 6.3,
+/// "The command"). The order is the guarantee:
+///
+/// 1. Write the setting. From now on each `ProviderService::ready` reads the
+///    new value, so an actor that starts or launches again after this step
+///    never gets the key.
+/// 2. For each provider that is off in the new settings, call
+///    `release_key_route` and wait for it (the review of PR #349, P2-1: also
+///    when the stored value was off before, so that a retry after a
+///    timeout, or a second "off" while the first one waits, returns only
+///    after a release). The calls run at the same time. When they return,
+///    no turn, compaction, handoff turn or apply step starts on the key. A
+///    turn that started before it ends as normal (it was already paid), and
+///    its member drops the driver at its end. A release does nothing to a
+///    member with no driver or with a driver on the subscription.
+/// 3. Refresh the statuses and return them.
+///
+/// A release that does not end in `Limits::start` gives an `unavailable`
+/// error: "The settings are saved. <n> agents did not confirm in time that
+/// they stopped using the API key of <providers> ('Use my API key' is off
+/// for them); …". It names only the providers whose release was late, so it
+/// is true also when the same save turned another provider on (the review
+/// of PR #354). The settings stay saved, and each command stays in the
+/// inbox of its actor.
 ///
 /// # Errors
 ///
@@ -213,6 +333,133 @@ pub async fn set_provider_settings_with(
 ) -> Result<Vec<ProviderStatus>, CommandError> {
     const COMMAND: &str = "set_provider_settings";
     tracing::debug!(command = COMMAND, "command");
-    let _ = (core, settings);
-    Err(store_error(COMMAND, StoreError::NotImplemented))
+    core.store()
+        .set_provider_settings(&settings)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?;
+    let off: Vec<(ProviderId, String)> = core
+        .providers()
+        .statuses()
+        .into_iter()
+        .filter(|status| {
+            !settings
+                .api_key_fallback
+                .get(&status.id)
+                .copied()
+                .unwrap_or(false)
+        })
+        .map(|status| (status.id, status.display_name))
+        .collect();
+    let releases = off.into_iter().map(|(provider, name)| async move {
+        tracing::debug!(
+            provider = %provider,
+            "the API-key opt-in of a provider is off; its key route is released"
+        );
+        (name, core.supervisors().release_key_route(provider).await)
+    });
+    let mut late = Vec::new();
+    for (name, result) in futures::future::join_all(releases).await {
+        match result {
+            Ok(()) => {}
+            Err(SupervisorError::Timeout(count)) => late.push((name, count)),
+            Err(error) => return Err(supervisor_error(COMMAND, error)),
+        }
+    }
+    let statuses = core.providers().refresh_now().await;
+    if let Some(text) = release_timeout_text(&late) {
+        tracing::warn!(
+            command = COMMAND,
+            providers = late.len(),
+            "agents did not confirm the release of the key route in time"
+        );
+        return Err(CommandError::new(ErrorKind::Unavailable, text));
+    }
+    Ok(statuses)
+}
+
+/// The text of the releases that did not end in time (section 6.3), or
+/// `None` when each one ended. `late` holds the display name of each
+/// provider whose release was late, with its count of late agents. The text
+/// says that the settings are saved, and names only those providers: each
+/// one is off in the saved settings, so the text is true also when the same
+/// save turned another provider on. Each release goes to each actor, so one
+/// stuck actor is late in each release: with more than one late release the
+/// count is the largest one, and the text says "At least".
+fn release_timeout_text(late: &[(String, usize)]) -> Option<String> {
+    let count = late.iter().map(|(_, count)| *count).max()?;
+    let names: Vec<&str> = late.iter().map(|(name, _)| name.as_str()).collect();
+    let names = match names.as_slice() {
+        [] => return None,
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    };
+    let (agents, they) = if count == 1 {
+        ("agent", "it")
+    } else {
+        ("agents", "they")
+    };
+    let count = if late.len() > 1 {
+        format!("At least {count}")
+    } else {
+        count.to_string()
+    };
+    Some(format!(
+        "The settings are saved. {count} {agents} did not confirm in time that {they} stopped \
+         using the API key of {names} ('Use my API key' is off for {names}). Each one drops \
+         its key process when it reads the command."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each release ended: no error.
+    #[test]
+    fn no_late_release_gives_no_text() {
+        assert_eq!(release_timeout_text(&[]), None);
+    }
+
+    /// The save turned one provider off, and its release was late.
+    #[test]
+    fn a_late_release_of_the_provider_that_went_off() {
+        assert_eq!(
+            release_timeout_text(&[("Claude Code".to_owned(), 2)]).unwrap(),
+            "The settings are saved. 2 agents did not confirm in time that they stopped using \
+             the API key of Claude Code ('Use my API key' is off for Claude Code). Each one \
+             drops its key process when it reads the command."
+        );
+        let one = release_timeout_text(&[("Claude Code".to_owned(), 1)]).unwrap();
+        assert!(
+            one.contains(" 1 agent did not confirm in time that it stopped"),
+            "{one}"
+        );
+    }
+
+    /// The review of PR #354: the save turned Claude Code ON, and the late
+    /// release is the one of Codex, which stayed off. The text names Codex
+    /// only, and never says that the changed setting is off.
+    #[test]
+    fn a_save_that_turns_a_provider_on_names_only_the_late_provider() {
+        // Only the providers that are off in the saved settings are
+        // released, so Claude Code (on) is never in `late`.
+        let text = release_timeout_text(&[("Codex".to_owned(), 1)]).unwrap();
+        assert!(text.starts_with("The settings are saved."), "{text}");
+        assert!(text.contains("the API key of Codex"), "{text}");
+        assert!(text.contains("is off for Codex"), "{text}");
+        assert!(!text.contains("Claude"), "{text}");
+        assert!(!text.contains("The setting is off"), "{text}");
+    }
+
+    /// Two late releases: the largest count, "At least", and both names.
+    #[test]
+    fn two_late_releases_say_at_least() {
+        let text = release_timeout_text(&[("Claude Code".to_owned(), 1), ("Codex".to_owned(), 2)])
+            .unwrap();
+        assert!(
+            text.contains("saved. At least 2 agents did not confirm"),
+            "{text}"
+        );
+        assert!(text.contains("API key of Claude Code and Codex"), "{text}");
+    }
 }

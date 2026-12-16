@@ -78,9 +78,12 @@ pub const ROUTE_VARIABLES: &[&str] = &[
 ];
 
 /// The route variables that carry an API key and that the app keeps on the
-/// API-key route (`docs/design-m4.md`, section 6.3). Empty until issue 3.2
-/// builds the route.
-pub const KEY_VARIABLES: &[&str] = &[];
+/// API-key route (`docs/design-m4.md`, section 6.3): `ANTHROPIC_API_KEY`
+/// only. `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` are not
+/// supported: signal 2 of a turn (`apiKeySource: "none"`) cannot prove their
+/// route. It is the key source that the drivers accept on the key route
+/// (`parser::KEY_SOURCE`).
+pub const KEY_VARIABLES: &[&str] = &[super::parser::KEY_SOURCE];
 
 /// The descriptor of Claude Code. `cli_env` reads it.
 pub fn descriptor() -> ProviderDescriptor {
@@ -200,8 +203,19 @@ pub fn credential_from_status(stdout: &[u8]) -> CredentialState {
         {
             CredentialState::Subscription
         }
-        Some("api_key" | "api_key_helper" | "oauth_token" | "third_party") => {
+        // M4 (`docs/design-m4.md`, section 6.3): only a key in
+        // `ANTHROPIC_API_KEY` is a key that the app can prove at each turn.
+        // `cli_env` tells a key of the environment from a key of a settings
+        // file (the same source) by the environment of the check.
+        Some("api_key")
+            if status.get("apiKeySource").and_then(Value::as_str)
+                == Some(super::parser::KEY_SOURCE) =>
+        {
             CredentialState::ApiKey
+        }
+        // A key of another source, a helper, a token, a cloud provider.
+        Some("api_key" | "api_key_helper" | "oauth_token" | "third_party") => {
+            CredentialState::OtherCredential
         }
         Some("none") => CredentialState::LoginNeeded,
         _ => CredentialState::Unknown,
@@ -231,17 +245,31 @@ mod tests {
                 r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}"#,
                 CredentialState::ApiKey,
             ),
+            // M4: each other credential is `OtherCredential`
+            // (`docs/design-m4.md`, section 6.3).
+            (
+                r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"apiKeyHelper"}"#,
+                CredentialState::OtherCredential,
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"api_key"}"#,
+                CredentialState::OtherCredential,
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_AUTH_TOKEN"}"#,
+                CredentialState::OtherCredential,
+            ),
             (
                 r#"{"loggedIn":true,"authMethod":"api_key_helper"}"#,
-                CredentialState::ApiKey,
+                CredentialState::OtherCredential,
             ),
             (
                 r#"{"loggedIn":true,"authMethod":"oauth_token"}"#,
-                CredentialState::ApiKey,
+                CredentialState::OtherCredential,
             ),
             (
                 r#"{"loggedIn":true,"authMethod":"third_party","apiProvider":"bedrock"}"#,
-                CredentialState::ApiKey,
+                CredentialState::OtherCredential,
             ),
             (
                 r#"{"loggedIn":true,"authMethod":"something new"}"#,
@@ -266,6 +294,8 @@ mod tests {
         for key in descriptor.key_variables {
             assert!(descriptor.route_variables.contains(key), "{key}");
         }
+        // M4: only `ANTHROPIC_API_KEY` (`docs/design-m4.md`, section 6.3).
+        assert_eq!(descriptor.key_variables, ["ANTHROPIC_API_KEY"]);
         // M4: the login command is in the catalog entry.
         let catalog = crate::catalog::builtin().unwrap();
         let entry = catalog.entry(&descriptor.id).unwrap();
