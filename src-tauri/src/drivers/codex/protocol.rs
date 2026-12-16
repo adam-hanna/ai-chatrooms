@@ -485,6 +485,32 @@ const ITEM: Keep = Keep::Object(
         ("text", TEXT),
         // M4: the `userMessage` item of a steered input (#315).
         ("clientId", TEXT),
+        // #374: the small input of the other tool item kinds
+        // (`parser::other_item_call`, `parser::other_item_result`).
+        ("query", TEXT),
+        ("action", WEB_SEARCH_ACTION),
+        ("path", TEXT),
+        ("receiverThreadIds", Keep::List(&TEXT)),
+        ("kind", TEXT),
+        ("agentPath", TEXT),
+        ("agentThreadId", TEXT),
+        ("namespace", TEXT),
+        ("name", TEXT),
+        ("success", NUMBER),
+        ("durationMs", NUMBER),
+        ("fragments", Keep::List(&Keep::Object(Text::Empty, &[]))),
+    ],
+);
+
+/// `item.action` of a `webSearch` item (#374).
+const WEB_SEARCH_ACTION: Keep = Keep::Object(
+    Text::Empty,
+    &[
+        ("type", TEXT),
+        ("query", TEXT),
+        ("queries", Keep::List(&TEXT)),
+        ("url", TEXT),
+        ("pattern", TEXT),
     ],
 );
 
@@ -5792,6 +5818,87 @@ mod tests {
                     "m1",
                     json!({ "status": "completed", "error": null, "result": {
                         "isError": true, "content": [{ "type": "text", "text": "boom" }] } }),
+                ),
+            ),
+            // #374: the members of the other tool item kinds.
+            note(
+                "item/started",
+                item("webSearch", "w1", json!({ "query": "q", "action": null })),
+            ),
+            note(
+                "item/completed",
+                item(
+                    "webSearch",
+                    "w1",
+                    json!({ "query": "q", "action": { "type": "search", "query": null,
+                        "queries": ["a", "b"] } }),
+                ),
+            ),
+            note(
+                "item/started",
+                item(
+                    "webSearch",
+                    "w2",
+                    json!({ "query": "", "action": { "type": "findInPage",
+                        "url": "https://example.com/", "pattern": "p" } }),
+                ),
+            ),
+            note(
+                "item/started",
+                item("imageView", "iv1", json!({ "path": "/w/a.png" })),
+            ),
+            note(
+                "item/completed",
+                item(
+                    "collabAgentToolCall",
+                    "cl1",
+                    json!({ "tool": "wait", "status": "completed",
+                        "receiverThreadIds": ["t-child"] }),
+                ),
+            ),
+            note(
+                "item/started",
+                item(
+                    "subAgentActivity",
+                    "sa1",
+                    json!({ "kind": "started", "agentPath": "/root/a",
+                        "agentThreadId": "t-child" }),
+                ),
+            ),
+            note(
+                "item/started",
+                item(
+                    "dynamicToolCall",
+                    "d1",
+                    json!({ "namespace": "ns", "tool": "x", "status": "inProgress" }),
+                ),
+            ),
+            note(
+                "item/completed",
+                item(
+                    "dynamicToolCall",
+                    "d1",
+                    json!({ "status": "completed", "success": false }),
+                ),
+            ),
+            note(
+                "item/started",
+                item(
+                    "functionCallOutput",
+                    "fo1",
+                    json!({ "name": "context", "namespace": "agent" }),
+                ),
+            ),
+            note(
+                "item/started",
+                item("sleep", "s1", json!({ "durationMs": 5 })),
+            ),
+            note(
+                "item/started",
+                item(
+                    "hookPrompt",
+                    "h1",
+                    json!({ "fragments": [{ "text": "x", "hookRunId": "r" }] }),
                 ),
             ),
             note(
