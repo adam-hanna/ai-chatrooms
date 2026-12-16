@@ -125,7 +125,7 @@ M4 has two live files (`docs/design-m4.md`, sections 15.2 and 15.3). Each one ex
     pnpm --dir <worktree> test:rust --test live_m4 -- --nocapture --test-threads=1
   ```
 
-M5 has two live files (`docs/design-m5.md`, section 19.4). Each one exists only after the issue that adds it merges. Run them only when the owner approves the run. `live_m5_checks` (issue 0.2 of M5) has the groups `l1` to `l4` (`AICHATROOMS_LIVE_M5_GROUPS`) and a cap of 8 real turns: the launch of a moderator on each CLI, the helper agents of Codex, and a large card. The group `l3k` (each Codex key alone, 3 turns) is not in the default run and needs its own run. `docs/drivers.md`, "M5 live checks (#382)", gives the plan and the pass criteria:
+M5 has two live files (`docs/design-m5.md`, section 19.4). Each one exists only after the issue that adds it merges. Run them only when the owner approves the run. `live_m5_checks` (issue 0.2 of M5) has the groups `l1` to `l4` (`AICHATROOMS_LIVE_M5_GROUPS`) and a cap of 8 real turns: the launch of a moderator on each CLI, the helper agents of Codex, and a large card. The default run costs 8 planned turns, plus usually one helper request in the L3 control turn; a helper turn counts against the cap. The group `l3k` (each Codex key alone, 3 planned turns, plus a helper request for each key that is not sufficient alone) is not in the default run and needs its own run. `docs/drivers.md`, "M5 live checks (#382)", gives the plan and the pass criteria:
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \

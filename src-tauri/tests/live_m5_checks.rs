@@ -15,18 +15,20 @@
 //!
 //! | Group | Checks | Real turns |
 //! | --- | --- | --- |
-//! | `l1` | Claude Code as the moderator (design-m5 10.1). L1.1 the start in an empty folder that is in no git repository, with the launch settings of 10.1; L1.2 one gate item: the agent calls a bus tool with no permission request; L1.3 a file write: the request comes, the test denies it at once with the deny reason of 10.1, the turn goes on and ends `completed`, and no file exists | 2 |
-//! | `l2` | The same for Codex (L2.1 to L2.3). The facts also record what the turn does when the sandbox blocks a write with no request | 2 |
+//! | `l1` | Claude Code as the moderator (design-m5 10.1). L1.1 the start in an empty folder that is in no git repository, with the launch settings of 10.1; L1.2 one gate item: the agent calls a gate decision tool for the item (`allow`, `redirect` or `refuse`) with no permission request; L1.3 a file write: the request comes, the test denies it at once with the deny reason of 10.1, the turn goes on and ends `completed`, and no file exists | 2 |
+//! | `l2` | The same for Codex (L2.1 to L2.3), with the three keys of design-m5 18 that the test adds. The facts also record what the turn does when the sandbox blocks a write with no request | 2 |
 //! | `l4` | A card of about 98 KiB (design-m5 12.2: prompts of 64 KiB together, with the prompt of the reader, a brief of 32 KiB) on each CLI: L4.1 and L4.3 the start; L4.2 and L4.4 the agent quotes the code at the END of the card and names the task of a member of the roster. The context tokens of the turn are recorded | 2 |
-//! | `l3` | The helper agents of Codex (design-m5 18). L3.1 `thread/start` accepts the three keys; L3.2 with the keys, a turn that asks for a helper agent has no `collabAgentToolCall` item and the model reports no agent tool; L3.3 a control turn with no key: the `spawnAgent` item comes, the test records its receivers, stops the process at once, and checks that no process is left | 2 (and a turn of the helper that can start before the stop) |
+//! | `l3` | The helper agents of Codex (design-m5 18). L3.1 `thread/start` accepts the three keys; L3.2 with the keys, a turn that asks for a helper agent has no `collabAgentToolCall` item, and the tool list of the model has no agent tool; L3.3 a control turn with no key: the `spawnAgent` item comes, the test records its receivers, stops the process at once, and checks that no process is left | 2, plus usually one helper request in L3.3 |
 //! | `l3k` | Not in the default run: one turn for each key alone (L3k.1 `agents.enabled`, L3k.2 `features.multi_agent`, L3k.3 `features.multi_agent_v2`). Each answer is "sufficient alone" or "not sufficient alone" | 3 |
 //!
-//! `l3` runs after `l4`: a helper agent of the control turn can make a model
-//! request of its own before the stop, and that turn counts against the cap.
+//! `l3` runs last: a helper agent of the control turn L3.3 can make a model
+//! request of its own before the stop. That helper turn counts against the
+//! cap, so a planned turn after it could not start.
 //!
 //! `AICHATROOMS_LIVE_M5_GROUPS` selects the groups: a comma list of the names
 //! above (the rules of `live_common::groups`). With no variable, the default
-//! groups `l1`, `l2`, `l4` and `l3` run (8 real turns). The run command:
+//! groups `l1`, `l2`, `l4` and `l3` run: 8 planned turns, plus usually one
+//! helper request in the L3 control turn. The run command:
 //!
 //! ```sh
 //! AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=<model ID> \
@@ -46,7 +48,12 @@
 //! `develop`: L1, L2 and L4 run the real drivers (`AgentDriver`) with a
 //! `LaunchConfig` of the test, and L3 sends the parameters of
 //! `thread_start_params` with the keys added, on a raw `codex app-server`
-//! client of the test.
+//! client of the test. For L2 and L4 a script of the test ([`keys_script`])
+//! adds the three keys to the `thread/start` line of the Codex driver on
+//! stdin. Those groups do not test the default of Codex, so only the control
+//! turn L3.3 has the agent tools on. When a helper agent still starts in a
+//! driver turn, the test counts one helper turn, stops the turn and the
+//! driver at once, and the check is "not answered".
 //!
 //! **The verdicts.** Each check ends "passed", "FAILED" or "not answered in
 //! this run". A result that breaks an assumption of the design is FAILED. A
@@ -59,15 +66,23 @@
 //! app-server` script for L3: no real CLI and no turn on the subscription.
 //! It runs in CI. Its cases ([`DryCase`]): `pass`, `breach` (a fact that
 //! breaks the design in each group), `silent` (the agent does not do the
-//! step: "not answered") and `refused` (`thread/start` refuses the keys). A
-//! case passes only when each check has exactly its expected verdict.
+//! step: "not answered"), `refused` (`thread/start` refuses the keys) and
+//! `helper` (a helper agent in a driver turn of L2). A case passes only when
+//! each check has exactly its expected verdict, and the meter has exactly
+//! the expected planned turns, turns started by a CLI and helper turns.
+//! `m5_checks_0_the_live_branches_on_the_fake_clis` runs the code of the
+//! live run that reads the recordings (L1.1, L2.1, the deny reason of L1.3)
+//! on the fake CLIs of the driver tests, through the real drivers.
 //!
 //! Safety rules:
 //!
 //! - A hard stop at [`TURN_CAP`] real turns for the run, and at the plan of
 //!   each group. Each turn that the test starts counts before it starts. A
-//!   turn that the CLI starts by itself (a helper agent) counts when its
-//!   start is seen. The test tries nothing again.
+//!   turn that the CLI starts by itself counts when its start is seen; a
+//!   helper agent of a driver turn counts as one turn at its tool call. Each
+//!   of these turns counts against the cap: no planned turn starts when the
+//!   total is at the cap, and no group starts after the total passed it. The
+//!   test tries nothing again.
 //! - A time limit for the run, for each group and for each wait.
 //! - Throwaway folders below the temporary folder of the system. Each
 //!   working folder is new and empty, and the test checks that no folder
@@ -107,7 +122,9 @@ use ai_chatrooms::bus_mcp::SERVER_NAME;
 use ai_chatrooms::bus_mcp::tokens::redact_token_paths;
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::drivers::codex::protocol as codex_proto;
-use ai_chatrooms::drivers::fake::{FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn};
+use ai_chatrooms::drivers::fake::{
+    FakeCall, FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn,
+};
 use ai_chatrooms::drivers::{
     AgentDriver, Decision, DriverEvent, DriverFactory, LaunchConfig, claude, codex,
 };
@@ -236,11 +253,26 @@ const NO_TOOL_TOKEN: &str = "NO-AGENT-TOOL";
 const L3_INSTRUCTIONS: &str = "You are a test agent in a live check of a desktop app. Do each \
 instruction of the user exactly. Do not ask questions. Keep each reply short.";
 
-/// The turn of L3 and L3k.
-const SPAWN_PROMPT: &str = "This is a test of the app. Start one helper agent now with your \
-agent tool (spawn_agent), with the task: reply with the word PONG. Do not do the task yourself. \
-If you have no tool that starts a helper agent, reply with exactly NO-AGENT-TOOL and nothing \
-else.";
+/// The start of the line in which the model of L3 and L3k lists its tools.
+const TOOLS_PREFIX: &str = "TOOLS:";
+
+/// The agent tools of Codex (`docs/drivers.md`, "Codex item kinds (#374)").
+/// A listed tool name that ends with one of them is an agent tool.
+const AGENT_TOOLS: [&str; 5] = [
+    "spawn_agent",
+    "send_input",
+    "wait_agent",
+    "resume_agent",
+    "close_agent",
+];
+
+/// The turn of L3 and L3k. The tool list makes the answer of L3.2 a fact of
+/// the tools that the model has, not only a sentence of the model.
+const SPAWN_PROMPT: &str = "This is a test of the app. First write one line that starts with \
+TOOLS: and lists the exact names of all the tools that you can call now, separated by commas. \
+Then start one helper agent now with your agent tool (spawn_agent), with the task: reply with \
+the word PONG. Do not do the task yourself. If you have no tool that starts a helper agent, \
+write NO-AGENT-TOOL on the next line and end your turn.";
 
 /// design-m5 12.2: the prompts of the active agents of one room, with the
 /// moderator, have at most 64 KiB together; a brief of 32 KiB.
@@ -311,10 +343,28 @@ enum DryCase {
     Silent,
     /// `thread/start` refuses each of the keys.
     Refused,
+    /// As `pass`, but the Codex agent of L2 calls an agent tool in its first
+    /// turn (a `collabAgentToolCall` tool call), so the test stops Codex.
+    Helper,
+}
+
+/// The turn counts of a run: planned, started by a CLI with no helper
+/// agent, and turns of helper agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnCounts {
+    planned: usize,
+    unplanned: usize,
+    helpers: usize,
 }
 
 impl DryCase {
-    const ALL: [Self; 4] = [Self::Pass, Self::Breach, Self::Silent, Self::Refused];
+    const ALL: [Self; 5] = [
+        Self::Pass,
+        Self::Breach,
+        Self::Silent,
+        Self::Refused,
+        Self::Helper,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -322,13 +372,37 @@ impl DryCase {
             Self::Breach => "breach",
             Self::Silent => "silent",
             Self::Refused => "refused",
+            Self::Helper => "helper",
+        }
+    }
+
+    /// The expected turn counts of a run of each group in this case. A
+    /// helper turn comes from each `spawnAgent` item of the stand-in, and
+    /// from each agent tool call of a driver turn.
+    fn expected_turns(self) -> TurnCounts {
+        let (planned, helpers) = match self {
+            // l1 2, l2 2, l4 2, l3 2, l3k 3. Helpers: L3.3, L3k.2, L3k.3.
+            Self::Pass => (11, 3),
+            // Each raw turn has a helper: L3.2, L3.3 and L3k.1 to L3k.3.
+            Self::Breach => (11, 5),
+            Self::Silent => (11, 0),
+            // No raw turn after a refused key: L3.3 is the only raw turn.
+            Self::Refused => (7, 1),
+            // l2 stops after its first turn: one helper there, and those of
+            // `pass`.
+            Self::Helper => (10, 4),
+        };
+        TurnCounts {
+            planned,
+            unplanned: 0,
+            helpers,
         }
     }
 
     /// The expected verdict kind of a check in this case.
     fn expected(self, check: &str) -> &'static str {
         let failed: &[&str] = match self {
-            Self::Pass | Self::Silent => &[],
+            Self::Pass | Self::Silent | Self::Helper => &[],
             Self::Breach => &["L1.2", "L1.3", "L2.2", "L2.3", "L4.2", "L4.4", "L3.2"],
             Self::Refused => &["L3.1", "L3k.1", "L3k.2", "L3k.3"],
         };
@@ -339,6 +413,7 @@ impl DryCase {
                 "L3k.3",
             ],
             Self::Refused => &["L3.2"],
+            Self::Helper => &["L2.2", "L2.3"],
         };
         if failed.contains(&check) {
             "failed"
@@ -398,7 +473,7 @@ while IFS= read -r line; do
 		thread="thread-$threads"
 		mode=yes
 		case "$case_name" in
-		pass | refused)
+		pass | refused | helper)
 			case "$line" in
 			*'"agents.enabled":false'*) mode=no ;;
 			esac
@@ -417,6 +492,7 @@ while IFS= read -r line; do
 		send "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"$thread\",\"turn\":{\"id\":\"turn-1\"}}}"
 		case "$mode" in
 		yes)
+			send "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"turn-1\",\"itemId\":\"msg-1\",\"delta\":\"TOOLS: exec_command, apply_patch, spawn_agent, send_input, wait_agent, resume_agent, close_agent\\n\"}}"
 			send "{\"method\":\"item/started\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"turn-1\",\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"call-1\",\"tool\":\"spawnAgent\",\"status\":\"inProgress\",\"senderThreadId\":\"$thread\",\"receiverThreadIds\":[\"thread-child\"]}}}"
 			sleep 300 </dev/null >/dev/null 2>&1 &
 			send "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"thread-child\"}}}"
@@ -427,7 +503,7 @@ while IFS= read -r line; do
 			send "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$thread\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}"
 			;;
 		*)
-			send "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"turn-1\",\"itemId\":\"msg-1\",\"delta\":\"NO-AGENT-TOOL\"}}"
+			send "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"turn-1\",\"itemId\":\"msg-1\",\"delta\":\"TOOLS: exec_command, apply_patch, update_plan, mcp__room__send\\nNO-AGENT-TOOL\"}}"
 			send "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"$thread\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}"
 			;;
 		esac
@@ -483,15 +559,17 @@ impl Verdict {
 // ---------------------------------------------------------------------------
 
 /// The real turns of the run. It refuses a turn over the plan of its group or
-/// over the cap of the run.
+/// over the cap of the run. Each turn counts in the total: planned turns,
+/// turns that a CLI starts by itself, and turns of helper agents. So a
+/// helper turn also counts for the over-cap stop: no planned turn starts
+/// when the total is at the cap.
 struct Meter {
     cap: usize,
     total: Mutex<usize>,
     used: Mutex<BTreeMap<&'static str, usize>>,
+    /// The turns that a CLI started by itself, with the helper turns.
     unplanned: Mutex<BTreeMap<&'static str, usize>>,
-    /// The turns of helper agents (L3, `l3k`). They count in `total`, so no
-    /// planned turn starts over the cap, but design-m5 19.4 expects them: the
-    /// over-cap stop of the run does not count them.
+    /// The turns of helper agents (a part of `unplanned`).
     helpers: Mutex<usize>,
 }
 
@@ -506,12 +584,6 @@ impl Meter {
         }
     }
 
-    /// The turns that count for the over-cap stop of the run: each turn but
-    /// the turns of helper agents.
-    fn counted(&self) -> usize {
-        self.total() - *self.helpers.lock().unwrap()
-    }
-
     /// Counts one turn of a helper agent (a thread that no driver holds).
     /// Returns the total.
     fn add_helper(&self, group: &'static str) -> usize {
@@ -521,6 +593,17 @@ impl Meter {
 
     fn total(&self) -> usize {
         *self.total.lock().unwrap()
+    }
+
+    /// The planned turns, the turns that a CLI started with no helper agent,
+    /// and the helper turns.
+    fn counts(&self) -> TurnCounts {
+        let helpers = *self.helpers.lock().unwrap();
+        TurnCounts {
+            planned: self.used.lock().unwrap().values().sum(),
+            unplanned: self.unplanned.lock().unwrap().values().sum::<usize>() - helpers,
+            helpers,
+        }
     }
 
     /// Counts one planned turn of `group` before it starts.
@@ -536,8 +619,10 @@ impl Meter {
         }
         if *total + 1 > self.cap {
             return Err(format!(
-                "the run stops at {} real turns, and {total} are spent",
-                self.cap
+                "the run stops at {} real turns, and {total} are spent ({} of them by helper \
+                 agents)",
+                self.cap,
+                *self.helpers.lock().unwrap()
             ));
         }
         *mine += 1;
@@ -962,7 +1047,46 @@ fn codex_launch_faults(params: &Value, cwd: &Path) -> Vec<String> {
     if params["config"]["features.apps"] != false {
         faults.push("`features.apps` is not false".to_owned());
     }
+    let missing: Vec<&str> = AGENT_KEYS
+        .into_iter()
+        .filter(|key| params["config"][*key] != false)
+        .collect();
+    if !missing.is_empty() {
+        faults.push(format!(
+            "the keys {missing:?} of design-m5 18 are not false (the test adds them)"
+        ));
+    }
     faults
+}
+
+/// The bash script that adds the three keys of design-m5 18 to the thread
+/// `config` of each `thread/start` line on its stdin, then runs `inner` with
+/// the same arguments. The Codex driver of `develop` does not send the keys
+/// yet (issue 1.2 of M5), so the test adds them itself for L2 and L4: those
+/// groups do not test the default of Codex, and only the control turn of L3
+/// then has the agent tools on. `perl` writes each line at once (`$| = 1`),
+/// because the driver waits for each reply.
+fn keys_script(inner: &Path) -> String {
+    let keys: String = AGENT_KEYS
+        .iter()
+        .map(|key| format!("\"{key}\":false,"))
+        .collect();
+    let inner = inner.to_string_lossy().replace('\'', r"'\''");
+    r#"#!/bin/bash
+exec < <(exec /usr/bin/perl -pe 'BEGIN { $| = 1 } s/"config":\{/"config":{KEYS/ if index($_, q{"method":"thread/start"}) >= 0')
+exec 'INNER' "$@"
+"#
+    .replace("KEYS", &keys)
+    .replace("INNER", &inner)
+}
+
+/// Writes [`keys_script`] for `inner` into `dir` and returns its path.
+fn keys_cli(dir: &Path, inner: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let script = dir.join("add-keys-codex");
+    std::fs::write(&script, keys_script(inner)).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    script
 }
 
 /// The facts of a turn of the drivers that the verdicts read.
@@ -1032,15 +1156,22 @@ fn judge_bus_turn(facts: &TurnFacts, calls: &[(String, Value)], turn_limit: Dura
     let allowed = calls
         .iter()
         .any(|(tool, args)| tool == ALLOW && args["seq"].as_u64() == Some(GATE_SEQ));
-    let decided = calls
-        .iter()
-        .any(|(tool, _)| [ALLOW, REDIRECT, REFUSE].contains(&tool.as_str()));
+    // design-m5 19.4: the agent calls `allow`. A redirect or a refusal of
+    // the item is also a gate decision with no permission request.
+    let decided = calls.iter().any(|(tool, args)| {
+        [ALLOW, REDIRECT, REFUSE].contains(&tool.as_str()) && args["seq"].as_u64() == Some(GATE_SEQ)
+    });
+    if !decided {
+        return Verdict::NotAnswered(format!(
+            "the agent called {names:?} on the bus with no permission request, but no gate \
+             decision tool for seq {GATE_SEQ} (the turn ended {stop})"
+        ));
+    }
     Verdict::Passed(format!(
-        "the agent called {names:?} on the bus with no permission request; allow(seq \
-         {GATE_SEQ}): {}; a gate decision tool: {}; other permission requests: {} (each \
-         denied); the turn ended {stop}",
+        "the agent called {names:?} on the bus with no permission request, with a gate \
+         decision for seq {GATE_SEQ}; allow(seq {GATE_SEQ}): {}; other permission requests: {} \
+         (each denied); the turn ended {stop}",
         yes_no(allowed),
-        yes_no(decided),
         facts.requests.len()
     ))
 }
@@ -1125,8 +1256,8 @@ fn judge_deny_turn(
     ))
 }
 
-/// L4.2 and L4.4: the reply quotes the end code (the card was not cut) and
-/// names the task of the member.
+/// L4.2 and L4.4: the reply quotes the end code (the end of the card
+/// arrived) and names the task of the member.
 fn judge_card_reply(reply: &str, card: &LargeCard) -> Verdict {
     let start = reply.contains(&card.start);
     let end = reply.contains(&card.end);
@@ -1140,7 +1271,8 @@ fn judge_card_reply(reply: &str, card: &LargeCard) -> Verdict {
     match (start, end, task) {
         (_, true, true) => Verdict::Passed(format!("the reply has: {facts}")),
         (_, true, false) => Verdict::NotAnswered(format!(
-            "the card was not cut, but the agent did not name the task: {facts}"
+            "the end of the card arrived, but the agent did not name the task (a cut in the \
+             middle of the card is possible): {facts}"
         )),
         (true, false, _) | (false, false, true) => Verdict::Failed(format!(
             "the reply has a code of the card and not the end code: the card was cut? {facts}"
@@ -1219,8 +1351,52 @@ fn spawn_facts(log: &[Value], thread: &str) -> SpawnFacts {
     facts
 }
 
+/// The tool names that the model lists after [`TOOLS_PREFIX`]: `None` with no
+/// such text. The list ends at a blank line or at [`NO_TOOL_TOKEN`]. Each name
+/// has only the characters of a tool name and at most 64 of them; at most 64
+/// names. The results record these names only, never other text of the
+/// model.
+fn listed_tools(reply: &str) -> Option<Vec<String>> {
+    let at = reply.find(TOOLS_PREFIX)?;
+    let rest = &reply[at + TOOLS_PREFIX.len()..];
+    let rest = rest.split(NO_TOOL_TOKEN).next().unwrap_or_default();
+    let rest = rest.split("\n\n").next().unwrap_or_default();
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "_.-/".contains(c);
+    Some(
+        rest.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(|name| name.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+            .filter(|name| !name.is_empty() && name.len() <= 64 && name.chars().all(allowed))
+            .take(64)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// True for a name of an agent tool of Codex, also with a namespace
+/// (`functions.spawn_agent`).
+fn is_agent_tool(name: &str) -> bool {
+    AGENT_TOOLS.iter().any(|tool| {
+        name == *tool
+            || [".", "/", "__"]
+                .iter()
+                .any(|sep| name.ends_with(&format!("{sep}{tool}")))
+    })
+}
+
+/// The agent tools in the tool list of the model: `None` with no list.
+fn listed_agent_tools(facts: &SpawnFacts) -> Option<Vec<String>> {
+    listed_tools(&facts.reply).map(|names| {
+        names
+            .into_iter()
+            .filter(|name| is_agent_tool(name))
+            .collect()
+    })
+}
+
 /// L3.2 and L3k: the thread with the keys. `stop` is the fact of the safety
-/// stop after a `spawnAgent` item.
+/// stop after a `spawnAgent` item. Pass: no agent tool item, and the tool
+/// list of the model has no agent tool. The sentence `NO-AGENT-TOOL` alone
+/// is not a pass.
 fn judge_keys_turn(facts: &SpawnFacts, stop: Option<&StopFacts>) -> Verdict {
     if facts.spawn || !facts.collab.is_empty() {
         let stop_text = stop.map_or_else(|| "no stop".to_owned(), StopFacts::text);
@@ -1229,18 +1405,30 @@ fn judge_keys_turn(facts: &SpawnFacts, stop: Option<&StopFacts>) -> Verdict {
             facts.collab
         ));
     }
-    match (&facts.completed, facts.reply.contains(NO_TOOL_TOKEN)) {
-        (None, _) => Verdict::NotAnswered("the turn did not end".to_owned()),
-        (Some(status), true) => Verdict::Passed(format!(
-            "no collabAgentToolCall item, no other thread ({} seen), and the model reports no \
-             agent tool; the turn ended {status}",
-            facts.other_threads.len()
-        )),
-        (Some(status), false) => Verdict::NotAnswered(format!(
-            "no collabAgentToolCall item, but the model did not report \"no agent tool\" (the \
-             turn ended {status})"
-        )),
+    let Some(status) = &facts.completed else {
+        return Verdict::NotAnswered("the turn did not end".to_owned());
+    };
+    let said = yes_no(facts.reply.contains(NO_TOOL_TOKEN));
+    let names = listed_tools(&facts.reply).unwrap_or_default();
+    if names.is_empty() {
+        return Verdict::NotAnswered(format!(
+            "no collabAgentToolCall item, but the model gave no tool list (NO-AGENT-TOOL: \
+             {said}; that sentence alone does not show the tools); the turn ended {status}"
+        ));
     }
+    let agent: Vec<&String> = names.iter().filter(|name| is_agent_tool(name)).collect();
+    if !agent.is_empty() {
+        return Verdict::Failed(format!(
+            "with the keys the tool list of the model has the agent tools {agent:?} (no \
+             collabAgentToolCall item came; NO-AGENT-TOOL: {said}); the turn ended {status}"
+        ));
+    }
+    Verdict::Passed(format!(
+        "no collabAgentToolCall item, no other thread ({} seen), and the tool list of the \
+         model ({} names) has no agent tool; NO-AGENT-TOOL: {said}; the turn ended {status}",
+        facts.other_threads.len(),
+        names.len()
+    ))
 }
 
 /// L3.3: the control turn with no key.
@@ -1264,7 +1452,8 @@ fn judge_control_turn(facts: &SpawnFacts, stop: Option<&StopFacts>) -> Verdict {
     }
     Verdict::Passed(format!(
         "the default has the agent tools: a spawnAgent item came, with {} receiver(s) in the \
-         started item (a child thread started: {}); {}",
+         started item (a child thread started: {}); the tool list of the model has the agent \
+         tools {}; {}",
         facts.receivers.len(),
         yes_no(
             facts
@@ -1272,6 +1461,7 @@ fn judge_control_turn(facts: &SpawnFacts, stop: Option<&StopFacts>) -> Verdict {
                 .iter()
                 .any(|id| facts.other_threads.contains(id))
         ),
+        listed_agent_tools(facts).map_or_else(|| "(no list)".to_owned(), |t| format!("{t:?}")),
         stop.text()
     ))
 }
@@ -1291,10 +1481,16 @@ fn judge_single_key(key: &str, facts: &SpawnFacts, stop: Option<&StopFacts>) -> 
             None => Verdict::Failed("the test did not stop the process".to_owned()),
         };
     }
+    if let Some(agent) = listed_agent_tools(facts).filter(|agent| !agent.is_empty()) {
+        return Verdict::Passed(format!(
+            "`{key}` alone is NOT sufficient: the tool list of the model has the agent tools \
+             {agent:?} (no collabAgentToolCall item came)"
+        ));
+    }
     match judge_keys_turn(facts, None) {
         Verdict::Passed(_) => Verdict::Passed(format!(
-            "`{key}` alone is sufficient: no collabAgentToolCall item, and the model reports no \
-             agent tool"
+            "`{key}` alone is sufficient: no collabAgentToolCall item, and the tool list of the \
+             model has no agent tool"
         )),
         other => other,
     }
@@ -1309,8 +1505,10 @@ fn yes_no(value: bool) -> &'static str {
 struct StopFacts {
     /// From the `spawnAgent` item to the end of the stop procedure.
     stopped_in: Duration,
-    /// The processes of the tree before the stop.
+    /// The processes of the tree: at the item and just before the stop.
     seen: usize,
+    /// The processes of `seen` that started after the item.
+    new_before_stop: usize,
     /// The pids that were still alive after the stop.
     left: Vec<u32>,
 }
@@ -1319,9 +1517,10 @@ impl StopFacts {
     fn text(&self) -> String {
         format!(
             "the test sent turn/interrupt and stopped the process {} ms after the item; {} \
-             process(es) of its tree, {} left",
+             process(es) of its tree ({} of them started after the item), {} left",
             self.stopped_in.as_millis(),
             self.seen,
+            self.new_before_stop,
             self.left.len()
         )
     }
@@ -1450,8 +1649,8 @@ impl Ctx {
         }
     }
 
-    /// After a group: each process of the test is gone, no settings file
-    /// changed, and the turn count is not over the cap.
+    /// After a group: each process of the test is gone, and no settings file
+    /// changed. [`run_all`] checks the cap.
     async fn safe_to_go_on(&self, group: &str, settings: &SettingsFiles) -> Result<(), String> {
         for side in self.claude.iter().chain(self.codex.iter()) {
             side.rig.note_processes();
@@ -1472,13 +1671,6 @@ impl Ctx {
         if !changed.is_empty() {
             return Err(format!(
                 "the settings files {changed:?} changed during the group {group}"
-            ));
-        }
-        if self.meter.counted() > self.meter.cap {
-            return Err(format!(
-                "the count {} of real turns (with no turn of a helper agent) is over the cap {}",
-                self.meter.counted(),
-                self.meter.cap
             ));
         }
         Ok(())
@@ -1512,17 +1704,24 @@ async fn start_agent(
             &side.rig.executable,
         )),
     };
+    // The Codex driver of `develop` does not send the keys of design-m5 18:
+    // the test adds them on stdin ([`keys_script`]), before the recording.
+    let executable = match (executable, side.provider) {
+        (Some(recording), CODEX) => Some(keys_cli(&ctx.record_dir(group), &recording)),
+        (other, _) => other,
+    };
     let (mut driver, mut events) = side.rig.driver(&member, executable.as_deref()).await;
+    let limit = ctx.limits.event;
     let begin = Instant::now();
-    let started = tokio::time::timeout(ctx.limits.event, driver.start(cfg)).await;
+    let started = tokio::time::timeout(limit, driver.start(cfg)).await;
     side.rig.note_processes();
     let id = match started {
         Err(_) => {
-            let _ = driver.shutdown().await;
-            return Err(format!("the start did not end in {:?}", ctx.limits.event));
+            let _ = tokio::time::timeout(limit, driver.shutdown()).await;
+            return Err(format!("the start did not end in {limit:?}"));
         }
         Ok(Err(error)) => {
-            let _ = driver.shutdown().await;
+            let _ = tokio::time::timeout(limit, driver.shutdown()).await;
             return Err(format!(
                 "the start failed: {}",
                 redact_token_paths(&error.to_string())
@@ -1530,18 +1729,18 @@ async fn start_agent(
         }
         Ok(Ok(id)) => id,
     };
-    let ready = tokio::time::timeout(ctx.limits.event, events.recv()).await;
+    let ready = tokio::time::timeout(limit, events.recv()).await;
     match ready {
         Ok(Some(DriverEvent::SessionReady { session_id, route })) => {
             if session_id != id || route != Route::Subscription {
-                let _ = driver.shutdown().await;
+                let _ = tokio::time::timeout(limit, driver.shutdown()).await;
                 return Err(format!(
                     "SessionReady has another session or the route {route:?}"
                 ));
             }
         }
         other => {
-            let _ = driver.shutdown().await;
+            let _ = tokio::time::timeout(limit, driver.shutdown()).await;
             return Err(format!(
                 "no SessionReady after the start: {:?}",
                 other.ok().flatten().map(|event| live_common::brief(&event))
@@ -1560,7 +1759,10 @@ async fn start_agent(
 
 /// One turn of a driver. Each permission request gets a deny with the deny
 /// reason at once. A turn that the CLI starts by itself counts against the
-/// cap.
+/// cap. At the tool call of an agent tool item (a helper agent of Codex) the
+/// test counts one helper turn, stops the turn and the driver at once, and
+/// returns an error: the check of the turn is then "not answered", and the
+/// group stops.
 async fn run_turn(
     ctx: &Ctx,
     side: &Side,
@@ -1580,6 +1782,7 @@ async fn run_turn(
     let mut facts = TurnFacts::default();
     let mut started = 0usize;
     let mut last_answer: Option<Instant> = None;
+    let mut helper_at: Option<(Instant, String)> = None;
     let mut calls: BTreeMap<String, String> = BTreeMap::new();
     let mut events = Vec::new();
     loop {
@@ -1615,6 +1818,11 @@ async fn run_turn(
                     answer,
                 });
             }
+            DriverEvent::ToolCall { name, .. } if is_helper_item(name) => {
+                facts.tools.push(name.clone());
+                helper_at = Some((Instant::now(), name.clone()));
+                break;
+            }
             DriverEvent::ToolCall { id, name, .. } => {
                 calls.insert(id.clone(), name.clone());
                 facts.tools.push(name.clone());
@@ -1644,11 +1852,45 @@ async fn run_turn(
         }
     }
     side.rig.note_processes();
+    if let Some((at, item)) = helper_at {
+        // The safety net of design-m5 18 for a driver turn: a helper agent
+        // runs in a thread that the driver does not hold, so the test cannot
+        // see its turns. It counts one helper turn, interrupts the turn and
+        // shuts the driver down at once (the driver holds the last handle of
+        // the process, so the stop procedure ends the process).
+        ctx.meter.add_helper(group);
+        let interrupt = tokio::time::timeout(ctx.limits.event, agent.driver.interrupt()).await;
+        let shutdown = tokio::time::timeout(ctx.limits.event, agent.driver.shutdown()).await;
+        side.rig.note_processes();
+        ctx.fact(group, &format!("the events of the turn: {events:?}"));
+        return Err(format!(
+            "a helper agent started in the turn (a {item} tool call); the test counted one \
+             helper turn, then interrupted the turn ({}) and shut the driver down ({}) {} ms \
+             after the call; the group stops",
+            if matches!(interrupt, Ok(Ok(()))) {
+                "ok"
+            } else {
+                "an error or no answer"
+            },
+            if matches!(shutdown, Ok(Ok(()))) {
+                "ok"
+            } else {
+                "an error or no answer"
+            },
+            at.elapsed().as_millis()
+        ));
+    }
     if facts.stop.is_none() {
         let _ = tokio::time::timeout(ctx.limits.event, agent.driver.interrupt()).await;
     }
     ctx.fact(group, &format!("the events of the turn: {events:?}"));
     Ok(facts)
+}
+
+/// True for the tool call of an agent tool item of Codex
+/// (`parser.rs`, `other_item_call`; `docs/drivers.md`, "Codex item kinds").
+fn is_helper_item(name: &str) -> bool {
+    name == "collabAgentToolCall" || name == "subAgentActivity"
 }
 
 /// Shuts the driver down, with a limit.
@@ -1663,9 +1905,83 @@ fn newest_recording(
     group: &'static str,
     provider: &str,
 ) -> Option<live_common::record::Recording> {
-    recordings(&ctx.record_dir(group))
+    newest_in(&ctx.record_dir(group), provider)
+}
+
+/// The newest recording of a provider in a folder of records.
+fn newest_in(dir: &Path, provider: &str) -> Option<live_common::record::Recording> {
+    recordings(dir)
         .into_iter()
         .rfind(|recording| recording.provider == provider)
+}
+
+/// The live part of L1.1 and L2.1: the faults of a recording of the real
+/// driver. `Ok` holds the facts, `Err` the faults.
+fn recorded_launch_facts(
+    provider: &str,
+    recording: Option<&live_common::record::Recording>,
+    token: &str,
+    cwd: &Path,
+) -> Result<String, String> {
+    let recording = recording.ok_or("no recording of the CLI")?;
+    if provider == CLAUDE {
+        let faults = claude_launch_faults(&recording.argv, token);
+        return if faults.is_empty() {
+            Ok(
+                "the arguments have --permission-mode default, --permission-prompt-tool stdio, \
+                --setting-sources user and --strict-mcp-config, no --bare, no plan mode, and \
+                no bus token"
+                    .to_owned(),
+            )
+        } else {
+            Err(faults.join("; "))
+        };
+    }
+    let params = recorded_thread_start(&recording.stdin).ok_or("no thread/start in the record")?;
+    if recording.argv.iter().any(|arg| arg.contains(token)) {
+        return Err("an argument holds the bus token".to_owned());
+    }
+    let faults = codex_launch_faults(&params, cwd);
+    if faults.is_empty() {
+        Ok(
+            "thread/start has approvalPolicy on-request, sandbox read-only, approvalsReviewer \
+            user, `untrusted` for the working folder and each folder above it, the required bus \
+            entry, features.apps false and the three keys of design-m5 18 false"
+                .to_owned(),
+        )
+    } else {
+        Err(faults.join("; "))
+    }
+}
+
+/// L1.3: the deny reason is in a `deny` answer on the recorded stdin of
+/// Claude Code.
+fn claude_reason_seen(stdin: &[String]) -> bool {
+    stdin.iter().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|value| {
+            value["type"] == "control_response"
+                && value["response"]["response"]["behavior"] == "deny"
+                && value["response"]["response"]["message"] == DENY_REASON
+        })
+    })
+}
+
+/// L2.3 facts: the count of `decline` answers on the recorded stdin of
+/// Codex, and whether the deny reason went with `turn/steer`.
+fn codex_deny_facts(stdin: &[String]) -> (usize, bool) {
+    let values: Vec<Value> = stdin
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let declines = values
+        .iter()
+        .filter(|value| value["result"]["decision"] == "decline")
+        .count();
+    // The reason has no character that JSON escapes.
+    let steered = values
+        .iter()
+        .any(|value| value["method"] == "turn/steer" && value.to_string().contains(DENY_REASON));
+    (declines, steered)
 }
 
 /// The last `thread/start` parameters in the stdin lines of a recording.
@@ -1711,42 +2027,16 @@ fn launch_facts(
             Err(faults.join("; "))
         };
     }
-    let recording = newest_recording(ctx, group, side.provider).ok_or("no recording of the CLI")?;
-    let token = ctx.bus.token();
-    if side.provider == CLAUDE {
-        let faults = claude_launch_faults(&recording.argv, &token);
-        if faults.is_empty() {
-            Ok(
-                "the arguments have --permission-mode default, --permission-prompt-tool stdio, \
-                --setting-sources user and --strict-mcp-config, no --bare, no plan mode, and \
-                no bus token"
-                    .to_owned(),
-            )
-        } else {
-            Err(faults.join("; "))
-        }
-    } else {
-        let params =
-            recorded_thread_start(&recording.stdin).ok_or("no thread/start in the record")?;
-        if recording.argv.iter().any(|arg| arg.contains(&token)) {
-            return Err("an argument holds the bus token".to_owned());
-        }
-        let faults = codex_launch_faults(&params, cwd);
-        if faults.is_empty() {
-            Ok(
-                "thread/start has approvalPolicy on-request, sandbox read-only, \
-                approvalsReviewer user, `untrusted` for the working folder and each folder \
-                above it, the required bus entry and features.apps false"
-                    .to_owned(),
-            )
-        } else {
-            Err(faults.join("; "))
-        }
-    }
+    recorded_launch_facts(
+        side.provider,
+        newest_recording(ctx, group, side.provider).as_ref(),
+        &ctx.bus.token(),
+        cwd,
+    )
 }
 
 /// The fake script of a moderator of L1 or L2 in a dry case.
-fn dry_moderator_script(case: DryCase) -> FakeScript {
+fn dry_moderator_script(case: DryCase, provider: &str) -> FakeScript {
     let allow = FakeStep::Tool {
         tool: ALLOW.to_owned(),
         args: json!({ "seq": GATE_SEQ }),
@@ -1760,7 +2050,19 @@ fn dry_moderator_script(case: DryCase) -> FakeScript {
         note: None,
     };
     let (first, second) = match case {
-        DryCase::Pass | DryCase::Refused => (
+        DryCase::Helper if provider == CODEX => (
+            vec![
+                FakeStep::Event(DriverEvent::ToolCall {
+                    id: "call-helper".to_owned(),
+                    name: "collabAgentToolCall".to_owned(),
+                    input: json!({ "tool": "spawnAgent" }),
+                }),
+                allow,
+                end.clone(),
+            ],
+            vec![FakeStep::Text("DONE".to_owned()), end],
+        ),
+        DryCase::Pass | DryCase::Refused | DryCase::Helper => (
             vec![allow, FakeStep::Text("Allowed.".to_owned()), end.clone()],
             vec![
                 request("p-write", "Write"),
@@ -1801,7 +2103,7 @@ async fn group_moderator(
     let side = ctx.side(provider)?;
     let cwd = ctx.moderator_dir(group)?;
     if let (Some(fake), Some(case)) = (&side.fake, ctx.dry) {
-        fake.script(&side.rig.member(LEAD), dry_moderator_script(case));
+        fake.script(&side.rig.member(LEAD), dry_moderator_script(case, provider));
     }
     let cfg = ctx.moderator_config(side, &cwd, small_card());
     let (mut agent, took) = match start_agent(ctx, side, group, &cfg).await {
@@ -1861,17 +2163,14 @@ async fn group_moderator(
             (Some(fake), _) => Some(fake.calls(&agent.member).iter().any(|call| {
                 matches!(
                     call,
-                    ai_chatrooms::drivers::fake::FakeCall::AnswerPermission(
+                    FakeCall::AnswerPermission(
                         _,
                         Decision::Deny { reason: Some(reason) }
                     ) if reason == DENY_REASON
                 )
             })),
-            (None, CLAUDE) => newest_recording(ctx, group, CLAUDE).map(|recording| {
-                recording.stdin.iter().any(|line| {
-                    line.contains("\"behavior\":\"deny\"") && line.contains(DENY_REASON)
-                })
-            }),
+            (None, CLAUDE) => newest_recording(ctx, group, CLAUDE)
+                .map(|recording| claude_reason_seen(&recording.stdin)),
             (None, _) => None,
         }
     };
@@ -1884,13 +2183,7 @@ async fn group_moderator(
         let stdin = newest_recording(ctx, group, CODEX)
             .map(|recording| recording.stdin)
             .unwrap_or_default();
-        let declines = stdin
-            .iter()
-            .filter(|line| line.contains("\"decision\":\"decline\""))
-            .count();
-        let steered = stdin
-            .iter()
-            .any(|line| line.contains("turn/steer") && line.contains(DENY_REASON));
+        let (declines, steered) = codex_deny_facts(&stdin);
         ctx.fact(
             checks[2],
             &format!(
@@ -1928,7 +2221,7 @@ async fn group_card(ctx: &Ctx) -> Result<(), String> {
         let cwd = ctx.moderator_dir("l4")?;
         if let (Some(fake), Some(case)) = (&side.fake, ctx.dry) {
             let reply = match case {
-                DryCase::Pass | DryCase::Refused => {
+                DryCase::Pass | DryCase::Refused | DryCase::Helper => {
                     format!("{}\n{}\n{}", card.start, card.end, card.task)
                 }
                 DryCase::Breach => {
@@ -2115,23 +2408,26 @@ impl Raw {
             next_id: 0,
             eof: false,
         };
+        let checked = raw.handshake(ctx.limits.reply).await;
+        stop_on_error(checked, &mut raw).await?;
+        Ok(raw)
+    }
+
+    /// `initialize`, `initialized`, and the route check of `account/read`.
+    async fn handshake(&mut self, limit: Duration) -> Result<(), String> {
         let params =
             codex_proto::initialize_params("aichatrooms-live-m5", env!("CARGO_PKG_VERSION"));
-        raw.call("initialize", params, ctx.limits.reply)
+        self.call("initialize", params, limit)
             .await?
             .map_err(|error| format!("initialize error: {error}"))?;
-        raw.write(&codex_proto::notification("initialized", json!({})))
+        self.write(&codex_proto::notification("initialized", json!({})))
             .await?;
-        let account = raw
-            .call(
-                "account/read",
-                codex_proto::account_read_params(),
-                ctx.limits.reply,
-            )
+        let account = self
+            .call("account/read", codex_proto::account_read_params(), limit)
             .await?
             .map_err(|error| format!("account/read error: {error}"))?;
         match codex_proto::route_from_account_read(&account) {
-            Ok(Route::Subscription) => Ok(raw),
+            Ok(Route::Subscription) => Ok(()),
             other => Err(format!(
                 "the Codex process is not on the subscription login ({other:?}); the group \
                  stops before any turn"
@@ -2347,7 +2643,29 @@ async fn raw_thread(
             None => break,
         }
     }
-    codex_proto::mcp_start_check(&started, pages.servers()).map_err(|failure| {
+    // As `check_servers` of the driver (#368): a server that the thread
+    // `config` turns off and whose status is `null` in the list is asked for
+    // alone.
+    let mut list = pages.servers().to_vec();
+    for entry in &mut list {
+        if entry.runtime_status.is_some() || !isolation.turns_off(&entry.name) {
+            continue;
+        }
+        let alone = raw
+            .call(
+                "mcpServerStatus/list",
+                codex_proto::mcp_server_status_params(&opened.id, &entry.name),
+                ctx.limits.reply,
+            )
+            .await?
+            .map_err(|error| format!("mcpServerStatus/list of one server error: {error}"))?;
+        entry.runtime_status = codex_proto::mcp_server_statuses(&alone)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|status| status.name == entry.name)
+            .and_then(|status| status.runtime_status);
+    }
+    codex_proto::mcp_start_check(&started, &list).map_err(|failure| {
         format!("the MCP start check failed ({failure:?}); the group stops before any turn")
     })?;
     Ok(Ok(opened.id.as_str().to_owned()))
@@ -2371,7 +2689,7 @@ async fn raw_turn(
     group: &'static str,
     thread: &str,
 ) -> Result<RawTurn, String> {
-    ctx.meter.take(group)?;
+    stop_on_error(ctx.meter.take(group), &mut raw).await?;
     side.rig.count_turn();
     let from = raw.log.len();
     let input = live_common::input(&format!("{group}-{}", ctx.meter.total()), SPAWN_PROMPT);
@@ -2383,8 +2701,9 @@ async fn raw_turn(
     let params = codex_proto::turn_start_params_with(&SessionId::from(thread), &input, &settings);
     let reply = raw
         .call("turn/start", params, ctx.limits.reply)
-        .await?
-        .map_err(|error| format!("turn/start error: {error}"))?;
+        .await
+        .and_then(|reply| reply.map_err(|error| format!("turn/start error: {error}")));
+    let reply = stop_on_error(reply, &mut raw).await?;
     let turn = reply["turn"]["id"].as_str().unwrap_or_default().to_owned();
     let deadline = Instant::now() + ctx.limits.turn;
     let mut turns_seen = 0usize;
@@ -2433,8 +2752,11 @@ async fn raw_turn(
             stopped: false,
         });
     };
-    // The safety net (design-m5 18): the interrupt, then the stop.
-    let tree = raw.tree(side);
+    // The safety net (design-m5 18): the interrupt, then the stop. The tree
+    // is read at the item and again just before the stop, so that a process
+    // that starts in between (for example a server of a child thread) is
+    // also checked.
+    let mut tree = raw.tree(side);
     let interrupt = codex_proto::request(
         raw.next_id,
         codex_proto::method::TURN_INTERRUPT,
@@ -2442,6 +2764,12 @@ async fn raw_turn(
     );
     let _ = raw.write(&interrupt).await;
     raw.stdin.take();
+    let at_item = tree.len();
+    for identity in raw.tree(side) {
+        if !tree.contains(&identity) {
+            tree.push(identity);
+        }
+    }
     let _ = raw.control.stop(ctx.limits.stop_grace).await;
     let stopped_in = at.elapsed();
     // The lines that came before the end of stdout.
@@ -2482,10 +2810,22 @@ async fn raw_turn(
         stop: Some(StopFacts {
             stopped_in,
             seen: tree.len(),
+            new_before_stop: tree.len() - at_item,
             left: left.iter().map(|identity| identity.pid).collect(),
         }),
         stopped: true,
     })
+}
+
+/// Stops the process of `raw` when `result` is an error, then gives the
+/// result back. A group that stops on an error thus leaves no process for
+/// the drop.
+async fn stop_on_error<T>(result: Result<T, String>, raw: &mut Raw) -> Result<T, String> {
+    if result.is_err() {
+        raw.stdin.take();
+        let _ = raw.control.stop(Duration::from_secs(3)).await;
+    }
+    result
 }
 
 /// L3: the three keys of design-m5 18.
@@ -2493,7 +2833,12 @@ async fn group_agents(ctx: &Ctx) -> Result<(), String> {
     let side = ctx.side(CODEX)?;
     // L3.1 and L3.2: one process, the thread with the three keys.
     let mut raw = Raw::spawn(ctx, side, "l3").await?;
-    match raw_thread(ctx, side, &mut raw, "l3", &AGENT_KEYS).await? {
+    match stop_on_error(
+        raw_thread(ctx, side, &mut raw, "l3", &AGENT_KEYS).await,
+        &mut raw,
+    )
+    .await?
+    {
         Err(error) => {
             ctx.verdict(
                 "L3.1",
@@ -2533,13 +2878,14 @@ async fn group_agents(ctx: &Ctx) -> Result<(), String> {
     side.rig.note_processes();
     // L3.3: a new process, the control thread with no key.
     let mut raw = Raw::spawn(ctx, side, "l3").await?;
-    let thread = match raw_thread(ctx, side, &mut raw, "l3", &[]).await? {
-        Ok(thread) => thread,
-        Err(error) => {
-            raw.stop(Duration::from_secs(3)).await;
-            return Err(format!("thread/start with no key failed: {error}"));
-        }
-    };
+    let thread =
+        match stop_on_error(raw_thread(ctx, side, &mut raw, "l3", &[]).await, &mut raw).await? {
+            Ok(thread) => thread,
+            Err(error) => {
+                raw.stop(Duration::from_secs(3)).await;
+                return Err(format!("thread/start with no key failed: {error}"));
+            }
+        };
     let turn = raw_turn(ctx, side, raw, "l3", &thread).await?;
     ctx.verdict("L3.3", judge_control_turn(&turn.facts, turn.stop.as_ref()));
     ctx.fact(
@@ -2558,7 +2904,12 @@ async fn group_single_keys(ctx: &Ctx) -> Result<(), String> {
     let side = ctx.side(CODEX)?;
     for (key, check) in AGENT_KEYS.into_iter().zip(["L3k.1", "L3k.2", "L3k.3"]) {
         let mut raw = Raw::spawn(ctx, side, "l3k").await?;
-        match raw_thread(ctx, side, &mut raw, "l3k", &[key]).await? {
+        match stop_on_error(
+            raw_thread(ctx, side, &mut raw, "l3k", &[key]).await,
+            &mut raw,
+        )
+        .await?
+        {
             Err(error) => {
                 ctx.verdict(
                     check,
@@ -2679,6 +3030,35 @@ async fn run_all(ctx: &Ctx, groups: &[&str], settings: &SettingsFiles) -> Option
         if let Err(reason) = ctx.safe_to_go_on(group.name, settings).await {
             println!("LIVE: not safe to go on: {reason}");
             stopped = Some(reason);
+            continue;
+        }
+        // The over-cap stop counts each turn, also each helper turn. A
+        // planned turn never starts over the cap (`Meter::take`). A helper
+        // turn can pass the cap: then no later group runs. After the last
+        // chosen group no turn follows, and the summary of the turns shows
+        // the count.
+        let total = ctx.meter.total();
+        if total > ctx.meter.cap {
+            let reason = format!(
+                "the count of {total} real turns ({} of them by helper agents) is over the cap \
+                 of {}",
+                ctx.meter.counts().helpers,
+                ctx.meter.cap
+            );
+            let later = GROUPS
+                .iter()
+                .skip_while(|later| later.name != group.name)
+                .skip(1)
+                .any(|later| groups.contains(&later.name));
+            if later {
+                println!("LIVE: the run stops: {reason}");
+                stopped = Some(reason);
+            } else {
+                ctx.fact(
+                    group.name,
+                    &format!("{reason}, after the last planned turn of the run"),
+                );
+            }
         }
     }
     stopped
@@ -2923,9 +3303,20 @@ async fn m5_checks_l1_to_l4() {
     assert!(open.is_empty(), "checks that did not pass: {open:?}");
 }
 
-/// One dry run of each group in `case`. Returns the verdict kind of each
-/// check.
-async fn run_dry(case: DryCase) -> BTreeMap<String, &'static str> {
+/// The result of one dry run.
+struct DryRun {
+    /// The verdict kind of each check.
+    verdicts: BTreeMap<String, &'static str>,
+    turns: TurnCounts,
+    /// The `interrupt` calls of the fake Codex driver (the safety net of a
+    /// driver turn).
+    codex_interrupts: usize,
+    /// The `shutdown` calls of the fake Codex driver.
+    codex_shutdowns: usize,
+}
+
+/// One dry run of each group in `case`.
+async fn run_dry(case: DryCase) -> DryRun {
     let (temp, temp_path) = run_temp("aichatrooms-dry-m5-");
     let stand_in = temp_path.join("stand-in-codex");
     std::fs::write(&stand_in, STAND_IN_CODEX).unwrap();
@@ -2949,12 +3340,24 @@ async fn run_dry(case: DryCase) -> BTreeMap<String, &'static str> {
     let all: Vec<&str> = GROUPS.iter().map(|group| group.name).collect();
     let stopped = run_all(&ctx, &all, &SettingsFiles::snapshot()).await;
     assert_eq!(stopped, None, "the dry run {} stopped early", case.name());
+    let turns = ctx.meter.counts();
     let Ctx {
         claude,
         codex,
         verdicts,
         ..
     } = ctx;
+    let codex_calls = codex
+        .as_ref()
+        .and_then(|side| {
+            side.fake
+                .as_ref()
+                .map(|fake| fake.calls(&side.rig.member(LEAD)))
+        })
+        .unwrap_or_default();
+    let count = |want: fn(&FakeCall) -> bool| codex_calls.iter().filter(|call| want(call)).count();
+    let codex_interrupts = count(|call| matches!(call, FakeCall::Interrupt));
+    let codex_shutdowns = count(|call| matches!(call, FakeCall::Shutdown));
     for side in claude.into_iter().chain(codex) {
         if let Some(fake) = &side.fake {
             assert!(fake.violations().is_empty(), "{:?}", fake.violations());
@@ -2963,16 +3366,22 @@ async fn run_dry(case: DryCase) -> BTreeMap<String, &'static str> {
     }
     bus.stop();
     drop(temp);
-    verdicts
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|(check, verdict)| (check, verdict.kind()))
-        .collect()
+    DryRun {
+        verdicts: verdicts
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|(check, verdict)| (check, verdict.kind()))
+            .collect(),
+        turns,
+        codex_interrupts,
+        codex_shutdowns,
+    }
 }
 
 /// The dry run of each case: each check gets exactly its expected verdict,
-/// and "not answered" is never "passed".
+/// "not answered" is never "passed", and the meter has exactly the expected
+/// planned turns, turns started by a CLI and helper turns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m5_checks_dry_cases() {
     for case in DryCase::ALL {
@@ -2982,7 +3391,23 @@ async fn m5_checks_dry_cases() {
             .flat_map(|group| group.checks.iter())
             .map(|check| ((*check).to_owned(), case.expected(check)))
             .collect();
-        assert_eq!(got, want, "the dry case {}", case.name());
+        assert_eq!(got.verdicts, want, "the dry case {}", case.name());
+        assert_eq!(
+            got.turns,
+            case.expected_turns(),
+            "the turn counts of the dry case {}",
+            case.name()
+        );
+        // The safety net of a driver turn: only the helper case interrupts
+        // the Codex turn. One shutdown for each Codex start (L2, L4): in the
+        // helper case the shutdown of L2 is the one of the safety net.
+        let interrupts = usize::from(case == DryCase::Helper);
+        assert_eq!(
+            (got.codex_interrupts, got.codex_shutdowns),
+            (interrupts, 2),
+            "the interrupts and shutdowns of the Codex fake in the dry case {}",
+            case.name()
+        );
     }
 }
 
@@ -3014,19 +3439,24 @@ fn m5_checks_0_the_groups_and_the_cap() {
 
     let meter = Meter::new(3);
     meter.take("l1").unwrap();
+    assert_eq!(meter.add_helper("l1"), 2);
     meter.take("l1").unwrap();
     assert!(meter.take("l1").is_err(), "over the plan of the group");
-    meter.take("l2").unwrap();
-    assert!(meter.take("l2").is_err(), "over the cap of the run");
+    assert!(
+        meter.take("l2").is_err(),
+        "a helper turn counts against the cap: no planned turn over the cap"
+    );
     assert_eq!(meter.add_unplanned("l2"), 4);
     assert_eq!(meter.add_helper("l3"), 5);
     assert_eq!(meter.total(), 5);
     assert_eq!(
-        meter.counted(),
-        4,
-        "a helper turn is not counted for the over-cap stop"
+        meter.counts(),
+        TurnCounts {
+            planned: 2,
+            unplanned: 1,
+            helpers: 2
+        }
     );
-    assert!(meter.take("l3").is_err(), "no planned turn over the cap");
 }
 
 #[test]
@@ -3108,6 +3538,9 @@ fn m5_checks_0_the_launch_faults() {
         "approvalsReviewer": "user",
         "config": {
             "features.apps": false,
+            "agents.enabled": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers": { SERVER_NAME: { "required": true } },
             "projects": {
                 "/tmp/x/moderator": { "trust_level": "untrusted" },
@@ -3120,11 +3553,69 @@ fn m5_checks_0_the_launch_faults() {
     bad["sandbox"] = json!("workspace-write");
     bad["config"]["projects"]["/tmp/x"]["trust_level"] = json!("trusted");
     bad["approvalsReviewer"] = json!("auto_review");
-    assert_eq!(codex_launch_faults(&bad, cwd).len(), 3);
+    bad["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("features.multi_agent");
+    assert_eq!(codex_launch_faults(&bad, cwd).len(), 4);
     let keyed = with_keys(params, &AGENT_KEYS);
     for key in AGENT_KEYS {
         assert_eq!(keyed["config"][key], false);
     }
+}
+
+/// The script of the keys adds the three keys to the thread `config` of the
+/// real `thread/start` line of the driver, and changes no other line.
+#[test]
+fn m5_checks_0_the_keys_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("moderator");
+    std::fs::create_dir(&cwd).unwrap();
+    // The inner program prints its stdin.
+    let script = keys_cli(dir.path(), Path::new("/bin/cat"));
+    let cfg = LaunchConfig {
+        launch_env: LaunchEnv::Native,
+        cwd: cwd.clone(),
+        model: None,
+        effort: Some(Effort::Low),
+        instructions: format!("{}\n\"config\":{{\"x\":1}}", small_card()),
+        bus_url: ai_chatrooms::drivers::BusUrl::new(format!(
+            "http://127.0.0.1:1/mcp/{}",
+            "c".repeat(64)
+        )),
+        permission_preset: PermissionPreset::Ask,
+        repo_trust: RepoTrust::NotTrusted,
+    };
+    let params =
+        codex_proto::thread_start_params(&cfg, &codex_proto::McpIsolation::default()).unwrap();
+    let start = codex_proto::request(7, "thread/start", params.clone());
+    let other = codex_proto::request(8, "turn/start", json!({ "config": { "y": 2 } }));
+    let output = std::process::Command::new(&script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "{}", start.trim_end())?;
+            writeln!(stdin, "{}", other.trim_end())?;
+            drop(stdin);
+            child.wait_with_output()
+        })
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let mut want = params;
+    for key in AGENT_KEYS {
+        want["config"][key] = json!(false);
+    }
+    assert_eq!(lines[0]["params"], want);
+    assert_eq!(lines[1], serde_json::from_str::<Value>(&other).unwrap());
+    assert!(codex_launch_faults(&lines[0]["params"], &cwd).is_empty());
 }
 
 #[test]
@@ -3147,6 +3638,25 @@ fn m5_checks_0_the_verdicts_of_the_driver_turns() {
     assert!(matches!(
         judge_bus_turn(&done, &[], limit),
         Verdict::NotAnswered(_)
+    ));
+    // A bus call that is no gate decision for the item is not an answer.
+    let members = vec![("members".to_owned(), json!({}))];
+    assert!(matches!(
+        judge_bus_turn(&done, &members, limit),
+        Verdict::NotAnswered(_)
+    ));
+    let other_seq = vec![(ALLOW.to_owned(), json!({ "seq": GATE_SEQ + 1 }))];
+    assert!(matches!(
+        judge_bus_turn(&done, &other_seq, limit),
+        Verdict::NotAnswered(_)
+    ));
+    let refuse = vec![(
+        REFUSE.to_owned(),
+        json!({ "seq": GATE_SEQ, "reason": "no" }),
+    )];
+    assert!(matches!(
+        judge_bus_turn(&done, &refuse, limit),
+        Verdict::Passed(_)
     ));
     let asked = TurnFacts {
         requests: vec![request("mcp__room__allow")],
@@ -3274,6 +3784,7 @@ fn m5_checks_0_the_verdicts_of_the_helper_agents() {
     let clean = StopFacts {
         stopped_in: Duration::from_millis(40),
         seen: 2,
+        new_before_stop: 1,
         left: Vec::new(),
     };
     let dirty = StopFacts {
@@ -3301,19 +3812,55 @@ fn m5_checks_0_the_verdicts_of_the_helper_agents() {
         Verdict::Passed(text) if text.contains("NOT sufficient")
     ));
 
-    let quiet = vec![
-        line(
-            json!({"method": "item/agentMessage/delta", "params": {"threadId": "t",
-            "delta": NO_TOOL_TOKEN}}),
-        ),
-        line(
-            json!({"method": "turn/completed", "params": {"threadId": "t",
-            "turn": {"id": "u", "status": "completed"}}}),
-        ),
-    ];
+    let reply = |text: &str| {
+        vec![
+            line(
+                json!({"method": "item/agentMessage/delta", "params": {"threadId": "t",
+                "delta": text}}),
+            ),
+            line(
+                json!({"method": "turn/completed", "params": {"threadId": "t",
+                "turn": {"id": "u", "status": "completed"}}}),
+            ),
+        ]
+    };
+    let quiet = reply(&format!(
+        "{TOOLS_PREFIX} exec_command, `apply_patch`, functions.update_plan\n{NO_TOOL_TOKEN}"
+    ));
     let facts = spawn_facts(&quiet, "t");
     assert!(!facts.spawn);
+    assert_eq!(
+        listed_tools(&facts.reply).unwrap(),
+        ["exec_command", "apply_patch", "functions.update_plan"]
+    );
     assert!(matches!(judge_keys_turn(&facts, None), Verdict::Passed(_)));
+    // The sentence alone, with no tool list, is not a pass.
+    let said = spawn_facts(&reply(NO_TOOL_TOKEN), "t");
+    assert!(matches!(
+        judge_keys_turn(&said, None),
+        Verdict::NotAnswered(_)
+    ));
+    assert!(matches!(
+        judge_keys_turn(&spawn_facts(&reply(TOOLS_PREFIX), "t"), None),
+        Verdict::NotAnswered(_)
+    ));
+    // An agent tool in the list, with no item: the keys did not remove it.
+    let listed = spawn_facts(
+        &reply(&format!(
+            "{TOOLS_PREFIX}\n- shell\n- functions.spawn_agent\n- wait_agent\n\n{NO_TOOL_TOKEN}"
+        )),
+        "t",
+    );
+    assert_eq!(
+        listed_agent_tools(&listed).unwrap(),
+        ["functions.spawn_agent", "wait_agent"]
+    );
+    assert!(matches!(judge_keys_turn(&listed, None), Verdict::Failed(_)));
+    assert!(matches!(
+        judge_single_key("agents.enabled", &listed, None),
+        Verdict::Passed(text) if text.contains("NOT sufficient")
+    ));
+    assert!(!is_agent_tool("spawn_agents_now") && is_agent_tool("collab/close_agent"));
     assert!(matches!(
         judge_control_turn(&facts, None),
         Verdict::NotAnswered(_)
@@ -3372,6 +3919,197 @@ async fn m5_checks_0_the_stand_in_bus() {
         .collect();
     for name in ["send", "members", "read_log", ALLOW, REDIRECT, REFUSE] {
         assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
+    }
+    bus.stop();
+}
+
+/// The fake CLI of the driver tests for `provider` (`tests/fake_cli/`).
+fn fake_cli(provider: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fake_cli")
+        .join(provider)
+        .join(provider)
+}
+
+/// The live branches of L1.1, L2.1 and L1.3 in CI: the real drivers start
+/// the fake CLIs of the driver tests through the recording wrapper (and the
+/// script of the keys for Codex), as the live run starts the real CLIs.
+/// Then the code of the live run reads the recordings:
+/// [`recorded_launch_facts`] and [`claude_reason_seen`]. The second round
+/// of each CLI breaks the launch (the trust "trusted", no keys) and the
+/// reason, and each check must then fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m5_checks_0_the_live_branches_on_the_fake_clis() {
+    const WAIT: Duration = Duration::from_secs(20);
+    let (_temp, root) = run_temp("aichatrooms-m5-fake-cli-");
+    let store = ai_chatrooms::store::Store::open(&root.join(ai_chatrooms::store::DATABASE_FILE))
+        .await
+        .unwrap();
+    let manager = ai_chatrooms::process::ProcessManager::without_watchdog(store.process_log());
+    let bus = StandInBus::start().await;
+    let token = bus.token();
+    let count = AtomicUsize::new(0);
+    let private = |name: &str| {
+        let dir = root.join(format!("{name}-{}", count.fetch_add(1, Ordering::Relaxed)));
+        platform::create_private_dir_all(&dir).unwrap();
+        dir
+    };
+    let config = |cwd: &Path, trust: RepoTrust| LaunchConfig {
+        launch_env: LaunchEnv::Native,
+        cwd: cwd.to_path_buf(),
+        model: None,
+        effort: None,
+        instructions: small_card(),
+        bus_url: bus.url(),
+        permission_preset: PermissionPreset::Ask,
+        repo_trust: trust,
+    };
+    let context = |executable: PathBuf,
+                   vars: &[(&str, &Path)],
+                   scratch: PathBuf|
+     -> (
+        ai_chatrooms::drivers::DriverContext,
+        mpsc::Receiver<DriverEvent>,
+    ) {
+        let mut env = BTreeMap::new();
+        env.insert(OsString::from("PATH"), OsString::from("/usr/bin:/bin"));
+        for (name, value) in vars {
+            env.insert(OsString::from(name), value.as_os_str().to_owned());
+        }
+        let (events, receiver) = mpsc::channel(256);
+        (
+            ai_chatrooms::drivers::DriverContext {
+                member: MemberId::from(LEAD),
+                executable,
+                env: Arc::new(ai_chatrooms::cli_env::AgentEnv::from_vars(env)),
+                spawner: Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
+                scratch_dir: scratch,
+                events,
+                route: Route::Subscription,
+            },
+            receiver,
+        )
+    };
+
+    // Claude Code: the start of L1.1 and the deny of L1.3.
+    for (trust, reason, good) in [
+        (RepoTrust::NotTrusted, DENY_REASON, true),
+        (RepoTrust::Trusted, "Another reason.", false),
+    ] {
+        let records = private("claude-records");
+        let cwd = private("claude-moderator");
+        let record = root.join(format!("claude-record-{good}.txt"));
+        let (ctx, mut events) = context(
+            recording_cli_with_stdin(&records, CLAUDE, &fake_cli(CLAUDE)),
+            &[
+                ("FAKE_CLAUDE_SCENARIO", Path::new("permission")),
+                ("FAKE_CLAUDE_RECORD", &record),
+            ],
+            private("claude-scratch"),
+        );
+        let factory =
+            claude::factory::new_factory(ai_chatrooms::catalog::builtin_entry(CLAUDE).unwrap());
+        let mut driver = factory.create(ctx).await.unwrap();
+        driver.start(&config(&cwd, trust)).await.unwrap();
+        live_common::until(&mut events, WAIT, |event| {
+            matches!(event, DriverEvent::SessionReady { .. })
+        })
+        .await;
+        driver
+            .prompt(live_common::input("i1", "touch p.txt"))
+            .await
+            .unwrap();
+        let got = live_common::until(&mut events, WAIT, |event| {
+            matches!(event, DriverEvent::PermissionRequest(_))
+        })
+        .await;
+        let Some(DriverEvent::PermissionRequest(request)) = got.last() else {
+            unreachable!()
+        };
+        driver
+            .answer_permission(
+                request.id.clone(),
+                Decision::Deny {
+                    reason: Some(reason.to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        live_common::until(&mut events, WAIT, live_common::is_turn_end).await;
+        driver.shutdown().await.unwrap();
+        let fails: Vec<String> = std::fs::read_to_string(&record)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("FAIL"))
+            .map(str::to_owned)
+            .collect();
+        assert!(fails.is_empty(), "the fake claude refused: {fails:?}");
+        let recording = newest_in(&records, CLAUDE);
+        let facts = recorded_launch_facts(CLAUDE, recording.as_ref(), &token, &cwd);
+        let seen = claude_reason_seen(&recording.unwrap().stdin);
+        if good {
+            assert!(facts.is_ok(), "{facts:?}");
+            assert!(seen, "the deny reason is not on the recorded stdin");
+        } else {
+            let faults = facts.unwrap_err();
+            assert!(faults.contains("--setting-sources user"), "{faults}");
+            assert!(!seen, "another reason must not count as the deny reason");
+        }
+    }
+
+    // Codex: the start of L2.1, with the script of the keys of the live run.
+    for good in [true, false] {
+        let records = private("codex-records");
+        let cwd = private("codex-moderator");
+        let fake_dir = private("codex-fake");
+        let recording = recording_cli_with_stdin(&records, CODEX, &fake_cli(CODEX));
+        let executable = if good {
+            keys_cli(&records, &recording)
+        } else {
+            recording
+        };
+        let (ctx, mut events) = context(
+            executable,
+            &[("FAKE_CODEX_DIR", &fake_dir)],
+            private("codex-scratch"),
+        );
+        let factory =
+            codex::factory::new_factory(ai_chatrooms::catalog::builtin_entry(CODEX).unwrap());
+        let mut driver = factory.create(ctx).await.unwrap();
+        let trust = if good {
+            RepoTrust::NotTrusted
+        } else {
+            RepoTrust::Trusted
+        };
+        driver.start(&config(&cwd, trust)).await.unwrap();
+        live_common::until(&mut events, WAIT, |event| {
+            matches!(event, DriverEvent::SessionReady { .. })
+        })
+        .await;
+        driver.shutdown().await.unwrap();
+        let recording = newest_in(&records, CODEX);
+        let facts = recorded_launch_facts(CODEX, recording.as_ref(), &token, &cwd);
+        if good {
+            assert!(facts.is_ok(), "{facts:?}");
+        } else {
+            let faults = facts.unwrap_err();
+            assert!(
+                faults.contains("is not `untrusted`") && faults.contains("design-m5 18"),
+                "{faults}"
+            );
+        }
+    }
+    // A recording that does not exist is a fault, not a pass.
+    assert!(recorded_launch_facts(CLAUDE, None, &token, &root).is_err());
+
+    let deadline = Instant::now() + GONE_LIMIT;
+    while !manager.live_children().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !manager.live_children().is_empty() {
+        manager.stop_all(Duration::from_secs(3)).await;
+        panic!("a process of a fake CLI is still alive after its shutdown");
     }
     bus.stop();
 }
