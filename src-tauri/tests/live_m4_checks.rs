@@ -1282,12 +1282,12 @@ impl Ctx {
                 REPLY_LIMIT,
             )
             .await?;
-        let disabled =
-            codex_proto::server_names_from_config_read(&read).map_err(|e| e.to_string())?;
+        let isolation =
+            codex_proto::mcp_isolation_from_config_read(&read).map_err(|e| e.to_string())?;
         let (rig, model) = self.codex()?;
         let cfg = self.launch_config(rig, member, cwd, model, PermissionPreset::FullAuto);
         let mut params =
-            codex_proto::thread_start_params(&cfg, &disabled).map_err(|e| e.to_string())?;
+            codex_proto::thread_start_params(&cfg, &isolation).map_err(|e| e.to_string())?;
         params["approvalPolicy"] = json!("never");
         params["sandbox"] = json!("read-only");
         let start = p.call("thread/start", params, REPLY_LIMIT).await?;
@@ -2722,6 +2722,112 @@ fn l5_codex_logout(
     }
 }
 
+/// The words that [`text_shape`] keeps: the words of the login and error
+/// texts of the two CLIs, and common short words. Each other word becomes
+/// `<x>`, so that a name (of a person, an account or an organization) never
+/// stays (review of PR #349, P3-2).
+const SHAPE_WORDS: &[&str] = &[
+    "a",
+    "access",
+    "account",
+    "again",
+    "amazon",
+    "an",
+    "and",
+    "api",
+    "are",
+    "at",
+    "authentication",
+    "aws",
+    "balance",
+    "bedrock",
+    "billing",
+    "chatgpt",
+    "check",
+    "checked",
+    "checking",
+    "configured",
+    "credit",
+    "details",
+    "email",
+    "error",
+    "exceeded",
+    "external",
+    "fix",
+    "for",
+    "has",
+    "identity",
+    "in",
+    "invalid",
+    "is",
+    "key",
+    "keys",
+    "later",
+    "left",
+    "limit",
+    "logged",
+    "login",
+    "low",
+    "no",
+    "not",
+    "of",
+    "on",
+    "or",
+    "personal",
+    "plan",
+    "please",
+    "quota",
+    "rate",
+    "reached",
+    "request",
+    "retrieving",
+    "send",
+    "status",
+    "the",
+    "to",
+    "token",
+    "too",
+    "try",
+    "unauthorized",
+    "unexpected",
+    "usage",
+    "using",
+    "when",
+    "with",
+    "workload",
+    "you",
+    "your",
+];
+
+/// The shape of a CLI text for a record: each word of [`SHAPE_WORDS`] (any
+/// case, with an end mark `.`, `,`, `:` or `;`) and each `-` stays; each
+/// other word (a name, a masked key, a number, a path, an e-mail, an ID)
+/// becomes `<x>`. The lines are joined with ` | `. A key, a part of one or
+/// a name never stays.
+fn text_shape(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.split_whitespace()
+                .map(|word| {
+                    let core = word.trim_end_matches(['.', ',', ':', ';']);
+                    if word == "-"
+                        || SHAPE_WORDS
+                            .iter()
+                            .any(|known| core.eq_ignore_ascii_case(known))
+                    {
+                        word.to_owned()
+                    } else {
+                        "<x>".to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// The size and the modification time of the real `~/.claude.json`, from
 /// its metadata only (the file is never opened). `None` when it is not
 /// there.
@@ -2732,24 +2838,59 @@ fn l5_claude_json_stamp() -> Option<(u64, std::time::SystemTime)> {
 }
 
 /// The result text of the guard of `~/.claude.json`, and whether it changed.
+/// `claude_last`: the end of the last l5 step that started a Claude CLI. A
+/// change after it did not come from a Claude CLI of the run (the third run
+/// of 15 December 2026: the file changed about 5 minutes after the last
+/// Claude process of l5 stopped, while only `codex login status` ran).
 fn l5_claude_json_text(
     before: Option<(u64, std::time::SystemTime)>,
     after: Option<(u64, std::time::SystemTime)>,
+    claude_last: Option<std::time::SystemTime>,
 ) -> (bool, String) {
     if before == after {
-        (
+        return (
             false,
             "~/.claude.json has the same size and modification time (the file was not opened)"
                 .to_owned(),
-        )
-    } else {
-        (
-            true,
-            "WARNING: ~/.claude.json CHANGED during the l5 run (size or modification time; the \
-             file was not opened). A CLI wrote to the real HOME. Tell the orchestrator before \
-             any other run"
-                .to_owned(),
-        )
+        );
+    }
+    let late = match (after, claude_last) {
+        (Some((_, modified)), Some(last)) => modified
+            .duration_since(last)
+            .ok()
+            .filter(|late| *late > L5_GUARD_MARGIN),
+        _ => None,
+    };
+    let text = match late {
+        Some(late) => format!(
+            "WARNING: ~/.claude.json changed during the l5 run (size or modification time; the \
+             file was not opened). The change came {} s after the last l5 step that started a \
+             Claude CLI: no Claude CLI of the run ran then. Another program of the same user \
+             (for example a Claude Code session) can write this file. Compare with the child \
+             starts in core-{TEST_DIR}.log, and tell the orchestrator before any other run",
+            late.as_secs()
+        ),
+        None => "WARNING: ~/.claude.json CHANGED during the l5 run (size or modification time; \
+                 the file was not opened). A CLI of the run can have written to the real HOME. \
+                 Tell the orchestrator before any other run"
+            .to_owned(),
+    };
+    (true, text)
+}
+
+/// The margin of [`l5_claude_json_text`]: a change less than this after the
+/// last Claude step can come from that step.
+const L5_GUARD_MARGIN: Duration = Duration::from_secs(5);
+
+/// The end of the last l5 step that started a Claude CLI (a start, a turn
+/// or a credential check), for the guard of `~/.claude.json`.
+static L5_CLAUDE_LAST: std::sync::Mutex<Option<std::time::SystemTime>> =
+    std::sync::Mutex::new(None);
+
+/// Records the end of an l5 step that started a Claude CLI.
+fn l5_mark_claude_step() {
+    if let Ok(mut last) = L5_CLAUDE_LAST.lock() {
+        *last = Some(std::time::SystemTime::now());
     }
 }
 
@@ -2875,8 +3016,31 @@ fn name_value(value: &Value) -> String {
     }
 }
 
+/// The kind of a `codexErrorInfo`: the name of its variant (a string, or the
+/// one key of an object), with its `httpStatusCode` when it has one. Never
+/// a value of the vendor text.
+fn codex_error_kind(info: &Value) -> String {
+    let (name, status) = match info {
+        Value::String(_) => (name_value(info), None),
+        Value::Object(map) if map.len() == 1 => {
+            let (key, inner) = map.iter().next().expect("one key");
+            (
+                name_value(&json!(key)),
+                inner.get("httpStatusCode").and_then(Value::as_u64),
+            )
+        }
+        other => (name_value(other), None),
+    };
+    match status {
+        Some(code) => format!("{name} (HTTP {code})"),
+        None => name,
+    }
+}
+
 /// The facts of signal 1, signal 2, the `rate_limit_event` and the result of
-/// a recorded Claude turn (design-m4 15.3, L5).
+/// a recorded Claude turn (design-m4 15.3, L5). For an API error: the error
+/// kind, the HTTP status, the error type and the shape of the text (each
+/// word that is not plain letters becomes `<x>`), never a key.
 fn l5_claude_facts(lines: &[Value]) -> Vec<String> {
     let mut facts = Vec::new();
     for value in lines {
@@ -2908,6 +3072,27 @@ fn l5_claude_facts(lines: &[Value]) -> Vec<String> {
                 "rate_limit_event: status {}; form {}",
                 name_value(&value["rate_limit_info"]["status"]),
                 shape(value)
+            ));
+        }
+        if value["type"] == "assistant" && value["is_api_error_message"] == json!(true) {
+            facts.push(format!(
+                "API error message: error {}, api_error_status {}, api_error_type {}, text \"{}\"",
+                name_value(&value["error"]),
+                value["api_error_status"],
+                name_value(&value["api_error_type"]),
+                text_shape(
+                    value["message"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                )
+            ));
+        }
+        if value["type"] == "result" && value["is_error"] == json!(true) {
+            facts.push(format!(
+                "result error: api_error_status {}, api_error_type {}, text \"{}\"",
+                value["api_error_status"],
+                name_value(&value["api_error_type"]),
+                text_shape(value["result"].as_str().unwrap_or_default())
             ));
         }
         if value["type"] == "result" {
@@ -2974,14 +3159,19 @@ fn l5_codex_facts(lines: &[Value]) -> Vec<String> {
                 }
             }
             Some("turn/completed") => facts.push(format!(
-                "turn/completed: status {}, error {}",
+                "turn/completed: status {}, error kind {}",
                 name_value(&value["params"]["turn"]["status"]),
-                shape(&value["params"]["turn"]["error"])
+                codex_error_kind(&value["params"]["turn"]["error"]["codexErrorInfo"])
             )),
             Some("error") => facts.push(format!(
-                "error: codexErrorInfo {}, willRetry {}",
-                shape(&value["params"]["error"]["codexErrorInfo"]),
-                name_value(&value["params"]["willRetry"])
+                "error: codexErrorInfo {}, willRetry {}, text \"{}\"",
+                codex_error_kind(&value["params"]["error"]["codexErrorInfo"]),
+                name_value(&value["params"]["willRetry"]),
+                text_shape(
+                    value["params"]["error"]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                )
             )),
             _ => {}
         }
@@ -3708,6 +3898,37 @@ async fn l5_steps(
         "l5",
         "the stored key is a file in the throwaway CODEX_HOME (auth.json)",
     );
+    // The exit code and the shape of `codex login status` (no key, no
+    // masked key): the next run shows what the parser of the app read.
+    match ai_chatrooms::cli_env::service::run_check(
+        l5.manager.as_ref() as &dyn ProcessSpawner,
+        &codex_id,
+        &l5.codex_cli,
+        &["login", "status"],
+        &l5.service.env(),
+        REPLY_LIMIT,
+    )
+    .await
+    {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push('\n');
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            ctx.fact(
+                "l5",
+                &format!(
+                    "codex login status after the key login: exit code {:?}; the shape of its \
+                     output: {}",
+                    output.exit.code,
+                    text_shape(&text)
+                ),
+            );
+        }
+        Err(error) => ctx.fact(
+            "l5",
+            &format!("codex login status after the key login did not run: {error}"),
+        ),
+    }
     l5.service.refresh().await;
     ctx.fact(
         "l5",
@@ -3797,6 +4018,7 @@ async fn l5_steps(
         }
     }
     let live_after = l5.manager.live_children().len();
+    l5_mark_claude_step();
     ctx.answer(
         "L5.3",
         &format!(
@@ -3854,6 +4076,7 @@ async fn l5_steps(
     let methods = raw.methods.clone();
     raw.stop().await;
     l5.service.refresh().await;
+    l5_mark_claude_step();
     let reads_by_itself = before != after;
     ctx.answer(
         "L5.4",
@@ -3862,9 +4085,9 @@ async fn l5_steps(
              login {after}; the running process reads a changed login by itself: {}; \
              `account/updated` came: {}; the notifications of the process: {methods:?}; a new \
              process sees the subscription ({}). The factory starts a new shared process at a \
-             route change in either case (design-m4 6.3). When the running process reads the \
-             change, the open item of design-m4 6.3 applies: the Codex driver must react to \
-             `account/updated`",
+             route change and after a login problem in either case (design-m4 6.3). When the \
+             running process reads the change, the open item of design-m4 6.3 (a key stored \
+             while members run) applies",
             yes_no(reads_by_itself),
             yes_no(methods.contains_key("account/updated")),
             l5.statuses_text()
@@ -3964,20 +4187,75 @@ fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
     );
     assert!(outcome.contains("did not start"), "{outcome}");
 
+    // The shape of a CLI text keeps no key and no masked key.
+    let fake_key = "sk-INVALID-l5-shape-0123456789";
+    let shape = text_shape(&format!(
+        "API key configured - sk-INVAL***789\nAuthentication is checked when you send a request.\n\
+         Account email: someone@example.invalid\nKey: {fake_key}\n"
+    ));
+    assert_eq!(
+        shape,
+        "API key configured - <x> | Authentication is checked when you send a request. | \
+         Account email: <x> | Key: <x>"
+    );
+    assert!(!shape.contains("INVAL") && !shape.contains('@'), "{shape}");
+    // A name in plain letters does not stay.
+    assert_eq!(
+        text_shape("Logged in using ChatGPT as Jane Example of Acme\n"),
+        "Logged in using ChatGPT <x> <x> <x> of <x>"
+    );
+
+    // The error kind of Codex and of Claude: names, statuses and shapes only.
+    assert_eq!(
+        codex_error_kind(&json!("usageLimitExceeded")),
+        "\"usageLimitExceeded\""
+    );
+    assert_eq!(
+        codex_error_kind(&json!({"httpConnectionFailed": {"httpStatusCode": 401}})),
+        "\"httpConnectionFailed\" (HTTP 401)"
+    );
+    let facts = l5_codex_facts(&[json!({"method": "error", "params": {
+        "error": {"message": "Quota exceeded. Check your plan and billing details.",
+                  "codexErrorInfo": "usageLimitExceeded"},
+        "willRetry": false}})]);
+    assert_eq!(
+        facts[0],
+        "error: codexErrorInfo \"usageLimitExceeded\", willRetry false, text \"Quota exceeded. \
+         Check your plan and billing details.\""
+    );
+    let facts = l5_claude_facts(&[json!({"type": "assistant", "is_api_error_message": true,
+        "error": "billing_error", "api_error_status": 400,
+        "api_error_type": "invalid_request_error",
+        "message": {"content": [{"type": "text", "text": "Credit balance is too low"}]}})]);
+    assert_eq!(
+        facts[0],
+        "API error message: error \"billing_error\", api_error_status 400, api_error_type \
+         \"invalid_request_error\", text \"Credit balance is too low\""
+    );
+
     // The guard of ~/.claude.json compares the size and the modification
     // time only.
     let now = std::time::SystemTime::now();
-    let (changed, text) = l5_claude_json_text(Some((10, now)), Some((10, now)));
+    let (changed, text) = l5_claude_json_text(Some((10, now)), Some((10, now)), Some(now));
     assert!(!changed && !text.contains("WARNING"), "{text}");
     for after in [
         Some((11, now)),
         Some((10, now + Duration::from_secs(1))),
         None,
     ] {
-        let (changed, text) = l5_claude_json_text(Some((10, now)), after);
+        let (changed, text) = l5_claude_json_text(Some((10, now)), after, Some(now));
         assert!(changed && text.starts_with("WARNING"), "{text}");
+        assert!(text.contains("A CLI of the run can have written"), "{text}");
     }
-    assert!(!l5_claude_json_text(None, None).0);
+    // A change long after the last Claude step names the time and the other
+    // writers, and is still a warning.
+    let later = now + Duration::from_secs(300);
+    let (changed, text) = l5_claude_json_text(Some((10, now)), Some((11, later)), Some(now));
+    assert!(changed && text.starts_with("WARNING"), "{text}");
+    assert!(text.contains("300 s after the last l5 step"), "{text}");
+    let (_, text) = l5_claude_json_text(Some((10, now)), Some((11, later)), None);
+    assert!(text.contains("A CLI of the run can have written"), "{text}");
+    assert!(!l5_claude_json_text(None, None, None).0);
 }
 
 /// The helpers with no process and no CLI (CI runs this test). The trace
@@ -4561,7 +4839,8 @@ async fn m4_checks_l1_l2() {
         },
     );
     if let Some(before) = L5_CLAUDE_JSON.get() {
-        let (changed, text) = l5_claude_json_text(*before, l5_claude_json_stamp());
+        let claude_last = L5_CLAUDE_LAST.lock().ok().and_then(|last| *last);
+        let (changed, text) = l5_claude_json_text(*before, l5_claude_json_stamp(), claude_last);
         if changed {
             println!("\n!!!!!!!!!! LIVE {TEST}: {text} !!!!!!!!!!\n");
         }

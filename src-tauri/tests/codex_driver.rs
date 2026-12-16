@@ -406,8 +406,8 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
                     "required": true,
                     "default_tools_approval_mode": "approve",
                 },
-                "mail": { "enabled": false },
-                "github": { "enabled": false },
+                "mail": { "command": "/dev/null", "enabled": false },
+                "github": { "command": "/dev/null", "enabled": false },
             })
         );
         assert_eq!(params["developerInstructions"], cfg.instructions);
@@ -525,6 +525,53 @@ async fn start_fails_closed_for_each_failed_check() {
         (
             vec![("FAKE_CODEX_SERVERS", "mail room")],
             |error| matches!(error, DriverError::InvalidConfig(text) if text.contains("room")),
+        ),
+        // The same in `.codex/config.toml` of the working directory, which
+        // the read shows as off (#368).
+        (
+            vec![("FAKE_CODEX_PROJECT_SERVER", "room")],
+            |error| matches!(error, DriverError::InvalidConfig(text) if text.contains("room")),
+        ),
+        // A server that a project layer got after `config/read` starts: the
+        // check after the start is the second barrier (#368).
+        (
+            vec![("FAKE_CODEX_LATE_SERVER", "late_tool")],
+            |error| matches!(error, DriverError::StartCheck { check: StartCheck::McpIsolation, message } if message.contains("late_tool")),
+        ),
+        // A `config/read` result with no layers: the driver cannot see the
+        // project layers that are off, so no thread starts (#368).
+        (
+            vec![("FAKE_CODEX_MCP", "nolayers")],
+            |error| matches!(error, DriverError::Protocol(text) if text.contains("layers")),
+        ),
+        // The list of all servers fails, as in the live run of 15 December
+        // 2026 (#368): the check after the start fails closed.
+        (vec![("FAKE_CODEX_MCP", "reloadfails")], |error| {
+            matches!(error, DriverError::Protocol(text)
+                if text.contains("mcpServerStatus/list failed") && text.contains("failed to reload config"))
+        }),
+        // A project server that the thread turned off has the status `null`
+        // in the list, and also alone: the check fails closed (#368).
+        (
+            vec![
+                ("FAKE_CODEX_PROJECT_SERVER", "repo_tool"),
+                ("FAKE_CODEX_MCP", "alonenull"),
+            ],
+            |error| matches!(error, DriverError::StartCheck { check: StartCheck::McpIsolation, message } if message.contains("repo_tool")),
+        ),
+        // The request for that server alone fails: an error (#368).
+        (
+            vec![
+                ("FAKE_CODEX_PROJECT_SERVER", "repo_tool"),
+                ("FAKE_CODEX_MCP", "aloneerror"),
+            ],
+            |error| matches!(error, DriverError::Protocol(text) if text.contains("of one server failed")),
+        ),
+        // The thread does not send its approval requests to the app (#368
+        // review): no thread starts.
+        (
+            vec![("FAKE_CODEX_REVIEWER", "auto_review")],
+            |error| matches!(error, DriverError::InvalidConfig(text) if text.contains("approval requests")),
         ),
     ];
     for (vars, expected) in cases {
@@ -1115,12 +1162,98 @@ async fn resume_of_an_unknown_thread_returns_unknown_session() {
     harness.assert_clean().await;
 }
 
+/// #368: `.codex/config.toml` of the working directory has a server. The read
+/// shows its layer as off (Codex 0.177.4 does not trust the folder of the
+/// user), and it loads in the thread, because the thread `config` trusts the
+/// working directory. The driver turns it off with a complete entry before the
+/// thread starts, on `thread/start` and on `thread/resume`. A layer of a
+/// parent folder that is off at the read gets the same entry: the entry is
+/// valid also when no loaded layer defines the name. The thread `config`
+/// trusts only the working directory. The list of all servers loads the
+/// configuration again with no trust of the thread: the project server has
+/// the status `null` there, and the driver asks for it alone. The user
+/// servers stay off as before.
 #[tokio::test]
-async fn a_server_removed_before_the_start_makes_the_driver_read_the_names_again() {
+async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
+    let harness = Harness::new(&[
+        ("FAKE_CODEX_PROJECT_SERVER", "repo_tool"),
+        ("FAKE_CODEX_PARENT_SERVER", "parent_tool"),
+    ])
+    .await;
+    let cfg = harness.config();
+    let (mut driver, _events, session) = started(&harness).await;
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+    // A new process: resume the thread.
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&cfg, &session).await.unwrap();
+
+    let cwd = cfg.cwd.to_str().unwrap();
+    for read in harness.requests("config/read") {
+        assert_eq!(read["params"], json!({ "cwd": cwd, "includeLayers": true }));
+    }
+    let opens = [
+        &harness.requests("thread/start")[0]["params"],
+        &harness.requests("thread/resume")[0]["params"],
+    ];
+    for params in opens {
+        let config = &params["config"];
+        assert_eq!(
+            config["mcp_servers"],
+            json!({
+                "room": {
+                    "url": bus_url(),
+                    "required": true,
+                    "default_tools_approval_mode": "approve",
+                },
+                "github": { "command": "/dev/null", "enabled": false },
+                "mail": { "command": "/dev/null", "enabled": false },
+                "parent_tool": { "command": "/dev/null", "enabled": false },
+                "repo_tool": { "command": "/dev/null", "enabled": false },
+            }),
+            "{params}"
+        );
+        let mut trust = serde_json::Map::new();
+        trust.insert(cwd.to_owned(), json!({ "trust_level": "trusted" }));
+        assert_eq!(config["projects"], Value::Object(trust), "{params}");
+    }
+    // Only the bus started: the check passed on each open. Each open asked
+    // for `repo_tool` alone, because its status in the list is `null`.
+    let lists = harness.requests("mcpServerStatus/list");
+    let alone: Vec<&Value> = lists
+        .iter()
+        .filter_map(|list| list["params"].get("serverName"))
+        .collect();
+    assert_eq!(lists.len(), 4, "{lists:?}");
+    assert_eq!(alone, [&json!("repo_tool"), &json!("repo_tool")]);
+    // Each open and each turn asks for the user as the approvals reviewer
+    // (#368 review). The fake gives `auto_review` to a request with none.
+    let (_, _, got) = turn(&mut driver, &mut events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    for params in opens {
+        assert_eq!(params["approvalsReviewer"], "user", "{params}");
+    }
+    assert_eq!(
+        harness.requests("turn/start")[0]["params"]["approvalsReviewer"],
+        "user"
+    );
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// #9, #368: a server of `config/read` is gone at the start. Its complete
+/// entry is still valid, so the start works with one read.
+#[tokio::test]
+async fn a_server_removed_before_the_start_does_not_stop_the_start() {
     let harness = Harness::new(&[("FAKE_CODEX_MCP", "ghost")]).await;
     let (mut driver, _events, _) = started(&harness).await;
-    assert_eq!(harness.requests("config/read").len(), 2);
-    assert_eq!(harness.requests("thread/start").len(), 2);
+    assert_eq!(harness.requests("config/read").len(), 1);
+    let start = harness.requests("thread/start");
+    assert_eq!(start.len(), 1);
+    assert_eq!(
+        start[0]["params"]["config"]["mcp_servers"]["ghost"],
+        json!({ "command": "/dev/null", "enabled": false })
+    );
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
 }
@@ -1172,6 +1305,77 @@ async fn a_turn_with_a_bus_tool_call_a_failed_turn_and_a_login_error() {
     assert_eq!(completed_of(&got).1, StopReason::Failed);
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
+}
+
+/// `docs/design-m4.md`, section 6.3, "The login comes back": whether a
+/// running `codex app-server` reads a new login by itself is not tested
+/// (L5.4), so the app does not depend on it. After a login error in a turn
+/// (on the subscription), or a refused API key (on the key route, #371), the
+/// factory gives the process to no new driver: the next start (a Retry) gets
+/// a new process, which reads the current login. The old process still
+/// serves the driver that holds it.
+#[tokio::test]
+async fn after_a_login_error_the_next_start_gets_a_new_process() {
+    for (account, route, word, kind) in [
+        (
+            "chatgpt",
+            Route::Subscription,
+            "login",
+            ErrorKind::LoginNeeded,
+        ),
+        (
+            "apikey",
+            Route::ApiKey,
+            "usagelimit",
+            ErrorKind::ApiKeyRefused,
+        ),
+    ] {
+        let harness = Harness::new(&[("FAKE_CODEX_ACCOUNT", account)]).await;
+        let start = || async {
+            let (mut ctx, mut events) = harness.context();
+            ctx.route = route;
+            let mut driver = harness.factory.create(ctx).await.unwrap();
+            let session = driver.start(&harness.config()).await.unwrap();
+            assert_eq!(
+                next(&mut events).await,
+                DriverEvent::SessionReady {
+                    session_id: session,
+                    route,
+                }
+            );
+            (driver, events)
+        };
+        let (mut failed, mut failed_events) = start().await;
+        let (mut other, mut other_events) = start().await;
+        let first = harness.factory.server_pid().await.unwrap();
+        assert_eq!(harness.pids(), [first]);
+
+        let (_, _, got) = turn(&mut failed, &mut failed_events, word).await;
+        assert!(
+            got.iter().any(|event| matches!(
+                event,
+                DriverEvent::Error { kind: got, .. } if *got == kind
+            )),
+            "{kind:?}: {got:?}"
+        );
+        assert_eq!(harness.factory.server_pid().await, None, "{kind:?}");
+        failed.shutdown().await.unwrap();
+
+        // The Retry: a new driver on the same route starts a new process.
+        let (mut retried, mut retried_events) = start().await;
+        let second = harness.factory.server_pid().await.unwrap();
+        assert_ne!(second, first);
+        assert_eq!(harness.pids(), [first, second]);
+        let (_, _, got) = turn(&mut retried, &mut retried_events, "hello").await;
+        assert_eq!(completed_of(&got).1, StopReason::Completed);
+
+        // The other member keeps its process until it stops.
+        let (_, _, got) = turn(&mut other, &mut other_events, "hello").await;
+        assert_eq!(completed_of(&got).1, StopReason::Completed);
+        other.shutdown().await.unwrap();
+        retried.shutdown().await.unwrap();
+        harness.assert_clean().await;
+    }
 }
 
 /// #217: a usage limit with no rate-limit notification gives `RateLimited`

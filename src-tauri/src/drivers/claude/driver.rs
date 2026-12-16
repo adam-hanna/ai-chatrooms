@@ -689,6 +689,8 @@ impl Session {
                 writer: Some(write_tx.clone()),
                 window_due: true,
                 route: Some(driver.route),
+                // M4: a refusal of the API key is not a plain failed turn.
+                parser: StreamParser::for_route(driver.route),
                 ..State::default()
             },
         ));

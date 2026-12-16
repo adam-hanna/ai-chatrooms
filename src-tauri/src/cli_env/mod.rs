@@ -349,9 +349,16 @@ impl ProviderError {
             | Self::NotFound { .. }
             | Self::ConfiguredPathMissing { .. } => MemberErrorKind::ProviderNotFound,
             Self::MissingFlags { .. } => MemberErrorKind::StartCheckFailed,
+            // A stored key with the opt-in off (step 3, Codex) has the text
+            // of step 4 and the same remedy: a login, or the opt-in. The L5
+            // run of 15 December 2026 showed it as `Other`, whose hint
+            // ("Click Retry") does not help.
             Self::LoginNeeded { .. }
             | Self::NoSubscription {
-                credential: CredentialState::LoginNeeded | CredentialState::NoCredential,
+                credential:
+                    CredentialState::LoginNeeded
+                    | CredentialState::NoCredential
+                    | CredentialState::ApiKey,
                 ..
             } => MemberErrorKind::LoginNeeded,
             Self::NoSubscription { .. } => MemberErrorKind::Other,
@@ -501,12 +508,34 @@ mod tests {
                 },
                 MemberErrorKind::LoginNeeded,
             ),
+            // A stored key with the opt-in off: the remedy of a login (the
+            // L5 run of 15 December 2026).
+            (
+                ProviderError::NoSubscription {
+                    provider: p.clone(),
+                    name: "P CLI".into(),
+                    login_command: "x login".into(),
+                    credential: CredentialState::ApiKey,
+                },
+                MemberErrorKind::LoginNeeded,
+            ),
+            // Another credential, or a state that the app cannot read: a
+            // login does not help by itself.
+            (
+                ProviderError::NoSubscription {
+                    provider: p.clone(),
+                    name: "P CLI".into(),
+                    login_command: "x login".into(),
+                    credential: CredentialState::OtherCredential,
+                },
+                MemberErrorKind::Other,
+            ),
             (
                 ProviderError::NoSubscription {
                     provider: p,
                     name: "P CLI".into(),
                     login_command: "x login".into(),
-                    credential: CredentialState::ApiKey,
+                    credential: CredentialState::Unknown,
                 },
                 MemberErrorKind::Other,
             ),
