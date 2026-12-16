@@ -22,6 +22,7 @@ import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
 import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
+import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { NotificationSettings } from "../bindings/NotificationSettings";
 import type { PostReceipt } from "../bindings/PostReceipt";
@@ -100,6 +101,7 @@ export const COMMANDS = {
   sendTestNotification: "send_test_notification",
   setAgentDefaults: "set_agent_defaults",
   setApiKeyFallback: "set_api_key_fallback",
+  setModerator: "set_moderator",
   setNotificationSettings: "set_notification_settings",
   setProviderSettings: "set_provider_settings",
   setRepoTrust: "set_repo_trust",
@@ -436,6 +438,15 @@ export function setProviderSettings(settings: ProviderSettings): Promise<Provide
  */
 export function setApiKeyFallback(provider: ProviderId, on: boolean): Promise<ProviderStatus[]> {
   return call<ProviderStatus[]>(COMMANDS.setApiKeyFallback, { provider, on });
+}
+
+/**
+ * M5 (docs/design-m5.md, sections 9.1 and 13.4): adds the moderator of a room
+ * that has none, or replaces the settings of the moderator. The core sends
+ * `room://member_added` or `room://member_changed`.
+ */
+export function setModerator(roomId: RoomId, moderator: NewModerator): Promise<MemberView> {
+  return call<MemberView>(COMMANDS.setModerator, { roomId, moderator });
 }
 
 /** Returns the guardrail defaults for new rooms. */

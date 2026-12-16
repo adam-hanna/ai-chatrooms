@@ -478,15 +478,21 @@ impl Store {
     /// The catch-up: the last `count` messages of the room with
     /// `seq < before`, in `seq` order.
     ///
+    /// M5 (`docs/design-m5.md`, section 8.2): `reader` is the member that
+    /// gets the catch-up. Issue 3.2 leaves out the messages of section 7.4
+    /// for it. Until then the read is the M4 read and does not use `reader`.
+    ///
     /// # Errors
     ///
     /// Returns a [`super::StoreError`].
     pub async fn messages_before(
         &self,
         room: &RoomId,
+        reader: &MemberId,
         before: Seq,
         count: u32,
     ) -> StoreResult<Vec<Message>> {
+        let _ = reader;
         let rows = sqlx::query(concat!(
             "SELECT * FROM (SELECT ",
             message_columns!(),
@@ -508,6 +514,11 @@ impl Store {
 /// `=`). A test checks the text and the plan.
 const NEEDS_HUMAN_COUNT: &str = "SELECT COUNT(*) FROM messages WHERE room_id = ? \
      AND routing_state IN ('needs_routing', 'needs_human') AND routing_state = 'needs_human'";
+
+/// The query of [`Store::waiting_count`], on the index `messages_undecided`
+/// as [`NEEDS_HUMAN_COUNT`].
+const WAITING_COUNT: &str = "SELECT COUNT(*) FROM messages WHERE room_id = ? \
+     AND routing_state IN ('needs_routing', 'needs_human') AND routing_state = 'needs_routing'";
 
 /// The query of [`Store::undecided`]. It repeats the condition of the partial
 /// index `messages_undecided`, as [`NEEDS_HUMAN_COUNT`] does, so SQLite reads
@@ -905,10 +916,9 @@ impl Store {
     }
 }
 
-/// The M5 reads (`docs/design-m5.md`, section 8.2). Each one is a stub of
-/// issue 0.1a: issue 1.1 writes `waiting_of`, `undecided_of` and
-/// `refused_of`, and issue 0.1b writes `waiting_count` and
-/// `open_session_replace_count`.
+/// The M5 reads (`docs/design-m5.md`, section 8.2). `waiting_of`,
+/// `undecided_of` and `refused_of` are stubs of issue 0.1a until issue 1.1.
+/// Issue 0.1b wrote `waiting_count` and `open_session_replace_count`.
 impl Store {
     /// The undecided messages of one sender, in seq order (the order rule
     /// and the waiting limit).
@@ -932,14 +942,19 @@ impl Store {
         Err(StoreError::NotImplemented)
     }
 
-    /// The count of messages in `needs_routing` (`RoomSummary.waiting`).
+    /// The count of messages in `needs_routing` (`RoomSummary.waiting`). It
+    /// reads the index `messages_undecided`, as [`Self::needs_human_count`]
+    /// does.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotImplemented`] until issue 0.1b.
+    /// Returns a [`super::StoreError`].
     pub async fn waiting_count(&self, room: &RoomId) -> StoreResult<u32> {
-        let _ = room;
-        Err(StoreError::NotImplemented)
+        let count: i64 = sqlx::query_scalar(WAITING_COUNT)
+            .bind(room.as_str())
+            .fetch_one(&self.reader)
+            .await?;
+        Ok(rows::count(u64::try_from(count).unwrap_or(0)))
     }
 
     /// The refused messages of a sender since a time, with their decisions
@@ -964,10 +979,15 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotImplemented`] until issue 0.1b.
+    /// Returns a [`super::StoreError`].
     pub async fn open_session_replace_count(&self, member: &MemberId) -> StoreResult<Option<u32>> {
-        let _ = member;
-        Err(StoreError::NotImplemented)
+        let count: Option<i64> = sqlx::query_scalar(
+            "SELECT replace_count FROM sessions WHERE member_id = ? AND ended_at IS NULL",
+        )
+        .bind(member.as_str())
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(count.map(|count| rows::count(u64::try_from(count).unwrap_or(0))))
     }
 }
 
@@ -1621,6 +1641,7 @@ mod tests {
         let (_dir, store, _writer) = open().await;
         for (query, index) in [
             (NEEDS_HUMAN_COUNT, "messages_undecided"),
+            (WAITING_COUNT, "messages_undecided"),
             (TURN_SLOTS, "deliveries_in_turn"),
             (TURN_STARTS, "turns_by_member"),
             (RECENT_MESSAGES_OF, "messages_by_sender"),
@@ -2089,7 +2110,15 @@ mod tests {
         let before = |seq, count| {
             let store = store.clone();
             let id = alpha.id.clone();
-            async move { seqs(&store.messages_before(&id, seq, count).await.unwrap()) }
+            let reader = a.id.clone();
+            async move {
+                seqs(
+                    &store
+                        .messages_before(&id, &reader, seq, count)
+                        .await
+                        .unwrap(),
+                )
+            }
         };
         assert_eq!(before(6, 3).await, vec![3, 4, 5]);
         assert_eq!(before(3, 5).await, vec![1, 2]);
@@ -2197,7 +2226,7 @@ mod tests {
             not_implemented(&store.recent_messages_of(&id, &h.id, 0).await),
             not_implemented(&store.turn_slots(&id).await),
             not_implemented(&store.turn_starts(&h.id, 0).await),
-            not_implemented(&store.messages_before(&id, 1, 1).await),
+            not_implemented(&store.messages_before(&id, &h.id, 1, 1).await),
             not_implemented(&store.templates().await),
             not_implemented(&store.template(&template).await),
             not_implemented(&store.save_template("t", &spec, false).await),
@@ -2758,5 +2787,96 @@ mod m4_tests {
                 Err(StoreError::NotFound(_))
             ));
         }
+    }
+}
+
+/// The tests of the M5 reads of issue 0.1b (`docs/design-m5.md`, sections
+/// 8.2 and 10.2).
+#[cfg(test)]
+mod m5_tests {
+    use super::super::hub::testing::{agent, draft, human, open, room};
+    use super::*;
+    use crate::model::{Route, RoutingState, SessionOrigin};
+
+    /// `waiting_count` counts the messages of the room in `needs_routing`,
+    /// not the ones in `needs_human` and not the ones of another room.
+    #[tokio::test]
+    async fn waiting_count_counts_the_messages_in_needs_routing() {
+        let (_dir, store, mut writer) = open().await;
+        let (alpha, beta) = (room("alpha"), room("beta"));
+        let (h, a) = (human(&alpha), agent(&alpha, "a"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone()])
+            .await
+            .unwrap();
+        let hb = human(&beta);
+        writer
+            .create_room(&beta, std::slice::from_ref(&hb))
+            .await
+            .unwrap();
+        assert_eq!(store.waiting_count(&alpha.id).await.unwrap(), 0);
+        for state in [
+            RoutingState::NeedsRouting,
+            RoutingState::NeedsRouting,
+            RoutingState::NeedsHuman,
+        ] {
+            let mut message = draft(&alpha, &a, &[]);
+            message.routing_state = state;
+            writer.append_message(&message, &[]).await.unwrap();
+        }
+        let mut other = draft(&beta, &hb, &[]);
+        other.routing_state = RoutingState::NeedsRouting;
+        writer.append_message(&other, &[]).await.unwrap();
+        let plain = draft(&alpha, &h, &[&a]);
+        writer
+            .append_message(&plain, std::slice::from_ref(&a.id))
+            .await
+            .unwrap();
+        assert_eq!(store.waiting_count(&alpha.id).await.unwrap(), 2);
+        assert_eq!(store.waiting_count(&beta.id).await.unwrap(), 1);
+    }
+
+    /// `open_session_replace_count` reads the count of the open row only.
+    #[tokio::test]
+    async fn open_session_replace_count_reads_the_open_row() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let a = agent(&alpha, "a");
+        writer
+            .create_room(&alpha, &[human(&alpha), a.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.open_session_replace_count(&a.id).await.unwrap(), None);
+        let supervisor = store.supervisor();
+        let first = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::new_v7(),
+                SessionOrigin::Started,
+                Route::Subscription,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.open_session_replace_count(&a.id).await.unwrap(),
+            Some(0)
+        );
+        supervisor.end_session(&first).await.unwrap();
+        assert_eq!(store.open_session_replace_count(&a.id).await.unwrap(), None);
+        supervisor
+            .open_session(
+                &a.id,
+                &SessionId::new_v7(),
+                SessionOrigin::Started,
+                Route::Subscription,
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.open_session_replace_count(&a.id).await.unwrap(),
+            Some(3)
+        );
     }
 }

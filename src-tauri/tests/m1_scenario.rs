@@ -1230,20 +1230,37 @@ const STUBS_M4_328: &[&str] = &[];
 /// issue makes only its own list empty (`&[]`). It does not delete its
 /// `const` or edit [`M5_STUB_FILES`]. Issue 0.1b adds the lists of its own
 /// stubs. A file can be in two lists: it keeps a stub until both are empty.
-const M5_STUB_FILES: &[&[&str]] = &[STUBS_M5_0_1B, STUBS_M5_1_1, STUBS_M5_2_1, STUBS_M5_3_1];
+const M5_STUB_FILES: &[&[&str]] = &[
+    STUBS_M5_0_1B,
+    STUBS_M5_1_1,
+    STUBS_M5_1_3,
+    STUBS_M5_2_1,
+    STUBS_M5_2_2,
+    STUBS_M5_3_1,
+];
 
-/// Issue 0.1b: `waiting_count` and `open_session_replace_count`.
-const STUBS_M5_0_1B: &[&str] = &["store/read.rs"];
+/// Issue 0.1b: `waiting_count` and `open_session_replace_count` (built).
+const STUBS_M5_0_1B: &[&str] = &[];
 
 /// Issue 1.1: `waiting_of`, `undecided_of` and `refused_of`.
 const STUBS_M5_1_1: &[&str] = &["store/read.rs"];
+
+/// Issue 1.3: the gate forms of `hub/batch.rs` (`ItemRouting::Waits` with
+/// `to` and `cut`, `RosterEntry.prompt`). Its hooks keep the M4 text and
+/// return no `NotImplemented`.
+const STUBS_M5_1_3: &[&str] = &[];
 
 /// Issue 2.1: `decide_gate` and `escalate`, and the decision `allow` of the
 /// hub.
 const STUBS_M5_2_1: &[&str] = &["store/hub.rs", "hub/moderation.rs"];
 
-/// Issue 3.1: `set_moderator`.
-const STUBS_M5_3_1: &[&str] = &["store/hub.rs"];
+/// Issue 2.2: `approval::on_request_denied` and the launch rule of the
+/// moderator. The hook answers nothing and returns no `NotImplemented`.
+const STUBS_M5_2_2: &[&str] = &[];
+
+/// Issue 3.1: `set_moderator` of the store, and `members::set_moderator` of
+/// the hub (issue 0.1b).
+const STUBS_M5_3_1: &[&str] = &["store/hub.rs", "hub/members.rs"];
 
 /// Each file of a non-empty M4 or M5 stub list exists and still has a stub,
 /// so that the issue that builds it also empties its list.

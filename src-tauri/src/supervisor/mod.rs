@@ -17,6 +17,12 @@
 //! the manager answers both from a waiter, never from a wait in its loop.
 //! Provider names stay out of this module: a `ProviderId` is data, and
 //! `release_key_route` only compares IDs.
+//!
+//! M5 (`docs/design-m5.md`, section 10.2): `member_replaced` of
+//! [`SupervisorLink`]. The manager revokes the bus token of the member, stops
+//! its actor with `end_session: false` and starts a new actor when the old
+//! one ended. The new actor ends the old session row (the start fact of
+//! `actor/`).
 
 use std::fmt;
 use std::path::PathBuf;
@@ -135,6 +141,9 @@ pub enum SupervisorCommand {
         provider: ProviderId,
         reply: Reply<()>,
     },
+    // M5 (`docs/design-m5.md`, section 10.2).
+    /// `SupervisorLink::member_replaced`: the four steps of the manager.
+    MemberReplaced(MemberId),
 }
 
 /// The inbox of one member actor.
@@ -285,6 +294,18 @@ impl SupervisorLink for SupervisorHandle {
     fn urgent(&self, member: MemberId) {
         if self.tx.send(SupervisorCommand::Urgent(member)).is_err() {
             tracing::debug!("the supervisor stopped; urgent is dropped");
+        }
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.2). Never waits: the manager does
+    /// the steps of a replace in its loop.
+    fn member_replaced(&self, member: MemberId) {
+        if self
+            .tx
+            .send(SupervisorCommand::MemberReplaced(member))
+            .is_err()
+        {
+            tracing::debug!("the supervisor stopped; member_replaced is dropped");
         }
     }
 }

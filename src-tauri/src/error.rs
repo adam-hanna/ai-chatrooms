@@ -174,7 +174,16 @@ impl From<HubError> for CommandError {
             | HubError::TurnBudgetReached { .. }
             | HubError::InvalidSettings(_)
             | HubError::ContextManual(_)
-            | HubError::SessionInUse => Self::new(ErrorKind::Invalid, message),
+            | HubError::SessionInUse
+            // M5 (`docs/design-m5.md`, section 9.4).
+            | HubError::ModeratorRequired
+            | HubError::NothingToAllow { .. }
+            | HubError::DecideEarlierFirst { .. }
+            | HubError::ReasonRequired
+            | HubError::WaitingLimit { .. }
+            | HubError::RefusedBefore { .. }
+            | HubError::RosterTooLarge { .. }
+            | HubError::SessionReplaced => Self::new(ErrorKind::Invalid, message),
             HubError::NotImplemented(_) => Self::new(ErrorKind::Internal, message),
         }
     }

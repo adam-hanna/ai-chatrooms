@@ -48,6 +48,7 @@ import {
   sendTestNotification,
   setAgentDefaults,
   setApiKeyFallback,
+  setModerator,
   setNotificationSettings,
   setRepoTrust,
   setRoomDefaults,
@@ -78,6 +79,8 @@ export const coreApi: CoreApi = {
   updateRoom,
   addMember,
   removeMember,
+  // M5 (docs/design-m5.md, section 15.7).
+  setModerator,
   decideMessage,
   continueMessage,
   answerClose,

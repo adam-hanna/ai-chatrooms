@@ -14,7 +14,6 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { AgentForm } from "../agentForm/AgentForm";
-import { withModerator } from "../agentForm/context";
 import { BUILT_IN_DEFAULTS, withPolicy } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import { SETTINGS_LIMITS } from "../roomSettings/limits";
@@ -311,10 +310,6 @@ export function Wizard(props: WizardProps): JSX.Element {
           const chosen = chosenAfter(item.chosen, item.agent, next, defaults);
           return { ...item, agent: next, chosen };
         }
-        // At most one moderator: the role moves to the agent that takes it.
-        if (next.isModerator && item.agent.isModerator) {
-          return { ...item, agent: withModerator(item.agent, false, defaults) };
-        }
         return item;
       }),
     }));
@@ -383,6 +378,9 @@ export function Wizard(props: WizardProps): JSX.Element {
         open: false,
         chosen: ALL_CHOSEN,
       })),
+      // M5: the moderator of the template (`get_template` upgrades a
+      // template of an earlier version).
+      moderator: spec.moderator,
     });
     setChecked(false);
     setSubmitError(null);
@@ -477,7 +475,6 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   const list = checked !== false ? errorList(draft, errors) : [];
-  const moderatorCount = draft.agents.filter((item) => item.agent.isModerator).length;
   const fullAuto = draft.agents.filter((item) => item.agent.permissionPreset === "full_auto");
 
   return (
@@ -649,11 +646,6 @@ export function Wizard(props: WizardProps): JSX.Element {
                 in worktree. They take the saved defaults when the app reads them.
               </p>
             )}
-            <p className="hint">
-              {moderatorCount === 0
-                ? "No agent is the moderator. Each message goes to the agents that it names."
-                : "One agent is the moderator."}
-            </p>
             <ol className="wizard-agents">
               {draft.agents.map((item, index) => (
                 <AgentRow
@@ -689,6 +681,10 @@ export function Wizard(props: WizardProps): JSX.Element {
                 {errors.agents}
               </p>
             )}
+            {draft.moderator !== undefined && draft.moderator !== null && (
+              <p className="hint">This room gets the moderator "{draft.moderator.name}".</p>
+            )}
+            {errors.moderator !== undefined && <p className="field-error">{errors.moderator}</p>}
           </section>
 
           <section className="wizard-card" aria-labelledby={`${id}-guardrails-title`}>

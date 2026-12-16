@@ -1021,6 +1021,11 @@ fn valid_args(command: &str) -> Value {
         // Issue #370.
         "get_repo_trust" => json!({ "path": "/repo" }),
         "set_repo_trust" => json!({ "path": "/repo", "trusted": false }),
+        // M5 (`docs/design-m5.md`, section 9.1).
+        "set_moderator" => json!({ "roomId": ROOM, "moderator": {
+            "name": "moderator",
+            "settings": { "provider": FAKE, "model": null, "effort": null,
+                "prompt": "Route the work.", "contextPolicy": null, "compactThreshold": null } } }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }
@@ -1360,7 +1365,9 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
                 commands::decide_message_with(core, room(), 1, decision)
                     .await
                     .map(drop),
-                "needs no routing now",
+                // M5 (`docs/design-m5.md`, section 9.4): the new text of
+                // `NotUndecided`.
+                "does not wait for a decision",
             ),
             (
                 "continue_message",

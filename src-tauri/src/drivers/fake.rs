@@ -390,6 +390,10 @@ pub enum FakeStep {
     },
     /// The process exits in the turn: `Exited` and no `TurnCompleted`.
     Exit(Option<i32>),
+    /// M5 (`docs/design-m5.md`, section 18): the app stops the process in
+    /// the turn for a cause in another member. As [`FakeStep::Exit`], but
+    /// the last event is `StoppedByApp` and not `Exited`.
+    StoppedByApp,
     /// Ends the turn with this stop reason. A turn with no `End` step ends
     /// with `Completed`. Each `Event` step after `End` sends its event after
     /// `TurnCompleted`, for example a late `ToolResult` (PRD 6.1). Another
@@ -790,6 +794,12 @@ impl FakeControl {
     /// the gate of the hub on turns this on as well.
     pub fn set_gate(&self, on: bool) {
         self.shared.lock().gate = on;
+    }
+
+    /// M5, temporary: the switch of [`Self::set_gate`], for the test of the
+    /// switch of `CoreConfig` (issue 0.1b). Issue 4.1 removes it.
+    pub fn gate(&self) -> bool {
+        self.shared.lock().gate
     }
 
     /// The result of `credential_state` from now on. The default is
@@ -1784,6 +1794,12 @@ impl Live {
     /// Only a close of the driver stops it. The driver is not alive, so no
     /// other event comes between them.
     async fn send_exit(&self, open: Vec<PermissionId>, code: Option<i32>) {
+        self.send_end(open, DriverEvent::Exited { code }).await;
+    }
+
+    /// The end of an exit with `last` as its last event: `Exited`, or M5
+    /// `StoppedByApp` (`docs/design-m5.md`, section 18).
+    async fn send_end(&self, open: Vec<PermissionId>, last: DriverEvent) {
         for id in open {
             let sent = self
                 .send_with(|state| (!state.closed).then_some(DriverEvent::PermissionClosed { id }))
@@ -1797,7 +1813,7 @@ impl Live {
                 return None;
             }
             state.exited_sent = true;
-            Some(DriverEvent::Exited { code })
+            Some(last)
         })
         .await;
     }
@@ -2744,6 +2760,13 @@ async fn run_turn_steps(
             }
             FakeStep::Exit(code) => {
                 live.exit_now(code, Some(&turn_id)).await;
+                return None;
+            }
+            FakeStep::StoppedByApp => {
+                // A later call gets `DriverError::Exited`, as after an exit.
+                if let Some(open) = live.begin_exit(None, Some(&turn_id)) {
+                    live.send_end(open, DriverEvent::StoppedByApp).await;
+                }
                 return None;
             }
             FakeStep::End(reason) => {

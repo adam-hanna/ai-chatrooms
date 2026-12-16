@@ -204,13 +204,10 @@ impl Hub {
             after.wakes.push(recipient.id.clone());
         }
         if message.routing_state == RoutingState::NeedsHuman {
-            after
-                .events
-                .push(UiEvent::RoomChanged(RoomSummary::from_room(
-                    &room,
-                    &roster,
-                    needs_human.saturating_sub(1),
-                )));
+            after.events.push(UiEvent::RoomChanged(
+                self.summary(&room, &roster, needs_human.saturating_sub(1))
+                    .await,
+            ));
         }
         // A decided message needs no `needs_routing` row of the moderator.
         self.close_decided_rows(&roster, &mut after).await;
@@ -345,13 +342,10 @@ impl Hub {
                 self.deadlines.insert((at, room.id.clone(), seq));
             }
             RoutingState::NeedsHuman => {
-                after
-                    .events
-                    .push(UiEvent::RoomChanged(RoomSummary::from_room(
-                        &room,
-                        &roster,
-                        needs_human.saturating_add(1),
-                    )));
+                after.events.push(UiEvent::RoomChanged(
+                    self.summary(&room, &roster, needs_human.saturating_add(1))
+                        .await,
+                ));
             }
             _ => {}
         }
@@ -434,7 +428,7 @@ impl Hub {
         };
         let checked = validate_draft(&draft, &room, &sender, &roster)?;
         // Rule 3 to the human only: no delivery, and so no depth cap.
-        let routing = route(&checked, moderator.as_ref())?;
+        let routing = route(&checked, moderator.as_ref(), self.gate)?;
         let depth = self.sender_depth(&sender).await?;
         let needs_human = self.store.needs_human_count(&room.id).await?;
 
@@ -466,13 +460,9 @@ impl Hub {
         self.moderation_event(&room.id, kind, &mut after).await;
         room.next_seq = message.seq.saturating_add(1);
         room.close_proposal = Some(message.seq);
-        after
-            .events
-            .push(UiEvent::RoomChanged(RoomSummary::from_room(
-                &room,
-                &roster,
-                needs_human,
-            )));
+        after.events.push(UiEvent::RoomChanged(
+            self.summary(&room, &roster, needs_human).await,
+        ));
         let receipt = PostReceipt {
             seq: message.seq,
             delivered_to: Vec::new(),
@@ -510,7 +500,7 @@ impl Hub {
         self.moderation_event(room, RoomEventKind::CloseDeclined { seq }, &mut after)
             .await;
         row.close_proposal = None;
-        let summary = RoomSummary::from_room(&row, &roster, needs_human);
+        let summary = self.summary(&row, &roster, needs_human).await;
         after.events.push(UiEvent::RoomChanged(summary.clone()));
         Ok((summary, after))
     }
@@ -539,13 +529,27 @@ impl Hub {
     /// `in_turn` deliveries of the member as they were before the finish.
     /// Returns the count of deliveries that went back to `pending`. A
     /// failure is logged.
+    ///
+    /// M5 (`docs/design-m5.md`, sections 4.3, 5.5 and 9.5): with the gate
+    /// switch on, the store does the re-flag and the escalation in the
+    /// transaction of the finish, and this hook writes nothing. It gets the
+    /// rows that the finish returned (`changed`), and adds to `after` the
+    /// events of their messages and one guardrail notification of the room
+    /// (issue 2.1). The actor adds the wake of the moderator after a
+    /// re-flag. Until issue 2.1 the gate form does nothing.
     pub(super) async fn after_finish(
         &mut self,
         member: &Member,
         inputs: &[InputId],
         outcome: InputOutcome,
         open: &[(Delivery, Message)],
+        changed: &[Delivery],
+        after: &mut After,
     ) -> u32 {
+        if self.gate {
+            let _ = (changed, after);
+            return 0;
+        }
         if outcome != InputOutcome::Done || !member.is_moderator || member.removed_at.is_some() {
             return 0;
         }
@@ -820,13 +824,10 @@ impl Hub {
             .push(UiEvent::MessageAppended(MessageView::from_message(
                 &escalated, failed_for,
             )));
-        after
-            .events
-            .push(UiEvent::RoomChanged(RoomSummary::from_room(
-                &row,
-                &roster,
-                needs_human.saturating_add(1),
-            )));
+        after.events.push(UiEvent::RoomChanged(
+            self.summary(&row, &roster, needs_human.saturating_add(1))
+                .await,
+        ));
         Ok(())
     }
 

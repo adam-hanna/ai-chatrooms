@@ -728,7 +728,7 @@ fn item_header(item: &TurnItem) -> String {
     }
     match &item.routing {
         ItemRouting::Plain => {}
-        ItemRouting::NeedsRouting { again } => {
+        ItemRouting::Waits { again, .. } => {
             header.push_str(", needs routing");
             if *again {
                 header.push_str(", second time");
@@ -1170,6 +1170,7 @@ mod tests {
                     role,
                     kind,
                     is_moderator,
+                    prompt: None,
                 });
                 if r.try_literal(".") {
                     return Ok(entries);
@@ -1227,8 +1228,13 @@ mod tests {
             }
             let mut routing = ItemRouting::Plain;
             if r.try_literal(", needs routing") {
-                routing = ItemRouting::NeedsRouting {
+                // M5: the text of M2 carries no recipients, no depth and no
+                // cut (issue 1.3 adds them).
+                routing = ItemRouting::Waits {
                     again: r.try_literal(", second time"),
+                    to: Vec::new(),
+                    depth: 0,
+                    cut: None,
                 };
             } else if r.try_literal(", routed to you by ") {
                 let name = r.quoted()?;
@@ -1739,6 +1745,7 @@ mod tests {
                 role: "implementer".into(),
                 kind: MemberKind::Agent,
                 is_moderator: false,
+                prompt: None,
             }]),
         ] {
             batch.roster = roster;
@@ -1812,6 +1819,7 @@ mod tests {
             role: role.to_owned(),
             kind,
             is_moderator,
+            prompt: None,
         }
     }
 
@@ -1826,10 +1834,20 @@ mod tests {
     /// The batch of the example of design-m2 7.2.
     fn design_batch() -> TurnBatch {
         let mut first = item(41, "impl", MessageKind::Question, None, "<body>");
-        first.routing = ItemRouting::NeedsRouting { again: false };
+        first.routing = ItemRouting::Waits {
+            again: false,
+            to: Vec::new(),
+            depth: 0,
+            cut: None,
+        };
         let mut second = item(42, "human", MessageKind::Message, None, "<body>");
         second.from_kind = MemberKind::Human;
-        second.routing = ItemRouting::NeedsRouting { again: true };
+        second.routing = ItemRouting::Waits {
+            again: true,
+            to: Vec::new(),
+            depth: 0,
+            cut: None,
+        };
         let mut third = item(43, "impl", MessageKind::Task, Some(38), "<body>");
         third.routing = ItemRouting::RoutedBy {
             name: "lead".to_owned(),
@@ -1861,7 +1879,12 @@ mod tests {
         let h = m.as_str();
         // One message that needs routing, no roster, no brief.
         let mut b = batch(vec![item(7, "impl", MessageKind::Message, None, "x")]);
-        b.items[0].routing = ItemRouting::NeedsRouting { again: false };
+        b.items[0].routing = ItemRouting::Waits {
+            again: false,
+            to: Vec::new(),
+            depth: 0,
+            cut: None,
+        };
         b.needs_routing = 1;
         assert_eq!(
             render_turn_input(&b, &m),
@@ -1964,11 +1987,21 @@ mod tests {
         let cases = [
             (ItemRouting::Plain, "#3 from \"impl\", task, reply to #2"),
             (
-                ItemRouting::NeedsRouting { again: false },
+                ItemRouting::Waits {
+                    again: false,
+                    to: Vec::new(),
+                    depth: 0,
+                    cut: None,
+                },
                 "#3 from \"impl\", task, reply to #2, needs routing",
             ),
             (
-                ItemRouting::NeedsRouting { again: true },
+                ItemRouting::Waits {
+                    again: true,
+                    to: Vec::new(),
+                    depth: 0,
+                    cut: None,
+                },
                 "#3 from \"impl\", task, reply to #2, needs routing, second time",
             ),
             (
@@ -2955,18 +2988,21 @@ mod tests {
                 role: "implementer".to_owned(),
                 kind: MemberKind::Agent,
                 is_moderator: false,
+                prompt: None,
             },
             RosterEntry {
                 name: "fixer".to_owned(),
                 role: String::new(),
                 kind: MemberKind::Agent,
                 is_moderator: false,
+                prompt: None,
             },
             RosterEntry {
                 name: "human".to_owned(),
                 role: String::new(),
                 kind: MemberKind::Human,
                 is_moderator: false,
+                prompt: None,
             },
         ]);
         let text = render_turn_input(&with, &marker());
@@ -3123,6 +3159,7 @@ mod tests {
                     role: String::new(),
                     kind: MemberKind::Agent,
                     is_moderator: false,
+                    prompt: None,
                 })
             },
             |b, h| {
@@ -3131,6 +3168,7 @@ mod tests {
                     role: h.to_owned(),
                     kind: MemberKind::Agent,
                     is_moderator: false,
+                    prompt: None,
                 })
             },
         ];
@@ -3230,6 +3268,7 @@ mod tests {
             role: "\u{200B}lead\r\n[members]".to_owned(),
             kind: MemberKind::Agent,
             is_moderator: false,
+            prompt: None,
         }]);
         let text = render_turn_input(&b, &marker());
         // The frame keeps its lines: line 1, the roster, the message, the footer.
@@ -3331,7 +3370,12 @@ mod tests {
     fn any_routing(hex: String) -> impl Strategy<Value = ItemRouting> {
         prop_oneof![
             Just(ItemRouting::Plain),
-            any::<bool>().prop_map(|again| ItemRouting::NeedsRouting { again }),
+            any::<bool>().prop_map(|again| ItemRouting::Waits {
+                again,
+                to: Vec::new(),
+                depth: 0,
+                cut: None
+            }),
             (
                 hostile_text(hex.clone()),
                 proptest::option::of(hostile_text(hex))
@@ -3375,6 +3419,7 @@ mod tests {
                 role,
                 kind,
                 is_moderator,
+                prompt: None,
             });
         proptest::collection::vec(entry, 0..4)
     }
@@ -3383,7 +3428,7 @@ mod tests {
     fn needs_routing_of(items: &[TurnItem]) -> u32 {
         let count = items
             .iter()
-            .filter(|item| matches!(item.routing, ItemRouting::NeedsRouting { .. }))
+            .filter(|item| matches!(item.routing, ItemRouting::Waits { .. }))
             .count();
         u32::try_from(count).unwrap()
     }

@@ -80,6 +80,9 @@ pub struct ApprovalPart {
     answered: Vec<Request>,
     /// The state before the first open request: `running` or `starting`.
     resume_state: Option<MemberState>,
+    /// M5 (`docs/design-m5.md`, section 10.1): `MachineSetup::deny_requests`.
+    /// [`Machine::on_request_denied`] reads it.
+    deny_requests: bool,
 }
 
 impl fmt::Debug for ApprovalPart {
@@ -97,6 +100,7 @@ impl fmt::Debug for ApprovalPart {
             )
             .field("answered", &self.answered.len())
             .field("resume_state", &self.resume_state)
+            .field("deny_requests", &self.deny_requests)
             .finish()
     }
 }
@@ -106,6 +110,7 @@ impl ApprovalPart {
     pub(super) fn new(setup: &MachineSetup) -> Self {
         Self {
             rules: setup.rules.clone(),
+            deny_requests: setup.deny_requests,
             ..Self::default()
         }
     }
@@ -204,6 +209,11 @@ impl Machine {
             self.approval.answered.push(entry);
             return;
         }
+        // M5 (`docs/design-m5.md`, section 10.1): the deny of each request
+        // of the moderator, after the Stop turn check and before the rules.
+        let Some(entry) = self.on_request_denied(entry, out) else {
+            return;
+        };
         if let Some(rule) = self
             .approval
             .rules
@@ -246,6 +256,23 @@ impl Machine {
         self.set_status(out);
         self.permission_log(&entry, None, ApprovalState::Open, PermissionBy::App, out);
         self.approval.open.push(entry);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1, check 3): with
+    /// `deny_requests`, the request gets `Deny` with the reason of the
+    /// moderator at once, with no tray row, no rule check and no change of
+    /// the member state. Returns `None` when it answered the request, else
+    /// gives the request back for the next checks.
+    ///
+    /// Stub until issue 2.2: it answers nothing.
+    #[allow(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "a stub until issue 2.2 of M5"
+    )]
+    fn on_request_denied(&mut self, entry: Request, out: &mut Vec<Effect>) -> Option<Request> {
+        let _ = (self.approval.deny_requests, out);
+        Some(entry)
     }
 
     /// Answers `Deny` for the app, with no tray row.

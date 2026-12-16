@@ -25,6 +25,7 @@ import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
 import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
+import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { NotificationSettings } from "../bindings/NotificationSettings";
 import type { PostReceipt } from "../bindings/PostReceipt";
@@ -95,6 +96,7 @@ type Calls = {
   updateRoom: [roomId: string, patch: RoomPatch];
   addMember: [roomId: string, member: NewMember];
   removeMember: [memberId: string];
+  setModerator: [roomId: string, moderator: NewModerator];
   decideMessage: [roomId: string, seq: number, decision: DecisionDraft];
   continueMessage: [roomId: string, seq: number];
   answerClose: [roomId: string, accept: boolean];
@@ -154,6 +156,7 @@ type Results = {
   updateRoom: RoomSummary;
   addMember: MemberView;
   removeMember: undefined;
+  setModerator: MemberView;
   decideMessage: PostReceipt;
   continueMessage: PostReceipt;
   answerClose: RoomSummary;
@@ -240,6 +243,7 @@ export class FakeCore {
     updateRoom: [],
     addMember: [],
     removeMember: [],
+    setModerator: [],
     decideMessage: [],
     continueMessage: [],
     answerClose: [],
@@ -309,6 +313,7 @@ export class FakeCore {
     updateRoom: (roomId, patch) => this.call("updateRoom", roomId, patch),
     addMember: (roomId, member) => this.call("addMember", roomId, member),
     removeMember: (memberId) => this.call("removeMember", memberId),
+    setModerator: (roomId, moderator) => this.call("setModerator", roomId, moderator),
     decideMessage: (roomId, seq, decision) => this.call("decideMessage", roomId, seq, decision),
     continueMessage: (roomId, seq) => this.call("continueMessage", roomId, seq),
     answerClose: (roomId, accept) => this.call("answerClose", roomId, accept),

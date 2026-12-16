@@ -429,7 +429,8 @@ impl EventQueue {
             | DriverEvent::Exited { .. }
             | DriverEvent::PermissionRequest(_)
             | DriverEvent::PermissionClosed { .. }
-            | DriverEvent::InputsCancelled { .. } => Class::Keep,
+            | DriverEvent::InputsCancelled { .. }
+            | DriverEvent::StoppedByApp => Class::Keep,
             DriverEvent::TurnStarted { turn_id } => {
                 if queue.prompted.contains(turn_id) {
                     Class::Keep
@@ -877,7 +878,8 @@ pub fn event_memory(event: &DriverEvent) -> usize {
             DriverEvent::Error { message, .. } => message.capacity(),
             DriverEvent::Usage { .. }
             | DriverEvent::Compacted { .. }
-            | DriverEvent::Exited { .. } => 0,
+            | DriverEvent::Exited { .. }
+            | DriverEvent::StoppedByApp => 0,
         }
 }
 

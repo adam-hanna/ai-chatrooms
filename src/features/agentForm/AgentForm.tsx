@@ -17,7 +17,7 @@ import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { BUILT_IN_DEFAULTS, THRESHOLD_MAX, THRESHOLD_MIN } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
-import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS, policyFor, withModerator } from "./context";
+import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS, policyFor } from "./context";
 import { type AdoptDraft, ExistingSession, NO_ADOPT, type SessionsApi } from "./ExistingSession";
 import {
   presetHelpLines,
@@ -51,7 +51,11 @@ export type AgentFormProps = {
   value: NewAgent;
   providers: ProviderStatus[];
   repo: RepoInfo | null;
-  /** The toggle asks before it moves the role. */
+  /**
+   * M5 (docs/design-m5.md, section 15): the form has no Moderator check box
+   * any more (the moderator has its own dialog), so it does not read this
+   * prop. The callers still give it until their issues change them.
+   */
   roomHasModerator: boolean;
   listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   /** Add agent only. */
@@ -238,7 +242,6 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   // Edit: the preset of the member, for the note of a change to or from Full auto.
   const [startPreset] = useState(value.permissionPreset);
   const [touched, setTouched] = useState<Partial<Record<AgentField, boolean>>>({});
-  const [confirmModerator, setConfirmModerator] = useState(false);
   const [models, setModels] = useState<Models>({ state: "none" });
   // What the last role default set, or `null`.
   const [fillStatus, setFillStatus] = useState<FillStatus | null>(null);
@@ -246,8 +249,6 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   // The fields that the user changed in this form. A role default never
   // sets them (docs/design-m4.md, section 9).
   const userSet = useRef(new Set<FillField>());
-  const confirmButton = useRef<HTMLButtonElement>(null);
-  const moderatorToggle = useRef<HTMLInputElement>(null);
 
   // The latest props for the answers of `listModels`, which come later.
   const latest = useRef(props);
@@ -405,12 +406,6 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
     load(value.provider, false);
   }, [value.provider, usable]);
 
-  useEffect(() => {
-    if (confirmModerator) {
-      confirmButton.current?.focus();
-    }
-  }, [confirmModerator]);
-
   const errors = editing
     ? editErrors(value)
     : agentErrors(value, providers, repo, props.takenNames);
@@ -459,10 +454,6 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const thresholdFieldError = shown("threshold");
   const reasons = editing || selected === undefined ? null : providerReasons(selected);
 
-  // Add agent cannot move the role in a running room (decision 5). Edit
-  // cannot change the role (decision 6).
-  const moderatorLocked =
-    editing || (catchUp !== undefined && props.roomHasModerator && !value.isModerator);
   // An adopted session works in its own folder (section 9.2). Edit cannot
   // change the worktree.
   const worktreeLocked = editing || adopting || ((repo === null || !repo.isGit) && !value.worktree);
@@ -731,61 +722,6 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             The agent gets this text after the protocol card and the brief.
           </p>
           {nextTurn}
-        </div>
-
-        <div className="agent-form-field">
-          <label className="agent-form-check">
-            <input
-              type="checkbox"
-              ref={moderatorToggle}
-              checked={value.isModerator}
-              disabled={moderatorLocked}
-              aria-describedby={`${id}-moderator-hint`}
-              onChange={(event) => {
-                if (!event.target.checked) {
-                  setConfirmModerator(false);
-                  props.onChange(withModerator(value, false, defaults));
-                } else if (props.roomHasModerator) {
-                  setConfirmModerator(true);
-                } else {
-                  props.onChange(withModerator(value, true, defaults));
-                }
-              }}
-            />
-            Moderator
-          </label>
-          <p className="hint" id={`${id}-moderator-hint`}>
-            {editing
-              ? "The moderator role cannot change in Edit."
-              : moderatorLocked
-                ? "The room has a moderator. A room has at most one."
-                : "The moderator decides where a message with no clear recipient goes. A room has at most one."}
-          </p>
-          {confirmModerator && (
-            <fieldset className="agent-form-confirm" aria-label="Move the moderator role">
-              <p>Another agent is the moderator. Make this agent the moderator instead?</p>
-              <button
-                type="button"
-                ref={confirmButton}
-                onClick={() => {
-                  setConfirmModerator(false);
-                  props.onChange(withModerator(value, true, defaults));
-                  moderatorToggle.current?.focus();
-                }}
-              >
-                Make moderator
-              </button>{" "}
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmModerator(false);
-                  moderatorToggle.current?.focus();
-                }}
-              >
-                Cancel
-              </button>
-            </fieldset>
-          )}
         </div>
 
         <div className="agent-form-field">

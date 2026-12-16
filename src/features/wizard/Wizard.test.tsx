@@ -10,11 +10,12 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { rolePreset } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
-import { MAX_AGENTS } from "./draft";
+import { DEFAULT_MODERATOR_PROMPT, MAX_AGENTS } from "./draft";
 import { Wizard, type WizardProps } from "./Wizard";
 
 failOnConsoleErrors();
@@ -236,8 +237,19 @@ describe("a new room from scratch", () => {
       repoPath: "/repo",
       baseBranch: "develop",
       settings: DEFAULT_ROOM_SETTINGS,
-      // M5: issue 0.1b sends the moderator of the defaults.
-      moderator: null,
+      // M5 (docs/design-m5.md, section 13.3): the default moderator, on the
+      // first usable provider.
+      moderator: {
+        name: "moderator",
+        settings: {
+          provider: "a",
+          model: null,
+          effort: null,
+          prompt: DEFAULT_MODERATOR_PROMPT,
+          contextPolicy: null,
+          compactThreshold: null,
+        },
+      },
       agents: [
         {
           name: "impl",
@@ -439,19 +451,11 @@ describe("a new room from scratch", () => {
     expect(screen.getAllByRole("listitem", { name: /^Agent \d+:/ })).toHaveLength(MAX_AGENTS - 1);
   });
 
-  test("the moderator toggle moves the role to another agent after a confirmation", async () => {
+  test("an agent has no Moderator check box (M5: the moderator has its own dialog)", async () => {
     renderWizard();
     await settle();
-    const moderator = (index: number) =>
-      within(agentItem(index)).getByRole("checkbox", { name: "Moderator" }) as HTMLInputElement;
-    fireEvent.click(moderator(1));
-    expect(moderator(1).checked).toBe(true);
-
-    fireEvent.click(moderator(2));
-    expect(moderator(2).checked).toBe(false);
-    fireEvent.click(within(agentItem(2)).getByRole("button", { name: "Make moderator" }));
-    expect(moderator(2).checked).toBe(true);
-    expect(moderator(1).checked).toBe(false);
+    expect(within(agentItem(1)).queryByRole("checkbox", { name: "Moderator" })).toBeNull();
+    expect(within(agentItem(2)).queryByRole("checkbox", { name: "Moderator" })).toBeNull();
   });
 
   test("Cancel calls onCancel", async () => {
@@ -585,17 +589,6 @@ describe("the focus", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save as template" }));
     expect(api.saveTemplate).not.toHaveBeenCalled();
-  });
-
-  test("the Cancel of the moderator question gives the focus back to the toggle", async () => {
-    renderWizard();
-    await settle();
-    const moderator = (index: number) =>
-      within(agentItem(index)).getByRole("checkbox", { name: "Moderator" });
-    fireEvent.click(moderator(1));
-    fireEvent.click(moderator(2));
-    fireEvent.click(within(agentItem(2)).getByRole("button", { name: "Cancel" }));
-    expect(document.activeElement).toBe(moderator(2));
   });
 });
 
@@ -773,13 +766,12 @@ describe("the defaults for new agents (docs/design-m3.md, section 12)", () => {
     roles: {},
   };
 
-  test("each new agent takes the defaults, and the moderator its own policy", async () => {
+  test("each new agent takes the defaults", async () => {
     const { onCreate } = renderWizard({ defaults: ASK });
     await settle();
     await fillRoom();
     nameAgent(1, "lead");
     nameAgent(2, "impl");
-    fireEvent.click(within(agentItem(1)).getByLabelText("Moderator"));
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await settle();
     expect(
@@ -790,27 +782,10 @@ describe("the defaults for new agents (docs/design-m3.md, section 12)", () => {
         agent.worktree,
       ]),
     ).toEqual([
-      ["ask", "compact", 60, false],
+      ["ask", "manual", 60, false],
       ["ask", "manual", 60, false],
     ]);
     expect(screen.queryByRole("complementary", { name: "Full auto warning" })).toBeNull();
-  });
-
-  test("the moderator role that moves gives back the policy of an agent", async () => {
-    const { onCreate } = renderWizard({ defaults: ASK });
-    await settle();
-    await fillRoom();
-    nameAgent(1, "lead");
-    nameAgent(2, "impl");
-    fireEvent.click(within(agentItem(1)).getByLabelText("Moderator"));
-    fireEvent.click(within(agentItem(2)).getByLabelText("Moderator"));
-    fireEvent.click(within(agentItem(2)).getByRole("button", { name: "Make moderator" }));
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    expect(lastSpec(onCreate).agents.map((agent) => agent.contextPolicy)).toEqual([
-      "manual",
-      "compact",
-    ]);
   });
 
   test("the worktree default applies when the folder is a git repository", async () => {
@@ -981,4 +956,108 @@ describe("the defaults for new rooms (docs/design-m4.md, section 9; issue 5.1)",
     expect(text("Depth cap").value).toBe("5");
     expect(text("Turn budget").value).toBe("200");
   });
+});
+
+describe("the moderator of a new room (docs/design-m5.md, section 13.3; issue 0.1b)", () => {
+  const MODERATOR_SPEC: NewRoom = {
+    ...TEMPLATE_SPEC,
+    agents: TEMPLATE_SPEC.agents.map((agent) => ({ ...agent, isModerator: false })),
+    moderator: {
+      name: "chair",
+      settings: {
+        provider: "b",
+        model: null,
+        effort: null,
+        prompt: "Keep the agents on the brief.",
+        contextPolicy: null,
+        compactThreshold: null,
+      },
+    },
+  };
+
+  function withTemplate(spec: NewRoom) {
+    return renderWizard({
+      api: makeApi({ getTemplate: () => Promise.resolve({ ...TEMPLATE, spec }) }),
+      templates: [SUMMARY],
+    });
+  }
+
+  async function applyTemplateAndStart(): Promise<HTMLElement | null> {
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    return screen.queryByText("Correct these fields:")?.parentElement ?? null;
+  }
+
+  function summaryItems(summary: HTMLElement | null): string[] {
+    if (summary === null) throw new Error("no error summary");
+    return within(summary)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent ?? "");
+  }
+
+  test("the default prompt of the moderator is the preset of the role moderator", () => {
+    expect(rolePreset("moderator")?.prompt).toBe(DEFAULT_MODERATOR_PROMPT);
+  });
+
+  test("an agent with the name of the default moderator has an error at its row", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    nameAgent(1, "moderator");
+    nameAgent(2, "reviewer");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await settle();
+    expect(onCreate).not.toHaveBeenCalled();
+    const summary = screen.getByText("Correct these fields:").parentElement as HTMLElement;
+    expect(summaryItems(summary)).toEqual(['Agent 1: Another agent has the name "moderator".']);
+  });
+
+  test("the moderator of a template shows as a hint and goes to the core", async () => {
+    const { onCreate } = withTemplate(MODERATOR_SPEC);
+    expect(await applyTemplateAndStart()).toBeNull();
+    expect(screen.getByText('This room gets the moderator "chair".')).toBeTruthy();
+    expect(lastSpec(onCreate).moderator).toEqual(MODERATOR_SPEC.moderator);
+  });
+
+  test("an agent with the name of the moderator of a template has an error", async () => {
+    const spec: NewRoom = {
+      ...MODERATOR_SPEC,
+      agents: MODERATOR_SPEC.agents.map((agent, index) =>
+        index === 0 ? { ...agent, name: "chair" } : agent,
+      ),
+    };
+    const { onCreate } = withTemplate(spec);
+    expect(summaryItems(await applyTemplateAndStart())).toEqual([
+      'Agent 1: Another agent has the name "chair".',
+    ]);
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  test("a moderator of a template with an unknown provider or a reserved name has an error", async () => {
+    const cases: [NewRoom["moderator"], string][] = [
+      [
+        { name: "chair", settings: { ...requireModerator().settings, provider: "gone" } },
+        "Moderator: Choose a provider.",
+      ],
+      [{ ...requireModerator(), name: "human" }, 'Moderator: The name "human" is reserved.'],
+      [
+        { ...requireModerator(), name: "Bad Name" },
+        "Moderator: Use 1 to 24 lowercase letters, digits and hyphens.",
+      ],
+    ];
+    for (const [moderator, error] of cases) {
+      const { onCreate, unmount } = withTemplate({ ...MODERATOR_SPEC, moderator });
+      expect(summaryItems(await applyTemplateAndStart())).toEqual([error]);
+      expect(onCreate).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
+  function requireModerator(): NonNullable<NewRoom["moderator"]> {
+    const moderator = MODERATOR_SPEC.moderator;
+    if (moderator === null) throw new Error("no moderator");
+    return moderator;
+  }
 });

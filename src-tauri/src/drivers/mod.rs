@@ -343,6 +343,13 @@ pub enum ErrorKind {
     /// with a part of the key. Always `recoverable: false`. The member stops
     /// with `MemberErrorKind::ApiKeyRefused`, and its messages wait.
     ApiKeyRefused,
+    /// M5 (`docs/design-m5.md`, section 18): this member started a helper
+    /// agent although the app turned them off, so the app stopped the
+    /// process of the provider. The driver sends it with `recoverable:
+    /// false` and the text of section 18, and sends no `Exited` after it.
+    /// The supervisor returns the inputs of the open turn with no attempt and
+    /// puts the member in `error` (`MemberErrorKind::Other`) until Retry.
+    HelperAgentStarted,
 }
 
 impl ErrorKind {
@@ -429,6 +436,14 @@ pub enum DriverEvent {
     InputsCancelled {
         inputs: Vec<InputId>,
     },
+    /// M5 (`docs/design-m5.md`, section 18). The app stopped the process of
+    /// this driver on purpose, for a cause in another member. It is not an
+    /// error of this member. It is the last event of the driver, as `Exited`
+    /// is, and the driver sends no `Exited` for this stop. Send it before a
+    /// pending call returns an error: the supervisor counts no attempt and
+    /// uses no automatic restart for it, and starts the member again on the
+    /// normal path of a start.
+    StoppedByApp,
 }
 
 /// An error of a driver call.

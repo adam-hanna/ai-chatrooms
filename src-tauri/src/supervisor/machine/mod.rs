@@ -177,6 +177,17 @@ pub const MAX_RESTARTS_WITHOUT_PROGRESS: u32 = 3;
 /// turn that ends `Completed` or `Interrupted`, not any completed turn.
 pub const MAX_RESTARTS_WITHOUT_TURN: u32 = MAX_RESTARTS_WITHOUT_PROGRESS;
 
+/// M5 (`docs/design-m5.md`, section 18): the number of stops of the app
+/// (`DriverEvent::StoppedByApp`) with no progress. One more gives `error`
+/// (`Other`). A stop of the app uses no automatic restart, so this bound is
+/// separate from [`MAX_RESTARTS_WITHOUT_PROGRESS`]. Each stop of the app needs
+/// a helper agent of another member, and that member then waits in `error`.
+/// So a correct driver never reaches the bound. It stops a driver that sends
+/// `StoppedByApp` at each start, which would else start the member again with
+/// no delay and no end. Progress, `Begin` and `Retry` reset the count, as
+/// for the restarts.
+pub const MAX_APP_STOPS_WITHOUT_PROGRESS: u32 = 16;
+
 /// The number of tool calls with no result that the machine keeps for a late
 /// `ToolResult`.
 pub const MAX_OPEN_TOOL_CALLS: usize = 256;
@@ -333,6 +344,10 @@ pub struct MachineSetup {
     /// (`docs/design-m4.md`, section 7.6, rows 15, 21 and 22). The machine
     /// has no clock: it gives `WakeAt { at: None, after: start_limit }`.
     pub start_limit: Duration,
+    /// M5 (`docs/design-m5.md`, section 10.1): the member is the moderator,
+    /// and each permission request is denied at once. The actor sets it
+    /// from `is_moderator` (issue 2.2; `false` until then).
+    pub deny_requests: bool,
 }
 
 impl Default for MachineSetup {
@@ -344,6 +359,7 @@ impl Default for MachineSetup {
             rules: Vec::new(),
             last_route: None,
             start_limit: crate::supervisor::actor::Limits::default().start,
+            deny_requests: false,
         }
     }
 }
@@ -391,8 +407,13 @@ pub struct Machine {
     restarting: bool,
     /// Automatic restarts since the last progress, `Begin` or `Retry`.
     restarts: u32,
+    /// M5: stops of the app since the last progress, `Begin` or `Retry`
+    /// ([`MAX_APP_STOPS_WITHOUT_PROGRESS`]).
+    app_stops: u32,
     /// `Exited` arrived while a call was pending. It takes effect at the result.
     exit_seen: Option<Option<i32>>,
+    /// M5: the event of `exit_seen` was `StoppedByApp` (section 18).
+    app_stop: bool,
     /// `Retry` arrived in `error` while a call was pending.
     retry_pending: bool,
     turn: Option<Turn>,
@@ -587,7 +608,9 @@ impl Machine {
             new_session: None,
             restarting: false,
             restarts: 0,
+            app_stops: 0,
             exit_seen: None,
+            app_stop: false,
             retry_pending: false,
             turn: None,
             cli_turn: None,
@@ -1157,6 +1180,7 @@ impl fmt::Debug for RedactedEvent<'_> {
                 .debug_struct("InputsCancelled")
                 .field("inputs", &SafeIds(inputs))
                 .finish(),
+            DriverEvent::StoppedByApp => f.write_str("StoppedByApp"),
         }
     }
 }
@@ -1522,6 +1546,7 @@ fn event_name(event: &DriverEvent) -> &'static str {
         DriverEvent::Error { .. } => "Error",
         DriverEvent::Exited { .. } => "Exited",
         DriverEvent::InputsCancelled { .. } => "InputsCancelled",
+        DriverEvent::StoppedByApp => "StoppedByApp",
     }
 }
 
@@ -1789,6 +1814,7 @@ impl Machine {
         }
         self.begun = true;
         self.restarts = 0;
+        self.app_stops = 0;
         self.launch(false, out);
     }
 
@@ -1801,6 +1827,7 @@ impl Machine {
         self.on_launch();
         self.restarting = restarting;
         self.exit_seen = None;
+        self.app_stop = false;
         self.new_session = None;
         self.adopting = self.open_session.is_none() && self.adopt.is_some();
         let resume = self.open_session.is_some() || self.adopting;
@@ -1855,6 +1882,7 @@ impl Machine {
         self.state = MemberState::Starting;
         self.error = None;
         self.restarts = 0;
+        self.app_stops = 0;
         self.rate_limits = 0;
         self.set_status(out);
         self.launch(false, out);
@@ -2067,6 +2095,7 @@ impl Machine {
                 // The exit of the old driver does not matter now: the
                 // driver is dropped for the new session.
                 self.exit_seen = None;
+                self.app_stop = false;
                 self.on_handoff_done(out);
                 if self.state == MemberState::Error {
                     // A `Retry` starts the new session with its kind.
@@ -2091,6 +2120,7 @@ impl Machine {
     fn start_fresh_session(&mut self, out: &mut Vec<Effect>) {
         self.adopt = None;
         self.restarts = 0;
+        self.app_stops = 0;
         // Section 9.4: the row ends with no note, so a crash never brings an
         // old handoff note back.
         self.end_session(false, out);
@@ -2965,6 +2995,7 @@ impl Machine {
         }
         if stop != StopReason::Failed {
             self.restarts = 0;
+            self.app_stops = 0;
             self.rate_limits = 0;
         }
         self.keep_lost_output(&turn, stop);
@@ -3314,6 +3345,17 @@ impl Machine {
                     self.on_exit(code, out);
                 }
             }
+            // M5 (`docs/design-m5.md`, section 18): as `Exited`, but no
+            // attempt and no automatic restart. A pending call returns
+            // first: the flag makes its `on_exit` a stop of the app.
+            DriverEvent::StoppedByApp => {
+                self.app_stop = true;
+                if self.call.is_some() {
+                    self.exit_seen = Some(None);
+                } else {
+                    self.on_exit(None, out);
+                }
+            }
             DriverEvent::Error {
                 kind: kind @ (ErrorKind::LoginNeeded | ErrorKind::ApiKeyRefused),
                 ref message,
@@ -3329,6 +3371,19 @@ impl Machine {
                 let message = message.clone();
                 self.transcript(event, out);
                 self.enter_error(member_kind, message, false, out);
+            }
+            DriverEvent::Error {
+                kind: ErrorKind::HelperAgentStarted,
+                ref message,
+                ..
+            } => {
+                // M5 (`docs/design-m5.md`, section 18, the second row): the
+                // app stopped the process because of this member. Its inputs
+                // return with no attempt, and it waits in `error` for Retry.
+                // No `Exited` follows.
+                let message = message.clone();
+                self.transcript(event, out);
+                self.enter_error(MemberErrorKind::Other, message, false, out);
             }
             DriverEvent::Error {
                 kind: ErrorKind::OutputLost,
@@ -3456,6 +3511,19 @@ impl Machine {
     /// `steer::on_turn_aborted` returns the steered inputs that end with the
     /// turn with no attempt and no turn ID itself.
     fn abort_turn(&mut self, stop: StopReason, count_attempt: bool, out: &mut Vec<Effect>) {
+        self.abort_turn_as(stop, stop, count_attempt, out);
+    }
+
+    /// [`Self::abort_turn`], with the stop that the hook of a handoff request
+    /// turn gets in `handoff_stop`. M5: a stop of the app ends the turn row
+    /// `Interrupted`, but fails the handoff (`Failed`).
+    fn abort_turn_as(
+        &mut self,
+        stop: StopReason,
+        handoff_stop: StopReason,
+        count_attempt: bool,
+        out: &mut Vec<Effect>,
+    ) {
         self.close_approvals(out);
         steer::on_turn_aborted(self, out);
         if let Some(id) = self.cli_turn.take() {
@@ -3482,7 +3550,7 @@ impl Machine {
         // that the step ended (section 8.6, step 4).
         let mut inputs = Vec::new();
         if turn.handoff {
-            self.on_handoff_turn_aborted(stop, out);
+            self.on_handoff_turn_aborted(handoff_stop, out);
         } else if !turn.first {
             inputs.push(turn.input);
         }
@@ -3503,8 +3571,66 @@ impl Machine {
     /// ran, so its inputs return with no attempt counted (issue #150). The
     /// restart bound still applies: each exit uses one automatic restart.
     fn on_exit(&mut self, code: Option<i32>, out: &mut Vec<Effect>) {
+        if std::mem::take(&mut self.app_stop) {
+            self.on_app_stop(out);
+            return;
+        }
         let began = self.turn.as_ref().is_some_and(|turn| turn.begun);
         self.restart(RestartCause::Exit(code), began, out);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 18): the app stopped the process of
+    /// the driver on purpose, for a cause in another member
+    /// (`DriverEvent::StoppedByApp`). It is not the M1 rule of a process
+    /// that exited: the open turn ends as stopped, its inputs return with no
+    /// attempt (`Retry { count_attempt: false }`), and the member starts
+    /// again on the normal path of a start (`Resume`, or `Start` with no
+    /// session row) in a new process. It uses no automatic restart, and the
+    /// count of restarts with no progress does not change. An automatic
+    /// restart that ran stays one.
+    ///
+    /// A handoff request turn that the stop ends fails as at an exit: the
+    /// member keeps its session, and the room gets `RestartFailed` (section
+    /// 8.6 of `docs/design-m3.md`). The human asked for the handoff, and the
+    /// room and the app do not stop, so the end of the step must show.
+    ///
+    /// The bound [`MAX_APP_STOPS_WITHOUT_PROGRESS`] ends a loop of stops in
+    /// `error` (`Other`).
+    fn on_app_stop(&mut self, out: &mut Vec<Effect>) {
+        self.exit_seen = None;
+        self.app_stop = false;
+        self.launch = None;
+        self.new_session = None;
+        if self.app_stops >= MAX_APP_STOPS_WITHOUT_PROGRESS {
+            let message = format!(
+                "the app stopped the agent process {} times, and the agent \
+                 finished no message in this time",
+                self.app_stops + 1
+            );
+            self.enter_error(MemberErrorKind::Other, message, false, out);
+            return;
+        }
+        self.app_stops += 1;
+        self.abort_turn_as(StopReason::Interrupted, StopReason::Failed, false, out);
+        Self::log(out, "the app stopped the process; the member starts again");
+        // As `restart`: a rate-limited hold stays a hold (issue #248).
+        if self.state == MemberState::Held
+            && self.claim.is_none()
+            && !self.want_claim
+            && let Some(hold) = self
+                .hold
+                .filter(|hold| hold.reason == HoldReason::RateLimited)
+        {
+            self.kept_rate_hold = Some(hold);
+        }
+        if self.state != MemberState::Starting {
+            self.state = MemberState::Starting;
+            self.error = None;
+            self.hold = None;
+            self.set_status(out);
+        }
+        let restarting = self.restarting;
+        self.launch(restarting, out);
     }
 
     /// `prompt` returned `TurnRunning` (issue #161) with no `TurnStarted`
@@ -3527,6 +3653,7 @@ impl Machine {
     /// the log text, and the error kind and text at the end of the bound.
     fn restart(&mut self, cause: RestartCause, count_attempt: bool, out: &mut Vec<Effect>) {
         self.exit_seen = None;
+        self.app_stop = false;
         self.launch = None;
         self.new_session = None;
         self.abort_turn(StopReason::Failed, count_attempt, out);
@@ -3611,6 +3738,7 @@ impl Machine {
         self.launch = None;
         self.new_session = None;
         self.exit_seen = None;
+        self.app_stop = false;
         self.restarting = false;
         self.want_claim = false;
         self.state = MemberState::Error;
@@ -3675,6 +3803,7 @@ impl Machine {
         self.launch = None;
         self.new_session = None;
         self.exit_seen = None;
+        self.app_stop = false;
         self.restarting = false;
         self.retry_pending = false;
         self.want_claim = false;
@@ -3735,7 +3864,7 @@ mod tests {
     use super::*;
     use crate::drivers::{CompactionCause, StartCheck};
     use crate::hub::TurnItem;
-    use crate::model::{MemberKind, MessageKind, ProviderId};
+    use crate::model::{MemberId, MemberKind, MessageKind, ProviderId};
 
     // ---- helpers ----
 
@@ -6042,6 +6171,353 @@ mod tests {
         assert_eq!(MAX_RESTARTS_WITHOUT_TURN, MAX_RESTARTS_WITHOUT_PROGRESS);
     }
 
+    // ---- M5: a stop of the app and a helper agent (`docs/design-m5.md`, section 18) ----
+
+    fn stopped_by_app() -> Input {
+        Input::Driver(DriverEvent::StoppedByApp)
+    }
+
+    /// The text of section 18 with no provider name.
+    const HELPER_TEXT: &str = "A helper agent started although the app turned them off.";
+
+    fn helper_event() -> DriverEvent {
+        DriverEvent::Error {
+            message: HELPER_TEXT.to_owned(),
+            kind: ErrorKind::HelperAgentStarted,
+            recoverable: false,
+        }
+    }
+
+    /// A member that restarts (after an exit or a stop of the app) gets back
+    /// to `idle`, and its claim comes back empty.
+    fn back_to_quiet_idle(m: &mut Machine) {
+        assert_eq!(run(m, Input::Resumed(Ok(()))), vec![]);
+        let effects = run(m, ready("s0"));
+        assert_eq!(m.state(), MemberState::Idle, "{effects:?}");
+        let Some(Effect::Claim(claim)) = effects.last().cloned() else {
+            panic!("no claim: {effects:?}");
+        };
+        run(m, Input::Claimed(claim, None));
+    }
+
+    /// An idle member with no open claim.
+    fn quiet_resumed() -> Machine {
+        let mut m = idle_resumed();
+        run(&mut m, Input::Claimed(input(1), None));
+        m
+    }
+
+    fn has_error(effects: &[Effect]) -> bool {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::SetStatus(MemberStatus {
+                    state: MemberState::Error,
+                    ..
+                })
+            )
+        })
+    }
+
+    /// Section 18, the second row: the member whose thread started a helper
+    /// agent. Its inputs return with no attempt, it goes to `error`
+    /// (`Other`) with the text of the driver, and it starts nothing until
+    /// Retry. No `Exited` follows the event.
+    #[test]
+    fn a_helper_agent_of_this_member_gives_error_and_returns_the_inputs_with_no_attempt() {
+        let mut m = running_resumed();
+        let event = helper_event();
+        let effects = run(&mut m, Input::Driver(event.clone()));
+        assert_eq!(
+            effects[0],
+            Effect::Transcript(TranscriptItem {
+                turn: turn("t1"),
+                event
+            })
+        );
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![input(1)],
+                turn: Some(turn("t1")),
+                outcome: retry(false)
+            }),
+            "{effects:?}"
+        );
+        assert!(effects.contains(&Effect::EndTurn {
+            turn: turn("t1"),
+            stop: StopReason::Failed
+        }));
+        let index = effects
+            .iter()
+            .position(|effect| matches!(effect, Effect::SetStatus(_)))
+            .unwrap();
+        assert_eq!(error_status(&effects, index), MemberErrorKind::Other);
+        assert!(effects.contains(&Effect::DropDriver), "{effects:?}");
+        assert!(
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Start | Effect::Resume(_) | Effect::Claim(_) | Effect::WakeAt { .. }
+            )),
+            "{effects:?}"
+        );
+        assert_eq!(
+            m.status().error.map(|error| (error.kind, error.message)),
+            Some((MemberErrorKind::Other, HELPER_TEXT.to_owned()))
+        );
+        // The driver is dropped: a late end of the turn counts nothing, and
+        // a new message waits for Retry.
+        assert_eq!(
+            run(&mut m, completed("t1", StopReason::Failed, vec![input(1)])),
+            vec![]
+        );
+        assert_eq!(run(&mut m, Input::Wake), vec![]);
+        assert_eq!(run(&mut m, Input::Timer), vec![]);
+        assert_eq!(m.state(), MemberState::Error);
+        // Retry resumes the same session.
+        let effects = run(&mut m, Input::Retry);
+        assert!(
+            effects.contains(&Effect::Resume(session("s0"))),
+            "{effects:?}"
+        );
+    }
+
+    /// The other kinds of a driver error that is not recoverable keep the
+    /// M1 rule: only the transcript (the M1 test
+    /// `a_recoverable_or_other_error_event_changes_nothing`). Only the kind
+    /// `HelperAgentStarted` stops the member.
+    #[test]
+    fn only_the_helper_kind_of_an_error_stops_the_member() {
+        let mut m = running_resumed();
+        let effects = run(
+            &mut m,
+            Input::Driver(DriverEvent::Error {
+                message: HELPER_TEXT.to_owned(),
+                kind: ErrorKind::Other,
+                recoverable: false,
+            }),
+        );
+        assert!(matches!(effects.as_slice(), [Effect::Transcript(_)]));
+        assert_eq!(m.state(), MemberState::Running);
+    }
+
+    /// Section 18: a stop of the app uses no automatic restart. After more
+    /// stops than the bound, each of the next
+    /// `MAX_RESTARTS_WITHOUT_PROGRESS` exits still restarts, and only the
+    /// exit after them gives `error`.
+    #[test]
+    fn stops_of_the_app_leave_each_automatic_restart_for_the_exits() {
+        let mut m = quiet_resumed();
+        for round in 0..=MAX_RESTARTS_WITHOUT_PROGRESS + 1 {
+            let effects = run(&mut m, stopped_by_app());
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::Resume(session("s0"))),
+                "stop {round}"
+            );
+            assert!(!has_error(&effects), "stop {round}: {effects:?}");
+            back_to_quiet_idle(&mut m);
+        }
+        for round in 1..=MAX_RESTARTS_WITHOUT_PROGRESS {
+            let effects = run(&mut m, exited());
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::Resume(session("s0"))),
+                "exit {round}"
+            );
+            back_to_quiet_idle(&mut m);
+        }
+        let effects = run(&mut m, exited());
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
+        assert_eq!(
+            m.status().error.map(|error| error.message),
+            Some(
+                "the agent process exited with code 1; \
+                 after 3 automatic restarts the agent finished no message"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// Section 18: a stop of the app during an automatic restart keeps it
+    /// one automatic restart. The count does not grow, and the restart is
+    /// still not complete: an exit before `idle` gives `error`.
+    #[test]
+    fn a_stop_of_the_app_during_an_automatic_restart_keeps_it_one_restart() {
+        // The count: one restart is used, so two more exits restart.
+        let mut m = quiet_resumed();
+        let effects = run(&mut m, exited());
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+        // The app stops the new process while the call of the restart runs:
+        // the rule runs at the result of the call.
+        assert!(run(&mut m, stopped_by_app()).is_empty());
+        let effects = run(&mut m, Input::Resumed(Ok(())));
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+        assert!(!has_error(&effects));
+        back_to_quiet_idle(&mut m);
+        for round in 2..=MAX_RESTARTS_WITHOUT_PROGRESS {
+            let effects = run(&mut m, exited());
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::Resume(session("s0"))),
+                "exit {round}"
+            );
+            back_to_quiet_idle(&mut m);
+        }
+        let effects = run(&mut m, exited());
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
+
+        // The restart is still not complete.
+        let mut m = quiet_resumed();
+        run(&mut m, exited());
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, stopped_by_app());
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, exited());
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
+        assert_eq!(
+            m.status().error.map(|error| error.message),
+            Some(
+                "the agent process exited with code 1 before the automatic restart was complete"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// Section 18: the start after a stop of the app is a normal start. An
+    /// exit before it is complete is a first automatic restart, not `error`.
+    #[test]
+    fn an_exit_after_a_stop_of_the_app_is_a_first_automatic_restart() {
+        let mut m = quiet_resumed();
+        let effects = run(&mut m, stopped_by_app());
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+        run(&mut m, Input::Resumed(Ok(())));
+        let effects = run(&mut m, exited());
+        assert!(!has_error(&effects), "{effects:?}");
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+        back_to_quiet_idle(&mut m);
+        for round in 2..=MAX_RESTARTS_WITHOUT_PROGRESS {
+            let effects = run(&mut m, exited());
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::Resume(session("s0"))),
+                "exit {round}"
+            );
+            back_to_quiet_idle(&mut m);
+        }
+        let effects = run(&mut m, exited());
+        assert_eq!(error_status(&effects, 0), MemberErrorKind::ProcessExited);
+    }
+
+    /// A driver that sends `StoppedByApp` at each start: the bound
+    /// `MAX_APP_STOPS_WITHOUT_PROGRESS` ends the loop in `error` (`Other`).
+    /// Retry and a completed delivery turn reset the count.
+    #[test]
+    fn stops_of_the_app_with_no_progress_end_in_error_at_their_bound() {
+        let mut m = quiet_resumed();
+        for round in 0..MAX_APP_STOPS_WITHOUT_PROGRESS {
+            let effects = run(&mut m, stopped_by_app());
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::Resume(session("s0"))),
+                "stop {round}"
+            );
+            run(&mut m, Input::Resumed(Ok(())));
+        }
+        let effects = run(&mut m, stopped_by_app());
+        let index = effects
+            .iter()
+            .position(|effect| matches!(effect, Effect::SetStatus(_)))
+            .unwrap();
+        assert_eq!(error_status(&effects, index), MemberErrorKind::Other);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Resume(_))));
+        assert_eq!(
+            m.status().error.map(|error| error.message),
+            Some(format!(
+                "the app stopped the agent process {} times, and the agent finished no message \
+                 in this time",
+                MAX_APP_STOPS_WITHOUT_PROGRESS + 1
+            ))
+        );
+        // Retry resets the count.
+        let effects = run(&mut m, Input::Retry);
+        assert!(effects.contains(&Effect::Resume(session("s0"))));
+        back_to_quiet_idle(&mut m);
+        for round in 0..MAX_APP_STOPS_WITHOUT_PROGRESS {
+            let effects = run(&mut m, stopped_by_app());
+            assert!(!has_error(&effects), "stop {round} after Retry");
+            back_to_quiet_idle(&mut m);
+        }
+        // A completed delivery turn resets the count.
+        let mut m = idle_resumed();
+        let mut claim = input(1);
+        for round in 0..(MAX_APP_STOPS_WITHOUT_PROGRESS * 2) {
+            run_turn(&mut m, claim.clone(), &format!("t{round}"));
+            let effects = run(
+                &mut m,
+                completed(
+                    &format!("t{round}"),
+                    StopReason::Completed,
+                    vec![claim.clone()],
+                ),
+            );
+            let Some(Effect::Claim(next)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            run(&mut m, Input::Claimed(next, None));
+            let effects = run(&mut m, stopped_by_app());
+            assert!(!has_error(&effects), "stop {round} after a turn");
+            assert_eq!(run(&mut m, Input::Resumed(Ok(()))), vec![]);
+            let effects = run(&mut m, ready("s0"));
+            let Some(Effect::Claim(next)) = effects.last().cloned() else {
+                panic!("no claim: {effects:?}");
+            };
+            claim = next;
+        }
+    }
+
+    /// Section 18 with section 8.6 of `docs/design-m3.md`: a stop of the app
+    /// in the handoff request turn fails the restart with handoff with a room
+    /// event, as an exit does. The member keeps its session and resumes it.
+    /// The turn row ends `Interrupted`, and no delivery returns.
+    #[test]
+    fn a_stop_of_the_app_in_the_handoff_turn_fails_the_restart_with_a_room_event() {
+        let mut m = quiet_resumed();
+        let effects = run(
+            &mut m,
+            Input::Context {
+                request: ContextRequest::Restart,
+                trigger: ContextTrigger::Human,
+            },
+        );
+        let Some(handoff) = effects.iter().find_map(|effect| match effect {
+            Effect::PromptHandoff(input) => Some(input.clone()),
+            _ => None,
+        }) else {
+            panic!("no handoff turn: {effects:?}");
+        };
+        run(&mut m, Input::Prompted(handoff, Ok(turn("h1"))));
+        run(&mut m, started("h1"));
+        let effects = run(&mut m, stopped_by_app());
+        assert!(
+            effects.contains(&Effect::RoomEvent(RoomEventKind::RestartFailed {
+                member: MemberId::from("")
+            })),
+            "{effects:?}"
+        );
+        assert!(effects.contains(&Effect::EndTurn {
+            turn: turn("h1"),
+            stop: StopReason::Interrupted
+        }));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::FinishInputs { .. }))
+        );
+        assert_eq!(effects.last(), Some(&Effect::Resume(session("s0"))));
+        assert!(!has_error(&effects));
+    }
+
     /// Issue #127: no text from a driver, a provider, the hub or a user gets
     /// into a `Debug` output or a `Log` text, at any level.
     mod secrets {
@@ -6207,6 +6683,7 @@ mod tests {
                     role: token.to_owned(),
                     kind: MemberKind::Agent,
                     is_moderator: false,
+                    prompt: None,
                 }]),
                 brief: None,
                 needs_routing: 0,
@@ -8462,6 +8939,10 @@ mod tests {
             urgents: usize,
             /// M4: the `Timer` inputs of a held steer (rows 21 and 22).
             steer_timers: usize,
+            /// M5: the `StoppedByApp` events of the run.
+            app_stops: usize,
+            /// M5: the `PermissionRequest` events of the run.
+            requests: usize,
             /// The state at the end of the run.
             final_state: Option<MemberState>,
             ended: bool,
@@ -8479,7 +8960,22 @@ mod tests {
             /// (`Urgent`, `ReleaseKeyRoute`, `InputsCancelled`) that the run
             /// gives, one after each third input. 0: none, as in M1 to M3.
             m4_inputs: u8,
+            /// M5 (`docs/design-m5.md`, section 18): the most `StoppedByApp`
+            /// events that the driver gives in place of an exit. The driver
+            /// bounds them (one for each member on the process with no action
+            /// of the human, section 18), so the run bounds them too.
+            app_stops: u8,
+            /// M5 (`docs/design-m5.md`, section 10.1): the member runs with
+            /// `MachineSetup.deny_requests`, and the driver sends at most
+            /// [`MAX_RUN_REQUESTS`] permission requests in its turns. The run
+            /// answers `OpenApproval`; the human answers nothing. Issue 2.2
+            /// fills `approval::on_request_denied` and runs its property with
+            /// this field.
+            deny_requests: bool,
         }
+
+        /// The most permission requests of one run with `deny_requests`.
+        const MAX_RUN_REQUESTS: u8 = 6;
 
         /// M4: an input of the human or of the core that issues 1.3 and 3.1
         /// handle. The run gives the answer of each M4 effect itself.
@@ -8496,6 +8992,10 @@ mod tests {
         fn run_choices(setup: Setup, choices: &[u8]) -> Outcome {
             let mut machine_setup =
                 MachineSetup::with_session(setup.with_session.then(|| session("s0")));
+            if setup.deny_requests {
+                machine_setup.deny_requests = true;
+                machine_setup.capabilities.permission_requests = true;
+            }
             if setup.m4_inputs > 0 {
                 // M4 (issue 3.1): the driver can steer; it can interrupt in
                 // half of the runs (rows 21 and 22).
@@ -8525,6 +9025,22 @@ mod tests {
             let mut next = 0;
             let mut given = 0;
             let mut m4_left = setup.m4_inputs;
+            let mut app_stops_left = setup.app_stops;
+            let mut requests_left = if setup.deny_requests {
+                MAX_RUN_REQUESTS
+            } else {
+                0
+            };
+            // M5: the end of the process, as an exit or as a stop of the app.
+            let mut end = |choice: u8, outcome: &mut Outcome| {
+                if app_stops_left > 0 && choice & 0x20 != 0 {
+                    app_stops_left -= 1;
+                    outcome.app_stops += 1;
+                    Input::Driver(DriverEvent::StoppedByApp)
+                } else {
+                    exited()
+                }
+            };
             for _ in 0..20_000 {
                 if let Some(input) = inputs.pop() {
                     given += 1;
@@ -8573,6 +9089,16 @@ mod tests {
                                 cli_turn = None;
                                 steered.clear();
                                 held.clear();
+                            }
+                            // M5: the store writes the row of a request.
+                            Effect::OpenApproval(approval) => {
+                                inputs.insert(
+                                    0,
+                                    Input::ApprovalOpened(
+                                        approval.permission_id,
+                                        Ok(ApprovalId::from(format!("a{given}"))),
+                                    ),
+                                );
                             }
                             Effect::StopDriver => {
                                 call = None;
@@ -8777,13 +9303,29 @@ mod tests {
                         Answer::Held(hold) => Input::ClaimHeld(id, hold),
                     });
                 } else if let Some((input, turn_id)) = cli_turn.take() {
+                    // M5: a permission request in the turn, which goes on.
+                    if requests_left > 0 && choice & 0x10 != 0 {
+                        requests_left -= 1;
+                        outcome.requests += 1;
+                        inputs.push(Input::Driver(DriverEvent::PermissionRequest(Box::new(
+                            crate::drivers::PermissionRequest {
+                                id: PermissionId::from(format!("p{counter}")),
+                                tool: "Write".to_owned(),
+                                input: serde_json::json!({ "path": "a.txt" }),
+                                key: "Write a.txt".to_owned(),
+                                note: None,
+                            },
+                        ))));
+                        cli_turn = Some((input, turn_id));
+                        continue;
+                    }
                     // M4: the turn lists the inputs that it took.
                     let mut listed = vec![input];
                     listed.append(&mut steered);
                     match choice % 5 {
                         0 => {
                             held.clear();
-                            inputs.push(exited());
+                            inputs.push(end(choice, &mut outcome));
                         }
                         1 => inputs.push(completed(turn_id.as_str(), StopReason::Failed, listed)),
                         2 => inputs.push(completed(
@@ -8835,7 +9377,7 @@ mod tests {
                     inputs.push(Input::Wake);
                 } else if choice.is_multiple_of(3) {
                     // The process exits while the member waits.
-                    inputs.push(exited());
+                    inputs.push(end(choice, &mut outcome));
                 } else {
                     // At rest: idle, no call, no claim, no turn.
                     assert_eq!(m.state(), MemberState::Idle, "{m:?}");
@@ -8860,9 +9402,12 @@ mod tests {
             let per_progress = 2 * (as_usize(MAX_RESTARTS_WITHOUT_PROGRESS) + 1);
             let turns_per_delivery =
                 as_usize(MAX_DELIVERY_ATTEMPTS) + as_usize(RATE_LIMITS_BEFORE_ERROR) + 2;
-            let bound = (usize::try_from(setup.deliveries).unwrap_or(0) + outcome.urgents + 1)
-                * turns_per_delivery
-                * (per_progress + 1);
+            let items = usize::try_from(setup.deliveries).unwrap_or(0) + outcome.urgents + 1;
+            // M5 (section 18): a stop of the app counts no attempt and no
+            // restart. Each one adds at most one launch, one first turn and
+            // one more turn of each delivery.
+            let bound = items * turns_per_delivery * (per_progress + 1)
+                + outcome.app_stops * (items + 2) * (per_progress + 1);
             prop_assert!(
                 outcome.launches <= bound,
                 "{} launches, bound {}",
@@ -8917,7 +9462,7 @@ mod tests {
                 stop_at in proptest::option::of((1usize..200, any::<bool>())),
                 choices in proptest::collection::vec(any::<u8>(), 1..40),
             ) {
-                let setup = Setup { with_session, deliveries, holds, stop_at, m4_inputs: 0 };
+                let setup = Setup { with_session, deliveries, holds, stop_at, ..Setup::default() };
                 check(setup, &choices)?;
             }
 
@@ -8932,9 +9477,70 @@ mod tests {
                 m4_inputs in 0u8..12,
                 choices in proptest::collection::vec(any::<u8>(), 1..40),
             ) {
-                let setup = Setup { with_session, deliveries, holds, stop_at: None, m4_inputs };
+                let setup = Setup { with_session, deliveries, holds, m4_inputs, ..Setup::default() };
                 check(setup, &choices)?;
             }
+
+            /// M5 (`docs/design-m5.md`, section 18): the machine termination
+            /// property with `StoppedByApp`. A bounded count of stops of the
+            /// app keeps the bound, with no automatic restart used for them.
+            #[test]
+            fn stops_of_the_app_keep_the_bound(
+                with_session in any::<bool>(),
+                deliveries in 0i64..6,
+                holds in 0u32..6,
+                app_stops in 0u8..8,
+                choices in proptest::collection::vec(any::<u8>(), 1..40),
+            ) {
+                let setup = Setup { with_session, deliveries, holds, app_stops, ..Setup::default() };
+                check(setup, &choices)?;
+            }
+
+            /// M5 (`docs/design-m5.md`, section 10.1): the property with
+            /// `deny_requests` and permission requests in the turns. Until
+            /// issue 2.2 the stub of the deny answers nothing, and each
+            /// request waits in the tray until its turn ends.
+            #[test]
+            fn the_deny_of_requests_keeps_the_bound(
+                with_session in any::<bool>(),
+                deliveries in 0i64..6,
+                holds in 0u32..6,
+                app_stops in 0u8..4,
+                stop_at in proptest::option::of((1usize..200, any::<bool>())),
+                choices in proptest::collection::vec(any::<u8>(), 1..40),
+            ) {
+                let setup = Setup {
+                    with_session,
+                    deliveries,
+                    holds,
+                    stop_at,
+                    app_stops,
+                    deny_requests: true,
+                    ..Setup::default()
+                };
+                check(setup, &choices)?;
+            }
+        }
+
+        /// The run with `deny_requests` sends permission requests: the
+        /// property of the deny tests the path of section 10.1.
+        #[test]
+        fn a_run_with_deny_requests_sends_requests() {
+            let setup = Setup {
+                with_session: true,
+                deliveries: 3,
+                deny_requests: true,
+                ..Setup::default()
+            };
+            // 0x13: a launch that works, a turn that starts, then requests
+            // (bit 4) until the budget is used, then a failed turn.
+            let outcome = run_choices(setup, &[0x13]);
+            assert!(outcome.ended, "{outcome:?}");
+            assert_eq!(
+                outcome.requests,
+                usize::from(MAX_RUN_REQUESTS),
+                "{outcome:?}"
+            );
         }
 
         /// Issue #161: a driver that always gives `TurnRunning`, with and
@@ -9126,6 +9732,9 @@ mod tests {
             /// The machine handles an exit in this step, so the rule of issue
             /// #150 applies to its `FinishInputs`.
             exit_step: bool,
+            /// M5 (`docs/design-m5.md`, section 18): the end of the driver
+            /// was `StoppedByApp`. Its `FinishInputs` counts no attempt.
+            app_stop_seen: bool,
             /// The result of a `prompt` call is `LoginNeeded`. A login error
             /// counts no attempt (PRD 7.4), also when the process exited
             /// during the call: the machine then goes to `error` for the
@@ -9455,6 +10064,7 @@ mod tests {
                     stopped: false,
                     counter: 0,
                     exit_in_prompt: false,
+                    app_stop_seen: false,
                     login_step: false,
                     exit_step: false,
                     turn_running_step: false,
@@ -9674,6 +10284,7 @@ mod tests {
                 self.must_fail.clear();
                 self.session_fail = false;
                 self.exit_in_prompt = false;
+                self.app_stop_seen = false;
                 self.fresh_asked = false;
                 self.rate_limited = false;
                 self.timer = false;
@@ -9874,7 +10485,9 @@ mod tests {
                     Input::Driver(DriverEvent::TurnCompleted { stop, .. }) => {
                         Cause::Completed(*stop)
                     }
-                    Input::Driver(DriverEvent::Exited { .. }) => Cause::Exited,
+                    Input::Driver(DriverEvent::Exited { .. } | DriverEvent::StoppedByApp) => {
+                        Cause::Exited
+                    }
                     Input::Prompted(_, Err(DriverError::Exited { .. })) => Cause::PromptExited,
                     // #371: a refused API key is a credential event as a
                     // login error is.
@@ -9964,8 +10577,11 @@ mod tests {
                 // Issue #150: the machine handles an exit at an `Exited` event,
                 // at `Prompted(Err(Exited))`, and at the result of a `prompt`
                 // call during which an `Exited` came.
+                if matches!(input, Input::Driver(DriverEvent::StoppedByApp)) {
+                    self.app_stop_seen = true;
+                }
                 self.exit_step = match &input {
-                    Input::Driver(DriverEvent::Exited { .. }) => {
+                    Input::Driver(DriverEvent::Exited { .. } | DriverEvent::StoppedByApp) => {
                         if matches!(self.pending, Some(Pending::Prompt(_))) {
                             self.exit_in_prompt = true;
                         }
@@ -10339,6 +10955,7 @@ mod tests {
                             self.fresh_asked = false;
                         }
                         self.driver_exited = false;
+                        self.app_stop_seen = false;
                         assert!(!self.driver_live, "{effect:?} with a live driver");
                         if let Effect::Resume(id) = effect {
                             // #286: an adoption resumes the session of
@@ -10465,10 +11082,12 @@ mod tests {
                             );
                         }
                         if self.exit_step {
+                            // M5 (section 18): a stop of the app counts no
+                            // attempt.
                             assert_eq!(
                                 *outcome,
                                 InputOutcome::Retry {
-                                    count_attempt: began
+                                    count_attempt: began && !self.app_stop_seen
                                 },
                                 "an exit counts an attempt only after TurnStarted"
                             );
@@ -11199,8 +11818,14 @@ mod tests {
                             self.held.clear();
                             self.waiting = None;
                             self.own_turn = None;
-                            self.queue.push_back(DriverEvent::Exited {
-                                code: Some(i32::from(choice)),
+                            // M5 (section 18): bit 7 makes the end a stop of
+                            // the app.
+                            self.queue.push_back(if choice & 0x80 != 0 {
+                                DriverEvent::StoppedByApp
+                            } else {
+                                DriverEvent::Exited {
+                                    code: Some(i32::from(choice)),
+                                }
                             });
                         }
                     }

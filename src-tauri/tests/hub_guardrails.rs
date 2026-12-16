@@ -123,6 +123,7 @@ fn spawn(
         Arc::clone(sink) as Arc<dyn EventSink>,
         HubOptions {
             clock: Arc::clone(clock) as Arc<dyn WallClock>,
+            gate: false,
         },
     )
 }

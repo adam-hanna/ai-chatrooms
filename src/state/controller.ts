@@ -82,6 +82,7 @@ import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
 import type { ModelOptions } from "../bindings/ModelOptions";
 import type { NewMember } from "../bindings/NewMember";
+import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { NotificationSettings } from "../bindings/NotificationSettings";
 import type { PostReceipt } from "../bindings/PostReceipt";
@@ -146,6 +147,8 @@ export type CoreApi = {
   updateRoom(roomId: string, patch: RoomPatch): Promise<RoomSummary>;
   addMember(roomId: string, member: NewMember): Promise<MemberView>;
   removeMember(memberId: string): Promise<void>;
+  /** M5 (docs/design-m5.md, sections 9.1 and 13.4). */
+  setModerator(roomId: string, moderator: NewModerator): Promise<MemberView>;
   decideMessage(roomId: string, seq: number, decision: DecisionDraft): Promise<PostReceipt>;
   continueMessage(roomId: string, seq: number): Promise<PostReceipt>;
   answerClose(roomId: string, accept: boolean): Promise<RoomSummary>;
@@ -236,6 +239,11 @@ export type CoreActions = {
   answerClose(roomId: string, accept: boolean): Promise<void>;
   addMember(roomId: string, member: NewMember): Promise<void>;
   removeMember(memberId: string): Promise<void>;
+  /**
+   * M5 (docs/design-m5.md, section 15.7): adds the moderator of a room that has
+   * none, or replaces its settings. The core sends the member events.
+   */
+  setModerator(roomId: string, moderator: NewModerator): Promise<void>;
   deleteWorktree(memberId: string, force: boolean): Promise<void>;
   /** Saves the spec of the room as a template (`room_template`, then `save_template`). */
   saveRoomTemplate(roomId: string, name: string, replace: boolean): Promise<void>;
@@ -1427,6 +1435,7 @@ export function createCoreController(
     answerClose: (roomId, accept) => act(() => api.answerClose(roomId, accept)),
     addMember: (roomId, member) => act(() => api.addMember(roomId, member)),
     removeMember: (memberId) => act(() => api.removeMember(memberId)),
+    setModerator: (roomId, moderator) => act(() => api.setModerator(roomId, moderator)),
     deleteWorktree: (memberId, force) => act(() => api.deleteWorktree(memberId, force)),
     saveRoomTemplate: async (roomId, name, replace) => {
       await act(async () => {

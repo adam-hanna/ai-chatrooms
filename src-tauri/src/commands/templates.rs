@@ -9,7 +9,7 @@ use tauri::State;
 
 use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::{CommandError, ErrorKind};
-use crate::hub::validate::validate_new_room;
+use crate::hub::validate::{check_new_moderator, validate_new_room};
 use crate::model::{
     NewAgent, NewRoom, PermissionPreset, RoomId, RoomTemplate, TemplateId, TemplateSummary,
 };
@@ -67,11 +67,18 @@ pub async fn get_template(
 pub async fn get_template_with(core: &Core, id: TemplateId) -> Result<RoomTemplate, CommandError> {
     const COMMAND: &str = "get_template";
     tracing::debug!(command = COMMAND, template = %id, "command");
-    core.store()
+    let template = core
+        .store()
         .template(&id)
         .await
         .map_err(|error| store_error(COMMAND, error))?
-        .ok_or_else(|| store_error(COMMAND, StoreError::NotFound(format!("template {id}"))))
+        .ok_or_else(|| store_error(COMMAND, StoreError::NotFound(format!("template {id}"))))?;
+    // M5 (`docs/design-m5.md`, sections 6.3 and 13.3): a template of an
+    // earlier version gets the form of M5.
+    Ok(RoomTemplate {
+        spec: template.spec.upgraded(),
+        ..template
+    })
 }
 
 /// Saves a room template. With a name that exists, `replace: true` replaces
@@ -125,6 +132,9 @@ pub async fn save_template_with(
         TEMPLATE_PLACEHOLDER_ROOM_NAME.clone_into(&mut checked.name);
     }
     validate_new_room(&checked, &[]).map_err(|error| hub_error(COMMAND, error))?;
+    // M5 (`docs/design-m5.md`, section 13.2): the moderator of the template,
+    // when it has one, by the rules of a create.
+    check_new_moderator(&checked).map_err(|error| hub_error(COMMAND, error))?;
     let template = core
         .store()
         .save_template(name, &spec, replace)
@@ -222,5 +232,8 @@ pub async fn room_template_with(core: &Core, room_id: RoomId) -> Result<NewRoom,
         settings: rows.room.settings,
         agents,
         moderator: None,
-    })
+    }
+    // M5 (`docs/design-m5.md`, sections 6.3 and 13.3): the moderator row
+    // moves to `moderator`.
+    .upgraded())
 }

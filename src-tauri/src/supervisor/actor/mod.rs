@@ -436,6 +436,12 @@ pub(crate) struct ActorContext {
     pub(crate) workspace: Arc<dyn Workspace>,
     /// One worktree step at a time for each member.
     pub(crate) workspace_locks: WorkspaceLocks,
+    /// M5, temporary: `SupervisorOptions::gate` (`docs/design-m5.md`,
+    /// section 9.5), the name of the launch rule of the moderator (section
+    /// 10.1, issue 2.2). Issue 4.1 removes it.
+    // `allow`, not `expect`: issue 2.2 reads it and must not edit this line.
+    #[allow(dead_code, reason = "issue 2.2 of M5 reads it")]
+    pub(crate) gate: bool,
 }
 
 /// The worktree step of the start (`docs/design-m2.md`, sections 6.4 and
@@ -872,6 +878,9 @@ fn machine_setup(
         rules,
         last_route: loaded.member.status.route,
         start_limit: limits.start,
+        // M5 (`docs/design-m5.md`, section 10.1): issue 2.2 sets it from
+        // `is_moderator` with the gate switch on.
+        deny_requests: false,
     }
 }
 
@@ -1041,7 +1050,24 @@ async fn load(store: &Store, member: &MemberId) -> Result<Option<Loaded>, StoreE
     };
     let roster = store.members(&room.id).await?;
     let supervisor = store.supervisor();
-    let session = supervisor.open_session_of(member).await?;
+    let mut session = supervisor.open_session_of(member).await?;
+    // M5 (`docs/design-m5.md`, section 10.2, step 4): the start fact. An
+    // open session row with a lower `replace_count` than the member row is a
+    // session that was replaced: the actor ends it and never resumes it. It
+    // is the only place that ends the old row of a replace, and it also
+    // serves each crash case. The new session then opens with the count of
+    // this row (`launch_replace_count`) and the catch-up of the member row.
+    if let Some(open) = session
+        .as_ref()
+        .filter(|open| open.replace_count < row.replace_count)
+    {
+        tracing::info!(
+            member = %member,
+            "the open session was replaced; it ends, and a new session starts"
+        );
+        supervisor.end_session(&open.id).await?;
+        session = None;
+    }
     let facts = supervisor.start_facts(member).await?;
     Ok(Some(Loaded {
         member: row,
@@ -1728,7 +1754,12 @@ impl Actor {
         let messages = if count > 0 {
             self.ctx
                 .store
-                .messages_before(&self.room.id, self.member.joined_seq, count)
+                .messages_before(
+                    &self.room.id,
+                    &self.member.id,
+                    self.member.joined_seq,
+                    count,
+                )
                 .await
                 .map_err(read_failed)?
         } else {
@@ -1748,6 +1779,7 @@ impl Actor {
                 role: row.role.clone(),
                 kind: row.kind,
                 is_moderator: row.is_moderator,
+                prompt: None,
             })
             .collect();
         let items = messages
@@ -2400,6 +2432,8 @@ impl Actor {
                     ErrorKind::Other => "other",
                     ErrorKind::RateLimited { .. } => "rate_limited",
                     ErrorKind::ApiKeyRefused => "api_key_refused",
+                    // M5 (`docs/design-m5.md`, section 18).
+                    ErrorKind::HelperAgentStarted => "helper_agent_started",
                 };
                 let payload = json!({
                     "message": message,
@@ -2447,6 +2481,7 @@ impl Actor {
             | DriverEvent::TurnCompleted { .. }
             | DriverEvent::Compacted { .. }
             | DriverEvent::Exited { .. }
+            | DriverEvent::StoppedByApp
             | DriverEvent::InputsCancelled { .. } => {
                 tracing::debug!(member = %self.id(), "an event that has no transcript row");
             }
@@ -2888,6 +2923,7 @@ pub(crate) mod tests {
                 Arc::clone(&spawner),
             )),
             workspace_locks: WorkspaceLocks::default(),
+            gate: false,
         };
         (ctx, hub_rx, provider, fake)
     }
