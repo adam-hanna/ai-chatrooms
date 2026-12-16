@@ -165,8 +165,7 @@ pub(super) async fn adopt_first_turn(actor: &mut Actor) -> Result<(String, Strin
     };
     let catch_up = catch_up_input(
         &actor.ctx.store,
-        &actor.member.id,
-        &actor.member.name,
+        &actor.member,
         &room,
         &roster,
         actor.member.joined_seq,
@@ -195,8 +194,7 @@ pub(super) async fn start_fresh_first_turn(
         .map_err(read_failed)?;
     let catch_up = catch_up_input(
         &actor.ctx.store,
-        &actor.member.id,
-        &actor.member.name,
+        &actor.member,
         &room,
         &roster,
         room.next_seq,
@@ -226,11 +224,11 @@ async fn read_room(store: &Store, id: &RoomId) -> Result<Room, DriverError> {
 }
 
 /// The catch-up of the last `count` messages before `before`, with the
-/// active members (`docs/design-m2.md`, section 7.4).
+/// active members (`docs/design-m2.md`, section 7.4). `reader` is the member
+/// that gets it (M5: the reader of `Store::messages_before`).
 async fn catch_up_input(
     store: &Store,
-    reader: &crate::model::MemberId,
-    recipient: &str,
+    reader: &crate::model::Member,
     room: &Room,
     members: &[crate::model::Member],
     before: Seq,
@@ -239,7 +237,7 @@ async fn catch_up_input(
 ) -> Result<CatchUpInput, DriverError> {
     let messages = if count > 0 {
         store
-            .messages_before(&room.id, reader, before, count)
+            .messages_before(&room.id, &reader.id, before, count)
             .await
             .map_err(read_failed)?
     } else {
@@ -273,7 +271,7 @@ async fn catch_up_input(
         .collect();
     Ok(CatchUpInput {
         room_name: room.name.clone(),
-        recipient_name: recipient.to_owned(),
+        recipient_name: reader.name.clone(),
         roster,
         items,
         kind,

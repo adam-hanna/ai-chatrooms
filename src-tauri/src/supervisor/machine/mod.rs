@@ -6171,8 +6171,6 @@ mod tests {
         assert_eq!(MAX_RESTARTS_WITHOUT_TURN, MAX_RESTARTS_WITHOUT_PROGRESS);
     }
 
-    /// Issue #127: no text from a driver, a provider, the hub or a user gets
-    /// into a `Debug` output or a `Log` text, at any level.
     // ---- M5: a stop of the app and a helper agent (`docs/design-m5.md`, section 18) ----
 
     fn stopped_by_app() -> Input {
@@ -6520,6 +6518,8 @@ mod tests {
         assert!(!has_error(&effects));
     }
 
+    /// Issue #127: no text from a driver, a provider, the hub or a user gets
+    /// into a `Debug` output or a `Log` text, at any level.
     mod secrets {
         use super::*;
         use crate::hub::{RosterEntry, TurnItem};
