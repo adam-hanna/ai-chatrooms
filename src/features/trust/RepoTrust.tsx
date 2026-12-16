@@ -22,7 +22,7 @@ export const TRUST_LABEL = "Trust the settings of this repository";
 
 /** What the trust allows. */
 export const TRUST_ALLOWS =
-  "When you trust a repository, the CLIs of the agents load its settings files. These files can run programs on your computer and change what an agent does with no approval request, also on the presets Ask and Edit in worktree. Trust only a repository whose settings you know.";
+  "When you trust a repository, the CLIs of the agents load its settings files and instruction files. Its hooks can run programs on your computer. Its command rules can let matching commands run with no approval request, also on the presets Ask and Edit in worktree. Trust only a repository whose settings you know.";
 
 /**
  * Which files load (review P2-5): the files of the working folder of each

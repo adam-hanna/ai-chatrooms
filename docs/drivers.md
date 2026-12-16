@@ -3099,7 +3099,7 @@ This covers a member with a worktree (the worktree is the project root, because 
 
 ### Repository trust (#370)
 
-The owner decided on 2026-12-15 that the user decides the trust of the settings of each repository in the app; the default is "not trusted" (`docs/design-m4.md`, section 20). The driver gets `LaunchConfig.repo_trust` on each start and resume. Each row below is from the vendor documentation or source (section 20.3 of the design names each source). **Not tested live** (live checks T1 to T4, section 20.8).
+The owner decided on 2026-12-15 that the user decides the trust of the settings of each repository in the app; the default is "not trusted" (`docs/design-m4.md`, section 20). The driver gets `LaunchConfig.repo_trust` on each start and resume. Each row below is from the vendor documentation or source (section 20.3 of the design names each source). **Tested live** on 15 December 2026 with the groups `trust1` to `trust4` of `live_m4` (PR #373; section 20.8 of the design gives the result): the launch settings of each row, the loads of a trusted repository, and the absence of the project hooks, skills, output style, allow rule, `AGENTS.md` (`instructionSources`) and server of an untrusted one. **Not answered live:** whether the rule of an untrusted Codex repository applies (the agent never ran the command), and whether `CLAUDE.md` or `AGENTS.md` loads with `--setting-sources user` (the agent read them first, as the note tells it). For a trusted Claude Code repository the run showed that the committed allow rule does not apply; for a trusted Codex repository the rule let the command run with no request.
 
 | CLI | Not trusted | Trusted | Source |
 | --- | --- | --- | --- |
