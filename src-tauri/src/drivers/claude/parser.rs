@@ -1716,7 +1716,9 @@ fn error_of_failed_turn(
             plain_name(result.subtype.as_deref().unwrap_or("no subtype"))
         )
     } else {
-        truncate(text, MAX_ERROR_BYTES)
+        // #374 review (P1-1): the redaction before the cut, so that a cut
+        // never leaves a part of a token.
+        truncate(&redact_token_paths(text), MAX_ERROR_BYTES)
     };
     DriverEvent::Error {
         message,
@@ -1735,7 +1737,10 @@ fn key_refusal(result: &TurnResult, text: &str) -> Option<String> {
              credit to that account, or log in with your Claude subscription (`claude auth \
              login`), then click Retry. A wait does not help. To stop using the key, turn off \
              'Use my API key' in Settings, Providers.",
-            truncate(text.trim().trim_end_matches('.'), MAX_ERROR_BYTES)
+            truncate(
+                &redact_token_paths(text.trim().trim_end_matches('.')),
+                MAX_ERROR_BYTES
+            )
         ));
     }
     let refused = result.api_error_status == Some(STATUS_UNAUTHORIZED)
@@ -3901,6 +3906,36 @@ mod tests {
                 },
             ] if turn_id == turn => *kind,
             other => panic!("not a failed turn with one error: {other:?}"),
+        }
+    }
+
+    /// #374 review (P1-1): the error text of a failed turn is redacted
+    /// before its cut, so that the cut never leaves a part of a member
+    /// token. The cut of `MAX_ERROR_BYTES` falls 40 characters into the
+    /// token; also on the API-key route (the text of a refusal).
+    #[test]
+    fn the_error_of_a_failed_turn_keeps_no_part_of_a_token_at_its_cut() {
+        let token = "0123456789abcdef".repeat(4);
+        for path in ["/mcp/", "\\/mcp\\/"] {
+            let url = format!("http://127.0.0.1:1{path}");
+            for (key_route, start) in [(false, ""), (true, "Credit balance is too low ")] {
+                let pad = "x".repeat(MAX_ERROR_BYTES - start.len() - url.len() - 40);
+                let text = format!("{start}{pad}{url}{token}");
+                let mut parser = StreamParser::for_route(if key_route {
+                    crate::model::Route::ApiKey
+                } else {
+                    crate::model::Route::Subscription
+                });
+                let turn = parser.on_prompt_started(&InputId::from("in-1")).unwrap();
+                let parsed = feed(
+                    &mut parser,
+                    result_line(json!({"is_error": true, "terminal_reason": "api_error",
+                        "result": text})),
+                );
+                failed_with(&parsed, &turn);
+                let shown = format!("{:?}", events(&parsed));
+                assert!(!shown.contains(&token[..12]), "{shown}");
+            }
         }
     }
 

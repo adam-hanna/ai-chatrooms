@@ -91,6 +91,21 @@ pub const UNKNOWN_ITEM_NAME: &str = "unknown tool item";
 /// grow the transcript.
 pub const MAX_UNKNOWN_ITEMS_PER_TURN: usize = 8;
 
+/// #374 review (P3-4): the most rows of [`OTHER_ITEM_KINDS`] in one turn. A
+/// turn has far fewer in normal use; the bound stops a flood.
+pub const MAX_OTHER_ITEMS_PER_TURN: usize = 512;
+
+/// The two groups of item kinds with a bound of rows in each turn (#374).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowBound {
+    Other,
+    Unknown,
+}
+
+/// #374 review (P3-5): the start of the ID that the parser gives a
+/// `webSearch` item with the ID `""`.
+pub const ANONYMOUS_SEARCH_ID: &str = "webSearch-with-no-id";
+
 /// #374: the longest text in the input or the summary of an item of
 /// [`OTHER_ITEM_KINDS`], in bytes.
 const OTHER_TEXT_MAX_BYTES: usize = 1024;
@@ -220,6 +235,8 @@ pub struct ThreadParser {
     active: Option<Turn>,
     /// The tool items with a `ToolCall` and no `ToolResult`, by item ID.
     open_tools: HashMap<String, u64>,
+    /// #374: the parser ID of the started `webSearch` item with no ID.
+    anonymous_search: Option<String>,
     tool_seq: u64,
     /// Between `item/started` and `item/completed` of a `contextCompaction`.
     in_compaction: bool,
@@ -253,6 +270,8 @@ struct Turn {
     steers: Vec<InputId>,
     /// #374: the rows of unknown item kinds in this turn.
     unknown_items: usize,
+    /// #374 review (P3-4): the rows of [`OTHER_ITEM_KINDS`] in this turn.
+    other_items: usize,
 }
 
 impl Turn {
@@ -264,6 +283,7 @@ impl Turn {
             final_error: None,
             steers: Vec::new(),
             unknown_items: 0,
+            other_items: 0,
         }
     }
 
@@ -352,6 +372,7 @@ impl ThreadParser {
             expected: None,
             active: None,
             open_tools: HashMap::new(),
+            anonymous_search: None,
             tool_seq: 0,
             in_compaction: false,
             last_context_tokens: None,
@@ -961,7 +982,7 @@ impl ThreadParser {
             _ => Err(error.unwrap_or_else(|| {
                 format!(
                     "the compaction turn ended {} with no compaction",
-                    short(status.unwrap_or("with no status"))
+                    short_text(status.unwrap_or("with no status"))
                 )
             })),
         });
@@ -988,7 +1009,8 @@ impl ThreadParser {
         const WHAT: &str = "item/started";
         let item = item_member(params, WHAT)?;
         let kind = item_type(item, WHAT)?;
-        let mut unknown = false;
+        // #374: the bound of the rows of this item in its turn.
+        let mut bound = None;
         let (name, input) = match kind {
             "commandExecution" => {
                 let command =
@@ -1040,48 +1062,78 @@ impl ThreadParser {
             }
             other if is_item_without_event(other) => return Ok(Vec::new()),
             other => match other_item_call(other, item) {
-                Some(input) => (other.to_owned(), input),
+                Some(input) => {
+                    bound = Some(RowBound::Other);
+                    (other.to_owned(), input)
+                }
                 None => {
                     // #374: a later Codex version must not hide a tool use.
                     // The row has the kind and no content.
-                    unknown = true;
-                    (format!("{UNKNOWN_ITEM_NAME} {}", short(other)), json!({}))
+                    bound = Some(RowBound::Unknown);
+                    (unknown_item_name(other), json!({}))
                 }
             },
         };
-        let id = item_id(item, WHAT)?;
+        let Some(id) = self.item_id_or_anonymous(kind, item, WHAT, true)? else {
+            return Ok(Vec::new());
+        };
         let turn = turn_of_item(params, WHAT)?;
-        let Some(active) = self.active.as_mut().filter(|active| active.vendor == turn) else {
+        if !self.is_active(turn) {
             tracing::debug!(
                 item_type = short(kind),
                 "a tool item of a turn that is not active"
             );
             return Ok(Vec::new());
-        };
-        if self.open_tools.contains_key(id) {
+        }
+        if self.open_tools.contains_key(&id) {
             return Ok(Vec::new());
         }
-        if unknown {
-            if active.unknown_items >= MAX_UNKNOWN_ITEMS_PER_TURN {
+        if let (Some(bound), Some(active)) = (bound, self.active.as_mut()) {
+            let (count, max) = match bound {
+                RowBound::Other => (&mut active.other_items, MAX_OTHER_ITEMS_PER_TURN),
+                RowBound::Unknown => (&mut active.unknown_items, MAX_UNKNOWN_ITEMS_PER_TURN),
+            };
+            if *count >= max {
                 tracing::debug!(
                     item_type = short(kind),
-                    "too many items of unknown kinds in the turn; no row"
+                    "too many items of this kind group in the turn; no row"
                 );
                 return Ok(Vec::new());
             }
-            active.unknown_items += 1;
-            tracing::debug!(item_type = short(kind), "unknown Codex item type");
+            *count += 1;
+            if bound == RowBound::Unknown {
+                tracing::debug!(item_type = short(kind), "unknown Codex item type");
+            }
         }
-        self.remember_tool(id);
+        self.remember_tool(&id);
         // Issue #361: no member token in the transcript. The kept changes of
         // a file change (for its approval request) stay as they are.
         let mut input = input;
         redact_json_texts(&mut input, &redact_bus_url);
-        Ok(vec![DriverEvent::ToolCall {
-            id: id.to_owned(),
-            name,
-            input,
-        }])
+        Ok(vec![DriverEvent::ToolCall { id, name, input }])
+    }
+
+    /// The ID of an item. #374 review (P3-5): Codex gives a hosted web search
+    /// with no ID of its own the ID `""` (`core/src/event_mapping.rs`). Such a
+    /// `webSearch` gets an ID of the parser at `item/started` (`start`), and
+    /// its `item/completed` takes that ID back. `None`: an ID-less completed
+    /// search with no started one. Each other empty ID is an error.
+    fn item_id_or_anonymous(
+        &mut self,
+        kind: &str,
+        item: &Value,
+        what: &'static str,
+        start: bool,
+    ) -> Result<Option<String>, ProtocolError> {
+        if kind == "webSearch" && item.get("id").and_then(Value::as_str) == Some("") {
+            if start {
+                let id = format!("{ANONYMOUS_SEARCH_ID}-{}", self.tool_seq + 1);
+                self.anonymous_search = Some(id.clone());
+                return Ok(Some(id));
+            }
+            return Ok(self.anonymous_search.take());
+        }
+        item_id(item, what).map(|id| Some(id.to_owned()))
     }
 
     fn item_completed(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
@@ -1118,18 +1170,21 @@ impl ThreadParser {
             // an open `ToolCall` gives a result (below).
             other => other_item_result(other, item),
         };
-        let id = item_id(item, WHAT)?;
+        let Some(id) = self.item_id_or_anonymous(kind, item, WHAT, false)? else {
+            tracing::debug!("a web search result with no ID and no tool call");
+            return Ok(Vec::new());
+        };
         if kind == "fileChange" {
-            self.changes.retain(|(kept, _)| kept != id);
+            self.changes.retain(|(kept, _)| *kept != id);
         }
         // A result can arrive after `turn/completed` (#10). It needs only the
         // `ToolCall` of the same item.
-        if self.open_tools.remove(id).is_none() {
+        if self.open_tools.remove(&id).is_none() {
             tracing::debug!(item_type = short(kind), "a tool result with no tool call");
             return Ok(Vec::new());
         }
         Ok(vec![DriverEvent::ToolResult {
-            id: id.to_owned(),
+            id,
             ok,
             summary: truncate(&redact_bus_url(&summary)),
         }])
@@ -1509,7 +1564,7 @@ fn other_item_call(kind: &str, item: &Value) -> Option<Value> {
         item.get(key)
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
-            .map(|text| json!(cut(text, OTHER_TEXT_MAX_BYTES)))
+            .map(|text| json!(small_text(text)))
     };
     let number = |key: &str| item.get(key).filter(|value| value.is_u64()).cloned();
     let fields: Vec<(&str, Option<Value>)> = match kind {
@@ -1549,7 +1604,7 @@ fn receivers(item: &Value) -> Option<Value> {
         .iter()
         .filter_map(Value::as_str)
         .take(MAX_RECEIVERS)
-        .map(|id| json!(cut(id, OTHER_TEXT_MAX_BYTES)))
+        .map(|id| json!(small_text(id)))
         .collect();
     (!ids.is_empty()).then_some(Value::Array(ids))
 }
@@ -1581,7 +1636,7 @@ fn other_item_result(kind: &str, item: &Value) -> (bool, String) {
             true,
             item.get("kind")
                 .and_then(Value::as_str)
-                .map_or_else(|| "completed".to_owned(), |kind| short(kind).to_owned()),
+                .map_or_else(|| "completed".to_owned(), short_text),
         ),
         // A kind with no status (an image view, a sleep, a plan) completed.
         _ => match status {
@@ -1631,10 +1686,28 @@ fn web_search_text(item: &Value) -> String {
             .filter(|query| !query.is_empty())
             .map(|query| format!("search: {query}"))
     });
-    text.map_or_else(
-        || "completed".to_owned(),
-        |text| cut(&text, OTHER_TEXT_MAX_BYTES),
-    )
+    text.map_or_else(|| "completed".to_owned(), |text| small_text(&text))
+}
+
+/// #374 review (P1-1): a text of the input or of the result of an item of
+/// [`OTHER_ITEM_KINDS`]: the bus URL redacted first, then cut to
+/// [`OTHER_TEXT_MAX_BYTES`], so that a cut never leaves a part of a token.
+fn small_text(text: &str) -> String {
+    cut(&redact_bus_url(text), OTHER_TEXT_MAX_BYTES)
+}
+
+/// A short text from the CLI for an event (a status, a kind): the bus URL
+/// redacted first, then at most 64 bytes ([`short`]).
+fn short_text(text: &str) -> String {
+    short(&redact_bus_url(text)).to_owned()
+}
+
+/// #374: the name of the row of an unknown item kind. Each control
+/// character of the kind becomes `?`, after the redaction and before the
+/// cut.
+fn unknown_item_name(kind: &str) -> String {
+    let kind = redact_bus_url(kind).replace(char::is_control, "?");
+    format!("{UNKNOWN_ITEM_NAME} {}", short(&kind))
 }
 
 /// Cuts `text` to at most `max` bytes at a character boundary, with `…` after
@@ -1654,7 +1727,7 @@ fn status_text(status: &str) -> String {
     if status.is_empty() {
         "no status".to_owned()
     } else {
-        short(status).to_owned()
+        short_text(status)
     }
 }
 
@@ -3199,7 +3272,7 @@ mod tests {
             (calls, results),
             (MAX_UNKNOWN_ITEMS_PER_TURN, MAX_UNKNOWN_ITEMS_PER_TURN)
         );
-        // The known kinds have no such bound.
+        // The other kinds have their own bound.
         let more = item_line(
             &mut parser,
             "item/started",
@@ -3229,6 +3302,216 @@ mod tests {
             vec![]
         );
         assert!(!format!("{:?}", parser.open_tools).contains("SECRET"));
+        // #374 review (P3-1): a control character of a kind becomes `?`.
+        let events = item_line(
+            &mut parser,
+            "item/started",
+            "v2",
+            unknown(101, "evil\u{1b}[31m\nkind\u{7}"),
+        );
+        let [DriverEvent::ToolCall { name, .. }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(name, &format!("{UNKNOWN_ITEM_NAME} evil?[31m?kind?"));
+    }
+
+    /// #374 review (P3-4): a flood of items of the other kinds in one turn
+    /// gives at most `MAX_OTHER_ITEMS_PER_TURN` rows; the next turn has its
+    /// own bound.
+    #[test]
+    fn the_rows_of_the_other_kinds_in_a_turn_are_bounded() {
+        let mut parser = running();
+        let sleep = |id: usize| json!({ "type": "sleep", "id": format!("s{id}"), "durationMs": 1 });
+        let mut rows = 0;
+        for id in 0..MAX_OTHER_ITEMS_PER_TURN + 5 {
+            rows += item_line(&mut parser, "item/started", "v1", sleep(id)).len();
+            item_line(&mut parser, "item/completed", "v1", sleep(id));
+        }
+        assert_eq!(rows, MAX_OTHER_ITEMS_PER_TURN);
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        parser
+            .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v2" } }))
+            .unwrap();
+        parser
+            .on_notification("turn/started", &started("v2"))
+            .unwrap();
+        assert_eq!(
+            item_line(&mut parser, "item/started", "v2", sleep(0)).len(),
+            1
+        );
+    }
+
+    /// #374 review (P1-1, P2-1): each text of the input and of the result is
+    /// redacted before its cut, so that a cut never leaves a part of a member
+    /// token; each text is cut at a character boundary; the receivers are
+    /// bounded.
+    #[test]
+    fn the_texts_of_the_other_kinds_are_redacted_then_cut() {
+        // The cut of `OTHER_TEXT_MAX_BYTES` falls 40 characters into the
+        // token, in the two forms of the token path.
+        for path in ["/mcp/", "\\/mcp\\/"] {
+            let url = format!("http://127.0.0.1:1{path}");
+            let pad = "x".repeat(OTHER_TEXT_MAX_BYTES - url.len() - 40);
+            let long = format!("{pad}{url}{TOKEN}");
+            let mut parser = running();
+            let mut events = item_line(
+                &mut parser,
+                "item/started",
+                "v1",
+                json!({ "type": "webSearch", "id": "w", "query": long, "action": null }),
+            );
+            events.extend(item_line(
+                &mut parser,
+                "item/completed",
+                "v1",
+                json!({ "type": "webSearch", "id": "w", "query": "",
+                    "action": { "type": "openPage", "url": long } }),
+            ));
+            // A status in a summary (64 bytes) and an unknown kind in a name.
+            let status = format!("{}{url}{TOKEN}", "s".repeat(64 - url.len() - 20));
+            for (id, kind) in [("c", "collabAgentToolCall"), ("u", long.as_str())] {
+                let item = json!({ "type": kind, "id": id, "tool": "wait", "status": status });
+                events.extend(item_line(&mut parser, "item/started", "v1", item.clone()));
+                events.extend(item_line(&mut parser, "item/completed", "v1", item));
+            }
+            assert_eq!(events.len(), 6, "{events:?}");
+            let shown = format!("{events:?}");
+            assert!(!shown.contains(&TOKEN[..12]), "{shown}");
+            assert!(
+                shown.contains(crate::bus_mcp::tokens::TOKEN_MARK),
+                "{shown}"
+            );
+        }
+
+        // A long text is cut: the input of each kind and the result.
+        let mut parser = running();
+        let long = "p".repeat(3 * OTHER_TEXT_MAX_BYTES);
+        let cut_text = format!("{}…", "p".repeat(OTHER_TEXT_MAX_BYTES));
+        let events = item_line(
+            &mut parser,
+            "item/started",
+            "v1",
+            json!({ "type": "subAgentActivity", "id": "a", "kind": long,
+                "agentPath": long, "agentThreadId": long }),
+        );
+        let [DriverEvent::ToolCall { input, .. }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        for key in ["kind", "agentPath", "agentThreadId"] {
+            assert_eq!(input[key], json!(cut_text), "{key}");
+        }
+        for (kind, key) in [
+            ("imageView", "path"),
+            ("dynamicToolCall", "namespace"),
+            ("functionCallOutput", "name"),
+            ("webSearch", "query"),
+        ] {
+            let events = item_line(
+                &mut parser,
+                "item/started",
+                "v1",
+                json!({ "type": kind, "id": format!("{kind}-1"), key: long }),
+            );
+            let [DriverEvent::ToolCall { input, .. }] = events.as_slice() else {
+                panic!("{events:?}");
+            };
+            assert_eq!(input[key], json!(cut_text), "{kind}");
+        }
+
+        // The cut falls inside a character of two bytes: it moves back to
+        // the start of that character.
+        let odd = format!("a{}", "é".repeat(OTHER_TEXT_MAX_BYTES));
+        let events = item_line(
+            &mut parser,
+            "item/started",
+            "v1",
+            json!({ "type": "imageView", "id": "odd", "path": odd }),
+        );
+        let [DriverEvent::ToolCall { input, .. }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let path = input["path"].as_str().unwrap();
+        assert_eq!(
+            path,
+            format!("a{}…", "é".repeat(OTHER_TEXT_MAX_BYTES / 2 - 1))
+        );
+
+        // At most `MAX_RECEIVERS` receivers, in the input and in the result.
+        let ids: Vec<String> = (0..MAX_RECEIVERS + 10).map(|n| format!("t-{n}")).collect();
+        let collab = |status: &str| {
+            json!({ "type": "collabAgentToolCall", "id": "many", "tool": "wait",
+                "status": status, "receiverThreadIds": ids })
+        };
+        let mut events = item_line(&mut parser, "item/started", "v1", collab("inProgress"));
+        events.extend(item_line(
+            &mut parser,
+            "item/completed",
+            "v1",
+            collab("completed"),
+        ));
+        let [
+            DriverEvent::ToolCall { input, .. },
+            DriverEvent::ToolResult { summary, .. },
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(input["receivers"].as_array().unwrap().len(), MAX_RECEIVERS);
+        assert_eq!(
+            summary,
+            &format!("completed\nreceivers: {}", ids[..MAX_RECEIVERS].join(", "))
+        );
+    }
+
+    /// #374 review (P3-5): a hosted web search with the ID `""` still gives
+    /// a row, with an ID of the parser that its result takes back.
+    #[test]
+    fn a_web_search_with_no_id_still_gives_a_row() {
+        let mut parser = running();
+        let search = |query: &str, action: Value| json!({ "type": "webSearch", "id": "", "query": query, "action": action });
+        let mut events = item_line(&mut parser, "item/started", "v1", search("", Value::Null));
+        events.extend(item_line(
+            &mut parser,
+            "item/completed",
+            "v1",
+            search("q", json!({ "type": "search", "query": "q" })),
+        ));
+        let [
+            DriverEvent::ToolCall { id: call, name, .. },
+            DriverEvent::ToolResult {
+                id: result,
+                summary,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(name, "webSearch");
+        assert!(call.starts_with(ANONYMOUS_SEARCH_ID), "{call}");
+        assert_eq!(call, result);
+        assert_eq!(summary, "search: q");
+        assert!(parser.open_tools.is_empty());
+        // A completed search with no ID and no started one gives nothing.
+        assert_eq!(
+            item_line(
+                &mut parser,
+                "item/completed",
+                "v1",
+                search("q", Value::Null)
+            ),
+            vec![]
+        );
+        // An empty ID of another kind is still an error.
+        let line = json!({ "method": "item/started", "params": { "threadId": "t",
+            "turnId": "v1", "item": { "type": "imageView", "id": "", "path": "/p" } } })
+        .to_string();
+        let Ok(Incoming::Notification { method, params }) = parse_line(&line) else {
+            panic!("not a notification");
+        };
+        assert!(parser.on_notification(&method, &params).is_err());
     }
 
     #[test]
