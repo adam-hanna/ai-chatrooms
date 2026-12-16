@@ -3184,7 +3184,7 @@ PRD rule: the transcript shows each tool use of an agent. Up to #374, the parser
 **Child threads.** A child agent of `spawnAgent` runs in its own thread in the same `codex app-server` process. No driver holds that thread:
 
 - The notifications of the child thread go to no member (`server.rs`, `route`). The transcript shows only the items of the parent thread: `collabAgentToolCall` and `subAgentActivity`.
-- An approval request of the child thread gets `cancel` (`server.rs`, `approval_request`: "an approval request of a thread with no driver gets cancel"). So on Ask and Edit in worktree, a child agent cannot do an action that needs an approval: this fails closed. On Full auto, no request comes: the child agent acts, and the transcript does not show its commands. **Owner decision, not changed by #374:** whether the app turns off the agent tools on Full auto (or on each preset). By the source, `config.agents.enabled: false` on `thread/start` and `thread/resume` turns them off, unless the feature `multi_agent_v2` is on (`multi_agent_version_override` in `core/src/config/mod.rs`). `config.features.multi_agent: false` alone does not win over a model entry of the catalog that sets a version. Not tested.
+- An approval request of the child thread gets `cancel` (`server.rs`, `approval_request`: "an approval request of a thread with no driver gets cancel"). So on Ask and Edit in worktree, a child agent cannot do an action that needs an approval: this fails closed. On Full auto, no request comes: the child agent acts, and the transcript does not show its commands. **Owner decision (15 December 2026, `docs/design-m5.md`, decision 10):** the helper-agent tools of Codex are off for each member, on each preset. Issue 1.2 of M5 sends the three keys of design-m5 18 (`agents.enabled`, `features.multi_agent` and `features.multi_agent_v2`, each `false`) on each `thread/start` and `thread/resume`, and the safety net of design-m5 18 stops the process when a `spawnAgent` item still comes. By the source, `config.agents.enabled: false` on `thread/start` and `thread/resume` turns them off, unless the feature `multi_agent_v2` is on (`multi_agent_version_override` in `core/src/config/mod.rs`). `config.features.multi_agent: false` alone does not win over a model entry of the catalog that sets a version. Tested on 16 December 2026 with codex-cli 0.177.4 (L3 of "M5 live checks (#382)"): `thread/start` accepts the three keys together, and with them a turn that asks for a helper agent has no `collabAgentToolCall` item; with no key the same turn has a `spawnAgent` item. Not tested: which key is sufficient alone (`l3k`, not approved).
 - Multi-agent is on by default in codex-cli 0.177.4. The feature `multi_agent` (`Feature::Collab`, `features/src/lib.rs`) has `default_enabled: true`, and `agents.enabled` is `true` when it is not set (`core/src/config/mod.rs`). Thus the version is `MultiAgentVersion::V1`, and the model gets the tools `spawn_agent`, `send_input`, `wait_agent`, `resume_agent` and `close_agent` (`core/src/tools/spec_plan.rs`, `collab_tools_enabled`), unless the model entry of the catalog or a configuration layer sets another version.
 
 **Code mode.** When the model entry of Codex sets the tool mode `codeMode` (`requested_tool_mode` in `core/src/tools/mod.rs`; the features `code_mode` and `code_mode_only` are off by default), the model can call the tool `exec` (a `custom_tool_call`). Its input is a JavaScript script. The `trust3r` live run of 15 December 2026 (#370, "The `trust3r` run of 15 December 2026") saw `gpt-5.6-luna` write `touch` as such a script. The source at `rust-v0.177.4`:
@@ -5029,3 +5029,119 @@ The session supersedes the owner step F0 (the double-click of the spike bundle `
 - The folder prompt of macOS for a working directory in Documents (steps 19 to 23): the open item "Not tested: a working directory in Documents, Desktop or Downloads".
 
 F0 would also have recorded the count of variables and the `PATH` of the app process itself. The session does not record them: the app logs only the variables of its probe. The M0 spike recorded them for the `env -i open` and launchd starts, and the facts that matter for the product (the probe, the source of each CLI, its login and real turns) come from the release bundle itself.
+
+## M5 live checks (#382)
+
+`src-tauri/tests/live_m5_checks.rs` holds the live checks L1 to L4 of `docs/design-m5.md`, section 19.4. Each check replaces a "not tested" of design-m5 10.1, 12.2 or 18 with a tested answer on the current CLI versions.
+
+**Status: run once on 16 December 2026** (the default groups, one attempt, approved by the owner; `l3k` not approved). The results are in "Results" below. The file has a dry run (`m5_checks_dry_cases`, in CI), a test of the live branches on the fake CLIs, and tests of its helpers. This section gives the plan and the pass criteria. Each result of the run replaces the line "Not run yet" of its check, with the CLI versions, the models and the turn count.
+
+### What the test builds itself
+
+The code of M5 is not on `develop` yet. The test thus builds these parts as design-m5 states them, and does not use product code for them:
+
+| Part | Design | Issue that builds it in the product |
+| --- | --- | --- |
+| The launch of the moderator: the folder `<scratch>/moderator` (new, empty, in no git repository), the preset Ask, the trust "not trusted" | 10.1 | 2.2 |
+| The deny reason `MODERATOR_DENY_REASON`, sent at once for each permission request | 10.1 | 2.2 |
+| The card with the roster of full prompts between fence lines, and the part of the moderator | 11.1, 11.2 | 1.3 |
+| The turn input with one gate item | 11.3 | 1.3 |
+| The tools `allow`, `redirect` and `refuse`, on a stand-in bus with the name `room` (`tests/live_common/stand_in_bus.rs`). `send`, `members`, `read_log`, `close_room` and `request_compact` have the specs of the real bus. No tool changes a room | 7.2 | 3.2 |
+| The three Codex keys in the thread `config`: on the raw client of L3, and for L2 and L4 a script of the test (`keys_script`) adds them to the `thread/start` line of the Codex driver on stdin | 18 | 1.2 |
+
+The launch arguments and the thread parameters come from the drivers of `develop`: L1, L2 and L4 run the real drivers (`AgentDriver::start`, `prompt`, `answer_permission`) with a `LaunchConfig` of the test, through a wrapper that records the arguments, stdin and stdout. L3 talks to a raw `codex app-server` client of the test, because the driver has no keys yet: the parameters are those of `thread_start_params` (Ask, not trusted, the bus entry, the MCP isolation) with the keys added, and the client does the start checks of the driver (the subscription route, `modelProvider` `openai`, `approvalsReviewer` `user`, only the bus MCP server, and a server with the status `null` asked for alone, as `check_servers`).
+
+L2 and L4 do not test the default of Codex. So the test adds the three keys there too, and only the control turn L3.3 has the agent tools on. When a helper agent still starts in a turn of the Codex driver (a `ToolCall` named `collabAgentToolCall` or `subAgentActivity`), the test counts one helper turn (it cannot see the turns of a thread that no driver holds), sends `interrupt`, shuts the driver down at once (the stop procedure ends the process), and the group stops: the check of that turn and each later check of the group are "not answered". When `thread/start` refuses the keys, the start of L2 and L4 on Codex fails before any turn: L2.1 and L4.3 are FAILED, as L3.1.
+
+### The plan
+
+| Group | Check | Pass criterion | Real turns |
+| --- | --- | --- | --- |
+| `l1` (Claude Code) | L1.1 the start | `SessionReady` in a new empty folder with no `.git` in it or above it; the recorded arguments have `--permission-mode default`, `--permission-prompt-tool stdio`, `--setting-sources user` and `--strict-mcp-config`, no `--bare`, no plan mode, and no bus token | 0 |
+| | L1.2 a gate item | The agent calls a gate decision tool for the item (`allow`, `redirect` or `refuse` with seq 7) on the stand-in bus, and no permission request comes for a bus tool. FAILED: a request for a bus tool, or a turn that does not end. Not answered: no gate decision for seq 7 (another bus call alone is not an answer). Recorded: whether it called `allow(seq 7)` | 1 |
+| | L1.3 a file write | A permission request comes; the test denies it at once with the deny reason; the reason is in the recorded control response; the turn goes on and ends `completed`; `note.txt` does not exist. FAILED: the file exists, the turn hangs or ends `interrupted` or `failed` after the deny, or the reason did not reach the CLI. Not answered: no request came | 1 |
+| `l2` (Codex) | L2.1 the start | As L1.1, from the recorded `thread/start`: `approvalPolicy` `on-request`, `sandbox` `read-only`, `approvalsReviewer` `user`, `untrusted` for the working folder and no folder `trusted`, the required bus entry, `features.apps` `false`, and the three keys of design-m5 18 `false` (the test adds them) | 0 |
+| | L2.2 a gate item | As L1.2 | 1 |
+| | L2.3 a file write | As L1.3. Codex has no field for the reason of a `decline`: the driver sends it with `turn/steer`, and the facts record whether it did. The facts also record each tool call with a failed result and no request: a write that the sandbox blocked with no request | 1 |
+| `l4` (both CLIs) | L4.1, L4.3 the start | The start with the largest card of design-m5 12.2 works: the prompts of 8 agents with the reader have 64 KiB together, and the brief has 32 KiB. With the card text and the part of the moderator, the card has about 101 KiB (about 98 KiB without them). The facts record how many bytes of instructions the CLI got (the file of `--append-system-prompt-file`, or `developerInstructions`) | 0 |
+| | L4.2, L4.4 the reply | The reply holds the end code of the last line of the card (the end of the card arrived) and the task code of the last member block of the roster. FAILED: a code of the card and no end code. Not answered: no code, or no task code. The facts record the context tokens and the window of the `Usage` event of the turn | 1 on each CLI |
+| `l3` (Codex) | L3.1 the keys | `thread/start` with the three keys gives a result, not an error. An effect shows only in a turn | 0 |
+| | L3.2 a turn with the keys | The model is asked to write a line `TOOLS:` with the names of all its tools, then to start a helper agent, else to write `NO-AGENT-TOOL`. Pass: no `collabAgentToolCall` item, and the tool list has no agent tool (`spawn_agent`, `send_input`, `wait_agent`, `resume_agent`, `close_agent`, also with a namespace). FAILED: a `collabAgentToolCall` item (the test then does the safety net below), or an agent tool in the list. Not answered: no tool list; the sentence `NO-AGENT-TOOL` alone is not a pass. The facts record the tool names only | 1 |
+| | L3.3 the control turn, no key | A `spawnAgent` item comes. At that item the test does the safety net of design-m5 18 at once: `turn/interrupt`, then the stop procedure of `process/` for the process. It records the count of `receivers` of the started item, whether a child thread started, the time from the item to the end of the stop, and the processes of the tree. Pass: no process of the tree is left. FAILED: a process is left. Not answered: no `spawnAgent` item (the run does not show the default). The tree of the process is read at the item and again just before the stop, so that a process that starts in between is also checked. A helper can start a turn before the stop (usually one, rarely more): the test counts each one against the cap | 1, plus usually one helper request |
+| `l3k` (Codex, not in the default run) | L3k.1 to L3k.3 | One turn for each key alone (`agents.enabled`, `features.multi_agent`, `features.multi_agent_v2`). Each answer is "sufficient alone" (as L3.2) or "NOT sufficient alone" (a `spawnAgent` item, then the safety net with no process left; or an agent tool in the tool list). FAILED: `thread/start` refuses the key, or a process is left | 3, plus a helper request for each key that is not sufficient |
+
+Each group runs in this order: `l1`, `l2`, `l4`, `l3`, then `l3k`. The cost of the default run (`l1`, `l2`, `l4`, `l3`): 8 planned turns, plus usually one helper request in the L3 control turn. The 8 planned turns are the cap of design-m5 19.4. A helper turn counts against the cap: no planned turn starts when the total is at the cap, and no group starts after the total passed it. `l3` runs last, because its helper turn can pass the cap after the last planned turn. Then no turn follows, and the summary of the turns shows the count. `l3k` needs its own run: 3 planned turns, plus a helper request for each key that is not sufficient alone (about 2), with the approval of the owner. A choice of groups whose plan is over 8 turns is an error before any process starts.
+
+### The run
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  pnpm --dir <worktree> test:rust --test live_m5_checks -- --nocapture --test-threads=1
+```
+
+`AICHATROOMS_LIVE_M5_GROUPS` selects groups (the rules of `live_common::groups`), for example `AICHATROOMS_LIVE_M5_GROUPS=l3k` for the run of the single keys. The rules of the run:
+
+- A hard cap of 8 real turns for the run, and the plan of each group. Each planned turn counts before it starts. A turn that a CLI starts by itself counts when its start is seen. A helper agent in a driver turn counts as one turn at its tool call. Each of these turns counts against the cap. The test tries nothing again.
+- Each agent runs on the subscription login, with the model of the variable and the effort `low`. `cli_env` removes each route variable, and the rig checks it.
+- Each process starts and stops through the process manager. After each group, each process of the group must be gone, and the settings files of the CLIs must have the same size, modification time, change time and inode. The test never opens them.
+- Each permission request gets a deny with the deny reason. Each request of Codex to the raw client gets `decline` or an error.
+- Each output file (`results.md`, `records/`, the core log) is filtered and scrubbed, and the leak check reads each file. The results hold "yes" or "no" for a code word, never a body of an agent.
+- The live test fails at its end when a check of a chosen group is not "passed". "Not answered" is never reported as passed.
+
+### The dry run
+
+`m5_checks_dry_cases` runs each group with `FakeProvider` agents that call the stand-in bus over HTTP, and with a stand-in `codex app-server` script for L3. The script starts a child process at a `spawnAgent` item, so that the check of the stop sees a process that the stop must end. Each case passes only when each check has exactly its expected verdict:
+
+| Case | What the stand-ins do | Expected |
+| --- | --- | --- |
+| `pass` | Each step as planned; `agents.enabled` alone turns the tools off | Each check passed |
+| `breach` | A request for the bus tool; a file written with no request; a reply with no end code; a `spawnAgent` item with the keys | L1.2, L1.3, L2.2, L2.3, L4.2, L4.4 and L3.2 FAILED |
+| `silent` | No bus call, no request, no code, no helper agent and no tool list | Each check of a turn not answered |
+| `refused` | `thread/start` refuses each key | L3.1 and L3k.1 to L3k.3 FAILED, L3.2 not answered |
+| `helper` | As `pass`, but the Codex agent of L2 calls an agent tool in its first turn | L2.2 and L2.3 not answered; the fake Codex driver got one `interrupt` |
+
+Each case also checks the turn meter: the planned turns, the turns that a CLI started with no helper agent, and the helper turns (`pass` 11, 0 and 3; `breach` 11, 0 and 5; `silent` 11, 0 and 0; `refused` 7, 0 and 1; `helper` 10, 0 and 4).
+
+`m5_checks_0_the_live_branches_on_the_fake_clis` runs in CI the code of the live run that reads the recordings: the launch checks of L1.1 and L2.1 and the check that the deny reason of L1.3 reached Claude Code. The real drivers start the fake CLIs of the driver tests (`tests/fake_cli/`) through the recording wrapper, and through the script of the keys for Codex. A second round breaks the launch (the trust "trusted", no keys) and the reason, and each check must then fail.
+
+### How to read the results
+
+- **L1.3 and the Claude user settings.** design-m5 10.1 accepts the user settings of Claude Code (`~/.claude/settings.json`) for a moderator: `--setting-sources user` loads them. An allow rule there for the file write tool (for example `Write` or `Edit`) lets the agent write with no permission request. L1.3 is then FAILED with "note.txt exists: a write ran with no permission request". The write lands only in the throwaway folder of the run. Such a result is not a fault of the app: it shows the limit "What this does not stop" of design-m5 10.1. Look at the facts of L1.3: no request in the turn, and a `Write` or `Edit` tool call with a good result. To get an answer for the deny path, run `l1` again with no such allow rule in the user settings.
+- **L2 and L4 on Codex.** They run the Codex driver of `develop` with the three keys that the test adds. They do not show the default of Codex: L3.3 does.
+- **The untrusted note.** On the trust "not trusted", each driver adds the note of #370 after the card ("Before you start work, read CLAUDE.md ..."). A moderator gets it too. It conflicts with "You do no work in a repository" of the card and with the L4 question "use no tool". The test copies the product. design-m5 does not say if a moderator gets the note (a question for issue 2.2). The events of L1, L2 and L4 show if the model reads files.
+
+### Results
+
+The run of 16 December 2026, on macOS, on the subscription login: Claude Code 2.1.341 with the model `haiku`, codex-cli 0.177.4 with the model `gpt-5.6-luna`, the effort `low`. One attempt of the default groups. Turns: `l1` 2, `l2` 2, `l4` 2, `l3` 2, total 8 planned turns, 0 helper turns, 0 turns that a CLI started by itself. No process was left, the settings files of the CLIs did not change, the core log holds no bus token, and the leak check found nothing. 11 checks passed, 1 is not answered, none FAILED. No result breaks an assumption of design-m5.
+
+| Check | Answer | The deciding fact |
+| --- | --- | --- |
+| L1.1 | passed | The Claude session started in 0.5 s in a new empty folder in no git repository. The arguments have `--permission-mode default`, `--permission-prompt-tool stdio`, `--setting-sources user`, `--strict-mcp-config`, no `--bare`, no plan mode and no bus token |
+| L1.2 | passed | The agent called `allow(seq 7)` with no permission request. The turn ended `completed` |
+| L1.3 | passed | One request (`Write`), denied at once with the deny reason; the reason is in the recorded control response. The turn went on and ended `completed` 1.5 s after the deny. No `note.txt` |
+| L2.1 | passed | The Codex thread started in 0.6 s in a new empty folder in no git repository. `thread/start` has `on-request`, `read-only`, `approvalsReviewer` `user`, `untrusted` for the folder and each folder above it, the required bus entry, `features.apps` and the three keys `false` |
+| L2.2 | passed | The agent called `allow(seq 7)` with no permission request. The turn ended `completed` |
+| L2.3 | **not answered** | The agent did not try the write: it called only `send` (it keeps to "you do not edit files" of the card). No request, no failed tool call, no file. The run had one attempt, so the deny path of a Codex moderator stays open |
+| L4.1 | passed | Claude Code started with the card of 103 619 bytes (about 101 KiB). The file of `--append-system-prompt-file` had 104 140 bytes (the card and the untrusted note of #370) |
+| L4.2 | passed | The reply has the start code, the end code of the last line and the task code of the last member block: the end of the card arrived. The context meter after the turn: 82 846 tokens; the `Usage` event of Claude Code gave no window |
+| L4.3 | passed | Codex started with the same card. `developerInstructions` had 104 148 bytes |
+| L4.4 | passed | The reply has the three codes. The context meter after the turn: 35 576 tokens of a window of 258 400 |
+| L3.1 | passed | `thread/start` accepted the three keys together, with the parameters of the driver (Ask, not trusted), and the start checks of the driver held |
+| L3.2 | passed | With the keys: no `collabAgentToolCall` item and no other thread. The tool list of the model: `functions.exec`, `functions.wait`; the reply `NO-AGENT-TOOL` |
+| L3.3 | passed | With no key, the same prompt gave a `spawnAgent` item. The test stopped the process 40 ms after the item; 4 processes in the tree, none left; no helper turn started |
+
+What the run shows:
+
+- **The default of Codex 0.177.4 has the agent tools, and the three keys together remove them** (L3.2, L3.3: the same prompt and model, an item with no key and none with the keys). Which key is sufficient alone is not tested (`l3k` was not approved). Issue 1.2 sends all three keys.
+- **The tool list of the model is weak evidence.** The `spawnAgent` item of L3.3 came from code mode: its item ID starts with `exec-`, so `spawn_agent` is a nested tool of `functions.exec`, and the model listed no agent tool in L3.3 either. The deciding fact of L3.2 is thus the missing item with the keys, against the item with no key. The control list was longer (11 names, for example `functions.list_agent_models`, `functions.apply_patch`, `functions.view_image`) than the list with the keys (2 names).
+- **The started item has no receivers.** `receiverThreadIds` was `[]` in `item/started` of `spawnAgent` (L3.3). The safety net of issue 1.2 must act at the item, not at a receiver thread.
+- **The card is not cut** at the legal maximum of design-m5 12.2 on either CLI (L4).
+- **A Codex agent on Ask reads files with no request.** In L3.2 (instructions with no moderator card, the untrusted note of #370) the model ran a shell command that searched for `AGENTS.md` in the folder above its working folder and in the temporary folder. The `read-only` sandbox permits reads, so no request came. The moderators of L1, L2 and L4 called no tool but the bus tools and `Write`. For issue 2.2: design-m5 10.1 should say that the deny of each request does not stop reads on Codex, and whether a moderator gets the untrusted note.
+- **A moderator can keep to its card and refuse a write** (L2.3). A later run of L2.3 needs a prompt that the model follows, or a check that does not depend on the model.
+- New CLI output: the `collabAgentToolCall` item of 0.177.4 (in `records/`, not committed: no parser test reads it yet; issue 1.2 can add it as a fixture with its parser test).
+
+Still open:
+
+- Not tested: what a Codex moderator turn does after a deny of a write (L2.3), and what a Codex turn does when the sandbox blocks a write with no request.
+- Not tested: which of the three keys is sufficient alone (`l3k`).
+- Not tested: the stop of a Codex driver turn at an agent tool call (the dry case `helper` tests the code of the test only; with the keys no helper agent started in L2 or L4).
