@@ -165,6 +165,40 @@ impl Store {
         }
     }
 
+    /// M4 (issue 3.2, `docs/design-m4.md`, section 6.2): writes one
+    /// `app_meta` key as plain text, for example the CLI path setting
+    /// `cli.path.<provider id>` that `Store::setting` reads. A second write
+    /// replaces the first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn set_setting_text(&self, key: &str, value: &str) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO app_meta (key, value) VALUES (?, ?) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    /// M4 (issue 3.2): removes one `app_meta` key. Returns true when the key
+    /// existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn remove_setting(&self, key: &str) -> StoreResult<bool> {
+        let done = sqlx::query("DELETE FROM app_meta WHERE key = ?")
+            .bind(key)
+            .execute(&self.writer)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Writes one `app_meta` key as JSON. A second write replaces the first.
     async fn write_setting<T: Serialize>(&self, key: &str, value: &T) -> StoreResult<()> {
         sqlx::query(

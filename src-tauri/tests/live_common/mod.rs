@@ -181,8 +181,11 @@ pub fn work_dir() -> tempfile::TempDir {
         !canonical.starts_with(repo_root.canonicalize().unwrap()),
         "the working directory must be outside the repository"
     );
+    // No API key of a live run reaches a helper process.
     let status = std::process::Command::new("git")
         .args(["init", "-q"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
         .current_dir(dir.path())
         .stdin(std::process::Stdio::null())
         .status()

@@ -1897,6 +1897,59 @@ mod tests {
         }
     }
 
+    /// #371: a refused API key (as a login error) with a held steer, and
+    /// with a steer in the running turn: each input goes back with no
+    /// counted attempt, the member is in `error` with the kind of the
+    /// event, and no claim and no timer of the held steer stay.
+    #[test]
+    fn a_credential_error_returns_each_steered_input_with_no_attempt() {
+        use crate::drivers::ErrorKind;
+        use crate::model::MemberErrorKind;
+        for (kind, member_kind) in [
+            (ErrorKind::LoginNeeded, MemberErrorKind::LoginNeeded),
+            (ErrorKind::ApiKeyRefused, MemberErrorKind::ApiKeyRefused),
+        ] {
+            let event = || {
+                Input::Driver(DriverEvent::Error {
+                    message: "refused".to_owned(),
+                    kind,
+                    recoverable: false,
+                })
+            };
+            for mut m in [held(), steered()] {
+                let effects = run(&mut m, event());
+                for effect in &effects {
+                    if let Effect::FinishInputs { outcome, .. } = effect {
+                        assert_eq!(
+                            *outcome,
+                            InputOutcome::Retry {
+                                count_attempt: false
+                            },
+                            "{effects:?}"
+                        );
+                    }
+                }
+                let returned: Vec<&InputId> = effects
+                    .iter()
+                    .flat_map(|effect| match effect {
+                        Effect::FinishInputs { inputs, .. } => inputs.iter().collect(),
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                assert!(returned.contains(&&id(2)), "{kind:?}: {effects:?}");
+                assert!(!m.steer.steer_held());
+                assert!(
+                    !effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::WakeAt { .. } | Effect::Claim(_))),
+                    "{effects:?}"
+                );
+                assert_eq!(m.state(), MemberState::Error);
+                assert_eq!(m.status().error.map(|error| error.kind), Some(member_kind));
+            }
+        }
+    }
+
     #[test]
     fn row_19_an_exit_with_a_held_steer_returns_it_with_no_attempt() {
         let mut m = held();

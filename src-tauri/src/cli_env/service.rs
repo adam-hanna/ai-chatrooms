@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -37,9 +38,11 @@ use super::{
     probe_login_shell_with,
 };
 use crate::catalog::{Catalog, ProviderEntry};
-use crate::drivers::{Capabilities, DriverFactory};
+use crate::drivers::{Capabilities, DriverFactory, ProviderDescriptor};
 use crate::events::{EventSink, UiEvent};
-use crate::model::{CredentialState, ProviderId, ProviderInstall, ProviderStatus, Route};
+use crate::model::{
+    CliSource, CredentialState, ProviderId, ProviderInstall, ProviderStatus, Route,
+};
 use crate::process::launcher::PIPE_GRACE;
 use crate::process::{
     ChildControl, ChildSpec, ExitInfo, GracefulSignal, ManagedChild, ProcessSpawner, platform,
@@ -59,10 +62,39 @@ const MAX_VERSION_CHARS: usize = 200;
 /// The prefix of the setting that holds the path of a CLI.
 const SETTING_PREFIX: &str = "cli.path.";
 
+/// Why `set_cli_path` refused a path (`docs/design-m4.md`, section 6.2).
+#[derive(Debug, thiserror::Error)]
+pub enum CliPathError {
+    #[error("unknown provider {0}")]
+    UnknownProvider(ProviderId),
+    /// Not an absolute path to an executable regular file.
+    #[error("{} is not an executable file", .0.display())]
+    NotExecutable(PathBuf),
+    /// The setting is text: a path that is not valid UTF-8 cannot go in it.
+    #[error("the path of the file is not valid text")]
+    NotText,
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
+}
+
 /// The factories, the agent environment and the provider statuses.
 pub struct ProviderService {
     factories: Vec<Arc<dyn DriverFactory>>,
     env: Arc<AgentEnv>,
+    /// M4: the keyed environment of each provider whose `key_variables`
+    /// has a variable in the probe result: the stripped environment plus
+    /// those variables (`docs/design-m4.md`, section 6.3, step 5). Only the
+    /// drivers of that provider get it, and only on the API-key route. It
+    /// is never logged.
+    keyed: BTreeMap<ProviderId, Arc<AgentEnv>>,
+    /// One refresh at a time. A "Check again" while a refresh runs joins it
+    /// (`docs/design-m4.md`, section 6.2).
+    refresh_lock: tokio::sync::Mutex<()>,
+    /// The count of refreshes that ended.
+    refreshes: AtomicU64,
+    /// Held while the file panel of "Choose CLI…" is open: one panel at a
+    /// time (the review of PR #349, P3-4).
+    panel: tokio::sync::Mutex<()>,
     store: Store,
     events: Arc<dyn EventSink>,
     /// The spawner of the core: each CLI run is a recorded child.
@@ -134,16 +166,35 @@ impl ProviderService {
             .iter()
             .flat_map(|factory| factory.descriptor().route_variables.iter().copied())
             .collect();
-        let env = build_agent_env(base, &route_variables, shell.as_deref());
+        // The key variables of each provider, from the probe result, before
+        // the build removes them (`docs/design-m4.md`, section 6.3, step 5).
+        let keys: Vec<(ProviderId, Vec<(OsString, OsString)>)> = factories
+            .iter()
+            .map(|factory| {
+                let descriptor = factory.descriptor();
+                (descriptor.id.clone(), key_values(&base, descriptor))
+            })
+            .filter(|(_, values)| !values.is_empty())
+            .collect();
+        let env = Arc::new(build_agent_env(base, &route_variables, shell.as_deref()));
+        let keyed: BTreeMap<ProviderId, Arc<AgentEnv>> = keys
+            .into_iter()
+            .map(|(id, values)| (id, Arc::new(keyed_env(&env, values))))
+            .collect();
         tracing::info!(
             variables = env.len(),
             route_variables = route_variables.len(),
+            providers_with_a_key = keyed.len(),
             probe_failed,
             "the agent environment is ready"
         );
         let service = Arc::new(Self {
             factories,
-            env: Arc::new(env),
+            env,
+            keyed,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            refreshes: AtomicU64::new(0),
+            panel: tokio::sync::Mutex::new(()),
             store,
             events,
             spawner,
@@ -161,10 +212,59 @@ impl ProviderService {
 
     /// Finds each CLI again, checks it, and stores and returns the statuses.
     /// It sends `UiEvent::ProvidersChanged` with the statuses.
+    ///
+    /// M4 ("Check again", `docs/design-m4.md`, section 6.2): a call while a
+    /// refresh runs joins that refresh: it waits for its end and returns its
+    /// statuses, with no second run. Each run is bounded by the limits of
+    /// the probe and of each CLI check.
     pub async fn refresh(&self) -> Vec<ProviderStatus> {
-        let checks =
-            futures::future::join_all(self.factories.iter().map(|factory| self.check(factory)))
-                .await;
+        self.refresh_with(true).await
+    }
+
+    /// A refresh that reads the settings after this call: it never joins a
+    /// run that started before it. The commands that change a setting use
+    /// it, so that the statuses that they return show the new value.
+    pub async fn refresh_now(&self) -> Vec<ProviderStatus> {
+        self.refresh_with(false).await
+    }
+
+    async fn refresh_with(&self, join: bool) -> Vec<ProviderStatus> {
+        let seen = self.refreshes.load(Ordering::SeqCst);
+        let _one = self.refresh_lock.lock().await;
+        if join && self.refreshes.load(Ordering::SeqCst) != seen {
+            // A refresh ended while this call waited. It started before
+            // this call (`docs/design-m4.md`, section 6.2): a click directly
+            // after a new login can thus get the result of the old login.
+            return self.statuses();
+        }
+        let statuses = self.run_refresh().await;
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        statuses
+    }
+
+    /// The right to open the file panel of "Choose CLI…". `None` while a
+    /// panel is open: a second click opens no second panel.
+    pub fn panel(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.panel.try_lock().ok()
+    }
+
+    /// The test hook of the join: the count of refreshes that ended.
+    #[cfg(test)]
+    fn refresh_count(&self) -> u64 {
+        self.refreshes.load(Ordering::SeqCst)
+    }
+
+    async fn run_refresh(&self) -> Vec<ProviderStatus> {
+        let settings = self.provider_settings().await;
+        let checks = futures::future::join_all(self.factories.iter().map(|factory| {
+            let opt_in = settings
+                .api_key_fallback
+                .get(&factory.descriptor().id)
+                .copied()
+                .unwrap_or(false);
+            self.check(factory, opt_in)
+        }))
+        .await;
         let statuses: Vec<ProviderStatus> =
             checks.iter().map(|check| check.status.clone()).collect();
         *self.lock() = checks;
@@ -209,11 +309,16 @@ impl ProviderService {
             .map(|factory| factory.capabilities())
     }
 
-    /// Fails unless the provider is installed, has each flag, and is on the
-    /// subscription login. It runs the credential check of the factory again
-    /// at each call, so that a Retry after a login works with no refresh.
-    /// When the credential state changed, it updates the status and sends
-    /// `UiEvent::ProvidersChanged`.
+    /// Fails unless the provider is installed, has each flag, and the route
+    /// procedure of `docs/design-m4.md`, section 6.3, gives a route: the
+    /// subscription, or the API key when the user turned on "Use my API key"
+    /// for the provider and the provider has no subscription login. It runs
+    /// the credential check of the factory again at each call, so that a
+    /// Retry after a login works with no refresh. It reads the setting
+    /// `api_key_fallback` at each call (the review notes of PR #341): a
+    /// launch after the setting went off never gets the key. When the
+    /// credential state or the route changed, it updates the status and
+    /// sends `UiEvent::ProvidersChanged`.
     ///
     /// # Errors
     ///
@@ -252,51 +357,173 @@ impl ProviderService {
                 flags: check.status.missing_flags,
             });
         }
+        // The setting first: the opt-in at the time of this call decides.
+        let mut opt_in = self.api_key_fallback(provider).await;
         let credential = self.credential_state(factory.as_ref(), &executable).await;
-        self.update_credential(provider, credential);
-        match credential {
-            // M4: the environment and the route of the drivers. Issue 3.2
-            // adds the API-key route (`docs/design-m4.md`, section 6.3).
+        let mut chosen = self
+            .choose_route(factory, &executable, credential, opt_in)
+            .await;
+        // The checks can take seconds. When the user turned the opt-in off
+        // in that time, the key route is refused: the command wrote the
+        // setting before its release, so this read sees it.
+        if matches!(chosen, Ok((_, Route::ApiKey))) && !self.api_key_fallback(provider).await {
+            opt_in = false;
+            chosen = self
+                .choose_route(factory, &executable, credential, false)
+                .await;
+        }
+        let route = chosen.as_ref().ok().map(|(_, route)| *route);
+        self.update_status(provider, credential, route, opt_in);
+        let (env, route) = self.ready_env(chosen?);
+        Ok(ReadyProvider {
+            factory: Arc::clone(factory),
+            executable,
+            env,
+            route,
+        })
+    }
+
+    /// The route procedure of `docs/design-m4.md`, section 6.3, after the
+    /// check with the stripped environment (step 1) gave `stripped`. Returns
+    /// the environment and the route of the drivers. Step 5 runs the
+    /// credential check again with the keyed environment of the provider.
+    async fn choose_route(
+        &self,
+        factory: &Arc<dyn DriverFactory>,
+        executable: &Path,
+        stripped: CredentialState,
+        opt_in: bool,
+    ) -> Result<(Arc<AgentEnv>, Route), ProviderError> {
+        let descriptor = factory.descriptor();
+        let id = &descriptor.id;
+        match stripped {
+            // Step 1.
             CredentialState::Subscription => {
-                let (env, route) = self.ready_env();
-                Ok(ReadyProvider {
-                    factory: Arc::clone(factory),
-                    executable,
-                    env,
-                    route,
-                })
+                return Ok((Arc::clone(&self.env), Route::Subscription));
             }
-            CredentialState::LoginNeeded => Err(ProviderError::LoginNeeded {
-                provider: provider.clone(),
-                login_command: self
-                    .entry(provider)
-                    .map(|entry| entry.login_command.clone())
-                    .unwrap_or_default(),
-            }),
-            credential => Err(ProviderError::NoSubscription {
-                provider: provider.clone(),
-                credential,
-            }),
+            // Step 2: also with the opt-in on.
+            CredentialState::Unknown | CredentialState::OtherCredential => {
+                return Err(self.no_subscription(id, stripped));
+            }
+            // Step 3. With no key variable in the environment, the key of a
+            // provider with `key_variables` comes from a settings file of
+            // the CLI. The app does not use it, also with the opt-in on.
+            CredentialState::ApiKey if !descriptor.key_variables.is_empty() => {
+                return Err(self.no_subscription(id, CredentialState::OtherCredential));
+            }
+            // Step 3: a stored key of a provider with no `key_variables`.
+            CredentialState::ApiKey => {
+                return if opt_in {
+                    Ok((Arc::clone(&self.env), Route::ApiKey))
+                } else {
+                    Err(self.no_subscription(id, CredentialState::ApiKey))
+                };
+            }
+            CredentialState::LoginNeeded | CredentialState::NoCredential => {}
+        }
+        // Step 4.
+        if !opt_in {
+            return Err(self.login_needed(id));
+        }
+        // Step 5: only with a key variable in the probe result.
+        let Some(keyed) = self.keyed.get(id) else {
+            return Err(self.no_subscription(id, CredentialState::NoCredential));
+        };
+        match self
+            .credential_state_with(factory.as_ref(), executable, keyed)
+            .await
+        {
+            CredentialState::ApiKey => Ok((Arc::clone(keyed), Route::ApiKey)),
+            CredentialState::OtherCredential => {
+                Err(self.no_subscription(id, CredentialState::OtherCredential))
+            }
+            CredentialState::LoginNeeded | CredentialState::NoCredential => {
+                Err(self.no_subscription(id, CredentialState::NoCredential))
+            }
+            // A subscription that only the keyed check sees cannot be
+            // proven by the drivers: refuse it as an unknown state.
+            CredentialState::Subscription | CredentialState::Unknown => {
+                Err(self.no_subscription(id, CredentialState::Unknown))
+            }
         }
     }
 
-    /// The environment and the route of a ready provider: the shared
-    /// stripped environment and the subscription (M3). Issue 3.2 adds the
-    /// API-key route.
+    /// The setting "Use my API key" of a provider, read now. A store error
+    /// reads as off: the app never uses a key that it cannot prove the user
+    /// allowed.
+    async fn api_key_fallback(&self, provider: &ProviderId) -> bool {
+        self.provider_settings()
+            .await
+            .api_key_fallback
+            .get(provider)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The provider settings (decision 1), or the default (each opt-in off)
+    /// when the store cannot read them.
+    async fn provider_settings(&self) -> crate::model::ProviderSettings {
+        match self.store.provider_settings().await {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cannot read the provider settings; each API-key opt-in counts as off"
+                );
+                crate::model::ProviderSettings::default()
+            }
+        }
+    }
+
+    /// [`ProviderError::LoginNeeded`] with the name and the login command of
+    /// the catalog.
+    fn login_needed(&self, provider: &ProviderId) -> ProviderError {
+        let (name, login_command) = self.names(provider);
+        ProviderError::LoginNeeded {
+            provider: provider.clone(),
+            name,
+            login_command,
+        }
+    }
+
+    /// [`ProviderError::NoSubscription`] with the name and the login command
+    /// of the catalog.
+    fn no_subscription(&self, provider: &ProviderId, credential: CredentialState) -> ProviderError {
+        let (name, login_command) = self.names(provider);
+        ProviderError::NoSubscription {
+            provider: provider.clone(),
+            name,
+            login_command,
+            credential,
+        }
+    }
+
+    /// The display name and the login command of a provider, from the
+    /// catalog. A provider with no entry is not found before a route check,
+    /// so the fallback (the ID, no command) is only a guard.
+    fn names(&self, provider: &ProviderId) -> (String, String) {
+        self.entry(provider).map_or_else(
+            || (provider.to_string(), String::new()),
+            |entry| (entry.display_name.clone(), entry.login_command.clone()),
+        )
+    }
+
+    /// The environment and the route of a ready provider.
     #[cfg(not(test))]
-    fn ready_env(&self) -> (Arc<AgentEnv>, Route) {
-        (Arc::clone(&self.env), Route::Subscription)
+    #[allow(clippy::unused_self, reason = "the test form reads the service")]
+    fn ready_env(&self, chosen: (Arc<AgentEnv>, Route)) -> (Arc<AgentEnv>, Route) {
+        chosen
     }
 
     /// The test form of [`Self::ready_env`]: the value of
-    /// [`Self::override_ready_env`], else the value of the app.
+    /// [`Self::override_ready_env`], else the chosen value.
     #[cfg(test)]
-    fn ready_env(&self) -> (Arc<AgentEnv>, Route) {
+    fn ready_env(&self, chosen: (Arc<AgentEnv>, Route)) -> (Arc<AgentEnv>, Route) {
         self.ready_override
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-            .unwrap_or_else(|| (Arc::clone(&self.env), Route::Subscription))
+            .unwrap_or(chosen)
     }
 
     /// Unit tests only: `ready` gives this environment and this route from
@@ -318,18 +545,29 @@ impl ProviderService {
         self.checks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stores a new credential state of a provider. Sends
-    /// `UiEvent::ProvidersChanged` when the state changed.
-    fn update_credential(&self, provider: &ProviderId, credential: CredentialState) {
+    /// Stores a new credential state, route and opt-in of a provider. Sends
+    /// `UiEvent::ProvidersChanged` when one of them changed.
+    fn update_status(
+        &self,
+        provider: &ProviderId,
+        credential: CredentialState,
+        route: Option<Route>,
+        opt_in: bool,
+    ) {
         let statuses = {
             let mut checks = self.lock();
             let Some(check) = checks.iter_mut().find(|check| &check.status.id == provider) else {
                 return;
             };
-            if check.status.credential == credential {
+            if check.status.credential == credential
+                && check.status.route == route
+                && check.status.api_key_fallback == opt_in
+            {
                 return;
             }
             check.status.credential = credential;
+            check.status.route = route;
+            check.status.api_key_fallback = opt_in;
             check.status.usable = is_usable(&check.location, &check.status);
             checks
                 .iter()
@@ -339,13 +577,70 @@ impl ProviderService {
         tracing::info!(
             provider = %provider,
             credential = %credential,
+            route = route.as_ref().map_or("none", Route::as_str),
+            api_key_fallback = opt_in,
             "the credential state of a provider changed"
         );
         self.events.emit(UiEvent::ProvidersChanged(statuses));
     }
 
-    /// Finds, runs and checks the CLI of one provider.
-    async fn check(&self, factory: &Arc<dyn DriverFactory>) -> Check {
+    /// The configured CLI path of a provider is now `path`: the core checks
+    /// that it is an executable file, writes the setting `cli.path.<id>`,
+    /// and refreshes (`docs/design-m4.md`, section 6.2). The override
+    /// variable still wins over the setting. Returns the path as text.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CliPathError`].
+    pub async fn set_cli_path(
+        &self,
+        provider: &ProviderId,
+        path: &Path,
+    ) -> Result<String, CliPathError> {
+        self.known(provider)?;
+        if !path.is_absolute() || !platform::is_executable_file(path) {
+            return Err(CliPathError::NotExecutable(path.to_path_buf()));
+        }
+        let text = path.to_str().ok_or(CliPathError::NotText)?.to_owned();
+        self.store
+            .set_setting_text(&format!("{SETTING_PREFIX}{provider}"), &text)
+            .await?;
+        tracing::info!(provider = %provider, "the CLI path setting of a provider is set");
+        self.refresh_now().await;
+        Ok(text)
+    }
+
+    /// Removes the setting `cli.path.<id>` of a provider and refreshes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CliPathError`].
+    pub async fn clear_cli_path(&self, provider: &ProviderId) -> Result<(), CliPathError> {
+        self.known(provider)?;
+        self.store
+            .remove_setting(&format!("{SETTING_PREFIX}{provider}"))
+            .await?;
+        tracing::info!(provider = %provider, "the CLI path setting of a provider is removed");
+        self.refresh_now().await;
+        Ok(())
+    }
+
+    /// Fails for a provider that has no factory.
+    fn known(&self, provider: &ProviderId) -> Result<(), CliPathError> {
+        if self
+            .factories
+            .iter()
+            .any(|factory| &factory.descriptor().id == provider)
+        {
+            Ok(())
+        } else {
+            Err(CliPathError::UnknownProvider(provider.clone()))
+        }
+    }
+
+    /// Finds, runs and checks the CLI of one provider. `opt_in` is the
+    /// setting "Use my API key" of the provider.
+    async fn check(&self, factory: &Arc<dyn DriverFactory>, opt_in: bool) -> Check {
         let descriptor = factory.descriptor();
         let entry = self.entry(&descriptor.id);
         let mut status = ProviderStatus {
@@ -365,13 +660,12 @@ impl ProviderService {
             // `docs/design-m3.md`, section 3.5: the UI hides each control
             // that the driver does not support.
             capabilities: factory.capabilities().view(),
-            // M4: issue 3.2 fills `source`, `route` and
-            // `api_key_fallback` (`docs/design-m4.md`, section 6).
-            // `fill_from_catalog` fills the fields of the catalog.
+            // M4 (`docs/design-m4.md`, section 6): `source` and `route` come
+            // below; `fill_from_catalog` fills the fields of the catalog.
             source: None,
             version_tested: None,
             route: None,
-            api_key_fallback: false,
+            api_key_fallback: opt_in,
             texts: Default::default(),
             catalog_note: None,
         };
@@ -387,13 +681,18 @@ impl ProviderService {
                 status,
             };
         };
-        let (located, run_cli) = self.locate(&descriptor.id, &entry.executable_name).await;
+        let (located, run_cli, configured) =
+            self.locate(&descriptor.id, &entry.executable_name).await;
         let location = match located {
             Err(DiscoverError::NotFound) => Location::NotFound,
             Err(DiscoverError::ConfiguredPathMissing(path)) => {
                 status.install = ProviderInstall::ConfiguredPathMissing {
                     path: path.display().to_string(),
                 };
+                // The UI tells the user which one named the missing file:
+                // the override variable or the setting (the review of
+                // PR #354).
+                status.source = configured.map(cli_source);
                 Location::ConfiguredPathMissing(path)
             }
             Ok(Discovered { path, found_by }) => {
@@ -416,6 +715,16 @@ impl ProviderService {
                     String::new()
                 };
                 status.credential = self.credential_state(factory.as_ref(), &path).await;
+                status.source = Some(cli_source(found_by));
+                // The route that `ready` would choose now (design-m4 6.2):
+                // only for a CLI that has each flag.
+                if status.missing_flags.is_empty() {
+                    status.route = self
+                        .choose_route(factory, &path, status.credential, opt_in)
+                        .await
+                        .ok()
+                        .map(|(_, route)| route);
+                }
                 tracing::debug!(
                     provider = %descriptor.id,
                     path = %path.display(),
@@ -432,11 +741,16 @@ impl ProviderService {
         };
         fill_from_catalog(&mut status, Some(entry), &self.catalog);
         status.usable = is_usable(&location, &status);
+        // The source of the path, never the path (the path is in the debug
+        // line above): F1 and L3 read this line (note of PR #345).
         tracing::info!(
             provider = %descriptor.id,
             install = install_kind(&location),
+            source = status.source.map_or("none", source_name),
             missing_flags = status.missing_flags.len(),
             credential = %status.credential,
+            route = status.route.as_ref().map_or("none", Route::as_str),
+            api_key_fallback = opt_in,
             usable = status.usable,
             "a provider is checked"
         );
@@ -446,11 +760,14 @@ impl ProviderService {
     /// Finds the CLI of a provider. The second value tells if the CLI must be
     /// run: it is `false` for a path of `cli_paths` when `check_cli` is
     /// `false`.
+    /// The third value is the source of a configured path (the override or
+    /// the setting), also when that path is missing; `None` with no
+    /// configured path.
     async fn locate(
         &self,
         provider: &ProviderId,
         executable_name: &str,
-    ) -> (Result<Discovered, DiscoverError>, bool) {
+    ) -> (Result<Discovered, DiscoverError>, bool, Option<FoundBy>) {
         let path_var = self.env.get("PATH");
         let home = self.env.get("HOME").map(PathBuf::from).unwrap_or_default();
         if let Some(path) = self.cli_paths.get(provider) {
@@ -459,10 +776,10 @@ impl ProviderService {
                     path: path.clone(),
                     found_by: FoundBy::Override,
                 };
-                return (Ok(found), false);
+                return (Ok(found), false, Some(FoundBy::Override));
             }
             let found = discover(executable_name, Some(path), None, path_var, &home);
-            return (found, true);
+            return (found, true, Some(FoundBy::Override));
         }
         let variable = self
             .env
@@ -474,6 +791,13 @@ impl ProviderService {
             Some(_) => None,
             None => self.setting(provider).await,
         };
+        let configured = if variable.is_some() {
+            Some(FoundBy::Override)
+        } else if setting.is_some() {
+            Some(FoundBy::Setting)
+        } else {
+            None
+        };
         let found = discover(
             executable_name,
             variable.as_deref(),
@@ -481,7 +805,7 @@ impl ProviderService {
             path_var,
             &home,
         );
-        (found, true)
+        (found, true, configured)
     }
 
     /// The setting `cli.path.<provider id>`. A store error is logged and
@@ -571,8 +895,32 @@ impl ProviderService {
 
     /// The credential state from the factory, with the agent environment.
     /// [`CredentialState::Unknown`] after [`CHECK_LIMIT`].
+    ///
+    /// M4 (`docs/design-m4.md`, section 6.3, step 3): for a provider with
+    /// `key_variables`, a key in the stripped environment comes from a
+    /// settings file of the CLI, not from the environment. The app does not
+    /// use it, so the state is `OtherCredential`.
     async fn credential_state(&self, factory: &dyn DriverFactory, path: &Path) -> CredentialState {
-        let check = factory.credential_state(path, &self.env, self.spawner.as_ref());
+        match self.credential_state_with(factory, path, &self.env).await {
+            CredentialState::ApiKey if !factory.descriptor().key_variables.is_empty() => {
+                CredentialState::OtherCredential
+            }
+            state => state,
+        }
+    }
+
+    /// The credential state from the factory with `env`: the stripped
+    /// environment (step 1 of `docs/design-m4.md`, section 6.3) or the keyed
+    /// environment of the provider (step 5).
+    async fn credential_state_with(
+        &self,
+        factory: &dyn DriverFactory,
+        path: &Path,
+        env: &AgentEnv,
+    ) -> CredentialState {
+        // Each check starts through `process/` (#362): the spawner of the
+        // core records it, and the stop procedure ends it at the limit.
+        let check = factory.credential_state(path, env, self.spawner.as_ref());
         match tokio::time::timeout(CHECK_LIMIT, check).await {
             Ok(state) => state,
             Err(_) => {
@@ -787,12 +1135,61 @@ fn app_shell(options: &ProbeOptions) -> Option<PathBuf> {
         .or_else(platform::account_shell)
 }
 
-/// Installed, no missing flag, and on the subscription login (M1 interim rule,
-/// `docs/design.md`, section 2.2).
+/// Installed, no missing flag, and a route: the subscription, or the API key
+/// that the user allowed (`docs/design-m4.md`, section 6.3). M1 to M3: the
+/// subscription only.
 fn is_usable(location: &Location, status: &ProviderStatus) -> bool {
     matches!(location, Location::Found(_))
         && status.missing_flags.is_empty()
-        && status.credential == CredentialState::Subscription
+        && status.route.is_some()
+}
+
+/// The values of the key variables of a provider in the probe result. An
+/// empty value is no key.
+fn key_values(
+    base: &BTreeMap<OsString, OsString>,
+    descriptor: &ProviderDescriptor,
+) -> Vec<(OsString, OsString)> {
+    descriptor
+        .key_variables
+        .iter()
+        .filter_map(|name| {
+            base.get(std::ffi::OsStr::new(name))
+                .filter(|value| !value.is_empty())
+                .map(|value| (OsString::from(name), value.clone()))
+        })
+        .collect()
+}
+
+/// The keyed environment of a provider: the stripped environment plus its
+/// key variables (`docs/design-m4.md`, section 6.3, step 5).
+fn keyed_env(stripped: &AgentEnv, keys: Vec<(OsString, OsString)>) -> AgentEnv {
+    let mut vars: BTreeMap<OsString, OsString> = stripped
+        .iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    vars.extend(keys);
+    AgentEnv::from_vars(vars)
+}
+
+/// The view of how the discovery found a CLI.
+fn cli_source(found_by: FoundBy) -> CliSource {
+    match found_by {
+        FoundBy::Override => CliSource::Override,
+        FoundBy::Setting => CliSource::Setting,
+        FoundBy::Path => CliSource::Path,
+        FoundBy::Fallback => CliSource::Fallback,
+    }
+}
+
+/// A name of the source for the log.
+fn source_name(source: CliSource) -> &'static str {
+    match source {
+        CliSource::Override => "override",
+        CliSource::Setting => "setting",
+        CliSource::Path => "path",
+        CliSource::Fallback => "fallback",
+    }
 }
 
 /// M4 (issue 1.1): the fields of a status that come from the catalog
@@ -1170,10 +1567,10 @@ mod tests {
             probe_failed: false,
             usable: true,
             capabilities: installed_capabilities,
-            source: None,
+            source: Some(CliSource::Path),
             // M4: the entry of the fixture has no tested version.
             version_tested: Some(false),
-            route: None,
+            route: Some(Route::Subscription),
             api_key_fallback: false,
             texts: Default::default(),
             catalog_note: None,
@@ -1355,6 +1752,48 @@ mod tests {
                 path: missing.display().to_string()
             }
         );
+        // The status names the source of the missing file (the review of
+        // PR #354).
+        assert_eq!(service.statuses()[0].source, Some(CliSource::Override));
+    }
+
+    /// A setting `cli.path.<id>` that names no file is
+    /// `ConfiguredPathMissing` with the source `setting`, so that the UI can
+    /// tell it apart from an override variable (the review of PR #354).
+    #[tokio::test]
+    async fn a_missing_file_of_the_setting_has_the_source_setting() {
+        let fixture = Fixture::new().await;
+        let missing = fixture.path("gone/any-name");
+        fixture
+            .store
+            .set_setting_text("cli.path.p", missing.to_str().unwrap())
+            .await
+            .unwrap();
+        let (provider, _) = fake(fixture.descriptor("p", "aichatrooms-absent-cli-354", &[], &[]));
+        let options = ProviderOptions {
+            probe: Probe::Given(fixture.env(&["empty"], &[])),
+            cli_paths: BTreeMap::new(),
+            check_cli: true,
+            catalog: Catalog::default(),
+        };
+        let service = fixture.start(vec![provider], options).await;
+        let status = service.statuses().remove(0);
+        assert_eq!(
+            status.install,
+            ProviderInstall::ConfiguredPathMissing {
+                path: missing.display().to_string()
+            }
+        );
+        assert_eq!(status.source, Some(CliSource::Setting));
+        assert!(!status.usable);
+        // With no configured path, a CLI that is not found has no source.
+        service
+            .clear_cli_path(&ProviderId::from("p"))
+            .await
+            .unwrap();
+        let status = service.statuses().remove(0);
+        assert_eq!(status.install, ProviderInstall::NotFound);
+        assert_eq!(status.source, None);
     }
 
     #[tokio::test]
@@ -1420,25 +1859,32 @@ mod tests {
                 "{state}"
             );
             assert!(matches!(status.install, ProviderInstall::Installed { .. }));
+            // The opt-in is off: only the subscription is a route.
+            let name = FakeProvider::entry().display_name;
             match (state, service.ready(&id).await) {
                 (CredentialState::Subscription, Ok(ready)) => {
                     assert_eq!(ready.executable, PathBuf::from("/nonexistent/fake-cli"));
+                    assert_eq!(ready.route, Route::Subscription);
                 }
-                (CredentialState::LoginNeeded, Err(error)) => {
+                (CredentialState::LoginNeeded | CredentialState::NoCredential, Err(error)) => {
                     assert_eq!(
                         error,
                         ProviderError::LoginNeeded {
                             provider: id.clone(),
+                            name: name.clone(),
                             login_command: "aichatrooms-fake-cli login".into(),
                         }
                     );
                     assert_eq!(error.member_error_kind(), MemberErrorKind::LoginNeeded);
+                    assert!(error.to_string().contains("Use my API key"), "{error}");
                 }
                 (state, Err(error)) => {
                     assert_eq!(
                         error,
                         ProviderError::NoSubscription {
                             provider: id.clone(),
+                            name: name.clone(),
+                            login_command: "aichatrooms-fake-cli login".into(),
                             credential: state,
                         }
                     );
@@ -1560,6 +2006,549 @@ mod tests {
                 [(PathBuf::from("/nonexistent/fake-cli"), names.clone())]
             );
         }
+    }
+
+    /// A factory whose credential check gives `stripped` with no key
+    /// variable in the environment, and `keyed` with one. It records the key
+    /// variables that each check saw (names only), and can wait at each
+    /// check until the test lets it go on.
+    struct RouteFactory {
+        descriptor: ProviderDescriptor,
+        stripped: Mutex<CredentialState>,
+        keyed: CredentialState,
+        seen: Mutex<Vec<bool>>,
+        /// For each check: true when the environment had a test key
+        /// variable of any provider (`KEY_A` or `KEY_B`).
+        any_key: Mutex<Vec<bool>>,
+        gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// When set, the keyed check turns the opt-in of this provider off
+        /// in this store before it returns: the user clicks "off" while the
+        /// check runs.
+        turn_off: Option<Store>,
+    }
+
+    #[async_trait]
+    impl DriverFactory for RouteFactory {
+        fn descriptor(&self) -> &ProviderDescriptor {
+            &self.descriptor
+        }
+
+        async fn credential_state(
+            &self,
+            _executable: &Path,
+            env: &AgentEnv,
+            _spawner: &dyn ProcessSpawner,
+        ) -> CredentialState {
+            if let Some(gate) = &self.gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            let has_key = self
+                .descriptor
+                .key_variables
+                .iter()
+                .any(|name| env.get(name).is_some());
+            self.seen.lock().unwrap().push(has_key);
+            self.any_key
+                .lock()
+                .unwrap()
+                .push(env.get(KEY_A).is_some() || env.get(KEY_B).is_some());
+            if has_key {
+                if let Some(store) = &self.turn_off {
+                    opt_in(store, &[(self.descriptor.id.as_str(), false)]).await;
+                }
+                self.keyed
+            } else {
+                *self.stripped.lock().unwrap()
+            }
+        }
+
+        async fn create(&self, _ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
+            Err(DriverError::Unsupported("create"))
+        }
+
+        fn capabilities(&self) -> crate::drivers::Capabilities {
+            crate::drivers::Capabilities::default()
+        }
+    }
+
+    const KEY_A: &str = "AICHATROOMS_TEST_KEY_A";
+    const KEY_B: &str = "AICHATROOMS_TEST_KEY_B";
+    /// An obviously fake key value.
+    const FAKE_KEY: &str = "sk-INVALID-test-key-0000";
+
+    fn route_factory(
+        id: &str,
+        keys: &'static [&'static str],
+        stripped: CredentialState,
+        keyed: CredentialState,
+    ) -> Arc<RouteFactory> {
+        let mut descriptor = descriptor(id, &[], &[]);
+        descriptor.route_variables = keys;
+        descriptor.key_variables = keys;
+        Arc::new(RouteFactory {
+            descriptor,
+            stripped: Mutex::new(stripped),
+            keyed,
+            seen: Mutex::new(Vec::new()),
+            any_key: Mutex::new(Vec::new()),
+            gate: None,
+            turn_off: None,
+        })
+    }
+
+    async fn opt_in(store: &Store, providers: &[(&str, bool)]) {
+        let settings = crate::model::ProviderSettings {
+            api_key_fallback: providers
+                .iter()
+                .map(|(id, on)| (ProviderId::from(*id), *on))
+                .collect(),
+        };
+        store.set_provider_settings(&settings).await.unwrap();
+    }
+
+    /// Each branch of the route procedure (`docs/design-m4.md`, section
+    /// 6.3) with the opt-in off and on.
+    #[tokio::test]
+    async fn the_route_procedure_gives_each_branch() {
+        use CredentialState::{ApiKey, LoginNeeded, NoCredential, OtherCredential, Subscription};
+        struct Case {
+            id: &'static str,
+            keys: &'static [&'static str],
+            stripped: CredentialState,
+            keyed: CredentialState,
+            /// The route with the opt-in off, else the error credential (a
+            /// login error is `LoginNeeded`).
+            off: Result<Route, CredentialState>,
+            on: Result<Route, CredentialState>,
+        }
+        let cases = [
+            // Step 1.
+            Case {
+                id: "sub",
+                keys: &[KEY_A],
+                stripped: Subscription,
+                keyed: ApiKey,
+                off: Ok(Route::Subscription),
+                on: Ok(Route::Subscription),
+            },
+            // Step 4, then step 5 with a key in the probe result.
+            Case {
+                id: "keyed",
+                keys: &[KEY_A],
+                stripped: LoginNeeded,
+                keyed: ApiKey,
+                off: Err(LoginNeeded),
+                on: Ok(Route::ApiKey),
+            },
+            // Step 5 with no key in the probe result.
+            Case {
+                id: "nokey",
+                keys: &[KEY_B],
+                stripped: LoginNeeded,
+                keyed: ApiKey,
+                off: Err(LoginNeeded),
+                on: Err(NoCredential),
+            },
+            // Step 2: a helper, a token, a cloud provider.
+            Case {
+                id: "other",
+                keys: &[KEY_A],
+                stripped: OtherCredential,
+                keyed: ApiKey,
+                off: Err(OtherCredential),
+                on: Err(OtherCredential),
+            },
+            // Step 3: a key from a settings file of the CLI (no key
+            // variable in the stripped environment).
+            Case {
+                id: "file",
+                keys: &[KEY_B],
+                stripped: ApiKey,
+                keyed: ApiKey,
+                off: Err(OtherCredential),
+                on: Err(OtherCredential),
+            },
+            // Step 3: a stored key of a provider with no key variables.
+            Case {
+                id: "stored",
+                keys: &[],
+                stripped: ApiKey,
+                keyed: ApiKey,
+                off: Err(ApiKey),
+                on: Ok(Route::ApiKey),
+            },
+            // Step 5: the keyed check does not prove a key.
+            Case {
+                id: "helper",
+                keys: &[KEY_A],
+                stripped: LoginNeeded,
+                keyed: OtherCredential,
+                off: Err(LoginNeeded),
+                on: Err(OtherCredential),
+            },
+        ];
+        let fixture = Fixture::new().await;
+        let factories: Vec<Arc<dyn DriverFactory>> = cases
+            .iter()
+            .map(|case| {
+                route_factory(case.id, case.keys, case.stripped, case.keyed)
+                    as Arc<dyn DriverFactory>
+            })
+            .collect();
+        let ids: Vec<ProviderId> = cases.iter().map(|case| ProviderId::from(case.id)).collect();
+        // The probe result has a key of A, and no key of B.
+        let env = BTreeMap::from([
+            (OsString::from(KEY_A), OsString::from(FAKE_KEY)),
+            (OsString::from(KEY_B), OsString::new()),
+            (OsString::from("KEPT"), OsString::from("1")),
+        ]);
+        let service = fixture
+            .start(factories, ProviderOptions::for_fake_providers(env, &ids))
+            .await;
+        assert!(service.env().get(KEY_A).is_none());
+        for on in [false, true] {
+            let all: Vec<(&str, bool)> = cases.iter().map(|case| (case.id, on)).collect();
+            opt_in(&fixture.store, &all).await;
+            let statuses = service.refresh().await;
+            for case in &cases {
+                let id = ProviderId::from(case.id);
+                let expected = if on { case.on } else { case.off };
+                let status = status_of(&statuses, case.id);
+                assert_eq!(status.api_key_fallback, on, "{}", case.id);
+                // A key of a settings file shows as `OtherCredential`.
+                let shown = if case.stripped == ApiKey && !case.keys.is_empty() {
+                    OtherCredential
+                } else {
+                    case.stripped
+                };
+                assert_eq!(status.credential, shown, "{}", case.id);
+                match (expected, service.ready(&id).await) {
+                    (Ok(route), Ok(ready)) => {
+                        assert_eq!(ready.route, route, "{} on={on}", case.id);
+                        assert_eq!(status.route, Some(route), "{}", case.id);
+                        assert!(status.usable, "{}", case.id);
+                        // Only the key route of a provider with key
+                        // variables has the keyed environment.
+                        let keyed = route == Route::ApiKey && !case.keys.is_empty();
+                        assert_eq!(ready.env.get(KEY_A).is_some(), keyed, "{}", case.id);
+                        assert_eq!(ready.env.get("KEPT"), Some(OsStr::new("1")));
+                        if !keyed {
+                            assert!(Arc::ptr_eq(&ready.env, &service.env()), "{}", case.id);
+                        }
+                        let debug = format!("{ready:?} {:?}", ready.env);
+                        assert!(
+                            !debug.contains(FAKE_KEY) && !debug.contains(KEY_A),
+                            "{debug}"
+                        );
+                    }
+                    (Err(LoginNeeded), Err(error)) => {
+                        assert!(
+                            matches!(error, ProviderError::LoginNeeded { .. }),
+                            "{} on={on}: {error:?}",
+                            case.id
+                        );
+                        assert!(error.to_string().contains("Use my API key"), "{error}");
+                        assert_eq!(status.route, None);
+                        assert!(!status.usable);
+                    }
+                    (Err(credential), Err(error)) => {
+                        assert!(
+                            matches!(
+                                &error,
+                                ProviderError::NoSubscription { credential: c, .. }
+                                    if *c == credential
+                            ),
+                            "{} on={on}: {error:?}",
+                            case.id
+                        );
+                        assert_eq!(status.route, None);
+                        assert!(!status.usable);
+                    }
+                    (expected, got) => {
+                        panic!("{} on={on}: expected {expected:?}, got {got:?}", case.id)
+                    }
+                }
+            }
+        }
+        // The service never logs or shows the key.
+        let debug = format!("{service:?} {:?}", service.statuses());
+        assert!(!debug.contains(FAKE_KEY), "{debug}");
+    }
+
+    /// `ready` reads the opt-in at each call (the review notes of PR #341):
+    /// after the setting goes off, the next `ready` refuses the key with no
+    /// refresh, and the status follows.
+    #[tokio::test]
+    async fn ready_reads_the_opt_in_at_each_call() {
+        let fixture = Fixture::new().await;
+        let factory = route_factory(
+            "p",
+            &[KEY_A],
+            CredentialState::LoginNeeded,
+            CredentialState::ApiKey,
+        );
+        let id = ProviderId::from("p");
+        let env = BTreeMap::from([(OsString::from(KEY_A), OsString::from(FAKE_KEY))]);
+        let service = fixture
+            .start(
+                vec![factory.clone()],
+                ProviderOptions::for_fake_providers(env, std::slice::from_ref(&id)),
+            )
+            .await;
+        assert!(!service.statuses()[0].usable);
+        opt_in(&fixture.store, &[("p", true)]).await;
+        let ready = service.ready(&id).await.unwrap();
+        assert_eq!(ready.route, Route::ApiKey);
+        assert_eq!(service.statuses()[0].route, Some(Route::ApiKey));
+        assert!(service.statuses()[0].usable);
+        opt_in(&fixture.store, &[("p", false)]).await;
+        assert!(matches!(
+            service.ready(&id).await,
+            Err(ProviderError::LoginNeeded { .. })
+        ));
+        let status = service.statuses().remove(0);
+        assert_eq!(status.route, None);
+        assert!(!status.api_key_fallback);
+        assert!(!status.usable);
+        // A login comes back: the subscription, with the stripped
+        // environment.
+        *factory.stripped.lock().unwrap() = CredentialState::Subscription;
+        opt_in(&fixture.store, &[("p", true)]).await;
+        let ready = service.ready(&id).await.unwrap();
+        assert_eq!(ready.route, Route::Subscription);
+        assert!(ready.env.get(KEY_A).is_none());
+        // The keyed check ran only for the key route.
+        assert_eq!(
+            factory.seen.lock().unwrap().iter().filter(|k| **k).count(),
+            1
+        );
+    }
+
+    /// Step 5 gives the keyed check of a provider only the key of that
+    /// provider (review of PR #349, P1-1): a provider with no key in the
+    /// probe result never gets the keyed environment of another provider.
+    #[tokio::test]
+    async fn a_key_never_reaches_the_check_of_another_provider() {
+        let fixture = Fixture::new().await;
+        // "a" sorts first: a lookup that takes any keyed environment gives
+        // the one of "a" to "b".
+        let a = route_factory(
+            "a",
+            &[KEY_A],
+            CredentialState::LoginNeeded,
+            CredentialState::ApiKey,
+        );
+        let b = route_factory(
+            "b",
+            &[KEY_B],
+            CredentialState::LoginNeeded,
+            CredentialState::ApiKey,
+        );
+        let ids = [ProviderId::from("a"), ProviderId::from("b")];
+        let env = BTreeMap::from([(OsString::from(KEY_A), OsString::from(FAKE_KEY))]);
+        let factories: Vec<Arc<dyn DriverFactory>> = vec![a.clone(), b.clone()];
+        let service = fixture
+            .start(factories, ProviderOptions::for_fake_providers(env, &ids))
+            .await;
+        opt_in(&fixture.store, &[("a", true), ("b", true)]).await;
+        service.refresh().await;
+        let error = service.ready(&ids[1]).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ProviderError::NoSubscription {
+                    credential: CredentialState::NoCredential,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(service.ready(&ids[0]).await.unwrap().route, Route::ApiKey);
+        let b_seen = b.any_key.lock().unwrap().clone();
+        assert!(!b_seen.is_empty());
+        assert!(b_seen.iter().all(|key| !key), "b saw a key: {b_seen:?}");
+        assert!(a.any_key.lock().unwrap().iter().any(|key| *key));
+    }
+
+    /// A store that cannot read the settings reads as "each opt-in off"
+    /// (review of PR #349, P1-1): `ready` refuses the key route and runs no
+    /// keyed check.
+    #[tokio::test]
+    async fn a_store_read_error_reads_as_off() {
+        let fixture = Fixture::new().await;
+        let factory = route_factory(
+            "p",
+            &[KEY_A],
+            CredentialState::LoginNeeded,
+            CredentialState::ApiKey,
+        );
+        let id = ProviderId::from("p");
+        let env = BTreeMap::from([(OsString::from(KEY_A), OsString::from(FAKE_KEY))]);
+        let service = fixture
+            .start(
+                vec![factory.clone()],
+                ProviderOptions::for_fake_providers(env, std::slice::from_ref(&id)),
+            )
+            .await;
+        opt_in(&fixture.store, &[("p", true)]).await;
+        // The opt-in is on: the key route.
+        assert_eq!(service.ready(&id).await.unwrap().route, Route::ApiKey);
+        let keyed_checks =
+            |factory: &RouteFactory| factory.seen.lock().unwrap().iter().filter(|k| **k).count();
+        let before = keyed_checks(&factory);
+        // Each read of the store now fails.
+        fixture.store.close().await;
+        assert!(fixture.store.provider_settings().await.is_err());
+        let error = service.ready(&id).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::LoginNeeded { .. }),
+            "{error:?}"
+        );
+        assert_eq!(keyed_checks(&factory), before, "a keyed check ran");
+        let status = service.statuses().remove(0);
+        assert_eq!(status.route, None);
+        assert!(!status.api_key_fallback);
+        assert!(!status.usable);
+    }
+
+    /// `ready` reads the opt-in again after the checks (review of PR #349,
+    /// P1-1): when the user turns it off while the keyed check runs, the
+    /// key route is refused.
+    #[tokio::test]
+    async fn ready_reads_the_opt_in_again_after_the_checks() {
+        let fixture = Fixture::new().await;
+        let mut descriptor = descriptor("p", &[], &[]);
+        descriptor.route_variables = &[KEY_A];
+        descriptor.key_variables = &[KEY_A];
+        let factory = Arc::new(RouteFactory {
+            descriptor,
+            stripped: Mutex::new(CredentialState::LoginNeeded),
+            keyed: CredentialState::ApiKey,
+            seen: Mutex::new(Vec::new()),
+            any_key: Mutex::new(Vec::new()),
+            gate: None,
+            turn_off: Some(fixture.store.clone()),
+        });
+        let id = ProviderId::from("p");
+        let env = BTreeMap::from([(OsString::from(KEY_A), OsString::from(FAKE_KEY))]);
+        let service = fixture
+            .start(
+                vec![factory.clone()],
+                ProviderOptions::for_fake_providers(env, std::slice::from_ref(&id)),
+            )
+            .await;
+        opt_in(&fixture.store, &[("p", true)]).await;
+        let error = service.ready(&id).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::LoginNeeded { .. }),
+            "{error:?}"
+        );
+        // The keyed check ran: the opt-in was on at the first read.
+        assert!(factory.seen.lock().unwrap().iter().any(|k| *k));
+        let status = service.statuses().remove(0);
+        assert_eq!(status.route, None);
+        assert!(!status.api_key_fallback);
+        assert!(!status.usable);
+    }
+
+    /// "Check again" (`docs/design-m4.md`, section 6.2): a refresh while a
+    /// refresh runs joins it and runs no second check. `refresh_now` never
+    /// joins.
+    #[tokio::test]
+    async fn a_refresh_during_a_refresh_joins_it() {
+        let fixture = Fixture::new().await;
+        let id = ProviderId::from("p");
+        let mut descriptor = descriptor("p", &[], &[]);
+        descriptor.route_variables = &[];
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let factory = Arc::new(RouteFactory {
+            descriptor,
+            stripped: Mutex::new(CredentialState::Subscription),
+            keyed: CredentialState::ApiKey,
+            seen: Mutex::new(Vec::new()),
+            any_key: Mutex::new(Vec::new()),
+            gate: Some(Arc::clone(&gate)),
+            turn_off: None,
+        });
+        let service = fixture
+            .start(
+                vec![factory.clone()],
+                ProviderOptions::for_fake_providers(BTreeMap::new(), std::slice::from_ref(&id)),
+            )
+            .await;
+        let before = service.refresh_count();
+        let checks = factory.seen.lock().unwrap().len();
+        // The start used the one permit: the gate is closed, and the first
+        // refresh waits with the lock.
+        assert_eq!(gate.available_permits(), 0);
+        let first = service.refresh();
+        tokio::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        // The second click comes while the first refresh runs.
+        let second = service.refresh();
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        gate.add_permits(10);
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(a, b);
+        assert_eq!(service.refresh_count(), before + 1);
+        assert_eq!(factory.seen.lock().unwrap().len(), checks + 1);
+        // `refresh_now` runs its own check.
+        service.refresh_now().await;
+        assert_eq!(service.refresh_count(), before + 2);
+    }
+
+    /// `set_cli_path` refuses a file that is not executable and a relative
+    /// path; it writes the setting and refreshes for an executable file;
+    /// `clear_cli_path` removes it (`docs/design-m4.md`, section 6.2).
+    #[tokio::test]
+    async fn the_cli_path_setting_is_checked_written_and_removed() {
+        let fixture = Fixture::new().await;
+        let cli = fixture.fake_cli("chosen/any-name", FAKE_HELP);
+        let plain = fixture.path("chosen/plain");
+        std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+        let (provider, _) = fake(fixture.descriptor("p", "aichatrooms-absent-cli-325", &[], &[]));
+        let id = ProviderId::from("p");
+        let options = ProviderOptions {
+            probe: Probe::Given(fixture.env(&["empty"], &[])),
+            cli_paths: BTreeMap::new(),
+            check_cli: true,
+            catalog: Catalog::default(),
+        };
+        let service = fixture.start(vec![provider], options).await;
+        assert_eq!(service.statuses()[0].install, ProviderInstall::NotFound);
+        for bad in [
+            plain.clone(),
+            fixture.path("chosen"),
+            PathBuf::from("any-name"),
+        ] {
+            assert!(matches!(
+                service.set_cli_path(&id, &bad).await,
+                Err(CliPathError::NotExecutable(_))
+            ));
+        }
+        assert!(matches!(
+            service.set_cli_path(&ProviderId::from("q"), &cli).await,
+            Err(CliPathError::UnknownProvider(_))
+        ));
+        assert_eq!(fixture.store.setting("cli.path.p").await.unwrap(), None);
+        let text = service.set_cli_path(&id, &cli).await.unwrap();
+        assert_eq!(text, cli.display().to_string());
+        assert_eq!(
+            fixture
+                .store
+                .setting("cli.path.p")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(text.as_str())
+        );
+        let status = service.statuses().remove(0);
+        assert_eq!(status.source, Some(CliSource::Setting));
+        assert!(status.usable, "{status:?}");
+        service.clear_cli_path(&id).await.unwrap();
+        assert_eq!(fixture.store.setting("cli.path.p").await.unwrap(), None);
+        assert_eq!(service.statuses()[0].install, ProviderInstall::NotFound);
     }
 
     #[tokio::test]

@@ -514,7 +514,22 @@ async fn check_route(
         )
         .await?
         .map_err(|error| failed_with_code("account/read", &error))?;
-    route_check(protocol::route_from_account_read(&result), expected)
+    let checked = route_check(protocol::route_from_account_read(&result), expected);
+    if matches!(
+        checked,
+        Err(DriverError::LoginNeeded(_)
+            | DriverError::StartCheck {
+                check: StartCheck::Route,
+                ..
+            })
+    ) {
+        // `docs/design-m4.md`, section 6.3, "The login comes back": the
+        // app's own check chose `expected` just before this start. A process
+        // that disagrees can hold the login of its start (L5.4 is not
+        // tested): the next driver gets a new process.
+        server.mark_login_stale();
+    }
+    checked
 }
 
 /// The decision of [`check_route`] for the route that `account/read` gave.

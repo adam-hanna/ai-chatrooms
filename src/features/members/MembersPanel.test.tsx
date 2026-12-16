@@ -102,6 +102,8 @@ const ERROR_KINDS = {
     "The CLI did not find the session. Remove the agent, or click Retry to try again.",
   session_busy:
     "The CLI still has this session open. Close it there, wait some minutes, then click Retry.",
+  api_key_refused:
+    "Add credit at the provider, store a valid key, or log in with your subscription. Then click Retry. To stop using the key, turn off Use my API key in Settings, Providers.",
   other: "Click Retry to try again.",
 } satisfies Record<MemberErrorKind, string>;
 
