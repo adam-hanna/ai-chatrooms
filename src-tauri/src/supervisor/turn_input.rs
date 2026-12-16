@@ -1210,6 +1210,8 @@ mod tests {
                 ("question", MessageKind::Question),
                 ("fyi", MessageKind::Fyi),
                 ("system", MessageKind::System),
+                // M5: the decision notice (`docs/design-m5.md`, section 11.3).
+                ("decision", MessageKind::Decision),
             ] {
                 let label = format!(", {word}");
                 let next = r.rest().get(label.len()..label.len() + 1);

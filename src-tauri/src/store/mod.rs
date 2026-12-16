@@ -35,7 +35,17 @@
 //! (#314, `docs/design-m4.md`, section 4.2) return it until the issue that
 //! owns each one writes it: `claim_urgent_deliveries` and `delete_room`
 //! (issue 2.1), `room_export` and `room_transcript_page` (issue 4.1),
-//! `drop_handoff_note` (issue 1.3).
+//! `drop_handoff_note` (issue 1.3). The M5 methods of issue 0.1a
+//! (`docs/design-m5.md`, section 8.2) return it until the M5 issue that owns
+//! each one writes it: `Store::{waiting_of, undecided_of, refused_of}`
+//! (issue 1.1), `HubWriter::{decide_gate, escalate}` (issue 2.1),
+//! `HubWriter::set_moderator` (issue 3.1), and
+//! `Store::{waiting_count, open_session_replace_count}` (issue 0.1b).
+//!
+//! M5, temporary (`docs/design-m5.md`, sections 8.2 and 9.5): the switch of
+//! the gate. [`HubWriter::set_gate`] and [`Store::with_gate`] hold it, default
+//! false. With the switch off the store is the store of M4, row for row.
+//! Issue 4.1 removes both.
 //!
 //! # Writes and reads
 //!
@@ -103,7 +113,9 @@ pub mod supervisor;
 mod templates;
 mod trust;
 
-pub use hub::{DeletedRoom, HubWriter, InputOutcome, NewMessage, RecoveryReport};
+pub use hub::{
+    Decided, DeletedRoom, HubWriter, InputOutcome, NewDelivery, NewMessage, RecoveryReport,
+};
 pub use process::{ChildRow, ProcessLog};
 pub use read::{RoomExport, RoomRows, TurnExport};
 pub use settings::{NOTIFICATION_SETTINGS_KEY, PROVIDER_SETTINGS_KEY, ROOM_DEFAULTS_KEY};
@@ -156,13 +168,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_READERS: u32 = 4;
 
 /// A handle to the database. Clones share the connection pools, the flag of
-/// the hub writer and the clock.
+/// the hub writer and the clock, and keep the switch of the gate.
 #[derive(Debug, Clone)]
 pub struct Store {
     writer: SqlitePool,
     reader: SqlitePool,
     hub_writer_taken: Arc<AtomicBool>,
     clock: StoreClock,
+    /// M5, temporary: the switch of the gate ([`Self::with_gate`]).
+    gate: bool,
 }
 
 /// The wall clock that stamps the time columns of the hub writer and of the
@@ -266,7 +280,23 @@ impl Store {
             reader,
             hub_writer_taken: Arc::new(AtomicBool::new(false)),
             clock: StoreClock(clock),
+            gate: false,
         })
+    }
+
+    /// M5, temporary (`docs/design-m5.md`, sections 8.2 and 9.5): this handle
+    /// with the switch of the gate. Default false: the reads are those of M4.
+    /// `pending_counts` and `room_snapshot` read it (issue 2.1). A clone
+    /// keeps the value. Issue 4.1 removes it.
+    #[must_use]
+    pub fn with_gate(mut self, gate: bool) -> Store {
+        self.gate = gate;
+        self
+    }
+
+    /// M5, temporary: the value of [`Self::with_gate`]. Issue 4.1 removes it.
+    pub fn gate(&self) -> bool {
+        self.gate
     }
 
     /// Returns the one [`HubWriter`] of this store. Only the hub task holds it.
@@ -932,9 +962,12 @@ mod tests {
         }
         for (table, expected) in M2_TABLES {
             assert!(table_exists(&store, table).await, "table {table} exists");
+            // A later migration adds columns at the end only (M5:
+            // `routing_decisions.notice_seq`).
+            let columns = columns(&store, table).await;
             assert_eq!(
-                &columns(&store, table).await,
-                expected,
+                &columns[..expected.len().min(columns.len())],
+                *expected,
                 "the columns of {table}"
             );
         }
@@ -989,9 +1022,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
         for (table, added) in M3_COLUMNS {
+            // The M3 columns are one run; a later migration adds columns
+            // after them (M5: `roster_at`, `replace_count`).
             let columns = columns(&store, table).await;
-            let tail = &columns[columns.len() - added.len()..];
-            assert_eq!(tail, *added, "the M3 columns of {table}");
+            let first = columns
+                .iter()
+                .position(|column| column == added[0])
+                .unwrap_or_else(|| panic!("{table} has no column {}", added[0]));
+            assert_eq!(
+                &columns[first..(first + added.len()).min(columns.len())],
+                *added,
+                "the M3 columns of {table}"
+            );
         }
         assert!(table_exists(&store, "approvals").await);
         assert_eq!(columns(&store, "approvals").await, M3_APPROVALS);
@@ -1012,6 +1054,47 @@ mod tests {
                 "sessions_by_vendor"
             ]
         );
+        store.close().await;
+    }
+
+    /// The M5 columns (`docs/design-m5.md`, section 8.1), at the end of each
+    /// table.
+    const M5_COLUMNS: &[(&str, &[&str])] = &[
+        ("routing_decisions", &["notice_seq"]),
+        ("members", &["roster_at", "replace_count"]),
+        ("sessions", &["replace_count"]),
+        ("rooms", &["moderator_turns"]),
+    ];
+
+    #[tokio::test]
+    async fn the_m5_migration_adds_each_column_of_the_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        for (table, added) in M5_COLUMNS {
+            let columns = columns(&store, table).await;
+            let tail = &columns[columns.len() - added.len()..];
+            assert_eq!(tail, *added, "the M5 columns of {table}");
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_clone_of_the_store_keeps_the_switch_of_the_gate() {
+        // `docs/design-m5.md`, section 8.2.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        assert!(!store.gate(), "the default is off");
+        let on = store.clone().with_gate(true);
+        assert!(on.gate());
+        assert!(on.clone().gate(), "a clone keeps the value");
+        assert!(!store.gate(), "the first handle keeps its own value");
+        assert!(!on.clone().with_gate(false).gate());
+        let mut writer = store.take_hub_writer().unwrap();
+        assert!(!writer.gate(), "the default is off");
+        writer.set_gate(true);
+        assert!(writer.gate());
+        writer.set_gate(false);
+        assert!(!writer.gate());
         store.close().await;
     }
 

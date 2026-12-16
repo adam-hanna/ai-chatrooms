@@ -3360,6 +3360,7 @@ impl L5 {
                 agents,
                 base_branch: None,
                 settings: Default::default(),
+                moderator: None,
             })
             .await
             .map_err(|error| format!("cannot make the room: {error}"))?;

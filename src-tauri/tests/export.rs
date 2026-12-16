@@ -774,6 +774,7 @@ async fn delete_room_refuses_a_room_that_is_not_closed() {
         }],
         base_branch: None,
         settings: Default::default(),
+        moderator: None,
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id.clone();
@@ -1056,6 +1057,7 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
         }],
         base_branch: None,
         settings: Default::default(),
+        moderator: None,
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id.clone();

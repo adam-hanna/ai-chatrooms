@@ -2820,6 +2820,7 @@ impl Run<'_> {
                 turn_budget: Some(u32::try_from(budget).unwrap()),
                 ..RoomSettings::default()
             },
+            moderator: None,
         };
         let room = create_room_with(self.core, spec)
             .await
@@ -3391,6 +3392,7 @@ impl Run<'_> {
                 turn_budget: Some(2),
                 ..RoomSettings::default()
             },
+            moderator: None,
         };
         let room = create_room_with(self.core, spec)
             .await

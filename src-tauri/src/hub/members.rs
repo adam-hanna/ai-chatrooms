@@ -498,6 +498,7 @@ mod tests {
             base_branch: None,
             settings: Default::default(),
             agents: vec![agent()],
+            moderator: None,
         };
         hub.handle(super::super::HubCommand::CreateRoom { spec, reply })
             .await;

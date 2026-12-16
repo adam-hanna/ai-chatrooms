@@ -184,6 +184,7 @@ mod tests {
                     compact_threshold: None,
                 })
                 .collect(),
+            moderator: None,
         }
     }
 

@@ -2,6 +2,7 @@
 import type { CapabilityView } from "./CapabilityView";
 import type { CliSource } from "./CliSource";
 import type { CredentialState } from "./CredentialState";
+import type { ModeratorDefault } from "./ModeratorDefault";
 import type { ProviderId } from "./ProviderId";
 import type { ProviderInstall } from "./ProviderInstall";
 import type { ProviderTexts } from "./ProviderTexts";
@@ -52,4 +53,9 @@ texts: ProviderTexts,
 /**
  * Why the user file of the catalog was not used (section 5.3).
  */
-catalogNote: string | null, };
+catalogNote: string | null, 
+/**
+ * M5 (proposed, P12): the suggestion of the catalog for the model of a
+ * new moderator (`docs/design-m5.md`, section 14).
+ */
+moderatorDefault: ModeratorDefault | null, };

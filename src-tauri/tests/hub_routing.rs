@@ -163,6 +163,7 @@ impl Harness {
                     compact_threshold: None,
                 })
                 .collect(),
+            moderator: None,
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         self.sink.take();
@@ -390,15 +391,15 @@ fn reply(to: &[&str], body: &str, reply_to: Seq) -> MessageDraft {
 }
 
 fn route(to: &[&str], note: Option<&str>) -> DecisionDraft {
-    DecisionDraft::Route {
+    DecisionDraft::Redirect {
         to: to.iter().map(|name| (*name).to_owned()).collect(),
-        note: note.map(str::to_owned),
+        reason: note.map(str::to_owned),
     }
 }
 
 fn dismiss(reason: &str) -> DecisionDraft {
-    DecisionDraft::Dismiss {
-        reason: reason.to_owned(),
+    DecisionDraft::Refuse {
+        reason: Some(reason.to_owned()),
     }
 }
 

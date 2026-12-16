@@ -362,6 +362,8 @@ impl Hub {
             compact_threshold: fields.compact_threshold,
             prompt_rev: 0,
             adopt_session: adoption.as_ref().map(|(session, _)| session.clone()),
+            replace_count: 0,
+            roster_at: 0,
         };
 
         let updated = match self.writer.add_member(&joiner).await {

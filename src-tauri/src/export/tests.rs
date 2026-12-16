@@ -40,6 +40,7 @@ fn room() -> Room {
         roster_rev: 0,
         brief_rev: 0,
         close_proposal: None,
+        moderator_turns: 0,
     }
 }
 
@@ -75,6 +76,8 @@ fn member(id: &str, name: &str, kind: MemberKind, joined: i64) -> Member {
         compact_threshold: DEFAULT_COMPACT_THRESHOLD,
         prompt_rev: 0,
         adopt_session: agent.then(|| SessionId::from(SECRET_VENDOR)),
+        replace_count: 0,
+        roster_at: 0,
     }
 }
 
@@ -125,6 +128,7 @@ fn export() -> RoomExport {
             to: vec![MemberId::from("m-human")],
             note: Some("check *this*".to_owned()),
             decided_at: 951_782_402_000,
+            notice_seq: None,
         }],
         events: vec![
             RoomEvent {

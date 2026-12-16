@@ -124,6 +124,7 @@ impl Harness {
             agents,
             base_branch: None,
             settings: RoomSettings::default(),
+            moderator: None,
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot
@@ -449,6 +450,7 @@ async fn a_request_in_a_first_turn_goes_back_to_starting() {
             }],
             base_branch: None,
             settings: RoomSettings::default(),
+            moderator: None,
         },
     )
     .await

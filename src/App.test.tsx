@@ -71,6 +71,7 @@ const SPEC: NewRoom = {
   baseBranch: null,
   settings: DEFAULT_ROOM_SETTINGS,
   agents: [],
+  moderator: null,
 };
 
 const TEMPLATE: TemplateSummary = { id: "t-1", name: "Loop", agentCount: 2, brief: "" };

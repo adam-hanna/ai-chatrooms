@@ -98,8 +98,12 @@ impl Hub {
         let needs_human = self.store.needs_human_count(&room.id).await?;
         let now = self.clock.now();
 
+        // M5, issue 0.1a (`docs/design-m5.md`, section 9.5, switch off): the
+        // draft `Redirect` runs the M2 route with the reason as the note, and
+        // `Refuse` the M2 dismiss. `Allow` waits for issue 2.1.
         let (decision, recipients, new_state, to_human) = match decision {
-            DecisionDraft::Route { to, note } => {
+            DecisionDraft::Allow => return Err(HubError::NotImplemented("allow")),
+            DecisionDraft::Redirect { to, reason: note } => {
                 let note = match note {
                     Some(note) => check_note(&note, &room, caller, &roster)?,
                     None => None,
@@ -119,10 +123,12 @@ impl Hub {
                     to: targets.iter().map(|member| member.id.clone()).collect(),
                     note,
                     decided_at: now,
+                    notice_seq: None,
                 };
                 (decision, recipients, RoutingState::Routed, to_human)
             }
-            DecisionDraft::Dismiss { reason } => {
+            DecisionDraft::Refuse { reason } => {
+                let reason = reason.unwrap_or_default();
                 let reason = check_note(&reason, &room, caller, &roster)?.ok_or_else(|| {
                     HubError::InvalidArguments(
                         "the reason is empty; say why the message needs no routing".into(),
@@ -136,6 +142,7 @@ impl Hub {
                     to: Vec::new(),
                     note: Some(reason),
                     decided_at: now,
+                    notice_seq: None,
                 };
                 (decision, Vec::new(), RoutingState::Dismissed, false)
             }
@@ -223,6 +230,8 @@ impl Hub {
                 .map(|member| member.name.clone())
                 .collect(),
             to_human,
+            notice_seq: None,
+            waiting: None,
         };
         Ok((receipt, after))
     }
@@ -356,6 +365,8 @@ impl Hub {
             to_human: roster
                 .iter()
                 .any(|member| member.kind == MemberKind::Human && released.to.contains(&member.id)),
+            notice_seq: None,
+            waiting: None,
         };
         Ok((receipt, after))
     }
@@ -466,6 +477,8 @@ impl Hub {
             seq: message.seq,
             delivered_to: Vec::new(),
             to_human: true,
+            notice_seq: None,
+            waiting: None,
         };
         Ok(Proposal::Open(receipt, after))
     }

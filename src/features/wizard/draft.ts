@@ -164,6 +164,10 @@ export function settingsDraft(settings: RoomSettings): SettingsDraft {
     turnBudget: settings.turnBudget === null ? "" : String(settings.turnBudget),
     duplicateWindowSecs: String(settings.duplicateWindowSecs),
     routingTimeoutSecs: String(settings.routingTimeoutSecs),
+    // M5: no field shows them yet (issues 3.3 and 4.2). The draft keeps the
+    // values.
+    moderatorTurnsPerHour: String(settings.moderatorTurnsPerHour),
+    waitingPerAgent: String(settings.waitingPerAgent),
   };
 }
 
@@ -249,6 +253,8 @@ function settingsOf(draft: SettingsDraft): RoomSettings {
     turnBudget: budget.length === 0 ? null : Number(budget),
     duplicateWindowSecs: Number(draft.duplicateWindowSecs.trim()),
     routingTimeoutSecs: Number(draft.routingTimeoutSecs.trim()),
+    moderatorTurnsPerHour: Number(draft.moderatorTurnsPerHour.trim()),
+    waitingPerAgent: Number(draft.waitingPerAgent.trim()),
   };
 }
 
@@ -350,6 +356,9 @@ export function checkDraft(
       baseBranch: draft.baseBranch,
       settings: settingsOf(draft.settings),
       agents: draft.agents.map((item) => agentOf(item.agent)),
+      // M5: issue 0.1b sends the moderator of the defaults (docs/design-m5.md,
+      // section 13.3). With the gate switch off, a room needs none.
+      moderator: null,
     },
   };
 }

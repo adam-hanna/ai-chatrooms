@@ -461,6 +461,7 @@ async fn create_room(
         agents,
         base_branch: None,
         settings,
+        moderator: None,
     };
     let snapshot = create_room_with(core, spec).await.unwrap();
     let ids = snapshot

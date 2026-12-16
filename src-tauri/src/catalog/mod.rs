@@ -22,6 +22,11 @@
 //!   no two have one `id`. A `displayName` is not empty; an absent one is
 //!   the `id`.
 //! - The `displayName` of a provider is not empty.
+//! - M5 (proposed, P12; `docs/design-m5.md`, section 14): the optional
+//!   `moderatorDefault` has a `model` that is a plain model name
+//!   ([`check_model_id`]) and an optional `effort` that is a known effort
+//!   level. It is data: the form uses it only when the model list of the
+//!   provider has the model.
 //! - A text has at most [`MAX_TEXT_CHARS`] characters, no control character
 //!   but a line feed, and no zero-width or direction character.
 //!
@@ -33,7 +38,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::drivers::ModelInfo;
-use crate::model::{Effort, PermissionPreset, ProviderId, ProviderTexts};
+use crate::model::{Effort, ModeratorDefault, PermissionPreset, ProviderId, ProviderTexts};
 
 pub mod overlay;
 
@@ -76,6 +81,10 @@ pub struct ProviderEntry {
     /// that the driver can read (section 5.2). Empty: no fallback.
     pub fallback_models: Vec<ModelInfo>,
     pub texts: ProviderTexts,
+    /// M5 (proposed, P12): the suggestion for the model and the effort of a
+    /// new moderator (`docs/design-m5.md`, section 14). `None`: no
+    /// suggestion.
+    pub moderator_default: Option<ModeratorDefault>,
 }
 
 /// What happened to the user file (section 5.3).
@@ -203,6 +212,18 @@ struct RawEntry {
     #[serde(default)]
     fallback_models: Vec<RawModel>,
     texts: RawTexts,
+    /// M5 (proposed, P12): optional.
+    #[serde(default)]
+    moderator_default: Option<RawModeratorDefault>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawModeratorDefault {
+    model: String,
+    /// Absent: no suggestion of an effort. An unknown level does not parse.
+    #[serde(default)]
+    effort: Option<Effort>,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +272,23 @@ impl RawEntry {
             }
         }
         let fallback_models = check_models(self.fallback_models)?;
+        let moderator_default = self
+            .moderator_default
+            .map(|raw| {
+                check_model_id(&raw.model)
+                    .map_err(|_| {
+                        format!(
+                            "moderatorDefault.model is not a plain model name (ASCII letters, \
+                             digits, - _ . : [ ], at most {MAX_MODEL_ID_BYTES} bytes, no - at \
+                             the start)"
+                        )
+                    })
+                    .map(|()| ModeratorDefault {
+                        model: raw.model,
+                        effort: raw.effort,
+                    })
+            })
+            .transpose()?;
         let texts = self.texts;
         for text in texts.preset_help.values() {
             check_text("presetHelp", text)?;
@@ -276,6 +314,7 @@ impl RawEntry {
                 adopt_note: texts.adopt_note,
                 approval_note: texts.approval_note,
             },
+            moderator_default,
         })
     }
 }
@@ -761,6 +800,70 @@ mod tests {
         assert!(note.contains(overlay::USER_FILE), "{note}");
         assert!(note.contains("restart the app"), "{note}");
         assert!(check_text("note", &note).is_ok());
+    }
+
+    #[test]
+    fn a_file_with_a_moderator_default_parses() {
+        // `docs/design-m5.md`, section 14.
+        let mut entry = entry_json();
+        entry["moderatorDefault"] = json!({ "model": "fast-1.0", "effort": "low" });
+        let catalog = parse(&file_with(entry)).unwrap();
+        assert_eq!(
+            catalog
+                .entry(&ProviderId::from("p"))
+                .unwrap()
+                .moderator_default,
+            Some(ModeratorDefault {
+                model: "fast-1.0".into(),
+                effort: Some(Effort::Low),
+            })
+        );
+        let mut entry = entry_json();
+        entry["moderatorDefault"] = json!({ "model": "fast" });
+        let catalog = parse(&file_with(entry)).unwrap();
+        assert_eq!(
+            catalog
+                .entry(&ProviderId::from("p"))
+                .unwrap()
+                .moderator_default
+                .as_ref()
+                .map(|default| default.effort),
+            Some(None)
+        );
+        // An entry with no key has no suggestion.
+        assert_eq!(builtin_entry_for_tests().moderator_default, None);
+    }
+
+    #[test]
+    fn a_bad_moderator_default_is_refused() {
+        let bad = |value: Value| {
+            let mut entry = entry_json();
+            entry["moderatorDefault"] = value;
+            parse(&file_with(entry)).unwrap_err()
+        };
+        for value in [
+            json!({ "model": "-flag" }),
+            json!({ "model": "" }),
+            json!({ "model": "a b" }),
+            json!({ "model": "m".repeat(MAX_MODEL_ID_BYTES + 1) }),
+        ] {
+            let error = bad(value.clone());
+            assert!(
+                matches!(&error, CatalogError::Invalid(text) if text.contains("moderatorDefault")),
+                "{value}: {error:?}"
+            );
+        }
+        // An unknown effort, an unknown key and a missing model do not parse.
+        for value in [
+            json!({ "model": "m", "effort": "extreme" }),
+            json!({ "model": "m", "flag": "--x" }),
+            json!({ "effort": "low" }),
+        ] {
+            assert!(
+                matches!(bad(value.clone()), CatalogError::Parse(_)),
+                "{value}"
+            );
+        }
     }
 
     fn builtin_entry_for_tests() -> ProviderEntry {

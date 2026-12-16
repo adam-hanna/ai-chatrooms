@@ -31,6 +31,12 @@ pub struct RoomSettings {
     /// The time after which a message that the moderator did not decide goes
     /// to the human.
     pub routing_timeout_secs: u32,
+    /// M5: the turn limit of the moderator in one hour (decision P8 of
+    /// `docs/design-m5.md`). An M4 row reads the default.
+    pub moderator_turns_per_hour: u32,
+    /// M5: the most undecided messages of one agent (decision P8). An M4 row
+    /// reads the default.
+    pub waiting_per_agent: u32,
 }
 
 impl Default for RoomSettings {
@@ -43,6 +49,8 @@ impl Default for RoomSettings {
             turn_budget: None,
             duplicate_window_secs: 60,
             routing_timeout_secs: 300,
+            moderator_turns_per_hour: 120,
+            waiting_per_agent: 5,
         }
     }
 }
@@ -75,6 +83,10 @@ pub struct SettingsLimits {
     pub turn_budget: SettingRange,
     pub duplicate_window_secs: SettingRange,
     pub routing_timeout_secs: SettingRange,
+    /// M5.
+    pub moderator_turns_per_hour: SettingRange,
+    /// M5.
+    pub waiting_per_agent: SettingRange,
 }
 
 /// The ranges of the room settings: one source for the hub and the UI
@@ -93,6 +105,8 @@ pub const SETTINGS_LIMITS: SettingsLimits = SettingsLimits {
         min: 30,
         max: 86_400,
     },
+    moderator_turns_per_hour: SettingRange { min: 1, max: 600 },
+    waiting_per_agent: SettingRange { min: 1, max: 50 },
 };
 
 /// Why a member does not get its deliveries now (PRD 8.1, `held`).
@@ -275,6 +289,20 @@ mod tests {
     }
 
     #[test]
+    fn an_m4_row_reads_the_m5_limits_as_their_defaults() {
+        // `docs/design-m5.md`, section 8.1: `rooms.settings_json` gets the two
+        // new limits by their serde defaults.
+        let m4 = json!({
+            "depthCap": 4, "turnsPerAgentPerHour": 30, "concurrentTurns": 3,
+            "turnBudget": null, "duplicateWindowSecs": 60, "routingTimeoutSecs": 300
+        });
+        let settings: RoomSettings = serde_json::from_value(m4).unwrap();
+        assert_eq!(settings.moderator_turns_per_hour, 120);
+        assert_eq!(settings.waiting_per_agent, 5);
+        assert_eq!(settings.depth_cap, 4);
+    }
+
+    #[test]
     fn the_defaults_are_in_the_ranges() {
         let d = RoomSettings::default();
         let l = SETTINGS_LIMITS;
@@ -286,6 +314,11 @@ mod tests {
         assert!(l.concurrent_turns.contains(d.concurrent_turns));
         assert!(l.duplicate_window_secs.contains(d.duplicate_window_secs));
         assert!(l.routing_timeout_secs.contains(d.routing_timeout_secs));
+        assert!(
+            l.moderator_turns_per_hour
+                .contains(d.moderator_turns_per_hour)
+        );
+        assert!(l.waiting_per_agent.contains(d.waiting_per_agent));
         assert_eq!(d.turn_budget, None);
     }
 
@@ -361,7 +394,8 @@ mod tests {
             serde_json::to_value(RoomSettings::default()).unwrap(),
             json!({
                 "depthCap": 12, "turnsPerAgentPerHour": 30, "concurrentTurns": 3,
-                "turnBudget": null, "duplicateWindowSecs": 60, "routingTimeoutSecs": 300
+                "turnBudget": null, "duplicateWindowSecs": 60, "routingTimeoutSecs": 300,
+                "moderatorTurnsPerHour": 120, "waitingPerAgent": 5
             })
         );
         assert_eq!(

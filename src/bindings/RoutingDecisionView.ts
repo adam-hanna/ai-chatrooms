@@ -13,4 +13,9 @@ decidedBy: MemberId, action: DecisionAction,
 /**
  * Member IDs.
  */
-to: Array<MemberId>, note: string | null, decidedAt: number, };
+to: Array<MemberId>, note: string | null, decidedAt: number, 
+/**
+ * M5: the `seq` of the decision notice of a redirect or a refusal
+ * (`docs/design-m5.md`, section 5.4).
+ */
+noticeSeq: number | null, };

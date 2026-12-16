@@ -134,6 +134,7 @@ impl Harness {
                     ..agent("lead")
                 },
             ],
+            moderator: None,
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         self.sink.take();
@@ -629,6 +630,7 @@ async fn seen_at_start_sets_the_prompt_part_for_a_new_session() {
             &SessionId::from("vendor-review"),
             SessionOrigin::Started,
             Route::Subscription,
+            0,
         )
         .await
         .unwrap();
@@ -971,6 +973,7 @@ async fn a_session_that_a_member_uses_is_refused_with_session_in_use() {
             &SessionId::from("vendor-2"),
             SessionOrigin::Started,
             Route::Subscription,
+            0,
         )
         .await
         .unwrap();
