@@ -70,6 +70,7 @@ src-tauri/
       turn_input.rs           The gate forms, the [member prompts] blocks.
       machine/approval.rs     The deny of each request of the moderator.
       actor/, manager.rs      The folder of the moderator; the replace.
+    drivers/mod.rs            DriverEvent::StoppedByApp (section 18).
     drivers/codex/            The helper agents off, and the stop of the process (section 18).
     export/                   The prompts and the M5 rows (section 12.1).
     drivers/fake.rs           DecideEach (section 19.2).
@@ -94,7 +95,8 @@ Module rules that change:
 | `hub` | It holds each message of an agent for an agent until a gate decision. It still never waits for the supervisor, and it still knows no provider. It reads one more stored row: the `replace_count` of the open session of a member, to refuse a session that was replaced (section 10.2). |
 | `supervisor` | It knows one fact about the moderator: a member with `is_moderator` runs in a folder of the app and gets each request denied. It does not know the gate. |
 | `bus_mcp` | The decision tools take a reason. No tool takes a sender name. |
-| `drivers` | No new trait method. The Codex driver sends three more configuration keys, and stops its process when a helper agent still starts. |
+| `drivers` | No new trait method. One new event, `DriverEvent::StoppedByApp` (section 18). The Codex driver sends three more configuration keys, and stops its process when a helper agent still starts. |
+| `store` | While M5 is built, the store handles carry the switch of the gate (sections 8.2 and 9.5). Issue 4.1 removes it. |
 
 ### 1.2 Terms
 
@@ -145,7 +147,7 @@ Each one is "(proposed) the owner may change it". The most important ones come f
 | P12 | **The default model of a new moderator is a faster and cheaper model than the default of the provider, at the effort `low`**, when the user set no default for the role `moderator`. The catalog holds the suggestion as data. | Each agent message costs one turn of the moderator. Most decisions are "allow". The user can choose each model for each room (decision 1). |
 | P13 | **The card holds each prompt between fence lines. A turn input carries only the prompts that are new for its reader.** One prompt has at most 32 KiB (the M4 limit). The prompts of one room have at most 64 KiB together: the hub refuses the edit that passes the limit, and never cuts a prompt. | Decision 6 says "full prompts, always". A cap at edit time keeps the rule true. A full roster in each update would cost up to 64 KiB for each agent at each change. |
 | P14 | **`read_log` and the catch-up of a late joiner do not give an agent the body of a message that waits or was refused**, except to its sender and to the moderator. A message that is not gated (`fyi`, a message to the human only or to the moderator only) and a message that was allowed or redirected stay readable for each member. | The gate controls which messages start a turn of another agent, and what a refused message can pass on. What an agent told the human, and what the moderator let into the room, stays shared context. Section 22, points 1 and 2. |
-| P15 | **The Codex driver sends three keys that turn the helper agents off. When a helper agent still starts, the driver stops the turn and the Codex process**, and the member goes to `error`. | The keys are not tested. The model catalog of Codex can override one of them. A helper thread has no driver, so the app cannot watch it or stop it alone. The Codex members of the app share one process: the stop ends the turn of each one. Section 18, and section 22, point 10. |
+| P15 | **The Codex driver sends three keys that turn the helper agents off. When a helper agent still starts, the driver stops the turn and the Codex process**, and the member goes to `error`. | The keys are not tested. The model catalog of Codex can override one of them. A helper thread has no driver, so the app cannot watch it or stop it alone. The Codex members of the app share one process: the stop ends the turn of each one. It is a stop of the app: it counts no attempt for a delivery, the other members start again by themselves, and it uses no automatic restart. Section 18, and section 22, point 10. |
 | P16 | **`all` from an agent stays refused.** The moderator and the human can use `all`, also in a redirect. | A message to each agent starts a turn of each agent. |
 | P17 | **The sender learns of the wait from the result of `send`**, one time, with no later message. | No turn is spent to say "still waiting". |
 | P18 | **The live runs of M5 take about 25 real turns** (section 19.4). | Both CLIs as the moderator, each new launch fact, and the "done when". |
@@ -213,7 +215,7 @@ Names in the table: S is the sender. M is the active moderator of the room, the 
 | `answered` | Only in rows of M2 to M4: the moderator or the human replied to it. M5 writes it for no new message | The decision line |
 | `capped` | The depth cap holds it | "Held by the depth cap" |
 
-"Undecided" means `needs_routing` or `needs_human` with no row in `routing_decisions`. "Waits" means undecided.
+"Undecided" means `needs_routing` or `needs_human` with no row in `routing_decisions`. "Waits" means undecided. In M5 only a message of an agent can wait: a message of the human is never a gate item (rules 3 and 4), and section 13.8 changes each undecided message of the human of an earlier version.
 
 ```
                     rule 6                       allow / redirect
@@ -278,6 +280,7 @@ The gate delivery. Each line is one transaction of the store: the change of the 
   - A gate delivery counts `min(body bytes, GATE_PREVIEW_BYTES)` against `MAX_TURN_INPUT_BYTES`.
   - One claim takes at most `MAX_GATE_ITEMS` gate deliveries. **The claim does not stop at the next gate delivery: it leaves that row and each later gate row `pending`, and goes on with the plain rows after them.** It stops only at the byte limit (the M1 rule). So a message of the human, or an answer of an agent to the moderator, never waits behind more than 10 gate items.
   - The gate rows that a claim takes are the first ones in `seq` order, so the order rule of section 5.3 can always be met inside one turn. A re-flagged gate row is a normal `pending` row for the claim.
+  - **A plain message of a sender can reach the moderator before the 11th gate item of that sender.** For example, agent A has gate items in the rows 11 and 12 and then sends an answer to the moderator: the claim takes the answer and leaves the two gate rows. This is accepted. The order rule protects the order of the deliveries to agents, and those depend only on the gate decisions, which stay in `seq` order for each sender. A plain message for the moderator is not a delivery to another agent. The header of each message has its `seq`, so the moderator sees that numbers are missing, and the left gate rows come in its next turn, which the supervisor claims at once. The other choice (to leave also the plain rows of a sender whose gate row was left) would hold an answer that the moderator asked for behind the backlog of the same sender.
 - A claim of a session that was replaced gets no delivery (section 10.2).
 - The turn input marks each gate item and gives its recipients, its depth and the cut (section 11.3).
 - The moderator calls one decision tool for each gate item (section 7). The bus sends `HubCommand::Decide`. The decision is committed while the turn runs.
@@ -615,7 +618,7 @@ INSERT INTO room_events (room_id, at_seq, type, payload_json, created_at)
 
 What the migration does not change:
 
-- **No `routing_state` and no `deliveries` row changes.** A message of an earlier version keeps its state. An `addressed` message of an agent to an agent keeps its `pending` deliveries: it arrives. A `needs_routing` message of an M2 to M4 room (it named nobody) is a gate item of M5: the moderator decides it with `redirect` or `refuse`. A `needs_human` message stays for the human, until a moderator is set or replaced (section 13.4).
+- **No `routing_state` and no `deliveries` row changes.** A message of an earlier version keeps its state. An `addressed` message of an agent to an agent keeps its `pending` deliveries: it arrives. A `needs_routing` message of an agent of an M2 to M4 room (it named nobody) is a gate item of M5: the moderator decides it with `redirect` or `refuse`. An undecided message of the human of an M2 to M4 room (the human named nobody: rule 4 of M2) is never a gate item: the moderator must not refuse a message of the human. The migration does not change it. The hub makes it a normal message for the moderator at the first start of its room (section 13.8). A `needs_human` message stays for the human, until a moderator is set or replaced (section 13.4).
 - **No member row changes but `roster_at`.** `replace_count` starts at 0 in each member row and each session row. The migration does not change the row of a moderator of an earlier version: not its preset, not its folder, not its session. The hub replaces such a moderator at the first start of its room (decision P11, section 13.6). A room with no moderator keeps none (decision 9).
 - **`routing_decisions.action`** has no `CHECK`. The values `route`, `reply` and `dismiss` stay in old rows. M5 writes `allow`, `redirect` and `refuse`.
 - **`messages.kind`** has no `CHECK`. M5 writes `decision`.
@@ -675,13 +678,34 @@ impl Store {
 
 Changed:
 
-- `RoutingDecision` gets `notice_seq: Option<Seq>`. `Member` gets `roster_at: u32` and `replace_count: u32`. `Room` gets `moderator_turns: u32`. The session row of the supervisor gets `replace_count: u32`: `store/supervisor.rs` writes the value of the member row when it opens a session.
-- `claim_deliveries`: the two limits of section 5.2 for a member with `is_moderator` (the first `MAX_GATE_ITEMS` gate rows, then only plain rows). A re-flagged gate delivery is a normal `pending` row for the claim, and `pending_counts` counts it (M2 left it out, because the M2 re-flag started no turn).
-- `claim_deliveries` and `finish_inputs` read, in their transaction, if the session of the member was replaced (section 10.2): the claim then takes no row. `finish_inputs` does each line of section 4.3 **in its one transaction**: the re-flag, the second undecided finish with the change to `needs_human` and its room event, the failed gate delivery with the same change, and the reset of a replaced session. It returns the seq of each message that it escalated and of each one that it re-flagged, for the events and the wake after the commit. The M2 method `reflag` has no caller in M5.
-- `recover` does the same in its transaction: a gate delivery that it fails sends its undecided message to `needs_human` with the room event, and an `in_turn` gate delivery of a member whose open session row has a lower `replace_count` than the member row goes to `pending` with `reflagged = 0` and attempts 0.
+- `RoutingDecision` gets `notice_seq: Option<Seq>`. `Member` gets `roster_at: u32` and `replace_count: u32`. `Room` gets `moderator_turns: u32`. The session row of the supervisor gets `replace_count: u32`: the open of a session takes the value as an argument. The actor gives the `replace_count` of the member row that it read for its launch settings, never a new read: so a session that started with the settings of an earlier replace also has the count of that replace, and the hub refuses it (section 10.2).
+- **The switch of the gate reaches the store** (section 9.5). Four store rules of M5 change what a test of M1 to M4 sees, so each one has the two forms below. With the switch off, the store is the store of M4, row for row.
+
+  ```rust
+  // M5, temporary. Issue 4.1 removes both methods, both fields and each `false` form.
+  impl HubWriter {
+      /// Default false. `claim_deliveries`, `finish_inputs` and `recover` read it.
+      pub fn set_gate(&mut self, gate: bool);
+  }
+  impl Store {
+      /// Default false. `pending_counts` and `room_snapshot` read it. A clone keeps the value.
+      #[must_use] pub fn with_gate(self, gate: bool) -> Store;
+  }
+  ```
+
+  | Store rule | Switch off (M4) | Switch on (M5) |
+  | --- | --- | --- |
+  | `claim_deliveries` | The M1 claim: each `pending` row up to the byte limit | The two limits of section 5.2 for a member with `is_moderator`: the preview bytes, the first `MAX_GATE_ITEMS` gate rows, then only plain rows |
+  | `finish_inputs` | The M1 and M2 rows: at `Done` an undecided gate delivery goes to `done`, and the hub calls `reflag` after the commit | Each line of section 4.3 **in its one transaction**: the re-flag, the second undecided finish with the change to `needs_human` and its room event, the failed gate delivery with the same change |
+  | `recover` | The M1 and M2 rows | A gate delivery that it fails sends its undecided message to `needs_human` with the room event, in its transaction |
+  | `pending_counts`, `room_snapshot` (the query `PENDING_COUNTS`) | A re-flagged delivery is not counted | A re-flagged delivery is counted: it is a normal `pending` row |
+
+  No signature changes, so no call of these five methods changes in a test: `finish_inputs` still returns the changed deliveries, and the hub reads the message of each changed gate delivery after the commit for its events and for the wake. Who sets the switch: `spawn_hub_with` calls `writer.set_gate(options.gate)` and uses `store.with_gate(options.gate)` for the handle of the hub; `Core::start_with` sets both from the switch of `CoreConfig`, before `recover` and before the first clone of the store. A test that turns the gate on and reads `pending_counts` or calls `recover` on a handle of its own sets the switch on that handle.
+- **Store rules with no switch**, because no test of M1 to M4 can see them: the rules of a replaced session (in `claim_deliveries`, `finish_inputs` and `recover`: they read, in their transaction, if the open session row of the member has a lower `replace_count` than the member row; no row has a count above 0 before issue 3.1); and the new methods `decide_gate`, `set_moderator` and `escalate`, which only the hub with the gate on calls. For a replaced session: the claim takes no row, each `finish_inputs` returns a gate delivery of an undecided message to `pending` with `reflagged = 0` and attempts 0, and `recover` does the same and never fails such a row.
+- The M2 method `reflag` has a caller only with the switch off. Issue 4.1 removes it.
 - The M2 rules `close_decided` and `decided_routing_row!` stay: a gate delivery of a decided message goes to `done` at each `Retry`, at `recover` and at a remove. `decide_gate` does the work of `close_decided` for the `pending` rows of the decided message.
 - `add_member`: `roster_at` = the new `roster_rev`. `edit_member`: a new prompt also adds 1 to `roster_rev`, and a new role or prompt sets `roster_at`. `create_room`: `roster_at` = 0.
-- `append_reply` and `decide` (M2) have no caller in M5. The issue that builds `decide_gate` removes them.
+- `append_reply` and `decide` (M2) have a caller only with the switch off. Issue 4.1 removes them.
 - `messages_before` (the catch-up) gets the reader, and leaves out the messages of section 7.4.
 - `delete_room` needs no change: M5 adds no table.
 
@@ -701,8 +725,9 @@ pub enum HubCommand { /* M1 to M4 */
 }
 pub trait SupervisorLink { /* M1 to M4 */
     /// New. The moderator row changed its provider or its settings by a replace:
-    /// revoke its bus token, end its session and start a new one with the launch
-    /// settings of now (section 10.2). Returns at once. The default does nothing.
+    /// revoke its bus token, stop its actor, and start a new actor, which ends
+    /// the old session row and opens a new session with the launch settings of
+    /// now (section 10.2). Returns at once. The default does nothing.
     fn member_replaced(&self, member: MemberId) { let _ = member; }
 }
 ```
@@ -719,9 +744,9 @@ Changed behaviour of M1 to M4 commands:
 | `Continue` | Section 16 |
 | `ClaimDeliveries`, `FinishInputs` | Sections 4.3, 5.2, 5.5, 10.2 and 16 |
 | `Post`, `Decide`, `ProposeClose` from the bus | A caller whose session was replaced is refused (`SessionReplaced`, section 10.2) |
-| `SetRoomState(Reopen)`, startup | First: the replace of a moderator of an earlier version (section 13.6). Then: the deadlines of each undecided message are armed again (M2). A room with no active moderator escalates each `needs_routing` message at once (M2) |
+| `SetRoomState(Reopen)`, startup | First `members::upgrade_room`: an undecided message of the human becomes a normal message (section 13.8), then the replace of a moderator of an earlier version (section 13.6). Then: the deadlines of each undecided message are armed again (M2). A room with no active moderator escalates each `needs_routing` message at once (M2) |
 
-The hooks stay in the files of `docs/design-m2.md`, section 5.2: `moderation::{decide, after_post, after_finish, on_deadline, rearm_room, continue_capped}`, `guardrails::{claim_gate, check_duplicate}`, `batch::build`. New hooks: `guardrails::{check_waiting, check_refused_resend}` (pure), `routing::wait_reason` (pure: the `waiting` value of the receipt), `members::set_moderator`, `members::replace_earlier_moderator(room)` (section 13.6: called at the start of the hub task and at a Reopen), and `Hub::session_replaced(member)` in `hub/actor.rs` (section 10.2: it reads `open_session_replace_count` for a bus call of a member with `replace_count` above 0). `after_finish` writes nothing in M5: it sends the events and the wake for the rows that `finish_inputs` returned. `moderation::moderator_removed` has no caller: the moderator cannot be removed.
+The hooks stay in the files of `docs/design-m2.md`, section 5.2: `moderation::{decide, after_post, after_finish, on_deadline, rearm_room, continue_capped}`, `guardrails::{claim_gate, check_duplicate}`, `batch::build`. New hooks: `guardrails::{check_waiting, check_refused_resend}` (pure), `routing::wait_reason` (pure: the `waiting` value of the receipt), `members::set_moderator`, `members::upgrade_room(room)` (sections 13.6 and 13.8: called at the start of the hub task and at a Reopen), and `Hub::session_replaced(member)` in `hub/actor.rs` (section 10.2: it reads `open_session_replace_count` for a bus call of a member with `replace_count` above 0). `after_finish` writes nothing in M5: it sends the events and the wake for the rows that `finish_inputs` returned. `moderation::moderator_removed` has no caller: the moderator cannot be removed.
 
 ```rust
 // hub/guardrails.rs
@@ -758,7 +783,7 @@ No new event name. `message://appended` carries the decided message again with i
 
 ### 9.5 The switch of the gate while M5 is built
 
-Each test of M1 to M4 makes rooms with no moderator, and many send from one agent to another. The new rules change each of them. To keep each merge small and green, the gate has a switch for the time of the build:
+Each test of M1 to M4 makes rooms with no moderator, and many send from one agent to another. The new rules change each of them. To keep each merge small and green, the gate has a switch for the time of the build. It is a runtime value. It is not stored, and it is not a compile-time value.
 
 ```rust
 // hub/actor.rs
@@ -768,14 +793,37 @@ pub struct HubOptions { pub clock: Arc<dyn WallClock>,
     pub gate: bool }
 // supervisor/manager.rs: the same switch for the launch rule of the moderator.
 pub struct SupervisorOptions { /* M1 to M4 */ pub gate: bool }
+// store: HubWriter::set_gate and Store::with_gate (section 8.2).
 ```
 
-- `spawn_hub` and the app use `gate: false` until issue 4.1. The M5 tests of waves 1 to 3 turn it on with `spawn_hub_with`, and `CoreConfig` gets one switch for the tests that run the core: it sets `HubOptions.gate` and `SupervisorOptions.gate`.
-- With `gate: false` the hub keeps each rule of M4: the routing rules of M2, `route` and `dismiss` with an optional note and no decision notice (the drafts `Redirect` and `Refuse` run the M2 code, and `Allow` is refused), the reply decision, the re-flag with no wake, no order rule, the turn limit and the slot of the moderator as for each agent, a room with no moderator, an agent with `is_moderator`, and the removal of the moderator.
-- With `gate: true` the hub has each rule of sections 4, 5, 13 and 16, also the replace of a moderator of an earlier version (section 13.6).
-- The supervisor: with `gate: false` a member with `is_moderator` starts as each agent (M4). With `gate: true` section 10.1 applies to each member with `is_moderator`. The supervisor still does not know the gate: the switch is only the name of the M5 launch rule.
-- What has no switch, and is on from its own issue: the migration, the new types, the card and the turn input texts (issue 1.3 changes the expected texts of earlier tests), the bus tool names (issue 3.2), the rule of a replaced session (issue 0.1b: no row has a `replace_count` above 0 before issue 3.1), the Codex keys (issue 1.2), and the UI.
-- Issue 4.1 turns the gate on for good, removes both switches and each M4 branch, and changes each test of M1 to M4 that the rules change. After it, no code path has the M2 rules.
+One contract: **with the switch off, the hub, the store and the supervisor are those of M4.** The switch reaches each place where an M5 rule changes what a test of M1 to M4 can see:
+
+| Place | Switch off | Switch on | Built by |
+| --- | --- | --- | --- |
+| `routing::route` | The rules of M2 | Section 4.1 | 1.1 |
+| `guardrails::claim_gate` | The turn limit and the slot of the moderator as for each agent | Section 16 | 1.1 |
+| `moderation::{decide, after_finish, on_deadline, continue_capped}` | M2: `route` and `dismiss` with an optional note and no decision notice (the drafts `Redirect` and `Refuse` run the M2 code, and `Allow` is refused), the reply decision, the re-flag as a write after the commit with no wake, no order rule, the two writes of the time limit | Sections 5.3 to 5.6 and 16 | 2.1 |
+| The claim flow and the finish flow of `hub/actor.rs` | M2: a re-flagged row is not in the pending count, and a claim with no other `pending` row gives nothing | A re-flagged row counts, and the hub wakes the moderator after a re-flag | 0.1b |
+| The four store rules of section 8.2 | M4 | Sections 4.3 and 5.2 | 2.1 |
+| The checks of `CreateRoom`, `AddMember`, `RemoveMember`, `EditMember` | M4: a room with no moderator, an agent with `is_moderator`, the removal of the moderator | Sections 9.1 and 13.1 | 3.1 |
+| `members::upgrade_room` | Nothing | Sections 13.6 and 13.8 | 3.1 |
+| The launch of a member with `is_moderator` | As each agent (M4) | Section 10.1. The supervisor still does not know the gate: the switch is only the name of the M5 launch rule | 2.2 |
+
+- `spawn_hub`, the default options and the app use `false` until issue 4.1. The M5 tests of waves 1 to 3 turn the switch on with `spawn_hub_with` and the supervisor options, and `CoreConfig` gets one switch for the tests that run the core: it sets `HubOptions.gate`, `SupervisorOptions.gate`, `HubWriter::set_gate` and `Store::with_gate`.
+- **What has no switch**, and is on from its own issue: the migration, the new types, the card and the turn input texts (issue 1.3), the roster writes of `store/hub.rs` (issue 1.3), the bus tool names (issue 3.2), the rules of a replaced session (issues 0.1b and 2.1: no row has a `replace_count` above 0 before issue 3.1), the new store methods `decide_gate`, `set_moderator` and `escalate` (only the hub with the gate on calls them), the event `StoppedByApp` and the Codex keys (issues 0.1b and 1.2), and the UI.
+
+**The tests and the model parts of M1 to M4 that change before issue 4.1.** This list is complete. Each other test of M1 to M4 passes with no change of its assertions until issue 4.1, and an issue that finds one more stops and tells the orchestrator.
+
+| Issue | What changes | Why |
+| --- | --- | --- |
+| 0.1a | The schema tests of `store/mod.rs` that compare a full column list (`routing_decisions`, `members`, `sessions`, `rooms`). The test of `src/features/timeline/Controls.tsx`: the names of the two drafts | The migration; `DecisionDraft` |
+| 0.1b | The line that builds `HubOptions` with a struct literal in `tests/hub_guardrails.rs`, `tests/hub_routing.rs`, `tests/hub_property.rs` and `tests/supervisor.rs` (the new field, `false`). The UI tests of the Moderator check box in `src/features/agentForm/` and `src/features/wizard/` | The new field; the check box goes |
+| 1.3 | Each test that compares the card text or a turn input text with an expected text, and each test and model part that expects the roster revision after an edit of a prompt (also the roster revision of the models of `tests/hub_property.rs`). The PR lists each one by name | The templates; a new prompt adds 1 to `roster_rev` |
+| 3.2 | Each test that calls `route` or `dismiss` over the bus: the tool name becomes `redirect` or `refuse`, with a reason. The PR lists each one by name | The tool names |
+| None before 4.1 | `tests/hub_routing.rs`, `an_undecided_message_is_flagged_again_one_time`; the `pending_count` and the claim of the M2 model of `tests/hub_property.rs`; each test of the re-flag, of a failed `needs_routing` delivery, of `recover` and of the claim limit | The four store rules of section 8.2 have the switch, and it is off. Issue 4.1 changes these tests and model parts to the M5 rules |
+
+**What issue 4.1 removes.** `HubOptions.gate`, `SupervisorOptions.gate`, the switch of `CoreConfig`, `HubWriter::set_gate`, `Store::with_gate` and their two fields; the "switch off" form of each row of the table above and of the four store rules of section 8.2; and the M2 code that only those forms call: `HubWriter::{decide, append_reply, reflag}`, the reply decision and `moderation::moderator_removed`. No other code of `store/` or `state.rs` goes. A test of issue 4.1 (`no_gate_switch_is_left`) fails while `src-tauri/src` holds `set_gate`, `with_gate`, a field `gate` of one of the three option types, or one of the three M2 methods. After issue 4.1, no code path has the M2 rules.
+
 - The app of the owner never runs a release with the switch: M5 is one release.
 - **Do not use a `develop` build for real work between the merge of issue 1.3 and the merge of issue 4.1.** In that time the card of each new session describes the gate, and the hub of `develop` has the gate off: an agent reads rules that the app does not apply. From issue 0.1b a new room also has a moderator row that the M4 hub treats as an M2 moderator. The orchestrator tells the owner when that time starts and when it ends.
 
@@ -837,22 +885,30 @@ The order of a replace:
    - A claim of the member gets no delivery (`claim_deliveries` reads the two counts in its transaction).
    - A `Post`, a `Decide` and a close proposal of the member from the bus get `SessionReplaced`. So the old moderator can decide nothing and send nothing, also in a turn that still runs.
    - Each `FinishInputs` of the member (`Done`, a counted `Retry` or a `Retry` with no attempt) returns each gate delivery of an undecided message to `pending` with `reflagged = 0` and attempts 0 (section 4.3). A plain delivery follows the M1 rules.
-3. **`SupervisorLink::member_replaced(member)`**, after the commit. It returns at once. The manager then:
-   - revokes the bus token of the member (`BusEndpoints::revoke`) **before** it stops the actor, so no call of the old process reaches the hub after this step;
-   - stops the actor of the member with `end_session: true`, and waits for its end in a task of its own. It never waits in the hub task or in the loop of the manager (the rule of `forget_room`, `docs/design-m4.md`, section 8.3). A turn of the old session that runs is stopped, and its inputs return through `FinishInputs` (step 2);
-   - starts a new actor as for `member_added`. With no actor of the member it only starts one. A second call while the first runs joins it.
-4. **The new session.** The new actor takes the driver factory of the provider of the row, opens a session with `sessions.replace_count` = the value of the member row and a new bus token, and sends the first turn of a late joiner with the last 20 messages (`CatchUp::LastMessages`, the template `catch_up.txt`). The catch-up leaves out each message that has a `pending` or `in_turn` delivery for the moderator (section 7.4). The hub set `joined_seq`, `catch_up` and `seen` for it (section 13.4).
+3. **`SupervisorLink::member_replaced(member)`**, after the commit. It returns at once. The manager handles it in its loop, in this order, and waits for nothing (the rule of `forget_room`, `docs/design-m4.md`, section 8.3):
+   1. It revokes the bus token of the member (`BusEndpoints::revoke`), at once, in the loop. This is the only revoke of a replace.
+   2. **An actor of the member runs, or stops already:** the manager sends it a stop with `end_session: false` (when it does not stop already) and records one pending start of the member. It starts no task that ends a session row: the M2 task `end_session_of`, which revokes the token of the member and ends its open session row, must not run for a replace, because it runs at the same time as the new actor and could revoke the new token or end the new session row. A turn of the old session that runs is stopped, and its inputs return through `FinishInputs` (step 2).
+   3. **The old actor task ended:** the pending start runs, one time: the manager starts a new actor as for `member_added`. So the old process is gone, and the old token is revoked, before the new actor issues the new token.
+   4. **No actor of the member runs** (also at the start of the app): the manager starts one at once.
+4. **The new session.** The new actor reads the member row for its launch settings: the provider, the model, the prompt and the `replace_count`. The start fact: it ends each open session row of the member that has a lower `replace_count` than the row that it read, and never resumes one. This is the only place that ends the old session row, and the same rule serves a crash. Then it takes the driver factory of the provider of the row, issues a new bus token, opens a session with `sessions.replace_count` = the count that it read, and sends the first turn of a late joiner with the last 20 messages (`CatchUp::LastMessages`, the template `catch_up.txt`). The catch-up leaves out each message that has a `pending` or `in_turn` delivery for the moderator (section 7.4). The hub set `joined_seq`, `catch_up` and `seen` for it (section 13.4).
 5. Its first claim takes each waiting message, in `seq` order, with no "second time" mark.
 
-Why two guards (the token and the stored rows): the hub rule covers the time between the commit and the revoke, and a restart of the app, when no token exists. The revoke covers the time after the old session row is closed and before the old process is gone.
+Why two guards (the token and the stored rows): the stored rows are the rule. They hold from the commit of the replace until the new session row is open, also across a restart of the app, when no token exists. The revoke makes each bus call of the old process fail before it reaches the hub.
+
+**A second replace during a replace.** Each commit of a replace is followed by one `member_replaced`, and the manager handles each call by the four steps above. So:
+
+- **While the old actor still stops** (a pending start is recorded): the second call revokes again (nothing to revoke) and keeps the one pending start. The new actor starts after the old one ended, reads the row of that moment, and has the settings and the count of the second replace. One start.
+- **After the new actor started**, at each point of its start (before or after it read the member row, before or after its session opened): the second call is a full replace of that actor: the revoke, the stop with `end_session: false`, the pending start. The next actor reads the row of the second replace, and its start fact ends the session row of the first one.
+- **The last replace wins.** The actor that starts after the last `member_replaced` reads a row that has the last commit. A session that started with the settings of an earlier replace has the count of that replace (section 8.2), so the hub refuses it, and the call of the later replace stops it. No session that the hub refuses stays with no restart.
+
 
 Crash cases. Each one is decided by stored rows at the next start:
 
 | The app stops | Stored state | At the next start |
 | --- | --- | --- |
 | Before the commit of step 1 | No replace | The old moderator runs on |
-| After the commit, before the old session ended | The open session row has the lower `replace_count`. Gate deliveries are `pending` or `in_turn` | `recover` returns each `in_turn` gate delivery of this member to `pending` with `reflagged = 0` and attempts 0, and never fails one. The actor ends the old session row and starts a new session with the catch-up. It never resumes the old session |
-| After the old session ended, before the new one opened | No open session row | The start of a late joiner whose first turn did not run (M2): a new session with the catch-up |
+| After the commit, before the new actor ended the old session row | The open session row has the lower `replace_count`. Gate deliveries are `pending` or `in_turn` | `recover` returns each `in_turn` gate delivery of this member to `pending` with `reflagged = 0` and attempts 0, and never fails one. The actor ends the old session row (the start fact) and starts a new session with the catch-up. It never resumes the old session |
+| After the new actor ended the old session row, before it opened the new one | No open session row | The start of a late joiner whose first turn did not run (M2): a new session with the catch-up |
 | After the new session opened | The open session row has the `replace_count` of the member | A normal resume |
 
 No bus token survives a restart, so the old process cannot call the bus in any of these cases. The startup sweep of PRD 5 ends the old process.
@@ -1149,7 +1205,7 @@ Each write is in one transaction (`HubWriter::set_moderator`). The other deliver
 
 No migration changes its row. **The hub replaces it at the first start of its room on M5.** The mark of such a row is stored: an active member with `is_moderator = 1` and a `cwd`. (Only the hub reads this mark, one time. The launch rule of the supervisor reads `is_moderator` only.)
 
-- **When.** At the start of the hub task, for each room that is not `closed`, before the hub takes a command. `Core::start_with` waits for the first answer of the hub before it starts the manager of the supervisor (one round trip on the hub channel, inside the core), so the startup scan of the manager reads the rows after the replace. At a Reopen of a closed room, before the hub tells the supervisor that the room runs. The hook is `members::replace_earlier_moderator(room)`.
+- **When.** At the start of the hub task, for each room that is not `closed`, before the hub takes a command. `Core::start_with` waits for the first answer of the hub before it starts the manager of the supervisor (one round trip on the hub channel, inside the core), so the startup scan of the manager reads the rows after the replace. At a Reopen of a closed room, before the hub tells the supervisor that the room runs. The hook is `members::upgrade_room(room)`, after the step of section 13.8.
 - **What.** The replace of section 13.4, with the settings that the row has: the same name, role, provider, model, effort, prompt, context policy and threshold. So `permission_preset` becomes `ask`, `cwd` becomes `NULL`, `replace_count` grows by 1, each undecided message of the room goes to the moderator, and the session of the earlier version is never resumed (section 10.2). The room event is `EarlierModeratorReplaced` with the worktree path and the branch of the row, in the same transaction. The hub sends no signal: no actor of the member runs at these two points. The actor that starts next finds an open session row with the lower `replace_count`, ends it and starts a new session (the crash table of section 10.2).
 - **The new session** runs under section 10.1, as each moderator: the empty folder of the app, Ask, each request denied, no rule, not trusted. It starts with the M5 card and the catch-up of the last 20 messages. The context of the old session is lost. This is the cost of one rule set for each moderator.
 - **The worktree.** The app does not use it and never deletes it: not at the replace, not at a later Replace, and not at Delete room (the M4 rule: Delete room lists each worktree that stays). Work that is not committed stays in it. The user finds it in three places: the timeline notice of the room, "More" on the card of the moderator ("Earlier worktree: {path} (branch {branch})"), and the list of Delete room. M5 adds no button that deletes it: the user removes it with git when its work is safe. `delete_worktree` (M2) does not change.
@@ -1162,6 +1218,19 @@ So each moderator on M5 runs under the same rules, the text of the moderator car
 ### 13.7 Edit the moderator
 
 `edit_member` with `AgentSettings`: the model, the effort, the prompt, the context policy and the threshold change as for each agent, with "applies at the next turn" for the first three (PRD 11.6). The role and the preset do not change (section 9.1). The provider changes only with Replace.
+
+### 13.8 An undecided message of the human of an earlier version
+
+In M2 to M4 a message of the human with no recipient went to the moderator as `needs_routing` (rule 4 of M2), and to `needs_human` after the time limit. In M5 such a message is a normal message for the moderator (decision P2), never a gate item: a moderator must not refuse a message of the human, and the hub must not write a decision notice to the human.
+
+- **When.** In `members::upgrade_room(room)`, before the step of section 13.6: at the start of the hub task for each room that is not `closed`, and at a Reopen. The migration does not do it, so the migration still changes no message and no delivery. The step also repairs a database of a `develop` build of the time of section 9.5.
+- **What.** One transaction for the room. For each message with no decision, in `needs_routing` or `needs_human`, whose sender is the human:
+  - Its delivery to the moderator loses the mark of a gate delivery (`needs_routing = 0`, `reflagged = 0`). A `pending` or `in_turn` row keeps its state: the moderator gets the message as a normal message, with no "waits for your decision". A `done` or `failed` row keeps its state: the moderator had the message in a turn, or the delivery failed. The step makes no new delivery, so it starts no turn that the old state would not start.
+  - The message goes to `addressed` when it has a delivery, and to `stored_only` when it has none (a room that lost its moderator).
+- **One time.** After the step no message of the human is undecided, and the M5 hub makes none (rules 3 and 4). So the step finds nothing at the next start, and the replace of section 13.6, which sends each undecided message to the moderator as a gate item, sees only messages of agents.
+- **The timeline** shows such a message with no wait line and no decision line: it is a normal message of the human.
+- **While M5 is built** (`gate: false`) the step does nothing.
+- Test: `an_undecided_message_of_the_human_of_an_earlier_version_becomes_a_normal_message` (issue 3.1), with a row in each of the four delivery states and with none.
 
 ## 14. The model of the moderator (decisions 1 and P12)
 
@@ -1369,11 +1438,30 @@ In each row the human can deliver, redirect or dismiss the message (decision 5).
   By the source of 0.177.4, `agents.enabled: false` turns the tools off unless the feature `multi_agent_v2` is on, and `features.multi_agent: false` alone does not win over a model entry of the Codex catalog. So the driver sends each key. **Not tested.**
 - **The safety net (proposed, P15).** A `collabAgentToolCall` item with the tool `spawnAgent` in a thread of a member means that the keys did not work, and that a helper thread can run already. To stop the turn of the member is not sufficient: the helper thread has no driver, its notifications go to no member, and on Full auto it acts with no request. So the driver does three things, in this order:
   1. It sends `turn/interrupt` for the turn of the member.
-  2. **It stops the Codex process**, by the stop procedure of `process/`. A helper thread lives in the process, and no tested call stops one helper thread alone (the started item does not always have `receivers`, and an interrupt of a child thread is not tested). The Codex members of the app share one `codex app-server` process (PRD 2, D11), so the turn of each other Codex member ends too: each one gets the M1 rule of a process that exited (its inputs return, and its session resumes in a new process).
-  3. It reports `DriverEvent::Error` with `recoverable: false` and the text "Codex started a helper agent although the app turned them off. The app stopped Codex." The member goes to `error`, so it starts no helper again with no action of the human. The human sees the text on the card.
+  2. **It stops the Codex process**, by the stop procedure of `process/`. A helper thread lives in the process, and no tested call stops one helper thread alone (the started item does not always have `receivers`, and an interrupt of a child thread is not tested). The Codex members of the app share one `codex app-server` process (PRD 2, D11), so the turn of each other Codex member ends too.
+  3. It reports the stop as **a stop of the app**, not as an exit of the process (the rules below).
+
+  **A stop of the app is not the M1 rule of a process that exited.** That rule (`docs/design.md`, section 4.2) counts one attempt for each delivery of a turn that began, and uses one automatic restart. A stop that the app makes on purpose must not do either: else three such stops would make a delivery of an innocent member `failed` (for a gate delivery: its message would go to the human), and a fourth would put an innocent member in `error`. The rules:
+
+  | Member | What its driver reports | What the supervisor does |
+  | --- | --- | --- |
+  | Each other Codex member on the process | `DriverEvent::StoppedByApp` (new), and no `Exited` | For an open turn: the turn ends as stopped, and `FinishInputs(Retry { count_attempt: false })`: each delivery goes back to `pending` with no attempt, and the turn is not counted. The supervisor drops the driver and starts the member again on the normal path of a start: `Resume` (or `Start` with no session row), in a new process. It uses no automatic restart and adds nothing to the count of restarts with no progress. A steered message that did not start is cancelled, as at each stop |
+  | The member whose thread started the helper | `DriverEvent::Error` with `recoverable: false` and the text below, and no `Exited` | For its open turn: `FinishInputs(Retry { count_attempt: false })`, so its deliveries also keep their attempts. The member goes to `error`. It does not start again by itself: the human presses Retry |
+
+  The text of the error: "Codex started a helper agent although the app turned them off. The app stopped Codex to end the helper agent. The other Codex agents start again by themselves. Click Retry to start this agent again."
+
+  ```rust
+  pub enum DriverEvent { /* M1 to M4 */
+      /// M5 (section 18). The app stopped the process of this driver on purpose,
+      /// for a cause in another member. It is not an error of this member.
+      StoppedByApp,
+  }
+  ```
+
+  **The bound.** One stop of the app needs one `spawnAgent` item, and the member that produced it is in `error` after the stop: it runs no turn until the human acts. An innocent member that later starts a helper goes to `error` in the same way. So the app stops the process at most one time for each Codex member with no action of the human, and no loop occurs. A gate delivery of a Codex moderator in such a stop goes back to `pending` with no attempt and with `reflagged` unchanged.
 
   The path must never run when the keys work. When it runs, it fails closed, and the user sees it. The parser already reads the item kind. A `collabAgentToolCall` item with another tool, and with no `spawnAgent` before it in the thread, gives only step 1 and an error with `recoverable: true`: no helper exists.
-- **The test.** `protocol.rs`: the params of `thread/start` and `thread/resume` hold the three keys on each preset (the test that compares the full params changes). `tests/codex_driver.rs`: a recorded `spawnAgent` item gives the interrupt, the stop of the process (the stand-in process ends) and the error that is not recoverable; a second driver on the same process gets the M1 exit rule; an item with another tool gives no stop of the process.
+- **The test.** `protocol.rs`: the params of `thread/start` and `thread/resume` hold the three keys on each preset (the test that compares the full params changes). `tests/codex_driver.rs` (issue 1.2): a recorded `spawnAgent` item gives the interrupt, the stop of the process (the stand-in process ends) and the error that is not recoverable; a second driver on the same process gets `StoppedByApp` and no `Exited`, and its `resume` starts a new process; an item with another tool gives no stop of the process. The supervisor (issue 0.1b, with `FakeStep::StoppedByApp`): `a_stop_of_the_app_counts_no_attempt_and_uses_no_automatic_restart` (the deliveries of the turn are `pending` with the same attempts, the turn is not counted, the member resumes and gets them again), and `four_stops_of_the_app_fail_no_delivery_and_no_member` (four stops in a row with no progress: no delivery is `failed`, the member is not in `error`).
 - **The live check.** L3 (section 19.4): the keys are accepted, and a turn that is asked to start a helper agent has no such tool. Its control turn has no key, so a helper starts: the check records the `receivers` of the item, then stops the process, and records that no process is left.
 - `docs/drivers.md` gets the result, and the line "Owner decision, not changed by #374" gets the decision.
 
@@ -1387,10 +1475,10 @@ The M1 to M4 sets stay. Each test uses `FakeDriver`, a stand-in CLI or a stand-i
 | The gate | `tests/hub_gate.rs` (new), `tests/hub_gate_post.rs` (the receipt) | Each check of section 5.3 in its order, with its error. `allow`, `redirect`, `refuse` by the moderator and by the human, with a reason and with none. The decision notice: its fields, its `seq` before each later message, its delivery, no delivery for a removed sender, each text of 5.4. The order rule, also for Continue. The moderator as a target of the human. Each line of section 4.3: the re-flag with its wake, the second finish, a stopped turn, a counted retry, a failed gate delivery, and that each one is one transaction (a fault trigger between the writes leaves nothing). The claim of 5.2 with 11 gate rows and a plain row after them. The deadline with each start. One notification for a room. The receipt `waiting` in each case |
 | Guardrails | `hub/guardrails.rs`, `tests/hub_gate_post.rs`, `tests/hub_gate.rs` | Each row of the two tables of section 16, with the test name and the issue of that table |
 | One moderator | `tests/hub_moderator.rs` (new) | Each row of 13.1. `SetModerator` in both cases: the rows, the armed messages, the event, the signal; the gate delivery in each of its five states at a replace (none, `pending`, `in_turn`, `done`, `failed`); a room with 12 agents; a name of a removed member. The replace of a moderator of an earlier version at the start and at a Reopen: the row, the event with the path, no second replace at the next start, and nothing with the switch off. Edit of the moderator. `NewRoom::upgraded` for a spec with a marked agent, with none, and an M5 spec. The prompt limit at each of the four commands, and a room over the limit that still takes a smaller edit |
-| Store | `store/hub.rs`, `store/mod.rs` | `decide_gate` is one transaction (a fault trigger at each write leaves nothing). `set_moderator`. `finish_inputs` and `recover` with each line of section 4.3, also for a session that was replaced. `escalate`. The claim limits of the moderator. The migration: the columns, the data update, the decision notice event; a database of each earlier migration opens and keeps each `routing_state` |
+| Store | `store/hub.rs`, `store/mod.rs` | `decide_gate` is one transaction (a fault trigger at each write leaves nothing). `set_moderator`. `finish_inputs` and `recover` with each line of section 4.3, also for a session that was replaced. `escalate`. The claim limits of the moderator. Each of the four store rules of section 8.2 with the switch off (the store tests of M1 to M4, with no change) and on. The migration: the columns, the data update, the decision notice event; a database of each earlier migration opens and keeps each `routing_state` |
 | Bus tools | `bus_mcp/tools.rs` | The tool list of the moderator and of an agent. Each schema of section 7 (the tests read this document, as they read `docs/design-m2.md`). Each error text. `route` and `dismiss` are unknown. `send` with `waiting`. `members` with and without prompts. `read_log` withholds for an agent and not for the sender or the moderator; each row of the table of 7.4. The catch-up leaves out a message with a live delivery for its reader |
 | Card and turn input | `supervisor/card.rs`, `supervisor/turn_input.rs`, `hub/batch.rs` | The templates equal PRD 8.3. The card marker grows when a prompt holds it. A prompt with fence lines of its own stays inside its block (the reference parser). Each form of section 11.3, exact. The cut at a character boundary. The delta: only the new prompts; after `ResetSeen` each change since the card; a retry with no attempt brings the update again |
-| Supervisor | `supervisor/machine/approval.rs`, `supervisor/manager.rs`, `tests/supervisor_moderator.rs` (new) | With FakeDriver: the launch settings of a moderator (folder, Ask, not trusted, no worktree step) on each start and resume, also for a row that has a `cwd` and a `worktree_path`; each permission request is denied at once, with no `approvals` row, and the turn goes on; a stored "Always allow" rule of the member allows nothing; the order of the checks of 10.1. `member_replaced` on rows that the test writes: the bus token is revoked before the stop, the old turn stops, the new session has the other fake provider and the catch-up. Each row of the crash table of 10.2 |
+| Supervisor | `supervisor/machine/approval.rs`, `supervisor/manager.rs`, `tests/supervisor_moderator.rs` (new) | With FakeDriver: the launch settings of a moderator (folder, Ask, not trusted, no worktree step) on each start and resume, also for a row that has a `cwd` and a `worktree_path`; each permission request is denied at once, with no `approvals` row, and the turn goes on; a stored "Always allow" rule of the member allows nothing; the order of the checks of 10.1. `member_replaced` on rows that the test writes: the bus token is revoked before the stop, the old turn stops, the new session has the other fake provider and the catch-up; `after_a_replace_the_new_token_works_and_the_new_session_row_stays_open`; `two_replaces_in_a_row_give_the_session_of_the_second` (the second call while the old actor stops, and after the new actor started). Each row of the crash table of 10.2. A stop of the app (section 18) |
 | Codex driver | `drivers/codex/protocol.rs`, `tests/codex_driver.rs` | Section 18 |
 | FakeDriver | `drivers/fake.rs` | Section 19.2 |
 | Property test | `tests/hub_property.rs` | Section 19.1 |
@@ -1412,7 +1500,7 @@ New operations (issue 5.2):
 | `HumanDecide { pick, decision, reason }` | The human decides a waiting message, with a reason or with none |
 | `ContinueCapped { pick }` | The human continues a capped message of rule 6: with a named agent (also while an earlier message of its sender waits), and with nobody named |
 | `ModeratorDown { state }` | The stored state of the moderator becomes `error` or `held`, or back to `idle` |
-| `SetModerator { replace }` | A room with no moderator gets one, or the moderator is replaced, with the gate delivery in each state, also `in_turn` |
+| `SetModerator { replace }` | A room with no moderator gets one, or the moderator is replaced, with the gate delivery in each state, also `in_turn`. Also a second replace before `NewSession`: `NewSession` then opens the session with the count of the last replace |
 | `OldSessionClaim`, `OldSessionDecide`, `OldSessionSend`, `OldSessionFinish { outcome }` | After a replace and before `NewSession`: the session that was replaced claims, decides, sends, and finishes the turn that it had |
 | `NewSession` | The model of the supervisor closes the old session row and opens one with the `replace_count` of the member |
 | `Pause`, `Resume`, `Close`, `Reopen` | Each one with waiting messages, with a gate delivery `pending` and `in_turn` |
@@ -1423,7 +1511,7 @@ New operations (issue 5.2):
 New invariants, checked after each operation (`check_rows`) and after the drain (`check_end`):
 
 1. **No delivery without a decision.** A delivery of a message whose sender is an agent that is not the moderator, to an agent that is not the moderator, exists only when the message has a decision `allow` or `redirect`. The decider is the moderator or the human.
-2. **One decision.** A message has at most one decision row. `routed` and `dismissed` have exactly one. `needs_routing`, `needs_human`, `addressed`, `stored_only` and `capped` have none.
+2. **One decision.** A message has at most one decision row. `routed` and `dismissed` have exactly one. `needs_routing`, `needs_human`, `addressed`, `stored_only` and `capped` have none. No message of the human is `needs_routing` or `needs_human`, and no decision notice has the human as its recipient.
 3. **The decision notice.** Each `redirect` and each `refuse` has `notice_seq`, also one of the human with no reason. That message has the kind `decision`, `from` = the decider, `to` = the sender, `reply_to` = the decided message, and a `seq` higher than the decided message. No redirected delivery exists without it. `allow` has no decision notice.
 4. **The order.** At the commit of each decision (also of a Continue that delivers), no earlier message of the same sender was undecided.
 5. **Each waiting message ends decided.** The drain lets the moderator (or, with no moderator, the human) decide each waiting message. After it no message is `needs_routing` or `needs_human`.
@@ -1517,6 +1605,8 @@ Not a part of the "done when", and proven by the scenario: a moderator that cann
 | `docs/design-m4.md` 9 | The role default of `moderator` fills the wizard step, not an agent whose role text is `moderator` |
 | `docs/design-m4.md` 5.2 | The catalog gets the optional field `moderatorDefault` (section 14) |
 | `docs/design-m4.md` 8.1, 8.2 | The export holds the prompt of each agent, `FORMAT_VERSION` is 2, and the warning names the prompts (section 12.1) |
+| `docs/design.md` 2.2, the driver events | One new event, `DriverEvent::StoppedByApp`: a stop that the app makes on purpose counts no attempt and uses no automatic restart (section 18) |
+| `docs/design-m2.md` 6, the manager | A replace stops the actor with `end_session: false`. The start fact of the new actor ends the old session row. The task `end_session_of` does not run for a replace (section 10.2) |
 | `docs/design.md` 3.3, `recover` | A gate delivery that `recover` fails escalates its message in the same transaction. A gate delivery of a replaced session is reset and never failed (section 4.3) |
 | `docs/drivers.md`, "Codex item kinds (#374)" | The owner decision on the agent tools: off on each preset. A helper agent that still starts stops the Codex process (section 18) |
 
@@ -1557,7 +1647,7 @@ Each point is a conflict or a risk that this design found. The design uses the r
 | 7 | **A redirect costs a turn of the sender** (decision P4): the decision notice starts a turn | Accept: the sender must know before a result arrives | The decision notice of a redirect waits for the next turn of the sender and starts none. It needs a delivery class with no wake |
 | 8 | **The moderator sees at most 4 KiB of a message** (decision P6) and reads the rest only when it calls `read_log` | Accept: it keeps the context of the moderator small | Show the full body, up to 32 KiB for each message |
 | 9 | **"Full prompts, always" has a limit of 64 KiB for one room** (decision P13) | The hub refuses the edit over the limit | No limit: 12 prompts of 32 KiB give 384 KiB in the card of each agent |
-| 10 | **A helper agent of Codex that still starts stops the Codex process of the app** (decision P15). The Codex members share one process, so each Codex agent of each room loses its turn, and the member that started the helper goes to `error`. This path runs only when the three keys do not work | Stop the process: no tested call stops one helper thread, and a helper on Full auto acts with no request and no transcript | Stop only the turn of the member, and try `turn/interrupt` for each helper thread that the item names. It is lighter, and it is not tested |
+| 10 | **A helper agent of Codex that still starts stops the Codex process of the app** (decision P15). The Codex members share one process, so the turn of each Codex agent of each room stops. It starts again by itself, with no attempt counted and no automatic restart used. The member that started the helper goes to `error` until the human presses Retry. This path runs only when the three keys do not work, and at most one time for each Codex member with no action of the human | Stop the process: no tested call stops one helper thread, and a helper on Full auto acts with no request and no transcript | Stop only the turn of the member, and try `turn/interrupt` for each helper thread that the item names. It is lighter, and it is not tested |
 | 11 | **The export holds the prompt of each agent** (decision P19). In M4 the export had no prompt, and its test treated a prompt as a secret. From M5 the transcripts hold prompts of the agents in the turn inputs | Put the prompt into each agent row of the export, and name the prompts in the warning | Keep the prompts out of the member rows, and remove the `[member prompts]` blocks from the turn inputs of an export. The export then shows another input than the agent got |
 | 12 | **The M5 card is on `develop` before the gate is on.** From issue 1.3 to issue 4.1 an agent of a `develop` build reads rules that the hub does not apply (section 9.5) | Do not use a `develop` build for real work in that time. The orchestrator says when it starts and ends | Hold the template change of issue 1.3 until issue 4.1. Then issue 4.1 grows, and the card tests run late |
 
@@ -1594,17 +1684,19 @@ Why this order: the contracts are two PRs, as in M4, so that each one gets a goo
 
 ### 23.1 File ownership
 
-The table has one row for each file or folder that an M5 issue edits, and one column for each wave. A cell names the issue that owns the file in that wave. **No cell has two issues**, but in wave 0, where `a → b` means that 0.1a merges before 0.1b starts. A path with no prefix is under `src-tauri/src/`. `tests/` is `src-tauri/tests/`. The drafts give the part of a file where an issue owns only a part.
+The table has one row for each file or folder that an M5 issue edits, and one column for each wave. A cell names the issue that owns the file in that wave. **No cell has two issues**, with three named exceptions. In wave 0, `a → b` means that 0.1a merges before 0.1b starts. The two last rows have cells with the word "shared": `docs/design-m5.md` (each issue changes only the contract that it builds), and `tests/m1_scenario.rs` in waves 1 to 3. The rule that makes the second one safe: issue 0.1b makes the list `M5_STUB_FILES` with one line for each later issue (`STUBS_M5_<issue>`), one entry on each line, in the order of the issues (the "Lists" rule of `AGENTS.md`). Each issue of waves 1 to 3 edits only its own line, and no other part of the file, so git merges two such edits with no conflict. A path with no prefix is under `src-tauri/src/`. `tests/` is `src-tauri/tests/`. The drafts give the part of a file where an issue owns only a part.
 
 | File | W0 | W1 | W2 | W3 | W4 | W5 | W6 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `src-tauri/migrations/<timestamp>_m5_moderated.sql`, `model/**`, `src/bindings/**` | 0.1a | | | | | | |
-| `store/mod.rs`, `store/rows.rs`, `store/supervisor.rs` | 0.1a | | | | | | |
+| `store/mod.rs` | 0.1a | | | | 4.1 | | |
+| `store/rows.rs`, `store/supervisor.rs` | 0.1a | | | | | | |
 | `store/hub.rs` | 0.1a | 1.3 | 2.1 | 3.1 | 4.1 | | |
-| `store/read.rs` | 0.1a → 0.1b | 1.1 | | 3.2 | | | |
+| `store/read.rs` | 0.1a → 0.1b | 1.1 | 2.1 | 3.2 | 4.1 | | |
 | `store/templates.rs` | | | | 3.1 | | | |
 | `catalog/**`, `cli_env/service.rs`, `tests/catalog_builtin.rs` | 0.1a | | | | | | |
-| `drivers/fake.rs`, `drivers/fake/tests.rs` | 0.1a | | | | | | |
+| `drivers/fake.rs`, `drivers/fake/tests.rs` | 0.1a → 0.1b | | | | | | |
+| `drivers/mod.rs` | 0.1b | | | | | | |
 | `drivers/codex/**`, `tests/codex_driver.rs`, `tests/fixtures/codex-*/**` | | 1.2 | | | | | |
 | `hub/mod.rs`, `hub/actor.rs` | 0.1b | | | | 4.1 | | |
 | `hub/routing.rs`, `hub/guardrails.rs` | 0.1b | 1.1 | | | 4.1 | | |
@@ -1615,7 +1707,7 @@ The table has one row for each file or folder that an M5 issue edits, and one co
 | `bus_mcp/**` | 0.1a | | | 3.2 | | | |
 | `supervisor/mod.rs`, `supervisor/machine/mod.rs` | 0.1b | | | | | | |
 | `supervisor/manager.rs` | 0.1b | | | | 4.1 | | |
-| `supervisor/actor/**` | 0.1b | | 2.2 | | 4.1 | | |
+| `supervisor/actor/**` | 0.1a → 0.1b | | 2.2 | | 4.1 | | |
 | `supervisor/machine/approval.rs` | 0.1b | | 2.2 | | | | |
 | `supervisor/card.rs` | | 1.3 | | | | | |
 | `supervisor/turn_input.rs` | 0.1b | 1.3 | | | | | |
@@ -1655,8 +1747,8 @@ The table has one row for each file or folder that an M5 issue edits, and one co
 | `tests/m1_scenario.rs` | 0.1b | shared | shared | shared | 4.1 | | |
 | `docs/design-m5.md` | shared | shared | shared | shared | shared | shared | shared |
 
-How the table was made: the list of files of each issue came first (what its contract must change, read against the code of `develop`), then one row for each file, then a check of each column. The review found three faults of the first table, and the table now has a place for each: the wide dialog rule is in the new file `agentForm/agentDialog.css` and not in `roomSettings.css`; `RoomCalls.setModerator`, `src/App.tsx` and the props of `MembersPanel` are in 0.1b; `add_moderator_turn` is built in 0.1a. Three more rows changed for the same reason: the roster writes of `store/hub.rs` are the only work in that file in wave 1 (issue 1.3), `Store::messages_before` moved to the issue of `read_log` (3.2), and `tests/export.rs` is in two waves.
+How the table was made: the list of files of each issue came first (what its contract must change, read against the code of `develop`), then one row for each file, then a check of each column. The review found three faults of the first table, and the table now has a place for each: the wide dialog rule is in the new file `agentForm/agentDialog.css` and not in `roomSettings.css`; `RoomCalls.setModerator`, `src/App.tsx` and the props of `MembersPanel` are in 0.1b; `add_moderator_turn` is built in 0.1a. Three more rows changed for the same reason: the roster writes of `store/hub.rs` are the only work in that file in wave 1 (issue 1.3), `Store::messages_before` moved to the issue of `read_log` (3.2), and `tests/export.rs` is in two waves. The second review found one more gap: `pending_counts` and `room_snapshot` of `store/read.rs` had no owner. Issue 2.1 owns their M5 form, and issue 4.1 removes their M4 form.
 
-The glue of wave 0 (`hub/mod.rs`, `hub/actor.rs`, `supervisor/mod.rs`, `supervisor/manager.rs`, `supervisor/machine/mod.rs`, `drivers/mod.rs`, `events.rs`, `command_list.rs`, `commands.rs`, `state.rs`, `src/core/**`, `src/state/**`, `src/App.tsx`) has two later owners, and the table shows both: issue 4.1 removes the switch, and issue 5.3 changes the warning text of `src/core/exportWarning.ts`. A need to change any other part of the glue goes to the orchestrator.
+The glue of wave 0 (`hub/mod.rs`, `hub/actor.rs`, `supervisor/mod.rs`, `supervisor/manager.rs`, `supervisor/machine/mod.rs`, `drivers/mod.rs`, `events.rs`, `command_list.rs`, `commands.rs`, `state.rs`, `src/core/**`, `src/state/**`, `src/App.tsx`) has two later owners, and the table shows both: issue 4.1 removes the switch (section 9.5 says exactly what goes), and issue 5.3 changes the warning text of `src/core/exportWarning.ts`. A need to change any other part of the glue goes to the orchestrator.
 
 **Usage estimate** (the M3 basis: S ≈ 1.2 %, M ≈ 2.3 %, L ≈ 4 % of the weekly usage, with reviews): 5 L, 12 M, 1 S ≈ 49 %, and the live runs add about 3 %. Nine issues are high risk. Plan **50 to 57 %** of a weekly budget.
