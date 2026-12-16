@@ -678,6 +678,9 @@ struct Prepared {
     /// The revisions of the card of `cfg` (`docs/design-m3.md`, section
     /// 8.5).
     card_revs: ContextRevs,
+    /// M5: the `replace_count` of the member row of `cfg`
+    /// (`docs/design-m5.md`, sections 8.2 and 10.2).
+    replace_count: u32,
     call: LaunchCall,
     deadline: Duration,
 }
@@ -802,6 +805,11 @@ struct Actor {
     command_replies: VecDeque<Reply<()>>,
     /// The revisions of the card of the current process (section 8.5).
     card_revs: ContextRevs,
+    /// M5: the `replace_count` of the member row that gave the launch
+    /// settings of the current process (`docs/design-m5.md`, sections 8.2
+    /// and 10.2). `OpenSession` writes it. A later `Edited` replaces
+    /// `member`, not this value.
+    launch_replace_count: u32,
     /// `MarkReady` found no open row: the `OpenSession` of this session
     /// failed and waits for its retry. The actor marks the row ready when
     /// that `OpenSession` succeeds (review of PR #289, P2-6). The end of the
@@ -976,6 +984,7 @@ pub(crate) async fn run_actor(
     let rules = approval::rules(&ctx.store, &member).await;
     let setup = machine_setup(&loaded, capabilities, rules, &ctx.limits);
     let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
+    let launch_replace_count = loaded.member.replace_count;
     let actor = Actor {
         supervisor_store: ctx.store.supervisor(),
         ctx,
@@ -1007,6 +1016,7 @@ pub(crate) async fn run_actor(
         stopping: false,
         command_replies: VecDeque::new(),
         card_revs: ContextRevs::default(),
+        launch_replace_count,
         ready_owed: HashSet::new(),
         approval_hooks: approval::ApprovalHooks::default(),
         context_hooks: context::ContextHooks::default(),
@@ -1902,10 +1912,12 @@ impl Actor {
             events,
             cfg,
             card_revs,
+            replace_count,
             call,
             deadline,
         } = prepared;
         self.card_revs = card_revs;
+        self.launch_replace_count = replace_count;
         let slot: DriverSlot = Arc::new(tokio::sync::Mutex::new(driver));
         self.driver = Some(Arc::clone(&slot));
         self.poisoned = false;
@@ -2115,7 +2127,8 @@ impl Actor {
     /// `OpenSession`: writes the row of the session. An open row of the same
     /// vendor session is a success: the effect can come again after a
     /// failure. M5: the row gets the `replace_count` of the member row that
-    /// this actor holds for its launch settings, never a new read
+    /// gave the launch settings of this process (`launch_replace_count`),
+    /// never a new read and never the row of a later `Edited`
     /// (`docs/design-m5.md`, sections 8.2 and 10.2).
     async fn open_session(
         &mut self,
@@ -2130,7 +2143,7 @@ impl Actor {
                 vendor,
                 origin,
                 route,
-                self.member.replace_count,
+                self.launch_replace_count,
             )
             .await;
         match result {
@@ -2652,6 +2665,7 @@ impl LaunchJob {
                 events,
                 cfg,
                 card_revs,
+                replace_count: self.member.replace_count,
                 call: self.call,
                 deadline: self.deadline,
             })),
@@ -2982,6 +2996,7 @@ pub(crate) mod tests {
             stopping: false,
             command_replies: VecDeque::new(),
             card_revs: ContextRevs::default(),
+            launch_replace_count: 0,
             steer_hooks: steer::SteerHooks::default(),
             release_replies: VecDeque::new(),
             ready_owed: HashSet::new(),
@@ -3058,8 +3073,9 @@ pub(crate) mod tests {
     }
 
     /// M5 (`docs/design-m5.md`, sections 8.2 and 10.2): `OpenSession`
-    /// writes the `replace_count` of the member row that the actor holds for
-    /// its launch settings, not the count of a new read of the store.
+    /// writes the `replace_count` of the member row that gave the launch
+    /// settings. Neither a new read of the store nor an `Edited` between
+    /// the launch and `OpenSession` changes it.
     #[tokio::test]
     async fn open_session_writes_the_replace_count_of_the_launch_row() {
         let (_dir, _hub, mut actor, _fake) = test_actor().await;
@@ -3070,7 +3086,24 @@ pub(crate) mod tests {
             .create_room(&actor.room, std::slice::from_ref(&stored))
             .await
             .unwrap();
+        // The launch reads the row with the count 2.
         actor.member.replace_count = 2;
+        let job = LaunchJob {
+            ctx: actor.ctx.clone(),
+            member: actor.member.clone(),
+            room: actor.room.clone(),
+            roster: actor.roster.clone(),
+            call: LaunchCall::Start,
+            deadline: Duration::from_secs(60),
+        };
+        let LaunchStep::Ready(prepared) = job.prepare().await else {
+            panic!("the launch is ready");
+        };
+        assert_eq!(prepared.replace_count, 2);
+        actor.on_launch(LaunchStep::Ready(prepared)).await;
+        // An edit after the launch reads the stored row (count 5).
+        actor.on_m3_command(MemberCommand::Edited).await;
+        assert_eq!(actor.member.replace_count, 5);
         actor
             .perform(Effect::OpenSession {
                 vendor: SessionId::from("v1"),

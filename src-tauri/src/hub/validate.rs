@@ -249,6 +249,17 @@ pub fn validate_settings(settings: &RoomSettings) -> Result<(), HubError> {
             settings.routing_timeout_secs,
             limits.routing_timeout_secs,
         ),
+        // M5 (`docs/design-m5.md`, section 6.2).
+        (
+            "moderatorTurnsPerHour",
+            settings.moderator_turns_per_hour,
+            limits.moderator_turns_per_hour,
+        ),
+        (
+            "waitingPerAgent",
+            settings.waiting_per_agent,
+            limits.waiting_per_agent,
+        ),
     ];
     for (name, value, range) in fields {
         if !range.contains(value) {
@@ -515,9 +526,10 @@ pub fn validate_draft(
         return Err(HubError::RoomClosed);
     }
     let kind = draft.kind.unwrap_or(MessageKind::Message);
-    // Only the app makes `system` messages. Neither an agent nor the human
-    // can send one (PRD 9).
-    if kind == MessageKind::System {
+    // Only the app makes `system` messages, and (M5) only the hub makes
+    // `decision` messages, the decision notices. Neither an agent nor the
+    // human can send one (PRD 9; `docs/design-m5.md`, sections 6.1 and 7.1).
+    if matches!(kind, MessageKind::System | MessageKind::Decision) {
         return Err(HubError::KindNotAllowed(kind));
     }
     check_body(&draft.body)?;
@@ -1944,11 +1956,26 @@ mod tests {
     }
 
     #[test]
+    fn the_kind_decision_is_refused_from_an_agent_and_the_human() {
+        // M5 (`docs/design-m5.md`, sections 6.1 and 7.1): only the hub makes
+        // a decision notice.
+        for sender in ["impl", "human"] {
+            let error =
+                check(&draft_of_kind(&["reviewer"], MessageKind::Decision), sender).unwrap_err();
+            assert!(
+                matches!(error, HubError::KindNotAllowed(MessageKind::Decision)),
+                "{sender}: {error:?}"
+            );
+            assert_eq!(error.to_string(), "only the app can send the kind decision");
+        }
+    }
+
+    #[test]
     fn each_other_kind_from_an_agent_passes() {
         for kind in MessageKind::ALL
             .iter()
             .copied()
-            .filter(|kind| *kind != MessageKind::System)
+            .filter(|kind| !matches!(kind, MessageKind::System | MessageKind::Decision))
         {
             assert_eq!(
                 check(&draft_of_kind(&["reviewer"], kind), "impl")
@@ -3167,7 +3194,7 @@ mod m2_tests {
         validate_settings(&RoomSettings::default()).unwrap();
         let l = SETTINGS_LIMITS;
         type Set = fn(&mut RoomSettings, u32);
-        let fields: [(&str, crate::model::SettingRange, Set); 6] = [
+        let fields: [(&str, crate::model::SettingRange, Set); 8] = [
             ("depthCap", l.depth_cap, |s, v| s.depth_cap = v),
             (
                 "turnsPerAgentPerHour",
@@ -3186,6 +3213,17 @@ mod m2_tests {
                 s.routing_timeout_secs = v;
             }),
             ("turnBudget", l.turn_budget, |s, v| s.turn_budget = Some(v)),
+            // M5 (`docs/design-m5.md`, section 6.2).
+            (
+                "moderatorTurnsPerHour",
+                l.moderator_turns_per_hour,
+                |s, v| {
+                    s.moderator_turns_per_hour = v;
+                },
+            ),
+            ("waitingPerAgent", l.waiting_per_agent, |s, v| {
+                s.waiting_per_agent = v;
+            }),
         ];
         for (name, range, set) in fields {
             for good in [range.min, range.max] {

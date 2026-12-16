@@ -366,9 +366,9 @@ fn to_human(receipt: &PostReceipt) -> bool {
 
 fn parse_kind(text: &str) -> Result<MessageKind, ToolError> {
     match MessageKind::from_str(text) {
-        // An agent cannot send `system` (PRD 9). The hub refuses it also.
-        // M5: nor `decision`, which only the hub makes (`docs/design-m5.md`,
-        // sections 5.4 and 7.1).
+        // An agent cannot send `system` (PRD 9), nor (M5) `decision`, which
+        // only the hub makes (`docs/design-m5.md`, sections 5.4 and 7.1). The
+        // hub refuses both also (`hub/validate.rs`).
         Ok(kind @ (MessageKind::System | MessageKind::Decision)) => {
             Err(hub_error(&HubError::KindNotAllowed(kind)))
         }
@@ -1202,6 +1202,7 @@ mod tests {
     async fn send_checks_the_schema_before_the_hub() {
         // The text of the hub (`hub/mod.rs`).
         let system_text = HubError::KindNotAllowed(MessageKind::System).to_string();
+        let decision_text = HubError::KindNotAllowed(MessageKind::Decision).to_string();
         let fixture = Fixture::new().await;
         let (hub, rx) = hub();
         let seen = answer_posts(rx, |_| Ok(receipt(1, &[])));
@@ -1224,6 +1225,10 @@ mod tests {
             (
                 json!({"to": [], "body": "x", "kind": "system"}),
                 system_text.as_str(),
+            ),
+            (
+                json!({"to": [], "body": "x", "kind": "decision"}),
+                decision_text.as_str(),
             ),
             (
                 json!({"to": [], "body": "x", "reply_to": 0}),

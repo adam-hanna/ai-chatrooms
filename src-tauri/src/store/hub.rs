@@ -6083,7 +6083,9 @@ mod m5_migration_tests {
     /// active agents (one is an M2 moderator with a worktree), a removed
     /// agent, the human, a message in each routing state that M1 can hold,
     /// and a delivery in each state. Room `empty` has only the human. Room
-    /// `gone` has only a removed agent.
+    /// `gone` has only a removed agent. Room `c` is closed, has an active
+    /// agent, and has a message in each routing state of M2 (no table has a
+    /// `CHECK`, so each earlier version can hold the texts).
     const EARLIER_ROWS: &[&str] = &[
         "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
          VALUES ('r', 'room', 'running', '{\"depthCap\":4}', 6, 1)",
@@ -6133,7 +6135,45 @@ mod m5_migration_tests {
          VALUES ('r', 5, 'a', 'failed', 3)",
         "INSERT INTO sessions (id, member_id, vendor_session_id, origin, started_at) \
          VALUES ('s1', 'm', 'v1', 'started', 7)",
+        "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+         VALUES ('c', 'closed', 'closed', '{}', 6, 1)",
+        "INSERT INTO members (id, room_id, name, kind, role, state, status_json, joined_seq) \
+         VALUES ('hc', 'c', 'human', 'human', '', 'idle', '{}', 0)",
+        "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+         state, status_json, joined_seq) VALUES ('ca', 'c', 'worker', 'agent', 'r', 'p', 'ask', \
+         'stopped', '{}', 0)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('c', 1, 'ca', '[]', 'task', 'a', 1, 'routed', 2)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('c', 2, 'ca', '[]', 'task', 'b', 1, 'dismissed', 3)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('c', 3, 'ca', '[]', 'task', 'c', 1, 'needs_human', 4)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('c', 4, 'ca', '[]', 'question', 'd', 1, 'answered', 5)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('c', 5, 'ca', '[\"hc\"]', 'task', 'e', 9, 'capped', 6)",
     ];
+
+    /// The decisions of room `c`, for each version that has the table
+    /// `routing_decisions` (from the M2 migration on): one `route`, one
+    /// `dismiss` and one `reply`.
+    const DECISION_ROWS: &[&str] = &[
+        "INSERT INTO routing_decisions (room_id, seq, decided_by, action, to_json, note, \
+         decided_at) VALUES ('c', 1, 'hc', 'route', '[\"ca\"]', 'you own it', 3)",
+        "INSERT INTO routing_decisions (room_id, seq, decided_by, action, to_json, note, \
+         decided_at) VALUES ('c', 2, 'hc', 'dismiss', '[]', 'a duplicate', 4)",
+        "INSERT INTO routing_decisions (room_id, seq, decided_by, action, to_json, note, \
+         decided_at) VALUES ('c', 4, 'hc', 'reply', '[]', NULL, 6)",
+    ];
+
+    /// The version of the M2 migration, which makes `routing_decisions`.
+    fn m2_version() -> i64 {
+        MIGRATOR
+            .iter()
+            .find(|migration| migration.description == "m2 rooms")
+            .map(|migration| migration.version)
+            .unwrap()
+    }
 
     /// The tables whose rows the M5 migration keeps, and the columns that it
     /// may change in each (`docs/design-m5.md`, section 8.1).
@@ -6181,6 +6221,12 @@ mod m5_migration_tests {
                 .unwrap();
             for statement in EARLIER_ROWS {
                 sqlx::query(*statement).execute(&pool).await.unwrap();
+            }
+            let decided = stop >= m2_version();
+            if decided {
+                for statement in DECISION_ROWS {
+                    sqlx::query(*statement).execute(&pool).await.unwrap();
+                }
             }
             pool.close().await;
             run_migrations(&path, |version| version < m5).await;
@@ -6236,8 +6282,12 @@ mod m5_migration_tests {
                     ..RoomSettings::default()
                 }
             );
+            // The closed room `c` has an active agent: it changes as `r`.
+            let closed = store.room(&RoomId::from("c")).await.unwrap().unwrap();
+            let c_before = roster_before.iter().find(|(id, _)| id == "c").unwrap().1;
+            assert_eq!(i64::from(closed.roster_rev), c_before + 1, "stop {stop}");
             for (id, rev) in &roster_before {
-                if id != "r" {
+                if id != "r" && id != "c" {
                     let other = store
                         .room(&RoomId::from(id.as_str()))
                         .await
@@ -6251,6 +6301,8 @@ mod m5_migration_tests {
                 ("m", room.roster_rev),
                 ("h", 0),
                 ("x", 0),
+                ("ca", closed.roster_rev),
+                ("hc", 0),
             ] {
                 let member = store.member(&MemberId::from(id)).await.unwrap().unwrap();
                 assert_eq!(member.roster_at, roster_at, "stop {stop}: {id}");
@@ -6286,6 +6338,58 @@ mod m5_migration_tests {
                 .collect();
             assert_eq!(notices.len(), 1, "stop {stop}: {events:?}");
             assert_eq!(notices[0].at_seq, 5);
+            let events = store.room_events(&closed.id, None, 10).await.unwrap();
+            let notices: Vec<_> = events
+                .iter()
+                .filter(|event| event.kind == RoomEventKind::GateNotice)
+                .collect();
+            assert_eq!(notices.len(), 1, "stop {stop}: {events:?}");
+            assert_eq!(notices[0].at_seq, 5);
+            let states: Vec<RoutingState> = store
+                .messages(&closed.id, None, 10, None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|message| message.routing_state)
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    RoutingState::Routed,
+                    RoutingState::Dismissed,
+                    RoutingState::NeedsHuman,
+                    RoutingState::Answered,
+                    RoutingState::Capped
+                ],
+                "stop {stop}"
+            );
+
+            // The decisions read with no notice. Then a notice seq written
+            // by SQL reads back: the mapper reads the column (review of PR
+            // #399, P2-3; issue 2.1 writes it in `decide_gate`).
+            let decisions = store.decisions(&closed.id, 1, 5).await.unwrap();
+            assert_eq!(decisions.len(), if decided { 3 } else { 0 }, "stop {stop}");
+            assert!(
+                decisions
+                    .iter()
+                    .all(|decision| decision.notice_seq.is_none())
+            );
+            if decided {
+                sqlx::query(
+                    "UPDATE routing_decisions SET notice_seq = 3 WHERE room_id = 'c' AND seq = 2",
+                )
+                .execute(&store.writer)
+                .await
+                .unwrap();
+                let notices: Vec<Option<i64>> = store
+                    .decisions(&closed.id, 1, 5)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|decision| decision.notice_seq)
+                    .collect();
+                assert_eq!(notices, [None, Some(3), None], "stop {stop}");
+            }
             for other in ["empty", "gone"] {
                 let events = store
                     .room_events(&RoomId::from(other), None, 10)
