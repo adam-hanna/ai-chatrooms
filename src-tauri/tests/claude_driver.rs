@@ -2147,6 +2147,40 @@ async fn the_api_key_route_checks_the_start_and_each_turn() {
     assert_eq!(rig.fake_failures(), Vec::<String>::new());
 }
 
+/// #371 (review of PR #349): through the real driver, a turn on the key whose
+/// account has no credit gives `ApiKeyRefused` with the text of the app (the
+/// parser of the process has the route of the driver).
+#[tokio::test]
+async fn a_turn_on_the_key_with_no_credit_gives_api_key_refused() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig
+        .driver_on(
+            new_factory(
+                ai_chatrooms::catalog::builtin_entry(
+                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                )
+                .unwrap(),
+            ),
+            "route_api_key_credit",
+            EVENT_CHANNEL_CAPACITY,
+            Route::ApiKey,
+        )
+        .await;
+    driver.start(&cfg(&rig.work())).await.unwrap();
+    driver.prompt(input("i1", "hello")).await.unwrap();
+    let got = until(&mut events, is_turn_end).await;
+    assert!(
+        got.iter().any(|e| matches!(
+            e,
+            DriverEvent::Error { kind: ErrorKind::ApiKeyRefused, message, recoverable: false }
+                if message.contains("no credit")
+        )),
+        "{got:?}"
+    );
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
 /// M4 (design-m4 5.2, 5.3, 5.4; P1-1 and P2-2 of the review of PR #343): the
 /// fallback list of the user file reaches the driver through
 /// `catalog::load` and `new_factory(entry)`. The fake CLI gives an

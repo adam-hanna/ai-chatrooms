@@ -16,7 +16,11 @@
 //! key, or a new subscription login) is read by a new process. The old
 //! process serves its drivers until the last one is gone. Whether a running
 //! `codex app-server` reads a changed login by itself is not tested (live
-//! check L5).
+//! check L5.4), so the app does not depend on it: a process that reported a
+//! login problem (a login error or a refused key in a turn, or an
+//! `account/read` that does not match the route of the app's own check) is
+//! not given to a new driver. The next `create` (a Retry) starts a new
+//! process, which reads the current login at its start.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -109,13 +113,14 @@ impl CodexFactory {
     }
 
     /// The pid of the process that the next `create` uses, if one runs.
+    /// A process with a login problem is not used again.
     pub async fn server_pid(&self) -> Option<u32> {
         self.server
             .lock()
             .await
             .0
             .upgrade()
-            .filter(|server| server.is_usable())
+            .filter(|server| server.is_usable() && !server.login_stale())
             .map(|server| server.pid())
     }
 
@@ -126,17 +131,23 @@ impl CodexFactory {
         let server = {
             let mut slot = self.server.lock().await;
             let running = slot.0.upgrade().filter(|server| server.is_usable());
-            if let Some(server) = &running
-                && slot.1 != ctx.route
-            {
-                tracing::info!(
-                    pid = server.pid(),
-                    from = slot.1.as_str(),
-                    to = ctx.route.as_str(),
-                    "the route of Codex changed; a new shared process starts for the new route"
-                );
+            if let Some(server) = &running {
+                if slot.1 != ctx.route {
+                    tracing::info!(
+                        pid = server.pid(),
+                        from = slot.1.as_str(),
+                        to = ctx.route.as_str(),
+                        "the route of Codex changed; a new shared process starts for the new route"
+                    );
+                } else if server.login_stale() {
+                    tracing::info!(
+                        pid = server.pid(),
+                        "the shared Codex process reported a login problem; a new process \
+                         reads the current login"
+                    );
+                }
             }
-            match running.filter(|_| slot.1 == ctx.route) {
+            match running.filter(|server| slot.1 == ctx.route && !server.login_stale()) {
                 Some(server) => server,
                 None => {
                     let spec = ChildSpec {
@@ -217,7 +228,7 @@ impl DriverFactory for CodexFactory {
 
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
         let server = self.server(&ctx).await?;
-        let handle = server.add_member(ctx.events.clone())?;
+        let handle = server.add_member(ctx.events.clone(), ctx.route)?;
         tracing::debug!(member = %ctx.member, pid = server.pid(), "a Codex driver joins the process");
         Ok(Box::new(CodexDriver::new(
             ctx.member,
@@ -242,13 +253,32 @@ fn process_dir(scratch_dir: &Path) -> PathBuf {
     }
 }
 
-/// The state of an output of `codex login status`. The CLI prints one line
-/// on stderr. Each output that `docs/drivers.md` does not list is `Unknown`.
+/// The state of an output of `codex login status`. The CLI prints its lines
+/// on stderr. Each output that `docs/drivers.md` ("Codex: login state with
+/// no turn") does not list is `Unknown`.
+///
+/// A stored API key: 0.158.0 prints "Logged in using an API key - <masked
+/// key>"; 0.177.4 prints "API key configured - <masked key>" and a second
+/// line (`codex-rs/cli/src/login.rs`, `run_login_status`, at the tag
+/// `rust-v0.177.4`; the L5 run of 15 December 2026 found it). A login that
+/// is neither ChatGPT nor a stored key (an access token, a personal access
+/// token, Amazon Bedrock, workload identity) is `OtherCredential`: the app
+/// refuses it (`docs/design-m4.md`, section 6.3, step 2).
 fn login_state(code: Option<i32>, text: &str) -> CredentialState {
+    const OTHER: &[&str] = &[
+        "Logged in using access token",
+        "Logged in using personal access token",
+        "Logged in using Amazon Bedrock",
+        "Logged in using workload identity",
+    ];
+    let starts = |prefix: &str| text.lines().any(|line| line.starts_with(prefix));
     match code {
-        Some(0) if text.contains("Logged in using ChatGPT") => CredentialState::Subscription,
-        Some(0) if text.contains("Logged in using an API key") => CredentialState::ApiKey,
-        Some(1) if text.contains("Not logged in") => CredentialState::LoginNeeded,
+        Some(0) if OTHER.iter().any(|prefix| starts(prefix)) => CredentialState::OtherCredential,
+        Some(0) if starts("Logged in using ChatGPT") => CredentialState::Subscription,
+        Some(0) if starts("Logged in using an API key") || starts("API key configured") => {
+            CredentialState::ApiKey
+        }
+        Some(1) if starts("Not logged in") => CredentialState::LoginNeeded,
         _ => CredentialState::Unknown,
     }
 }
@@ -282,6 +312,72 @@ mod tests {
         ];
         for (code, text, state) in cases {
             assert_eq!(login_state(code, text), state, "{code:?} {text}");
+        }
+    }
+
+    /// The outputs of `codex login status` of 0.177.4
+    /// (`tests/fixtures/codex-0.177.4/login-status/cases.json`, written from
+    /// the vendor source; the masked key is obviously fake). A missing
+    /// fixture fails the test.
+    #[test]
+    fn login_state_reads_each_output_of_0_177_4() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex-0.177.4/login-status/cases.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cases: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert!(cases.len() >= 4);
+        for case in cases {
+            let code = case["exit"].as_i64().map(|code| code as i32);
+            let stderr = case["stderr"].as_str().unwrap();
+            let state = login_state(code, stderr);
+            assert_eq!(
+                state.as_str(),
+                case["state"].as_str().unwrap(),
+                "{}",
+                case["case"]
+            );
+        }
+        // The L5 case: a stored key on 0.177.4 is the key, not unknown.
+        assert_eq!(
+            login_state(
+                Some(0),
+                "API key configured - sk-INVAL***st-00\nAuthentication is checked when you send a request.\n"
+            ),
+            CredentialState::ApiKey
+        );
+        // The text alone is not enough: the exit code must match.
+        assert_eq!(
+            login_state(Some(1), "API key configured - sk-INVAL***st-00\n"),
+            CredentialState::Unknown
+        );
+        // Review of PR #349 (P2-2): a known text counts only at the start of
+        // a line. In the middle of a line, or after other text, it is
+        // `Unknown`, with the exit code of that text.
+        for (code, text) in [
+            (0, "Logged in using ChatGPT"),
+            (0, "Logged in using an API key - sk-FAKE***00"),
+            (0, "API key configured - sk-FAKE***00"),
+            (0, "Logged in using access token"),
+            (0, "Logged in using Amazon Bedrock API key"),
+            (1, "Not logged in"),
+        ] {
+            for line in [
+                format!("warning: {text}\n"),
+                format!("note: the old state was {text}\n"),
+                format!(" {text}\n"),
+            ] {
+                assert_eq!(
+                    login_state(Some(code), &line),
+                    CredentialState::Unknown,
+                    "{line:?}"
+                );
+            }
+            // At the start of a line after another line, it counts.
+            assert_ne!(
+                login_state(Some(code), &format!("warning: x\n{text}\n")),
+                CredentialState::Unknown,
+                "{text}"
+            );
         }
     }
 

@@ -49,6 +49,7 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `silent_init`, `silent_mcp` | No reply to `initialize` or to `mcp_status`. |
 | `control_error` | An error reply to `initialize`. Its text holds the bus URL. |
 | `route_api_key`, `route_bedrock`, `no_credential` | Another `account` in the `initialize` reply. |
+| `route_api_key_credit` | The `account` of `route_api_key`. A turn: the `system/init` with `apiKeySource: "ANTHROPIC_API_KEY"`, then the lines of `claude-2.1.341/api-key-refused/lines.jsonl` (an account with no credit, #371). |
 | `bad_models` | The first model row of the `initialize` reply has no `value`, so the driver cannot read the model list (M4: the fallback list of the catalog). |
 | `bus_failed` | The bus server is `failed` (unknown token). |
 | `bus_pending`, `bus_pending_forever` | The bus server is `pending` for two replies, or for each reply. |

@@ -264,6 +264,10 @@ pub enum MemberErrorKind {
     /// #308: another process of the CLI still has the session open. Retry
     /// resumes the same session again (`docs/design-m3.md`, section 9.3).
     SessionBusy,
+    /// M4 (#371): on the API-key route, the provider refused the API key, or
+    /// its account has no credit. The message of the driver says which. The
+    /// messages wait; Retry tries again after the user acted.
+    ApiKeyRefused,
 }
 text_enum!(MemberErrorKind {
     LoginNeeded => "login_needed",
@@ -275,6 +279,7 @@ text_enum!(MemberErrorKind {
     RateLimited => "rate_limited",
     SessionNotFound => "session_not_found",
     SessionBusy => "session_busy",
+    ApiKeyRefused => "api_key_refused",
 });
 
 /// Why a turn ended (PRD 6.1). The UI shows it, so it lives here and

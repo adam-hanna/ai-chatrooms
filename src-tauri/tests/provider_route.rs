@@ -430,9 +430,17 @@ async fn another_credential_is_refused_also_with_the_opt_in_on() {
 
 /// Design-m4 6.3, step 3: a key that `codex login --with-api-key` stored is
 /// the key route only with the opt-in on. Off, the text names the setting.
+/// Each text of `codex login status` for a stored key: 0.158.0 and 0.177.4
+/// (the L5 run of 15 December 2026 found the second one).
 #[tokio::test]
 async fn a_stored_codex_key_needs_the_opt_in() {
-    let s = Standins::start("sub", "apikey", false, &[]).await;
+    for login in ["apikey", "apikey-0.177"] {
+        a_stored_codex_key_needs_the_opt_in_with(login).await;
+    }
+}
+
+async fn a_stored_codex_key_needs_the_opt_in_with(login: &str) {
+    let s = Standins::start("sub", login, false, &[]).await;
     let error = s.service.ready(&ProviderId::from(CODEX)).await.unwrap_err();
     assert_eq!(credential_of(&error), Some(CredentialState::ApiKey));
     assert!(error.to_string().contains("'Use my API key'"), "{error}");
