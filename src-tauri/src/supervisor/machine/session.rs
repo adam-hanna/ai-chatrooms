@@ -1437,6 +1437,8 @@ mod tests {
             &mut m,
             Input::ProviderFailed(crate::cli_env::ProviderError::NoSubscription {
                 provider: crate::model::ProviderId::from("p"),
+                name: "P".to_owned(),
+                login_command: "p login".to_owned(),
                 credential: crate::model::CredentialState::LoginNeeded,
             }),
         );

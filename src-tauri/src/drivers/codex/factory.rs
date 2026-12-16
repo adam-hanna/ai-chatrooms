@@ -9,6 +9,14 @@
 //! handle of the process, and the process stops when the last driver is gone
 //! (`shutdown`, or a drop). When the core stops, `ProcessManager::stop_all`
 //! also stops it.
+//!
+//! M4 (`docs/design-m4.md`, section 6.3, "The login comes back"): one process
+//! serves one route. A `create` with another route than the running process
+//! starts a new process for the new route, so that a changed login (a stored
+//! key, or a new subscription login) is read by a new process. The old
+//! process serves its drivers until the last one is gone. Whether a running
+//! `codex app-server` reads a changed login by itself is not tested (live
+//! check L5).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -27,7 +35,7 @@ use crate::drivers::{
     AgentDriver, Capabilities, CredentialState, DriverContext, DriverFactory, DriverResult,
     ProviderDescriptor,
 };
-use crate::model::ProviderId;
+use crate::model::{ProviderId, Route};
 use crate::process::{ChildSpec, GracefulSignal, ProcessSpawner};
 
 /// The ID of the provider.
@@ -73,7 +81,7 @@ pub fn new_factory_with(entry: ProviderEntry, options: CodexOptions) -> Arc<Code
             project_files: protocol::PROJECT_FILES,
         },
         options,
-        server: Mutex::new(Weak::new()),
+        server: Mutex::new((Weak::new(), Route::Subscription)),
         tasks: TaskCounter::default(),
     })
 }
@@ -83,8 +91,9 @@ pub fn new_factory_with(entry: ProviderEntry, options: CodexOptions) -> Arc<Code
 pub struct CodexFactory {
     descriptor: ProviderDescriptor,
     options: CodexOptions,
-    /// The process of the drivers. A weak handle: the drivers keep it alive.
-    server: Mutex<Weak<AppServer>>,
+    /// The process of the drivers and its route. A weak handle: the drivers
+    /// keep it alive.
+    server: Mutex<(Weak<AppServer>, Route)>,
     tasks: TaskCounter,
 }
 
@@ -106,17 +115,30 @@ impl CodexFactory {
         self.server
             .lock()
             .await
+            .0
             .upgrade()
             .filter(|server| server.is_usable())
             .map(|server| server.pid())
     }
 
-    /// The running process, or a new one. The lock is held only while the
-    /// process starts: the handshake runs after it, with its own limit.
+    /// The running process of the route of `ctx`, or a new one. The lock is
+    /// held only while the process starts: the handshake runs after it, with
+    /// its own limit.
     async fn server(&self, ctx: &DriverContext) -> DriverResult<Arc<AppServer>> {
         let server = {
             let mut slot = self.server.lock().await;
-            match slot.upgrade().filter(|server| server.is_usable()) {
+            let running = slot.0.upgrade().filter(|server| server.is_usable());
+            if let Some(server) = &running
+                && slot.1 != ctx.route
+            {
+                tracing::info!(
+                    pid = server.pid(),
+                    from = slot.1.as_str(),
+                    to = ctx.route.as_str(),
+                    "the route of Codex changed; a new shared process starts for the new route"
+                );
+            }
+            match running.filter(|_| slot.1 == ctx.route) {
                 Some(server) => server,
                 None => {
                     let spec = ChildSpec {
@@ -141,7 +163,7 @@ impl CodexFactory {
                         self.tasks.clone(),
                     )
                     .await?;
-                    *slot = Arc::downgrade(&server);
+                    *slot = (Arc::downgrade(&server), ctx.route);
                     server
                 }
             }

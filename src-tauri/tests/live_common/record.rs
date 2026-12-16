@@ -308,6 +308,20 @@ pub const SECRET_VARS: &[&str] = &[
 /// The text that replaces a value of [`SECRET_VARS`].
 pub const SECRET_MARK: &str = "ADOPTED-SESSION";
 
+/// The variables that name a throwaway folder of an owner step (#293,
+/// design-m4 13.3): the folder of the adopted sessions of the M3 live test.
+/// The CLIs write the path of that folder into their output (the `cwd` of a
+/// Claude `system/init`, the `cwd` of each thread of a Codex `thread/list`,
+/// the project slug of Claude Code). The folder can be anywhere, also
+/// outside the home folder and the temporary folder of the user, so the
+/// scrub replaces it with [`WORK_MARK`].
+pub const WORK_DIR_VARS: &[&str] = &["AICHATROOMS_LIVE_ADOPT_DIR"];
+
+/// The text that replaces the path of a folder of [`WORK_DIR_VARS`]. In a
+/// project slug (each character that is not a letter or a digit is `-`),
+/// the replacement is `-WORK`.
+pub const WORK_MARK: &str = "/WORK";
+
 /// A vendor session ID of the owner step: 8 to 64 ASCII letters, digits and
 /// `-` (the UUID form of both CLIs).
 pub fn valid_session_id(id: &str) -> bool {
@@ -381,6 +395,18 @@ pub struct Scrubber {
     cf_ray: Regex,
     /// The values of [`SECRET_VARS`] (at least 8 characters each).
     secrets: Vec<String>,
+    /// The paths of the folders of [`WORK_DIR_VARS`], the longest first.
+    work: Vec<String>,
+    /// The same paths in the form of a project slug of Claude Code.
+    work_slug: Vec<String>,
+}
+
+/// A path in the form of a project slug of Claude Code: each character that
+/// is not an ASCII letter or digit becomes `-`.
+pub fn slug_of(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 impl Scrubber {
@@ -407,7 +433,10 @@ impl Scrubber {
                 }
             }
             let mut host = Vec::new();
+            // No API key of a live run reaches a helper process.
             if let Ok(output) = std::process::Command::new("hostname")
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove("OPENAI_API_KEY")
                 .stdin(std::process::Stdio::null())
                 .output()
             {
@@ -427,8 +456,47 @@ impl Scrubber {
                         .flatten()
                 })
                 .collect();
-            Self::with(home, host, users).with_secrets(secrets)
+            let work = WORK_DIR_VARS
+                .iter()
+                .filter_map(std::env::var_os)
+                .filter_map(|value| value.into_string().ok())
+                .map(|value| value.trim().to_owned())
+                .collect();
+            Self::with(home, host, users)
+                .with_secrets(secrets)
+                .with_work_dirs(work)
         })
+    }
+
+    /// The scrubber, which also replaces each folder of `dirs` (and its real
+    /// path, and the project slug of each) with [`WORK_MARK`]. Only an
+    /// absolute path with at least two parts is kept: `/` or `/tmp` alone
+    /// would replace a part of each path.
+    pub fn with_work_dirs(mut self, dirs: Vec<String>) -> Self {
+        let mut work: Vec<String> = Vec::new();
+        for dir in dirs {
+            let dir = dir.trim_end_matches('/').to_owned();
+            let path = Path::new(&dir);
+            let parts = path
+                .components()
+                .filter(|part| matches!(part, std::path::Component::Normal(_)))
+                .count();
+            if !path.is_absolute() || parts < 2 {
+                continue;
+            }
+            if let Ok(real) = path.canonicalize() {
+                work.push(real.to_string_lossy().into_owned());
+            }
+            work.push(dir);
+        }
+        work.sort_by_key(|path| std::cmp::Reverse(path.len()));
+        work.dedup();
+        let mut work_slug: Vec<String> = work.iter().map(|path| slug_of(path)).collect();
+        work_slug.sort_by_key(|slug| std::cmp::Reverse(slug.len()));
+        work_slug.dedup();
+        self.work = work;
+        self.work_slug = work_slug;
+        self
     }
 
     /// A scrubber for these home directories, host names and user names.
@@ -476,6 +544,8 @@ impl Scrubber {
             server_name: Regex::new(r#""serverName"\s*:\s*"([^"]*)""#).unwrap(),
             cf_ray: Regex::new(r"(cf-ray|request[-_ ]id|x-request-id)(: |=)[^,\x22\s]+").unwrap(),
             secrets: Vec::new(),
+            work: Vec::new(),
+            work_slug: Vec::new(),
         }
     }
 
@@ -513,6 +583,13 @@ impl Scrubber {
             .replace_all(&out, "/mcp/<token>")
             .into_owned();
         out = self.hex_token.replace_all(&out, "<token>").into_owned();
+        // The throwaway folder first: it can be below the home folder.
+        for dir in &self.work {
+            out = out.replace(dir.as_str(), WORK_MARK);
+        }
+        for slug in &self.work_slug {
+            out = out.replace(slug.as_str(), "-WORK");
+        }
         for home in &self.home {
             out = out.replace(home.as_str(), "/HOME");
         }
@@ -598,6 +675,14 @@ impl Scrubber {
             .any(|secret| text.contains(secret.as_str()))
         {
             found.push("an adopted session ID");
+        }
+        if self.work.iter().any(|dir| text.contains(dir.as_str()))
+            || self
+                .work_slug
+                .iter()
+                .any(|slug| text.contains(slug.as_str()))
+        {
+            found.push("the throwaway folder of the owner step");
         }
         if self.has_token(text) {
             found.push("a bus token");
