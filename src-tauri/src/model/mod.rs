@@ -13,6 +13,7 @@ mod events;
 mod ids;
 mod rows;
 mod settings;
+mod trust;
 mod view;
 mod worktree;
 
@@ -23,6 +24,7 @@ pub use events::*;
 pub use ids::*;
 pub use rows::*;
 pub use settings::*;
+pub use trust::*;
 pub use view::*;
 pub use worktree::*;
 

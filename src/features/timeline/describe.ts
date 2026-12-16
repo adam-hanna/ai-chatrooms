@@ -315,6 +315,11 @@ export function eventParts(
         ...listParts(members, kind.members),
         ". Use Edit to change it.",
       ];
+    // Issue #370 (docs/design-m4.md, section 20.7).
+    case "repo_trust_notice":
+      return [
+        "This version asks you to trust the settings of each repository. No repository is trusted yet, so from its next start each agent of this room starts without the settings files and instruction files of its repository. Room settings has the switch.",
+      ];
     // M4 (docs/design-m4.md, section 6.3).
     case "route_changed":
       return kind.route === "api_key"

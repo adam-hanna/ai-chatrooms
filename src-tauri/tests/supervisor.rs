@@ -39,9 +39,9 @@ use ai_chatrooms::hub::{HubCommand, HubError, HubHandle, PostOrigin, TurnBatch, 
 use ai_chatrooms::model::{
     ActivityEvent, ActivityKind, CatchUp, CatchUpKind, Delivery, DeliveryState, Effort, Hold,
     HoldReason, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus, MessageDraft,
-    MessageKind, NewAgent, NewRoom, PermissionId, PermissionPreset, ProviderId, Room, RoomAction,
-    RoomId, RoomSettings, Route, SessionId, SessionOrigin, TurnEventKind, TurnId, TurnState,
-    TurnTrigger,
+    MessageKind, NewAgent, NewRoom, PermissionId, PermissionPreset, ProviderId, RepoTrust, Room,
+    RoomAction, RoomId, RoomSettings, Route, SessionId, SessionOrigin, TurnEventKind, TurnId,
+    TurnState, TurnTrigger,
 };
 use ai_chatrooms::process::{ProcessManager, ProcessSpawner};
 use ai_chatrooms::state::{Core, CoreParts};
@@ -55,6 +55,7 @@ use ai_chatrooms::supervisor::turn_input::{MARKER_BYTES, TurnMarker, render_turn
 use ai_chatrooms::supervisor::{
     SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel,
 };
+use ai_chatrooms::worktree::trust::trust_root;
 use async_trait::async_trait;
 use serde_json::json;
 use tempfile::TempDir;
@@ -1348,6 +1349,57 @@ async fn the_launch_config_holds_the_instructions_the_cwd_full_auto_and_the_issu
     assert_eq!(launch.model, None);
     assert_eq!(h.bus.issued(a), std::slice::from_ref(&launch.bus_url));
     assert!(h.bus.resolve(&launch.bus_url).is_some());
+    h.finish().await;
+}
+
+/// Issue #370: the driver gets the trust record of the repository on each
+/// start and each resume. The supervisor reads the record at each launch, so
+/// a change applies at the next resume. No record: not trusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_start_and_resume_gets_the_trust_record_of_the_launch() {
+    let h = Harness::start(config_for(
+        "a",
+        script(vec![turn(vec![FakeStep::Exit(Some(1))])]),
+    ))
+    .await;
+    let root = trust_root(&h.repo).unwrap();
+    h.store
+        .set_repo_trust(root.to_str().unwrap(), true)
+        .await
+        .unwrap();
+    let (room, ids) = h.room(&["a", "b"]).await;
+    let a = &ids["a"];
+    let b = &ids["b"];
+    h.wait_state(a, MemberState::Idle).await;
+    h.wait_state(b, MemberState::Idle).await;
+    assert_eq!(h.fake.launches(a)[0].repo_trust, RepoTrust::Trusted);
+    // The user takes the trust back: the resume after the exit gets it.
+    h.store
+        .set_repo_trust(root.to_str().unwrap(), false)
+        .await
+        .unwrap();
+    let seq = h.post(&room.id, "a", "do it").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    let launches = h.fake.launches(a);
+    assert_eq!(launches.len(), 2);
+    assert!(
+        h.calls(a)
+            .iter()
+            .any(|call| matches!(call, FakeCall::Resume(_))),
+        "{:?}",
+        h.calls(a)
+    );
+    assert_eq!(launches[1].repo_trust, RepoTrust::NotTrusted);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_with_no_record_is_not_trusted() {
+    let h = Harness::new().await;
+    let (_, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    assert_eq!(h.fake.launches(a)[0].repo_trust, RepoTrust::NotTrusted);
     h.finish().await;
 }
 

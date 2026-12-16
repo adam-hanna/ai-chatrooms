@@ -3350,7 +3350,9 @@ mod tests {
         // One notice in the room with agents on Full auto, with the active
         // ones; none in the other room.
         let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
-            "SELECT room_id, at_seq, type, payload_json FROM room_events ORDER BY id",
+            // The migration of #370 adds its own notice (store/trust.rs).
+            "SELECT room_id, at_seq, type, payload_json FROM room_events \
+             WHERE type = 'full_auto_notice' ORDER BY id",
         )
         .fetch_all(&store.reader)
         .await
@@ -3387,6 +3389,91 @@ mod tests {
             .execute(&store.writer)
             .await
             .unwrap();
+        store.close().await;
+    }
+
+    /// The migration of #370 on a database of an earlier version. The test
+    /// is here because it writes the hub tables.
+    /// (`docs/design-m4.md`, section 20.7): no repository is trusted, and
+    /// each room with an active agent gets one `RepoTrustNotice` after its
+    /// last message. A room with no active agent gets none.
+    #[tokio::test]
+    async fn the_migration_gives_one_notice_to_each_room_with_an_agent() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        use crate::model::{RoomEventKind, RoomId};
+        use crate::store::MIGRATOR;
+
+        let version = MIGRATOR
+            .iter()
+            .find(|migration| migration.description == "repo trust")
+            .map(|migration| migration.version)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::store::DATABASE_FILE);
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let before = sqlx::migrate::Migrator::with_migrations(
+                MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < version)
+                    .cloned()
+                    .collect(),
+            );
+            before.run(&pool).await.unwrap();
+            for statement in [
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('r', 'room', 'running', '{}', 5, 1)",
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('gone', 'only a removed agent', 'closed', '{}', 3, 1)",
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('empty', 'no agent', 'running', '{}', 1, 1)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+                 state, status_json, joined_seq) VALUES ('a', 'r', 'impl', 'agent', 'r', 'p', \
+                 'ask', 'idle', '{}', 0)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+                 state, status_json, joined_seq) VALUES ('b', 'r', 'rev', 'agent', 'r', 'p', \
+                 'ask', 'idle', '{}', 0)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+                 state, status_json, joined_seq, removed_at) VALUES ('x', 'gone', 'old', 'agent', \
+                 'r', 'p', 'ask', 'idle', '{}', 0, 9)",
+                "INSERT INTO members (id, room_id, name, kind, role, state, status_json, joined_seq) \
+                 VALUES ('h', 'empty', 'human', 'human', '', 'idle', '{}', 0)",
+            ] {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+        }
+
+        let store = Store::open(&path).await.unwrap();
+        let events = store
+            .room_events(&RoomId::from("r"), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, RoomEventKind::RepoTrustNotice);
+        assert_eq!(events[0].at_seq, 4);
+        for room in ["gone", "empty"] {
+            let events = store
+                .room_events(&RoomId::from(room), None, 10)
+                .await
+                .unwrap();
+            assert!(events.is_empty(), "{room}: {events:?}");
+        }
+        let trusted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trusted_repos")
+            .fetch_one(&store.reader)
+            .await
+            .unwrap();
+        assert_eq!(trusted, 0);
         store.close().await;
     }
 
@@ -5260,7 +5347,8 @@ mod m4_tests {
     /// `delete_room` handles it. The test does not see a new column that
     /// points to a room or a member in a table of this list; add such a
     /// table to `count_query`, not here.
-    const NOT_OF_A_ROOM: &[&str] = &["_sqlx_migrations", "app_meta", "templates"];
+    // `trusted_repos` (issue #370): a record of a repository, not of a room.
+    const NOT_OF_A_ROOM: &[&str] = &["_sqlx_migrations", "app_meta", "templates", "trusted_repos"];
 
     /// The count of the rows of one table that belong to a room, by the
     /// room ID (`?1`), the JSON list of its member IDs (`?2`) and the JSON

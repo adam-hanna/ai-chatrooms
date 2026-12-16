@@ -135,8 +135,8 @@ use crate::bus_mcp::{SERVER_NAME, ToolOutcome};
 use crate::catalog::ProviderEntry;
 use crate::cli_env::AgentEnv;
 use crate::model::{
-    Effort, InputId, MemberId, MessageKind, PermissionId, PermissionPreset, ProviderId, Route,
-    SessionId, TurnId,
+    Effort, InputId, MemberId, MessageKind, PermissionId, PermissionPreset, ProjectFile,
+    ProviderId, Route, SessionId, TurnId,
 };
 use crate::process::ProcessSpawner;
 use crate::state::{CoreToken, WeakCoreToken};
@@ -552,6 +552,13 @@ pub struct FakeControl {
     shared: Arc<Shared>,
 }
 
+/// Issue #370: the files of a repository that the fake CLI "loads only when
+/// the repository is trusted", for the tests of the trust scan.
+pub const FAKE_PROJECT_FILES: &[ProjectFile] = &[
+    ProjectFile::settings(".fake/settings.json"),
+    ProjectFile::instructions("FAKE.md"),
+];
+
 impl FakeProvider {
     /// A fake provider with the ID `id` and the default descriptor.
     pub fn new(id: &str) -> (Arc<Self>, FakeControl) {
@@ -563,6 +570,7 @@ impl FakeProvider {
             undeclared_flags: &[],
             route_variables: &["AICHATROOMS_FAKE_API_KEY"],
             key_variables: &[],
+            project_files: FAKE_PROJECT_FILES,
         })
     }
 

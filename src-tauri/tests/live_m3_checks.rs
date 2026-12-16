@@ -3553,6 +3553,7 @@ fn m3_checks_0_the_helpers_with_no_process() {
         instructions: INSTRUCTIONS.to_owned(),
         bus_url: ai_chatrooms::drivers::BusUrl::new(format!("http://127.0.0.1:1/mcp/{token}")),
         permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+        repo_trust: ai_chatrooms::model::RepoTrust::Trusted,
     };
     let fake_server = "acme-private-crm";
     let params = codex_thread_params(

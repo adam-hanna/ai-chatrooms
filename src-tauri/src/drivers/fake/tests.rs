@@ -52,6 +52,7 @@ fn cfg() -> LaunchConfig {
         instructions: "card".into(),
         bus_url: BusUrl::new(URL.to_owned()),
         permission_preset: PermissionPreset::FullAuto,
+        repo_trust: crate::model::RepoTrust::Trusted,
     }
 }
 

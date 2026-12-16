@@ -2,13 +2,14 @@
 // 14.3): the room actions get their calls for each room state, and the
 // composer gets `roomRunning`.
 
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { RoomState } from "../../bindings/RoomState";
 import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
-import { failOnConsoleErrors } from "../../state/testingDom";
-import { RoomView, type RoomViewProps } from "./RoomView";
+import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { NOT_TRUSTED_INDICATOR, TRUST_CHANGED, TRUST_LABEL } from "../trust/RepoTrust";
+import { RoomView, type RoomViewProps, trustFolders } from "./RoomView";
 import { fakeRoomCalls, resetSeen, seen } from "./testDoubles";
 
 // This test checks the props that RoomView gives, not the output of the parts.
@@ -98,5 +99,57 @@ describe("the composer (design-m4 7.1, 14.3)", () => {
   test.each(STATES)("a %s room gives roomRunning", (state) => {
     renderRoom(state);
     expect(seen.composer?.roomRunning).toBe(state === "running");
+  });
+});
+
+describe("the folders of the trust (issue #370)", () => {
+  test("the repository, then each other folder of an adopted session, each one time", () => {
+    const members = {
+      human: HUMAN,
+      plain: member("plain"),
+      here: member("here", { adopted: true, cwd: "/work/repo" }),
+      b1: member("b1", { adopted: true, cwd: "/b" }),
+      b2: member("b2", { adopted: true, cwd: "/b" }),
+      a: member("a", { adopted: true, cwd: "/a" }),
+      tree: member("tree", { adopted: true, cwd: "/c", worktreePath: "/c/.wt" }),
+      gone: member("gone", { adopted: true, cwd: "/d", removed: true }),
+    };
+    expect(trustFolders("/work/repo", members)).toEqual([
+      { path: "/work/repo", title: "Settings of the repository" },
+      { path: "/a", title: "Settings of the folder of a" },
+      { path: "/b", title: "Settings of the folder of b1, b2" },
+    ]);
+    expect(trustFolders(null, { human: HUMAN })).toEqual([]);
+  });
+});
+
+describe("two panels on one root (issue #370, review P2-6)", () => {
+  test("a change in one panel reaches the other panel and the header", async () => {
+    let trusted = false;
+    const read = (path: string) =>
+      Promise.resolve({ path, root: "/work/repo", trusted, settings: [], instructions: [] });
+    const calls = fakeRoomCalls({
+      getRepoTrust: vi.fn(read),
+      setRepoTrust: vi.fn((path: string, value: boolean) => {
+        trusted = value;
+        return read(path);
+      }),
+    });
+    const room = cache();
+    room.members = {
+      ...room.members,
+      sub: member("sub", { adopted: true, cwd: "/work/repo/sub" }),
+    };
+    await settle(() => renderRoom("running", { calls, room }));
+    screen.getByText(NOT_TRUSTED_INDICATOR);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Room settings" })));
+    const switches = screen.getAllByRole("checkbox", { name: TRUST_LABEL }) as HTMLInputElement[];
+    expect(switches).toHaveLength(2);
+    await settle(() => fireEvent.click(switches[0] as HTMLInputElement));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Trust" })));
+    const after = screen.getAllByRole("checkbox", { name: TRUST_LABEL }) as HTMLInputElement[];
+    expect(after.map((item) => item.checked)).toEqual([true, true]);
+    expect(screen.queryByText(NOT_TRUSTED_INDICATOR)).toBeNull();
+    screen.getByText(TRUST_CHANGED);
   });
 });

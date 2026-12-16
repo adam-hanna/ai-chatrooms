@@ -88,6 +88,7 @@ import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RepoInfo } from "../bindings/RepoInfo";
+import type { RepoTrustInfo } from "../bindings/RepoTrustInfo";
 import type { RoomAction } from "../bindings/RoomAction";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomPatch } from "../bindings/RoomPatch";
@@ -192,6 +193,9 @@ export type CoreApi = {
   revealDataDir(which: "database" | "logs"): Promise<void>;
   exportRoom(roomId: string, format: ExportFormat): Promise<ExportReceipt | null>;
   deleteRoom(roomId: string): Promise<void>;
+  // Issue #370 (docs/design-m4.md, section 20.5).
+  getRepoTrust(path: string): Promise<RepoTrustInfo>;
+  setRepoTrust(path: string, trusted: boolean): Promise<RepoTrustInfo>;
 };
 
 /** The actions of the user. Each one rejects with a `CoreError`. */
@@ -303,6 +307,12 @@ export type CoreActions = {
   exportRoom(roomId: string, format: ExportFormat): Promise<ExportReceipt | null>;
   /** Deletes a closed room. `room://deleted` removes it from the state. */
   deleteRoom(roomId: string): Promise<void>;
+  /**
+   * Issue #370: the trust of the settings of the repository of a folder. The
+   * record is in the core; the part that shows it reads it again.
+   */
+  getRepoTrust(path: string): Promise<RepoTrustInfo>;
+  setRepoTrust(path: string, trusted: boolean): Promise<RepoTrustInfo>;
 };
 
 /** The error of a change of the provider settings while another one runs (issue 5.1). */
@@ -1380,6 +1390,8 @@ export function createCoreController(
 
   const wizardApi: WizardApi = {
     inspectRepo: (path) => call(() => api.inspectRepo(path)),
+    getRepoTrust: (path) => call(() => api.getRepoTrust(path)),
+    setRepoTrust: (path, trusted) => call(() => api.setRepoTrust(path, trusted)),
     listModels: (provider, refresh) => call(() => api.listModels(provider, refresh)),
     getTemplate: (id) => call(() => api.getTemplate(id)),
     saveTemplate: async (name, spec, replace) => {
@@ -1520,6 +1532,8 @@ export function createCoreController(
     revealDataDir: (which) => act(() => api.revealDataDir(which)),
     exportRoom: (roomId, format) => call(() => api.exportRoom(roomId, format)),
     deleteRoom: (roomId) => act(() => api.deleteRoom(roomId)),
+    getRepoTrust: (path) => call(() => api.getRepoTrust(path)),
+    setRepoTrust: (path, trusted) => call(() => api.setRepoTrust(path, trusted)),
 
     createRoom: async (spec) => {
       creating += 1;

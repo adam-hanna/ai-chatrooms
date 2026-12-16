@@ -75,3 +75,13 @@ describe("the RouteChanged line", () => {
     expect(eventMatches(roomEvent(1, TO_KEY), { member: REV.id, kind: null })).toBe(false);
   });
 });
+
+describe("the trust notice of the migration (issue #370)", () => {
+  test("one line that names the switch, and no member", () => {
+    const kind: RoomEventKind = { type: "repo_trust_notice" };
+    expect(lines([roomEvent(1, kind)])).toEqual([
+      "This version asks you to trust the settings of each repository. No repository is trusted yet, so from its next start each agent of this room starts without the settings files and instruction files of its repository. Room settings has the switch.",
+    ]);
+    expect(eventMembers(kind)).toEqual([]);
+  });
+});

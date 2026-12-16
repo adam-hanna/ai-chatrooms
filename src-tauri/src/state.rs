@@ -1574,6 +1574,7 @@ mod tests {
             undeclared_flags: &[],
             route_variables: &[],
             key_variables: &[],
+            project_files: &[],
         });
         let entry = crate::catalog::ProviderEntry {
             executable_name: "aichatrooms-fake-cli-core".to_owned(),

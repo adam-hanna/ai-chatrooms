@@ -12,6 +12,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { SessionOption } from "../../bindings/SessionOption";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { RepoTrustPanel, type TrustApi } from "../trust/RepoTrust";
 
 /**
  * The session list of Add agent, "Existing session" (docs/design-m3.md,
@@ -20,6 +21,11 @@ import { type CoreError, toCoreError } from "../../core/errors";
 export type SessionsApi = {
   listSessions: (roomId: string, provider: string) => Promise<SessionOption[]>;
   describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
+  /**
+   * Issue #370: the trust of the settings of the folder of a session that
+   * works in another folder. Without it, the part shows no switch.
+   */
+  trust?: TrustApi;
 };
 
 /** The choice of the "Existing session" tab. Add agent keeps it. */
@@ -240,6 +246,14 @@ export function ExistingSession(props: ExistingSessionProps): JSX.Element {
                 />
                 Use this folder
               </label>
+              {props.sessions.trust !== undefined && (
+                <RepoTrustPanel
+                  path={chosen.cwd}
+                  api={props.sessions.trust}
+                  title="Settings of the folder of the session"
+                  existing={false}
+                />
+              )}
             </div>
           )}
         </section>
