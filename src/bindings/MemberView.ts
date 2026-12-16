@@ -49,4 +49,9 @@ context: ContextReport | null, queued: QueuedContext | null,
 /**
  * `adopt_session` is set: the worktree is locked.
  */
-adopted: boolean, };
+adopted: boolean, 
+/**
+ * M5: the bytes of its prompt, for the size line of the dialog
+ * (`docs/design-m5.md`, section 6.3).
+ */
+promptBytes: number, };

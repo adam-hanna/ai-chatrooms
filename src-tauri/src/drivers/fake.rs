@@ -89,6 +89,25 @@
 //!   While a steer is held, `prompt` returns `TurnRunning`, and `compact`,
 //!   `set_model` and `set_permission_preset` are violations.
 //!
+//! # M5 (`docs/design-m5.md`, section 19.2)
+//!
+//! - A scripted moderator calls `allow`, `redirect` and `refuse` with
+//!   [`FakeStep::Tool`], as each bus tool.
+//! - [`FakeStep::DecideEach`] calls one decision tool for each gate item of
+//!   the turn input, in the order of the input, so a script needs no `seq`.
+//!   The fake finds the gate items with [`gate_items`]: a header line of the
+//!   marker of the input that ends with `waits for your decision` (and
+//!   `, second time`). Only the moderator gets such a header.
+//! - [`FakeControl::set_decision`]: the default decision of a member whose
+//!   turn has no `DecideEach` step. The default of each member is
+//!   [`FakeDecision::Allow`]: so a moderator with no script step allows each
+//!   gate item, and a test of another subject does not script the gate. The
+//!   fake adds the decision calls before the `End` step of the turn (at the
+//!   end when it has none), and leaves out each item that a `Tool` step of
+//!   the turn decides. A turn input with no gate item gets no call: before
+//!   issue 1.3 no input has the header text, so the default changes no test
+//!   of M1 to M4.
+//!
 //! A break of the contract by the supervisor is a **violation**: `prompt`
 //! while a turn of a prompt runs (it also panics, as design 9 says), a call after a call
 //! returned `DriverError::Exited`, a call after `shutdown`, and a call other
@@ -136,7 +155,7 @@ use crate::catalog::ProviderEntry;
 use crate::cli_env::AgentEnv;
 use crate::model::{
     Effort, InputId, MemberId, MessageKind, PermissionId, PermissionPreset, ProjectFile,
-    ProviderId, Route, SessionId, TurnId,
+    ProviderId, Route, Seq, SessionId, TurnId,
 };
 use crate::process::ProcessSpawner;
 use crate::state::{CoreToken, WeakCoreToken};
@@ -410,6 +429,133 @@ pub enum FakeStep {
     Sessions(Vec<SessionSummary>),
     /// M3. The result of one `describe_session` ([`FakeScript::calls`]).
     Describe(Result<SessionSummary, FakeFailure>),
+    /// M5 (`docs/design-m5.md`, section 19.2). For each gate item of the
+    /// turn input, in its order, calls one decision tool with this
+    /// decision, as a [`FakeStep::Tool`] step: `allow`, `redirect` or
+    /// `refuse`. [`FakeDecision::Nothing`] calls none. A turn input with no
+    /// gate item calls none. The tool call IDs of the later steps of the
+    /// turn count the added calls.
+    DecideEach(FakeDecision),
+}
+
+/// M5: one gate decision of a fake moderator (`docs/design-m5.md`, section
+/// 19.2), for [`FakeStep::DecideEach`] and [`FakeControl::set_decision`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FakeDecision {
+    /// `allow(seq)`. The default of each member.
+    #[default]
+    Allow,
+    /// `redirect(seq, to, reason)`.
+    Redirect { to: Vec<String>, reason: String },
+    /// `refuse(seq, reason)`.
+    Refuse { reason: String },
+    /// No call: the gate item stays undecided.
+    Nothing,
+}
+
+impl FakeDecision {
+    /// The bus tool and its arguments for the gate item `seq`. `None` for
+    /// [`Self::Nothing`].
+    fn tool_step(&self, seq: Seq) -> Option<FakeStep> {
+        let (tool, args) = match self {
+            Self::Allow => ("allow", json!({ "seq": seq })),
+            Self::Redirect { to, reason } => (
+                "redirect",
+                json!({ "seq": seq, "to": to, "reason": reason }),
+            ),
+            Self::Refuse { reason } => ("refuse", json!({ "seq": seq, "reason": reason })),
+            Self::Nothing => return None,
+        };
+        Some(FakeStep::Tool {
+            tool: tool.to_owned(),
+            args,
+        })
+    }
+}
+
+/// M5: the names of the decision tools of the moderator
+/// (`docs/design-m5.md`, section 7.2).
+const DECISION_TOOLS: [&str; 3] = ["allow", "redirect", "refuse"];
+
+/// M5: the `seq` of each gate item of a turn input, in the order of the
+/// input (`docs/design-m5.md`, section 11.3). A gate item has a header line
+/// `<<<M #<seq> from ..., waits for your decision>>>`, or with
+/// `, second time` at the end, where `M` is the marker of the first line
+/// `[marker M] ...`. A body cannot hold the marker (PRD 7.4), so each line
+/// that starts with `<<<M #` is a header that the renderer wrote. The header
+/// text alone decides: names in a header are `[a-z0-9-]` and cannot hold
+/// the text. An input with no marker line has no gate item.
+pub fn gate_items(text: &str) -> Vec<Seq> {
+    let Some(marker) = text
+        .lines()
+        .next()
+        .and_then(|first| first.strip_prefix("[marker "))
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(marker, _)| marker)
+        .filter(|marker| !marker.is_empty())
+    else {
+        return Vec::new();
+    };
+    let start = format!("<<<{marker} #");
+    text.lines()
+        .filter_map(|line| line.strip_prefix(start.as_str()))
+        .filter(|header| {
+            header.ends_with(", waits for your decision>>>")
+                || header.ends_with(", waits for your decision, second time>>>")
+        })
+        .filter_map(|header| {
+            let digits: String = header.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<Seq>().ok()
+        })
+        .collect()
+}
+
+/// M5: the steps of a turn with the gate decisions of its input
+/// (`docs/design-m5.md`, section 19.2). Each [`FakeStep::DecideEach`]
+/// becomes one decision call for each gate item. With no such step, the
+/// calls of `default` for each gate item that no `Tool` step of the turn
+/// decides go before the first `End` step, or at the end.
+fn with_gate_decisions(steps: Vec<FakeStep>, input: &str, default: &FakeDecision) -> Vec<FakeStep> {
+    let items = gate_items(input);
+    if steps
+        .iter()
+        .any(|step| matches!(step, FakeStep::DecideEach(_)))
+    {
+        return steps
+            .into_iter()
+            .flat_map(|step| match step {
+                FakeStep::DecideEach(decision) => items
+                    .iter()
+                    .filter_map(|seq| decision.tool_step(*seq))
+                    .collect(),
+                other => vec![other],
+            })
+            .collect();
+    }
+    if items.is_empty() {
+        return steps;
+    }
+    let scripted: Vec<Seq> = steps
+        .iter()
+        .filter_map(|step| match step {
+            FakeStep::Tool { tool, args } if DECISION_TOOLS.contains(&tool.as_str()) => {
+                args.get("seq").and_then(serde_json::Value::as_i64)
+            }
+            _ => None,
+        })
+        .collect();
+    let calls: Vec<FakeStep> = items
+        .iter()
+        .filter(|seq| !scripted.contains(seq))
+        .filter_map(|seq| default.tool_step(*seq))
+        .collect();
+    let at = steps
+        .iter()
+        .position(|step| matches!(step, FakeStep::End(_)))
+        .unwrap_or(steps.len());
+    let mut steps = steps;
+    steps.splice(at..at, calls);
+    steps
 }
 
 impl FakeStep {
@@ -585,6 +731,7 @@ impl FakeProvider {
             tested_versions: Vec::new(),
             fallback_models: Vec::new(),
             texts: Default::default(),
+            moderator_default: None,
         }
     }
 
@@ -623,6 +770,15 @@ impl FakeControl {
     /// at its first `start` or `resume`.
     pub fn default_script(&self, script: FakeScript) {
         self.shared.lock().default_script = script;
+    }
+
+    /// M5 (`docs/design-m5.md`, section 19.2): the decision that the member
+    /// gives each gate item of a turn with no [`FakeStep::DecideEach`] step,
+    /// from its next prompt on. The default is [`FakeDecision::Allow`]:
+    /// only the moderator gets gate items, so a moderator with no script
+    /// step allows each one. [`FakeDecision::Nothing`] turns it off.
+    pub fn set_decision(&self, member: &MemberId, decision: FakeDecision) {
+        self.shared.lock().member(member).decision = decision;
     }
 
     /// The result of `credential_state` from now on. The default is
@@ -1090,6 +1246,8 @@ pub struct FakeCreate {
 #[derive(Default)]
 struct MemberFake {
     script: Option<ScriptRun>,
+    /// M5: the decision of [`FakeControl::set_decision`].
+    decision: FakeDecision,
     calls: Vec<FakeCall>,
     launches: Vec<LaunchConfig>,
     creates: Vec<FakeCreate>,
@@ -1874,14 +2032,15 @@ impl FakeDriver {
             );
             return Err(DriverError::TurnRunning);
         }
-        let turn = {
+        let (turn, decision) = {
             let mut state = self.shared.lock();
             let run = state.script_run(&self.member, "");
-            if std::mem::take(&mut self.first_turn_due) {
+            let turn = if std::mem::take(&mut self.first_turn_due) {
                 run.script.first_turn.clone()
             } else {
                 run.next_turn()
-            }
+            };
+            (turn, state.member(&self.member).decision.clone())
         };
         if turn.reject {
             return Err(DriverError::Protocol("the fake prompt failed".to_owned()));
@@ -1934,7 +2093,8 @@ impl FakeDriver {
             self.member.clone(),
             self.bus_url.clone(),
             turn_id.clone(),
-            turn.steps,
+            // M5: the gate decisions of the input (section 19.2).
+            with_gate_decisions(turn.steps, &input.text, &decision),
         );
         let task = tokio::spawn(async move {
             let _guard = guard;
@@ -2536,6 +2696,16 @@ async fn run_turn_steps(
             }
             FakeStep::Wait(gate_name) => {
                 wait_for(&shared, &gate_name).await;
+                true
+            }
+            FakeStep::DecideEach(_) => {
+                // `prompt` replaces each such step with its calls. A turn
+                // with no turn input (a turn of the CLI, a held steer) has
+                // no gate item.
+                shared.violation(
+                    &member,
+                    format!("script error: step {index} decides the gate items of a turn that has no turn input"),
+                );
                 true
             }
             FakeStep::Error {

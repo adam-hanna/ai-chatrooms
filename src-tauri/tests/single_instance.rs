@@ -121,6 +121,7 @@ async fn a_second_core_on_the_same_directory_changes_nothing_of_the_first() {
             }],
             base_branch: None,
             settings: Default::default(),
+            moderator: None,
         })
         .await
         .unwrap();

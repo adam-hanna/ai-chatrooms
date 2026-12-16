@@ -23,6 +23,9 @@ const ROOM: RoomSummary = {
   closeProposal: null,
   hasModerator: false,
   needsApproval: 0,
+  waiting: 0,
+  moderatorTurns: 0,
+  turnsUsed: 0,
 };
 
 const MEMBER: MemberView = {
@@ -51,6 +54,7 @@ const MEMBER: MemberView = {
   context: null,
   queued: null,
   adopted: false,
+  promptBytes: 0,
 };
 
 beforeEach(() => {

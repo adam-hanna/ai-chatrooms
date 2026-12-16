@@ -30,7 +30,8 @@ use crate::model::{
 macro_rules! room_columns {
     () => {
         "id, name, brief, repo_path, state, next_seq, created_at, base_branch, settings_json, \
-         pause_reason, quiet, read_seq, turns_used, roster_rev, brief_rev, close_proposal_seq"
+         pause_reason, quiet, read_seq, turns_used, roster_rev, brief_rev, close_proposal_seq, \
+         moderator_turns"
     };
 }
 
@@ -40,7 +41,7 @@ macro_rules! member_columns {
         "id, room_id, name, kind, role, is_moderator, provider, model, effort, prompt, \
          permission_preset, launch_env, cwd, state, status_json, joined_seq, removed_at, \
          worktree_path, branch, catch_up_json, seen_json, context_policy, compact_threshold, \
-         prompt_rev, adopt_session"
+         prompt_rev, adopt_session, roster_at, replace_count"
     };
 }
 
@@ -72,7 +73,7 @@ macro_rules! delivery_columns {
 /// The columns of `routing_decisions` that [`decision_from_row`] reads.
 macro_rules! decision_columns {
     () => {
-        "room_id, seq, decided_by, action, to_json, note, decided_at"
+        "room_id, seq, decided_by, action, to_json, note, decided_at, notice_seq"
     };
 }
 
@@ -307,6 +308,7 @@ pub(super) fn room_from_row(row: &SqliteRow) -> StoreResult<Room> {
         roster_rev: get_u32(row, "roster_rev")?,
         brief_rev: get_u32(row, "brief_rev")?,
         close_proposal: get_opt_i64(row, "close_proposal_seq")?,
+        moderator_turns: get_u32(row, "moderator_turns")?,
     })
 }
 
@@ -352,6 +354,8 @@ pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
         compact_threshold,
         prompt_rev: get_u32(row, "prompt_rev")?,
         adopt_session: get_opt_text(row, "adopt_session")?.map(SessionId),
+        roster_at: get_u32(row, "roster_at")?,
+        replace_count: get_u32(row, "replace_count")?,
     })
 }
 
@@ -441,6 +445,7 @@ pub(super) fn decision_from_row(row: &SqliteRow) -> StoreResult<RoutingDecision>
         to: parse_json(&get_text(row, "to_json")?, "to_json")?,
         note: get_opt_text(row, "note")?,
         decided_at: get_i64(row, "decided_at")?,
+        notice_seq: get_opt_i64(row, "notice_seq")?,
     })
 }
 

@@ -299,6 +299,7 @@ mod tests {
             tested_versions: Vec::new(),
             fallback_models: models,
             texts: ProviderTexts::default(),
+            moderator_default: None,
         };
         Catalog::from_entries(BTreeMap::from([
             (

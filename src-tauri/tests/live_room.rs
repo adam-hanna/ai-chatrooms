@@ -274,6 +274,7 @@ async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
         ],
         base_branch: None,
         settings: Default::default(),
+        moderator: None,
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id.clone();

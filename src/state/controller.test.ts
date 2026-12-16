@@ -970,6 +970,7 @@ describe("each drop rule", () => {
       agents: [],
       baseBranch: null,
       settings: DEFAULT_ROOM_SETTINGS,
+      moderator: null,
     });
     // The change of impl to idle is lost, and the resync arrives.
     core.emit({ name: EVENTS.coreResync, payload: { lost: 1 } });
@@ -1001,6 +1002,7 @@ describe("each drop rule", () => {
       agents: [],
       baseBranch: null,
       settings: DEFAULT_ROOM_SETTINGS,
+      moderator: null,
     });
     void controller.resync(); // its list_rooms is served before the commit
     await flush();
@@ -1034,6 +1036,7 @@ describe("each drop rule", () => {
       agents: [],
       baseBranch: null,
       settings: DEFAULT_ROOM_SETTINGS,
+      moderator: null,
     });
     // A focus starts a resync. The list makes the room active, and its room
     // read answers before create_room does.
@@ -1063,6 +1066,7 @@ describe("each drop rule", () => {
       agents: [],
       baseBranch: null,
       settings: DEFAULT_ROOM_SETTINGS,
+      moderator: null,
     });
     core.resolve("createRoom", { room: summary({ id: "room-2", name: "Two" }), members: [] });
     await created;
@@ -1252,6 +1256,7 @@ describe("older pages (loadOlder)", () => {
       agents: [],
       baseBranch: null,
       settings: DEFAULT_ROOM_SETTINGS,
+      moderator: null,
     });
     core.resolve("createRoom", { room: two, members: [] });
     await created;

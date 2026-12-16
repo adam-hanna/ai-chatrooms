@@ -367,7 +367,11 @@ fn to_human(receipt: &PostReceipt) -> bool {
 fn parse_kind(text: &str) -> Result<MessageKind, ToolError> {
     match MessageKind::from_str(text) {
         // An agent cannot send `system` (PRD 9). The hub refuses it also.
-        Ok(MessageKind::System) => Err(hub_error(&HubError::KindNotAllowed(MessageKind::System))),
+        // M5: nor `decision`, which only the hub makes (`docs/design-m5.md`,
+        // sections 5.4 and 7.1).
+        Ok(kind @ (MessageKind::System | MessageKind::Decision)) => {
+            Err(hub_error(&HubError::KindNotAllowed(kind)))
+        }
         Ok(kind) => Ok(kind),
         Err(_) => Err(invalid(&format!(
             "kind \"{}\" is not valid; use message, task, result, question or fyi",
@@ -395,7 +399,12 @@ async fn route(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) 
     }
     // The hub checks the note: the body rule and `MAX_NOTE_CHARS`.
     let note = optional_string("note", args.note)?;
-    let decision = DecisionDraft::Route { to: args.to, note };
+    // M5, issue 0.1a: the M2 tool builds the M5 draft. Issue 3.2 replaces
+    // the tool with `redirect` (`docs/design-m5.md`, section 7.2).
+    let decision = DecisionDraft::Redirect {
+        to: args.to,
+        reason: note,
+    };
     let receipt = decide(hub, member, seq, decision).await?;
     Ok(send_result(&receipt))
 }
@@ -415,7 +424,12 @@ async fn dismiss(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value
     // The hub checks the reason: not empty, the body rule and
     // `MAX_NOTE_CHARS`.
     let reason = optional_string("reason", Some(args.reason))?.unwrap_or_default();
-    let receipt = decide(hub, member, seq, DecisionDraft::Dismiss { reason }).await?;
+    // M5, issue 0.1a: the M2 tool builds the M5 draft. Issue 3.2 replaces
+    // the tool with `refuse` (`docs/design-m5.md`, section 7.2).
+    let decision = DecisionDraft::Refuse {
+        reason: Some(reason),
+    };
+    let receipt = decide(hub, member, seq, decision).await?;
     Ok(json!({ "seq": receipt.seq }))
 }
 
@@ -498,9 +512,10 @@ async fn decide(
     seq: Seq,
     decision: DecisionDraft,
 ) -> Result<PostReceipt, ToolError> {
+    // The name of the tool for the log. No M2 tool sends `Allow`.
     let tool = match decision {
-        DecisionDraft::Route { .. } => ROUTE,
-        DecisionDraft::Dismiss { .. } => DISMISS,
+        DecisionDraft::Allow | DecisionDraft::Redirect { .. } => ROUTE,
+        DecisionDraft::Refuse { .. } => DISMISS,
     };
     let origin = PostOrigin::Member(member.member.clone());
     let answer = hub.decide(origin, member.room.clone(), seq, decision);
@@ -820,6 +835,7 @@ pub(super) mod testing {
                 roster_rev: 0,
                 brief_rev: 0,
                 close_proposal: None,
+                moderator_turns: 0,
             };
             let human = member(&room, "human", MemberKind::Human);
             let implementer = member(&room, "impl", MemberKind::Agent);
@@ -925,6 +941,8 @@ pub(super) mod testing {
             compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
             prompt_rev: 0,
             adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
         }
     }
 
@@ -1017,6 +1035,8 @@ pub(super) mod testing {
             seq,
             delivered_to: names.iter().map(|name| (*name).to_owned()).collect(),
             to_human: false,
+            notice_seq: None,
+            waiting: None,
         }
     }
 
@@ -1037,6 +1057,8 @@ pub(super) mod testing {
                 .cloned()
                 .collect(),
             to_human: names.iter().any(|name| name == "human"),
+            notice_seq: None,
+            waiting: None,
         }
     }
 
@@ -1819,18 +1841,22 @@ mod tests {
         let (hub, rx) = hub();
         let seen = answer_moderation(rx, |command| match command {
             Moderation::Decide {
-                decision: DecisionDraft::Route { .. },
+                decision: DecisionDraft::Redirect { .. },
                 ..
             } => Ok(PostReceipt {
                 seq: 41,
                 delivered_to: vec!["reviewer".into()],
                 to_human: true,
+                notice_seq: None,
+                waiting: None,
             }),
             Moderation::Decide { seq, .. } => Ok(receipt(*seq, &[])),
             Moderation::ProposeClose { .. } => Ok(PostReceipt {
                 seq: 77,
                 delivered_to: Vec::new(),
                 to_human: true,
+                notice_seq: None,
+                waiting: None,
             }),
         });
         let caller = fixture.member_ref(&lead);
@@ -1886,17 +1912,17 @@ mod tests {
                     origin: origin.clone(),
                     room: fixture.room.id.clone(),
                     seq: 41,
-                    decision: DecisionDraft::Route {
+                    decision: DecisionDraft::Redirect {
                         to: vec!["@reviewer".into(), "human".into()],
-                        note: Some("you own correctness".into()),
+                        reason: Some("you own correctness".into()),
                     },
                 },
                 Moderation::Decide {
                     origin: origin.clone(),
                     room: fixture.room.id.clone(),
                     seq: 42,
-                    decision: DecisionDraft::Dismiss {
-                        reason: "a duplicate of #41".into(),
+                    decision: DecisionDraft::Refuse {
+                        reason: Some("a duplicate of #41".into()),
                     },
                 },
                 Moderation::ProposeClose {
@@ -1907,9 +1933,9 @@ mod tests {
                     origin,
                     room: fixture.room.id.clone(),
                     seq: 43,
-                    decision: DecisionDraft::Route {
+                    decision: DecisionDraft::Redirect {
                         to: vec!["all".into()],
-                        note: None,
+                        reason: None,
                     },
                 },
             ]
@@ -2133,11 +2159,13 @@ mod tests {
             kept.len()
         });
         let caller = fixture.member_ref(fixture.moderator.as_ref().unwrap());
-        let route = DecisionDraft::Route {
+        let route = DecisionDraft::Redirect {
             to: vec!["reviewer".into()],
-            note: None,
+            reason: None,
         };
-        let dismiss = DecisionDraft::Dismiss { reason: "x".into() };
+        let dismiss = DecisionDraft::Refuse {
+            reason: Some("x".into()),
+        };
         for decision in [route, dismiss] {
             let start = tokio::time::Instant::now();
             let error = decide(&hub, &caller, 4, decision).await.unwrap_err();
@@ -2223,10 +2251,11 @@ mod tests {
             .keys()
             .collect();
         assert_eq!(keys, ["kind", "name", "provider", "role", "state"]);
-        // The kinds of the schema are each kind but `system`.
+        // The kinds of the schema are each kind but `system` and (M5)
+        // `decision`.
         let kinds: Vec<&str> = MessageKind::ALL
             .iter()
-            .filter(|kind| **kind != MessageKind::System)
+            .filter(|kind| !matches!(kind, MessageKind::System | MessageKind::Decision))
             .map(MessageKind::as_str)
             .collect();
         assert_eq!(

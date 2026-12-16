@@ -1353,6 +1353,7 @@ pub(super) mod fixtures {
             roster_rev: 0,
             brief_rev: 0,
             close_proposal: None,
+            moderator_turns: 0,
         }
     }
 
@@ -1383,6 +1384,8 @@ pub(super) mod fixtures {
             compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
             prompt_rev: 0,
             adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
         }
     }
 
@@ -2055,6 +2058,7 @@ mod tests {
             agents: names.iter().map(|name| new_agent(name)).collect(),
             base_branch: None,
             settings: Default::default(),
+            moderator: None,
         }
     }
 
@@ -3133,6 +3137,7 @@ mod m2_tests {
             agents: names.iter().map(|name| new_agent(name)).collect(),
             base_branch: None,
             settings: RoomSettings::default(),
+            moderator: None,
         }
     }
 
@@ -3678,6 +3683,7 @@ mod m4_tests {
             agents: vec![agent],
             base_branch: None,
             settings: RoomSettings::default(),
+            moderator: None,
         }
     }
 

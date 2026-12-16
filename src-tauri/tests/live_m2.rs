@@ -1154,6 +1154,7 @@ async fn m2_1_two_rooms_with_real_agents() {
             agents,
             base_branch: None,
             settings: room_settings(),
+            moderator: None,
         };
         room_ids.push(create_room_with(&core, spec).await.unwrap().room.id);
     }

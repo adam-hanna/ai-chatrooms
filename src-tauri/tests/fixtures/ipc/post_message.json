@@ -1,5 +1,9 @@
 {
   "seq": 4,
-  "deliveredTo": ["impl"],
-  "toHuman": false
+  "deliveredTo": [
+    "impl"
+  ],
+  "toHuman": false,
+  "waiting": null,
+  "noticeSeq": null
 }

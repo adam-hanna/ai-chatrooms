@@ -60,3 +60,27 @@ pub const MAX_ROOM_AGENTS: usize = 12;
 /// (`docs/design-m2.md`, section 5.7).
 pub const DEFAULT_CATCH_UP_COUNT: u32 = 20;
 pub const MAX_CATCH_UP_COUNT: u32 = 50;
+
+/// M5: the most bytes of a body that a gate item shows to the moderator
+/// (decision P6 of `docs/design-m5.md`). A gate delivery counts at most this
+/// against [`MAX_TURN_INPUT_BYTES`].
+pub const GATE_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// M5: the most gate items in one turn of the moderator (decision P6).
+pub const MAX_GATE_ITEMS: usize = 10;
+
+/// M5: the most bytes of the prompts of the active agents of one room
+/// (decision P13). The hub refuses an edit over it and never cuts a prompt.
+pub const MAX_ROSTER_PROMPT_BYTES: usize = 64 * 1024;
+
+/// M5: the time in which the hub refuses a message that equals a refused
+/// message of the same sender (decision P8), in milliseconds.
+pub const REFUSED_RESEND_WINDOW: UnixMillis = 3_600_000;
+
+/// M5: the name of the moderator of a new room when the user gives no other
+/// (`docs/design-m5.md`, section 13.3).
+pub const DEFAULT_MODERATOR_NAME: &str = "moderator";
+
+/// M5: the role of the moderator row, and the key of its role default in
+/// `AgentDefaults.roles` (`docs/design-m5.md`, sections 13.2 and 14).
+pub const MODERATOR_ROLE: &str = "moderator";

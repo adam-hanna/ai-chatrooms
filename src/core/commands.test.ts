@@ -131,6 +131,7 @@ const SPEC: NewRoom = {
   ],
   baseBranch: null,
   settings: DEFAULT_ROOM_SETTINGS,
+  moderator: null,
 };
 const DRAFT: MessageDraft = {
   to: ["impl"],
@@ -161,7 +162,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     catchUp: { kind: "none", count: 0 },
     adopt: null,
   };
-  const decision = { action: "dismiss", reason: "done" } as const;
+  const decision = { action: "refuse", reason: "done" } as const;
   await updateRoom("r1", patch);
   await setRoomState("r1", "pause");
   await addMember("r1", member);

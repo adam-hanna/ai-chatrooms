@@ -36,6 +36,10 @@ pub struct HubWriter {
     writer: SqlitePool,
     /// Stamps `created_at` of a message.
     clock: StoreClock,
+    /// M5, temporary: the switch of the gate (`docs/design-m5.md`, sections
+    /// 8.2 and 9.5). Default false. `claim_deliveries`, `finish_inputs` and
+    /// `recover` read it from issue 2.1. Issue 4.1 removes it.
+    gate: bool,
 }
 
 /// What a completed or failed turn does to the deliveries of its inputs
@@ -76,6 +80,25 @@ pub struct RecoveryReport {
     pub failed: u32,
 }
 
+/// M5: one delivery of a gate decision (`docs/design-m5.md`, section 8.2):
+/// a plain row for `allow`, a redirected row for `redirect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDelivery {
+    pub recipient: MemberId,
+    /// The decider of a redirect. `None` for `allow`.
+    pub routed_by: Option<MemberId>,
+    /// The reason of a redirect.
+    pub route_note: Option<String>,
+}
+
+/// M5: what [`HubWriter::decide_gate`] wrote: the decided message with its
+/// new state, and the decision notice of a redirect or a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decided {
+    pub message: Message,
+    pub notice: Option<Message>,
+}
+
 /// The columns that the `RETURNING` clause of a delivery update gives. They
 /// are the columns that [`rows::delivery_from_row`] reads.
 macro_rules! returning_delivery {
@@ -100,7 +123,24 @@ macro_rules! decided_routing_row {
 
 impl HubWriter {
     pub(super) fn new(writer: SqlitePool, clock: StoreClock) -> Self {
-        Self { writer, clock }
+        Self {
+            writer,
+            clock,
+            gate: false,
+        }
+    }
+
+    /// M5, temporary (`docs/design-m5.md`, sections 8.2 and 9.5): the switch
+    /// of the gate. Default false: the store rules are those of M4.
+    /// `claim_deliveries`, `finish_inputs` and `recover` read it (issue 2.1).
+    /// Issue 4.1 removes it.
+    pub fn set_gate(&mut self, gate: bool) {
+        self.gate = gate;
+    }
+
+    /// M5, temporary: the value of [`Self::set_gate`]. Issue 4.1 removes it.
+    pub fn gate(&self) -> bool {
+        self.gate
     }
 
     /// Startup. Each delivery in `in_turn` goes to `pending` with
@@ -222,8 +262,8 @@ impl HubWriter {
         sqlx::query(
             "INSERT INTO rooms (id, name, brief, repo_path, state, settings_json, next_seq, \
                created_at, base_branch, pause_reason, quiet, read_seq, turns_used, roster_rev, \
-               brief_rev, close_proposal_seq) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               brief_rev, close_proposal_seq, moderator_turns) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room.id.as_str())
         .bind(&room.name)
@@ -241,6 +281,7 @@ impl HubWriter {
         .bind(i64::from(room.roster_rev))
         .bind(i64::from(room.brief_rev))
         .bind(room.close_proposal)
+        .bind(i64::from(room.moderator_turns))
         .execute(&mut *tx)
         .await
         .map_err(|error| {
@@ -888,7 +929,11 @@ impl HubWriter {
                 matches!(new_state, RoutingState::Routed | RoutingState::Capped)
             }
             DecisionAction::Dismiss => new_state == RoutingState::Dismissed,
-            DecisionAction::Reply => false,
+            // M5: a gate decision goes through `decide_gate` (issue 2.1).
+            DecisionAction::Reply
+            | DecisionAction::Allow
+            | DecisionAction::Redirect
+            | DecisionAction::Refuse => false,
         };
         if !fits {
             return Err(StoreError::Conflict(format!(
@@ -1266,8 +1311,9 @@ async fn insert_member(tx: &mut Transaction<'static, Sqlite>, member: &Member) -
         "INSERT INTO members (id, room_id, name, kind, role, is_moderator, provider, \
            model, effort, prompt, permission_preset, launch_env, cwd, state, \
            status_json, joined_seq, removed_at, worktree_path, branch, catch_up_json, \
-           seen_json, context_policy, compact_threshold, prompt_rev, adopt_session) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           seen_json, context_policy, compact_threshold, prompt_rev, adopt_session, \
+           roster_at, replace_count) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(member.id.as_str())
     .bind(room.as_str())
@@ -1294,6 +1340,8 @@ async fn insert_member(tx: &mut Transaction<'static, Sqlite>, member: &Member) -
     .bind(f64::from(member.compact_threshold))
     .bind(member.prompt_rev)
     .bind(member.adopt_session.as_ref().map(|session| session.as_str()))
+    .bind(member.roster_at)
+    .bind(member.replace_count)
     .execute(&mut **tx)
     .await
     .map_err(|error| {
@@ -1602,6 +1650,90 @@ async fn write_decision(
     Ok(())
 }
 
+/// The M5 writes (`docs/design-m5.md`, section 8.2). `decide_gate`,
+/// `set_moderator` and `escalate` are stubs of issue 0.1a: issue 2.1 writes
+/// `decide_gate` and `escalate`, and issue 3.1 writes `set_moderator`. Only
+/// the hub with the gate on calls them.
+impl HubWriter {
+    /// One transaction: the decision row (with `notice_seq`), the decision
+    /// notice with its delivery, the deliveries of the decided message, the
+    /// new state, and `done` for each pending gate delivery of the message
+    /// (section 5.3). `Conflict` when the message has a decision or does not
+    /// wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotImplemented`] until issue 2.1.
+    pub async fn decide_gate(
+        &mut self,
+        decision: &RoutingDecision,
+        deliveries: &[NewDelivery],
+        notice: Option<&NewMessage>,
+        new_state: RoutingState,
+    ) -> StoreResult<Decided> {
+        let _ = (decision, deliveries, notice, new_state);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// A new moderator row (a room with none), or the new settings of the
+    /// moderator row (a replace, with `replace_count + 1`): section 13.4. In
+    /// the same transaction, for each undecided message of the room: the
+    /// state `needs_routing`, and the gate delivery to the moderator by this
+    /// rule: no row: a new `pending` row. A `pending`, `done` or `failed`
+    /// row: `pending`, `reflagged = 0`, attempts 0. An `in_turn` row: no
+    /// change (it returns through the finish of the old turn, section 4.3).
+    /// `event`: `ModeratorSet` or `EarlierModeratorReplaced`, written in the
+    /// same transaction. Returns the member, the room and the seq of each
+    /// undecided message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotImplemented`] until issue 3.1.
+    pub async fn set_moderator(
+        &mut self,
+        room: &RoomId,
+        moderator: &Member,
+        replaced: bool,
+        event: &RoomEventKind,
+    ) -> StoreResult<(Member, Room, Vec<Seq>)> {
+        let _ = (room, moderator, replaced, event);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// Adds one counted delivery turn of the moderator to
+    /// `rooms.moderator_turns` (`docs/design-m5.md`, sections 6.3 and 8.2).
+    /// The turn also counts in `turns_used`: the caller adds it there with
+    /// [`Self::add_turn_used`]. Returns the new count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn add_moderator_turn(&mut self, room: &RoomId) -> StoreResult<u32> {
+        let count: Option<i64> = sqlx::query_scalar(
+            "UPDATE rooms SET moderator_turns = moderator_turns + 1 WHERE id = ? \
+             RETURNING moderator_turns",
+        )
+        .bind(room.as_str())
+        .fetch_optional(&self.writer)
+        .await?;
+        let count = count.ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// One transaction: each given message that is `needs_routing` and has
+    /// no decision goes to `needs_human`, with one `RoutingEscalated` room
+    /// event. Returns the seq of each message that it changed (the time
+    /// limit, section 5.5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotImplemented`] until issue 2.1.
+    pub async fn escalate(&mut self, room: &RoomId, seqs: &[Seq]) -> StoreResult<Vec<Seq>> {
+        let _ = (room, seqs);
+        Err(StoreError::NotImplemented)
+    }
+}
+
 /// What [`HubWriter::delete_room`] deleted (`docs/design-m4.md`, section
 /// 8.3): the worktree paths of the members for the confirmation text, and
 /// the member IDs for the scratch folders.
@@ -1780,6 +1912,7 @@ pub(super) mod testing {
             roster_rev: 0,
             brief_rev: 0,
             close_proposal: None,
+            moderator_turns: 0,
         }
     }
 
@@ -1809,6 +1942,8 @@ pub(super) mod testing {
             compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
             prompt_rev: 0,
             adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
         }
     }
 
@@ -1838,6 +1973,8 @@ pub(super) mod testing {
             compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
             prompt_rev: 0,
             adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
         }
     }
 
@@ -3459,6 +3596,12 @@ mod tests {
             .room_events(&RoomId::from("r"), None, 10)
             .await
             .unwrap();
+        // M5 (`docs/design-m5.md`, section 8.1): the M5 migration adds its
+        // own notice, `gate_notice`.
+        let events: Vec<_> = events
+            .into_iter()
+            .filter(|event| event.kind != RoomEventKind::GateNotice)
+            .collect();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].kind, RoomEventKind::RepoTrustNotice);
         assert_eq!(events[0].at_seq, 4);
@@ -3537,7 +3680,9 @@ mod tests {
         assert_eq!(room.pause_reason, None);
         assert!(!room.quiet);
         assert_eq!((room.read_seq, room.turns_used), (0, 0));
-        assert_eq!((room.roster_rev, room.brief_rev), (0, 0));
+        // M5 (`docs/design-m5.md`, section 8.1): the M5 migration adds 1 to
+        // the roster revision of a room with an active agent.
+        assert_eq!((room.roster_rev, room.brief_rev), (1, 0));
         assert_eq!(room.close_proposal, None);
 
         let member = store.member(&MemberId::from("a")).await.unwrap().unwrap();
@@ -3623,6 +3768,7 @@ mod tests {
                 to: Vec::new(),
                 note: None,
                 decided_at: 1_700_000_000_123,
+                notice_seq: None,
             }
         }
 
@@ -4703,6 +4849,86 @@ mod tests {
         ));
     }
 
+    /// M5 (`docs/design-m5.md`, section 8.2): `add_moderator_turn` adds 1
+    /// to `moderator_turns` and returns the count. It does not change
+    /// `turns_used`: the caller adds the turn there too.
+    #[tokio::test]
+    async fn add_moderator_turn_adds_1_and_returns_the_count() {
+        let mut r = m2_room().await;
+        let id = r.room.id.clone();
+        assert_eq!(r.room_row().await.moderator_turns, 0);
+        assert_eq!(r.writer.add_moderator_turn(&id).await.unwrap(), 1);
+        assert_eq!(r.writer.add_moderator_turn(&id).await.unwrap(), 2);
+        let room = r.room_row().await;
+        assert_eq!((room.moderator_turns, room.turns_used), (2, 0));
+        assert!(is_not_found(
+            r.writer.add_moderator_turn(&RoomId::from("none")).await
+        ));
+    }
+
+    /// M5: `create_room` writes the M5 fields of the rows that it gets, and
+    /// the stubs of issue 0.1a answer `NotImplemented` and write nothing.
+    #[tokio::test]
+    async fn create_room_writes_the_m5_fields_and_the_m5_stubs_change_nothing() {
+        let (_dir, store, mut writer) = open().await;
+        let mut alpha = room("alpha");
+        alpha.moderator_turns = 3;
+        let mut a = agent(&alpha, "a");
+        a.roster_at = 2;
+        a.replace_count = 4;
+        writer
+            .create_room(&alpha, &[human(&alpha), a.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .room(&alpha.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .moderator_turns,
+            3
+        );
+        let row = store.member(&a.id).await.unwrap().unwrap();
+        assert_eq!((row.roster_at, row.replace_count), (2, 4));
+
+        let decision = RoutingDecision {
+            room_id: alpha.id.clone(),
+            seq: 1,
+            decided_by: a.id.clone(),
+            action: DecisionAction::Allow,
+            to: Vec::new(),
+            note: None,
+            decided_at: 1,
+            notice_seq: None,
+        };
+        assert!(matches!(
+            writer
+                .decide_gate(&decision, &[], None, RoutingState::Routed)
+                .await,
+            Err(StoreError::NotImplemented)
+        ));
+        assert!(matches!(
+            writer
+                .set_moderator(&alpha.id, &a, false, &RoomEventKind::GateNotice)
+                .await,
+            Err(StoreError::NotImplemented)
+        ));
+        assert!(matches!(
+            writer.escalate(&alpha.id, &[1]).await,
+            Err(StoreError::NotImplemented)
+        ));
+        assert_eq!(store.room(&alpha.id).await.unwrap().unwrap(), alpha);
+        assert_eq!(store.member(&a.id).await.unwrap().unwrap(), row);
+        assert!(
+            store
+                .room_events(&alpha.id, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn the_room_setters_write_their_column_and_know_an_unknown_room() {
         let mut r = m2_room().await;
@@ -5474,6 +5700,7 @@ mod m4_tests {
             to: Vec::new(),
             note: None,
             decided_at: 3,
+            notice_seq: None,
         };
         writer
             .append_reply(&reply, std::slice::from_ref(&a.id), &decision)
@@ -5498,6 +5725,7 @@ mod m4_tests {
                     &SessionId::from(format!("{name}-{vendor}")),
                     SessionOrigin::Started,
                     Route::Subscription,
+                    0,
                 )
                 .await
                 .unwrap();
@@ -5659,6 +5887,7 @@ mod m4_tests {
                 &SessionId::from(format!("{name}-vendor")),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -5767,5 +5996,309 @@ mod m4_tests {
             .await
             .unwrap();
         assert_eq!(counts(&store, &alpha).await, before);
+    }
+}
+
+#[cfg(test)]
+mod m5_migration_tests {
+    //! `docs/design-m5.md`, section 8.1: the M5 migration on a database of
+    //! each earlier version. The test is in this file because only
+    //! `store/hub.rs` writes the hub tables (`tests/architecture.rs`).
+
+    use std::path::Path;
+
+    use sqlx::SqlitePool;
+    use sqlx::migrate::Migrator;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+    use super::super::{DATABASE_FILE, MIGRATOR, Store};
+    use crate::model::{
+        MemberId, PermissionPreset, RoomEventKind, RoomId, RoomSettings, RoutingState,
+    };
+
+    /// The version of the M5 migration.
+    fn m5_version() -> i64 {
+        MIGRATOR
+            .iter()
+            .find(|migration| migration.description == "m5 moderated")
+            .map(|migration| migration.version)
+            .unwrap()
+    }
+
+    /// Runs on the file each migration whose version `keep` accepts, for a
+    /// database of an earlier version.
+    async fn run_migrations(path: &Path, keep: impl Fn(i64) -> bool) {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        Migrator::with_migrations(
+            MIGRATOR
+                .iter()
+                .filter(|migration| keep(migration.version))
+                .cloned()
+                .collect(),
+        )
+        .run(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    /// Each row of `table` as one text, with the columns `columns`, in a
+    /// fixed order. `quote` keeps `NULL` apart from a text.
+    async fn snapshot(pool: &SqlitePool, table: &str, columns: &[String]) -> Vec<String> {
+        let row = columns
+            .iter()
+            .map(|column| format!("quote({column})"))
+            .collect::<Vec<_>>()
+            .join(" || '|' || ");
+        // The table and the column names come from the schema, not from a
+        // user.
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {row} FROM {table} ORDER BY {}",
+            columns.join(", ")
+        )))
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn column_list(pool: &SqlitePool, table: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+            .bind(table)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The rows of an earlier database, with only the columns of the M1
+    /// schema, so that each earlier version can hold them. Room `r` has two
+    /// active agents (one is an M2 moderator with a worktree), a removed
+    /// agent, the human, a message in each routing state that M1 can hold,
+    /// and a delivery in each state. Room `empty` has only the human. Room
+    /// `gone` has only a removed agent.
+    const EARLIER_ROWS: &[&str] = &[
+        "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+         VALUES ('r', 'room', 'running', '{\"depthCap\":4}', 6, 1)",
+        "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+         VALUES ('empty', 'no agent', 'running', '{}', 1, 1)",
+        "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+         VALUES ('gone', 'only a removed agent', 'closed', '{}', 3, 1)",
+        "INSERT INTO members (id, room_id, name, kind, role, state, status_json, joined_seq) \
+         VALUES ('h', 'r', 'human', 'human', '', 'idle', '{}', 0)",
+        "INSERT INTO members (id, room_id, name, kind, role, provider, model, effort, prompt, \
+         permission_preset, cwd, state, status_json, joined_seq) VALUES ('a', 'r', 'impl', \
+         'agent', 'implementer', 'p', 'm-1', 'high', 'the prompt of impl', 'full_auto', '/repo', \
+         'idle', '{}', 0)",
+        "INSERT INTO members (id, room_id, name, kind, role, is_moderator, provider, prompt, \
+         permission_preset, cwd, worktree_path, branch, state, status_json, joined_seq) \
+         VALUES ('m', 'r', 'lead', 'agent', 'lead', 1, 'p', 'the prompt of lead', 'full_auto', \
+         '/repo/.wt/lead', '/repo/.wt/lead', 'aichatrooms/lead', 'error', \
+         '{\"error\":{\"kind\":\"other\",\"message\":\"x\"}}', 0)",
+        "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+         state, status_json, joined_seq, removed_at) VALUES ('x', 'r', 'old', 'agent', 'r', 'p', \
+         'full_auto', 'stopped', '{}', 0, 9)",
+        "INSERT INTO members (id, room_id, name, kind, role, state, status_json, joined_seq) \
+         VALUES ('h2', 'empty', 'human', 'human', '', 'idle', '{}', 0)",
+        "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+         state, status_json, joined_seq, removed_at) VALUES ('y', 'gone', 'old', 'agent', 'r', \
+         'p', 'ask', 'stopped', '{}', 0, 9)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('r', 1, 'a', '[]', 'question', 'who?', 1, \
+         'needs_routing', 2)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('r', 2, 'a', '[\"m\"]', 'task', 'do it', 1, \
+         'addressed', 3)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('r', 3, 'h', '[\"a\"]', 'message', 'hi', 0, \
+         'addressed', 4)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('r', 4, 'a', '[]', 'fyi', 'note', 1, \
+         'stored_only', 5)",
+        "INSERT INTO messages (room_id, seq, from_member, to_json, kind, body, depth, \
+         routing_state, created_at) VALUES ('r', 5, 'm', '[\"a\"]', 'result', 'ok', 2, \
+         'addressed', 6)",
+        "INSERT INTO deliveries (room_id, seq, recipient, state, needs_routing, attempts) \
+         VALUES ('r', 1, 'm', 'in_turn', 1, 1)",
+        "INSERT INTO deliveries (room_id, seq, recipient, state) VALUES ('r', 2, 'm', 'pending')",
+        "INSERT INTO deliveries (room_id, seq, recipient, state) VALUES ('r', 3, 'a', 'done')",
+        "INSERT INTO deliveries (room_id, seq, recipient, state, attempts) \
+         VALUES ('r', 5, 'a', 'failed', 3)",
+        "INSERT INTO sessions (id, member_id, vendor_session_id, origin, started_at) \
+         VALUES ('s1', 'm', 'v1', 'started', 7)",
+    ];
+
+    /// The tables whose rows the M5 migration keeps, and the columns that it
+    /// may change in each (`docs/design-m5.md`, section 8.1).
+    const KEPT: &[(&str, &[&str])] = &[
+        ("rooms", &["roster_rev"]),
+        ("members", &[]),
+        ("messages", &[]),
+        ("deliveries", &[]),
+        ("sessions", &[]),
+        ("routing_decisions", &[]),
+    ];
+
+    /// `docs/design-m5.md`, section 8.1: a database of each earlier
+    /// migration opens. The M5 migration keeps each `routing_state`, each
+    /// delivery, each session and each member row, also the row of a
+    /// moderator of an earlier version (its preset, its folder, its
+    /// worktree and its session). It adds 1 to `roster_rev` of each room
+    /// with an active agent, sets `roster_at` of each active agent to it,
+    /// and writes one `gate_notice` after the last message of such a room.
+    /// The earlier database stops the migrator after each earlier
+    /// migration in turn. The rows are written there, then the migrations
+    /// before M5 run, so that the test compares the rows just before and
+    /// just after the M5 migration.
+    #[tokio::test]
+    async fn a_database_of_each_earlier_migration_opens_and_keeps_its_rows() {
+        let m5 = m5_version();
+        let earlier: Vec<i64> = MIGRATOR
+            .iter()
+            .map(|migration| migration.version)
+            .filter(|version| *version >= 2 && *version < m5)
+            .collect();
+        assert!(earlier.len() >= 5, "{earlier:?}");
+        for stop in earlier {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(DATABASE_FILE);
+            run_migrations(&path, |version| version <= stop).await;
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&path)
+                        .foreign_keys(true),
+                )
+                .await
+                .unwrap();
+            for statement in EARLIER_ROWS {
+                sqlx::query(*statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+            run_migrations(&path, |version| version < m5).await;
+
+            // The rows just before the M5 migration.
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(SqliteConnectOptions::new().filename(&path))
+                .await
+                .unwrap();
+            let mut before = Vec::new();
+            for (table, changed) in KEPT {
+                let columns: Vec<String> = column_list(&pool, table)
+                    .await
+                    .into_iter()
+                    .filter(|column| !changed.contains(&column.as_str()))
+                    .collect();
+                before.push((columns.clone(), snapshot(&pool, table, &columns).await));
+            }
+            let roster_before: Vec<(String, i64)> =
+                sqlx::query_as("SELECT id, roster_rev FROM rooms ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            pool.close().await;
+
+            let store = Store::open(&path).await.unwrap();
+            assert_eq!(
+                store.schema_version().await.unwrap(),
+                MIGRATOR
+                    .iter()
+                    .map(|migration| migration.version)
+                    .max()
+                    .unwrap(),
+                "stop {stop}"
+            );
+            for ((table, _), (columns, rows)) in KEPT.iter().zip(&before) {
+                assert_eq!(
+                    &snapshot(&store.reader, table, columns).await,
+                    rows,
+                    "stop {stop}: the rows of {table}"
+                );
+            }
+            // The rows read with their M5 fields.
+            let room = store.room(&RoomId::from("r")).await.unwrap().unwrap();
+            let r_before = roster_before.iter().find(|(id, _)| id == "r").unwrap().1;
+            assert_eq!(i64::from(room.roster_rev), r_before + 1, "stop {stop}");
+            assert_eq!(room.moderator_turns, 0);
+            assert_eq!(
+                room.settings,
+                RoomSettings {
+                    depth_cap: 4,
+                    ..RoomSettings::default()
+                }
+            );
+            for (id, rev) in &roster_before {
+                if id != "r" {
+                    let other = store
+                        .room(&RoomId::from(id.as_str()))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(i64::from(other.roster_rev), *rev, "stop {stop}: {id}");
+                }
+            }
+            for (id, roster_at) in [
+                ("a", room.roster_rev),
+                ("m", room.roster_rev),
+                ("h", 0),
+                ("x", 0),
+            ] {
+                let member = store.member(&MemberId::from(id)).await.unwrap().unwrap();
+                assert_eq!(member.roster_at, roster_at, "stop {stop}: {id}");
+                assert_eq!(member.replace_count, 0, "stop {stop}: {id}");
+            }
+            let lead = store.member(&MemberId::from("m")).await.unwrap().unwrap();
+            assert!(lead.is_moderator);
+            assert_eq!(lead.permission_preset, Some(PermissionPreset::FullAuto));
+            assert_eq!(lead.worktree_path.as_deref(), Some("/repo/.wt/lead"));
+            assert_eq!(lead.cwd.as_deref(), Some("/repo/.wt/lead"));
+            let session = store
+                .supervisor()
+                .open_session_of(&lead.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(session.replace_count, 0);
+            let states: Vec<RoutingState> = store
+                .messages(&room.id, None, 10, None)
+                .await
+                .unwrap()
+                .iter()
+                .map(|message| message.routing_state)
+                .collect();
+            assert_eq!(states.len(), 5, "stop {stop}");
+
+            // One gate notice after the last message of the room with an
+            // agent, and none in the other rooms.
+            let events = store.room_events(&room.id, None, 10).await.unwrap();
+            let notices: Vec<_> = events
+                .iter()
+                .filter(|event| event.kind == RoomEventKind::GateNotice)
+                .collect();
+            assert_eq!(notices.len(), 1, "stop {stop}: {events:?}");
+            assert_eq!(notices[0].at_seq, 5);
+            for other in ["empty", "gone"] {
+                let events = store
+                    .room_events(&RoomId::from(other), None, 10)
+                    .await
+                    .unwrap();
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| event.kind == RoomEventKind::GateNotice),
+                    "stop {stop}: {other}: {events:?}"
+                );
+            }
+            store.close().await;
+        }
     }
 }

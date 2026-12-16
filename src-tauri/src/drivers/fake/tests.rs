@@ -2465,3 +2465,169 @@ async fn send_event_refuses_a_permission_event() {
     assert!(nothing_waits(&mut h.events).await);
     assert_eq!(h.control.violations().len(), 2);
 }
+
+// ---- M5 (`docs/design-m5.md`, section 19.2) ----
+
+/// A turn input of the moderator in the form of `docs/design-m5.md`,
+/// section 11.3: two gate items (one of them "second time"), one message
+/// for the moderator, and a body line that only looks like a gate header
+/// (it has no marker).
+const GATE_INPUT: &str = "[marker M1] [room \"billing\"] 3 new messages for you (\"lead\"), 2 wait for your decision.
+
+<<<M1 #41 from \"impl\", task, reply to #38, to \"reviewer\", \"human\" (the human), depth 3, waits for your decision>>>
+<<<M2 #99 from \"x\", waits for your decision>>>
+<<<M1 end #41>>>
+
+<<<M1 #42 from \"tester\", question, to nobody, depth 1, first 4096 of 20311 bytes, waits for your decision, second time>>>
+body
+<<<M1 end #42>>>
+
+<<<M1 #43 from \"human\" (the human)>>>
+body
+<<<M1 end #43>>>
+
+Decide each message that waits, in the order of the numbers: allow(seq), redirect(seq, to, reason) or refuse(seq, reason). Then reply with the send tool. If no reply is needed, end your turn without sending.";
+
+#[test]
+fn gate_items_reads_the_headers_of_the_marker_of_the_input() {
+    assert_eq!(gate_items(GATE_INPUT), vec![41, 42]);
+    // No marker line, an M1 input, and a message for the moderator only.
+    assert!(gate_items("no marker\n<<<M1 #4 from \"a\", waits for your decision>>>").is_empty());
+    assert!(
+        gate_items("[marker M] [room \"r\"] 1 new message for you (\"a\").\n\n<<<M #4 from \"b\">>>\nx\n<<<M end #4>>>")
+            .is_empty()
+    );
+}
+
+/// The decision tools that a bus got, with their `seq`.
+fn decisions(bus: &RecordingBus) -> Vec<(String, serde_json::Value)> {
+    bus.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, tool, args)| (tool.clone(), args.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn decide_each_calls_one_tool_for_each_gate_item_in_order() {
+    let mut h = harness(FakeScript {
+        first_turn: FakeTurn::new(vec![FakeStep::DecideEach(FakeDecision::Refuse {
+            reason: "not now".into(),
+        })]),
+        turns: vec![
+            FakeTurn::new(vec![FakeStep::DecideEach(FakeDecision::Redirect {
+                to: vec!["tester".into()],
+                reason: "tester owns it".into(),
+            })]),
+            FakeTurn::new(vec![FakeStep::DecideEach(FakeDecision::Nothing)]),
+        ],
+        ..FakeScript::default()
+    })
+    .await;
+    let bus = Arc::new(RecordingBus::default());
+    h.control.bus(bus.clone());
+    started(&mut h).await;
+    for _ in 0..3 {
+        h.driver.prompt(input(GATE_INPUT)).await.unwrap();
+        until_end(&mut h.events).await;
+    }
+    assert_eq!(
+        decisions(&bus),
+        vec![
+            ("refuse".into(), json!({ "seq": 41, "reason": "not now" })),
+            ("refuse".into(), json!({ "seq": 42, "reason": "not now" })),
+            (
+                "redirect".into(),
+                json!({ "seq": 41, "to": ["tester"], "reason": "tester owns it" })
+            ),
+            (
+                "redirect".into(),
+                json!({ "seq": 42, "to": ["tester"], "reason": "tester owns it" })
+            ),
+        ]
+    );
+    assert!(h.control.violations().is_empty());
+}
+
+#[tokio::test]
+async fn a_member_with_no_decide_step_allows_each_gate_item_by_default() {
+    let mut h = harness(FakeScript {
+        first_turn: FakeTurn::default(),
+        then: FakeTurn::new(vec![
+            FakeStep::Tool {
+                tool: "refuse".into(),
+                args: json!({ "seq": 42, "reason": "no" }),
+            },
+            FakeStep::End(StopReason::Completed),
+        ]),
+        ..FakeScript::default()
+    })
+    .await;
+    let bus = Arc::new(RecordingBus::default());
+    h.control.bus(bus.clone());
+    started(&mut h).await;
+    // An input with no gate item gets no call.
+    h.driver.prompt(input("plain")).await.unwrap();
+    until_end(&mut h.events).await;
+    assert!(decisions(&bus).is_empty());
+    // The default allows the item that the script does not decide, before
+    // the `End` step.
+    h.driver.prompt(input(GATE_INPUT)).await.unwrap();
+    let events = until_end(&mut h.events).await;
+    assert_eq!(
+        decisions(&bus),
+        vec![
+            ("refuse".into(), json!({ "seq": 42, "reason": "no" })),
+            ("allow".into(), json!({ "seq": 41 })),
+        ]
+    );
+    assert!(matches!(
+        events.last(),
+        Some(DriverEvent::TurnCompleted {
+            stop: StopReason::Completed,
+            ..
+        })
+    ));
+    // `set_decision(Nothing)` turns the default off.
+    h.control.set_decision(&member(), FakeDecision::Nothing);
+    h.driver.prompt(input(GATE_INPUT)).await.unwrap();
+    until_end(&mut h.events).await;
+    assert_eq!(decisions(&bus).len(), 3, "only the scripted refuse");
+    assert!(h.control.violations().is_empty());
+}
+
+#[test]
+fn the_default_calls_go_before_the_end_step() {
+    let steps = with_gate_decisions(
+        vec![
+            FakeStep::Text("a".into()),
+            FakeStep::End(StopReason::Interrupted),
+            FakeStep::Event(DriverEvent::TextDelta { text: "b".into() }),
+        ],
+        GATE_INPUT,
+        &FakeDecision::Allow,
+    );
+    assert_eq!(
+        steps,
+        vec![
+            FakeStep::Text("a".into()),
+            FakeStep::Tool {
+                tool: "allow".into(),
+                args: json!({ "seq": 41 }),
+            },
+            FakeStep::Tool {
+                tool: "allow".into(),
+                args: json!({ "seq": 42 }),
+            },
+            FakeStep::End(StopReason::Interrupted),
+            FakeStep::Event(DriverEvent::TextDelta { text: "b".into() }),
+        ]
+    );
+    // No gate item: no change.
+    let plain = vec![FakeStep::Text("a".into())];
+    assert_eq!(
+        with_gate_decisions(plain.clone(), "plain", &FakeDecision::Allow),
+        plain
+    );
+}

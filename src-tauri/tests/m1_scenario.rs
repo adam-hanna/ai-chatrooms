@@ -269,6 +269,7 @@ async fn create_room(core: &Core, repo: &Path) -> (RoomId, HashMap<String, Membe
         agents: vec![agent(IMPL, PROVIDER_A), agent(REVIEWER, PROVIDER_B)],
         base_branch: None,
         settings: Default::default(),
+        moderator: None,
     };
     let snapshot = create_room_with(core, spec).await.unwrap();
     let ids = snapshot
@@ -1100,6 +1101,9 @@ fn names_it_in_a_pattern(line: &str) -> bool {
 ///
 /// M4 (issue #314) adds the stubs of wave 0 in the files of
 /// [`M4_STUB_FILES`], with the same rule.
+///
+/// M5 (issue 0.1a, #380) adds the stubs of wave 0 in the files of
+/// [`M5_STUB_FILES`], with the same rule.
 #[test]
 fn no_code_outside_tests_makes_a_not_implemented_value() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1120,6 +1124,7 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
                 .iter()
                 .chain(M3_STUB_FILES)
                 .chain(M4_STUB_FILES)
+                .chain(M5_STUB_FILES)
                 .flat_map(|files| files.iter())
                 .any(|stub| file == Path::new(stub))
         }) {
@@ -1220,12 +1225,36 @@ const STUBS_M4_327: &[&str] = &[];
 /// Issue #328 (4.2): the test notification.
 const STUBS_M4_328: &[&str] = &[];
 
-/// Each file of a non-empty M4 stub list exists and still has a stub, so
-/// that the issue that builds it also empties its list.
+/// The files with the stubs of M5 wave 0 (`docs/design-m5-issues.md`), one
+/// list for each issue that builds them, in the order of the issues. An
+/// issue makes only its own list empty (`&[]`). It does not delete its
+/// `const` or edit [`M5_STUB_FILES`]. Issue 0.1b adds the lists of its own
+/// stubs. A file can be in two lists: it keeps a stub until both are empty.
+const M5_STUB_FILES: &[&[&str]] = &[STUBS_M5_0_1B, STUBS_M5_1_1, STUBS_M5_2_1, STUBS_M5_3_1];
+
+/// Issue 0.1b: `waiting_count` and `open_session_replace_count`.
+const STUBS_M5_0_1B: &[&str] = &["store/read.rs"];
+
+/// Issue 1.1: `waiting_of`, `undecided_of` and `refused_of`.
+const STUBS_M5_1_1: &[&str] = &["store/read.rs"];
+
+/// Issue 2.1: `decide_gate` and `escalate`, and the decision `allow` of the
+/// hub.
+const STUBS_M5_2_1: &[&str] = &["store/hub.rs", "hub/moderation.rs"];
+
+/// Issue 3.1: `set_moderator`.
+const STUBS_M5_3_1: &[&str] = &["store/hub.rs"];
+
+/// Each file of a non-empty M4 or M5 stub list exists and still has a stub,
+/// so that the issue that builds it also empties its list.
 #[test]
 fn each_m4_stub_file_still_has_a_stub() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for file in M4_STUB_FILES.iter().flat_map(|files| files.iter()) {
+    for file in M4_STUB_FILES
+        .iter()
+        .chain(M5_STUB_FILES)
+        .flat_map(|files| files.iter())
+    {
         let text = std::fs::read_to_string(src.join(file)).unwrap();
         let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert!(

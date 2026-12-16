@@ -599,6 +599,7 @@ async function run(seed: number, mode: Mode): Promise<string[]> {
             agents: [],
             baseBranch: null,
             settings: DEFAULT_ROOM_SETTINGS,
+            moderator: null,
           })
           .catch(() => undefined);
       }

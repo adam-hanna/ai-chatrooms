@@ -60,6 +60,10 @@ export function checkSettings(draft: SettingsDraft): {
       turnBudget: budget.length === 0 ? null : Number(budget),
       duplicateWindowSecs: Number(draft.duplicateWindowSecs.trim()),
       routingTimeoutSecs: Number(draft.routingTimeoutSecs.trim()),
+      // M5: the form has no field for them yet (issue 3.3). The draft keeps
+      // the values of the room.
+      moderatorTurnsPerHour: Number(draft.moderatorTurnsPerHour.trim()),
+      waitingPerAgent: Number(draft.waitingPerAgent.trim()),
     },
   };
 }

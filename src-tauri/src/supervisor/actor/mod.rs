@@ -2114,7 +2114,9 @@ impl Actor {
 
     /// `OpenSession`: writes the row of the session. An open row of the same
     /// vendor session is a success: the effect can come again after a
-    /// failure.
+    /// failure. M5: the row gets the `replace_count` of the member row that
+    /// this actor holds for its launch settings, never a new read
+    /// (`docs/design-m5.md`, sections 8.2 and 10.2).
     async fn open_session(
         &mut self,
         vendor: &SessionId,
@@ -2123,7 +2125,13 @@ impl Actor {
     ) -> Result<SessionRowId, StoreError> {
         let result = self
             .supervisor_store
-            .open_session(&self.member.id, vendor, origin, route)
+            .open_session(
+                &self.member.id,
+                vendor,
+                origin,
+                route,
+                self.member.replace_count,
+            )
             .await;
         match result {
             Err(StoreError::Conflict(text)) => {
@@ -2899,6 +2907,7 @@ pub(crate) mod tests {
             roster_rev: 0,
             brief_rev: 0,
             close_proposal: None,
+            moderator_turns: 0,
         };
         let member = Member {
             id: MemberId::from("member"),
@@ -2925,6 +2934,8 @@ pub(crate) mod tests {
             compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
             prompt_rev: 0,
             adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
         };
         let (sender, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let driver = provider
@@ -3044,6 +3055,36 @@ pub(crate) mod tests {
             })
             .await;
         assert!(actor.ready_owed.is_empty());
+    }
+
+    /// M5 (`docs/design-m5.md`, sections 8.2 and 10.2): `OpenSession`
+    /// writes the `replace_count` of the member row that the actor holds for
+    /// its launch settings, not the count of a new read of the store.
+    #[tokio::test]
+    async fn open_session_writes_the_replace_count_of_the_launch_row() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        let mut stored = actor.member.clone();
+        stored.replace_count = 5;
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&stored))
+            .await
+            .unwrap();
+        actor.member.replace_count = 2;
+        actor
+            .perform(Effect::OpenSession {
+                vendor: SessionId::from("v1"),
+                route: Route::Subscription,
+                origin: SessionOrigin::Started,
+            })
+            .await;
+        let open = actor
+            .supervisor_store
+            .open_session_of(&actor.member.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open.replace_count, 2);
     }
 
     /// Review of PR #289, round 2, P2-C: `EndSessionWithNote` writes only
@@ -3485,6 +3526,7 @@ pub(crate) mod tests {
             roster_rev: 0,
             brief_rev: 0,
             close_proposal: None,
+            moderator_turns: 0,
         };
         let agent = |cwd: Option<String>, worktree_path: Option<String>| Member {
             id: MemberId::from("member"),
@@ -3511,6 +3553,8 @@ pub(crate) mod tests {
             compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
             prompt_rev: 0,
             adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
         };
         let in_worktree = agent(Some(text(&worktree)), Some(text(&worktree)));
         let in_repo = agent(Some(text(&repo.join("src"))), None);

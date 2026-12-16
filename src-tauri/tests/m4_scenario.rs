@@ -707,6 +707,7 @@ async fn wizard_room(core: &Core, name: &str, repo: &Path, agents: Vec<NewAgent>
         agents,
         base_branch: None,
         settings: get_room_defaults_with(core).await.unwrap(),
+        moderator: None,
     }
 }
 
@@ -1699,6 +1700,7 @@ async fn the_api_key_route_ends_after_the_running_turn_and_comes_back() {
         }],
         base_branch: None,
         settings: RoomSettings::default(),
+        moderator: None,
     };
     let (room, ids) = create(&core, spec).await;
     let solo = ids["solo"].clone();
@@ -1824,6 +1826,7 @@ async fn the_api_key_route_through_the_commands_of_issue_3_2() {
         }],
         base_branch: None,
         settings: RoomSettings::default(),
+        moderator: None,
     };
     let (room, ids) = create(&core, spec).await;
     let solo = ids["solo"].clone();
