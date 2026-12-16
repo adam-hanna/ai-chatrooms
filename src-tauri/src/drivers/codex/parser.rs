@@ -13,6 +13,8 @@
 //! | `turn/started` | `TurnStarted` |
 //! | `item/agentMessage/delta` | `TextDelta` |
 //! | `item/started` of `commandExecution`, `fileChange`, `mcpToolCall` | `ToolCall` |
+//! | `item/started` of a kind of [`OTHER_ITEM_KINDS`] (#374) | `ToolCall` with the kind as the name and a small input |
+//! | `item/started` of an unknown kind (#374) | `ToolCall` "unknown tool item <kind>" with no input, at most [`MAX_UNKNOWN_ITEMS_PER_TURN`] in a turn |
 //! | `item/completed` of the same item, also after `turn/completed` | `ToolResult` |
 //! | `item/completed` of `contextCompaction` | `Compacted { cause: Provider }` |
 //! | `thread/tokenUsage/updated`, not inside a compaction | `Usage` |
@@ -32,8 +34,9 @@
 //! `InputsCancelled` before that `TurnCompleted`. Each steered input thus ends
 //! one time.
 //!
-//! Fail closed: an unknown notification and an unknown item type give no
-//! event. A known notification with an unknown shape gives a
+//! Fail closed: an unknown notification gives no event. An unknown item type
+//! gives a row with no content (#374), so that a later Codex version cannot
+//! hide a tool use. A known notification with an unknown shape gives a
 //! [`ProtocolError`], and the turns of the parser do not change. When the
 //! error leaves a turn that no later notification can end, the parser sets
 //! [`ThreadParser::is_blocked`], and the driver ends the turn with
@@ -60,6 +63,55 @@ pub const SUMMARY_MAX_BYTES: usize = 4096;
 /// interrupted turn can stay alive (#10). Above the limit, the oldest item is
 /// forgotten, and its late result gives no event.
 const MAX_OPEN_TOOLS: usize = 1024;
+
+/// #374: the item kinds of codex-cli 0.177.4 that are not a command, a file
+/// change or an MCP call, and that the transcript shows as a tool call with
+/// the kind as the name and a small input ([`other_item_call`]).
+pub const OTHER_ITEM_KINDS: &[&str] = &[
+    "collabAgentToolCall",
+    "dynamicToolCall",
+    "enteredReviewMode",
+    "exitedReviewMode",
+    "functionCallOutput",
+    "hookPrompt",
+    "imageGeneration",
+    "imageView",
+    "plan",
+    "sleep",
+    "subAgentActivity",
+    "webSearch",
+];
+
+/// #374: the name of the tool call of an item kind that the parser does not
+/// know. The row has no content.
+pub const UNKNOWN_ITEM_NAME: &str = "unknown tool item";
+
+/// #374: the most rows of unknown item kinds in one turn. Later items of
+/// unknown kinds in the turn give no event, so that a flood of them does not
+/// grow the transcript.
+pub const MAX_UNKNOWN_ITEMS_PER_TURN: usize = 8;
+
+/// #374 review (P3-4): the most rows of [`OTHER_ITEM_KINDS`] in one turn. A
+/// turn has far fewer in normal use; the bound stops a flood.
+pub const MAX_OTHER_ITEMS_PER_TURN: usize = 512;
+
+/// The two groups of item kinds with a bound of rows in each turn (#374).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowBound {
+    Other,
+    Unknown,
+}
+
+/// #374 review (P3-5): the start of the ID that the parser gives a
+/// `webSearch` item with the ID `""`.
+pub const ANONYMOUS_SEARCH_ID: &str = "webSearch-with-no-id";
+
+/// #374: the longest text in the input or the summary of an item of
+/// [`OTHER_ITEM_KINDS`], in bytes.
+const OTHER_TEXT_MAX_BYTES: usize = 1024;
+
+/// #374: the most receiver threads in the input of a `collabAgentToolCall`.
+const MAX_RECEIVERS: usize = 16;
 
 /// The text of the `Error` event of a turn that Codex ended `failed` with no
 /// error text (#206).
@@ -183,6 +235,8 @@ pub struct ThreadParser {
     active: Option<Turn>,
     /// The tool items with a `ToolCall` and no `ToolResult`, by item ID.
     open_tools: HashMap<String, u64>,
+    /// #374: the parser ID of the started `webSearch` item with no ID.
+    anonymous_search: Option<String>,
     tool_seq: u64,
     /// Between `item/started` and `item/completed` of a `contextCompaction`.
     in_compaction: bool,
@@ -214,6 +268,10 @@ struct Turn {
     /// M4: the steered inputs whose `userMessage` item did not come yet, in
     /// the order of the steers.
     steers: Vec<InputId>,
+    /// #374: the rows of unknown item kinds in this turn.
+    unknown_items: usize,
+    /// #374 review (P3-4): the rows of [`OTHER_ITEM_KINDS`] in this turn.
+    other_items: usize,
 }
 
 impl Turn {
@@ -224,6 +282,8 @@ impl Turn {
             inputs,
             final_error: None,
             steers: Vec::new(),
+            unknown_items: 0,
+            other_items: 0,
         }
     }
 
@@ -312,6 +372,7 @@ impl ThreadParser {
             expected: None,
             active: None,
             open_tools: HashMap::new(),
+            anonymous_search: None,
             tool_seq: 0,
             in_compaction: false,
             last_context_tokens: None,
@@ -921,7 +982,7 @@ impl ThreadParser {
             _ => Err(error.unwrap_or_else(|| {
                 format!(
                     "the compaction turn ended {} with no compaction",
-                    short(status.unwrap_or("with no status"))
+                    short_text(status.unwrap_or("with no status"))
                 )
             })),
         });
@@ -948,6 +1009,8 @@ impl ThreadParser {
         const WHAT: &str = "item/started";
         let item = item_member(params, WHAT)?;
         let kind = item_type(item, WHAT)?;
+        // #374: the bound of the rows of this item in its turn.
+        let mut bound = None;
         let (name, input) = match kind {
             "commandExecution" => {
                 let command =
@@ -997,32 +1060,80 @@ impl ThreadParser {
                 }
                 return Ok(Vec::new());
             }
-            other => {
-                if !is_item_without_event(other) {
-                    tracing::debug!(item_type = short(other), "unknown Codex item type");
+            other if is_item_without_event(other) => return Ok(Vec::new()),
+            other => match other_item_call(other, item) {
+                Some(input) => {
+                    bound = Some(RowBound::Other);
+                    (other.to_owned(), input)
                 }
-                return Ok(Vec::new());
-            }
+                None => {
+                    // #374: a later Codex version must not hide a tool use.
+                    // The row has the kind and no content.
+                    bound = Some(RowBound::Unknown);
+                    (unknown_item_name(other), json!({}))
+                }
+            },
         };
-        let id = item_id(item, WHAT)?;
+        let Some(id) = self.item_id_or_anonymous(kind, item, WHAT, true)? else {
+            return Ok(Vec::new());
+        };
         let turn = turn_of_item(params, WHAT)?;
         if !self.is_active(turn) {
-            tracing::debug!(item_type = kind, "a tool item of a turn that is not active");
+            tracing::debug!(
+                item_type = short(kind),
+                "a tool item of a turn that is not active"
+            );
             return Ok(Vec::new());
         }
-        if self.open_tools.contains_key(id) {
+        if self.open_tools.contains_key(&id) {
             return Ok(Vec::new());
         }
-        self.remember_tool(id);
+        if let (Some(bound), Some(active)) = (bound, self.active.as_mut()) {
+            let (count, max) = match bound {
+                RowBound::Other => (&mut active.other_items, MAX_OTHER_ITEMS_PER_TURN),
+                RowBound::Unknown => (&mut active.unknown_items, MAX_UNKNOWN_ITEMS_PER_TURN),
+            };
+            if *count >= max {
+                tracing::debug!(
+                    item_type = short(kind),
+                    "too many items of this kind group in the turn; no row"
+                );
+                return Ok(Vec::new());
+            }
+            *count += 1;
+            if bound == RowBound::Unknown {
+                tracing::debug!(item_type = short(kind), "unknown Codex item type");
+            }
+        }
+        self.remember_tool(&id);
         // Issue #361: no member token in the transcript. The kept changes of
         // a file change (for its approval request) stay as they are.
         let mut input = input;
         redact_json_texts(&mut input, &redact_bus_url);
-        Ok(vec![DriverEvent::ToolCall {
-            id: id.to_owned(),
-            name,
-            input,
-        }])
+        Ok(vec![DriverEvent::ToolCall { id, name, input }])
+    }
+
+    /// The ID of an item. #374 review (P3-5): Codex gives a hosted web search
+    /// with no ID of its own the ID `""` (`core/src/event_mapping.rs`). Such a
+    /// `webSearch` gets an ID of the parser at `item/started` (`start`), and
+    /// its `item/completed` takes that ID back. `None`: an ID-less completed
+    /// search with no started one. Each other empty ID is an error.
+    fn item_id_or_anonymous(
+        &mut self,
+        kind: &str,
+        item: &Value,
+        what: &'static str,
+        start: bool,
+    ) -> Result<Option<String>, ProtocolError> {
+        if kind == "webSearch" && item.get("id").and_then(Value::as_str) == Some("") {
+            if start {
+                let id = format!("{ANONYMOUS_SEARCH_ID}-{}", self.tool_seq + 1);
+                self.anonymous_search = Some(id.clone());
+                return Ok(Some(id));
+            }
+            return Ok(self.anonymous_search.take());
+        }
+        item_id(item, what).map(|id| Some(id.to_owned()))
     }
 
     fn item_completed(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
@@ -1054,20 +1165,26 @@ impl ThreadParser {
                     before_tokens: self.last_context_tokens,
                 }]);
             }
-            _ => return Ok(Vec::new()),
+            other if is_item_without_event(other) => return Ok(Vec::new()),
+            // #374: the other kinds and the unknown kinds. Only an item with
+            // an open `ToolCall` gives a result (below).
+            other => other_item_result(other, item),
         };
-        let id = item_id(item, WHAT)?;
+        let Some(id) = self.item_id_or_anonymous(kind, item, WHAT, false)? else {
+            tracing::debug!("a web search result with no ID and no tool call");
+            return Ok(Vec::new());
+        };
         if kind == "fileChange" {
-            self.changes.retain(|(kept, _)| kept != id);
+            self.changes.retain(|(kept, _)| *kept != id);
         }
         // A result can arrive after `turn/completed` (#10). It needs only the
         // `ToolCall` of the same item.
-        if self.open_tools.remove(id).is_none() {
-            tracing::debug!(item_type = kind, "a tool result with no tool call");
+        if self.open_tools.remove(&id).is_none() {
+            tracing::debug!(item_type = short(kind), "a tool result with no tool call");
             return Ok(Vec::new());
         }
         Ok(vec![DriverEvent::ToolResult {
-            id: id.to_owned(),
+            id,
             ok,
             summary: truncate(&redact_bus_url(&summary)),
         }])
@@ -1438,11 +1555,179 @@ fn mcp_result(item: &Value) -> (bool, String) {
     (ok, summary)
 }
 
+/// #374: the input of the `ToolCall` of an item of [`OTHER_ITEM_KINDS`], or
+/// `None` for a kind that the parser does not know. The input is small and
+/// holds no content: no prompt, no output, no result and no message of an
+/// agent (`docs/drivers.md`, "Codex item kinds").
+fn other_item_call(kind: &str, item: &Value) -> Option<Value> {
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| json!(small_text(text)))
+    };
+    let number = |key: &str| item.get(key).filter(|value| value.is_u64()).cloned();
+    let fields: Vec<(&str, Option<Value>)> = match kind {
+        "webSearch" => vec![("query", text("query"))],
+        "imageView" => vec![("path", text("path"))],
+        "collabAgentToolCall" => vec![("tool", text("tool")), ("receivers", receivers(item))],
+        "subAgentActivity" => vec![
+            ("kind", text("kind")),
+            ("agentPath", text("agentPath")),
+            ("agentThreadId", text("agentThreadId")),
+        ],
+        "dynamicToolCall" => vec![("namespace", text("namespace")), ("tool", text("tool"))],
+        "functionCallOutput" => vec![("namespace", text("namespace")), ("name", text("name"))],
+        "sleep" => vec![("durationMs", number("durationMs"))],
+        "hookPrompt" => vec![(
+            "fragments",
+            item.get("fragments")
+                .and_then(Value::as_array)
+                .map(|fragments| json!(fragments.len())),
+        )],
+        "imageGeneration" | "plan" | "enteredReviewMode" | "exitedReviewMode" => Vec::new(),
+        _ => return None,
+    };
+    let input: Map<String, Value> = fields
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
+        .collect();
+    Some(Value::Object(input))
+}
+
+/// The receiver threads of a `collabAgentToolCall`: at most
+/// [`MAX_RECEIVERS`], each cut.
+fn receivers(item: &Value) -> Option<Value> {
+    let ids: Vec<Value> = item
+        .get("receiverThreadIds")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .take(MAX_RECEIVERS)
+        .map(|id| json!(small_text(id)))
+        .collect();
+    (!ids.is_empty()).then_some(Value::Array(ids))
+}
+
+/// #374: `ok` and `summary` of an item of [`OTHER_ITEM_KINDS`] or of an
+/// unknown kind. The summary holds no content, as [`other_item_call`].
+fn other_item_result(kind: &str, item: &Value) -> (bool, String) {
+    let status = item.get("status").and_then(Value::as_str);
+    match kind {
+        // The started item of a hosted search has no query yet (Codex makes
+        // it at `output_item.added`): the completed item tells what it did.
+        "webSearch" => (true, web_search_text(item)),
+        "collabAgentToolCall" => {
+            let mut summary = status_text(status.unwrap_or(""));
+            if let Some(Value::Array(ids)) = receivers(item) {
+                let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
+                summary = format!("{summary}\nreceivers: {}", ids.join(", "));
+            }
+            (status == Some("completed"), summary)
+        }
+        "dynamicToolCall" => {
+            let success = item.get("success").and_then(Value::as_bool);
+            (
+                status == Some("completed") && success != Some(false),
+                status_text(status.unwrap_or("")),
+            )
+        }
+        "subAgentActivity" => (
+            true,
+            item.get("kind")
+                .and_then(Value::as_str)
+                .map_or_else(|| "completed".to_owned(), short_text),
+        ),
+        // A kind with no status (an image view, a sleep, a plan) completed.
+        _ => match status {
+            None => (true, "completed".to_owned()),
+            Some(status) => (status == "completed", status_text(status)),
+        },
+    }
+}
+
+/// What a `webSearch` item did, from its `action` (`search`, `openPage`,
+/// `findInPage`), else its `query`.
+fn web_search_text(item: &Value) -> String {
+    let action = item.get("action");
+    let field = |key: &str| {
+        action
+            .and_then(|action| action.get(key))
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+    };
+    let text = match action
+        .and_then(|action| action.get("type"))
+        .and_then(Value::as_str)
+    {
+        Some("openPage") => field("url").map(|url| format!("open page: {url}")),
+        Some("findInPage") => match (field("pattern"), field("url")) {
+            (Some(pattern), Some(url)) => Some(format!("find in page: {pattern} in {url}")),
+            (Some(pattern), None) => Some(format!("find in page: {pattern}")),
+            (None, url) => url.map(|url| format!("find in page: {url}")),
+        },
+        Some("search") => field("query")
+            .map(|query| format!("search: {query}"))
+            .or_else(|| {
+                let queries: Vec<&str> = action
+                    .and_then(|action| action.get("queries"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                (!queries.is_empty()).then(|| format!("search: {}", queries.join(" | ")))
+            }),
+        _ => None,
+    };
+    let text = text.or_else(|| {
+        item.get("query")
+            .and_then(Value::as_str)
+            .filter(|query| !query.is_empty())
+            .map(|query| format!("search: {query}"))
+    });
+    text.map_or_else(|| "completed".to_owned(), |text| small_text(&text))
+}
+
+/// #374 review (P1-1): a text of the input or of the result of an item of
+/// [`OTHER_ITEM_KINDS`]: the bus URL redacted first, then cut to
+/// [`OTHER_TEXT_MAX_BYTES`], so that a cut never leaves a part of a token.
+fn small_text(text: &str) -> String {
+    cut(&redact_bus_url(text), OTHER_TEXT_MAX_BYTES)
+}
+
+/// A short text from the CLI for an event (a status, a kind): the bus URL
+/// redacted first, then at most 64 bytes ([`short`]).
+fn short_text(text: &str) -> String {
+    short(&redact_bus_url(text)).to_owned()
+}
+
+/// #374: the name of the row of an unknown item kind. Each control
+/// character of the kind becomes `?`, after the redaction and before the
+/// cut.
+fn unknown_item_name(kind: &str) -> String {
+    let kind = redact_bus_url(kind).replace(char::is_control, "?");
+    format!("{UNKNOWN_ITEM_NAME} {}", short(&kind))
+}
+
+/// Cuts `text` to at most `max` bytes at a character boundary, with `…` after
+/// a cut text.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 fn status_text(status: &str) -> String {
     if status.is_empty() {
         "no status".to_owned()
     } else {
-        short(status).to_owned()
+        short_text(status)
     }
 }
 
@@ -1530,7 +1815,8 @@ fn is_known_without_event(method: &str) -> bool {
 }
 
 /// The item types that give no event: the user message, the text of the agent
-/// (its deltas give `TextDelta`) and the reasoning.
+/// (its deltas give `TextDelta`) and the reasoning. Each other type gives a
+/// `ToolCall` (#374).
 fn is_item_without_event(kind: &str) -> bool {
     matches!(kind, "userMessage" | "agentMessage" | "reasoning")
 }
@@ -2651,7 +2937,7 @@ mod tests {
     // Hand-made messages.
 
     #[test]
-    fn unknown_notifications_and_unknown_item_types_give_no_event() {
+    fn unknown_notifications_and_items_with_no_event_give_no_event() {
         let mut parser = running();
         for (method, params) in [
             ("thread/new/thing", json!({ "threadId": "t" })),
@@ -2666,14 +2952,19 @@ mod tests {
             ("item/reasoning/summaryTextDelta", json!({ "delta": "x" })),
             ("warning", json!({ "message": "x" })),
             (
+                "turn/plan/updated",
+                json!({ "threadId": "t", "turnId": "v1", "explanation": null,
+                    "plan": [{ "step": "x", "status": "pending" }] }),
+            ),
+            (
                 "item/started",
                 json!({ "threadId": "t", "turnId": "v1",
-                "item": { "type": "webSearch", "id": "w1", "query": "x" } }),
+                "item": { "type": "reasoning", "id": "r1", "summary": [], "content": [] } }),
             ),
             (
                 "item/completed",
                 json!({ "threadId": "t", "turnId": "v1",
-                "item": { "type": "webSearch", "id": "w1" } }),
+                "item": { "type": "reasoning", "id": "r1", "summary": [], "content": [] } }),
             ),
             (
                 "item/started",
@@ -2693,6 +2984,534 @@ mod tests {
             );
         }
         assert_eq!(parser.active_turn(), Some(&turn("turn-1")));
+    }
+
+    /// #374: one line of `item/started` or `item/completed` through the
+    /// pruned parse of `protocol.rs`, as the server reads it.
+    fn item_line(
+        parser: &mut ThreadParser,
+        method: &str,
+        turn: &str,
+        item: Value,
+    ) -> Vec<DriverEvent> {
+        let line = json!({ "method": method,
+            "params": { "threadId": "t", "turnId": turn, "item": item } })
+        .to_string();
+        let Ok(Incoming::Notification { method, params }) = parse_line(&line) else {
+            panic!("not a notification: {line}");
+        };
+        parser.on_notification(&method, &params).unwrap()
+    }
+
+    /// The items of codex-cli 0.177.4 by the schema of `rust-v0.177.4`
+    /// (`app-server-protocol/src/protocol/v2/item.rs`, `ThreadItemPayload`,
+    /// and `ext/items/src/`): the started item and the completed item of
+    /// each kind of `OTHER_ITEM_KINDS`. Each text that the transcript must
+    /// not show holds `SECRET`.
+    fn other_items() -> Vec<(Value, Value)> {
+        let collab = |id: &str, tool: &str, status: &str, receivers: Value, states: Value| {
+            json!({ "type": "collabAgentToolCall", "id": id, "tool": tool, "status": status,
+                "senderThreadId": "t", "receiverThreadIds": receivers,
+                "prompt": "SECRET prompt of the child", "model": "SECRET-model",
+                "reasoningEffort": "low", "agentsStates": states })
+        };
+        let dynamic = |status: &str, success: Value, content: Value| {
+            json!({ "type": "dynamicToolCall", "id": "call_d", "namespace": "ns",
+                "tool": "lookup", "arguments": { "q": "SECRET argument" }, "status": status,
+                "contentItems": content, "success": success, "durationMs": null })
+        };
+        let image = |status: &str| {
+            json!({ "type": "imageGeneration", "id": "ig_1", "status": status,
+                "revisedPrompt": "SECRET revised prompt", "result": "SECRET-base64",
+                "savedPath": "/w/SECRET.png" })
+        };
+        let sub = json!({ "type": "subAgentActivity", "model": "SECRET-model",
+            "reasoningEffort": null, "id": "subagent-1", "kind": "started",
+            "agentThreadId": "t-child", "agentPath": "/root/explorer" });
+        let hook = json!({ "type": "hookPrompt", "id": "h1",
+            "fragments": [{ "text": "SECRET hook text", "hookRunId": "r1" },
+                { "text": "SECRET 2", "hookRunId": "r2" }] });
+        let output = json!({ "type": "functionCallOutput", "id": "fo1", "name": "context",
+            "namespace": "agent", "output": "SECRET function output" });
+        let review = |kind: &str| json!({ "type": kind, "id": format!("{kind}-1"), "review": "SECRET review" });
+        vec![
+            (
+                json!({ "type": "webSearch", "id": "ws_1", "query": "", "action": null }),
+                json!({ "type": "webSearch", "id": "ws_1", "query": "rust serde flatten",
+                    "action": { "type": "search", "query": "rust serde flatten", "queries": null },
+                    "results": [{ "title": "SECRET result" }] }),
+            ),
+            (
+                json!({ "type": "imageView", "id": "call_iv", "path": "/w/shot.png" }),
+                json!({ "type": "imageView", "id": "call_iv", "path": "/w/shot.png" }),
+            ),
+            (
+                collab("call_s", "spawnAgent", "inProgress", json!([]), json!({})),
+                collab(
+                    "call_s",
+                    "spawnAgent",
+                    "completed",
+                    json!(["t-child"]),
+                    json!({ "t-child": { "status": "running", "message": null } }),
+                ),
+            ),
+            (
+                collab(
+                    "call_w",
+                    "wait",
+                    "inProgress",
+                    json!(["t-child"]),
+                    json!({}),
+                ),
+                collab(
+                    "call_w",
+                    "wait",
+                    "failed",
+                    json!(["t-child"]),
+                    json!({ "t-child": { "status": "completed", "message": "SECRET child reply" } }),
+                ),
+            ),
+            (sub.clone(), sub),
+            (
+                dynamic("inProgress", Value::Null, Value::Null),
+                dynamic(
+                    "completed",
+                    json!(false),
+                    json!([{ "type": "inputText", "text": "SECRET tool output" }]),
+                ),
+            ),
+            (image("generating"), image("completed")),
+            (
+                json!({ "type": "sleep", "id": "call_sl", "durationMs": 5000 }),
+                json!({ "type": "sleep", "id": "call_sl", "durationMs": 5000 }),
+            ),
+            (
+                json!({ "type": "plan", "id": "p1", "text": "" }),
+                json!({ "type": "plan", "id": "p1", "text": "SECRET plan" }),
+            ),
+            (hook.clone(), hook),
+            (output.clone(), output),
+            (review("enteredReviewMode"), review("enteredReviewMode")),
+            (review("exitedReviewMode"), review("exitedReviewMode")),
+        ]
+    }
+
+    #[test]
+    fn each_other_item_kind_gives_a_tool_call_with_a_small_input_and_its_result() {
+        let mut parser = running();
+        let mut events = Vec::new();
+        for (start, end) in other_items() {
+            events.extend(item_line(&mut parser, "item/started", "v1", start));
+            events.extend(item_line(&mut parser, "item/completed", "v1", end));
+        }
+        let call = |id: &str, name: &str, input: Value| DriverEvent::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            input,
+        };
+        let result = |id: &str, ok: bool, summary: &str| DriverEvent::ToolResult {
+            id: id.into(),
+            ok,
+            summary: summary.into(),
+        };
+        assert_eq!(
+            events,
+            vec![
+                call("ws_1", "webSearch", json!({})),
+                result("ws_1", true, "search: rust serde flatten"),
+                call("call_iv", "imageView", json!({ "path": "/w/shot.png" })),
+                result("call_iv", true, "completed"),
+                call(
+                    "call_s",
+                    "collabAgentToolCall",
+                    json!({ "tool": "spawnAgent" })
+                ),
+                result("call_s", true, "completed\nreceivers: t-child"),
+                call(
+                    "call_w",
+                    "collabAgentToolCall",
+                    json!({ "tool": "wait", "receivers": ["t-child"] })
+                ),
+                result("call_w", false, "failed\nreceivers: t-child"),
+                call(
+                    "subagent-1",
+                    "subAgentActivity",
+                    json!({ "kind": "started",
+                    "agentPath": "/root/explorer", "agentThreadId": "t-child" })
+                ),
+                result("subagent-1", true, "started"),
+                call(
+                    "call_d",
+                    "dynamicToolCall",
+                    json!({ "namespace": "ns", "tool": "lookup" })
+                ),
+                result("call_d", false, "completed"),
+                call("ig_1", "imageGeneration", json!({})),
+                result("ig_1", true, "completed"),
+                call("call_sl", "sleep", json!({ "durationMs": 5000 })),
+                result("call_sl", true, "completed"),
+                call("p1", "plan", json!({})),
+                result("p1", true, "completed"),
+                call("h1", "hookPrompt", json!({ "fragments": 2 })),
+                result("h1", true, "completed"),
+                call(
+                    "fo1",
+                    "functionCallOutput",
+                    json!({ "namespace": "agent", "name": "context" })
+                ),
+                result("fo1", true, "completed"),
+                call("enteredReviewMode-1", "enteredReviewMode", json!({})),
+                result("enteredReviewMode-1", true, "completed"),
+                call("exitedReviewMode-1", "exitedReviewMode", json!({})),
+                result("exitedReviewMode-1", true, "completed"),
+            ]
+        );
+        // Each kind of the list has a case, and no content reaches an event.
+        let kinds: HashSet<String> = other_items()
+            .iter()
+            .map(|(item, _)| item["type"].as_str().unwrap().to_owned())
+            .collect();
+        let listed: HashSet<String> = OTHER_ITEM_KINDS
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect();
+        assert_eq!(kinds, listed);
+        assert!(!format!("{events:?}").contains("SECRET"), "{events:?}");
+        assert!(parser.open_tools.is_empty());
+    }
+
+    #[test]
+    fn the_text_of_a_web_search_comes_from_its_action_and_is_cut() {
+        let search = |action: Value, query: &str| {
+            web_search_text(
+                &json!({ "type": "webSearch", "id": "w", "query": query, "action": action }),
+            )
+        };
+        assert_eq!(
+            search(
+                json!({ "type": "openPage", "url": "https://example.com/a" }),
+                "x"
+            ),
+            "open page: https://example.com/a"
+        );
+        assert_eq!(
+            search(
+                json!({ "type": "findInPage", "url": "https://example.com/a", "pattern": "p" }),
+                ""
+            ),
+            "find in page: p in https://example.com/a"
+        );
+        assert_eq!(
+            search(
+                json!({ "type": "search", "query": null, "queries": ["a", "b"] }),
+                ""
+            ),
+            "search: a | b"
+        );
+        assert_eq!(search(json!({ "type": "other" }), "q"), "search: q");
+        assert_eq!(search(Value::Null, ""), "completed");
+        let long = search(
+            json!({ "type": "search", "query": "é".repeat(OTHER_TEXT_MAX_BYTES) }),
+            "",
+        );
+        assert!(
+            long.len() <= OTHER_TEXT_MAX_BYTES + "…".len(),
+            "{}",
+            long.len()
+        );
+        assert!(long.ends_with('…'));
+        // A started search with a query, and the member token of the bus.
+        let mut parser = running();
+        let query = format!("http://127.0.0.1:1/mcp/{TOKEN}");
+        let events = item_line(
+            &mut parser,
+            "item/started",
+            "v1",
+            json!({ "type": "webSearch", "id": "w2", "query": query, "action": null }),
+        );
+        assert_eq!(events.len(), 1);
+        assert!(!format!("{events:?}").contains(TOKEN), "{events:?}");
+    }
+
+    #[test]
+    fn an_unknown_item_kind_gives_a_row_with_no_content_and_the_rows_of_a_turn_are_bounded() {
+        let mut parser = running();
+        let unknown = |id: usize, kind: &str| {
+            json!({ "type": kind, "id": format!("u{id}"), "text": "SECRET text",
+                "arguments": { "a": "SECRET" }, "status": "completed" })
+        };
+        let mut calls = 0;
+        let mut results = 0;
+        for id in 0..MAX_UNKNOWN_ITEMS_PER_TURN + 4 {
+            for event in item_line(&mut parser, "item/started", "v1", unknown(id, "futureTool")) {
+                let DriverEvent::ToolCall { name, input, .. } = event else {
+                    panic!("{event:?}");
+                };
+                assert_eq!(name, format!("{UNKNOWN_ITEM_NAME} futureTool"));
+                assert_eq!(input, json!({}));
+                calls += 1;
+            }
+            for event in item_line(
+                &mut parser,
+                "item/completed",
+                "v1",
+                unknown(id, "futureTool"),
+            ) {
+                assert_eq!(
+                    event,
+                    DriverEvent::ToolResult {
+                        id: format!("u{id}"),
+                        ok: true,
+                        summary: "completed".into(),
+                    }
+                );
+                results += 1;
+            }
+        }
+        assert_eq!(
+            (calls, results),
+            (MAX_UNKNOWN_ITEMS_PER_TURN, MAX_UNKNOWN_ITEMS_PER_TURN)
+        );
+        // The other kinds have their own bound.
+        let more = item_line(
+            &mut parser,
+            "item/started",
+            "v1",
+            json!({ "type": "sleep", "id": "s", "durationMs": 1 }),
+        );
+        assert_eq!(more.len(), 1);
+        // The next turn has its own bound. A long kind is cut in the name.
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        parser
+            .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v2" } }))
+            .unwrap();
+        parser
+            .on_notification("turn/started", &started("v2"))
+            .unwrap();
+        let long = "k".repeat(500);
+        let events = item_line(&mut parser, "item/started", "v2", unknown(99, &long));
+        let [DriverEvent::ToolCall { name, .. }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(name, &format!("{UNKNOWN_ITEM_NAME} {}", "k".repeat(64)));
+        // An item of a turn that is not active gives no row.
+        assert_eq!(
+            item_line(&mut parser, "item/started", "v1", unknown(100, "x")),
+            vec![]
+        );
+        assert!(!format!("{:?}", parser.open_tools).contains("SECRET"));
+        // #374 review (P3-1): a control character of a kind becomes `?`.
+        let events = item_line(
+            &mut parser,
+            "item/started",
+            "v2",
+            unknown(101, "evil\u{1b}[31m\nkind\u{7}"),
+        );
+        let [DriverEvent::ToolCall { name, .. }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(name, &format!("{UNKNOWN_ITEM_NAME} evil?[31m?kind?"));
+    }
+
+    /// #374 review (P3-4): a flood of items of the other kinds in one turn
+    /// gives at most `MAX_OTHER_ITEMS_PER_TURN` rows; the next turn has its
+    /// own bound.
+    #[test]
+    fn the_rows_of_the_other_kinds_in_a_turn_are_bounded() {
+        let mut parser = running();
+        let sleep = |id: usize| json!({ "type": "sleep", "id": format!("s{id}"), "durationMs": 1 });
+        let mut rows = 0;
+        for id in 0..MAX_OTHER_ITEMS_PER_TURN + 5 {
+            rows += item_line(&mut parser, "item/started", "v1", sleep(id)).len();
+            item_line(&mut parser, "item/completed", "v1", sleep(id));
+        }
+        assert_eq!(rows, MAX_OTHER_ITEMS_PER_TURN);
+        parser
+            .on_notification("turn/completed", &completed("v1", "completed", Value::Null))
+            .unwrap();
+        parser
+            .on_turn_start_result(&input("in-2"), &json!({ "turn": { "id": "v2" } }))
+            .unwrap();
+        parser
+            .on_notification("turn/started", &started("v2"))
+            .unwrap();
+        assert_eq!(
+            item_line(&mut parser, "item/started", "v2", sleep(0)).len(),
+            1
+        );
+    }
+
+    /// #374 review (P1-1, P2-1): each text of the input and of the result is
+    /// redacted before its cut, so that a cut never leaves a part of a member
+    /// token; each text is cut at a character boundary; the receivers are
+    /// bounded.
+    #[test]
+    fn the_texts_of_the_other_kinds_are_redacted_then_cut() {
+        // The cut of `OTHER_TEXT_MAX_BYTES` falls 40 characters into the
+        // token, in the two forms of the token path.
+        for path in ["/mcp/", "\\/mcp\\/"] {
+            let url = format!("http://127.0.0.1:1{path}");
+            let pad = "x".repeat(OTHER_TEXT_MAX_BYTES - url.len() - 40);
+            let long = format!("{pad}{url}{TOKEN}");
+            let mut parser = running();
+            let mut events = item_line(
+                &mut parser,
+                "item/started",
+                "v1",
+                json!({ "type": "webSearch", "id": "w", "query": long, "action": null }),
+            );
+            events.extend(item_line(
+                &mut parser,
+                "item/completed",
+                "v1",
+                json!({ "type": "webSearch", "id": "w", "query": "",
+                    "action": { "type": "openPage", "url": long } }),
+            ));
+            // A status in a summary (64 bytes) and an unknown kind in a name.
+            let status = format!("{}{url}{TOKEN}", "s".repeat(64 - url.len() - 20));
+            for (id, kind) in [("c", "collabAgentToolCall"), ("u", long.as_str())] {
+                let item = json!({ "type": kind, "id": id, "tool": "wait", "status": status });
+                events.extend(item_line(&mut parser, "item/started", "v1", item.clone()));
+                events.extend(item_line(&mut parser, "item/completed", "v1", item));
+            }
+            assert_eq!(events.len(), 6, "{events:?}");
+            let shown = format!("{events:?}");
+            assert!(!shown.contains(&TOKEN[..12]), "{shown}");
+            assert!(
+                shown.contains(crate::bus_mcp::tokens::TOKEN_MARK),
+                "{shown}"
+            );
+        }
+
+        // A long text is cut: the input of each kind and the result.
+        let mut parser = running();
+        let long = "p".repeat(3 * OTHER_TEXT_MAX_BYTES);
+        let cut_text = format!("{}…", "p".repeat(OTHER_TEXT_MAX_BYTES));
+        let events = item_line(
+            &mut parser,
+            "item/started",
+            "v1",
+            json!({ "type": "subAgentActivity", "id": "a", "kind": long,
+                "agentPath": long, "agentThreadId": long }),
+        );
+        let [DriverEvent::ToolCall { input, .. }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        for key in ["kind", "agentPath", "agentThreadId"] {
+            assert_eq!(input[key], json!(cut_text), "{key}");
+        }
+        for (kind, key) in [
+            ("imageView", "path"),
+            ("dynamicToolCall", "namespace"),
+            ("functionCallOutput", "name"),
+            ("webSearch", "query"),
+        ] {
+            let events = item_line(
+                &mut parser,
+                "item/started",
+                "v1",
+                json!({ "type": kind, "id": format!("{kind}-1"), key: long }),
+            );
+            let [DriverEvent::ToolCall { input, .. }] = events.as_slice() else {
+                panic!("{events:?}");
+            };
+            assert_eq!(input[key], json!(cut_text), "{kind}");
+        }
+
+        // The cut falls inside a character of two bytes: it moves back to
+        // the start of that character.
+        let odd = format!("a{}", "é".repeat(OTHER_TEXT_MAX_BYTES));
+        let events = item_line(
+            &mut parser,
+            "item/started",
+            "v1",
+            json!({ "type": "imageView", "id": "odd", "path": odd }),
+        );
+        let [DriverEvent::ToolCall { input, .. }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let path = input["path"].as_str().unwrap();
+        assert_eq!(
+            path,
+            format!("a{}…", "é".repeat(OTHER_TEXT_MAX_BYTES / 2 - 1))
+        );
+
+        // At most `MAX_RECEIVERS` receivers, in the input and in the result.
+        let ids: Vec<String> = (0..MAX_RECEIVERS + 10).map(|n| format!("t-{n}")).collect();
+        let collab = |status: &str| {
+            json!({ "type": "collabAgentToolCall", "id": "many", "tool": "wait",
+                "status": status, "receiverThreadIds": ids })
+        };
+        let mut events = item_line(&mut parser, "item/started", "v1", collab("inProgress"));
+        events.extend(item_line(
+            &mut parser,
+            "item/completed",
+            "v1",
+            collab("completed"),
+        ));
+        let [
+            DriverEvent::ToolCall { input, .. },
+            DriverEvent::ToolResult { summary, .. },
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(input["receivers"].as_array().unwrap().len(), MAX_RECEIVERS);
+        assert_eq!(
+            summary,
+            &format!("completed\nreceivers: {}", ids[..MAX_RECEIVERS].join(", "))
+        );
+    }
+
+    /// #374 review (P3-5): a hosted web search with the ID `""` still gives
+    /// a row, with an ID of the parser that its result takes back.
+    #[test]
+    fn a_web_search_with_no_id_still_gives_a_row() {
+        let mut parser = running();
+        let search = |query: &str, action: Value| json!({ "type": "webSearch", "id": "", "query": query, "action": action });
+        let mut events = item_line(&mut parser, "item/started", "v1", search("", Value::Null));
+        events.extend(item_line(
+            &mut parser,
+            "item/completed",
+            "v1",
+            search("q", json!({ "type": "search", "query": "q" })),
+        ));
+        let [
+            DriverEvent::ToolCall { id: call, name, .. },
+            DriverEvent::ToolResult {
+                id: result,
+                summary,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(name, "webSearch");
+        assert!(call.starts_with(ANONYMOUS_SEARCH_ID), "{call}");
+        assert_eq!(call, result);
+        assert_eq!(summary, "search: q");
+        assert!(parser.open_tools.is_empty());
+        // A completed search with no ID and no started one gives nothing.
+        assert_eq!(
+            item_line(
+                &mut parser,
+                "item/completed",
+                "v1",
+                search("q", Value::Null)
+            ),
+            vec![]
+        );
+        // An empty ID of another kind is still an error.
+        let line = json!({ "method": "item/started", "params": { "threadId": "t",
+            "turnId": "v1", "item": { "type": "imageView", "id": "", "path": "/p" } } })
+        .to_string();
+        let Ok(Incoming::Notification { method, params }) = parse_line(&line) else {
+            panic!("not a notification");
+        };
+        assert!(parser.on_notification(&method, &params).is_err());
     }
 
     #[test]
