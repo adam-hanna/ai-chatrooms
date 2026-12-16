@@ -11,7 +11,7 @@ The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.m
 
 ## Current state
 
-Milestones M0 to M3 (PRD 13) are complete. The M3 "done when" passed with the live test `live_m3` on 12 December 2026 (`docs/drivers.md`, "The M3 live test (#285)", "The runs of 12 December 2026"). Milestone M4 ("Breadth", epic #30) is in progress.
+Milestones M0 to M3 (PRD 13) are complete. The M3 "done when" passed with the live test `live_m3` on 12 December 2026 (`docs/drivers.md`, "The M3 live test (#285)", "The runs of 12 December 2026"). Milestone M4 ("Breadth", epic #30) is in progress. Milestone M5 ("Moderated rooms", epic #378) is designed and not built. It comes before the first release.
 
 The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (not `permission_prompt`: `docs/design-m3.md`, decision 2), routing and guardrails, worktrees, process cleanup, adopted sessions, the permission presets and the approvals tray, compaction, restart with handoff, Edit and Stop turn. The React UI has the New room wizard, templates, the members panel, the transcript drawer, the approvals tray and the settings group "Defaults for new agents".
 
@@ -29,10 +29,13 @@ Each milestone has an engineering design. Read the design of your milestone, and
 | M2 | `docs/design-m2.md`: changes of the M1 contracts in its section 13 | | section 15 |
 | M3 | `docs/design-m3.md`: changes of the M1 and M2 contracts in its section 15, the PRD changes in its section 16 | `docs/design-m3-issues.md` | section 17 (PR #269) |
 | M4 | `docs/design-m4.md`: changes of the M1 to M3 contracts in its section 16, the PRD changes in its section 17 | `docs/design-m4-issues.md` (issues #313 to #333) | section 18 (13 and 14 December 2026, PR #312) |
+| M5 | `docs/design-m5.md`: the gate, one moderator in each room, the roster with full prompts, the agents UI; changes of the M1 to M4 contracts in its section 20, the PRD changes in its section 21 | `docs/design-m5-issues.md` | section 2.1 (15 December 2026, epic #378). The proposals of its section 2.2 and the open points of its section 22 wait for the owner |
 
 Each later design adds to the earlier ones, and the earlier ones stay valid where the later one does not change them. In M4, decision 11 (update notices) is open, and no M4 issue depends on it. The M4 issues 0.1a (#313) and 0.1b (#314) put the M4 contracts in the code. A stub returns a `NotImplemented` error until the issue that owns its file builds it.
 
-The code blocks of each design are the contract between the issues of its milestone: change a contract only together with that document, in the same PR. Each issue lists the files that it owns. Do not edit a file that your issue does not own. The common rules of each M4 issue are at the top of `docs/design-m4-issues.md`.
+The code blocks of each design are the contract between the issues of its milestone: change a contract only together with that document, in the same PR. Each issue lists the files that it owns. Do not edit a file that your issue does not own. The common rules of each M4 issue are at the top of `docs/design-m4-issues.md`, and of each M5 issue at the top of `docs/design-m5-issues.md`.
+
+M5 is not built yet. The PRD already describes the app after M5: a PRD passage with the mark "M5" is not in the code until its issue merges. While M5 is built, the hub, the store and the supervisor have one switch for the gate (`docs/design-m5.md`, sections 8.2 and 9.5). With the switch off they are those of M4. Section 9.5 names each test of M1 to M4 that changes before issue 4.1 of M5, which removes the switch. Between the merge of issue 1.3 and the merge of issue 4.1 of M5, the card of each new session describes the gate and the hub of `develop` has the gate off: do not use a `develop` build of that time for real work.
 
 The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`. Read "Summary for the drivers" in that file before you write driver code.
 
@@ -122,6 +125,8 @@ M4 has two live files (`docs/design-m4.md`, sections 15.2 and 15.3). Each one ex
     pnpm --dir <worktree> test:rust --test live_m4 -- --nocapture --test-threads=1
   ```
 
+M5 has two live files (`docs/design-m5.md`, section 19.4). Each one exists only after the issue that adds it merges. Run them only when the owner approves the run. `live_m5_checks` (issue 0.2 of M5) has the groups `l1` to `l4` (`AICHATROOMS_LIVE_M5_GROUPS`) and a cap of 8 real turns: the launch of a moderator on each CLI, the helper agents of Codex, and a large card. `live_m5` (issue 6.1 of M5) is the live test of the M5 "done when", with a moderator of each CLI and a hard cap of 20 real turns (about 17).
+
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm --dir <worktree> dev:app`. The default is `info`.
 
 ### Data directory
@@ -198,7 +203,7 @@ src/            React UI
 
 ## Vocabulary
 
-Use the terms from PRD 3 with exactly their meanings, in code and in prose: room, member, agent, moderator, supervisor, hub, driver, session, turn, delivery, bus tools, protocol card, external member.
+Use the terms from PRD 3 with exactly their meanings, in code and in prose: room, member, agent, moderator, supervisor, hub, driver, session, turn, delivery, bus tools, protocol card, external member, and from M5: gate, gate decision, decision notice. Use the qualified names (`docs/design-m5.md`, section 1.2): "gate" is not the claim checks of the hub (`ClaimGate`) and not `EventGate` of the UI, a "gate decision" is not a decision of the owner or the answer to a permission request, and a "decision notice" is not a timeline notice.
 
 The two that get confused: the **moderator** is an LLM agent the user configures. The **supervisor** is Rust code in the app and is not an LLM.
 
@@ -227,9 +232,23 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - The user decides in the app, for each repository, if the CLIs load its settings files (issue #370; `docs/design-m4.md`, section 20). The default is "not trusted". The record of the app is the only rule: do not read the trust of a CLI to widen it, and do not write a trust to the files of a CLI. A driver gets the trust in the launch settings on each start and resume. For a repository that is not trusted, Claude Code starts with `--setting-sources user`, and Codex gets `untrusted` for the working directory and each folder above it, on each preset (also Full auto).
 - The user settings of Claude Code (`~/.claude/settings.json`) apply to the agents on each preset, with their allow and deny rules. The project files that a repository can commit (`.claude/settings.json`, `.claude/settings.local.json`) load only when the user trusts the repository. In `-p` mode Claude Code then uses their hooks, `env` and helpers, and the allow rules of an untracked `.claude/settings.local.json`; the allow rules of `.claude/settings.json` only when the user also accepted the trust dialog of Claude Code for the folder (the app never writes that). An allow rule that applies lets an agent on Ask or Edit in worktree act with no request (`docs/design-m3.md`, decision 10). The help of the preset select and the docs say: "Allow rules in your Claude settings also apply. A repository that you trust loads its hooks, `CLAUDE.md`, skills and output styles, and the allow rules of an untracked `.claude/settings.local.json`; the allow rules of its `.claude/settings.json` do not apply unless you also trusted the folder in Claude Code itself." (PRD 6.4).
 - Never start a member in the plan mode of Claude Code. Plan mode refuses the bus tools (PRD 6.2).
-- The default permission preset for a new agent is "Edit in worktree". The user can change the default in the settings (PRD 6.4, PRD 11.8). The interim rule of M1 and M2 ("each agent runs on Full auto", PRD 13, M1; `docs/design-m2.md`, decision 1) ends with M3. M3 adds the approvals tray, and the hub writes the preset of the agent form (`docs/design-m3.md`, section 7.1). Agents of M1 and M2 rooms keep Full auto, and each room with such an agent gets one notice in the timeline (`docs/design-m3.md`, decision 8). Do not change their preset in a migration.
+- The default permission preset for a new agent is "Edit in worktree", but for the moderator (M5: always Ask, with each request denied, PRD 6.4). The user can change the default in the settings (PRD 6.4, PRD 11.8). The interim rule of M1 and M2 ("each agent runs on Full auto", PRD 13, M1; `docs/design-m2.md`, decision 1) ends with M3. M3 adds the approvals tray, and the hub writes the preset of the agent form (`docs/design-m3.md`, section 7.1). Agents of M1 and M2 rooms keep Full auto, and each room with such an agent gets one notice in the timeline (`docs/design-m3.md`, decision 8). Do not change their preset in a migration.
 - The preset "Full auto" runs an agent with the safety checks of its CLI off. It must be available for each agent, and the UI must show it (PRD 6.4).
 - Database changes are migrations from day one. Do not edit or rename a migration after it is merged into `develop`. Add a new one ("Parallel work" above).
+
+The rules of M5 (`docs/design-m5.md`). Each one applies from the issue that builds it:
+
+- No delivery of a message of an agent to another agent exists without a gate decision: an allow or a redirect of the moderator, or an action of the human. The human is not gated (PRD 7.2).
+- The hub decides each gate rule from stored rows. No gate rule needs the UI, the supervisor or a driver, and the supervisor does not know the gate.
+- A gate decision, its decision notice to the sender and its deliveries are one transaction, with the decision notice first. Each redirect and each refusal has a decision notice, also one of the human with no reason. A message has at most one gate decision. Nobody changes the body of a message (PRD 7.3).
+- The return of an undecided gate delivery and the change of its message to `needs_human` are one transaction, in `finish_inputs`, in `recover` and at the time limit. Do not write the re-flag or the escalation after the commit of the finish (`docs/design-m5.md`, section 4.3).
+- Each room has exactly one moderator. The hub enforces it: a create needs one, and the moderator is replaced, never removed. Only a room of an earlier version has none, and it holds each agent-to-agent message for the human (PRD 4, F1 and F2).
+- The moderator does no repository work: no worktree, an empty folder of the app that is never trusted, the preset Ask, and the supervisor denies each of its permission requests with no tray row, before the "Always allow" rules (PRD 6.4). The supervisor decides this by `is_moderator` only, never by `cwd` or `worktree_path`.
+- No migration changes the row of a moderator of an earlier version. The hub replaces such a moderator at the first start of its room on M5, with the same provider, model, effort and prompt and a new session. The app never deletes its worktree (`docs/design-m5.md`, section 13.6).
+- A session that was replaced decides nothing: the hub refuses its claims, its gate decisions and its messages by the stored `replace_count` of the member and of its open session, and the supervisor revokes its bus token before it stops it. A replace never resets an `in_turn` gate delivery: that row returns through the finish of the old turn. The manager stops the old actor with `end_session: false` and starts the new actor only after the old one ended; the start of the new actor ends the old session row (`docs/design-m5.md`, section 10.2).
+- The roster of each agent holds the full prompt of each other agent, between fence lines with a random marker. Never cut a prompt: the hub refuses an edit over the limit (PRD 8.3).
+- The helper-agent tools of Codex are off for each member, on each preset. When a helper agent still starts, the driver stops the turn and the Codex process. This is a stop of the app (`DriverEvent::StoppedByApp`): it counts no attempt for a delivery and uses no automatic restart of another member (PRD 6.2, PRD 12).
+- A message of the human is never a gate item, and no decision notice goes to the human (PRD 7.2).
 
 ## Process
 
@@ -237,7 +256,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - M0 spikes are throwaway. Their job is to replace every *verify* in PRD 5 and 6.2 with a tested answer.
 - Where `docs/drivers.md` says "not tested", write a live test before you depend on the behaviour.
 - When a vendor protocol differs from PRD 6.2, follow the vendor's current documentation and record the difference in `docs/drivers.md`. Vendor protocols change often, so check the docs instead of relying on memory.
-- Stop and ask the owner before building on an open question in PRD 2. On 2026-12-14 one question is open: the update notices (`docs/design-m4.md`, section 11.4, decision 11). No M4 issue depends on it. A PRD rule with the mark "(proposed)" is a recommendation: build it as written, and tell the owner before you change it.
+- Stop and ask the owner before building on an open question in PRD 2. On 2026-12-14 one question is open: the update notices (`docs/design-m4.md`, section 11.4, decision 11). No M4 issue depends on it. On 2026-12-15 the proposals and the open points of `docs/design-m5.md` (sections 2.2 and 22) wait for the owner: build each one as written, and tell the owner before you change one. A PRD rule with the mark "(proposed)" is a recommendation: build it as written, and tell the owner before you change it.
 - `docs/reference/vibe-code/` holds lessons from the owner's earlier app. Read it before you work on a driver, on process handling or on the Tauri shell. It is evidence, not a spec.
 - If the PRD is wrong or incomplete, say so and propose the change. Do not silently diverge from it.
 
@@ -246,6 +265,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - Hub and supervisor tests use a scripted `FakeDriver`. No unit test may need a real CLI.
 - Every routing rule in PRD 7.2 and every guardrail in PRD 7.5 has a unit test.
 - A property test covers interleaved sends, turn completions and simulated crashes: `seq` has no gaps, and every delivery ends `done` or `failed`.
+- M5 (`docs/design-m5.md`, sections 19.1 and 19.2): the property test also covers gated sends, each decision, a moderator that cannot run, a replace of the moderator and a crash at each point. It proves that no delivery of a message of an agent to another agent exists without an allow, a redirect or an action of the human, that each message at the gate ends decided, that each redirect and each refusal has its decision notice, and that a session that was replaced changes nothing. `tests/hub_property.rs` has one model of the gate: issue 4.1 of M5 builds it for the M1 to M4 models, and issue 5.2 extends it. Do not add a second one. A `FakeProvider` moderator allows each message by default, so a test of another subject does not script the gate.
 - The properties in `tests::property` of `supervisor/machine/mod.rs` (the supervisor state machine) run 10 000 cases each, about 1 s in CI. For a long local run, set `MACHINE_PROPERTY_CASES=<count>`, for example `MACHINE_PROPERTY_CASES=200000 pnpm --dir <worktree> test:rust --lib supervisor::machine::tests::property`. Do not lower the default in a commit: the rare interleavings come only at a high count.
 - Tests against real CLIs run only when `AICHATROOMS_LIVE_TESTS=1`.
 - Driver parser tests replay recorded CLI output from `src-tauri/tests/fixtures/`. A missing fixture for a tested CLI version fails the test.
