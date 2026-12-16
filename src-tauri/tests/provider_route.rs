@@ -1006,6 +1006,11 @@ fn no_command_takes_a_path() {
     // `inspect_repo` (M2) reads the repository folder of a new room: the
     // core neither writes that path as a file nor starts it as a program.
     found.retain(|hit| !hit.ends_with("worktrees.rs: path: String"));
+    // `get_repo_trust` and `set_repo_trust` (#370, design-m4 20.5) read the
+    // folder of a repository: the scan reads the metadata of its settings
+    // files, and the record keeps its root. The core neither writes that
+    // path as a file nor starts it as a program.
+    found.retain(|hit| !hit.ends_with("trust.rs: path: String"));
     assert_eq!(found, Vec::<String>::new(), "a command takes a path");
 }
 
