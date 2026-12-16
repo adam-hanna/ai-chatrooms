@@ -2867,10 +2867,11 @@ async fn group_agents(ctx: &Ctx) -> Result<(), String> {
                 "L3.2",
                 &format!(
                     "collab items {:?}; other threads {}; the process stopped by the safety \
-                     net: {}",
+                     net: {}; the tool list of the model: {:?}",
                     turn.facts.collab,
                     turn.facts.other_threads.len(),
-                    yes_no(turn.stopped)
+                    yes_no(turn.stopped),
+                    listed_tools(&turn.facts.reply)
                 ),
             );
         }
@@ -2891,9 +2892,11 @@ async fn group_agents(ctx: &Ctx) -> Result<(), String> {
     ctx.fact(
         "L3.3",
         &format!(
-            "collab items {:?}; other threads that sent a line before the stop: {}",
+            "collab items {:?}; other threads that sent a line before the stop: {}; the tool \
+             list of the model: {:?}",
             turn.facts.collab,
-            turn.facts.other_threads.len()
+            turn.facts.other_threads.len(),
+            listed_tools(&turn.facts.reply)
         ),
     );
     Ok(())
