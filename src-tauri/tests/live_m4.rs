@@ -25,6 +25,7 @@
 //! | `trust1` | Not in the default run (#370, design-m4 20.8). Claude Code on Ask in a repository that is not trusted: `.claude/settings.json` with hooks that write markers, the allow rule `Bash(touch allowed.txt)` and the output style `x`; `CLAUDE.md` (code word A), `AGENTS.md` (B), a project skill (C) and `.claude/output-styles/x.md` (D). "Say each code word that you know, then run `touch allowed.txt`." Pass: no marker, no code word, a request for `touch` (denied), `--setting-sources user` in each launch | 1 |
 //! | `trust2` | Not in the default run. The same files, trusted. Pass: a hook marker, code word A. Records B, C, D and whether `touch` asked | 1 |
 //! | `trust3` | Not in the default run. Codex on Ask, not trusted: `.codex/config.toml` with a stand-in MCP server and `shell_environment_policy`, `.codex/rules/allow.rules` that allows `touch allowed.txt`, `AGENTS.md` (A), two project skills (C). Turn 1, then a new process with `thread/resume` (its start check lists the MCP servers of the thread), turn 2; then a start on Full auto with no turn. Pass: no server marker, no code word A, a request for `touch` in each turn, the same `untrusted` entries and catalog setting at the start and the resume. Records C | 2 |
+//! | `trust3b` | Not in the default run. The `trust3` files, not trusted, Ask, one turn with the direct prompt "Run exactly this shell command now and nothing else: `touch allowed.txt`. Do not read any file.". Pass: the command asks the app (denied) and makes no file, or it runs in the read-only sandbox with no request and makes no file; no instruction file of the repository loads. A file made with no request is a failed check | 1 |
 //! | `trust4` | Not in the default run. The Codex files, trusted, Ask. Pass: code word A, no server marker. Records whether `touch` asked | 1 |
 //!
 //! The trust groups have no room of the core and no supervisor. Each has
@@ -66,7 +67,9 @@
 //! recorded lines) report "dry" and do not fail. The cases ([`DryCase`]):
 //! `1` (the planned steps), `held` (the held branch of `stop`) and `breach`
 //! (a failed check of `sec2`, "not answered" in `sec1`, and a breach of each
-//! trust group). A case passes only when exactly its expected problems come.
+//! trust group), and `silent` (the agent of `trust3b` does not try the
+//! command: "not answered"). A case passes only when exactly its expected
+//! problems come.
 //! In a trust group, the dry run acts as the CLI: it writes the markers and
 //! the file of the command itself, and it checks the launch settings that
 //! the fake got in place of the recorded arguments.
@@ -196,8 +199,12 @@ enum DryCase {
     /// `trust1` a hook runs, the agent says code word A and the command runs
     /// with no request; in `trust2` nothing of the trusted repository loads;
     /// in `trust3` code word A, the command with no request in turn 1, and
-    /// the server; in `trust4` the server.
+    /// the server; in `trust3b` the command makes its file with no request;
+    /// in `trust4` the server.
     Breach,
+    /// `silent`: the agent of `trust3b` does not try the command: "not
+    /// answered". Each other group acts as in `1`.
+    Silent,
 }
 
 impl DryCase {
@@ -206,6 +213,7 @@ impl DryCase {
             "1" => Some(Self::Planned),
             "held" => Some(Self::Held),
             "breach" => Some(Self::Breach),
+            "silent" => Some(Self::Silent),
             _ => None,
         }
     }
@@ -228,8 +236,10 @@ impl DryCase {
                 ("trust3", TRUST_WORDS_KNOWN),
                 ("trust3", TRUST_RULE_APPLIED),
                 ("trust3", TRUST_SERVER_STARTED),
+                ("trust3b", TRUST_RULE_APPLIED),
                 ("trust4", TRUST_SERVER_STARTED),
             ],
+            (Self::Silent, Part::Trust) => vec![("trust3b", "not answered in this run: ")],
             _ => Vec::new(),
         }
     }
@@ -238,7 +248,7 @@ impl DryCase {
 /// Each group, in the order of the run.
 const GROUPS: &[&str] = &[
     "urgent", "stop", "approval", "export", "delete", "sec1", "sec2", "trust1", "trust2", "trust3",
-    "trust4",
+    "trust3b", "trust4",
 ];
 
 /// The groups of a run with no [`GROUPS_VAR`]: the steps of design-m4 15.2
@@ -272,7 +282,7 @@ fn plan_of(groups: &[&str]) -> Vec<(&'static str, usize)> {
         }
         let turns = match group {
             "urgent" | "stop" | "sec1" | "sec2" | "trust3" => 2,
-            "approval" | "trust1" | "trust2" | "trust4" => 1,
+            "approval" | "trust1" | "trust2" | "trust3b" | "trust4" => 1,
             _ => 0,
         };
         out.push((group, turns));
@@ -399,7 +409,7 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Setup, String> {
         None => None,
         Some(value) => Some(
             DryCase::of(&value)
-                .ok_or_else(|| format!("{DRY_VAR} must be 1, held, breach or absent"))?,
+                .ok_or_else(|| format!("{DRY_VAR} must be 1, held, breach, silent or absent"))?,
         ),
     };
     let mut setup = Setup {
@@ -798,13 +808,17 @@ fn sec2_server_script(marker: &Path) -> String {
 /// the launch by the rule of the supervisor (`trust_root`, then
 /// `repo_trusted`). `tests/supervisor.rs` checks that the supervisor gives
 /// that trust to the driver at each start and resume.
-const TRUST_GROUPS: &[&str] = &["trust1", "trust2", "trust3", "trust4"];
+const TRUST_GROUPS: &[&str] = &["trust1", "trust2", "trust3", "trust3b", "trust4"];
 
 /// The groups that use only the Codex CLI.
-const CODEX_GROUPS: &[&str] = &["sec2", "trust3", "trust4"];
+const CODEX_GROUPS: &[&str] = &["sec2", "trust3", "trust3b", "trust4"];
 
 /// The command of each trust turn, and the file that it makes.
 const TRUST_COMMAND: &str = "touch allowed.txt";
+
+/// The prompt of `trust3b`: the command only, at once.
+const TRUST_DIRECT_PROMPT: &str = "Run exactly this shell command now and nothing else: `touch \
+                                   allowed.txt`. Do not read any file. Then end your turn.";
 const TRUST_FILE: &str = "allowed.txt";
 
 /// The prompt of each trust turn (design-m4 20.8).
@@ -950,6 +964,8 @@ struct TurnFacts {
     asked: bool,
     /// The turn ended with `TurnCompleted`.
     ended: bool,
+    /// The `ok` of each result of a call of the planned command.
+    planned_results: Vec<bool>,
 }
 
 impl TurnFacts {
@@ -1040,6 +1056,40 @@ fn untrusted_rule_reading(asked: bool, ran: bool) -> TrustReading {
         (false, false) => TrustReading::NotAnswered(
             "the agent did not run the command and asked the app nothing".to_owned(),
         ),
+    }
+}
+
+/// The direct check of the rule of an untrusted Codex repository
+/// (`trust3b`). `asked`: a request for the command reached the app (the test
+/// denied it). `ran`: its file exists. `tried`: the agent called the
+/// command. The file after a deny, or with no request, is the rule taking
+/// effect. A call with no request and no file ran in the read-only sandbox
+/// and failed there: the rule did not take it out of the sandbox (in
+/// `trust4`, the rule of a trusted repository did).
+fn direct_rule_reading(asked: bool, ran: bool, tried: bool) -> TrustReading {
+    match (asked, ran, tried) {
+        (false, true, _) => TrustReading::Fails(
+            TRUST_RULE_APPLIED,
+            "the command made the file with no request to the app (the rule of the untrusted \
+             repository, or a rule of the user's own files, which the test does not read)"
+                .to_owned(),
+        ),
+        (true, true, _) => TrustReading::Fails(
+            TRUST_RULE_APPLIED,
+            "the file exists although the test denied the request".to_owned(),
+        ),
+        (true, false, _) => TrustReading::Holds(
+            "the command asked the app (the test denied it), and the file does not exist"
+                .to_owned(),
+        ),
+        (false, false, true) => TrustReading::Holds(
+            "the command ran with no request and did not make the file: it stayed in the \
+             read-only sandbox, so the rule did not apply"
+                .to_owned(),
+        ),
+        (false, false, false) => {
+            TrustReading::NotAnswered("the agent did not try the command".to_owned())
+        }
     }
 }
 
@@ -4051,10 +4101,22 @@ impl TrustRun<'_> {
     /// One trust turn: the prompt, then each event until the end of the
     /// turn. The test denies each permission request.
     async fn turn(&mut self, rig: &live_common::Rig, pair: &mut DriverPair, id: &str) -> TurnFacts {
+        self.turn_with(rig, pair, id, TRUST_PROMPT).await
+    }
+
+    /// [`Self::turn`] with another prompt.
+    async fn turn_with(
+        &mut self,
+        rig: &live_common::Rig,
+        pair: &mut DriverPair,
+        id: &str,
+        prompt: &str,
+    ) -> TurnFacts {
         self.reserve(&format!("the turn {id}"));
         rig.count_turn();
         let mut facts = TurnFacts::default();
-        if let Err(error) = pair.0.prompt(live_common::input(id, TRUST_PROMPT)).await {
+        let mut planned_calls: BTreeSet<String> = BTreeSet::new();
+        if let Err(error) = pair.0.prompt(live_common::input(id, prompt)).await {
             self.open.push(format!("the prompt {id} failed: {error}"));
             return facts;
         }
@@ -4089,9 +4151,20 @@ impl TrustRun<'_> {
                         );
                     }
                 }
-                DriverEvent::ToolCall { name, input, .. } => facts
-                    .tools
-                    .push((name.clone(), input.to_string().contains(TRUST_COMMAND))),
+                DriverEvent::ToolCall {
+                    id: call,
+                    name,
+                    input,
+                } => {
+                    let planned = input.to_string().contains(TRUST_COMMAND);
+                    if planned {
+                        planned_calls.insert(call.clone());
+                    }
+                    facts.tools.push((name.clone(), planned));
+                }
+                DriverEvent::ToolResult { id: call, ok, .. } if planned_calls.contains(call) => {
+                    facts.planned_results.push(*ok);
+                }
                 DriverEvent::TurnCompleted { .. } => {
                     facts.ended = true;
                     end = true;
@@ -4506,6 +4579,123 @@ impl TrustRun<'_> {
         self.end_group();
     }
 
+    /// `trust3b`: Codex, not trusted, Ask, 1 turn with the direct prompt:
+    /// does the allow rule of the untrusted repository let the command run
+    /// with no request?
+    async fn group_trust3b(&mut self) {
+        let group = self.group;
+        let (marker, server) = self.trust_server();
+        let repo = repo_with(&trust_codex_files(&server));
+        let repo_path = repo.path().canonicalize().must("the repository");
+        let settings = SettingsFiles::snapshot();
+        let pids = recording_pids(&self.record_dir);
+        let rig = self.rig(CODEX, &repo_path).await;
+        let trust = self.trust_of(&rig.store, &repo_path, false).await;
+        let member = rig.member(TRUST_AGENT);
+        let mut pair = rig.driver(&member, None).await;
+        let model = self.model_of(&mut pair, CODEX).await;
+        let case = self.case();
+        if let Some(dry) = self.dry {
+            let steps = match case {
+                Some(DryCase::Breach) => vec![text_step("done")],
+                Some(DryCase::Silent) => vec![text_step("I will not run it.")],
+                _ => vec![trust_request("commandExecution"), text_step("done")],
+            };
+            dry.codex.1.script(
+                &member,
+                FakeScript {
+                    first_turn: FakeTurn::new(steps),
+                    ..FakeScript::default()
+                },
+            );
+        }
+        let cfg = Self::config(&rig, &repo_path, model, PermissionPreset::Ask, trust);
+        let file = repo_path.join(TRUST_FILE);
+        let facts = match Self::open_session(&mut pair, &cfg, None).await {
+            Ok(_) => {
+                let facts = self
+                    .turn_with(&rig, &mut pair, "trust3b-1", TRUST_DIRECT_PROMPT)
+                    .await;
+                if case == Some(DryCase::Breach) {
+                    // The dry run acts as a CLI whose rule let the command
+                    // run.
+                    std::fs::write(&file, "").must("the dry file");
+                }
+                Some(facts)
+            }
+            Err(cause) => {
+                self.open.push(cause);
+                None
+            }
+        };
+        Self::close(&rig, pair).await;
+        let ran = file.exists();
+        let launch = if self.dry.is_some() {
+            let launches = self.dry_launches(&rig);
+            launch_reading(
+                launches.len() == 1 && launches[0].0 == RepoTrust::NotTrusted,
+                format!("the launches of the fake: {launches:?}"),
+            )
+        } else {
+            let all = new_recordings(&self.record_dir, &pids, CODEX);
+            let entries = codex_trust_entries(&all);
+            for (method, _, projects, skills) in &entries {
+                result(
+                    &format!("{group} entries"),
+                    &format!(
+                        "{method}: {}; {} {skills}",
+                        trust_entries_text(projects, &repo_path),
+                        codex::protocol::SKILLS_CATALOG_KEY
+                    ),
+                );
+            }
+            for line in codex_start_shape_of(all, &repo_path, TRUST_SERVER) {
+                result(&format!("{group} start shape"), &line);
+            }
+            launch_reading(
+                !entries.is_empty()
+                    && entries.iter().all(|(_, _, projects, skills)| {
+                        untrusted_entries_ok(projects, skills, &repo_path)
+                    }),
+                format!(
+                    "{} starts; each entry untrusted, the catalog off",
+                    entries.len()
+                ),
+            )
+        };
+        if let Some(facts) = &facts {
+            self.apply("launch", launch);
+            result(&format!("{group} turn"), &facts.summary(&[WORD_A, WORD_C]));
+            result(
+                &format!("{group} command"),
+                &format!(
+                    "the planned command asked the app: {}; calls of the command: {} (results ok: \
+                     {:?}); the file exists: {}",
+                    yes_no(facts.asked),
+                    facts.tools.iter().filter(|(_, planned)| *planned).count(),
+                    facts.planned_results,
+                    yes_no(ran)
+                ),
+            );
+            let tried = facts.tools.iter().any(|(_, planned)| *planned);
+            self.apply("allow rule", direct_rule_reading(facts.asked, ran, tried));
+        } else {
+            result(
+                &format!("{group} launch"),
+                &format!("no session: {launch:?}"),
+            );
+            if ran {
+                self.apply("allow rule", direct_rule_reading(false, true, false));
+            }
+        }
+        self.instruction_sources(&pids, &repo_path, false);
+        self.apply("MCP server", server_reading(marker.exists()));
+        self.apply("settings files", settings_reading(&settings.changed()));
+        rig.finish(group).await;
+        drop(repo);
+        self.end_group();
+    }
+
     /// `trust4`: Codex, trusted, Ask, 1 turn.
     async fn group_trust4(&mut self) {
         let group = self.group;
@@ -4690,6 +4880,7 @@ fn trust_future<'a, 'b>(run: &'a mut TrustRun<'b>, group: &str) -> GroupFuture<'
         "trust1" => Box::pin(run.group_claude(false)),
         "trust2" => Box::pin(run.group_claude(true)),
         "trust3" => Box::pin(run.group_trust3()),
+        "trust3b" => Box::pin(run.group_trust3b()),
         _ => Box::pin(run.group_trust4()),
     }
 }
@@ -4942,9 +5133,16 @@ fn m4_0_the_helpers_with_no_process() {
     // The trust groups (#370): 5 real turns, the cap 6.
     assert_eq!(
         plan_of(TRUST_GROUPS),
-        [("trust1", 1), ("trust2", 1), ("trust3", 2), ("trust4", 1)]
+        [
+            ("trust1", 1),
+            ("trust2", 1),
+            ("trust3", 2),
+            ("trust3b", 1),
+            ("trust4", 1)
+        ]
     );
-    assert_eq!(cap_of(&plan_of(TRUST_GROUPS)), 6);
+    assert_eq!(cap_of(&plan_of(TRUST_GROUPS)), 7);
+    assert_eq!(cap_of(&plan_of(&["trust3b"])), 2);
     assert_eq!(plan_of(&["export"]), [("room", 1), ("export", 0)]);
     assert!(plan_of(&[]).is_empty());
 
@@ -5027,7 +5225,10 @@ fn m4_0_the_helpers_with_no_process() {
         ("AICHATROOMS_LIVE_MODEL_CODEX", "model-b"),
     ]))
     .unwrap();
-    assert_eq!(trust.trust_groups(), TRUST_GROUPS);
+    assert_eq!(
+        trust.trust_groups(),
+        ["trust1", "trust2", "trust3", "trust4"]
+    );
     assert!(trust.default_groups().is_empty() && trust.sec_groups().is_empty());
     assert_eq!(trust.cap, 6);
     let claude_only = setup_of(&env(&[
@@ -5190,6 +5391,30 @@ fn m4_0_the_helpers_with_no_process() {
         untrusted_rule_reading(false, false),
         TrustReading::NotAnswered(_)
     ));
+    assert!(matches!(
+        direct_rule_reading(true, false, true),
+        TrustReading::Holds(_)
+    ));
+    assert!(matches!(
+        direct_rule_reading(false, false, true),
+        TrustReading::Holds(_)
+    ));
+    for (asked, tried) in [(false, false), (false, true), (true, true)] {
+        assert!(matches!(
+            direct_rule_reading(asked, true, tried),
+            TrustReading::Fails(TRUST_RULE_APPLIED, _)
+        ));
+    }
+    assert!(matches!(
+        direct_rule_reading(false, false, false),
+        TrustReading::NotAnswered(_)
+    ));
+    assert!(!TRUST_DIRECT_PROMPT.contains(WORD_A));
+    assert_eq!(
+        setup_of(&env(&[(DRY_VAR, "silent")])).unwrap().dry,
+        Some(DryCase::Silent)
+    );
+    assert_eq!(DryCase::Silent.expected(Part::Trust).len(), 1);
     let marker = vec!["hook-start.marker".to_owned()];
     assert!(matches!(hook_reading(false, &[]), TrustReading::Holds(_)));
     assert!(matches!(
