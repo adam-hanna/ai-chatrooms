@@ -45,7 +45,7 @@ M5 adds no module. The files that change, and the new ones:
 
 ```
 src-tauri/
-  migrations/<timestamp>_m5_moderated.sql   New. Three columns, the roster revision, the notice event (section 8.1).
+  migrations/<timestamp>_m5_moderated.sql   New. Five columns, the roster revision, the notice event (section 8.1).
   templates/notice.txt                      New. The texts of the notice (section 5.4).
   templates/protocol_card.txt               The M5 card (section 11.1).
   templates/moderator_card.txt              The M5 part of the moderator (section 11.2).
@@ -316,7 +316,7 @@ The body comes from `templates/notice.txt` (new). `{to}` and `{new}` are lists o
 
 | Case | Rule |
 | --- | --- |
-| The turn of the moderator ends (`Done`) and a gate item of the turn is undecided, the first time | The gate delivery goes back to `pending` with `reflagged = 1`. **The hub wakes the moderator** (M2 sent no wake). The next turn input marks it "second time" |
+| The turn of the moderator ends (`Done`) and a gate item of the turn is undecided, the first time | The gate delivery goes back to `pending` with `reflagged = 1`. **The hub wakes the moderator, and the claim takes the row** (M2 sent no wake and left the row out of a claim with no other delivery). The next turn input marks it "second time" |
 | The same, the second time | The gate delivery goes to `done`. The message goes to `needs_human`, with the room event `RoutingEscalated { seq }` |
 | The time limit (`routing_timeout_secs`, 300 s) passes | `needs_routing` goes to `needs_human`, with `RoutingEscalated`. The gate delivery stays as it is: the moderator can still decide |
 | The gate delivery goes to `failed` (3 attempts) | The message goes to `needs_human` at once |
@@ -538,6 +538,8 @@ One new migration, made with `pnpm migration:new m5_moderated`. No migration of 
 -- The M5 schema (docs/design-m5.md, section 8.1).
 ALTER TABLE routing_decisions ADD COLUMN notice_seq INTEGER;      -- the seq of the notice (section 5.4)
 ALTER TABLE members ADD COLUMN roster_at INTEGER NOT NULL DEFAULT 0;  -- section 12.3
+ALTER TABLE members ADD COLUMN replace_count INTEGER NOT NULL DEFAULT 0;   -- section 10.2
+ALTER TABLE sessions ADD COLUMN replace_count INTEGER NOT NULL DEFAULT 0;  -- section 10.2
 ALTER TABLE rooms ADD COLUMN moderator_turns INTEGER NOT NULL DEFAULT 0;
 
 -- Each agent of an earlier version gets the prompts of the other agents one
@@ -559,14 +561,14 @@ INSERT INTO room_events (room_id, at_seq, type, payload_json, created_at)
 What the migration does not change:
 
 - **No `routing_state` and no `deliveries` row changes.** A message of an earlier version keeps its state. An `addressed` message of an agent to an agent keeps its `pending` deliveries: it arrives. A `needs_routing` message of an M2 to M4 room (it named nobody) is a gate item of M5: the moderator decides it with `redirect` or `refuse`. A `needs_human` message stays for the human.
-- **No member row changes but `roster_at`.** A moderator of an earlier version keeps `is_moderator`, its worktree and its preset (decision P11). A room with no moderator keeps none (decision 9).
+- **No member row changes but `roster_at`.** `replace_count` starts at 0 in each member row and each session row. A moderator of an earlier version keeps `is_moderator`, its worktree and its preset (decision P11). A room with no moderator keeps none (decision 9).
 - **`routing_decisions.action`** has no `CHECK`. The values `route`, `reply` and `dismiss` stay in old rows. M5 writes `allow`, `redirect` and `refuse`.
 - **`messages.kind`** has no `CHECK`. M5 writes `decision`.
 - **`rooms.settings_json`** gets the two new limits by their serde defaults.
 - **`templates.spec_json`** stays. `NewRoom::upgraded` converts a spec at each read (section 13.3).
 - `rooms.moderator_turns` starts at 0: the count is "since M5".
 
-The schema tests of `store/mod.rs` that compare a full column list (`routing_decisions`, and the last columns of `members`) change with the migration, in the same issue.
+The schema tests of `store/mod.rs` that compare a full column list (`routing_decisions`, and the last columns of `members` and `sessions`) change with the migration, in the same issue.
 
 ### 8.2 Store API additions (`store/hub.rs`, `store/read.rs`)
 
@@ -606,8 +608,8 @@ impl Store {
 
 Changed:
 
-- `RoutingDecision` gets `notice_seq: Option<Seq>`. `Member` gets `roster_at: u32`. `Room` gets `moderator_turns: u32`.
-- `claim_deliveries`: the two limits of section 5.2 for a member with `is_moderator`.
+- `RoutingDecision` gets `notice_seq: Option<Seq>`. `Member` gets `roster_at: u32` and `replace_count: u32`. `Room` gets `moderator_turns: u32`. The session row of the supervisor gets `replace_count: u32`: `store/supervisor.rs` writes the value of the member row when it opens a session.
+- `claim_deliveries`: the two limits of section 5.2 for a member with `is_moderator`. A re-flagged gate delivery is a normal `pending` row for the claim, and `pending_counts` counts it (M2 left it out, because the M2 re-flag started no turn).
 - `finish_inputs`, `reflag`: the rows of section 4.3 (the second undecided finish, and the failed gate delivery, return the seq of each message that must go to `needs_human`).
 - `add_member`: `roster_at` = the new `roster_rev`. `edit_member`: a new prompt also adds 1 to `roster_rev`, and a new role or prompt sets `roster_at`. `create_room`: `roster_at` = 0.
 - `append_reply` and `decide` (M2) have no caller in M5. The issue that builds `decide_gate` removes them.
@@ -744,7 +746,7 @@ A moderator of M2 to M4 (`cwd` is set) starts as each agent: its folder, its pre
 - A turn of the old session that runs is stopped. Its inputs return with no attempt, so each gate delivery of that turn is `pending` again.
 - The new actor takes the driver factory of the new provider, makes a new session, and sends the first turn of a late joiner with the last 20 messages (`CatchUp::LastMessages`, the template `catch_up.txt`). The hub set `joined_seq`, `catch_up` and `seen` for it (section 13.4).
 - Then its first claim takes each waiting message, in `seq` order.
-- A crash at any point: the member row holds the new settings, the old session row is open or ended, and the deliveries are `pending` or `in_turn`. At the next start the M3 rules apply: a session row that is open resumes. For a row whose provider changed, the resume fails with an unknown session, and the M3 rule "Start fresh" applies with no confirmation. The contracts issue adds this rule to the start facts: an open session of another provider than the member row is ended at the start, and a new session starts.
+- **A crash between the commit of the replace and the end of the old session.** The old session row is then open at the next start, and it can belong to another provider. The rule is decidable from stored rows: the hub adds 1 to `members.replace_count` in the transaction of the replace, and the supervisor writes the value of the member into `sessions.replace_count` when it opens a session. At each start of an actor, an open session row with a lower `replace_count` than its member is from before a replace: the supervisor ends it and starts a new session with the catch-up. It never resumes it. The deliveries are `pending` or `in_turn`, and `recover` returns the second kind to `pending`.
 
 ### 10.3 The turn input and the card
 
@@ -1013,7 +1015,7 @@ One command for both cases. The room is `running` or `paused`.
 | | The room has no active moderator | The room has one (replace) |
 | --- | --- | --- |
 | Check | The name rules. The agent limit. The prompt limit | `moderator.name` equals the name of the moderator. The prompt limit |
-| Member row | A new row (section 13.2), `joined_seq` = the next `seq` | The same row: the provider, model, effort, prompt, policy and threshold of the spec; `role = moderator`; `permission_preset = ask`; `cwd = NULL`; `joined_seq` = the next `seq`; `catch_up` = the last 20 messages; `prompt_rev + 1`. `worktree_path` and `branch` keep their values, so that the user finds the old worktree |
+| Member row | A new row (section 13.2), `joined_seq` = the next `seq` | The same row: the provider, model, effort, prompt, policy and threshold of the spec; `role = moderator`; `permission_preset = ask`; `cwd = NULL`; `joined_seq` = the next `seq`; `catch_up` = the last 20 messages; `prompt_rev + 1`; `replace_count + 1` (section 10.2). `worktree_path` and `branch` keep their values, so that the user finds the old worktree |
 | Room | `roster_rev + 1`; `roster_at` of the member | The same |
 | Waiting messages | Each undecided message goes to `needs_routing`, gets a `pending` gate delivery to the moderator, and a new deadline | The same. A gate delivery that exists is set to `pending`, `reflagged = 0`, attempts 0 |
 | Room event | `ModeratorSet { replaced: false }` | `ModeratorSet { replaced: true }` |
@@ -1097,7 +1099,7 @@ One page, as today, with one new step:
 | Head | The name. Badges: "Moderator", the Full auto or "Safety unknown" badge (M3), "API key" (M4). The state, or the hold text |
 | One line | The role · the provider display name · the model (or "Provider default") · the effort |
 | Meter | The context meter (M3) |
-| Counts | "Pending deliveries: N". For the moderator: "Waiting for a decision: N" (its `pending` and `in_turn` gate deliveries are in `pendingDeliveries`) |
+| Counts | "Pending deliveries: N". For the moderator also: "Waiting for a decision: N" (`RoomSummary.waiting`) |
 | Activity, error | As today |
 | "More" (folded) | The route, the worktree facts (branch, commits ahead), the working directory |
 | Actions | "Transcript", "Stop turn", "Compact", "Restart with handoff", "Start fresh" (in the error state), "Edit", and "Remove" |
@@ -1348,7 +1350,7 @@ Not a part of the "done when", and proven by the scenario: a moderator that cann
 | --- | --- |
 | PRD 7.2 rules 3 to 5, `docs/design-m2.md` 5.3 | The table of section 4.1. Rule 3 of M2 (each named agent gets a delivery) now holds only for the human and the moderator |
 | PRD 7.3, `docs/design-m2.md` 5.4 | `route`, `dismiss` and the reply decision are gone. The decisions are `allow`, `redirect`, `refuse` (section 5.3). "The moderator is not given a turn for messages other members address to each other" is reversed |
-| `docs/design-m2.md` 5.4, "Re-flag" | The re-flag wakes the moderator, and the second undecided finish sends the message to the human at once (section 5.5) |
+| `docs/design-m2.md` 5.4, "Re-flag" | The re-flag wakes the moderator, the claim takes a re-flagged row and `pending_counts` counts it, and the second undecided finish sends the message to the human at once (section 5.5) |
 | `docs/design-m2.md` 5.4, "A removed moderator" | The moderator cannot be removed. Only a room of an earlier version has none |
 | `docs/design-m2.md` 5.5 | The turn limit and the turn slots of the moderator; the new guardrails (section 16) |
 | `docs/design-m2.md` 5.7, 10 | `isModerator` on an agent is refused. `NewRoom.moderator`. 1 to 11 agents and the moderator |

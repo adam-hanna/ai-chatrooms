@@ -1062,6 +1062,7 @@ CREATE TABLE members (
   card_reinject_due INTEGER NOT NULL DEFAULT 0,
   adopt_session     TEXT,               -- vendor session ID of an adopted session (M3)
   roster_at         INTEGER NOT NULL DEFAULT 0,  -- the roster revision of the room at the last change of its roster entry (M5)
+  replace_count     INTEGER NOT NULL DEFAULT 0,  -- replaces of the moderator (M5)
   joined_seq        INTEGER NOT NULL,
   removed_at        INTEGER,
   UNIQUE (room_id, name)
@@ -1078,6 +1079,7 @@ CREATE TABLE sessions (
   handoff_note      TEXT,
   started_at        INTEGER NOT NULL,
   ready_at          INTEGER,            -- the first turn completed; NULL: send it again at the next resume (M3)
+  replace_count     INTEGER NOT NULL DEFAULT 0,  -- the value of the member at the open of the session (M5)
   ended_at          INTEGER
 );
 
@@ -1210,7 +1212,7 @@ Notes:
 - A room template's `spec_json` and the New room form share one TypeScript and one Rust type.
 - M4 adds two type values and no migration (`docs/design-m4.md`, sections 3.3 and 4.1). `turn_events.type` `steered`: an urgent message that the supervisor steered into the running turn, with the payload `{ "inputId", "text" }` (section 11.5). `room_events.type` `route_changed`: a member started a session on another route than its last session (section 5 (e)). Both columns are `TEXT` with no `CHECK`.
 - M4 deletes the rows of a closed room on Delete room (section 12, "Data at rest").
-- M5 adds one migration (`docs/design-m5.md`, section 8.1): `routing_decisions.notice_seq`, `members.roster_at` and `rooms.moderator_turns`. It adds values and no `CHECK`: the decision actions `allow`, `redirect` and `refuse`, the message kind `decision`, and the room events `moderator_set` and `gate_notice`. `routing_state` gets no new value (section 7.2). The migration changes no message, no delivery and no preset of an earlier version. It raises the roster revision of each room, so that each agent gets the prompts of the other agents one time, and it adds one notice to each room.
+- M5 adds one migration (`docs/design-m5.md`, section 8.1): `routing_decisions.notice_seq`, `members.roster_at`, `rooms.moderator_turns`, and `replace_count` in `members` and in `sessions` (a session from before a replace of the moderator is never resumed). It adds values and no `CHECK`: the decision actions `allow`, `redirect` and `refuse`, the message kind `decision`, and the room events `moderator_set` and `gate_notice`. `routing_state` gets no new value (section 7.2). The migration changes no message, no delivery and no preset of an earlier version. It raises the roster revision of each room, so that each agent gets the prompts of the other agents one time, and it adds one notice to each room.
 - A moderator of M5 is a `members` row with `is_moderator = 1` and no `cwd`. A room has one such row for its whole life: Replace changes that row (section 4, F2).
 
 ## 11. UI
