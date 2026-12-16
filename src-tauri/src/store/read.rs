@@ -905,6 +905,72 @@ impl Store {
     }
 }
 
+/// The M5 reads (`docs/design-m5.md`, section 8.2). Each one is a stub of
+/// issue 0.1a: issue 1.1 writes `waiting_of`, `undecided_of` and
+/// `refused_of`, and issue 0.1b writes `waiting_count` and
+/// `open_session_replace_count`.
+impl Store {
+    /// The undecided messages of one sender, in seq order (the order rule
+    /// and the waiting limit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotImplemented`] until issue 1.1.
+    pub async fn waiting_of(&self, room: &RoomId, sender: &MemberId) -> StoreResult<Vec<Seq>> {
+        let _ = (room, sender);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The undecided messages of a room, in seq order (the set of a
+    /// moderator).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotImplemented`] until issue 1.1.
+    pub async fn undecided_of(&self, room: &RoomId) -> StoreResult<Vec<Message>> {
+        let _ = room;
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The count of messages in `needs_routing` (`RoomSummary.waiting`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotImplemented`] until issue 0.1b.
+    pub async fn waiting_count(&self, room: &RoomId) -> StoreResult<u32> {
+        let _ = room;
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The refused messages of a sender since a time, with their decisions
+    /// (the resend rule).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotImplemented`] until issue 1.1.
+    pub async fn refused_of(
+        &self,
+        room: &RoomId,
+        sender: &MemberId,
+        since: UnixMillis,
+    ) -> StoreResult<Vec<Message>> {
+        let _ = (room, sender, since);
+        Err(StoreError::NotImplemented)
+    }
+
+    /// The `replace_count` of the open session row of a member. `None`: no
+    /// open session. The hub compares it with `Member.replace_count`
+    /// (section 10.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotImplemented`] until issue 0.1b.
+    pub async fn open_session_replace_count(&self, member: &MemberId) -> StoreResult<Option<u32>> {
+        let _ = member;
+        Err(StoreError::NotImplemented)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::hub::testing::{agent, draft, human, open, room, send};
@@ -1144,6 +1210,7 @@ mod tests {
                 &crate::model::SessionId::from("v"),
                 crate::model::SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -1279,6 +1346,7 @@ mod tests {
                 &SessionId::from("v"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await;
         results.push(("open_session", not_implemented(&session)));
@@ -2085,6 +2153,7 @@ mod tests {
             to: Vec::new(),
             note: None,
             decided_at: 0,
+            notice_seq: None,
         };
         let spec = NewRoom {
             name: "t".to_owned(),
@@ -2093,6 +2162,7 @@ mod tests {
             base_branch: None,
             settings: Default::default(),
             agents: Vec::new(),
+            moderator: None,
         };
         let template = TemplateId::from("t");
         let (r, s) = (RoutingState::NeedsRouting, RoutingState::NeedsHuman);
@@ -2165,6 +2235,7 @@ mod m3_tests {
                 &SessionId::from("ended"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -2214,6 +2285,7 @@ mod m3_tests {
                     &SessionId::from(vendor),
                     SessionOrigin::Started,
                     Route::Subscription,
+                    0,
                 )
                 .await
                 .unwrap();
@@ -2329,6 +2401,7 @@ mod m3_tests {
                         &SessionId::new_v7(),
                         SessionOrigin::Started,
                         Route::Subscription,
+                        0,
                     )
                     .await
                     .unwrap(),
@@ -2514,6 +2587,7 @@ mod m4_tests {
                 &SessionId::new_v7(),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();

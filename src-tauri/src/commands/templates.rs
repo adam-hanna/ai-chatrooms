@@ -221,5 +221,6 @@ pub async fn room_template_with(core: &Core, room_id: RoomId) -> Result<NewRoom,
         base_branch: rows.room.base_branch,
         settings: rows.room.settings,
         agents,
+        moderator: None,
     })
 }

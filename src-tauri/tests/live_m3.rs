@@ -3463,6 +3463,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
             turn_budget: Some(u32::try_from(delivery_budget_of(&setup.groups)).unwrap()),
             ..RoomSettings::default()
         },
+        moderator: None,
     };
     let room = create_room_with(&core, spec)
         .await

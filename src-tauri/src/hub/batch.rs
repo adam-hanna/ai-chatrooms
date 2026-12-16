@@ -367,6 +367,7 @@ mod tests {
                     .iter()
                     .map(|name| agent(name, *name == "lead"))
                     .collect(),
+                moderator: None,
             };
             let room = hub.create_room(spec).await.unwrap().room.id;
             link.take();
@@ -492,6 +493,7 @@ mod tests {
                     &SessionId::from(format!("vendor-{name}")),
                     SessionOrigin::Started,
                     Route::Subscription,
+                    0,
                 )
                 .await
                 .unwrap();
@@ -750,9 +752,9 @@ mod tests {
                 PostOrigin::Member(lead),
                 h.room.clone(),
                 first.items[0].seq,
-                DecisionDraft::Route {
+                DecisionDraft::Redirect {
                     to: vec!["reviewer".to_owned()],
-                    note: Some("you own correctness".to_owned()),
+                    reason: Some("you own correctness".to_owned()),
                 },
             )
             .await

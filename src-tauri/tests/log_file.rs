@@ -459,6 +459,7 @@ async fn one_turn_logged(rust_log: &str) -> String {
             }],
             base_branch: None,
             settings: Default::default(),
+            moderator: None,
         })
         .await
         .unwrap();

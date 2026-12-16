@@ -121,6 +121,7 @@ impl Harness {
             agents,
             base_branch: None,
             settings: RoomSettings::default(),
+            moderator: None,
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot
@@ -473,6 +474,7 @@ async fn a_stop_of_the_core_during_the_first_turn_gives_no_second_route_changed(
         agents: vec![agent("worker")],
         base_branch: None,
         settings: RoomSettings::default(),
+        moderator: None,
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id;

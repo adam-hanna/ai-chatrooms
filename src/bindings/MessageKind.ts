@@ -3,4 +3,4 @@
 /**
  * The kind of a message (PRD 7.1).
  */
-export type MessageKind = "message" | "task" | "result" | "question" | "fyi" | "system";
+export type MessageKind = "message" | "task" | "result" | "question" | "fyi" | "system" | "decision";

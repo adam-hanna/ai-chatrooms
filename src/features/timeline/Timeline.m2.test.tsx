@@ -49,7 +49,15 @@ function byId(list: MemberView[]): Record<string, MemberView> {
 }
 
 function decision(change: Partial<RoutingDecisionView> = {}): RoutingDecisionView {
-  return { decidedBy: LEAD.id, action: "route", to: [], note: null, decidedAt: 1, ...change };
+  return {
+    decidedBy: LEAD.id,
+    action: "route",
+    to: [],
+    note: null,
+    decidedAt: 1,
+    noticeSeq: null,
+    ...change,
+  };
 }
 
 function roomEvent(id: number, atSeq: number, kind: RoomEventKind): RoomEventView {
@@ -288,9 +296,9 @@ describe("Needs routing (PRD 11.2, design-m2 5.4)", () => {
     });
     await settle(() => fireEvent.click(submit));
     expect(onDecide).toHaveBeenCalledWith(1, {
-      action: "route",
+      action: "redirect",
       to: ["reviewer"],
-      note: "you own correctness",
+      reason: "you own correctness",
     });
     expect(within(row(1)).queryByRole("form")).toBeNull();
     // The focused control went away: the focus is on the message.
@@ -315,7 +323,7 @@ describe("Needs routing (PRD 11.2, design-m2 5.4)", () => {
     fireEvent.click(within(form).getByRole("checkbox", { name: "lead" }));
     fireEvent.change(within(form).getByLabelText("Note (optional)"), { target: { value: "  " } });
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Route" })));
-    expect(onDecide).toHaveBeenCalledWith(1, { action: "route", to: ["lead"], note: null });
+    expect(onDecide).toHaveBeenCalledWith(1, { action: "redirect", to: ["lead"], reason: null });
   });
 
   test("a note over the limit blocks Route and says so", () => {
@@ -345,7 +353,7 @@ describe("Needs routing (PRD 11.2, design-m2 5.4)", () => {
     expect(submit).toHaveProperty("disabled", true);
     fireEvent.change(within(form).getByLabelText("Reason"), { target: { value: "done already" } });
     await settle(() => fireEvent.click(submit));
-    expect(onDecide).toHaveBeenCalledWith(1, { action: "dismiss", reason: "done already" });
+    expect(onDecide).toHaveBeenCalledWith(1, { action: "refuse", reason: "done already" });
   });
 
   test("an error shows near the control, and the form keeps its values", async () => {

@@ -217,6 +217,8 @@ mod tests {
             compact_threshold: 60,
             prompt_rev: 3,
             adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
         }
     }
 

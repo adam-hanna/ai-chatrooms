@@ -21,6 +21,7 @@ export const KIND_LABELS: Record<MessageKind, string> = {
   question: "question",
   fyi: "fyi",
   system: "system",
+  decision: "decision",
 };
 
 /** The text for a member ID that is not in `members`. */
@@ -182,6 +183,17 @@ export function decisionParts(
       return [by, " dismissed this"];
     case "reply":
       return replySeq === null ? [by, " answered this"] : [by, ` answered this in #${replySeq}`];
+    // M5 (docs/design-m5.md, section 15.4). Issue 3.3 makes the M5 rows.
+    case "allow":
+      return members[decision.decidedBy]?.kind === "human"
+        ? ["Delivered by you."]
+        : ["Allowed by ", actorPart(members, decision.decidedBy, false), "."];
+    case "redirect":
+      return [by, " sent this to ", ...listParts(members, decision.to)];
+    case "refuse":
+      return members[decision.decidedBy]?.kind === "human"
+        ? ["You dismissed this"]
+        : [by, " refused this"];
     default:
       return unknownValue(decision.action, [by, " decided this"]);
   }
@@ -325,6 +337,25 @@ export function eventParts(
       return kind.route === "api_key"
         ? [actorPart(members, kind.member, true), " now uses your API key."]
         : [actorPart(members, kind.member, true), " uses your subscription again."];
+    // M5 (docs/design-m5.md, section 15.4).
+    case "moderator_set":
+      return kind.replaced
+        ? ["The moderator was replaced."]
+        : [actorPart(members, kind.member, true), " is the moderator now."];
+    case "gate_notice":
+      return [
+        "From this version, the moderator decides each message between agents. A room with no moderator holds these messages for you.",
+      ];
+    case "earlier_moderator_replaced":
+      return [
+        actorPart(members, kind.member, true),
+        " now runs with no repository access, in a new session: each moderator does only the work of a moderator. Its earlier session ended.",
+        ...(kind.worktreePath === null
+          ? []
+          : [
+              ` Its earlier worktree stays at ${kind.worktreePath}${kind.branch === null ? "" : ` (branch ${kind.branch})`}. The app does not delete it.`,
+            ]),
+      ];
     default:
       return unknownValue(kind, ["Room event."]);
   }
@@ -376,6 +407,8 @@ export function eventMembers(kind: RoomEventKind): string[] {
     case "restart_failed":
     case "member_edited":
     case "route_changed":
+    case "moderator_set":
+    case "earlier_moderator_replaced":
       return [kind.member];
     case "full_auto_notice":
       return kind.members;

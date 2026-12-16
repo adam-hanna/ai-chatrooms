@@ -612,6 +612,7 @@ impl Hub {
             roster_rev: 0,
             brief_rev: 0,
             close_proposal: None,
+            moderator_turns: 0,
         };
         // The card of a new session holds the current roster and brief
         // (`docs/design-m2.md`, section 7.1).
@@ -671,6 +672,8 @@ impl Hub {
                     compact_threshold: fields.compact_threshold,
                     prompt_rev: 0,
                     adopt_session: None,
+                    replace_count: 0,
+                    roster_at: 0,
                 }
             })
             .collect();
@@ -699,6 +702,8 @@ impl Hub {
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
             prompt_rev: 0,
             adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
         });
 
         self.writer.create_room(&room, &members).await?;
@@ -810,6 +815,7 @@ impl Hub {
                     to: Vec::new(),
                     note: None,
                     decided_at: now,
+                    notice_seq: None,
                 };
                 let message = self
                     .writer
@@ -901,6 +907,8 @@ impl Hub {
                 .map(|member| member.name.clone())
                 .collect(),
             to_human,
+            notice_seq: None,
+            waiting: None,
         };
         Ok((receipt, after))
     }
@@ -1612,6 +1620,7 @@ mod tests {
                     .collect(),
                 base_branch: None,
                 settings: Default::default(),
+                moderator: None,
             }
         }
 

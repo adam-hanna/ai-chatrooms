@@ -76,6 +76,10 @@ pub struct SessionRow {
     pub route: Option<Route>,
     pub started_at: UnixMillis,
     pub ended_at: Option<UnixMillis>,
+    /// M5: the `replace_count` of the member row that the actor read for the
+    /// launch settings of this session (`docs/design-m5.md`, sections 8.2
+    /// and 10.2). A row with a lower value than the member row was replaced.
+    pub replace_count: u32,
 }
 
 /// A turn to write at `TurnStarted`. Its state is `running`.
@@ -132,6 +136,7 @@ fn session_from_row(row: &SqliteRow) -> StoreResult<SessionRow> {
         route: rows::get_opt_enum(row, "route")?,
         started_at: rows::get_i64(row, "started_at")?,
         ended_at: rows::get_opt_i64(row, "ended_at")?,
+        replace_count: rows::get_u32(row, "replace_count")?,
     })
 }
 
@@ -182,7 +187,10 @@ impl SupervisorStore {
     }
 
     /// Writes a session row. The supervisor writes it at the first
-    /// `TurnStarted` of a new session (PRD 6.1).
+    /// `TurnStarted` of a new session (PRD 6.1). M5: `replace_count` is the
+    /// `replace_count` of the member row that the actor read for the launch
+    /// settings of the session, never a new read (`docs/design-m5.md`,
+    /// section 8.2).
     ///
     /// # Errors
     ///
@@ -194,11 +202,13 @@ impl SupervisorStore {
         vendor: &SessionId,
         origin: SessionOrigin,
         route: Route,
+        replace_count: u32,
     ) -> StoreResult<SessionRowId> {
         let id = SessionRowId::new_v7();
         sqlx::query(
-            "INSERT INTO sessions (id, member_id, vendor_session_id, origin, route, started_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sessions (id, member_id, vendor_session_id, origin, route, started_at, \
+               replace_count) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.as_str())
         .bind(member.as_str())
@@ -206,6 +216,7 @@ impl SupervisorStore {
         .bind(origin.as_str())
         .bind(route.as_str())
         .bind(self.clock.now())
+        .bind(replace_count)
         .execute(&self.writer)
         .await
         .map_err(|error| {
@@ -225,7 +236,8 @@ impl SupervisorStore {
     /// Returns a [`StoreError`].
     pub async fn open_session_of(&self, member: &MemberId) -> StoreResult<Option<SessionRow>> {
         let row = sqlx::query(
-            "SELECT id, member_id, vendor_session_id, origin, route, started_at, ended_at \
+            "SELECT id, member_id, vendor_session_id, origin, route, started_at, ended_at, \
+               replace_count \
              FROM sessions WHERE member_id = ? AND ended_at IS NULL",
         )
         .bind(member.as_str())
@@ -662,6 +674,38 @@ mod tests {
         (dir, store, supervisor, a, b)
     }
 
+    /// M5 (`docs/design-m5.md`, sections 8.2 and 10.2): the open of a
+    /// session writes the `replace_count` that the actor gives, and the
+    /// open row reads it back.
+    #[tokio::test]
+    async fn the_open_of_a_session_writes_its_replace_count() {
+        let (_dir, _store, supervisor, a, b) = setup().await;
+        let id = supervisor
+            .open_session(
+                &a.id,
+                &SessionId::from("vendor-a"),
+                SessionOrigin::Started,
+                Route::Subscription,
+                3,
+            )
+            .await
+            .unwrap();
+        let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
+        assert_eq!((open.id, open.replace_count), (id, 3));
+        supervisor
+            .open_session(
+                &b.id,
+                &SessionId::from("vendor-b"),
+                SessionOrigin::Restarted,
+                Route::Subscription,
+                0,
+            )
+            .await
+            .unwrap();
+        let open = supervisor.open_session_of(&b.id).await.unwrap().unwrap();
+        assert_eq!(open.replace_count, 0);
+    }
+
     #[tokio::test]
     async fn a_session_opens_one_time_and_ends() {
         let (_dir, _store, supervisor, a, b) = setup().await;
@@ -669,7 +713,13 @@ mod tests {
 
         let vendor = SessionId::from("vendor-1");
         let id = supervisor
-            .open_session(&a.id, &vendor, SessionOrigin::Started, Route::Subscription)
+            .open_session(
+                &a.id,
+                &vendor,
+                SessionOrigin::Started,
+                Route::Subscription,
+                0,
+            )
             .await
             .unwrap();
         let open = supervisor.open_session_of(&a.id).await.unwrap().unwrap();
@@ -686,6 +736,7 @@ mod tests {
                 route: Some(Route::Subscription),
                 started_at: 0,
                 ended_at: None,
+                replace_count: 0,
             }
         );
         assert!(open.started_at > 0);
@@ -694,7 +745,13 @@ mod tests {
 
         // A second open session of one member is a conflict.
         let error = supervisor
-            .open_session(&a.id, &vendor, SessionOrigin::Started, Route::Subscription)
+            .open_session(
+                &a.id,
+                &vendor,
+                SessionOrigin::Started,
+                Route::Subscription,
+                0,
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, StoreError::Conflict(_)), "{error:?}");
@@ -704,6 +761,7 @@ mod tests {
                 &vendor,
                 SessionOrigin::Started,
                 Route::ApiKey,
+                0,
             )
             .await
             .unwrap_err();
@@ -721,6 +779,7 @@ mod tests {
                 &SessionId::from("vendor-2"),
                 SessionOrigin::Restarted,
                 Route::ApiKey,
+                0,
             )
             .await
             .unwrap();
@@ -776,6 +835,7 @@ mod tests {
                 &SessionId::from("v-adopt"),
                 SessionOrigin::Adopted,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -838,6 +898,7 @@ mod tests {
                 &SessionId::from("v1"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -863,6 +924,7 @@ mod tests {
                 &SessionId::from("v2"),
                 SessionOrigin::Restarted,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -897,6 +959,7 @@ mod tests {
                 &SessionId::from("v1"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -910,6 +973,7 @@ mod tests {
                 &SessionId::from("v2"),
                 SessionOrigin::Restarted,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -962,7 +1026,7 @@ mod tests {
                 (supervisor.clone(), member.clone(), SessionId::from(vendor));
             async move {
                 supervisor
-                    .open_session(&member, &vendor, origin, Route::Subscription)
+                    .open_session(&member, &vendor, origin, Route::Subscription, 0)
                     .await
                     .unwrap()
             }
@@ -1081,7 +1145,7 @@ mod tests {
                 (supervisor.clone(), member.clone(), SessionId::from(vendor));
             async move {
                 supervisor
-                    .open_session(&member, &vendor, origin, Route::Subscription)
+                    .open_session(&member, &vendor, origin, Route::Subscription, 0)
                     .await
                     .unwrap()
             }
@@ -1177,6 +1241,7 @@ mod tests {
                 &SessionId::from("v"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -1301,6 +1366,7 @@ mod tests {
                     &SessionId::from("v"),
                     SessionOrigin::Started,
                     Route::Subscription,
+                    0,
                 )
                 .await
                 .unwrap();
@@ -1364,6 +1430,7 @@ mod tests {
                 &SessionId::from("v"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -1383,6 +1450,7 @@ mod tests {
                 &SessionId::from("v"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -1429,6 +1497,7 @@ mod tests {
                     &SessionId::from(format!("v-{}", member.name)),
                     SessionOrigin::Started,
                     Route::Subscription,
+                    0,
                 )
                 .await
                 .unwrap();
@@ -1478,6 +1547,7 @@ mod tests {
                 &SessionId::from("v"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -1506,6 +1576,7 @@ mod tests {
                 &SessionId::from("v"),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();

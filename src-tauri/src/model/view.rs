@@ -19,7 +19,7 @@ use super::{
     DecisionAction, Effort, Hold, Member, MemberError, MemberId, MemberKind, MemberState, Message,
     MessageKind, PauseReason, PermissionPreset, ProviderId, QueuedContext, Room, RoomId,
     RoomSettings, RoomState, Route, RoutingDecision, RoutingState, Seq, SessionId, StopReason,
-    TemplateId, TurnEventKind, TurnId, TurnState, TurnTrigger, UnixMillis,
+    TemplateId, TurnEventKind, TurnId, TurnState, TurnTrigger, UnixMillis, WaitReason,
 };
 
 /// The serde default of a threshold with no value.
@@ -70,12 +70,26 @@ pub struct RoomSummary {
     /// M3: the count of active agents in `needs_approval`.
     #[serde(default)]
     pub needs_approval: u32,
+    // M5 (`docs/design-m5.md`, section 6.3).
+    /// The count of messages in `needs_routing`: they wait for the moderator.
+    /// `needs_routing` above keeps its name and counts `needs_human`.
+    #[serde(default)]
+    pub waiting: u32,
+    /// The counted delivery turns of the moderator since M5
+    /// (`rooms.moderator_turns`).
+    #[serde(default)]
+    pub moderator_turns: u32,
+    /// The counted delivery turns of the room (`rooms.turns_used`, the M2
+    /// counter of the turn budget).
+    #[serde(default)]
+    pub turns_used: u32,
 }
 
 impl RoomSummary {
     /// The summary of a room row. `members` is the roster of the room (a
     /// removed member does not count), and `needs_routing` the count of its
-    /// messages in `needs_human` (`Store::needs_human_count`).
+    /// messages in `needs_human` (`Store::needs_human_count`). `waiting` is 0:
+    /// add the count of `Store::waiting_count` with [`Self::with_waiting`].
     pub fn from_room(room: &Room, members: &[Member], needs_routing: u32) -> Self {
         Self {
             id: room.id.clone(),
@@ -96,7 +110,18 @@ impl RoomSummary {
                 .iter()
                 .any(|member| member.is_moderator && member.removed_at.is_none()),
             needs_approval: needs_approval_count(members),
+            waiting: 0,
+            moderator_turns: room.moderator_turns,
+            turns_used: room.turns_used,
         }
+    }
+
+    /// The summary with this count of messages in `needs_routing`
+    /// (`Store::waiting_count`, M5).
+    #[must_use]
+    pub fn with_waiting(mut self, waiting: u32) -> Self {
+        self.waiting = waiting;
+        self
     }
 }
 
@@ -165,6 +190,10 @@ pub struct MemberView {
     /// `adopt_session` is set: the worktree is locked.
     #[serde(default)]
     pub adopted: bool,
+    /// M5: the bytes of its prompt, for the size line of the dialog
+    /// (`docs/design-m5.md`, section 6.3).
+    #[serde(default)]
+    pub prompt_bytes: u32,
 }
 
 impl MemberView {
@@ -196,6 +225,7 @@ impl MemberView {
             context: member.status.context,
             queued: member.status.queued,
             adopted: member.adopt_session.is_some(),
+            prompt_bytes: u32::try_from(member.prompt.len()).unwrap_or(u32::MAX),
         }
     }
 }
@@ -266,6 +296,10 @@ pub struct RoutingDecisionView {
     pub to: Vec<MemberId>,
     pub note: Option<String>,
     pub decided_at: UnixMillis,
+    /// M5: the `seq` of the decision notice of a redirect or a refusal
+    /// (`docs/design-m5.md`, section 5.4).
+    #[serde(default)]
+    pub notice_seq: Option<Seq>,
 }
 
 impl RoutingDecisionView {
@@ -277,6 +311,7 @@ impl RoutingDecisionView {
             to: decision.to.clone(),
             note: decision.note.clone(),
             decided_at: decision.decided_at,
+            notice_seq: decision.notice_seq,
         }
     }
 }
@@ -306,6 +341,75 @@ pub struct NewRoom {
     #[serde(default)]
     pub settings: RoomSettings,
     pub agents: Vec<NewAgent>,
+    /// M5: the moderator of the room (`docs/design-m5.md`, section 6.3).
+    /// `create_room` refuses `None` (`ModeratorRequired`). `None` occurs
+    /// only in a template of an earlier version.
+    #[serde(default)]
+    pub moderator: Option<NewModerator>,
+}
+
+impl NewRoom {
+    /// A spec of an earlier version in the form of M5 (`docs/design-m5.md`,
+    /// sections 6.3 and 13.3). The first agent with `is_moderator` moves to
+    /// `moderator`: its name, provider, model, effort, prompt, policy and
+    /// threshold. It leaves `agents`. Each other `is_moderator` becomes
+    /// false. A spec that has a moderator keeps it, and only its flags
+    /// change. Pure: `get_template` and `room_template` call it.
+    #[must_use]
+    pub fn upgraded(mut self) -> NewRoom {
+        if self.moderator.is_none()
+            && let Some(index) = self.agents.iter().position(|agent| agent.is_moderator)
+        {
+            let agent = self.agents.remove(index);
+            self.moderator = Some(NewModerator {
+                name: agent.name,
+                settings: ModeratorSettings {
+                    provider: agent.provider,
+                    model: agent.model,
+                    effort: agent.effort,
+                    prompt: agent.prompt,
+                    context_policy: agent.context_policy,
+                    compact_threshold: agent.compact_threshold,
+                },
+            });
+        }
+        for agent in &mut self.agents {
+            agent.is_moderator = false;
+        }
+        self
+    }
+}
+
+/// M5: the moderator of a [`NewRoom`] (`docs/design-m5.md`, section 6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct NewModerator {
+    /// Matches `[a-z0-9-]{1,24}`. Not `all` or `human`. The default is
+    /// `DEFAULT_MODERATOR_NAME`.
+    pub name: String,
+    pub settings: ModeratorSettings,
+}
+
+/// M5: the settings of the moderator that the user sets for each room
+/// (decision 1 of `docs/design-m5.md`). The role is always
+/// `MODERATOR_ROLE`, and the preset always Ask (section 13.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ModeratorSettings {
+    pub provider: ProviderId,
+    /// `None`: the default of the CLI.
+    pub model: Option<String>,
+    /// `None`: the default of the CLI.
+    pub effort: Option<Effort>,
+    pub prompt: String,
+    /// `None`: the default of the settings (`AgentDefaults.moderator_policy`).
+    #[serde(default)]
+    pub context_policy: Option<ContextPolicy>,
+    /// `None`: 75.
+    #[serde(default)]
+    pub compact_threshold: Option<u8>,
 }
 
 /// One agent of a [`NewRoom`].
@@ -322,7 +426,9 @@ pub struct NewAgent {
     /// `None`: the default of the CLI.
     pub effort: Option<Effort>,
     pub prompt: String,
-    /// At most one agent of a room is the moderator.
+    /// M5: it stays in the type for the specs of earlier versions
+    /// ([`NewRoom::upgraded`]). `create_room` and `add_member` refuse `true`
+    /// (`docs/design-m5.md`, section 6.3).
     #[serde(default)]
     pub is_moderator: bool,
     /// The agent works in its own git worktree (PRD 8.7).
@@ -416,20 +522,24 @@ pub struct RoomPatch {
     pub settings: Option<RoomSettings>,
 }
 
-/// A routing decision of the moderator (bus tools `route` and `dismiss`) or
-/// of the human (`decide_message`).
+/// M5: a gate decision of the moderator (bus tools `allow`, `redirect` and
+/// `refuse`) or of the human (`decide_message`) (`docs/design-m5.md`,
+/// section 6.3). It replaces the M2 drafts `Route` and `Dismiss`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum DecisionDraft {
-    /// `to` holds member names, or `all`.
-    Route {
+    /// Deliver the message to the agents that its sender named.
+    Allow,
+    /// Deliver the message to other members. `to` holds member names, or
+    /// `all`. `reason`: `None` only from the human (decision 12).
+    Redirect {
         to: Vec<String>,
-        note: Option<String>,
+        reason: Option<String>,
     },
-    Dismiss {
-        reason: String,
-    },
+    /// Deliver the message to no member. `reason`: `None` only from the
+    /// human (decision 12).
+    Refuse { reason: Option<String> },
 }
 
 /// A room template in a list.
@@ -525,6 +635,13 @@ pub struct PostReceipt {
     /// room. The bus tool `send` returns it as `to_human`
     /// (`docs/design.md`, section 5.2).
     pub to_human: bool,
+    /// M5: `Some` when the message waits at the gate (`docs/design-m5.md`,
+    /// sections 5.1 and 7.1).
+    #[serde(default)]
+    pub waiting: Option<WaitReason>,
+    /// M5: the `seq` of the decision notice of a redirect or a refusal.
+    #[serde(default)]
+    pub notice_seq: Option<Seq>,
 }
 
 /// The kind of an [`ActivityEvent`].
@@ -615,6 +732,26 @@ pub struct ProviderStatus {
     /// Why the user file of the catalog was not used (section 5.3).
     #[serde(default)]
     pub catalog_note: Option<String>,
+    /// M5 (proposed, P12): the suggestion of the catalog for the model of a
+    /// new moderator (`docs/design-m5.md`, section 14).
+    #[serde(default)]
+    pub moderator_default: Option<ModeratorDefault>,
+}
+
+/// M5 (proposed, P12): the suggestion of the catalog for the model and the
+/// effort of a new moderator of one provider: the key `moderatorDefault` of
+/// `providers.json` (`docs/design-m5.md`, section 14). It is data. The form
+/// uses the model only when the model list of the provider has it, and the
+/// effort only when the model has that level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ModeratorDefault {
+    /// A model ID of the model list of the provider.
+    pub model: String,
+    /// `None`: no suggestion of an effort.
+    #[serde(default)]
+    pub effort: Option<Effort>,
 }
 
 /// How the discovery found the CLI of a provider (`docs/design-m4.md`,
@@ -753,6 +890,8 @@ mod tests {
             compact_threshold: 75,
             prompt_rev: 0,
             adopt_session: None,
+            roster_at: 0,
+            replace_count: 0,
         }
     }
 
@@ -770,7 +909,7 @@ mod tests {
                 "isModerator": false, "hold": null, "cwd": "/repo",
                 "worktreePath": null, "branch": null, "joinedSeq": 0,
                 "contextPolicy": "compact", "compactThreshold": 75, "context": null,
-                "queued": null, "adopted": false
+                "queued": null, "adopted": false, "promptBytes": 1
             })
         );
     }
@@ -802,6 +941,7 @@ mod tests {
             roster_rev: 0,
             brief_rev: 0,
             close_proposal: None,
+            moderator_turns: 0,
         };
         let value = serde_json::to_value(RoomSummary::from_room(&room, &[], 3)).unwrap();
         assert_eq!(
@@ -812,7 +952,7 @@ mod tests {
                     "settings": serde_json::to_value(RoomSettings::default()).unwrap(),
                     "pauseReason": null, "quiet": false, "needsRouting": 3,
                     "readSeq": 0, "closeProposal": null, "hasModerator": false,
-                    "needsApproval": 0 })
+                    "needsApproval": 0, "waiting": 0, "moderatorTurns": 0, "turnsUsed": 0 })
         );
     }
 
@@ -835,6 +975,7 @@ mod tests {
             roster_rev: 0,
             brief_rev: 0,
             close_proposal: None,
+            moderator_turns: 0,
         };
         let mut waiting = member();
         waiting.status = MemberStatus::new(MemberState::NeedsApproval);
@@ -881,6 +1022,7 @@ mod tests {
             roster_rev: 0,
             brief_rev: 0,
             close_proposal: None,
+            moderator_turns: 0,
         };
         let mut moderator = member();
         moderator.is_moderator = true;
@@ -990,5 +1132,202 @@ mod tests {
         assert_eq!(status.catalog_note, None);
         assert!(!status.capabilities.steer);
         assert!(status.capabilities.interrupt);
+        assert_eq!(status.moderator_default, None);
+    }
+
+    fn new_agent(name: &str, is_moderator: bool) -> NewAgent {
+        NewAgent {
+            name: name.into(),
+            role: format!("role of {name}"),
+            provider: ProviderId::from("p"),
+            model: Some(format!("model-{name}")),
+            effort: Some(Effort::Medium),
+            prompt: format!("prompt of {name}"),
+            is_moderator,
+            worktree: true,
+            permission_preset: PermissionPreset::FullAuto,
+            context_policy: Some(ContextPolicy::Restart),
+            compact_threshold: Some(80),
+        }
+    }
+
+    fn new_room(agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
+        NewRoom {
+            name: "n".into(),
+            brief: "b".into(),
+            repo_path: "/repo".into(),
+            base_branch: None,
+            settings: RoomSettings::default(),
+            agents,
+            moderator,
+        }
+    }
+
+    fn moderator_of(name: &str) -> NewModerator {
+        NewModerator {
+            name: name.into(),
+            settings: ModeratorSettings {
+                provider: ProviderId::from("p"),
+                model: Some(format!("model-{name}")),
+                effort: Some(Effort::Medium),
+                prompt: format!("prompt of {name}"),
+                context_policy: Some(ContextPolicy::Restart),
+                compact_threshold: Some(80),
+            },
+        }
+    }
+
+    #[test]
+    fn upgraded_moves_the_marked_agent_to_the_moderator() {
+        let spec = new_room(
+            vec![
+                new_agent("impl", false),
+                new_agent("lead", true),
+                new_agent("rev", false),
+            ],
+            None,
+        );
+        let upgraded = spec.upgraded();
+        assert_eq!(upgraded.moderator, Some(moderator_of("lead")));
+        let names: Vec<&str> = upgraded.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["impl", "rev"]);
+        assert!(upgraded.agents.iter().all(|agent| !agent.is_moderator));
+        // The other agents do not change.
+        assert_eq!(upgraded.agents[0], new_agent("impl", false));
+    }
+
+    #[test]
+    fn upgraded_keeps_a_spec_with_no_marked_agent() {
+        let spec = new_room(vec![new_agent("impl", false)], None);
+        assert_eq!(spec.clone().upgraded(), spec);
+    }
+
+    #[test]
+    fn upgraded_keeps_an_m5_spec() {
+        let spec = new_room(vec![new_agent("impl", false)], Some(moderator_of("mod")));
+        assert_eq!(spec.clone().upgraded(), spec);
+        // A marked agent next to a moderator stays an agent with no mark.
+        let odd = new_room(vec![new_agent("lead", true)], Some(moderator_of("mod")));
+        let upgraded = odd.upgraded();
+        assert_eq!(upgraded.moderator, Some(moderator_of("mod")));
+        assert_eq!(upgraded.agents, vec![new_agent("lead", false)]);
+    }
+
+    #[test]
+    fn upgraded_takes_the_first_of_two_marked_agents() {
+        let spec = new_room(vec![new_agent("one", true), new_agent("two", true)], None);
+        let upgraded = spec.upgraded();
+        assert_eq!(upgraded.moderator, Some(moderator_of("one")));
+        assert_eq!(upgraded.agents, vec![new_agent("two", false)]);
+    }
+
+    #[test]
+    fn an_m4_spec_reads_with_no_moderator() {
+        let spec: NewRoom = serde_json::from_value(json!({
+            "name": "n", "brief": "", "repoPath": "/r", "agents": []
+        }))
+        .unwrap();
+        assert_eq!(spec.moderator, None);
+    }
+
+    #[test]
+    fn the_m5_view_types_have_the_json_of_the_design() {
+        assert_eq!(
+            serde_json::to_value(DecisionDraft::Allow).unwrap(),
+            json!({ "action": "allow" })
+        );
+        assert_eq!(
+            serde_json::to_value(DecisionDraft::Redirect {
+                to: vec!["tester".into()],
+                reason: Some("r".into())
+            })
+            .unwrap(),
+            json!({ "action": "redirect", "to": ["tester"], "reason": "r" })
+        );
+        assert_eq!(
+            serde_json::to_value(DecisionDraft::Refuse { reason: None }).unwrap(),
+            json!({ "action": "refuse", "reason": null })
+        );
+        let draft: DecisionDraft =
+            serde_json::from_value(json!({ "action": "refuse", "reason": "no" })).unwrap();
+        assert_eq!(
+            draft,
+            DecisionDraft::Refuse {
+                reason: Some("no".into())
+            }
+        );
+        // An M4 receipt reads with no wait and no decision notice.
+        let receipt: PostReceipt =
+            serde_json::from_value(json!({ "seq": 4, "deliveredTo": [], "toHuman": false }))
+                .unwrap();
+        assert_eq!(receipt.waiting, None);
+        assert_eq!(receipt.notice_seq, None);
+        let receipt = PostReceipt {
+            seq: 4,
+            delivered_to: Vec::new(),
+            to_human: false,
+            waiting: Some(WaitReason::ModeratorUnavailable),
+            notice_seq: Some(5),
+        };
+        assert_eq!(
+            serde_json::to_value(&receipt).unwrap(),
+            json!({ "seq": 4, "deliveredTo": [], "toHuman": false,
+                    "waiting": "moderator_unavailable", "noticeSeq": 5 })
+        );
+        let moderator = moderator_of("mod");
+        assert_eq!(
+            serde_json::to_value(&moderator).unwrap(),
+            json!({ "name": "mod", "settings": {
+                "provider": "p", "model": "model-mod", "effort": "medium",
+                "prompt": "prompt of mod", "contextPolicy": "restart",
+                "compactThreshold": 80 } })
+        );
+        let default: ModeratorDefault =
+            serde_json::from_value(json!({ "model": "m", "effort": "low" })).unwrap();
+        assert_eq!(
+            default,
+            ModeratorDefault {
+                model: "m".into(),
+                effort: Some(Effort::Low)
+            }
+        );
+    }
+
+    #[test]
+    fn an_m4_decision_view_reads_with_no_notice() {
+        let view: RoutingDecisionView = serde_json::from_value(json!({
+            "decidedBy": "m", "action": "route", "to": ["a"], "note": null, "decidedAt": 3
+        }))
+        .unwrap();
+        assert_eq!(view.notice_seq, None);
+        assert_eq!(view.action, DecisionAction::Route);
+    }
+
+    #[test]
+    fn room_summary_copies_the_m5_counts_of_the_room() {
+        let room = Room {
+            id: RoomId::from("r1"),
+            name: "n".into(),
+            brief: String::new(),
+            repo_path: None,
+            state: RoomState::Running,
+            next_seq: 1,
+            created_at: 5,
+            base_branch: None,
+            settings: RoomSettings::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 9,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
+            moderator_turns: 4,
+        };
+        let summary = RoomSummary::from_room(&room, &[], 0).with_waiting(2);
+        assert_eq!(summary.turns_used, 9);
+        assert_eq!(summary.moderator_turns, 4);
+        assert_eq!(summary.waiting, 2);
+        assert_eq!(MemberView::from_member(&member(), 0).prompt_bytes, 1);
     }
 }

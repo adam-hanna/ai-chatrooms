@@ -112,6 +112,23 @@ pub enum RoomEventKind {
     /// section 20.7): the room existed before the trust of a repository,
     /// so its agents now start as "not trusted".
     RepoTrustNotice,
+    // M5 (`docs/design-m5.md`, section 6.1).
+    /// A moderator was added to a room that had none, or was replaced.
+    ModeratorSet {
+        member: MemberId,
+        replaced: bool,
+    },
+    /// The migration adds it one time to each room with an active agent
+    /// (`docs/design-m5.md`, section 8.1).
+    GateNotice,
+    /// The app replaced the moderator of an M2 to M4 room at the first start
+    /// of the room on M5 (`docs/design-m5.md`, section 13.6). The path and
+    /// the branch are those of its row.
+    EarlierModeratorReplaced {
+        member: MemberId,
+        worktree_path: Option<String>,
+        branch: Option<String>,
+    },
 }
 
 impl RoomEventKind {
@@ -140,6 +157,9 @@ impl RoomEventKind {
             Self::FullAutoNotice { .. } => "full_auto_notice",
             Self::RouteChanged { .. } => "route_changed",
             Self::RepoTrustNotice => "repo_trust_notice",
+            Self::ModeratorSet { .. } => "moderator_set",
+            Self::GateNotice => "gate_notice",
+            Self::EarlierModeratorReplaced { .. } => "earlier_moderator_replaced",
         }
     }
 }
@@ -231,10 +251,20 @@ mod tests {
                 members: vec![m.clone()],
             },
             RoomEventKind::RouteChanged {
-                member: m,
+                member: m.clone(),
                 route: Route::ApiKey,
             },
             RoomEventKind::RepoTrustNotice,
+            RoomEventKind::ModeratorSet {
+                member: m.clone(),
+                replaced: true,
+            },
+            RoomEventKind::GateNotice,
+            RoomEventKind::EarlierModeratorReplaced {
+                member: m,
+                worktree_path: Some("/repo/.aichatrooms/worktrees/r/lead".to_owned()),
+                branch: None,
+            },
         ]
     }
 
@@ -294,5 +324,30 @@ mod tests {
         let kind: RoomEventKind =
             serde_json::from_value(json!({ "type": "repo_trust_notice" })).unwrap();
         assert_eq!(kind, RoomEventKind::RepoTrustNotice);
+    }
+
+    #[test]
+    fn the_m5_events_have_their_texts_and_camel_case_fields() {
+        // The M5 migration writes this payload (`docs/design-m5.md`, 8.1).
+        let kind: RoomEventKind = serde_json::from_value(json!({ "type": "gate_notice" })).unwrap();
+        assert_eq!(kind, RoomEventKind::GateNotice);
+        assert_eq!(
+            serde_json::to_value(RoomEventKind::EarlierModeratorReplaced {
+                member: MemberId::from("m"),
+                worktree_path: Some("/w".to_owned()),
+                branch: Some("b".to_owned()),
+            })
+            .unwrap(),
+            json!({ "type": "earlier_moderator_replaced", "member": "m",
+                    "worktreePath": "/w", "branch": "b" })
+        );
+        assert_eq!(
+            serde_json::to_value(RoomEventKind::ModeratorSet {
+                member: MemberId::from("m"),
+                replaced: false,
+            })
+            .unwrap(),
+            json!({ "type": "moderator_set", "member": "m", "replaced": false })
+        );
     }
 }

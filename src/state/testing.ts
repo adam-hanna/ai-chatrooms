@@ -31,6 +31,10 @@ export function summary(change: Partial<RoomSummary> = {}): RoomSummary {
     closeProposal: null,
     hasModerator: false,
     needsApproval: 0,
+    // M5 (docs/design-m5.md, section 6.3).
+    waiting: 0,
+    moderatorTurns: 0,
+    turnsUsed: 0,
     ...change,
   };
 }
@@ -63,6 +67,8 @@ export function member(id: string, change: Partial<MemberView> = {}): MemberView
     context: null,
     queued: null,
     adopted: false,
+    // M5 (docs/design-m5.md, section 6.3).
+    promptBytes: 0,
     ...change,
   };
 }
@@ -151,6 +157,8 @@ export function provider(id: string, change: Partial<ProviderStatus> = {}): Prov
     apiKeyFallback: false,
     texts: { presetHelp: {}, settingsNote: null, adoptNote: null, approvalNote: null },
     catalogNote: null,
+    // M5 (docs/design-m5.md, section 14).
+    moderatorDefault: null,
     ...change,
   };
 }

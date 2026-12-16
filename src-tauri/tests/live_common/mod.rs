@@ -750,6 +750,7 @@ impl Rig {
                 .collect(),
             base_branch: None,
             settings: Default::default(),
+            moderator: None,
         };
         let snapshot = hub.create_room(spec).await.unwrap();
         let agents = agents

@@ -452,6 +452,7 @@ describe("actions", () => {
       agents: [],
       baseBranch: null,
       settings: DEFAULT_ROOM_SETTINGS,
+      moderator: null,
     };
     let created: Promise<unknown> = Promise.resolve();
     await settle(() => {
@@ -486,6 +487,7 @@ describe("actions", () => {
         agents: [],
         baseBranch: null,
         settings: DEFAULT_ROOM_SETTINGS,
+        moderator: null,
       });
     });
     // Handle the rejection before it occurs, so that it is never unhandled.
@@ -502,8 +504,15 @@ describe("actions", () => {
 
     const sent = hook.result.current.actions.postMessage(draft);
     expect(core.calls("postMessage")).toEqual([[ROOM_ID, draft]]);
-    core.resolve("postMessage", { seq: 4, deliveredTo: ["impl"], toHuman: false });
-    await expect(sent).resolves.toEqual({ seq: 4, deliveredTo: ["impl"], toHuman: false });
+    const receipt = {
+      seq: 4,
+      deliveredTo: ["impl"],
+      toHuman: false,
+      waiting: null,
+      noticeSeq: null,
+    };
+    core.resolve("postMessage", receipt);
+    await expect(sent).resolves.toEqual(receipt);
 
     const refused = hook.result.current.actions.postMessage(draft);
     core.reject("postMessage", { kind: "invalid", message: "unknown member" });

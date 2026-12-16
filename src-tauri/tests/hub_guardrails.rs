@@ -179,6 +179,7 @@ impl Harness {
                     compact_threshold: None,
                 })
                 .collect(),
+            moderator: None,
         };
         let snapshot = hub.create_room(spec).await.unwrap();
         let room = store.room(&snapshot.room.id).await.unwrap().unwrap();
@@ -320,6 +321,7 @@ impl Harness {
                 &SessionId::from(format!("session-{name}")),
                 SessionOrigin::Started,
                 Route::Subscription,
+                0,
             )
             .await
             .unwrap();
@@ -1057,8 +1059,8 @@ async fn a_moderator_whose_only_delivery_is_decided_gets_nothing_and_the_room_do
             },
             h.room.id.clone(),
             asked,
-            DecisionDraft::Dismiss {
-                reason: "not needed".into(),
+            DecisionDraft::Refuse {
+                reason: Some("not needed".into()),
             },
         )
         .await
@@ -1183,9 +1185,9 @@ async fn a_route_to_the_moderator_in_its_turn_wakes_the_slot_waiters() {
             },
             h.room.id.clone(),
             asked,
-            DecisionDraft::Route {
+            DecisionDraft::Redirect {
                 to: vec!["m".into()],
-                note: None,
+                reason: None,
             },
         )
         .await

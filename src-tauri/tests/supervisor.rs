@@ -985,6 +985,7 @@ impl Harness {
             // Some tests post the same body two times on purpose. The
             // duplicate check (PRD 7.5, #220) has its own tests.
             settings,
+            moderator: None,
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let ids = snapshot
@@ -2303,7 +2304,7 @@ async fn the_manager_resumes_an_agent_with_a_session_and_starts_one_with_none() 
     let vendor = SessionId::from("vendor-session-of-a");
     h.store
         .supervisor()
-        .open_session(&a, &vendor, SessionOrigin::Started, Route::Subscription)
+        .open_session(&a, &vendor, SessionOrigin::Started, Route::Subscription, 0)
         .await
         .unwrap();
     let seq = h.post(&room.id, "a", "for a").await;

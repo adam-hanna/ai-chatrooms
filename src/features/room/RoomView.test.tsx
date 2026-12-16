@@ -308,10 +308,10 @@ describe("the M2 props of the parts", () => {
     renderRoom({ calls, room: cache({ events }) }, { needsRouting: 2 });
     expect(seen.timeline?.events).toBe(events);
     expect(seen.timeline?.room.needsRouting).toBe(2);
-    await seen.timeline?.onDecide(3, { action: "dismiss", reason: "done" });
+    await seen.timeline?.onDecide(3, { action: "refuse", reason: "done" });
     await seen.timeline?.onContinue(4);
     await seen.timeline?.onAnswerClose(false);
-    expect(calls.decide).toHaveBeenCalledWith(3, { action: "dismiss", reason: "done" });
+    expect(calls.decide).toHaveBeenCalledWith(3, { action: "refuse", reason: "done" });
     expect(calls.continueMessage).toHaveBeenCalledWith(4);
     expect(calls.answerClose).toHaveBeenCalledWith(false);
   });

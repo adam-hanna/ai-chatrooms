@@ -8297,6 +8297,7 @@ mod tests {
                     }],
                     base_branch: None,
                     settings: Default::default(),
+                    moderator: None,
                 })
                 .await
                 .unwrap();
@@ -10159,14 +10160,26 @@ mod tests {
                 // Issue #352, item 2: the M2 rate-limit rule holds for a late
                 // held turn. A failed end with a rate limit and no Stop turn
                 // makes the member `held` (or `error` after too many limits).
+                // Issue #400: with `release_owed`, the same step drops the
+                // driver and launches it again (design-m4 6.3). "A
+                // rate-limited hold stays over the launch, as for a reload
+                // (#248)" (design-m4 16, "The gate launches the new
+                // driver"): the member is `starting` and keeps the hold for
+                // the end of the launch.
                 if late_end
                     && self.rate_step
                     && !self.stop_was_asked
                     && !self.m.steer.steer_held()
                     && self.m.cli_turn.is_none()
                 {
+                    let kept = self.m.state() == MemberState::Starting
+                        && effects.contains(&Effect::DropDriver)
+                        && self
+                            .m
+                            .kept_rate_hold
+                            .is_some_and(|hold| hold.reason == HoldReason::RateLimited);
                     assert!(
-                        matches!(self.m.state(), MemberState::Held | MemberState::Error),
+                        kept || matches!(self.m.state(), MemberState::Held | MemberState::Error),
                         "a rate-limited late held turn gives no hold: {:?}, {effects:?}",
                         self.m
                     );
@@ -11816,6 +11829,43 @@ mod tests {
                 world.act(action, choice);
             }
             world.settle(&[]);
+        }
+
+        /// Issue #400: the shrunk case of the steer property. A late held
+        /// turn on the key route ends failed with a rate limit while a
+        /// release of the route is owed. The machine sets the hold, then
+        /// drops the driver and launches it again in the same step, and
+        /// keeps the hold over the launch (design-m4 16, "The gate launches
+        /// the new driver"). Before the fix the model wanted `held` at once.
+        #[test]
+        fn a_late_rate_limited_turn_keeps_the_hold_over_the_release() {
+            let mut world = World::with(false, Setup(28));
+            world.give(Input::Begin);
+            for (action, choice) in [
+                (4, 128),
+                (0, 43),
+                (64, 2),
+                (190, 0),
+                (138, 2),
+                (28, 4),
+                (104, 0),
+                (0, 3),
+                (20, 164),
+                (230, 0),
+                (46, 0),
+                (160, 149),
+                (116, 0),
+                (19, 6),
+                (218, 1),
+                (20, 153),
+                (106, 0),
+                (6, 0),
+            ] {
+                world.steer_act(action, choice);
+            }
+            assert_eq!(world.m.state(), MemberState::Starting);
+            world.settle(&[]);
+            world.finish();
         }
 
         proptest! {

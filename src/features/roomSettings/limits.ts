@@ -13,6 +13,8 @@ export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
   turnBudget: null,
   duplicateWindowSecs: 60,
   routingTimeoutSecs: 300,
+  moderatorTurnsPerHour: 120,
+  waitingPerAgent: 5,
 };
 
 /** The range of each setting. The hub refuses a value outside it. */
@@ -23,4 +25,6 @@ export const SETTINGS_LIMITS: SettingsLimits = {
   turnBudget: { min: 1, max: 100_000 },
   duplicateWindowSecs: { min: 0, max: 3600 },
   routingTimeoutSecs: { min: 30, max: 86_400 },
+  moderatorTurnsPerHour: { min: 1, max: 600 },
+  waitingPerAgent: { min: 1, max: 50 },
 };

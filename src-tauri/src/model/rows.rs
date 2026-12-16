@@ -43,6 +43,9 @@ pub struct Room {
     pub brief_rev: u32,
     /// The `seq` of an open close proposal (`docs/design-m2.md`, section 5.8).
     pub close_proposal: Option<Seq>,
+    /// M5: the counted delivery turns of the moderator since M5
+    /// (`docs/design-m5.md`, section 8.1). They also count in `turns_used`.
+    pub moderator_turns: u32,
 }
 
 /// A member of a room: an agent or the human.
@@ -94,6 +97,16 @@ pub struct Member {
     /// The vendor ID of an adopted session (section 9). It stays as a
     /// record after the adoption.
     pub adopt_session: Option<SessionId>,
+    // M5 (`docs/design-m5.md`, section 8.1).
+    /// The `roster_rev` of the room when the role or the prompt of this
+    /// member last changed, or when it joined (section 12.3). An agent gets
+    /// the prompt of this member in its next turn input when it has seen an
+    /// earlier roster.
+    pub roster_at: u32,
+    /// Raised at each replace of the moderator (section 10.2). The session
+    /// row of the member has the value that its start read: a session with a
+    /// lower value was replaced.
+    pub replace_count: u32,
 }
 
 /// What the first turn of a late joiner holds (PRD F2): `members.catch_up_json`.
@@ -245,9 +258,14 @@ pub struct RoutingDecision {
     pub action: DecisionAction,
     /// The recipients of a route. Empty for the other actions.
     pub to: Vec<MemberId>,
-    /// The note of a route, or the reason of a dismiss.
+    /// The note of a route, or the reason of a dismiss. M5: the reason of a
+    /// gate decision.
     pub note: Option<String>,
     pub decided_at: UnixMillis,
+    /// M5: the `seq` of the decision notice of a redirect or a refusal
+    /// (`docs/design-m5.md`, section 5.4). `None` in rows of M2 to M4 and for
+    /// `allow`.
+    pub notice_seq: Option<Seq>,
 }
 
 /// A row of `room_events` (`docs/design-m2.md`, section 3.4).

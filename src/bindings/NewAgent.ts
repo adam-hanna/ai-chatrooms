@@ -21,7 +21,9 @@ model: string | null,
  */
 effort: Effort | null, prompt: string, 
 /**
- * At most one agent of a room is the moderator.
+ * M5: it stays in the type for the specs of earlier versions
+ * ([`NewRoom::upgraded`]). `create_room` and `add_member` refuse `true`
+ * (`docs/design-m5.md`, section 6.3).
  */
 isModerator: boolean, 
 /**

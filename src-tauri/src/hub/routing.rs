@@ -841,7 +841,8 @@ mod tests {
             let first_bad = bare.iter().find(|n| {
                 if **n == ALL_MEMBERS { !is_human } else { !active(n) }
             });
-            if kind == MessageKind::System {
+            // M5: `decision` is refused as `system` is.
+            if matches!(kind, MessageKind::System | MessageKind::Decision) {
                 prop_assert!(matches!(result, Err(HubError::KindNotAllowed(_))));
                 return Ok(());
             }
