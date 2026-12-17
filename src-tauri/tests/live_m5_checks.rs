@@ -1061,8 +1061,8 @@ fn codex_launch_faults(params: &Value, cwd: &Path) -> Vec<String> {
 
 /// The bash script that adds the three keys of design-m5 18 to the thread
 /// `config` of each `thread/start` line on its stdin, then runs `inner` with
-/// the same arguments. The Codex driver of `develop` does not send the keys
-/// yet (issue 1.2 of M5), so the test adds them itself for L2 and L4: those
+/// the same arguments. The test was built before the Codex driver sent the
+/// keys (issue 1.2 of M5), so it adds them itself for L2 and L4: those
 /// groups do not test the default of Codex, and only the control turn of L3
 /// then has the agent tools on. `perl` writes each line at once (`$| = 1`),
 /// because the driver waits for each reply.
@@ -2547,8 +2547,16 @@ impl Raw {
     }
 }
 
-/// The thread `config` of the keys: each key of `keys` with `false`.
+/// The thread `config` of the keys: each key of `keys` with `false`, and no
+/// other key of [`AGENT_KEYS`]. The driver sends all three keys since issue
+/// 1.2 of M5, so the control turn of L3.3 and each turn of `l3k` remove the
+/// others first.
 fn with_keys(mut params: Value, keys: &[&str]) -> Value {
+    if let Some(config) = params["config"].as_object_mut() {
+        for key in AGENT_KEYS {
+            config.remove(key);
+        }
+    }
     for key in keys {
         params["config"][*key] = json!(false);
     }
@@ -3940,7 +3948,8 @@ fn fake_cli(provider: &str) -> PathBuf {
 /// script of the keys for Codex), as the live run starts the real CLIs.
 /// Then the code of the live run reads the recordings:
 /// [`recorded_launch_facts`] and [`claude_reason_seen`]. The second round
-/// of each CLI breaks the launch (the trust "trusted", no keys) and the
+/// of each CLI breaks the launch (the trust "trusted", no script of the
+/// keys: the driver sends them itself since issue 1.2 of M5) and the
 /// reason, and each check must then fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m5_checks_0_the_live_branches_on_the_fake_clis() {
@@ -4097,8 +4106,10 @@ async fn m5_checks_0_the_live_branches_on_the_fake_clis() {
             assert!(facts.is_ok(), "{facts:?}");
         } else {
             let faults = facts.unwrap_err();
+            // Since issue 1.2 of M5 the driver sends the keys itself, also
+            // with no script of the keys.
             assert!(
-                faults.contains("is not `untrusted`") && faults.contains("design-m5 18"),
+                faults.contains("is not `untrusted`") && !faults.contains("design-m5 18"),
                 "{faults}"
             );
         }

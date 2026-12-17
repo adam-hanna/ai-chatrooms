@@ -66,6 +66,9 @@ struct Harness {
     manager: Arc<ProcessManager>,
     factory: Arc<CodexFactory>,
     env: Arc<AgentEnv>,
+    /// The program of the shared process: the fake CLI, or the stand-in of
+    /// [`Harness::with_helper_items`].
+    executable: PathBuf,
 }
 
 impl Harness {
@@ -98,7 +101,57 @@ impl Harness {
                 options,
             ),
             env: Arc::new(AgentEnv::from_vars(env)),
+            executable: fake_cli(),
         }
+    }
+
+    /// M5 (design-m5 18): the fake CLI behind a filter of its stdout. When
+    /// the file `helper` of the directory exists, the filter reads its tool
+    /// names and deletes it. Before the next text delta `working` (the turn
+    /// `hang`) it sends one `collabAgentToolCall` item for each name, with
+    /// the shape of the live item of L3.3 (`docs/drivers.md`, "M5 live
+    /// checks (#382)"): an ID that starts with `exec-` (code mode) and no
+    /// receiver at `item/started`. The filter writes its own pid to `pids`.
+    async fn with_helper_items(vars: &[(&str, &str)]) -> Self {
+        let mut harness = Self::new(vars).await;
+        let script = harness.dir.path().join("codex-with-helper-items");
+        let fake = fake_cli();
+        let text = format!(
+            r#"#!/bin/sh
+dir=${{FAKE_CODEX_DIR:?}}
+printf '%s\n' "$$" >>"$dir/pids"
+'{fake}' "$@" | while IFS= read -r line; do
+	case "$line" in
+	*'"delta":"working"'*)
+		if [ -f "$dir/helper" ]; then
+			tools=$(cat "$dir/helper")
+			rm -f "$dir/helper"
+			thread=$(printf '%s\n' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+			turn=$(printf '%s\n' "$line" | sed -n 's/.*"turnId":"\([^"]*\)".*/\1/p')
+			n=0
+			for tool in $tools; do
+				n=$((n + 1))
+				printf '{{"method":"item/started","params":{{"item":{{"type":"collabAgentToolCall","id":"exec-%s-%s","tool":"%s","status":"inProgress","senderThreadId":"%s","receiverThreadIds":[],"prompt":"SECRET prompt of the helper","model":null,"reasoningEffort":null,"agentsStates":{{}}}},"threadId":"%s","turnId":"%s"}},"emittedAtMs":1}}\n' "$turn" "$n" "$tool" "$thread" "$thread" "$turn"
+			done
+		fi
+		;;
+	esac
+	printf '%s\n' "$line"
+done
+"#,
+            fake = fake.display()
+        );
+        std::fs::write(&script, text).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        harness.executable = script;
+        harness
+    }
+
+    /// The next turn `hang` gets one helper item for each tool.
+    fn helper_items(&self, tools: &[&str]) {
+        std::fs::write(self.dir.path().join("helper"), tools.join(" ")).unwrap();
     }
 
     fn context(&self) -> (DriverContext, mpsc::Receiver<DriverEvent>) {
@@ -111,7 +164,7 @@ impl Harness {
         let spawner: Arc<dyn ProcessSpawner> = self.manager.clone();
         let ctx = DriverContext {
             member: MemberId::new_v7(),
-            executable: fake_cli(),
+            executable: self.executable.clone(),
             env: Arc::clone(&self.env),
             spawner,
             scratch_dir: self.scratch_dir(),
@@ -3449,5 +3502,254 @@ async fn list_and_describe_sessions_read_thread_list_and_thread_read() {
         Err(DriverError::UnknownSession(_))
     ));
     driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+// M5 (`docs/design-m5.md`, section 18): the helper agents of Codex.
+
+/// The keys of design-m5 18, each `false`, in the `config` of `request`.
+fn assert_helper_keys_off(request: &Value) {
+    for key in [
+        "agents.enabled",
+        "features.multi_agent",
+        "features.multi_agent_v2",
+    ] {
+        assert_eq!(request["params"]["config"][key], false, "{key}");
+    }
+}
+
+/// `true` when the event channel closed with no more event: the forwarder
+/// of the member ended.
+async fn channel_ends(events: &mut mpsc::Receiver<DriverEvent>) -> bool {
+    tokio::time::timeout(LIMIT, events.recv())
+        .await
+        .unwrap()
+        .is_none()
+}
+
+/// A `spawnAgent` item: `turn/interrupt` for its turn, the stop of the
+/// shared process, `Error { HelperAgentStarted }` as the last event of its
+/// member (after the transcript row of the item, #374), and `StoppedByApp`
+/// as the last event of each other member, with no `Exited` and no
+/// `TurnCompleted`. A second `spawnAgent` item of the same stop gives no
+/// second interrupt and no second error. A call that is pending at the stop
+/// returns its error after `StoppedByApp`. The next start or resume runs on
+/// a new process, with the keys again.
+#[tokio::test]
+async fn a_helper_agent_stops_the_process_and_each_driver_reports_a_stop_of_the_app() {
+    let harness = Harness::with_helper_items(&[("FAKE_CODEX_SILENT", "thread/read")]).await;
+    let (mut a, mut a_events, a_session) = started(&harness).await;
+    // B reads its events as the supervisor does, through a channel of one
+    // event: its forwarder waits for each read.
+    let (b_ctx, mut b_events) = harness.context_with(1);
+    let mut b = harness.factory.create(b_ctx).await.unwrap();
+    let b_session = b.start(&harness.config()).await.unwrap();
+    assert!(matches!(
+        b_events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    let (mut c, mut c_events) = harness.driver().await;
+    let first_pid = harness.factory.server_pid().await.unwrap();
+    for request in harness.requests("thread/start") {
+        assert_helper_keys_off(&request);
+    }
+
+    // B has a running turn. Its text delta fills its channel, unread.
+    b.prompt(input("hang")).await.unwrap();
+    assert!(matches!(
+        next(&mut b_events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    let deadline = Instant::now() + LIMIT;
+    while b_events.is_empty() {
+        assert!(Instant::now() < deadline, "no text delta of B");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // A starts a helper agent, twice, while B waits for a `thread/read`
+    // that gets no answer. B reads one event each second while its call is
+    // pending, and at the end of the call first each event in the channel,
+    // as the actor of the supervisor does (`docs/design.md`, section 4.2).
+    // The stop ends before the first read, so the forwarder of B still waits
+    // with `StoppedByApp` when the call gets its error.
+    harness.helper_items(&["spawnAgent", "spawnAgent"]);
+    let a_turn = a.prompt(input("hang")).await.unwrap();
+    let listed = SessionId::from("listed-thread");
+    let b_side = async {
+        let mut log = Vec::new();
+        let call = b.describe_session(&listed);
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut call => {
+                    while let Ok(event) = b_events.try_recv() {
+                        log.push(Ok(event));
+                    }
+                    log.push(Err(result));
+                    return log;
+                }
+                () = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if let Ok(event) = b_events.try_recv() {
+                        log.push(Ok(event));
+                    }
+                }
+            }
+        }
+    };
+    let (b_log, a_got) = tokio::join!(
+        b_side,
+        until(&mut a_events, |event| {
+            matches!(event, DriverEvent::Error { .. })
+        }),
+    );
+    // B: `StoppedByApp` is its last event, with no `TurnCompleted` and no
+    // `Exited`, and it comes before the error of the pending call.
+    assert_eq!(b_log.len(), 3, "{b_log:?}");
+    assert!(matches!(b_log[0], Ok(DriverEvent::TextDelta { .. })));
+    assert!(matches!(b_log[1], Ok(DriverEvent::StoppedByApp)));
+    assert!(matches!(b_log[2], Err(Err(DriverError::Exited { .. }))));
+    assert!(channel_ends(&mut b_events).await);
+
+    // A: the turn, the row of the item, then the error, and nothing after it.
+    assert_eq!(
+        a_got,
+        [
+            DriverEvent::TurnStarted {
+                turn_id: a_turn.clone()
+            },
+            DriverEvent::ToolCall {
+                id: format!(
+                    "exec-{}-1",
+                    harness.requests("turn/interrupt")[0]["params"]["turnId"]
+                        .as_str()
+                        .unwrap()
+                ),
+                name: "collabAgentToolCall".into(),
+                input: json!({ "tool": "spawnAgent" }),
+            },
+            DriverEvent::Error {
+                message: "Codex started a helper agent although the app turned them off. \
+                    The app stopped Codex to end the helper agent. The other Codex agents \
+                    start again by themselves. Click Retry to start this agent again."
+                    .into(),
+                kind: ErrorKind::HelperAgentStarted,
+                recoverable: false,
+            },
+        ]
+    );
+    assert!(channel_ends(&mut a_events).await);
+    // A driver with no thread gets `StoppedByApp` too.
+    assert_eq!(next(&mut c_events).await, DriverEvent::StoppedByApp);
+    assert!(channel_ends(&mut c_events).await);
+
+    // One interrupt, for the turn of A, before the stop. The process ended.
+    let interrupts = harness.requests("turn/interrupt");
+    assert_eq!(interrupts.len(), 1, "{interrupts:?}");
+    assert_eq!(interrupts[0]["params"]["threadId"], a_session.as_str());
+    assert_eq!(
+        harness.interrupted(),
+        [interrupts[0]["params"]["turnId"].as_str().unwrap()]
+    );
+    let deadline = Instant::now() + LIMIT;
+    while platform::facts(first_pid).is_some() {
+        assert!(Instant::now() < deadline, "the process did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Each call of an old driver fails as after an exit.
+    assert!(matches!(
+        a.prompt(input("again")).await,
+        Err(DriverError::Exited { .. })
+    ));
+    assert!(matches!(
+        c.start(&harness.config()).await,
+        Err(DriverError::Exited { .. })
+    ));
+
+    // The next resume of each member starts a new process, with the keys.
+    let (mut d, mut d_events) = harness.driver().await;
+    let second_pid = harness.factory.server_pid().await.unwrap();
+    assert_ne!(second_pid, first_pid);
+    d.resume(&harness.config(), &b_session).await.unwrap();
+    assert!(matches!(
+        next(&mut d_events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    let (mut e, mut e_events) = harness.driver().await;
+    e.resume(&harness.config(), &a_session).await.unwrap();
+    assert!(matches!(
+        next(&mut e_events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    assert_eq!(harness.factory.server_pid().await, Some(second_pid));
+    let resumes = harness.requests("thread/resume");
+    assert_eq!(resumes.len(), 2);
+    for request in resumes {
+        assert_helper_keys_off(&request);
+    }
+    while e_events.try_recv().is_ok() {}
+    let (_, _, got) = turn(&mut e, &mut e_events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    for driver in [&mut a, &mut b, &mut c, &mut d, &mut e] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// A `collabAgentToolCall` item with another tool: no helper exists. Only
+/// the turn stops (`turn/interrupt`, the turn ends `Failed`), with a
+/// recoverable error after the row of the item. The process runs on.
+#[tokio::test]
+async fn a_helper_agent_tool_other_than_spawn_agent_stops_only_the_turn() {
+    let harness = Harness::with_helper_items(&[]).await;
+    let (mut a, mut a_events, _) = started(&harness).await;
+    let pid = harness.factory.server_pid().await.unwrap();
+    harness.helper_items(&["wait", "closeAgent"]);
+    let a_input = input("hang");
+    let a_id = a_input.id.clone();
+    let a_turn = a.prompt(a_input).await.unwrap();
+    let got = until(&mut a_events, is_completed).await;
+    let errors: Vec<&DriverEvent> = got
+        .iter()
+        .filter(|event| matches!(event, DriverEvent::Error { .. }))
+        .collect();
+    assert_eq!(
+        errors,
+        [&DriverEvent::Error {
+            message: "Codex called a helper-agent tool although the app turned them off. \
+                No helper agent runs. The app stopped the turn."
+                .into(),
+            kind: ErrorKind::Other,
+            recoverable: true,
+        }]
+    );
+    let calls: Vec<&DriverEvent> = got
+        .iter()
+        .filter(|event| matches!(event, DriverEvent::ToolCall { .. }))
+        .collect();
+    assert_eq!(calls.len(), 2, "{got:?}");
+    let first_call = got
+        .iter()
+        .position(|event| matches!(event, DriverEvent::ToolCall { .. }))
+        .unwrap();
+    let error = got
+        .iter()
+        .position(|event| matches!(event, DriverEvent::Error { .. }))
+        .unwrap();
+    assert!(first_call < error, "{got:?}");
+    assert_eq!(
+        got.last().unwrap(),
+        &DriverEvent::TurnCompleted {
+            turn_id: a_turn,
+            stop: StopReason::Failed,
+            inputs: vec![a_id],
+        }
+    );
+    assert_eq!(harness.requests("turn/interrupt").len(), 1);
+    // No stop: the same process runs the next turn.
+    let (_, _, got) = turn(&mut a, &mut a_events, "hello").await;
+    assert_eq!(completed_of(&got).1, StopReason::Completed);
+    assert_eq!(harness.factory.server_pid().await, Some(pid));
+    a.shutdown().await.unwrap();
     harness.assert_clean().await;
 }

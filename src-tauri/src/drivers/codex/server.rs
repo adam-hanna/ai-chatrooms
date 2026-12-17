@@ -65,6 +65,26 @@
 //! and then `Exited`. Each open request fails with `DriverError::Exited`. The
 //! factory starts a new process at the next `create`.
 //!
+//! M5 (`docs/design-m5.md`, section 18): the stop of the app. A
+//! `collabAgentToolCall` item with the tool `spawnAgent` in any thread of the
+//! process ([`protocol::helper_item`]) means that a helper thread can run,
+//! with no driver and no transcript. The reader routes the item as usual (the
+//! transcript row of #374), and then, in this order: `turn/interrupt` for the
+//! turn of the item, the stop of the process (the stop procedure of
+//! `process/`, as at the drop of the last handle), and the report. The
+//! member whose thread has the item gets `Error { kind: HelperAgentStarted,
+//! recoverable: false }` at once, and its queue ends: no later event and no
+//! `Exited`. From the item on, the reader routes no notification and answers
+//! no request of the server. When the process ended, each other member gets
+//! `StoppedByApp` and no `Exited`, and no `TurnCompleted` of its open turn:
+//! the supervisor ends that turn itself with no attempt. One process has at
+//! most one stop of the app: a second `spawnAgent` item comes after the
+//! first one and is not routed. A driver call that fails because of the stop
+//! returns its error only after the last event of the member went to the
+//! supervisor ([`MemberHandle::wait_drained`]). A `collabAgentToolCall` item
+//! with another tool in the active turn of a member gets only the interrupt
+//! (the turn ends `Failed`, as at an overflow) and a recoverable `Error`.
+//!
 //! The process stops when the last [`AppServer`] handle is dropped: close
 //! stdin, wait, then `ChildControl::stop`.
 //!
@@ -181,6 +201,18 @@ const MAX_PENDING_STEERS: usize = 16;
 /// The text of the `turn/steer` that gives the reason of a deny to the agent
 /// (design-m3 5.3).
 const DENY_REASON_PREFIX: &str = "The human denied the last request. Reason: ";
+
+/// M5 (`docs/design-m5.md`, section 18): the text of the `Error` of kind
+/// `HelperAgentStarted`, for the member whose thread started a helper agent.
+pub const HELPER_AGENT_STARTED_TEXT: &str = "Codex started a helper agent although the app \
+     turned them off. The app stopped Codex to end the helper agent. The other Codex agents \
+     start again by themselves. Click Retry to start this agent again.";
+
+/// M5 (section 18): the text of the recoverable `Error` of a helper-agent
+/// tool other than `spawnAgent`. No helper agent exists, so the app stops
+/// only the turn.
+pub const HELPER_TOOL_TEXT: &str = "Codex called a helper-agent tool although the app turned \
+     them off. No helper agent runs. The app stopped the turn.";
 
 /// The memory of one JSON value in place: the `Value` itself.
 pub const VALUE_COST: usize = std::mem::size_of::<Value>();
@@ -391,6 +423,19 @@ pub(crate) struct EventQueue {
     budget_bytes: usize,
     budget_events: usize,
     counters: TaskCounter,
+    /// `true` when the forwarder ended: each event went to the supervisor,
+    /// or the driver closed the queue (M5, [`MemberHandle::wait_drained`]).
+    drained: watch::Sender<bool>,
+}
+
+/// Sets [`EventQueue::drained`] when the forwarder ends, also when it is
+/// aborted.
+struct DrainedGuard(Arc<EventQueue>);
+
+impl Drop for DrainedGuard {
+    fn drop(&mut self) {
+        self.0.drained.send_replace(true);
+    }
 }
 
 impl EventQueue {
@@ -411,6 +456,7 @@ impl EventQueue {
             budget_bytes: options.queue_bytes,
             budget_events: options.queue_events,
             counters,
+            drained: watch::Sender::new(false),
         }
     }
 
@@ -430,7 +476,13 @@ impl EventQueue {
             | DriverEvent::PermissionRequest(_)
             | DriverEvent::PermissionClosed { .. }
             | DriverEvent::InputsCancelled { .. }
-            | DriverEvent::StoppedByApp => Class::Keep,
+            | DriverEvent::StoppedByApp
+            // M5: the last event of the member that started a helper agent
+            // (design-m5 18), as `Exited` of the others.
+            | DriverEvent::Error {
+                kind: ErrorKind::HelperAgentStarted,
+                ..
+            } => Class::Keep,
             DriverEvent::TurnStarted { turn_id } => {
                 if queue.prompted.contains(turn_id) {
                     Class::Keep
@@ -772,6 +824,22 @@ impl MemberHandle {
         forwarder.abort();
         Some(forwarder)
     }
+
+    /// M5 (design-m5 18): waits, at most `limit`, until the forwarder ended
+    /// after the end of the queue, so that the last event of the member
+    /// (`StoppedByApp`, or the `Error` of the member that started a helper
+    /// agent) is in the channel of the supervisor before a call returns
+    /// its error. The supervisor reads the events while a call is pending,
+    /// and the limit only guards against a supervisor that does not read.
+    pub(crate) async fn wait_drained(&self, limit: Duration) {
+        let mut drained = self.queue.drained.subscribe();
+        if tokio::time::timeout(limit, drained.wait_for(|drained| *drained))
+            .await
+            .is_err()
+        {
+            tracing::debug!("the last events of a Codex member wait in the queue");
+        }
+    }
 }
 
 /// Moves the events of one member to the event channel of its supervisor.
@@ -779,6 +847,7 @@ impl MemberHandle {
 /// `closed` and sends in one step under its lock: no event goes out after
 /// [`MemberHandle::close`] returns.
 async fn forward(queue: Arc<EventQueue>, events: mpsc::Sender<DriverEvent>) {
+    let _drained = DrainedGuard(Arc::clone(&queue));
     let mut open = true;
     loop {
         let item = {
@@ -1217,7 +1286,7 @@ impl Member {
                 self.interrupt_at_start = false;
                 self.interrupted_turn = None;
             }
-            DriverEvent::Exited { .. } => {
+            DriverEvent::Exited { .. } | DriverEvent::StoppedByApp => {
                 self.close_approvals(None);
                 self.steers.clear();
                 self.interrupted_turn = None;
@@ -1760,6 +1829,18 @@ struct State {
     /// The approval requests that get `cancel` after the lock is free: the
     /// requests of a driver that left (M3).
     cancels: Vec<Value>,
+    /// M5 (design-m5 18): the stop of the app began at a `spawnAgent` item.
+    /// From then on the reader routes no notification.
+    app_stop: Option<AppStop>,
+}
+
+/// M5: a stop of the app (design-m5 18).
+#[derive(Debug, Clone, Copy)]
+struct AppStop {
+    /// The member whose thread had the `spawnAgent` item. `None`: a thread
+    /// that no driver holds (a late turn, or a helper thread). Then each
+    /// member gets `StoppedByApp`.
+    cause: Option<MemberKey>,
 }
 
 impl State {
@@ -1787,7 +1868,40 @@ impl State {
             rate_reset: None,
             steers: Vec::new(),
             cancels: Vec::new(),
+            app_stop: None,
         }
+    }
+
+    /// M5 (design-m5 18): a `spawnAgent` item came in `thread`. Collects
+    /// `turn/interrupt` for the turn of the item, sends the `Error` of the
+    /// member of the thread, and ends its queue. Returns `false` when a stop
+    /// of the app already began: one process has at most one.
+    fn begin_app_stop(&mut self, thread: Option<SessionId>, vendor: Option<&str>) -> bool {
+        if self.app_stop.is_some() {
+            return false;
+        }
+        let cause = thread
+            .as_ref()
+            .and_then(|thread| self.threads.get(thread).copied());
+        self.app_stop = Some(AppStop { cause });
+        if let (Some(thread), Some(vendor)) = (thread, vendor)
+            && vendor.len() <= MAX_ID_BYTES
+        {
+            self.interrupts.push((thread, vendor.to_owned()));
+        }
+        if let Some(member) = cause.and_then(|key| self.members.get_mut(&key)) {
+            // The open requests of the member close with the error, as at
+            // `Exited`. The error is the last event of the member.
+            member.close_approvals(None);
+            member.steers.clear();
+            member.queue.push(DriverEvent::Error {
+                message: HELPER_AGENT_STARTED_TEXT.into(),
+                kind: ErrorKind::HelperAgentStarted,
+                recoverable: false,
+            });
+            member.queue.end(false);
+        }
+        true
     }
 
     fn exit_error(&self) -> DriverError {
@@ -2422,6 +2536,11 @@ impl State {
     /// Routes one notification of a bound thread to its member. The
     /// notifications of a late turn do not come here (`drop_late`).
     fn route(&mut self, key: MemberKey, method: &str, params: &Value) {
+        // M5 (design-m5 18): after the start of a stop of the app, no event
+        // goes to a member, also from the replay of an early turn.
+        if self.app_stop.is_some() {
+            return;
+        }
         if has_long_id(params) {
             tracing::debug!(
                 method = short(method),
@@ -2493,6 +2612,23 @@ impl State {
                 }
             }
             Err(error) => interrupts.extend(member.on_parse_error(method, &error)),
+        }
+        // M5 (design-m5 18): a helper-agent tool other than `spawnAgent` in
+        // the active turn. No helper exists (a `spawnAgent` item stops the
+        // process first), so only the turn stops: the interrupt, and the
+        // turn ends `Failed` as at an overflow. One error for each turn.
+        if protocol::helper_item(method, params) == Some(protocol::HelperItem::OtherTool)
+            && vendor.is_some()
+            && vendor == member.parser.active_vendor_turn()
+            && let Some(interrupt) = member.overflow_interrupt()
+        {
+            tracing::warn!("Codex called a helper-agent tool; the driver stops the turn");
+            interrupts.push(interrupt);
+            interrupts.extend(member.deliver(DriverEvent::Error {
+                message: HELPER_TOOL_TEXT.into(),
+                kind: ErrorKind::Other,
+                recoverable: true,
+            }));
         }
         // Rule 3 of `ThreadParser`, after each notification and after
         // `fail_active_turn`.
@@ -2899,11 +3035,15 @@ impl Shared {
     }
 
     fn handle_line(self: &Arc<Self>, line: &str) {
+        let mut app_stop = false;
         match protocol::parse_line(line) {
             Ok(Incoming::Response { id, result }) => self.on_response(id, result),
             Ok(Incoming::Notification { method, params }) => {
-                self.on_notification(&method, &params);
+                app_stop = self.on_notification(&method, &params);
             }
+            // M5 (design-m5 18): after the start of a stop of the app, a
+            // request of the server gets no answer. The process ends.
+            Ok(Incoming::ServerRequest { .. }) if self.lock().app_stop.is_some() => {}
             Ok(Incoming::ServerRequest { id, method, params }) => {
                 self.on_server_request(&id, &method, &params);
             }
@@ -2916,6 +3056,16 @@ impl Shared {
         self.send_unsubscribes();
         self.send_steers();
         self.send_cancels();
+        if app_stop {
+            // Step 2 of design-m5 18, after the `turn/interrupt` of step 1 is
+            // in the writer channel: the process task closes stdin after it,
+            // and then runs the stop procedure of `process/`.
+            tracing::warn!(
+                "Codex started a helper agent although the app turned them off; \
+                 the app stops the Codex process"
+            );
+            self.stop.send_replace(true);
+        }
     }
 
     /// An approval request that the driver cannot parse (a line over a limit)
@@ -3076,7 +3226,28 @@ impl Shared {
         let _ = reply.send(answer);
     }
 
-    fn on_notification(&self, method: &str, params: &Value) {
+    /// Routes one notification. Returns `true` when it began the stop of the
+    /// app (M5, design-m5 18): the caller then stops the process.
+    fn on_notification(&self, method: &str, params: &Value) -> bool {
+        if self.lock().app_stop.is_some() {
+            return false;
+        }
+        // The item goes to its member first, so that the transcript has its
+        // row (#374), and the stop of the app comes after it.
+        self.route_notification(method, params);
+        if protocol::helper_item(method, params) != Some(protocol::HelperItem::Spawn) {
+            return false;
+        }
+        let thread = thread_id_of(params);
+        let mut state = self.lock();
+        let began = state.begin_app_stop(thread, turn_of(params));
+        let guard_changed = std::mem::take(&mut state.guard_changed);
+        drop(state);
+        self.signal(false, guard_changed);
+        began
+    }
+
+    fn route_notification(&self, method: &str, params: &Value) {
         if method == protocol::ACCOUNT_RATE_LIMITS_UPDATED {
             // The last notification wins, also with no full window (#217).
             self.lock().rate_reset = rate_limit_reset(params);
@@ -3221,12 +3392,25 @@ impl Shared {
         state.cancels.clear();
         let mut members: Vec<(MemberKey, Member)> = state.members.drain().collect();
         state.threads.clear();
+        let app_stop = state.app_stop;
         drop(state);
         members.sort_by_key(|(key, _)| *key);
         for (key, mut member) in members {
             // A thread that opens gets no event but `Exited`: its start or
             // resume call fails.
             member.queue.discard_held();
+            // M5 (design-m5 18): a stop of the app. The member of the cause
+            // has its error already, and its queue ended. Each other member
+            // gets `StoppedByApp` as its last event, with no `TurnCompleted`
+            // of its open turn: the supervisor ends that turn with no
+            // attempt. The open requests of its turn close first.
+            if let Some(stop) = app_stop {
+                if stop.cause != Some(key) {
+                    member.deliver(DriverEvent::StoppedByApp);
+                }
+                member.queue.end(false);
+                continue;
+            }
             // A turn that started before the result of its live `turn/start`
             // (it waits in `early`): Codex had the input, and the agent can
             // have acted. It starts and ends for the supervisor before
@@ -3358,6 +3542,12 @@ impl AppServer {
     /// The exit code, when the process ended.
     pub(crate) fn exit_code(&self) -> Option<Option<i32>> {
         self.shared.lock().exit.map(|exit| exit.code)
+    }
+
+    /// M5 (design-m5 18): `true` when a stop of the app began on this
+    /// process.
+    pub(crate) fn stopped_by_app(&self) -> bool {
+        self.shared.lock().app_stop.is_some()
     }
 
     /// Waits until `initialize` has its answer and `initialized` is sent.
