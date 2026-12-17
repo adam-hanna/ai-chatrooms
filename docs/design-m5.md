@@ -771,7 +771,8 @@ The hooks stay in the files of `docs/design-m2.md`, section 5.2: `moderation::{d
 pub fn check_waiting(waiting: usize, settings: &RoomSettings) -> Result<(), HubError>;
 pub fn check_refused_resend(body: &str, to: &[MemberId], refused: &[Message], now: UnixMillis)
                             -> Result<(), HubError>;
-pub struct ClaimFacts { /* M2 */ pub is_moderator: bool }   // section 16: its own turn limit, no slot
+pub struct ClaimFacts { /* M2 */ pub is_moderator: bool,   // section 16: its own turn limit, waits for no slot
+                         pub moderator: Option<MemberId> }  // section 16: its slot holds no other member (issue 1.1)
 ```
 
 **The signatures in the code (issue 0.1b).** Issue 0.1b put the hooks in the code with these signatures. The later issues fill the bodies and keep the signatures:
@@ -823,6 +824,8 @@ impl SupervisorOptions { pub fn with_gate(self, gate: bool) -> Self; }
 ```
 
 - The hub task fills `ClaimFacts.is_moderator` with `gate && recipient.is_moderator`. So `claim_gate` needs no switch: `false` gives the rules of M4.
+- Issue 1.1: the hub task fills `ClaimFacts.moderator` with the active moderator of the room when the switch is on and the recipient is not the moderator, else `None`. `Store::turn_slots` still gives the slot of the moderator: the quiet rule and the budget count it (a turn of the moderator that runs reserves the budget as each turn). Only the concurrency of another member leaves it out. `claim_gate` keeps the room state and the budget for the moderator, and `TurnLimitHit` gives `moderator_turns_per_hour` as its `limit` for the moderator.
+- Issue 1.1: `check_refused_resend` compares only the body and the set of recipients. A `Message` has no time of its decision, so `Store::refused_of` applies the window on `routing_decisions.decided_at` (`decided_at >= now - REFUSED_RESEND_WINDOW`), and the function does not read `now`. `refused_of` reads only the action `refuse`, not the M2 `dismiss`. With the switch on, the receipt of a message that waits has an empty `delivered_to` (section 7.1).
 - The hook of check 3 of section 10.1 is in `machine/approval.rs`, next to the other checks of `on_request`, not in `machine/mod.rs`.
 - With the gate on, the post flow of `hub/actor.rs` also does not run the reply decision of M2 (decision P3), and sends `RoomChanged` for a new message in `needs_routing` (the count `waiting`). The finish flow sends `RoomChanged` for a counted turn (`turnsUsed`, `moderatorTurns`).
 - `hub/batch.rs` gives `ItemRouting::Waits` with the `depth` of the message, and `to` empty and `cut` `None` until issue 1.3. `RosterEntry.prompt` is `None` until issue 1.3.

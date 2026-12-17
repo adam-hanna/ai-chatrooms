@@ -1127,10 +1127,17 @@ impl Hub {
         self.refresh_quiet(&room.id, &mut after).await;
         let receipt = PostReceipt {
             seq: message.seq,
-            delivered_to: recipients
-                .iter()
-                .map(|member| member.name.clone())
-                .collect(),
+            // M5 (`docs/design-m5.md`, section 7.1): a message that waits at
+            // the gate has an empty `delivered_to`. Its gate delivery to the
+            // moderator is not a delivery to a named member.
+            delivered_to: if wait.is_some() {
+                Vec::new()
+            } else {
+                recipients
+                    .iter()
+                    .map(|member| member.name.clone())
+                    .collect()
+            },
             to_human,
             notice_seq: None,
             waiting: wait,
@@ -1263,6 +1270,13 @@ impl Hub {
         let closed_event = (closed > 0)
             .then(|| UiEvent::MemberChanged(MemberView::from_member(recipient, pending)));
         let now = self.clock.now();
+        // M5 (`docs/design-m5.md`, section 16): the slot of the moderator
+        // holds no other member. Read only with the gate switch on.
+        let moderator = if self.gate && !recipient.is_moderator {
+            moderator_of(&self.store.members(&room.id).await?).map(|row| row.id.clone())
+        } else {
+            None
+        };
         let facts = ClaimFacts {
             room_state: room.state,
             turns_used: room.turns_used,
@@ -1275,6 +1289,7 @@ impl Hub {
             // M5 (`docs/design-m5.md`, section 16): `true` only with the gate
             // switch on, so that `claim_gate` keeps the M4 rules with it off.
             is_moderator: self.gate && recipient.is_moderator,
+            moderator,
         };
         match guardrails::claim_gate(member, &facts, &room.settings, now) {
             ClaimGate::Open => {
@@ -1366,9 +1381,16 @@ impl Hub {
                     .hold
                     .is_none_or(|old| old.reason != HoldReason::TurnLimit);
                 if first {
+                    // M5 (`docs/design-m5.md`, section 16): the moderator has
+                    // its own limit, with the gate switch on.
+                    let limit = if self.gate && member.is_moderator {
+                        room.settings.moderator_turns_per_hour
+                    } else {
+                        room.settings.turns_per_agent_per_hour
+                    };
                     let kind = RoomEventKind::TurnLimitHit {
                         member: member.id.clone(),
-                        limit: room.settings.turns_per_agent_per_hour,
+                        limit,
                         until: hold.until.unwrap_or_default(),
                     };
                     self.room_event(&room.id, kind, &mut after).await?;
