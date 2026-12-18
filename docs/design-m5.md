@@ -1432,7 +1432,15 @@ One page, as today, with one new step:
 5. "4. Guardrails" (folded), with the two new limits (section 15.6).
 6. "Cancel", "Save as template", "Start".
 
-`WizardDraft` gets `moderator: { value: NewModerator; chosen: ChosenFields }`. `checkDraft` adds: "Choose a provider for the moderator.", the name errors of an agent for the moderator name, `Another agent has the name "x".` between the moderator and the agents, and "The prompts of the room have {n} KB. The limit is 64 KB." The message "Only one agent can be the moderator." and the moderator hints of the agent step go away.
+`WizardDraft` gets `moderator: { value: NewModerator; fixed: boolean }`. `checkDraft` adds: "Choose a provider for the moderator.", the name errors of an agent for the moderator name, `Another agent has the name "x".` between the moderator and the agents, and "The prompts of the room have {n} KB. The limit is 64 KB." The message "Only one agent can be the moderator." and the moderator hints of the agent step go away.
+
+**As built (issue 4.2).**
+
+- `ModeratorDraft = { value: NewModerator; fixed: boolean }` in place of `chosen: ChosenFields`. The policy and the threshold of the moderator stay `null` in the draft until the user sets them, so they follow the defaults; Start sends the value of the defaults (`moderatorForCreate`: `None` would give the built-in defaults of the core, not those of the user). `fixed` is true after a template with a moderator, or after Done in the dialog with a changed provider, model or effort. Until then the start values of section 14 follow the providers, the role default and the model list, also when they come after the wizard opened.
+- The start values (section 14) are one pure module, `agentForm/moderatorStart.ts`. The wizard reads the model list of the provider of the moderator itself, so the summary row shows the model and the effort before the dialog opens. The form applies steps 2 and 3 through the prop `startValues` (`open` for Add moderator, `change` for the wizard and Replace: after each change of the provider by the user), for each of the model and the effort that the user and the role default did not set. Step 2 uses the effort of the suggestion only for the model of the suggestion; else the effort is `low` when the model has it.
+- The clash of a name between the moderator and an agent shows at the agent (its row and its dialog), and the moderator dialog refuses the name of an agent. The error list names the moderator errors as "Moderator: {error}" and "Choose a provider for the moderator.".
+- The wizard starts with no agent. "Add agent" opens the dialog.
+- `ROOM_SETTING_FIELDS` of `roomSettings/form.ts` is the one list of the labels and hints of the guardrails: the room settings, the wizard and "Defaults for new rooms" use it. `SETTING_FIELDS` of `wizard/draft.ts` goes.
 
 ### 15.2 The agent dialog and the members panel (`src/features/agentForm/`, `src/features/members/`)
 
@@ -1536,6 +1544,10 @@ type AgentDialogProps =
       fillOnOpen?: RoleDefault });      // add (and the wizard): the role default of `moderator`
 // AgentFormProps gets the optional fields variant ("agent" | "moderator"), nameLocked,
 // nameNote, roomPromptBytes and fillOnOpen. Modal gets the optional className.
+// Issue 4.2: AgentFormProps also gets startValues ("open" | "change", the steps 2 and 3
+// of section 14) and modelHint (the hint under the Model field). The moderator kind of
+// AgentDialog passes MODERATOR_MODEL_HINT, and startValues "open" for "add", "change"
+// for "new" and "replace".
 // src/features/timeline/Controls.tsx
 type GateControlsProps = { message: MessageView; targets: MemberView[]; canDeliver: boolean;
                            onDecide(decision: DecisionDraft): Promise<void>;

@@ -13,7 +13,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoleDefault } from "../../bindings/RoleDefault";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { ROLE_PRESETS } from "../agentForm/rolePresets";
+import { MODERATOR_ROLE, ROLE_PRESETS } from "../agentForm/rolePresets";
 import { effortLabel } from "../members/memberText";
 import { isolated } from "./isolate";
 
@@ -66,6 +66,22 @@ export function withModel(
     value.effort !== null && models !== null && effortLevels(models, model).includes(value.effort);
   return { ...value, model, effort: keepEffort ? value.effort : null };
 }
+
+/** The label of the row of the moderator (design-m5 15.6). */
+export const MODERATOR_ROW_LABEL = "Moderator (each new room)";
+
+/** The hint of the row of the moderator (design-m5 15.6). */
+export const MODERATOR_ROW_HINT =
+  "The moderator decides each message between agents. A fast model keeps the wait short and costs less.";
+
+/**
+ * The roles in the order of the rows: the moderator first (design-m5 15.6),
+ * then the other presets in the order of the agent form.
+ */
+const ROLE_ROWS = [
+  ...ROLE_PRESETS.filter((preset) => preset.role === MODERATOR_ROLE),
+  ...ROLE_PRESETS.filter((preset) => preset.role !== MODERATOR_ROLE),
+];
 
 export const ROLE_DEFAULTS_HINT =
   "When you choose a role preset in the agent form, the form sets the provider, model and effort of that role, but only each field that you did not change in the form, and one line says what it set. A model that the provider no longer offers gives the default model of the provider. An effort that the model does not have gives the default effort of the model.";
@@ -139,8 +155,9 @@ export function RoleDefaultsEditor(props: {
       <p className="hint" id={`${id}-hint`}>
         {ROLE_DEFAULTS_HINT}
       </p>
-      {ROLE_PRESETS.map((preset) => {
+      {ROLE_ROWS.map((preset) => {
         const role = preset.role;
+        const moderator = role === MODERATOR_ROLE;
         const value = props.roles[role] ?? NO_ROLE_DEFAULT;
         const read = value.provider === null ? null : (reads[value.provider] ?? null);
         const models = read?.state === "done" ? read.options.models : null;
@@ -150,8 +167,21 @@ export function RoleDefaultsEditor(props: {
         const levels = models === null ? [] : effortLevels(models, value.model);
         const rowId = `${id}-${role}`;
         return (
-          <fieldset className="settings-plain settings-role" key={role}>
-            <legend className="settings-role-name">{role}</legend>
+          <fieldset
+            className="settings-plain settings-role"
+            key={role}
+            aria-describedby={moderator ? `${rowId}-hint` : undefined}
+          >
+            <legend
+              className={moderator ? "settings-role-name settings-role-label" : "settings-role-name"}
+            >
+              {moderator ? MODERATOR_ROW_LABEL : role}
+            </legend>
+            {moderator && (
+              <p className="hint" id={`${rowId}-hint`}>
+                {MODERATOR_ROW_HINT}
+              </p>
+            )}
             <div className="settings-role-fields">
               <label>
                 <span>Provider</span>

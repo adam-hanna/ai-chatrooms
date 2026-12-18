@@ -40,6 +40,7 @@ import { toCoreError } from "../../core/errors";
 import { ERROR_TEXT_LIMIT, firstChars } from "../members/memberText";
 import { Modal } from "../roomSettings/Modal";
 import { AgentForm, type AgentFormProps } from "./AgentForm";
+import { MODERATOR_MODEL_HINT } from "./moderatorStart";
 import { MODERATOR_ROLE } from "./rolePresets";
 import { agentErrors, editErrors, hasErrors } from "./validate";
 import "./agentDialog.css";
@@ -341,6 +342,12 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
               defaults={props.defaults}
               roomPromptBytes={props.roomPromptBytes}
               fillOnOpen={props.fillOnOpen}
+              // Design-m5 14: the start values of a new moderator. Add starts
+              // from them; each use but Edit applies them to a new provider.
+              startValues={
+                props.mode === "add" ? "open" : props.mode === "edit" ? undefined : "change"
+              }
+              modelHint={MODERATOR_MODEL_HINT}
             />
           )}
           {props.children}

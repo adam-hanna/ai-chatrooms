@@ -1,6 +1,8 @@
 // The settings group "Defaults for new rooms" (PRD 7.5, 11.8;
-// docs/design-m4.md, sections 9 and 14.3): the guardrail limits with the
-// ranges of the room settings dialog. The New room wizard fills the
+// docs/design-m4.md, sections 9 and 14.3; docs/design-m5.md, section 15.6):
+// the guardrail limits with the ranges of the room settings dialog, and the
+// fields, labels and hints of that dialog (`ROOM_SETTING_FIELDS`), with the
+// two M5 limits. The New room wizard fills the
 // guardrails of a new room with them. A change does not change a room that
 // exists.
 
@@ -8,9 +10,9 @@ import { type FormEvent, type JSX, useId, useState } from "react";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { checkSettings } from "../roomSettings/form";
+import { checkSettings, ROOM_SETTING_FIELDS } from "../roomSettings/form";
 import { SETTINGS_LIMITS } from "../roomSettings/limits";
-import { SETTING_FIELDS, type SettingsDraft, settingsDraft } from "../wizard/draft";
+import { type SettingsDraft, settingsDraft } from "../wizard/draft";
 import "./settings.css";
 
 export type RoomDefaultsGroupProps = {
@@ -20,7 +22,7 @@ export type RoomDefaultsGroupProps = {
 };
 
 function sameDraft(a: SettingsDraft, b: SettingsDraft): boolean {
-  return SETTING_FIELDS.every((field) => a[field.key].trim() === b[field.key].trim());
+  return ROOM_SETTING_FIELDS.every((field) => a[field.key].trim() === b[field.key].trim());
 }
 
 export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
@@ -50,7 +52,7 @@ export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
     setFailure(null);
     setStatus(null);
     if (found.settings === null) {
-      const first = SETTING_FIELDS.find((field) => found.errors[field.key] !== undefined);
+      const first = ROOM_SETTING_FIELDS.find((field) => found.errors[field.key] !== undefined);
       if (first !== undefined) document.getElementById(`${id}-${first.key}`)?.focus();
       return;
     }
@@ -76,7 +78,7 @@ export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
             change them for one room. A change here does not change a room that exists.
           </p>
           <div className="settings-grid">
-            {SETTING_FIELDS.map((field) => {
+            {ROOM_SETTING_FIELDS.map((field) => {
               const fieldError = errors[field.key];
               const range = SETTINGS_LIMITS[field.key];
               const fieldId = `${id}-${field.key}`;
