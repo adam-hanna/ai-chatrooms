@@ -123,14 +123,13 @@ pub struct ClaimFacts {
     /// nothing, so no guardrail holds it.
     pub pending: u32,
     /// M5 (`docs/design-m5.md`, section 16): the member is the moderator: its
-    /// own turn limit, and no turn slot (issue 1.1). The actor sets it only
-    /// with the gate switch on, so `false` gives the rules of M4.
+    /// own turn limit, and no turn slot (issue 1.1).
     pub is_moderator: bool,
-    /// M5 (section 16): the active moderator of the room, with the gate
-    /// switch on. Its slot in `slots_taken` does not count for the
+    /// M5 (section 16): the active moderator of the room, when the member is
+    /// not the moderator. Its slot in `slots_taken` does not count for the
     /// concurrency of another member: the moderator takes no slot. It still
-    /// counts for the budget, as each turn that runs. `None` with the switch
-    /// off, so that `claim_gate` keeps the rules of M4.
+    /// counts for the budget, as each turn that runs. `None` in a room with
+    /// no moderator (a room of an earlier version).
     pub moderator: Option<MemberId>,
 }
 
@@ -165,7 +164,7 @@ pub enum ClaimGate {
 /// - The concurrency: the slots of the other members. A member that holds a
 ///   slot already does not wait for itself.
 ///
-/// M5, with the gate switch on (`docs/design-m5.md`, section 16): the
+/// M5 (`docs/design-m5.md`, section 16): the
 /// moderator (`is_moderator`) has its own turn limit,
 /// `moderator_turns_per_hour`, in place of `turns_per_agent_per_hour`. It
 /// takes no slot and waits for none: the concurrency does not hold it, and
@@ -647,8 +646,8 @@ mod tests {
         );
         f.member_turn_starts.remove(0);
         assert_eq!(gate(&f, &settings), ClaimGate::Open);
-        // The same starts with the switch off (`is_moderator: false`): the
-        // agent limit of M4.
+        // The same starts of an agent (`is_moderator: false`): the agent
+        // limit.
         f.is_moderator = false;
         assert!(matches!(gate(&f, &settings), ClaimGate::Hold(_)));
     }
@@ -670,7 +669,8 @@ mod tests {
         assert_eq!(gate(&other, &settings), ClaimGate::Open);
         other.slots_taken.push(id("a"));
         assert_eq!(gate(&other, &settings), held(HoldReason::RoomBusy, None));
-        // With the switch off (`moderator: None`), the M4 rule.
+        // A room with no moderator (`moderator: None`): the slot of the
+        // agent `lead` holds the other member.
         other.slots_taken = vec![id("lead")];
         other.moderator = None;
         assert_eq!(gate(&other, &settings), held(HoldReason::RoomBusy, None));

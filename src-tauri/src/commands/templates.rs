@@ -151,7 +151,7 @@ fn check_template(spec: &NewRoom) -> Result<(), HubError> {
         TEMPLATE_PLACEHOLDER_ROOM_NAME.clone_into(&mut checked.name);
     }
     if checked.moderator.is_some() {
-        return validate_create_room(&checked, &[], true);
+        return validate_create_room(&checked, &[]);
     }
     validate_new_room(&checked, &[])?;
     check_new_moderator(&checked)

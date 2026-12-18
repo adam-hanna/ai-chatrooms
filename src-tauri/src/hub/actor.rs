@@ -60,12 +60,12 @@ use super::{
 use crate::clock::{SystemClock, WallClock};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{
-    CatchUp, ContextPolicy, ContextRevs, DEFAULT_COMPACT_THRESHOLD, DecisionAction, DeliveryState,
+    CatchUp, ContextPolicy, ContextRevs, DEFAULT_COMPACT_THRESHOLD, DeliveryState,
     HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, LaunchEnv, MODERATOR_ROLE, Member, MemberId,
     MemberKind, MemberState, MemberStatus, MemberView, Message, MessageDraft, MessageView,
     NewModerator, NewRoom, PauseReason, PermissionPreset, PostReceipt, REFUSED_RESEND_WINDOW, Room,
-    RoomEventKind, RoomEventView, RoomId, RoomSnapshot, RoomState, RoomSummary, RoutingDecision,
-    RoutingState, Seq, TurnId, UnixMillis, clamp_compact_threshold,
+    RoomEventKind, RoomEventView, RoomId, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq,
+    TurnId, UnixMillis, clamp_compact_threshold,
 };
 use crate::store::{HubWriter, InputOutcome, Store, StoreError};
 use crate::worktree::plan;
@@ -75,17 +75,12 @@ use crate::worktree::plan;
 pub struct HubOptions {
     /// The wall clock of the hub. The app gives a [`SystemClock`].
     pub clock: Arc<dyn WallClock>,
-    /// M5, temporary (`docs/design-m5.md`, section 9.5). `false`: the hub of
-    /// M4. `true`: the hub of M5. `spawn_hub`, the default and the app use
-    /// `false`. Issue 4.1 removes the field.
-    pub gate: bool,
 }
 
 impl Default for HubOptions {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
-            gate: false,
         }
     }
 }
@@ -105,10 +100,6 @@ pub fn spawn_hub(
 }
 
 /// Starts the hub task with these options. Returns its handle and the task.
-///
-/// M5 (`docs/design-m5.md`, sections 8.2 and 9.5): the gate switch of
-/// `options` reaches the store. The writer gets `set_gate`, and the store
-/// handle of the hub gets `with_gate`.
 pub fn spawn_hub_with(
     writer: HubWriter,
     store: Store,
@@ -124,21 +115,15 @@ pub fn spawn_hub_with(
     (handle, task)
 }
 
-/// The hub of [`spawn_hub_with`], before its task starts. The gate switch of
-/// `options` goes to the hub, to its writer and to its store handle (M5,
-/// `docs/design-m5.md`, section 9.5).
+/// The hub of [`spawn_hub_with`], before its task starts.
 fn hub_with(
-    mut writer: HubWriter,
+    writer: HubWriter,
     store: Store,
     link: Arc<dyn SupervisorLink>,
     events: Arc<dyn EventSink>,
     options: HubOptions,
 ) -> Hub {
-    writer.set_gate(options.gate);
-    let store = store.with_gate(options.gate);
-    let mut hub = Hub::new(writer, store, link, events, options.clock);
-    hub.gate = options.gate;
-    hub
+    Hub::new(writer, store, link, events, options.clock)
 }
 
 /// The effects of a command, after its commit and before its answer, in
@@ -238,9 +223,6 @@ pub(super) struct Hub {
     /// The parts of the context that each claimed input carries
     /// (`docs/design-m2.md`, section 7.1; `docs/design-m3.md`, section 8.5).
     pub(super) input_revs: HashMap<InputId, PartialRevs>,
-    /// M5, temporary: the gate switch of [`HubOptions`] (`docs/design-m5.md`,
-    /// section 9.5). Issue 4.1 removes it.
-    pub(super) gate: bool,
 }
 
 impl Hub {
@@ -261,7 +243,6 @@ impl Hub {
             slot_waiters: HashMap::new(),
             deadlines: BTreeSet::new(),
             input_revs: HashMap::new(),
-            gate: false,
         }
     }
 
@@ -780,7 +761,7 @@ impl Hub {
             .into_iter()
             .map(|room| room.name)
             .collect();
-        validate_create_room(&spec, &existing, self.gate)?;
+        validate_create_room(&spec, &existing)?;
 
         let room = Room {
             id: RoomId::new_v7(),
@@ -949,19 +930,17 @@ impl Hub {
                 now,
             )?;
         }
-        // 2. Route by rules 2 to 5, with the active moderator of the room.
-        // M5: the rules of `docs/design-m5.md`, section 4.1, with the gate
-        // switch on.
+        // 2. Route by the rules of `docs/design-m5.md`, section 4.1, with the
+        // active moderator of the room.
         let moderator_row = moderator_of(&roster);
         let moderator = moderator_row.map(|member| member.id.clone());
-        let mut routing = route(&checked, moderator.as_ref(), self.gate)?;
+        let mut routing = route(&checked, moderator.as_ref())?;
         // M5 (section 5.1): the waiting limit and the refused resend, only
-        // for a message of rule 6 or rule 7 (the gate), with the switch on.
-        let gated = self.gate
-            && matches!(
-                routing.routing_state,
-                RoutingState::NeedsRouting | RoutingState::NeedsHuman
-            );
+        // for a message of rule 6 or rule 7 (the gate).
+        let gated = matches!(
+            routing.routing_state,
+            RoutingState::NeedsRouting | RoutingState::NeedsHuman
+        );
         if gated {
             let waiting = self.store.waiting_of(&room.id, &sender.id).await?;
             guardrails::check_waiting(waiting.len(), &room.settings)?;
@@ -977,11 +956,7 @@ impl Hub {
         }
         // The receipt of section 5.1, step 6: from the routing before the
         // depth cap changes it (a capped message does not wait).
-        let wait = if self.gate {
-            wait_reason(&routing, moderator_row)
-        } else {
-            None
-        };
+        let wait = wait_reason(&routing, moderator_row);
         // 3. Depth.
         let depth = self.sender_depth(&sender).await?;
         // The depth cap (PRD 7.5), after rules 3 and 4: the message is
@@ -992,9 +967,9 @@ impl Hub {
             routing.routing_state = RoutingState::Capped;
         }
         let wait = wait.filter(|_| !capped);
-        // M5: with the gate on, a new message in `needs_routing` changes the
-        // count `waiting` of the room.
-        let waiting_changed = self.gate && routing.routing_state == RoutingState::NeedsRouting;
+        // M5: a new message in `needs_routing` changes the count `waiting` of
+        // the room.
+        let waiting_changed = routing.routing_state == RoutingState::NeedsRouting;
         let recipients = routing
             .recipients
             .iter()
@@ -1013,56 +988,22 @@ impl Hub {
         } else {
             self.pending_counts(&room.id).await?
         };
-        // The reply decision: a reply of the human or the moderator to an
-        // undecided message decides it (`docs/design-m2.md`, section 5.3).
-        // M5 (decision P3): with the gate on, a reply decides nothing.
-        let answered = if self.gate {
-            None
-        } else {
-            self.reply_target(&sender, moderator.as_ref(), checked.reply_to())
-                .await?
-        };
-        let human_delta =
-            i64::from(routing.routing_state == RoutingState::NeedsHuman)
-                - i64::from(answered.as_ref().is_some_and(|target| {
-                    target.message.routing_state == RoutingState::NeedsHuman
-                }));
-        // M5 (issue 2.1): a new message in `needs_routing` sends the counts
-        // of the room too, so it needs the count of `needs_human`.
-        let needs_human = if human_delta == 0 && !waiting_changed {
-            0
-        } else {
+        // M5 (decision P3): a reply decides nothing. A new message in
+        // `needs_human` or `needs_routing` sends the counts of the room, so it
+        // needs the count of `needs_human`.
+        let to_needs_human = routing.routing_state == RoutingState::NeedsHuman;
+        let needs_human = if to_needs_human || waiting_changed {
             self.store.needs_human_count(&room.id).await?
+        } else {
+            0
         };
 
-        // 4. Commit the message and its deliveries in one transaction, with
-        // the reply decision when it has one.
+        // 4. Commit the message and its deliveries in one transaction.
         let draft = checked.into_new_message(&routing, depth);
-        let (message, decision) = match &answered {
-            Some(target) => {
-                let decision = RoutingDecision {
-                    room_id: room.id.clone(),
-                    seq: target.message.seq,
-                    decided_by: sender.id.clone(),
-                    action: DecisionAction::Reply,
-                    to: Vec::new(),
-                    note: None,
-                    decided_at: now,
-                    notice_seq: None,
-                };
-                let message = self
-                    .writer
-                    .append_reply(&draft, &routing.recipients, &decision)
-                    .await?;
-                (message, Some(decision))
-            }
-            None => (
-                self.writer
-                    .append_message(&draft, &routing.recipients)
-                    .await?,
-                None,
-            ),
-        };
+        let message = self
+            .writer
+            .append_message(&draft, &routing.recipients)
+            .await?;
         tracing::debug!(
             room = %message.room_id,
             seq = message.seq,
@@ -1080,17 +1021,6 @@ impl Hub {
                 &message,
                 Vec::new(),
             )));
-        if let (Some(target), Some(decision)) = (answered, decision.as_ref()) {
-            self.forget_deadline(&room.id, target.message.seq);
-            let decided = Message {
-                routing_state: RoutingState::Answered,
-                ..target.message
-            };
-            after.events.push(UiEvent::MessageAppended(
-                MessageView::from_message(&decided, target.failed_for)
-                    .with_decision(Some(decision)),
-            ));
-        }
         if capped {
             let kind = RoomEventKind::DepthCapped {
                 seq: message.seq,
@@ -1112,23 +1042,19 @@ impl Hub {
             after.wakes.push(recipient.id.clone());
         }
         after.urgents = urgent_recipients(&message, &recipients);
-        if human_delta != 0 || waiting_changed {
+        if to_needs_human || waiting_changed {
             let mut row = room.clone();
             row.next_seq = message.seq.saturating_add(1);
-            let count = match human_delta.cmp(&0) {
-                std::cmp::Ordering::Greater => needs_human.saturating_add(1),
-                std::cmp::Ordering::Less => needs_human.saturating_sub(1),
-                std::cmp::Ordering::Equal => needs_human,
+            let count = if to_needs_human {
+                needs_human.saturating_add(1)
+            } else {
+                needs_human
             };
             after.events.push(UiEvent::RoomChanged(
                 self.summary(&row, &roster, count).await,
             ));
         }
-        // The reply decided a message: the moderator needs no row of it.
-        if decision.is_some() {
-            self.close_decided_rows(&roster, &mut after).await;
-        }
-        // The escalation timer of rule 4 (PRD 7.3).
+        // The time limit of rule 6 (PRD 7.3).
         self.after_post(&room, &message);
         self.refresh_quiet(&room.id, &mut after).await;
         let receipt = PostReceipt {
@@ -1273,8 +1199,8 @@ impl Hub {
         closed: u32,
     ) -> Result<(Claim, Option<UiEvent>, After), HubError> {
         let member = &recipient.id;
-        // The pending count leaves out a re-flagged delivery: it starts no
-        // turn by itself (PRD 7.3).
+        // M5 (`docs/design-m5.md`, section 5.5): the pending count holds a
+        // re-flagged gate delivery, a normal `pending` row.
         let pending = self.pending_of(recipient).await?;
         // The pending count changed: the UI shows the new count, also when
         // the claim then holds or takes nothing.
@@ -1282,15 +1208,10 @@ impl Hub {
             .then(|| UiEvent::MemberChanged(MemberView::from_member(recipient, pending)));
         let now = self.clock.now();
         // M5 (`docs/design-m5.md`, section 16): the slot of the moderator
-        // holds no other member. With the gate switch on, the roster is read
-        // here one time, and the claim below uses it.
-        let early_roster = if self.gate {
-            Some(self.store.members(&room.id).await?)
-        } else {
-            None
-        };
-        let moderator = early_roster
-            .as_deref()
+        // holds no other member. The roster is read here one time, and the
+        // claim below uses it.
+        let roster = self.store.members(&room.id).await?;
+        let moderator = Some(roster.as_slice())
             .filter(|_| !recipient.is_moderator)
             .and_then(moderator_of)
             .map(|row| row.id.clone());
@@ -1303,9 +1224,9 @@ impl Hub {
                 .await?,
             slots_taken: self.store.turn_slots(&room.id).await?,
             pending,
-            // M5 (`docs/design-m5.md`, section 16): `true` only with the gate
-            // switch on, so that `claim_gate` keeps the M4 rules with it off.
-            is_moderator: self.gate && recipient.is_moderator,
+            // M5 (`docs/design-m5.md`, section 16): the own turn limit of the
+            // moderator, and no slot for it.
+            is_moderator: recipient.is_moderator,
             moderator,
         };
         match guardrails::claim_gate(member, &facts, &room.settings, now) {
@@ -1338,16 +1259,10 @@ impl Hub {
             };
             Ok((Claim::Nothing, None, after))
         };
-        // No delivery that starts a turn: the claim takes nothing, so that a
-        // re-flagged delivery waits for the next delivery of the moderator
-        // (PRD 7.3: "The re-flag starts no turn by itself").
+        // No `pending` delivery: the claim takes nothing.
         if pending == 0 {
             return nothing();
         }
-        let roster = match early_roster {
-            Some(roster) => roster,
-            None => self.store.members(&room.id).await?,
-        };
 
         // The store claims nothing when the room is not `running`.
         let claimed = self.writer.claim_deliveries(member, input).await?;
@@ -1356,17 +1271,9 @@ impl Hub {
         }
         tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed deliveries");
         let batch = self.build(recipient, room, &roster, input, &claimed);
-        // The claim also takes the re-flagged deliveries, which the pending
-        // count leaves out. M5 (`docs/design-m5.md`, section 9.5): with the
-        // gate on, a re-flagged row is a normal `pending` row, and the
-        // pending count holds it.
-        let claimed_count = u32::try_from(
-            claimed
-                .iter()
-                .filter(|(delivery, _)| self.gate || !delivery.reflagged)
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
+        // M5: a re-flagged row is a normal `pending` row, and the pending
+        // count holds it.
+        let claimed_count = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
         let after = After {
             events: vec![UiEvent::MemberChanged(MemberView::from_member(
                 recipient,
@@ -1402,8 +1309,8 @@ impl Hub {
                     .is_none_or(|old| old.reason != HoldReason::TurnLimit);
                 if first {
                     // M5 (`docs/design-m5.md`, section 16): the moderator has
-                    // its own limit, with the gate switch on.
-                    let limit = if self.gate && member.is_moderator {
+                    // its own limit.
+                    let limit = if member.is_moderator {
                         room.settings.moderator_turns_per_hour
                     } else {
                         room.settings.turns_per_agent_per_hour
@@ -1578,20 +1485,14 @@ impl Hub {
             tracing::warn!(room = %row.room_id, %error, "cannot count a turn of the moderator");
         }
 
-        // The re-flag of the moderator (PRD 7.3; `docs/design-m2.md`,
-        // section 5.4): a write after the commit, whose failure is logged. A
-        // re-flagged delivery is not in the pending count, gets no wake and
-        // starts no turn by itself: the next delivery turn of the moderator
-        // takes it.
-        // M5 (section 5.5): with the gate on, the store did the re-flag in
-        // the transaction of the finish, and `after_finish` writes nothing:
-        // it adds the events of the rows that the finish returned.
+        // M5 (`docs/design-m5.md`, section 5.5): the store did the re-flag in
+        // the transaction of the finish, and `after_finish` writes nothing: it
+        // adds the events of the rows that the finish returned.
         let mut after = After::default();
         for delivery in &changed {
             match delivery.state {
-                // A re-flagged row is not in the pending count. M5: with the
-                // gate on it is (section 9.5).
-                DeliveryState::Pending if self.gate || !delivery.reflagged => {
+                // A re-flagged row is a normal `pending` row.
+                DeliveryState::Pending => {
                     pending = pending.saturating_add(1);
                 }
                 DeliveryState::Failed => {
@@ -1620,16 +1521,14 @@ impl Hub {
                         "a delivery failed"
                     );
                 }
-                DeliveryState::Pending | DeliveryState::InTurn | DeliveryState::Done => {}
+                DeliveryState::InTurn | DeliveryState::Done => {}
             }
         }
-        // After the events of the failed rows: with the gate on, a failed
-        // gate delivery sent its message to `needs_human`, and the event of
-        // the new state must come last (issue 2.1).
-        let reflagged = self
-            .after_finish(&row, inputs, outcome, &open, &changed, &mut after)
-            .await;
-        if !changed.is_empty() || reflagged > 0 {
+        // After the events of the failed rows: a failed gate delivery sent its
+        // message to `needs_human`, and the event of the new state must come
+        // last (issue 2.1).
+        self.after_finish(&row, &open, &changed, &mut after).await;
+        if !changed.is_empty() {
             after
                 .events
                 .push(UiEvent::MemberChanged(MemberView::from_member(
@@ -1638,18 +1537,15 @@ impl Hub {
         }
         // After a retry the member can have deliveries to claim: the returned
         // ones, and the ones that came while its turn ran. M5 (section 5.5):
-        // with the gate on, the hub also wakes the moderator after a re-flag.
+        // the hub also wakes the moderator after a re-flag.
         let reflagged_now = changed
             .iter()
             .any(|delivery| delivery.state == DeliveryState::Pending && delivery.reflagged);
-        if (matches!(outcome, InputOutcome::Retry { .. }) && pending > 0)
-            || (self.gate && reflagged_now)
-        {
+        if (matches!(outcome, InputOutcome::Retry { .. }) && pending > 0) || reflagged_now {
             after.wakes.push(member.clone());
         }
         // M5: the counts of the room (`turnsUsed`, `moderatorTurns`) changed.
-        // With the gate off the hub of M4 sends no `RoomChanged` here.
-        if self.gate && counted_turn {
+        if counted_turn {
             match self.room_summary_now(&row.room_id).await {
                 Ok(summary) => after.events.push(UiEvent::RoomChanged(summary)),
                 Err(error) => {
@@ -1822,6 +1718,11 @@ mod tests {
         tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(read))
     }
 
+    /// M5: the name of the moderator of each room of [`Harness::spec`].
+    const MODERATOR: &str = "moderator";
+
+    use crate::hub::test_moderator;
+
     /// The real hub on a temporary database. The temporary directory is also
     /// the repository of each room.
     struct Harness {
@@ -1918,7 +1819,9 @@ mod tests {
                     .collect(),
                 base_branch: None,
                 settings: Default::default(),
-                moderator: None,
+                // M5 (`docs/design-m5.md`, section 13.1): each room has a
+                // moderator.
+                moderator: Some(test_moderator(MODERATOR)),
             }
         }
 
@@ -1951,6 +1854,36 @@ mod tests {
 
         async fn name_of(&self, id: &MemberId) -> String {
             self.store.member(id).await.unwrap().unwrap().name
+        }
+
+        /// M5 (`docs/design-m5.md`, section 5.2): one turn of the moderator
+        /// that allows each gate item of its claim, then finishes with
+        /// `Done`. Returns the allowed `seq`s. A test of M1 to M4 that sends
+        /// from an agent to an agent uses it, so that the message reaches its
+        /// recipients.
+        async fn allow_waiting(&self, room: &Room, input: &str) -> Vec<Seq> {
+            let moderator = self.id(room, MODERATOR).await;
+            let Some(batch) = self.claim(room, MODERATOR, input).await else {
+                return Vec::new();
+            };
+            let mut allowed = Vec::new();
+            for item in &batch.items {
+                if matches!(item.routing, crate::hub::ItemRouting::Waits { .. }) {
+                    self.hub
+                        .decide(
+                            PostOrigin::Member(moderator.clone()),
+                            room.id.clone(),
+                            item.seq,
+                            crate::model::DecisionDraft::Allow,
+                        )
+                        .await
+                        .unwrap();
+                    allowed.push(item.seq);
+                }
+            }
+            self.finish(room, MODERATOR, input, InputOutcome::Done)
+                .await;
+            allowed
         }
 
         async fn human_post(
@@ -2085,7 +2018,9 @@ mod tests {
         let members = h.store.members(&room.id).await.unwrap();
         assert_eq!(snapshot.room, RoomSummary::from_room(&room, &members, 0));
         let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
-        assert_eq!(names, ["impl", "reviewer", HUMAN_MEMBER_NAME]);
+        // M5: the moderator row comes after the agents of the spec.
+        assert_eq!(names, ["impl", "reviewer", MODERATOR, HUMAN_MEMBER_NAME]);
+        assert!(members[2].is_moderator);
         for agent in &members[..2] {
             assert_eq!(agent.kind, MemberKind::Agent);
             assert_eq!(agent.room_id, room.id);
@@ -2102,7 +2037,7 @@ mod tests {
             assert_eq!(agent.role, format!("the role of {}", agent.name));
             assert!(!agent.is_moderator);
         }
-        let human = &members[2];
+        let human = &members[3];
         assert_eq!(human.kind, MemberKind::Human);
         assert_eq!(human.provider, None);
         assert_eq!(human.permission_preset, None);
@@ -2123,7 +2058,8 @@ mod tests {
             h.link.take(),
             [
                 Signal::Added(members[0].id.clone()),
-                Signal::Added(members[1].id.clone())
+                Signal::Added(members[1].id.clone()),
+                Signal::Added(members[2].id.clone())
             ]
         );
     }
@@ -2237,6 +2173,7 @@ mod tests {
         let id = |name: &'static str| h.id(&room, name);
         let (impl_id, reviewer, tester) =
             (id("impl").await, id("reviewer").await, id("tester").await);
+        let moderator = id(MODERATOR).await;
 
         // Two named agents.
         let receipt = h
@@ -2258,24 +2195,46 @@ mod tests {
             RoutingState::Addressed
         );
 
-        // `all` from the human expands to each agent, in roster order.
+        // `all` from the human expands to each agent, in roster order. M5:
+        // the moderator is an agent of the room.
         let receipt = h
             .human_post(&room, draft(&[ALL_MEMBERS], "to everyone"))
             .await
             .unwrap();
-        assert_eq!(receipt.delivered_to, ["impl", "reviewer", "tester"]);
+        assert_eq!(
+            receipt.delivered_to,
+            ["impl", "reviewer", "tester", MODERATOR]
+        );
         assert!(!receipt.to_human, "all expands to the agents only");
         assert_eq!(
             h.message(&room, receipt.seq).await.to,
-            [impl_id.clone(), reviewer.clone(), tester.clone()]
+            [
+                impl_id.clone(),
+                reviewer.clone(),
+                tester.clone(),
+                moderator.clone()
+            ]
         );
-        assert_eq!(h.deliveries(&room, receipt.seq).await.len(), 3);
+        assert_eq!(h.deliveries(&room, receipt.seq).await.len(), 4);
         assert_eq!(
             h.link.take_wakes(),
-            [impl_id.clone(), reviewer.clone(), tester.clone()]
+            [
+                impl_id.clone(),
+                reviewer.clone(),
+                tester.clone(),
+                moderator.clone()
+            ]
         );
+        // The moderator reads its delivery, so that its next claim holds only
+        // the gate items below.
+        h.claim(&room, MODERATOR, "m0").await.unwrap();
+        h.finish(&room, MODERATOR, "m0", InputOutcome::Done).await;
+        h.link.take();
 
-        // The sender gets no delivery of its own message.
+        // The sender gets no delivery of its own message. M5
+        // (`docs/design-m5.md`, section 4.1, rule 6): a message of an agent
+        // for agents waits at the gate, and the allow of the moderator
+        // delivers it.
         let receipt = h
             .agent_post(
                 &room,
@@ -2284,13 +2243,15 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(receipt.delivered_to, ["reviewer", "tester"]);
+        assert!(receipt.delivered_to.is_empty());
+        assert_eq!(h.link.take_wakes(), [moderator.clone()]);
+        assert_eq!(h.allow_waiting(&room, "m1").await, [receipt.seq]);
         assert_eq!(
             h.deliveries(&room, receipt.seq)
                 .await
                 .keys()
                 .collect::<Vec<_>>(),
-            ["reviewer", "tester"]
+            [MODERATOR, "reviewer", "tester"]
         );
         assert_eq!(h.link.take_wakes(), [reviewer, tester]);
 
@@ -2307,7 +2268,8 @@ mod tests {
         assert!(h.deliveries(&room, receipt.seq).await.is_empty());
         assert!(h.link.take().is_empty());
 
-        // The human and an agent: one delivery, and the human got it.
+        // The human and an agent: the human got it, and the agent gets one
+        // delivery after the allow of the moderator (M5, rule 6).
         let receipt = h
             .agent_post(
                 &room,
@@ -2316,42 +2278,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(receipt.delivered_to, ["reviewer"]);
-        assert!(receipt.to_human);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn rule_5_an_empty_to_with_no_moderator_needs_the_human_and_is_refused_from_the_human() {
-        let h = Harness::new().await;
-        let room = h.room(&["impl", "reviewer"]).await;
-
-        let receipt = h
-            .agent_post(&room, "impl", draft(&[], "who reviews?"))
-            .await
-            .unwrap();
         assert!(receipt.delivered_to.is_empty());
+        assert!(receipt.to_human);
+        assert_eq!(h.allow_waiting(&room, "m2").await, [receipt.seq]);
         assert_eq!(
-            h.message(&room, receipt.seq).await.routing_state,
-            RoutingState::NeedsHuman
+            h.deliveries(&room, receipt.seq)
+                .await
+                .keys()
+                .collect::<Vec<_>>(),
+            [MODERATOR, "reviewer"]
         );
-        assert!(h.deliveries(&room, receipt.seq).await.is_empty());
-        // A `to` with only the sender is an empty `to`.
-        let receipt = h
-            .agent_post(&room, "impl", draft(&["impl"], "me"))
-            .await
-            .unwrap();
-        assert_eq!(
-            h.message(&room, receipt.seq).await.routing_state,
-            RoutingState::NeedsHuman
-        );
-        assert!(h.deliveries(&room, receipt.seq).await.is_empty());
-        assert!(h.link.take().is_empty());
-
-        let error = h.human_post(&room, draft(&[], "hello")).await.unwrap_err();
-        assert!(matches!(error, HubError::NoRecipient), "{error:?}");
-        assert_eq!(h.all_messages(&room).await.len(), 2);
-        assert_eq!(h.store.room(&room.id).await.unwrap().unwrap().next_seq, 3);
-        assert!(h.link.take().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2483,6 +2419,9 @@ mod tests {
         h.human_post(&room, draft(&["impl", "reviewer"], "one"))
             .await
             .unwrap();
+        // M5 (`docs/design-m5.md`, section 4.1, rule 6): the message of an
+        // agent for an agent is a gate delivery to the moderator, whose
+        // pending count goes from 0 to 1.
         h.agent_post(&room, "impl", draft(&["reviewer"], "two"))
             .await
             .unwrap();
@@ -2496,7 +2435,7 @@ mod tests {
                 "wake 1 true",
                 "wake 1 true",
                 "appended 2 true",
-                "member 2 true",
+                "member 1 true",
                 "wake 2 true",
             ]
         );
@@ -2514,14 +2453,13 @@ mod tests {
                 "impl",
                 17,
             ),
-            (
-                PostOrigin::Member(h.id(&room, "impl").await),
-                "reviewer",
-                17,
-            ),
+            // M5: the agents send to the moderator (rule 5 of
+            // `docs/design-m5.md`, section 4.1), so that no post waits at
+            // the gate and the waiting limit holds none.
+            (PostOrigin::Member(h.id(&room, "impl").await), MODERATOR, 17),
             (
                 PostOrigin::Member(h.id(&room, "reviewer").await),
-                "impl",
+                MODERATOR,
                 16,
             ),
         ];
@@ -2596,6 +2534,8 @@ mod tests {
             .unwrap()
             .seq;
         assert_eq!(h.message(&room, seq).await.depth, 1);
+        // M5: the moderator allows each message of an agent for an agent.
+        h.allow_waiting(&room, "m1").await;
         h.claim(&room, "tester", "t1").await.unwrap();
         let seq = h
             .agent_post(&room, "tester", draft(&["impl"], "c"))
@@ -2603,6 +2543,7 @@ mod tests {
             .unwrap()
             .seq;
         assert_eq!(h.message(&room, seq).await.depth, 2);
+        h.allow_waiting(&room, "m2").await;
         h.human_post(&room, draft(&["impl"], "d")).await.unwrap();
 
         // impl takes the inputs with the depths 2 and 0 in one turn.
@@ -2671,12 +2612,15 @@ mod tests {
         };
         // No delivery turn yet: depth 1.
         assert_eq!(post("impl", "first turn").await, 1);
+        // M5: the moderator allows each message of an agent for an agent.
+        h.allow_waiting(&room, "m1").await;
         // A chain to depth 3 for impl.
         h.claim(&room, "reviewer", "r1").await.unwrap();
         h.agent_post(&room, "reviewer", draft(&["impl"], "d2"))
             .await
             .unwrap();
         h.finish(&room, "reviewer", "r1", InputOutcome::Done).await;
+        h.allow_waiting(&room, "m2").await;
         h.claim(&room, "impl", "i1").await.unwrap();
         // A retry with no attempt keeps depth 1.
         h.finish(&room, "impl", "i1", retry(false)).await;
@@ -2712,6 +2656,8 @@ mod tests {
         )
         .await
         .unwrap();
+        // M5: the moderator allows the message of the agent.
+        h.allow_waiting(&room, "m1").await;
         let batch = h.claim(&room, "impl", "i1").await.unwrap();
         assert_eq!(
             batch,
@@ -3285,65 +3231,6 @@ mod tests {
         task.await.unwrap();
     }
 
-    /// `moderator_removed` (called by the remove of `lifecycle.rs`): each
-    /// undecided message of the room goes to `needs_human` at once, with its
-    /// events, and its deadline goes.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_messages_of_a_removed_moderator_go_to_the_human_at_once() {
-        let mut h = Harness::new().await;
-        let mut spec = h.spec("moderated", &["lead", "impl"]);
-        spec.agents[0].is_moderator = true;
-        let snapshot = h.hub.create_room(spec).await.unwrap();
-        let room = h.store.room(&snapshot.room.id).await.unwrap().unwrap();
-        let first = h
-            .agent_post(&room, "impl", draft(&[], "who?"))
-            .await
-            .unwrap();
-        let second = h
-            .agent_post(&room, "impl", draft(&[], "and this?"))
-            .await
-            .unwrap();
-        let lead = h.id(&room, "lead").await;
-        let mut hub = manual_hub(&mut h).await;
-        hub.writer.remove_member(&lead, 1).await.unwrap();
-        // The stopped hub had the deadlines; this one gets them from a
-        // reopen, as `lifecycle.rs` does.
-        hub.deadlines.insert((i64::MAX, room.id.clone(), first.seq));
-        h.sink.take();
-        let mut after = After::default();
-        hub.moderator_removed(&room, &lead, &mut after)
-            .await
-            .unwrap();
-        assert!(hub.deadlines.is_empty());
-        for seq in [first.seq, second.seq] {
-            assert_eq!(
-                h.message(&room, seq).await.routing_state,
-                RoutingState::NeedsHuman
-            );
-        }
-        let escalated: Vec<Seq> = after
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                UiEvent::RoomEvent(view) => match view.kind {
-                    RoomEventKind::RoutingEscalated { seq } => Some(seq),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        assert_eq!(escalated, [first.seq, second.seq]);
-        let counts: Vec<u32> = after
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                UiEvent::RoomChanged(summary) => Some(summary.needs_routing),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(counts, [1, 2]);
-    }
-
     /// M4 (`docs/design-m4.md`, section 7.4): `urgent` comes after the
     /// wakes, for each agent in `After.urgents`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3443,7 +3330,8 @@ mod tests {
             .iter()
             .filter(|member| member.kind == MemberKind::Agent)
             .collect();
-        assert_eq!(agents.len(), 2);
+        // The two agents and the moderator (M5).
+        assert_eq!(agents.len(), 3);
         assert!(urgent_recipients(&normal, &agents).is_empty());
 
         // The test helper: an urgent row to both agents and the human.
@@ -3755,8 +3643,9 @@ mod tests {
         let one = h.message(&room, 1).await;
         let two = h.message(&room, 2).await;
         let impl_row = h.store.member(&impl_id).await.unwrap().unwrap();
+        let events = h.sink.take();
         assert_eq!(
-            h.sink.take(),
+            events[..3],
             [
                 UiEvent::MessageAppended(MessageView::from_message(
                     &one,
@@ -3766,6 +3655,12 @@ mod tests {
                 // Message 3 is still pending.
                 UiEvent::MemberChanged(MemberView::from_member(&impl_row, 1)),
             ]
+        );
+        // M5 (`docs/design-m5.md`, section 9.3): a counted turn changes the
+        // counts of the room, and `RoomChanged` comes last.
+        assert!(
+            matches!(&events[3..], [UiEvent::RoomChanged(summary)] if summary.turns_used == 6),
+            "{events:?}"
         );
     }
 
@@ -3892,42 +3787,10 @@ mod tests {
 
     // ---- M5 (`docs/design-m5.md`): the contracts of issue 0.1b ----
 
-    /// A room whose first agent is the moderator (the M2 form of a create).
-    /// Section 9.5: the default of the switch is off, and the hub of
-    /// `spawn_hub_with` has the switch of its options in the three places
-    /// where it is read: the hub, its writer and its store handle. The store
-    /// handle of the caller does not change.
-    #[tokio::test]
-    async fn the_switch_of_the_options_reaches_the_hub_its_writer_and_its_store() {
-        assert!(!HubOptions::default().gate);
-        for gate in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
-            let writer = store.take_hub_writer().unwrap();
-            let hub = hub_with(
-                writer,
-                store.clone(),
-                Arc::new(RecordingLink::default()),
-                Arc::new(RecordingSink::new()),
-                HubOptions {
-                    gate,
-                    ..HubOptions::default()
-                },
-            );
-            assert_eq!(
-                (hub.gate, hub.writer.gate(), hub.store.gate()),
-                (gate, gate, gate)
-            );
-            assert!(
-                !store.gate(),
-                "the store handle of the caller is not changed"
-            );
-        }
-    }
-
+    /// A room whose moderator has the first name of `agents`.
     async fn moderated_room(h: &Harness, agents: &[&str]) -> Room {
-        let mut spec = h.spec("billing", agents);
-        spec.agents[0].is_moderator = true;
+        let mut spec = h.spec("billing", &agents[1..]);
+        spec.moderator = Some(test_moderator(agents[0]));
         let snapshot = h.hub.create_room(spec).await.unwrap();
         h.sink.take();
         h.link.take();
@@ -3963,8 +3826,7 @@ mod tests {
     }
 
     /// Sections 6.3 and 9.3: `RoomSummary.waiting` is the count of messages
-    /// in `needs_routing`. With the gate off, that is a message of rule 4
-    /// of M2.
+    /// in `needs_routing`: a message of rule 6.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_room_summary_counts_the_messages_that_wait() {
         let h = Harness::new().await;
@@ -3979,7 +3841,7 @@ mod tests {
             .set_room_state(room.id.clone(), crate::model::RoomAction::Resume)
             .await
             .unwrap();
-        // Rule 4: an empty `to` goes to the moderator and needs routing.
+        // Rule 6: an empty `to` of an agent waits at the gate.
         h.agent_post(&room, "dev", draft(&[], "who reviews this?"))
             .await
             .unwrap();
@@ -3994,7 +3856,7 @@ mod tests {
     /// Section 13.2: a create with `moderator` writes the moderator row: no
     /// `cwd`, no worktree, the preset Ask, the role `moderator`, and `seen`
     /// and `roster_at` as each agent. The supervisor gets it. A spec with no
-    /// moderator still makes a room (the switch is off).
+    /// moderator makes no room (section 13.1).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_create_with_a_moderator_writes_the_moderator_row() {
         let h = Harness::new().await;
@@ -4032,9 +3894,12 @@ mod tests {
         assert_eq!(moderator.roster_at, dev.roster_at);
         assert!(h.link.take().contains(&Signal::Added(moderator.id.clone())));
 
-        // No moderator: a room of M4.
-        let snapshot = h.hub.create_room(h.spec("plain", &["dev"])).await.unwrap();
-        let members = h.store.members(&snapshot.room.id).await.unwrap();
-        assert!(members.iter().all(|row| !row.is_moderator));
+        // No moderator: no room.
+        let mut plain = h.spec("plain", &["dev"]);
+        plain.moderator = None;
+        assert!(matches!(
+            h.hub.create_room(plain).await,
+            Err(HubError::ModeratorRequired)
+        ));
     }
 }

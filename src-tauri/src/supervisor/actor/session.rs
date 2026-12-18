@@ -134,7 +134,7 @@ pub(super) async fn apply(
 pub(super) async fn edited_before_batch(actor: &mut Actor) {
     let read = actor.ctx.store.member(&actor.member.id).await;
     // M5 (`docs/design-m5.md`, section 10.1): the row as the actor keeps it.
-    let read = read.map(|row| row.map(|row| super::launch_row(actor.ctx.gate, row)));
+    let read = read.map(|row| row.map(|row| super::launch_row(row)));
     match read {
         Ok(Some(row)) if row.agent_settings() != actor.member.agent_settings() => {
             tracing::debug!(member = %actor.id(), "an Edit comes before the claimed batch");

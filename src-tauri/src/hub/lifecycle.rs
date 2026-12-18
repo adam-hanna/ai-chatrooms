@@ -226,7 +226,7 @@ impl Hub {
                     // The upgrade can change the room, the moderator row and
                     // the counts: the events, `seen` and the summary below
                     // carry the rows after it (review of PR #413, P2-2).
-                    Ok(()) if self.gate => match self.reopen_rows(room).await {
+                    Ok(()) => match self.reopen_rows(room).await {
                         Ok((row, rows, count, counts)) => {
                             updated = row;
                             agents = rows
@@ -242,7 +242,6 @@ impl Hub {
                             tracing::warn!(room = %room, %error, "cannot read the room after its upgrade")
                         }
                     },
-                    Ok(()) => {}
                     // The actor of the moderator runs the upgrade again
                     // before it launches (`UpgradeRoomOf`), and shows a
                     // failure. The claim of the moderator and each escalation
@@ -325,11 +324,9 @@ impl Hub {
         }
         let roster = self.store.members(room).await?;
         validate_new_member(&member, &row, &roster)?;
-        // M5 (`docs/design-m5.md`, sections 9.1, 12.2 and 13.1), with the
-        // gate switch on: no marked agent, and the prompt limit of the room.
-        if self.gate {
-            check_new_member_gate(&member, &roster)?;
-        }
+        // M5 (`docs/design-m5.md`, sections 9.1, 12.2 and 13.1): no marked
+        // agent, and the prompt limit of the room.
+        check_new_member_gate(&member, &roster)?;
         let needs_human = self.store.needs_human_count(room).await?;
         // The summary request needs the human and the moderator.
         let request = match member.catch_up.kind {
@@ -539,9 +536,9 @@ impl Hub {
                 "only an agent can be removed from a room".into(),
             ));
         }
-        // M5 (`docs/design-m5.md`, sections 9.1 and 13.1), with the gate
-        // switch on: the moderator is replaced, never removed.
-        if self.gate && row.is_moderator {
+        // M5 (`docs/design-m5.md`, sections 9.1 and 13.1): the moderator is
+        // replaced, never removed.
+        if row.is_moderator {
             return Err(HubError::ModeratorRequired);
         }
         let room = self.room_row(&row.room_id).await?;
@@ -576,13 +573,6 @@ impl Hub {
             waiters.retain(|waiter| waiter != member);
         }
         self.last_turn_depths.remove(member);
-        // The M2 writes of a removed moderator: only with the gate switch
-        // off (above, the gate refuses the remove).
-        if row.is_moderator
-            && let Err(error) = self.moderator_removed(&room, member, &mut after).await
-        {
-            tracing::warn!(room = %room.id, %error, "cannot give the undecided messages of a removed moderator to the human");
-        }
         self.refresh_quiet(&room.id, &mut after).await;
         Ok(((), after))
     }

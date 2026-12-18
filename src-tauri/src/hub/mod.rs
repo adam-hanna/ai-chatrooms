@@ -97,8 +97,7 @@ pub enum HubCommand {
     },
     /// A gate decision (`docs/design-m5.md`, section 5.3): `allow`,
     /// `redirect` or `refuse`, from the bus (the moderator) or the UI (the
-    /// human). With the gate switch off, `redirect` and `refuse` run the M2
-    /// route and dismiss (section 9.5).
+    /// human).
     Decide {
         origin: PostOrigin,
         room: RoomId,
@@ -183,7 +182,7 @@ pub enum HubCommand {
     },
     /// Issue 3.1 (section 13.6): the upgrade of the room of a moderator,
     /// before its actor launches a session. The actor of a moderator sends
-    /// it with the gate switch on, also at each Retry, so that a failed
+    /// it, also at each Retry, so that a failed
     /// upgrade runs again and the session of an earlier version never
     /// resumes. `Ok` when nothing is to do.
     UpgradeRoomOf {
@@ -910,8 +909,7 @@ impl HubHandle {
 
     /// Issue 3.1 (`docs/design-m5.md`, section 13.6): the upgrade of the
     /// room of `member` (`HubCommand::UpgradeRoomOf`). The actor of a
-    /// moderator calls it before it launches a session, with the gate
-    /// switch on.
+    /// moderator calls it before it launches a session.
     ///
     /// # Errors
     ///
@@ -940,6 +938,24 @@ impl HubHandle {
             // A dropped reply also means that the hub stopped.
             let _ = done.await;
         }
+    }
+}
+
+/// M5 (`docs/design-m5.md`, sections 13.1 and 13.2): a moderator of the fake
+/// provider of the tests, for the `spec.moderator` of a test room. Each room
+/// has a moderator.
+#[cfg(test)]
+pub(crate) fn test_moderator(name: &str) -> NewModerator {
+    NewModerator {
+        name: name.to_owned(),
+        settings: crate::model::ModeratorSettings {
+            provider: crate::model::ProviderId::from("test-provider"),
+            model: None,
+            effort: None,
+            prompt: format!("the prompt of {name}"),
+            context_policy: None,
+            compact_threshold: None,
+        },
     }
 }
 

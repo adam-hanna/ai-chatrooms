@@ -2581,7 +2581,7 @@ async fn decide_each_calls_one_tool_for_each_gate_item_in_order() {
 }
 
 #[tokio::test]
-async fn a_member_with_no_decide_step_allows_each_gate_item_when_the_gate_is_on() {
+async fn a_member_with_no_decide_step_allows_each_gate_item() {
     let mut h = harness(FakeScript {
         first_turn: FakeTurn::default(),
         then: FakeTurn::new(vec![
@@ -2601,16 +2601,6 @@ async fn a_member_with_no_decide_step_allows_each_gate_item_when_the_gate_is_on(
     h.driver.prompt(input("plain")).await.unwrap();
     until_end(&mut h.events).await;
     assert!(decisions(&bus).is_empty());
-    // With the switch of the gate off (the default), the fake decides
-    // nothing: only the scripted refuse.
-    h.driver.prompt(input(GATE_INPUT)).await.unwrap();
-    until_end(&mut h.events).await;
-    assert_eq!(
-        decisions(&bus),
-        vec![("refuse".into(), json!({ "seq": 42, "reason": "no" }))]
-    );
-    bus.calls.lock().unwrap().clear();
-    h.control.set_gate(true);
     // The default allows the item that the script does not decide, before
     // the `End` step.
     h.driver.prompt(input(GATE_INPUT)).await.unwrap();

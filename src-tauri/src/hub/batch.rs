@@ -413,7 +413,9 @@ mod tests {
     }
 
     impl Harness {
-        /// A room with these agents. `lead` is the moderator.
+        /// A room with these agents. `lead` is the moderator. M5
+        /// (`docs/design-m5.md`, section 13.1): each room has a moderator,
+        /// so a room with no `lead` in `agents` gets one too.
         async fn new(agents: &[&str]) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
@@ -427,9 +429,20 @@ mod tests {
                 settings: RoomSettings::default(),
                 agents: agents
                     .iter()
-                    .map(|name| agent(name, *name == "lead"))
+                    .filter(|name| **name != "lead")
+                    .map(|name| agent(name, false))
                     .collect(),
-                moderator: None,
+                moderator: Some(crate::model::NewModerator {
+                    name: "lead".to_owned(),
+                    settings: crate::model::ModeratorSettings {
+                        provider: ProviderId::from("test-provider"),
+                        model: None,
+                        effort: None,
+                        prompt: String::new(),
+                        context_policy: None,
+                        compact_threshold: None,
+                    },
+                }),
             };
             let room = hub.create_room(spec).await.unwrap().room.id;
             link.take();
@@ -611,10 +624,15 @@ mod tests {
         h.add("late").await;
         let batch = h.turn("impl", "b", DONE).await;
         let roster = batch.roster.unwrap();
-        // The roster order of the store: the join order.
-        assert_eq!(names(&roster), ["impl", "reviewer", "human", "late"]);
-        assert!(roster.iter().all(|entry| !entry.is_moderator));
-        assert_eq!(roster[2].kind, MemberKind::Human);
+        // The roster order of the store: the join order. M5: the moderator
+        // row of the create comes after the agents of the spec.
+        assert_eq!(
+            names(&roster),
+            ["impl", "reviewer", "lead", "human", "late"]
+        );
+        let moderators: Vec<bool> = roster.iter().map(|entry| entry.is_moderator).collect();
+        assert_eq!(moderators, [false, false, true, false, false]);
+        assert_eq!(roster[3].kind, MemberKind::Human);
         assert_eq!(batch.brief, None);
         // One time only.
         assert_eq!(h.turn("impl", "c", DONE).await.roster, None);
@@ -725,12 +743,13 @@ mod tests {
         let h = Harness::new(&["impl"]).await;
         h.add("second").await;
         h.post(&["impl"], "first").await;
+        // M5: the roster also has the moderator.
         let older = h.claim("impl", "a").await;
-        assert_eq!(names(&older.roster.unwrap()).len(), 3);
+        assert_eq!(names(&older.roster.unwrap()).len(), 4);
         h.add("third").await;
         h.post(&["impl"], "second").await;
         let newer = h.claim("impl", "b").await;
-        assert_eq!(names(&newer.roster.unwrap()).len(), 4);
+        assert_eq!(names(&newer.roster.unwrap()).len(), 5);
         let room = h.store.room(&h.room).await.unwrap().unwrap();
         let latest = ContextRevs {
             roster: room.roster_rev,
@@ -778,7 +797,7 @@ mod tests {
     #[tokio::test]
     async fn the_moderator_gets_the_routing_labels() {
         let h = Harness::new(&["lead", "impl", "reviewer"]).await;
-        // Rule 4: the message goes to the moderator and needs routing.
+        // Rule 6: the message of an agent to nobody waits at the gate.
         h.post_as("impl", "who reviews this?").await;
         let first = h.claim("lead", "a").await;
         assert_eq!(first.needs_routing, 1);
@@ -791,17 +810,13 @@ mod tests {
                 cut: None
             }
         );
-        // The turn ends with no decision: the re-flag brings it again with
-        // the next delivery of the moderator. It starts no turn by itself
-        // (PRD 7.3), so a claim with nothing else gives nothing.
+        // The turn ends with no decision: the re-flag brings it again, the
+        // second time. M5 (`docs/design-m5.md`, section 5.5): the re-flag
+        // is in the finish, and the hub wakes the moderator for it.
+        h.link.take();
         h.finish("lead", "a", DONE).await;
         let lead = h.id("lead").await;
-        let alone = h
-            .hub
-            .claim_deliveries(lead, InputId::from("alone"))
-            .await
-            .unwrap();
-        assert!(matches!(alone, Claim::Nothing), "{alone:?}");
+        assert_eq!(h.link.take(), [lead]);
         h.post(&["lead"], "status?").await;
         let second = h.claim("lead", "b").await;
         assert_eq!(second.needs_routing, 1);
@@ -817,7 +832,7 @@ mod tests {
             }
         );
         h.finish("lead", "b", DONE).await;
-        // The moderator routes it with a note.
+        // The moderator redirects it with a reason.
         let lead = h.id("lead").await;
         h.hub
             .decide(
@@ -840,10 +855,11 @@ mod tests {
                 note: Some("you own correctness".to_owned()),
             }
         );
-        // An addressed message has no label.
+        // An addressed message has no label. (M5: `impl` also has the
+        // decision notice of the redirect, before it.)
         h.post(&["impl"], "plain").await;
         assert_eq!(
-            h.claim("impl", "d").await.items[0].routing,
+            h.claim("impl", "d").await.items.last().unwrap().routing,
             ItemRouting::Plain
         );
     }
@@ -853,7 +869,8 @@ mod tests {
         let h = Harness::new(&["lead", "impl"]).await;
         h.add("late").await;
         let roster = h.turn("impl", "a", DONE).await.roster.unwrap();
-        assert_eq!(names(&roster), ["lead", "impl", "human", "late"]);
+        // M5: the moderator row of the create comes after the agents.
+        assert_eq!(names(&roster), ["impl", "lead", "human", "late"]);
         let moderators: Vec<&str> = roster
             .iter()
             .filter(|entry| entry.is_moderator)
@@ -864,7 +881,7 @@ mod tests {
         let late = h.id("late").await;
         h.hub.remove_member(late).await.unwrap();
         let roster = h.turn("impl", "b", DONE).await.roster.unwrap();
-        assert_eq!(names(&roster), ["lead", "impl", "human"]);
+        assert_eq!(names(&roster), ["impl", "lead", "human"]);
     }
 
     // ---- M5: the full prompts and the gate items (`docs/design-m5.md`,
@@ -968,7 +985,8 @@ mod tests {
         h.edit_prompt("lead", "l1").await;
         h.edit_prompt("tester", "t2").await;
         let batch = h.turn("impl", "a", DONE).await;
-        assert_eq!(prompts(&batch), [pair("lead", "l1"), pair("tester", "t2")]);
+        // M5: the moderator row of the create comes after the agents.
+        assert_eq!(prompts(&batch), [pair("tester", "t2"), pair("lead", "l1")]);
         let human = batch
             .roster
             .unwrap()

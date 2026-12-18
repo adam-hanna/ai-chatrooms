@@ -63,7 +63,6 @@ impl Gate {
             moderator,
             tester,
         } = fixture;
-        let store = store.with_gate(true);
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let (hub, task) = spawn_hub_with(
             writer,
@@ -72,7 +71,6 @@ impl Gate {
             Arc::new(crate::events::RecordingSink::new()),
             HubOptions {
                 clock: clock.clone(),
-                gate: true,
             },
         );
         let bus = BusServer::start(hub.clone(), store.clone()).await.unwrap();

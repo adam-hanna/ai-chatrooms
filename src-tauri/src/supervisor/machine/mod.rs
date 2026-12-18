@@ -8774,7 +8774,7 @@ mod tests {
                     }],
                     base_branch: None,
                     settings: Default::default(),
-                    moderator: None,
+                    moderator: Some(crate::hub::test_moderator("moderator")),
                 })
                 .await
                 .unwrap();
@@ -8943,6 +8943,10 @@ mod tests {
             app_stops: usize,
             /// M5: the `PermissionRequest` events of the run.
             requests: usize,
+            /// M5: the `OpenApproval` effects of the run.
+            opened: usize,
+            /// M5: the run reached the state `needs_approval` after an input.
+            needs_approval: bool,
             /// The state at the end of the run.
             final_state: Option<MemberState>,
             ended: bool,
@@ -8967,10 +8971,11 @@ mod tests {
             app_stops: u8,
             /// M5 (`docs/design-m5.md`, section 10.1): the member runs with
             /// `MachineSetup.deny_requests`, and the driver sends at most
-            /// [`MAX_RUN_REQUESTS`] permission requests in its turns. The run
-            /// answers `OpenApproval`; the human answers nothing. Issue 2.2
-            /// fills `approval::on_request_denied` and runs its property with
-            /// this field.
+            /// [`MAX_RUN_REQUESTS`] permission requests in its turns. The
+            /// machine denies each one at once (`approval::on_request_denied`,
+            /// issue 2.2): no `OpenApproval`, and never `needs_approval`
+            /// ([`check`]). The run still answers an `OpenApproval`, so that
+            /// a fault of the deny shows as a failed check, not as a hang.
             deny_requests: bool,
         }
 
@@ -9092,6 +9097,7 @@ mod tests {
                             }
                             // M5: the store writes the row of a request.
                             Effect::OpenApproval(approval) => {
+                                outcome.opened += 1;
                                 inputs.insert(
                                     0,
                                     Input::ApprovalOpened(
@@ -9192,6 +9198,9 @@ mod tests {
                             }
                             _ => {}
                         }
+                    }
+                    if m.state() == MemberState::NeedsApproval {
+                        outcome.needs_approval = true;
                     }
                     if m4_left > 0 && given % 3 == 0 {
                         m4_left -= 1;
@@ -9436,6 +9445,13 @@ mod tests {
                 "{:?}",
                 outcome
             );
+            // M5 (`docs/design-m5.md`, section 10.1): with `deny_requests`
+            // each request is denied at once: no tray row, and the member
+            // never waits for an approval.
+            if setup.deny_requests {
+                prop_assert_eq!(outcome.opened, 0, "{:?}", outcome);
+                prop_assert!(!outcome.needs_approval, "{:?}", outcome);
+            }
             Ok(())
         }
 
@@ -9497,9 +9513,10 @@ mod tests {
             }
 
             /// M5 (`docs/design-m5.md`, section 10.1): the property with
-            /// `deny_requests` and permission requests in the turns. Until
-            /// issue 2.2 the stub of the deny answers nothing, and each
-            /// request waits in the tray until its turn ends.
+            /// `deny_requests` and permission requests in the turns. The
+            /// machine denies each request at once: the run gives no
+            /// `OpenApproval` and never reaches `needs_approval` ([`check`]),
+            /// and the bounds of the other runs hold.
             #[test]
             fn the_deny_of_requests_keeps_the_bound(
                 with_session in any::<bool>(),
@@ -9523,7 +9540,8 @@ mod tests {
         }
 
         /// The run with `deny_requests` sends permission requests: the
-        /// property of the deny tests the path of section 10.1.
+        /// property of the deny tests the path of section 10.1. Each one is
+        /// denied with no tray row.
         #[test]
         fn a_run_with_deny_requests_sends_requests() {
             let setup = Setup {
@@ -9541,6 +9559,8 @@ mod tests {
                 usize::from(MAX_RUN_REQUESTS),
                 "{outcome:?}"
             );
+            assert_eq!(outcome.opened, 0, "{outcome:?}");
+            assert!(!outcome.needs_approval, "{outcome:?}");
         }
 
         /// Issue #161: a driver that always gives `TurnRunning`, with and

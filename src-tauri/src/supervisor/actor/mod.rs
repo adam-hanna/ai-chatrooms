@@ -446,12 +446,6 @@ pub(crate) struct ActorContext {
     pub(crate) workspace: Arc<dyn Workspace>,
     /// One worktree step at a time for each member.
     pub(crate) workspace_locks: WorkspaceLocks,
-    /// M5, temporary: `SupervisorOptions::gate` (`docs/design-m5.md`,
-    /// section 9.5), the name of the launch rule of the moderator (section
-    /// 10.1, issue 2.2). Issue 4.1 removes it.
-    // `allow`, not `expect`: issue 2.2 reads it and must not edit this line.
-    #[allow(dead_code, reason = "issue 2.2 of M5 reads it")]
-    pub(crate) gate: bool,
 }
 
 /// The worktree step of the start (`docs/design-m2.md`, sections 6.4 and
@@ -880,7 +874,6 @@ fn machine_setup(
     capabilities: crate::drivers::Capabilities,
     rules: Vec<crate::model::ApprovalRule>,
     limits: &Limits,
-    gate: bool,
 ) -> MachineSetup {
     MachineSetup {
         facts: loaded.facts.clone(),
@@ -891,7 +884,7 @@ fn machine_setup(
         start_limit: limits.start,
         // M5 (`docs/design-m5.md`, section 10.1): each request of the
         // moderator is denied at once.
-        deny_requests: moderator_launch(gate, &loaded.member),
+        deny_requests: moderator_launch(&loaded.member),
     }
 }
 
@@ -916,15 +909,15 @@ pub(crate) async fn run_actor(
 ) -> ActorExit {
     let _token = token;
     tracing::info!(member = %member, "the member actor starts");
-    // Issue 3.1 (`docs/design-m5.md`, section 13.6): with the gate switch
-    // on, the actor of a moderator asks the hub to upgrade its room before
+    // Issue 3.1 (`docs/design-m5.md`, section 13.6): the actor of a
+    // moderator asks the hub to upgrade its room before
     // it launches. A failure shows the error and waits for Retry, which
     // asks again: the session of a moderator of an earlier version never
     // resumes, also when its upgrade failed.
     let mut upgraded = false;
     let loaded = loop {
         let failure = match load(&ctx.store, &member).await {
-            Ok(Some(loaded)) if ctx.gate && loaded.member.is_moderator && !upgraded => {
+            Ok(Some(loaded)) if loaded.member.is_moderator && !upgraded => {
                 match ctx.hub.upgrade_room_of(member.clone()).await {
                     Ok(()) => {
                         // Read the rows again: the upgrade can replace the
@@ -939,7 +932,7 @@ pub(crate) async fn run_actor(
                 }
             }
             Ok(Some(mut loaded)) => {
-                loaded.member = launch_row(ctx.gate, loaded.member);
+                loaded.member = launch_row(loaded.member);
                 break loaded;
             }
             Ok(None) => {
@@ -1037,8 +1030,8 @@ pub(crate) async fn run_actor(
         .as_ref()
         .and_then(|provider| ctx.providers.capabilities(provider))
         .unwrap_or_default();
-    let rules = approval::rules(&ctx.store, &loaded.member, ctx.gate).await;
-    let setup = machine_setup(&loaded, capabilities, rules, &ctx.limits, ctx.gate);
+    let rules = approval::rules(&ctx.store, &loaded.member).await;
+    let setup = machine_setup(&loaded, capabilities, rules, &ctx.limits);
     let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
     let launch_replace_count = loaded.member.replace_count;
     let actor = Actor {
@@ -1338,13 +1331,13 @@ impl Actor {
                 self.ready.push_back(Input::StartFresh);
             }
             MemberCommand::RulesChanged => {
-                let rules = approval::rules(&self.ctx.store, &self.member, self.ctx.gate).await;
+                let rules = approval::rules(&self.ctx.store, &self.member).await;
                 self.ready.push_back(Input::RulesChanged(rules));
             }
             MemberCommand::Edited => match self.ctx.store.member(&self.member.id).await {
                 // The next launch uses the new row (section 10.1).
                 Ok(Some(row)) => {
-                    let row = launch_row(self.ctx.gate, row);
+                    let row = launch_row(row);
                     let settings = row.agent_settings();
                     self.member = row;
                     self.ready.push_back(Input::Edited(settings));
@@ -1915,7 +1908,7 @@ impl Actor {
         // section 10.1): a moderator has no worktree step, also when its
         // row has a `worktree_path` (a replaced moderator of an earlier
         // version). The app does not use that worktree and does not touch it.
-        let plan = if moderator_launch(self.ctx.gate, &self.member) {
+        let plan = if moderator_launch(&self.member) {
             None
         } else {
             WorktreePlan::of_member(&self.room, &self.member)
@@ -2690,18 +2683,17 @@ pub(crate) const MODERATOR_FOLDER: &str = "moderator";
 
 /// M5 (`docs/design-m5.md`, section 10.1): the launch rule of the moderator
 /// applies to this member. The rule reads only the stored `is_moderator`,
-/// never `cwd` or `worktree_path`. With the switch of the gate off (section
-/// 9.5) a moderator launches as an agent of M4.
-pub(super) fn moderator_launch(gate: bool, member: &Member) -> bool {
-    gate && member.is_moderator
+/// never `cwd` or `worktree_path`.
+pub(super) fn moderator_launch(member: &Member) -> bool {
+    member.is_moderator
 }
 
 /// The member row as the actor keeps it. With the launch rule of the
 /// moderator, the preset is Ask, whatever the row holds (a moderator of an
 /// earlier version can have another preset): the machine, the launch and
 /// each Edit then see Ask (`docs/design-m5.md`, section 10.1).
-pub(super) fn launch_row(gate: bool, mut row: Member) -> Member {
-    if moderator_launch(gate, &row) {
+pub(super) fn launch_row(mut row: Member) -> Member {
+    if moderator_launch(&row) {
         row.permission_preset = Some(PermissionPreset::Ask);
     }
     row
@@ -2888,7 +2880,7 @@ impl LaunchJob {
             Ok(rows) => rows,
             Err(error) => return fail(error),
         };
-        let moderator = moderator_launch(self.ctx.gate, &self.member);
+        let moderator = moderator_launch(&self.member);
         let scratch_dir = self.ctx.scratch_root.join(self.member.id.as_str());
         if let Err(error) = tokio::fs::create_dir_all(&scratch_dir).await {
             return fail(DriverError::Process(ProcessError::Io(error)));
@@ -3213,7 +3205,6 @@ pub(crate) mod tests {
                 Arc::clone(&spawner),
             )),
             workspace_locks: WorkspaceLocks::default(),
-            gate: false,
         };
         (ctx, hub_rx, provider, fake)
     }
@@ -3639,7 +3630,6 @@ pub(crate) mod tests {
             crate::drivers::Capabilities::default(),
             Vec::new(),
             &limits,
-            false,
         );
         assert_eq!(setup.last_route, Some(crate::model::Route::ApiKey));
         assert_eq!(setup.start_limit, Duration::from_secs(77));
@@ -3648,22 +3638,16 @@ pub(crate) mod tests {
         assert_eq!(machine.status().route, Some(crate::model::Route::ApiKey));
     }
 
-    /// M5 (`docs/design-m5.md`, sections 9.5 and 10.1): `deny_requests`
-    /// and the preset Ask come only from `is_moderator` with the switch of
-    /// the gate on. With the switch off a moderator is an agent of M4.
+    /// M5 (`docs/design-m5.md`, section 10.1): `deny_requests` and the
+    /// preset Ask come only from `is_moderator`.
     #[tokio::test]
-    async fn only_a_moderator_with_the_switch_on_gets_the_deny_and_ask() {
+    async fn only_a_moderator_gets_the_deny_and_ask() {
         let (_dir, _hub, actor, _fake) = test_actor().await;
-        for (is_moderator, gate, moderator) in [
-            (false, false, false),
-            (false, true, false),
-            (true, false, false),
-            (true, true, true),
-        ] {
+        for is_moderator in [false, true] {
             let mut member = actor.member.clone();
             member.is_moderator = is_moderator;
             member.permission_preset = Some(PermissionPreset::FullAuto);
-            let member = launch_row(gate, member);
+            let member = launch_row(member);
             let loaded = Loaded {
                 member,
                 room: actor.room.clone(),
@@ -3675,10 +3659,9 @@ pub(crate) mod tests {
                 crate::drivers::Capabilities::default(),
                 Vec::new(),
                 &Limits::default(),
-                gate,
             );
-            assert_eq!(setup.deny_requests, moderator, "{is_moderator} {gate}");
-            let preset = if moderator {
+            assert_eq!(setup.deny_requests, is_moderator, "{is_moderator}");
+            let preset = if is_moderator {
                 PermissionPreset::Ask
             } else {
                 PermissionPreset::FullAuto
@@ -4022,7 +4005,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_edit_before_a_batch_keeps_ask_for_a_moderator() {
         let (_dir, _hub, mut actor, _fake) = test_actor().await;
-        actor.ctx.gate = true;
         actor.member.is_moderator = true;
         let mut stored = actor.member.clone();
         stored.permission_preset = Some(PermissionPreset::FullAuto);
@@ -4033,7 +4015,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         actor.member.model = None;
-        actor.member = launch_row(true, actor.member.clone());
+        actor.member = launch_row(actor.member.clone());
         session::edited_before_batch(&mut actor).await;
         let edits: Vec<_> = actor
             .ready
@@ -4081,9 +4063,8 @@ pub(crate) mod tests {
         let mut moderator = actor.member.clone();
         moderator.is_moderator = true;
         let store = &actor.ctx.store;
-        assert!(approval::rules(store, &moderator, true).await.is_empty());
-        assert_eq!(approval::rules(store, &moderator, false).await.len(), 1);
-        assert_eq!(approval::rules(store, &actor.member, true).await.len(), 1);
+        assert!(approval::rules(store, &moderator).await.is_empty());
+        assert_eq!(approval::rules(store, &actor.member).await.len(), 1);
     }
 
     /// M5 (`docs/design-m5.md`, section 10.1): the folder of a moderator is

@@ -2662,12 +2662,12 @@ mod tests {
             .collect()
     }
 
-    /// The moderator tools over HTTP, with the real hub and the gate switch
-    /// off (`docs/design-m2.md`, section 8; `docs/design-m5.md`, section 9.5):
-    /// the tool lists, the results of `redirect`, `refuse` and `close_room`
-    /// (the M2 route and dismiss of the hub), `allow` with the error of the
-    /// hub, `NotModerator`, `AlreadyDecided`, `send` to `all`, and no token in
-    /// a log line. `gate_tests` has the same tools with the switch on.
+    /// The moderator tools over HTTP, with the real hub
+    /// (`docs/design-m2.md`, section 8; `docs/design-m5.md`, section 7.2):
+    /// the tool lists, the results of `redirect`, `refuse` and `close_room`,
+    /// `allow` with an error of the hub, `NotModerator`, `AlreadyDecided`,
+    /// `send` to `all`, and no token in a log line. `gate_tests` has each
+    /// rule of the gate tools.
     #[tokio::test]
     async fn the_moderator_tools_work_over_http_with_the_real_hub() {
         let capture = capture_trace();
@@ -2689,8 +2689,8 @@ mod tests {
             Arc::new(NoSupervisor),
             Arc::new(crate::events::RecordingSink::new()),
         );
-        // Two messages with no recipient: rule 4 gives each one to the
-        // moderator, `needs_routing`.
+        // Two messages of agents with no recipient: rule 6 gives each one to
+        // the moderator as a gate item (`docs/design-m5.md`, section 4.1).
         let mut undecided = Vec::new();
         for (from, body) in [
             (&implementer, "who reviews this?"),
@@ -2707,7 +2707,7 @@ mod tests {
                 .post(PostOrigin::Member(from.id.clone()), draft)
                 .await
                 .unwrap();
-            assert_eq!(receipt.delivered_to, ["lead"]);
+            assert!(receipt.delivered_to.is_empty());
             undecided.push(receipt.seq);
         }
         let (asked, duplicate) = (undecided[0], undecided[1]);
@@ -2737,13 +2737,12 @@ mod tests {
                 assert_eq!(text(&refused), HubError::NotModerator.to_string(), "{tool}");
             }
 
-            // With the switch off the hub of M4 refuses `allow`.
+            // The hub refuses `allow` of a message that names nobody.
             let allowed = timed_call(&moderator, "allow", json!({"seq": asked})).await;
             assert_eq!(allowed.is_error, Some(true));
-            assert!(
-                text(&allowed).starts_with("invalid arguments: allow is a decision of the gate"),
-                "{}",
-                text(&allowed)
+            assert_eq!(
+                text(&allowed),
+                HubError::NothingToAllow { seq: asked }.to_string()
             );
             let routed = timed_call(
                 &moderator,
@@ -2752,9 +2751,15 @@ mod tests {
             )
             .await;
             assert_eq!(routed.is_error, Some(false), "{}", text(&routed));
+            // The decision notice to the sender takes the next `seq`.
             assert_eq!(
                 routed.structured_content,
-                Some(json!({"seq": asked, "delivered_to": ["reviewer"], "to_human": false}))
+                Some(json!({
+                    "seq": asked,
+                    "delivered_to": ["reviewer"],
+                    "to_human": false,
+                    "notice_seq": duplicate + 1
+                }))
             );
             // The first decision wins. A second call is a result, not an
             // error (`docs/design-m5.md`, section 7.2).
@@ -2779,7 +2784,7 @@ mod tests {
             assert_eq!(dismissed.is_error, Some(false), "{}", text(&dismissed));
             assert_eq!(
                 dismissed.structured_content,
-                Some(json!({"seq": duplicate}))
+                Some(json!({"seq": duplicate, "notice_seq": duplicate + 2}))
             );
 
             // The moderator can send to `all` (rule 3).
