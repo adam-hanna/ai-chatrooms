@@ -41,6 +41,9 @@ pub struct HubWriter {
     /// 8.2 and 9.5). Default false. `claim_deliveries`, `finish_inputs` and
     /// `recover` read it from issue 2.1. Issue 4.1 removes it.
     gate: bool,
+    /// M5: the room events `RoutingEscalated` of the last committed
+    /// `finish_inputs` ([`Self::take_escalations`]).
+    escalations: Vec<RoomEvent>,
 }
 
 /// What a completed or failed turn does to the deliveries of its inputs
@@ -128,7 +131,18 @@ impl HubWriter {
             writer,
             clock,
             gate: false,
+            escalations: Vec::new(),
         }
+    }
+
+    /// M5 (`docs/design-m5.md`, sections 4.3 and 8.2): the room events
+    /// `RoutingEscalated` that the last `finish_inputs` wrote in its
+    /// transaction, one time. Each `finish_inputs` clears them first, and
+    /// sets them only after its commit. The hub reads them after the commit
+    /// of the finish, so that it emits the written rows and reads no room
+    /// event again.
+    pub fn take_escalations(&mut self) -> Vec<RoomEvent> {
+        std::mem::take(&mut self.escalations)
     }
 
     /// M5, temporary (`docs/design-m5.md`, sections 8.2 and 9.5): the switch
@@ -527,6 +541,7 @@ impl HubWriter {
         // The input IDs go to SQLite as one JSON array, so that the query text
         // is the same for each count of inputs.
         let inputs = rows::to_json(inputs, "input_id")?;
+        self.escalations.clear();
         let mut tx = rows::begin_write(&self.writer).await?;
         // An unknown member has no deliveries, so it changes nothing.
         let removed: Option<bool> =
@@ -548,9 +563,10 @@ impl HubWriter {
                 turn,
                 now: self.clock.now(),
             };
-            let mut changed = finish_rows(&mut tx, member, &inputs, &facts).await?;
+            let (mut changed, escalations) = finish_rows(&mut tx, member, &inputs, &facts).await?;
             count_no_progress(&mut tx, member, turn, outcome).await?;
             tx.commit().await?;
+            self.escalations = escalations;
             changed.sort_by(|a, b| (&a.room_id, a.seq).cmp(&(&b.room_id, b.seq)));
             return Ok(changed);
         }
@@ -1073,8 +1089,8 @@ impl HubWriter {
     }
 
     /// Continue: depth 0, the routing state and the deliveries of a `capped`
-    /// message, in one transaction. Each delivery gets `needs_routing`.
-    /// Returns the message.
+    /// message, and the room event `Continued`, in one transaction. Each
+    /// delivery gets `needs_routing`. Returns the message and the room event.
     ///
     /// # Errors
     ///
@@ -1092,7 +1108,7 @@ impl HubWriter {
         state: RoutingState,
         recipients: &[MemberId],
         needs_routing: bool,
-    ) -> StoreResult<Message> {
+    ) -> StoreResult<(Message, RoomEvent)> {
         if !matches!(
             state,
             RoutingState::StoredOnly
@@ -1130,8 +1146,18 @@ impl HubWriter {
         }
         insert_deliveries(&mut tx, room, seq, recipients, needs_routing).await?;
         let message = read_message(&mut tx, room, seq).await?;
+        // M5 (`docs/design-m5.md`, section 5.5): the room event `Continued`
+        // in this transaction. The deadline of a message at the gate starts
+        // at it, also after a crash.
+        let event = insert_room_event(
+            &mut tx,
+            room,
+            &RoomEventKind::Continued { seq },
+            self.clock.now(),
+        )
+        .await?;
         tx.commit().await?;
-        Ok(message)
+        Ok((message, event))
     }
 
     /// The re-flag: a `done` `needs_routing` delivery of the moderator back
@@ -1700,6 +1726,30 @@ fn check_gate_decision(
     Ok(())
 }
 
+/// [`StoreError::Conflict`] when the member of the room is not an agent
+/// (also a removed one), [`StoreError::NotFound`] when it does not exist.
+async fn ensure_agent(
+    tx: &mut Transaction<'static, Sqlite>,
+    member: &MemberId,
+    room: &RoomId,
+) -> StoreResult<()> {
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM members WHERE id = ? AND room_id = ?")
+            .bind(member.as_str())
+            .bind(room.as_str())
+            .fetch_optional(&mut **tx)
+            .await?;
+    match kind {
+        Some(kind) if kind == MemberKind::Agent.as_str() => Ok(()),
+        Some(kind) => Err(StoreError::Conflict(format!(
+            "a decision notice of room {room} cannot go to member {member} of the kind {kind}"
+        ))),
+        None => Err(StoreError::NotFound(format!(
+            "member {member} of room {room}"
+        ))),
+    }
+}
+
 /// `true` when the member is an active agent of the room.
 async fn is_active_agent(
     tx: &mut Transaction<'static, Sqlite>,
@@ -1790,8 +1840,9 @@ async fn count_no_progress(
 
 /// M5 (`docs/design-m5.md`, section 10.2): `true` when the member runs a
 /// session that was replaced: its open session row has a lower
-/// `replace_count` than its member row. A member with no open session row
-/// is not replaced by this rule.
+/// `replace_count` than its member row. A member with no open session row,
+/// and a removed member, is not replaced by this rule: the same rule as the
+/// reset of `recover`.
 async fn session_replaced(
     tx: &mut Transaction<'static, Sqlite>,
     member: &MemberId,
@@ -1799,7 +1850,7 @@ async fn session_replaced(
     let replaced: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM members mb \
            JOIN sessions s ON s.member_id = mb.id AND s.ended_at IS NULL \
-           WHERE mb.id = ? AND s.replace_count < mb.replace_count)",
+           WHERE mb.id = ? AND mb.removed_at IS NULL AND s.replace_count < mb.replace_count)",
     )
     .bind(member.as_str())
     .fetch_one(&mut **tx)
@@ -1808,39 +1859,45 @@ async fn session_replaced(
 }
 
 /// Appends a room event with `at_seq = next_seq - 1` of the room, in the
-/// transaction of the caller.
+/// transaction of the caller. Returns the written row.
 async fn insert_room_event(
     tx: &mut Transaction<'static, Sqlite>,
     room: &RoomId,
     kind: &RoomEventKind,
     at: UnixMillis,
-) -> StoreResult<()> {
-    let result = sqlx::query(
+) -> StoreResult<RoomEvent> {
+    let row: Option<(i64, Seq)> = sqlx::query_as(
         "INSERT INTO room_events (room_id, at_seq, type, payload_json, created_at) \
-         SELECT id, next_seq - 1, ?, ?, ? FROM rooms WHERE id = ?",
+         SELECT id, next_seq - 1, ?, ?, ? FROM rooms WHERE id = ? \
+         RETURNING id, at_seq",
     )
     .bind(kind.type_str())
     .bind(rows::room_event_payload(kind)?)
     .bind(at)
     .bind(room.as_str())
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?;
-    if result.rows_affected() == 0 {
-        return Err(StoreError::NotFound(format!("room {room}")));
-    }
-    Ok(())
+    let (id, at_seq) = row.ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
+    Ok(RoomEvent {
+        id,
+        room_id: room.clone(),
+        at_seq,
+        kind: kind.clone(),
+        created_at: at,
+    })
 }
 
 /// M5 (`docs/design-m5.md`, sections 4.3 and 5.5): a message in
 /// `needs_routing` with no decision goes to `needs_human`, with the room
-/// event `RoutingEscalated`, in the transaction of the caller. `false` when
-/// the message is in another state or has a decision: then nothing changes.
+/// event `RoutingEscalated`, in the transaction of the caller. Returns the
+/// written room event, or `None` when the message is in another state or has
+/// a decision: then nothing changes.
 async fn escalate_message(
     tx: &mut Transaction<'static, Sqlite>,
     room: &RoomId,
     seq: Seq,
     at: UnixMillis,
-) -> StoreResult<bool> {
+) -> StoreResult<Option<RoomEvent>> {
     let result = sqlx::query(
         "UPDATE messages SET routing_state = ?1 \
          WHERE room_id = ?2 AND seq = ?3 AND routing_state = ?4 \
@@ -1854,10 +1911,10 @@ async fn escalate_message(
     .execute(&mut **tx)
     .await?;
     if result.rows_affected() == 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    insert_room_event(tx, room, &RoomEventKind::RoutingEscalated { seq }, at).await?;
-    Ok(true)
+    let event = insert_room_event(tx, room, &RoomEventKind::RoutingEscalated { seq }, at).await?;
+    Ok(Some(event))
 }
 
 /// The facts of a finish for [`finish_rows`].
@@ -1904,13 +1961,14 @@ struct NextRow {
 /// 10.2). It gives each `in_turn` delivery of the member with these inputs
 /// its new values ([`next_row`]), and sends each message whose gate
 /// delivery ends with no decision to `needs_human`, in the transaction of
-/// the caller. Returns the changed deliveries.
+/// the caller. Returns the changed deliveries and the written room events
+/// `RoutingEscalated`.
 async fn finish_rows(
     tx: &mut Transaction<'static, Sqlite>,
     member: &MemberId,
     inputs: &str,
     facts: &FinishFacts<'_>,
-) -> StoreResult<Vec<Delivery>> {
+) -> StoreResult<(Vec<Delivery>, Vec<RoomEvent>)> {
     let open: Vec<OpenRow> = sqlx::query_as(
         "SELECT d.rowid, d.room_id, d.seq, d.needs_routing, d.reflagged, d.attempts, \
            d.input_id, d.turn_id, m.routing_state, \
@@ -1927,6 +1985,7 @@ async fn finish_rows(
     .fetch_all(&mut **tx)
     .await?;
     let mut changed = Vec::with_capacity(open.len());
+    let mut escalations = Vec::new();
     for row in open {
         let (rowid, room, seq) = (row.0, RoomId(row.1.clone()), row.2);
         let next = next_row(&row, facts)?;
@@ -1944,11 +2003,13 @@ async fn finish_rows(
         .fetch_one(&mut **tx)
         .await?;
         changed.push(rows::delivery_from_row(&delivery)?);
-        if next.escalate {
-            escalate_message(tx, &room, seq, facts.now).await?;
+        if next.escalate
+            && let Some(event) = escalate_message(tx, &room, seq, facts.now).await?
+        {
+            escalations.push(event);
         }
     }
-    Ok(changed)
+    Ok((changed, escalations))
 }
 
 /// The new values of one open delivery of a finish: the table of
@@ -2263,8 +2324,9 @@ impl HubWriter {
     ///
     /// Returns [`StoreError::Conflict`] when the message has a decision or
     /// does not wait (`needs_routing` or `needs_human`), when the call does
-    /// not have the shape above, when a recipient occurs two times, or when
-    /// the decider or a recipient is removed. Returns
+    /// not have the shape above, when the decision notice names a member
+    /// that is not an agent (the human: PRD 7.2), when a recipient occurs two
+    /// times, or when the decider or a recipient is removed. Returns
     /// [`StoreError::NotFound`] when the message, the decider or a
     /// recipient does not exist in the room.
     pub async fn decide_gate(
@@ -2301,9 +2363,14 @@ impl HubWriter {
             ..decision.clone()
         };
         insert_decision(&mut tx, &row, new_state).await?;
-        // 2. The decision notice and its delivery to the sender.
+        // 2. The decision notice and its delivery to the sender. A decision
+        // notice goes only to an agent: a message of the human is never a
+        // gate item (PRD 7.2).
         let notice = match notice {
             Some(draft) => {
+                for member in &draft.to {
+                    ensure_agent(&mut tx, member, room).await?;
+                }
                 let mut to = Vec::new();
                 for member in &draft.to {
                     if is_active_agent(&mut tx, member, room).await? {
@@ -2345,8 +2412,9 @@ impl HubWriter {
     /// M5: Continue of a `capped` message as the gate decision `allow` of
     /// the human (`docs/design-m5.md`, section 16, "Continue"). One
     /// transaction: depth 0 and the state `routed` of the message, the
-    /// decision row, and one plain `pending` delivery for each recipient.
-    /// Returns the message. A failure writes nothing.
+    /// decision row, one plain `pending` delivery for each recipient, and the
+    /// room event `Continued` at `decided_at`. Returns the message and the
+    /// room event. A failure writes nothing.
     ///
     /// # Errors
     ///
@@ -2360,7 +2428,7 @@ impl HubWriter {
         &mut self,
         decision: &RoutingDecision,
         deliveries: &[NewDelivery],
-    ) -> StoreResult<Message> {
+    ) -> StoreResult<(Message, RoomEvent)> {
         if decision.action != DecisionAction::Allow
             || deliveries.is_empty()
             || deliveries
@@ -2398,8 +2466,15 @@ impl HubWriter {
         insert_decision(&mut tx, &row, RoutingState::Routed).await?;
         gate_deliveries(&mut tx, room, seq, deliveries).await?;
         let message = read_message(&mut tx, room, seq).await?;
+        let event = insert_room_event(
+            &mut tx,
+            room,
+            &RoomEventKind::Continued { seq },
+            decision.decided_at,
+        )
+        .await?;
         tx.commit().await?;
-        Ok(message)
+        Ok((message, event))
     }
 
     /// A new moderator row (a room with none), or the new settings of the
@@ -2449,21 +2524,21 @@ impl HubWriter {
 
     /// One transaction: each given message that is `needs_routing` and has
     /// no decision goes to `needs_human`, with one `RoutingEscalated` room
-    /// event. Returns the seq of each message that it changed (the time
-    /// limit, section 5.5). The gate delivery of the message does not change:
+    /// event. Returns the written room events, one for each message that it
+    /// changed (the time limit, section 5.5). The gate delivery of the message does not change:
     /// the moderator can still decide it. A message in another state, or
     /// with a decision, does not change. A failure writes nothing.
     ///
     /// # Errors
     ///
     /// Returns a [`StoreError`].
-    pub async fn escalate(&mut self, room: &RoomId, seqs: &[Seq]) -> StoreResult<Vec<Seq>> {
+    pub async fn escalate(&mut self, room: &RoomId, seqs: &[Seq]) -> StoreResult<Vec<RoomEvent>> {
         let now = self.clock.now();
         let mut tx = rows::begin_write(&self.writer).await?;
         let mut changed = Vec::new();
         for seq in seqs {
-            if escalate_message(&mut tx, room, *seq, now).await? {
-                changed.push(*seq);
+            if let Some(event) = escalate_message(&mut tx, room, *seq, now).await? {
+                changed.push(event);
             }
         }
         tx.commit().await?;
@@ -5471,7 +5546,7 @@ mod tests {
         ));
         assert_eq!(r.rows_of(seq).await, before);
 
-        let message = r
+        let (message, event) = r
             .writer
             .release_capped(
                 &r.room.id,
@@ -5487,6 +5562,12 @@ mod tests {
             (0, RoutingState::Addressed)
         );
         assert_eq!(r.message(seq).await, message);
+        // M5: the room event `Continued` is in the same transaction.
+        assert_eq!(event.kind, RoomEventKind::Continued { seq });
+        assert_eq!(
+            r.store.room_events(&r.room.id, None, 1).await.unwrap(),
+            vec![event]
+        );
         let deliveries = r.store.deliveries(&r.room.id, seq).await.unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(
@@ -5657,7 +5738,7 @@ mod tests {
         ));
         assert_eq!(
             writer.escalate(&alpha.id, &[1]).await.unwrap(),
-            Vec::<Seq>::new()
+            Vec::<RoomEvent>::new()
         );
         assert_eq!(store.room(&alpha.id).await.unwrap().unwrap(), alpha);
         assert_eq!(store.member(&a.id).await.unwrap().unwrap(), row);

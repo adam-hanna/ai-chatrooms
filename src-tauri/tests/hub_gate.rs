@@ -31,7 +31,7 @@ use ai_chatrooms::model::{
     TurnId, UnixMillis, WaitReason,
 };
 use ai_chatrooms::notify::rules::{self as notice_rules, Guardrail, NoticeKind, Rules, Signal};
-use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, Store};
+use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, NewMessage, Store, StoreError};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -262,12 +262,13 @@ impl Harness {
     /// A stop and a start of the core with the gate switch on: `recover`,
     /// then a new hub task.
     async fn restart(&mut self) {
-        self.hub.shutdown().await;
-        (&mut self.task).await.unwrap();
-        self.store.close().await;
-        self.store = open_store(self.dir.path(), &self.clock).await;
-        let mut writer = self.store.take_hub_writer().unwrap();
-        writer.set_gate(true);
+        self.restart_with(true).await;
+    }
+
+    /// A stop and a start of the core with this value of the gate switch in
+    /// the store, the hub writer and the hub: `recover`, then a new hub task.
+    async fn restart_with(&mut self, gate: bool) {
+        let mut writer = self.stop(gate).await;
         writer.recover().await.unwrap();
         let (hub, task) = spawn(
             &self.store,
@@ -275,10 +276,24 @@ impl Harness {
             &self.link,
             &self.sink,
             writer,
-            true,
+            gate,
         );
         self.hub = hub;
         self.task = task;
+    }
+
+    /// Stops the hub task and opens the store again with this value of the
+    /// switch. Returns its hub writer, with no `recover` and no hub task.
+    async fn stop(&mut self, gate: bool) -> HubWriter {
+        self.hub.shutdown().await;
+        (&mut self.task).await.unwrap();
+        self.store.close().await;
+        self.store = open_store(self.dir.path(), &self.clock)
+            .await
+            .with_gate(gate);
+        let mut writer = self.store.take_hub_writer().unwrap();
+        writer.set_gate(gate);
+        writer
     }
 
     async fn member(&self, name: &str) -> Member {
@@ -576,6 +591,16 @@ async fn each_check_of_a_decision_comes_in_its_order() {
             ..
         })
     ));
+    // 6 before 7: a message of `a` that does not wait, while an earlier
+    // message of `a` waits, is `NotUndecided`, not `DecideEarlierFirst`.
+    let to_human = h.agent_post("a", &["human"], "to you").await.unwrap().seq;
+    assert!(matches!(
+        h.lead(to_human, DecisionDraft::Allow).await,
+        Err(HubError::NotUndecided {
+            state: RoutingState::Addressed,
+            ..
+        })
+    ));
     // 7. The order rule: before the reason (check 8) and the targets.
     match h.lead(second, refuse(None)).await {
         Err(HubError::DecideEarlierFirst { seq, earlier }) => {
@@ -609,7 +634,7 @@ async fn each_check_of_a_decision_comes_in_its_order() {
     // Each refused call wrote nothing.
     assert_eq!(h.state(first).await, RoutingState::NeedsRouting);
     assert_eq!(h.decision(first).await, None);
-    assert_eq!(h.last_seq().await, addressed);
+    assert_eq!(h.last_seq().await, to_human);
 
     // 5. The first decision wins: also before the order rule.
     h.lead(first, DecisionDraft::Allow).await.unwrap();
@@ -618,11 +643,90 @@ async fn each_check_of_a_decision_comes_in_its_order() {
         other => panic!("{other:?}"),
     }
     // 2. A closed room refuses each decision, before the caller check.
+    let c = h.as_member("c").await;
+    h.hub.remove_member(h.id("c").await).await.unwrap();
     h.set_room(RoomAction::Close).await;
     assert!(matches!(
         h.decide(a, second, DecisionDraft::Allow).await,
         Err(HubError::InvalidRoomState { .. })
     ));
+    // 1 before 2: a removed member in a closed room is `MemberNotFound`.
+    assert!(matches!(
+        h.decide(c, second, DecisionDraft::Allow).await,
+        Err(HubError::MemberNotFound(_))
+    ));
+}
+
+/// A message of the human is never a gate item, and no decision notice goes
+/// to the human (PRD 7.2). Only a row of an earlier version can hold an
+/// undecided message of the human (section 13.8): no decision takes it, and
+/// the store refuses a decision notice to the human in its transaction.
+#[tokio::test]
+async fn no_decision_takes_a_waiting_message_of_the_human() {
+    let mut h = Harness::moderated(&["a", "b"], open_settings()).await;
+    let seq = h.human_post(&["b"], "work").await.unwrap().seq;
+    h.sql(&[format!(
+        "UPDATE messages SET routing_state = 'needs_routing' WHERE room_id = '{}' AND seq = {seq}",
+        h.room.id
+    )])
+    .await;
+    let last = h.last_seq().await;
+    let lead = h.as_member(LEAD).await;
+    for (origin, decision) in [
+        (lead.clone(), refuse(Some("no"))),
+        (lead.clone(), redirect(&["a"], Some("to a"))),
+        (lead, DecisionDraft::Allow),
+        (h.human(), refuse(None)),
+        (h.human(), DecisionDraft::Allow),
+    ] {
+        let result = h.decide(origin, seq, decision).await;
+        assert!(
+            matches!(
+                result,
+                Err(HubError::NotUndecided {
+                    seq: of,
+                    state: RoutingState::NeedsRouting,
+                }) if of == seq
+            ),
+            "{result:?}"
+        );
+    }
+    assert_eq!(h.decision(seq).await, None);
+    assert_eq!(h.last_seq().await, last);
+    assert_eq!(h.state(seq).await, RoutingState::NeedsRouting);
+
+    // The store: a decision notice to the human writes nothing.
+    let (human, lead) = (h.id("human").await, h.id(LEAD).await);
+    let mut writer = h.stop(true).await;
+    let decision = RoutingDecision {
+        room_id: h.room.id.clone(),
+        seq,
+        decided_by: lead.clone(),
+        action: DecisionAction::Refuse,
+        to: Vec::new(),
+        note: Some("no".into()),
+        decided_at: h.clock.now(),
+        notice_seq: None,
+    };
+    let notice = NewMessage {
+        room_id: h.room.id.clone(),
+        from: lead,
+        to: vec![human],
+        kind: MessageKind::Decision,
+        body: "no".into(),
+        reply_to: Some(seq),
+        depth: 1,
+        urgent: false,
+        routing_state: RoutingState::Addressed,
+        sent_in_turn: None,
+    };
+    let result = writer
+        .decide_gate(&decision, &[], Some(&notice), RoutingState::Dismissed)
+        .await;
+    assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+    assert_eq!(h.decision(seq).await, None);
+    assert_eq!(h.last_seq().await, last);
+    assert_eq!(h.state(seq).await, RoutingState::NeedsRouting);
 }
 
 #[tokio::test]
@@ -1216,6 +1320,82 @@ async fn a_waiting_message_asks_for_the_human_at_the_time_limit() {
     assert_eq!(h.state(seq).await, RoutingState::Routed);
 }
 
+/// The time limit during the turn that holds the gate item, then two `Done`
+/// finishes: the first re-flags the item, the second ends it. The message
+/// went to the human one time: one `RoutingEscalated` (the guard of the
+/// escalation: a message that is not `needs_routing` does not change).
+#[tokio::test]
+async fn the_time_limit_during_a_turn_then_two_finishes_give_one_escalation() {
+    let h = Harness::moderated(&["a", "b"], open_settings()).await;
+    let seq = h.gated("a", &["b"], "x").await;
+    assert_eq!(h.claim_seqs(LEAD, "m1").await, vec![seq]);
+    h.clock.advance(TIME_LIMIT);
+    h.until("the time limit", || async {
+        h.state(seq).await == RoutingState::NeedsHuman
+    })
+    .await;
+    assert_eq!(h.escalations().await, vec![seq]);
+    h.finish(LEAD, "m1", InputOutcome::Done).await;
+    let row = h.gate_row(seq).await;
+    assert_eq!((row.state, row.reflagged), (DeliveryState::Pending, true));
+    assert_eq!(h.claim_seqs(LEAD, "m2").await, vec![seq]);
+    h.events();
+    h.finish(LEAD, "m2", InputOutcome::Done).await;
+    assert_eq!(h.gate_row(seq).await.state, DeliveryState::Done);
+    assert_eq!(h.state(seq).await, RoutingState::NeedsHuman);
+    assert_eq!(h.escalations().await, vec![seq]);
+    assert!(
+        !h.events()
+            .iter()
+            .any(|event| matches!(event, UiEvent::RoomEvent(_))),
+        "a second room event"
+    );
+}
+
+/// A finish that sends two messages to the human emits the two room events
+/// that its transaction wrote, with their stored IDs.
+#[tokio::test]
+async fn a_finish_that_escalates_two_messages_emits_both_room_events() {
+    let h = Harness::moderated(&["a", "b"], open_settings()).await;
+    let one = h.gated("a", &["b"], "one").await;
+    let two = h.gated("b", &["a"], "two").await;
+    h.claim_seqs(LEAD, "m1").await;
+    h.finish(LEAD, "m1", InputOutcome::Done).await;
+    h.claim_seqs(LEAD, "m2").await;
+    h.events();
+    h.finish(LEAD, "m2", InputOutcome::Done).await;
+    let events = h.events();
+    let emitted: Vec<(i64, RoomEventKind)> = events
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::RoomEvent(view) => Some((view.id, view.kind.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut stored: Vec<(i64, RoomEventKind)> = h
+        .store
+        .room_events(&h.room.id, None, 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|event| (event.id, event.kind))
+        .collect();
+    stored.sort_by_key(|(id, _)| *id);
+    assert_eq!(emitted, stored);
+    assert_eq!(
+        emitted
+            .into_iter()
+            .map(|(_, kind)| kind)
+            .collect::<Vec<_>>(),
+        vec![
+            RoomEventKind::RoutingEscalated { seq: one },
+            RoomEventKind::RoutingEscalated { seq: two },
+        ]
+    );
+    assert_eq!(appended(&events, one), vec![RoutingState::NeedsHuman]);
+    assert_eq!(appended(&events, two), vec![RoutingState::NeedsHuman]);
+}
+
 #[tokio::test]
 async fn reopen_arms_the_deadline_of_each_waiting_message() {
     let h = Harness::moderated(&["a", "b"], open_settings()).await;
@@ -1649,6 +1829,69 @@ async fn continue_is_refused_while_an_earlier_message_of_the_sender_waits() {
     assert_eq!(h.state(seq).await, RoutingState::Routed);
 }
 
+/// Continue of a capped message of a room with no moderator that names an
+/// active agent: the gate decision `allow` of the human (rule 7; design 9.1,
+/// "As built (issue 2.1)"). A post of rule 7 has no delivery, so the cap
+/// does not hold it: the message was capped with the switch off (a room of
+/// M4). The order rule applies.
+#[tokio::test]
+async fn continue_of_a_capped_message_of_rule_7_is_the_allow_of_the_human() {
+    let settings = RoomSettings {
+        depth_cap: 1,
+        ..open_settings()
+    };
+    let mut h = Harness::unmoderated(&["a", "b"], settings).await;
+    // M4: `b` sends to `a` at depth 1.
+    h.restart_with(false).await;
+    h.agent_post("b", &["a"], "start").await.unwrap();
+    // M5: an earlier message of `a` waits for the human (rule 7).
+    h.restart().await;
+    let earlier = h.gated("a", &["b"], "earlier").await;
+    assert_eq!(h.state(earlier).await, RoutingState::NeedsHuman);
+    // M4: `a` takes "start" and sends at depth 2, over the cap of 1.
+    h.restart_with(false).await;
+    assert!(!h.claim_seqs("a", "cap").await.is_empty());
+    let seq = h.agent_post("a", &["b"], "over the cap").await.unwrap().seq;
+    assert_eq!(h.state(seq).await, RoutingState::Capped);
+
+    h.restart().await;
+    match h.hub.continue_message(h.room.id.clone(), seq).await {
+        Err(HubError::DecideEarlierFirst {
+            seq: of,
+            earlier: first,
+        }) => assert_eq!((of, first), (seq, earlier)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(h.state(seq).await, RoutingState::Capped);
+    h.by_human(earlier, refuse(None)).await.unwrap();
+    h.link.take_wakes();
+    let receipt = h
+        .hub
+        .continue_message(h.room.id.clone(), seq)
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivered_to, vec!["b".to_owned()]);
+    assert_eq!(receipt.waiting, None);
+    let message = h.message(seq).await;
+    assert_eq!(
+        (message.routing_state, message.depth),
+        (RoutingState::Routed, 0)
+    );
+    let decision = h.decision(seq).await.unwrap();
+    assert_eq!(
+        (decision.action, decision.decided_by),
+        (DecisionAction::Allow, h.id("human").await)
+    );
+    let to_b = h.delivery_to(seq, "b").await.unwrap();
+    assert!(!to_b.needs_routing && to_b.state == DeliveryState::Pending);
+    assert_eq!(h.link.take_wakes(), vec![h.id("b").await]);
+    assert!(
+        h.room_events()
+            .await
+            .contains(&RoomEventKind::Continued { seq })
+    );
+}
+
 #[tokio::test]
 async fn continue_of_a_message_to_nobody_puts_it_at_the_gate() {
     let settings = RoomSettings {
@@ -1698,6 +1941,7 @@ async fn one_notification_for_a_room_while_messages_wait_for_the_human() {
     // (rule 7). The first one gives the notice; the second gives none.
     let h = Harness::unmoderated(&["a", "b"], open_settings()).await;
     let mut rules = Rules::new();
+    rules.set_gate(true);
     rules.seed_needs_human(&h.room.id, 0);
     let one = h.agent_post("a", &["b"], "one").await.unwrap();
     assert_eq!(one.waiting, Some(WaitReason::NoModerator));
@@ -1719,6 +1963,7 @@ async fn one_notification_for_a_room_while_messages_wait_for_the_human() {
 async fn an_escalation_of_a_finish_and_of_the_time_limit_give_one_notification() {
     let h = Harness::moderated(&["a", "b"], open_settings()).await;
     let mut rules = Rules::new();
+    rules.set_gate(true);
     rules.seed_needs_human(&h.room.id, 0);
     let one = h.gated("a", &["b"], "one").await;
     for input in ["m1", "m2"] {
@@ -1946,6 +2191,47 @@ async fn a_fault_in_the_write_of_the_time_limit_leaves_no_row() {
 
 // ---------------------------------------------------------------------------
 // The four store rules with the switch off and on (section 8.2)
+
+/// With the switch off, the claim of the moderator is the M1 claim: each
+/// whole body counts, and no cap of gate items applies.
+#[tokio::test]
+async fn the_claim_of_the_moderator_has_its_m1_form_with_the_switch_off() {
+    let mut h = Harness::moderated(&["a", "b"], open_settings()).await;
+    let mut gated = Vec::new();
+    for index in 0..11 {
+        let body = format!("{index:02}{}", "x".repeat(20 * 1024));
+        gated.push(h.gated("a", &["b"], &body).await);
+    }
+    h.human_post(&[LEAD], "a question for you").await.unwrap();
+    h.restart_with(false).await;
+    // 3 bodies of 20 KiB fit the limit of 64 KiB; a 4th does not.
+    assert_eq!(h.claim_seqs(LEAD, "m1").await, gated[..3].to_vec());
+}
+
+/// With the switch off, `recover` fails a gate delivery at its last attempt
+/// by the M1 rule, and its message stays `needs_routing` with no room
+/// event: the timer of M2 sends it to the human.
+#[tokio::test]
+async fn recover_has_its_m4_form_with_the_switch_off() {
+    let mut h = Harness::moderated(&["a", "b"], open_settings()).await;
+    let seq = h.gated("a", &["b"], "x").await;
+    for input in ["m1", "m2"] {
+        h.claim_seqs(LEAD, input).await;
+        h.finish(
+            LEAD,
+            input,
+            InputOutcome::Retry {
+                count_attempt: true,
+            },
+        )
+        .await;
+    }
+    h.claim_seqs(LEAD, "m3").await;
+    h.restart_with(false).await;
+    assert_eq!(h.gate_row(seq).await.state, DeliveryState::Failed);
+    assert_eq!(h.state(seq).await, RoutingState::NeedsRouting);
+    assert!(h.escalations().await.is_empty());
+}
 
 #[tokio::test]
 async fn the_pending_counts_have_their_m4_form_with_the_switch_off() {

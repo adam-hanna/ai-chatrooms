@@ -190,7 +190,10 @@ impl Notifier {
         start: StartState,
         options: NotifierOptions,
     ) -> (Arc<Self>, JoinHandle<()>) {
-        let rules = start.rules;
+        let mut rules = start.rules;
+        // M5, temporary (`docs/design-m5.md`, section 9.5): the switch of the
+        // gate comes with the store. Issue 4.1 removes it.
+        rules.set_gate(store.gate());
         let (stop, stop_rx) = watch::channel(false);
         let (signals, rx) = mpsc::channel(options.capacity.max(1));
         let shared = Arc::new(Shared {

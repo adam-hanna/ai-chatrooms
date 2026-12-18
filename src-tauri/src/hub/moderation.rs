@@ -343,7 +343,7 @@ impl Hub {
             self.pending_counts(&room.id).await?
         };
 
-        let released = self
+        let (released, continued) = self
             .writer
             .release_capped(
                 &room.id,
@@ -363,8 +363,10 @@ impl Hub {
                 &released,
                 Vec::new(),
             )));
-        self.moderation_event(&room.id, RoomEventKind::Continued { seq }, &mut after)
-            .await;
+        // The room event `Continued` is in the transaction of the release.
+        after
+            .events
+            .push(UiEvent::RoomEvent(RoomEventView::from_event(&continued)));
         for recipient in &recipients {
             let count = pending.entry(recipient.id.clone()).or_default();
             *count = count.saturating_add(1);
@@ -852,27 +854,29 @@ impl Hub {
         let failed_for = self.failed_for(room, seq).await?;
         // M5 (`docs/design-m5.md`, section 5.5): with the gate switch on, the
         // new state and the room event are one transaction.
-        let changed = if self.gate {
-            !self.writer.escalate(room, &[seq]).await?.is_empty()
+        if self.gate {
+            let written = self.writer.escalate(room, &[seq]).await?;
+            if written.is_empty() {
+                return Ok(());
+            }
+            tracing::info!(room = %room, seq, "a message that needs routing went to the human");
+            // After the commit: the room event of the transaction.
+            push_room_events(&written, after);
         } else {
-            self.writer
+            let changed = self
+                .writer
                 .set_routing_state(
                     room,
                     seq,
                     RoutingState::NeedsRouting,
                     RoutingState::NeedsHuman,
                 )
-                .await?
-        };
-        if !changed {
-            return Ok(());
-        }
-        tracing::info!(room = %room, seq, "a message that needs routing went to the human");
-
-        // After the commit.
-        if self.gate {
-            self.escalation_events(room, &[seq], after).await;
-        } else {
+                .await?;
+            if !changed {
+                return Ok(());
+            }
+            tracing::info!(room = %room, seq, "a message that needs routing went to the human");
+            // After the commit.
             self.moderation_event(room, RoomEventKind::RoutingEscalated { seq }, after)
                 .await;
         }
@@ -1022,7 +1026,7 @@ impl Hub {
     /// not closed (`InvalidRoomState`); the caller is the active moderator
     /// or the human (`NotModerator`); the message is in the room
     /// (`UnknownSeq`); it has no decision (`AlreadyDecided`); it waits
-    /// (`NotUndecided`); no earlier message of its sender waits
+    /// (`NotUndecided`; a message of the human never waits, PRD 7.2); no earlier message of its sender waits
     /// (`DecideEarlierFirst`); the reason (`NoteTooLong`, the body rule, and
     /// `ReasonRequired` for the moderator); the targets (`NothingToAllow`,
     /// `UnknownMember`, `NoRouteTarget`).
@@ -1054,9 +1058,21 @@ impl Hub {
         if !human && moderator.map(|row| &row.id) != Some(&caller.id) {
             return Err(HubError::NotModerator);
         }
-        // 4 to 6. The message, no decision, and it waits.
+        // 4 to 6. The message, no decision, and it waits. Only a message of
+        // an agent waits: a message of the human is never a gate item, and
+        // no decision notice goes to the human (PRD 7.2). Only a row of an
+        // earlier version can hold such a message (section 13.8).
         let message = self.message_row(&room.id, seq).await?;
         self.check_undecided(&message, &roster).await?;
+        if !roster
+            .iter()
+            .any(|member| member.id == message.from && member.kind == MemberKind::Agent)
+        {
+            return Err(HubError::NotUndecided {
+                seq,
+                state: message.routing_state,
+            });
+        }
         // 7. The order rule (decision P5).
         self.check_order(&message).await?;
         // 8. The reason.
@@ -1238,7 +1254,7 @@ impl Hub {
     /// decision `allow` of the human (`docs/design-m5.md`, section 16). The
     /// order rule of section 5.3 applies (`DecideEarlierFirst`: the message
     /// stays `capped`). One transaction (`HubWriter::continue_allowed`): the
-    /// release, the decision and the deliveries.
+    /// release, the decision, the deliveries and the room event `Continued`.
     async fn continue_allowed(
         &mut self,
         room: &Room,
@@ -1274,7 +1290,7 @@ impl Hub {
                 route_note: None,
             })
             .collect();
-        let released = self.writer.continue_allowed(&decision, &deliveries).await?;
+        let (released, continued) = self.writer.continue_allowed(&decision, &deliveries).await?;
         tracing::debug!(room = %room.id, seq = message.seq, "the hub continued a capped message as a decision of the human");
 
         // After the commit.
@@ -1282,12 +1298,10 @@ impl Hub {
         after.events.push(UiEvent::MessageAppended(
             MessageView::from_message(&released, Vec::new()).with_decision(Some(&decision)),
         ));
-        self.moderation_event(
-            &room.id,
-            RoomEventKind::Continued { seq: message.seq },
-            &mut after,
-        )
-        .await;
+        // The room event `Continued` is in the transaction of the decision.
+        after
+            .events
+            .push(UiEvent::RoomEvent(RoomEventView::from_event(&continued)));
         self.member_counts(&room.id, targets, &mut after).await;
         after
             .wakes
@@ -1353,7 +1367,8 @@ impl Hub {
     /// hook writes nothing: for each message that the finish sent to
     /// `needs_human` (its gate delivery ended `done` or `failed`, and the
     /// message was `needs_routing` before and is `needs_human` now), it adds
-    /// the room event `RoutingEscalated`, the message and the counts of the
+    /// the room events `RoutingEscalated` that the transaction wrote
+    /// (`HubWriter::take_escalations`), the message and the counts of the
     /// room to `after`. The new count of `needs_human` in `RoomChanged` is
     /// the request for the one guardrail notification of the room
     /// (section 5.5). The actor adds the wake of the moderator after a
@@ -1365,6 +1380,8 @@ impl Hub {
         changed: &[Delivery],
         after: &mut After,
     ) {
+        // The room events that the transaction of the finish wrote.
+        let written = self.writer.take_escalations();
         let mut escalated: Vec<Message> = Vec::new();
         for delivery in changed {
             let ended = matches!(delivery.state, DeliveryState::Done | DeliveryState::Failed);
@@ -1392,7 +1409,7 @@ impl Hub {
         let room = &member.room_id;
         let seqs: Vec<Seq> = escalated.iter().map(|message| message.seq).collect();
         tracing::info!(room = %room, count = seqs.len(), "messages that the moderator did not decide went to the human");
-        self.escalation_events(room, &seqs, after).await;
+        push_room_events(&written, after);
         for message in &escalated {
             let failed_for = match self.failed_for(room, message.seq).await {
                 Ok(failed) => failed,
@@ -1420,29 +1437,16 @@ impl Hub {
         let row = self.room_row(room).await?;
         self.summary_of(&row).await
     }
+}
 
-    /// Adds `room://event` of the room events `RoutingEscalated` that the
-    /// store wrote in its last transaction for these messages (the time
-    /// limit, a finish). The hub is the one writer, so they are the last
-    /// room events of the room. A failed read is logged: the timeline then
-    /// shows them at its next read.
-    async fn escalation_events(&self, room: &RoomId, seqs: &[Seq], after: &mut After) {
-        let count = u32::try_from(seqs.len()).unwrap_or(u32::MAX);
-        match self.store.room_events(room, None, count).await {
-            Ok(events) => {
-                for event in events {
-                    if matches!(event.kind, RoomEventKind::RoutingEscalated { seq } if seqs.contains(&seq))
-                    {
-                        after
-                            .events
-                            .push(UiEvent::RoomEvent(RoomEventView::from_event(&event)));
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(room = %room, %error, "cannot read the room events of an escalation");
-            }
-        }
+/// Adds `room://event` of each room event that a transaction wrote (the
+/// time limit, a finish): the rows that the store returned, not a read of
+/// the last room events.
+fn push_room_events(written: &[RoomEvent], after: &mut After) {
+    for event in written {
+        after
+            .events
+            .push(UiEvent::RoomEvent(RoomEventView::from_event(event)));
     }
 }
 
