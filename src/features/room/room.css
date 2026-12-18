@@ -70,3 +70,55 @@
 .room-drawer > .notice {
   margin: 0 0 var(--space-2);
 }
+
+/* M5 (docs/design-m5.md, sections 15.3 and 15.5): the banners of the gate
+   above the timeline, and the cost line of the header. */
+/* At the smallest window (800 x 500) the timeline column is about 240 px
+   wide: the banner keeps at most 40 % of the column, and scrolls, so that
+   the timeline keeps its place. The banner takes the keyboard focus for the
+   scroll (WCAG 2.1.1), as the brief does. */
+.room-gate-banner {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  max-height: 40%;
+  overflow-y: auto;
+  background: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
+  font-size: 0.87rem;
+}
+
+.room-gate-banner-text {
+  flex: 1 1 20rem;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.room-gate-banner-state {
+  font-weight: 600;
+}
+
+.room-gate-banner-error {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.room-cost {
+  color: var(--color-muted);
+  font-size: 0.87rem;
+}
+
+.room-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
