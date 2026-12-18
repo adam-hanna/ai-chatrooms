@@ -12,7 +12,7 @@ import { CoreError } from "../../core/errors";
 import { AGENT_DEFAULTS } from "../../state/fakeCore";
 import { deferred, HUMAN, member, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { ROLE_PRESETS } from "../agentForm/rolePresets";
+import { AGENT_ROLE_PRESETS } from "../agentForm/rolePresets";
 import { KEEP_NOTE } from "./contextText";
 import { MembersPanel } from "./MembersPanel";
 import { type PanelProps, ROOM_PROPS } from "./testing";
@@ -394,11 +394,15 @@ describe("Transcript and Edit", () => {
     const onEdit = vi.fn(() => Promise.resolve());
     renderPanel({ members: only({ compactThreshold: 80 }), readSettings, onEdit });
     fireEvent.click(screen.getByRole("button", { name: "Edit impl" }));
-    const form = screen.getByRole("region", { name: "Edit impl" });
+    const reading = screen.getByRole("dialog", { name: "Edit impl" });
     expect(readSettings).toHaveBeenCalledWith("impl");
-    expect(within(form).getByText("Reading the settings of the agent…")).toBeTruthy();
-    expect(within(form).queryByRole("button", { name: "Save" })).toBeNull();
+    expect(within(reading).getByText("Reading the settings of the agent…")).toBeTruthy();
+    expect(within(reading).queryByRole("button", { name: "Save" })).toBeNull();
     await settle(() => read.resolve(SETTINGS));
+    // M5: the agent dialog replaces the dialog of the read.
+    const form = screen.getByRole("dialog", { name: "Edit impl" });
+    // The first focus of Edit is Role (design-m5 15.2).
+    expect(document.activeElement).toBe(within(form).getByLabelText("Role"));
     expect((within(form).getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("Fix bugs.");
     const role = within(form).getByLabelText("Role") as HTMLInputElement;
     fireEvent.change(role, { target: { value: " reviewer of code " } });
@@ -408,7 +412,7 @@ describe("Transcript and Edit", () => {
       ...SETTINGS,
       role: " reviewer of code ",
     });
-    expect(screen.queryByRole("region", { name: "Edit impl" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Edit impl" })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit impl" }));
   });
 
@@ -422,12 +426,13 @@ describe("Transcript and Edit", () => {
     });
     renderPanel({ readSettings });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    const form = screen.getByRole("region", { name: "Edit impl" });
-    expect(within(form).getByRole("alert").textContent).toBe(
+    const failed = screen.getByRole("dialog", { name: "Edit impl" });
+    expect(within(failed).getByRole("alert").textContent).toBe(
       "The settings of the agent could not be read: no such member",
     );
-    expect(within(form).queryByRole("button", { name: "Save" })).toBeNull();
-    await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Try again" })));
+    expect(within(failed).queryByRole("button", { name: "Save" })).toBeNull();
+    await settle(() => fireEvent.click(within(failed).getByRole("button", { name: "Try again" })));
+    const form = screen.getByRole("dialog", { name: "Edit impl" });
     expect((within(form).getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("Fix bugs.");
   });
 
@@ -436,8 +441,8 @@ describe("Transcript and Edit", () => {
     const readSettings = () => Promise.resolve({ ...SETTINGS, prompt: "" });
     renderPanel({ readSettings, onEdit });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    const form = screen.getByRole("region", { name: "Edit impl" });
-    const preset = ROLE_PRESETS[0];
+    const form = screen.getByRole("dialog", { name: "Edit impl" });
+    const preset = AGENT_ROLE_PRESETS[0];
     if (preset === undefined) throw new Error("no role preset");
     fireEvent.change(within(form).getByLabelText("Role"), { target: { value: preset.role } });
     const prompt = within(form).getByLabelText("Prompt") as HTMLTextAreaElement;
@@ -450,8 +455,8 @@ describe("Transcript and Edit", () => {
     const onEdit = vi.fn(() => Promise.resolve());
     renderPanel({ readSettings: () => Promise.resolve(SETTINGS), onEdit });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    const form = screen.getByRole("region", { name: "Edit impl" });
-    const preset = ROLE_PRESETS.find((item) => item.role !== SETTINGS.role);
+    const form = screen.getByRole("dialog", { name: "Edit impl" });
+    const preset = AGENT_ROLE_PRESETS.find((item) => item.role !== SETTINGS.role);
     if (preset === undefined) throw new Error("no role preset");
     fireEvent.change(within(form).getByLabelText("Role"), { target: { value: preset.role } });
     expect((within(form).getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("Fix bugs.");
@@ -477,7 +482,7 @@ describe("Transcript and Edit", () => {
       onEdit,
     });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    const form = screen.getByRole("region", { name: "Edit impl" });
+    const form = screen.getByRole("dialog", { name: "Edit impl" });
     expect((within(form).getByLabelText("Permission preset") as HTMLSelectElement).value).toBe(
       "full_auto",
     );
@@ -494,9 +499,9 @@ describe("Transcript and Edit", () => {
       onEdit: () => Promise.reject(new CoreError("invalid", "the room is closed")),
     });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    const form = screen.getByRole("region", { name: "Edit impl" });
+    const form = screen.getByRole("dialog", { name: "Edit impl" });
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
-    expect(screen.getByRole("region", { name: "Edit impl" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "Edit impl" })).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toBe(
       "The agent was not changed: the room is closed",
     );
@@ -510,9 +515,9 @@ describe("Transcript and Edit", () => {
   test("the Edit form closes when the member is removed", async () => {
     const { update } = renderPanel({ readSettings: () => Promise.resolve(SETTINGS) });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    expect(screen.getByRole("region", { name: "Edit impl" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "Edit impl" })).toBeTruthy();
     update({ members: only({ removed: true }) });
-    expect(screen.queryByRole("region", { name: "Edit impl" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Edit impl" })).toBeNull();
   });
 });
 
@@ -525,7 +530,7 @@ describe("Add agent and the defaults", () => {
     const onAddAgent = vi.fn((_member: NewMember) => Promise.resolve());
     const { update } = renderPanel({ defaults, onAddAgent, defaultsFailed });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
-    const form = within(screen.getByRole("region", { name: "Add agent" }));
+    const form = within(screen.getByRole("dialog", { name: "Add agent" }));
     const note = form.queryByText(/defaults for new agents could not be read/);
     if (later !== undefined) {
       await settle(() => update({ defaults: later }));

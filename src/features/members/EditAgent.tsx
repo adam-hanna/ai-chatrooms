@@ -1,27 +1,42 @@
 // The Edit dialog of an agent (PRD 11.6; docs/design-m3.md, sections 10.1
 // and 13.4): the agent form in edit mode, with the "Always allow" rules.
-// The form itself (`AgentForm`, mode "edit") belongs to issue #283. This
-// file reads the current settings, gives them to the form and sends
+// This file reads the current settings, gives them to the form and sends
 // `edit_member`.
+//
+// M5 (docs/design-m5.md, sections 13.4, 13.7 and 15.2): the form shows in
+// the agent dialog. The same file holds the two dialogs of the moderator
+// that start from its current settings: "Edit moderator" (`edit_member`, no
+// rules list, the provider read-only) and "Replace moderator"
+// (`set_moderator`).
 
-import { type FormEvent, type JSX, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type JSX, type RefObject, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewAgent } from "../../bindings/NewAgent";
+import type { NewModerator } from "../../bindings/NewModerator";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
-import { AgentForm, type RulesApi } from "../agentForm/AgentForm";
-import { rolePreset } from "../agentForm/rolePresets";
-import { agentOfMember, settingsOf, thresholdError } from "./agentSettings";
+import { AgentDialog } from "../agentForm/AgentDialog";
+import type { RulesApi } from "../agentForm/AgentForm";
+import { otherPromptBytes } from "../agentForm/promptSize";
+import { agentRolePreset } from "../agentForm/rolePresets";
+import { Modal } from "../roomSettings/Modal";
+import {
+  agentOfMember,
+  BUILT_IN_DEFAULTS,
+  memberPreset,
+  settingsOf,
+  thresholdError,
+} from "./agentSettings";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 
 export type EditAgentProps = {
   member: MemberView;
-  /** Each member of the room: the names that the agent cannot take. */
+  /** Each member of the room: the names that the agent cannot take, and the size of the prompts. */
   members: readonly MemberView[];
   providers: ProviderStatus[];
   repo: RepoInfo | null;
@@ -34,6 +49,15 @@ export type EditAgentProps = {
   /** Rejects with a `CoreError`. */
   onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
   onClose: () => void;
+  /** The controls that get the focus back at the close (the button that opened the dialog). */
+  returnFocus: RefObject<HTMLElement | null>[];
+  /**
+   * `replace`: "Replace moderator" (only for the moderator), with
+   * `onSetModerator`. With no value: Edit.
+   */
+  use?: "edit" | "replace" | undefined;
+  /** Replace moderator. Rejects with a `CoreError`. */
+  onSetModerator?: ((moderator: NewModerator) => Promise<void>) | undefined;
 };
 
 type Read =
@@ -41,17 +65,23 @@ type Read =
   | { state: "failed"; text: string }
   | { state: "ready"; prompt: string };
 
+/** The title of the dialog of each use (design-m5 15.2). */
+function titleOf(props: EditAgentProps): string {
+  if (props.use === "replace") return "Replace moderator";
+  return props.member.isModerator ? "Edit moderator" : `Edit ${props.member.name}`;
+}
+
 /**
  * The Edit dialog. It reads the current prompt from the core first
  * (`get_member_settings`): the form shows, and Save is possible, only after
  * that read. `edit_member` replaces each setting, so the prompt of the form
- * is always the current prompt or a text that the user chose.
+ * is always the current prompt or a text that the user chose. While the
+ * read runs, or after it failed, a small modal dialog with the same title
+ * shows; the agent dialog replaces it when the settings came.
  */
 export function EditAgent(props: EditAgentProps): JSX.Element {
   const { member, readSettings } = props;
-  const id = useId();
   const [read, setRead] = useState<Read>({ state: "reading" });
-  const heading = useRef<HTMLHeadingElement>(null);
   const reading = useRef(0);
 
   const load = useCallback(() => {
@@ -74,10 +104,6 @@ export function EditAgent(props: EditAgentProps): JSX.Element {
   }, [member.id, readSettings]);
 
   useEffect(() => {
-    heading.current?.focus();
-  }, []);
-
-  useEffect(() => {
     load();
     return () => {
       // An answer after the close changes nothing.
@@ -85,36 +111,59 @@ export function EditAgent(props: EditAgentProps): JSX.Element {
     };
   }, [load]);
 
+  if (read.state !== "ready") {
+    return <ReadDialog {...props} read={read} onRetry={load} />;
+  }
+  if (member.isModerator) {
+    return <ModeratorForm {...props} prompt={read.prompt} />;
+  }
+  return <EditForm {...props} prompt={read.prompt} />;
+}
+
+/** The dialog while the settings are read, or after the read failed. */
+function ReadDialog(
+  props: EditAgentProps & { read: Exclude<Read, { state: "ready" }>; onRetry: () => void },
+): JSX.Element {
+  const id = useId();
+  const cancel = useRef<HTMLButtonElement>(null);
+  const { read } = props;
+  const what = props.member.isModerator ? "moderator" : "agent";
   return (
-    <section className="members-add members-edit" aria-labelledby={`${id}-title`}>
-      <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
-        Edit <span className="members-untrusted">{member.name}</span>
+    <Modal
+      titleId={`${id}-title`}
+      initialFocus={cancel}
+      returnFocus={props.returnFocus}
+      busy={false}
+      onClose={props.onClose}
+      className="agent-dialog"
+    >
+      <h2 id={`${id}-title`} className="agent-dialog-title">
+        <span className="members-untrusted">{titleOf(props)}</span>
       </h2>
-      {read.state === "reading" && <p className="muted">Reading the settings of the agent…</p>}
+      {read.state === "reading" && <p className="muted">Reading the settings of the {what}…</p>}
       {read.state === "failed" && (
-        <div>
-          <p className="field-error" role="alert">
-            The settings of the agent could not be read:{" "}
-            <span className="members-untrusted" dir="auto">
-              {read.text}
-            </span>
-          </p>
-          <div className="members-add-actions">
-            <button type="button" onClick={load}>
-              Try again
-            </button>
-            <button type="button" onClick={props.onClose}>
-              Cancel
-            </button>
-          </div>
-        </div>
+        <p className="field-error" role="alert">
+          The settings of the {what} could not be read:{" "}
+          <span className="members-untrusted" dir="auto">
+            {read.text}
+          </span>
+        </p>
       )}
-      {read.state === "ready" && <EditForm {...props} prompt={read.prompt} />}
-    </section>
+      <div className="agent-dialog-buttons">
+        {read.state === "failed" && (
+          <button type="button" onClick={props.onRetry}>
+            Try again
+          </button>
+        )}
+        <button type="button" ref={cancel} onClick={props.onClose}>
+          Cancel
+        </button>
+      </div>
+    </Modal>
   );
 }
 
-/** The form, with the current prompt of the agent. */
+/** The form of an agent, with the current prompt of the agent. */
 function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
   const { member } = props;
   const [agent, setAgent] = useState<NewAgent>(() => agentOfMember(member, props.prompt));
@@ -122,8 +171,6 @@ function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
   // the prompt of the form. The form never replaces the prompt by itself.
   const [offer, setOffer] = useState<{ role: string; prompt: string } | null>(null);
   const [showErrors, setShowErrors] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
 
   const threshold = thresholdError(agent.compactThreshold);
   const blocked = threshold !== null;
@@ -136,7 +183,7 @@ function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
    */
   function change(next: NewAgent): void {
     if (next.role !== agent.role) {
-      const preset = rolePreset(next.role);
+      const preset = agentRolePreset(next.role);
       setOffer(
         preset !== undefined && preset.prompt !== agent.prompt
           ? { role: preset.role, prompt: preset.prompt }
@@ -151,88 +198,138 @@ function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
     setAgent(next);
   }
 
-  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (busy) return;
+  async function submit(): Promise<void> {
     setShowErrors(true);
-    setFailure(null);
     if (blocked) {
       return;
     }
-    setBusy(true);
-    try {
-      await props.onEdit(member.id, settingsOf(agent, member));
-      props.onClose();
-    } catch (reason: unknown) {
-      setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
-      setBusy(false);
-    }
+    await props.onEdit(member.id, settingsOf(agent, member));
+    props.onClose();
   }
 
   return (
-    <>
-      <form
-        noValidate
-        onSubmit={(event) => void submit(event)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !busy) {
-            event.preventDefault();
-            props.onClose();
-          }
-        }}
-      >
-        <fieldset className="members-plain" disabled={busy}>
-          <AgentForm
-            mode="edit"
-            value={agent}
-            providers={props.providers}
-            repo={props.repo}
-            roomHasModerator={props.roomHasModerator}
-            listModels={props.listModels}
-            onChange={change}
-            takenNames={taken}
-            showErrors={showErrors}
-            defaults={props.defaults}
-            rules={props.rules}
-            memberId={member.id}
-          />
-          {offer !== null && (
-            <p className="hint members-edit-offer">
-              The prompt stays as it is.{" "}
-              <button
-                type="button"
-                onClick={() => {
-                  setAgent({ ...agent, prompt: offer.prompt });
-                  setOffer(null);
-                }}
-              >
-                Use the preset prompt of {offer.role}
-              </button>
-            </p>
-          )}
-          {showErrors && threshold !== null && (
-            <p className="field-error" role="alert">
-              {threshold}
-            </p>
-          )}
-          <div className="members-add-actions">
-            <button type="submit" className="primary" aria-disabled={blocked && showErrors}>
-              {busy ? "Saving…" : "Save"}
-            </button>
-            <button type="button" onClick={props.onClose}>
-              Cancel
-            </button>
-          </div>
-        </fieldset>
-      </form>
-      {failure !== null && (
-        <p className="field-error" role="alert">
-          The agent was not changed:{" "}
-          <span className="members-untrusted" dir="auto">
-            {failure}
-          </span>
+    <AgentDialog
+      kind="agent"
+      mode="edit"
+      title={titleOf(props)}
+      roomPromptBytes={otherPromptBytes(props.members, member.id)}
+      onSubmit={submit}
+      onClose={props.onClose}
+      returnFocus={props.returnFocus}
+      failurePrefix="The agent was not changed:"
+      submitBlocked={blocked && showErrors}
+      form={{
+        mode: "edit",
+        value: agent,
+        providers: props.providers,
+        repo: props.repo,
+        roomHasModerator: props.roomHasModerator,
+        listModels: props.listModels,
+        onChange: change,
+        takenNames: taken,
+        showErrors,
+        defaults: props.defaults,
+        rules: props.rules,
+        memberId: member.id,
+      }}
+    >
+      {offer !== null && (
+        <p className="hint members-edit-offer">
+          The prompt stays as it is.{" "}
+          <button
+            type="button"
+            onClick={() => {
+              setAgent({ ...agent, prompt: offer.prompt });
+              setOffer(null);
+            }}
+          >
+            Use the preset prompt of {offer.role}
+          </button>
         </p>
       )}
-    </>
+      {showErrors && threshold !== null && (
+        <p className="field-error" role="alert">
+          {threshold}
+        </p>
+      )}
+    </AgentDialog>
+  );
+}
+
+/** The moderator as a member, with its current prompt. */
+export function moderatorOfMember(member: MemberView, prompt: string): NewModerator {
+  return {
+    name: member.name,
+    settings: {
+      provider: member.provider ?? "",
+      model: member.model,
+      effort: member.effort,
+      prompt,
+      contextPolicy: member.contextPolicy,
+      compactThreshold: member.compactThreshold,
+    },
+  };
+}
+
+/** The text as typed, or `""` when it is white space only (as `settingsOf`). */
+function blankToEmpty(text: string): string {
+  return text.trim().length === 0 ? "" : text;
+}
+
+/** The model as the core gets it: no empty model. */
+function modelOf(model: string | null): string | null {
+  const text = model?.trim() ?? "";
+  return text.length === 0 ? null : text;
+}
+
+/** "Edit moderator" and "Replace moderator": the form of the moderator, from its current settings. */
+function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element {
+  const { member } = props;
+  const replace = props.use === "replace";
+  const [value, setValue] = useState<NewModerator>(() => moderatorOfMember(member, props.prompt));
+
+  async function submit(): Promise<void> {
+    const { settings } = value;
+    if (replace) {
+      if (props.onSetModerator === undefined) return;
+      await props.onSetModerator({
+        name: member.name,
+        settings: {
+          ...settings,
+          model: modelOf(settings.model),
+          prompt: blankToEmpty(settings.prompt),
+        },
+      });
+    } else {
+      // The role and the preset of the moderator do not change (section 13.7).
+      await props.onEdit(member.id, {
+        role: member.role,
+        prompt: blankToEmpty(settings.prompt),
+        model: modelOf(settings.model),
+        effort: settings.effort,
+        permissionPreset: memberPreset(member),
+        contextPolicy: settings.contextPolicy ?? member.contextPolicy,
+        compactThreshold: settings.compactThreshold ?? member.compactThreshold,
+      });
+    }
+    props.onClose();
+  }
+
+  return (
+    <AgentDialog
+      kind="moderator"
+      mode={replace ? "replace" : "edit"}
+      title={titleOf(props)}
+      value={value}
+      providers={props.providers}
+      defaults={props.defaults ?? BUILT_IN_DEFAULTS}
+      listModels={props.listModels}
+      roomPromptBytes={otherPromptBytes(props.members, member.id)}
+      onChange={setValue}
+      onSubmit={submit}
+      onClose={props.onClose}
+      returnFocus={props.returnFocus}
+      failurePrefix={replace ? "The moderator was not replaced:" : "The moderator was not changed:"}
+    />
   );
 }

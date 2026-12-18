@@ -1422,15 +1422,29 @@ The card has no trust mark: the trust of the repository settings stays in the ro
 ### 15.7 Component contracts
 
 ```ts
-// src/features/agentForm/AgentDialog.tsx (new)
+// src/features/agentForm/AgentDialog.tsx (new; issue 2.3 added the optional fields)
+// roomPromptBytes: the bytes of the prompts of the OTHER active agents of the room (or the
+// wizard), with the moderator. The form adds its own prompt for the size line.
+// onSubmit: the caller checks its value first (with an error it shows the errors and
+// resolves with no call); a rejection is an error of the core, shown in the dialog; after
+// a call that succeeded the caller closes the dialog. The moderator kind checks its own value.
+type AgentDialogCommon = {
+  title: string; roomPromptBytes: number; onSubmit(): Promise<void>; onClose(): void;
+  returnFocus: RefObject<HTMLElement | null>[];
+  submitLabel?: string;      // with no value: by the use of 15.2 ("Done" for the wizard list row)
+  failurePrefix?: string;    // for example "The agent was not added:"
+  submitBlocked?: boolean;   // aria-disabled on the submit button
+  children?: ReactNode };    // more parts under the form, above the buttons
 type AgentDialogProps =
-  | { kind: "agent"; mode: "new" | "add" | "edit"; title: string; form: AgentFormProps;
-      roomPromptBytes: number; onSubmit(): Promise<void>; onClose(): void; returnFocus: RefObject<HTMLElement | null>[] }
-  | { kind: "moderator"; mode: "new" | "edit" | "replace" | "add"; title: string;
+  | (AgentDialogCommon & { kind: "agent"; mode: "new" | "add" | "edit"; form: AgentFormProps })
+  | (AgentDialogCommon & { kind: "moderator"; mode: "new" | "edit" | "replace" | "add";
       value: NewModerator; providers: ProviderStatus[]; defaults: AgentDefaults;
       listModels(provider: string, refresh: boolean): Promise<ModelOptions>;
-      roomPromptBytes: number; onChange(next: NewModerator): void;
-      onSubmit(): Promise<void>; onClose(): void; returnFocus: RefObject<HTMLElement | null>[] };
+      onChange(next: NewModerator): void;
+      takenNames?: readonly string[];   // new and add: the names that the moderator cannot have
+      fillOnOpen?: RoleDefault });      // add (and the wizard): the role default of `moderator`
+// AgentFormProps gets the optional fields variant ("agent" | "moderator"), nameLocked,
+// nameNote, roomPromptBytes and fillOnOpen. Modal gets the optional className.
 // src/features/timeline/Controls.tsx
 type GateControlsProps = { message: MessageView; targets: MemberView[]; canDeliver: boolean;
                            onDecide(decision: DecisionDraft): Promise<void> };

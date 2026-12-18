@@ -12,6 +12,9 @@
 // - When the focus leaves the dialog in another way (for example a control
 //   that became disabled), it goes back into the dialog.
 // - Tab and Shift+Tab go round in the dialog.
+//
+// M5 (docs/design-m5.md, section 15.2): the agent dialog uses it too, with
+// its own class for a wider box.
 
 import {
   type FocusEvent,
@@ -42,6 +45,11 @@ export type ModalProps = {
   returnFocus: RefObject<HTMLElement | null>[];
   /** Escape closes the dialog, unless `busy`. */
   busy: boolean;
+  /**
+   * One more class of the dialog box, for a dialog with its own size (the
+   * agent dialog of docs/design-m5.md, section 15.2: `agentForm/agentDialog.css`).
+   */
+  className?: string | undefined;
   onClose: () => void;
   children: ReactNode;
 };
@@ -165,7 +173,11 @@ export function Modal(props: ModalProps): JSX.Element {
     >
       <div
         ref={box}
-        className="room-actions-dialog"
+        className={
+          props.className === undefined
+            ? "room-actions-dialog"
+            : `room-actions-dialog ${props.className}`
+        }
         role="dialog"
         aria-modal="true"
         aria-labelledby={props.titleId}
