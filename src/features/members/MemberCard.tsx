@@ -125,7 +125,10 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
   const state =
     member.state === "held" ? holdText(member.hold, props.turnLimit) : stateLabel(member.state);
   const facts = worktreeFacts(member, props.worktree);
-  const deletable = canDeleteWorktree(member, props.roomClosed, props.worktree);
+  // The app never deletes the earlier worktree of a moderator (design-m5
+  // 13.6: M5 adds no button that deletes it; the user removes it with git).
+  const deletable =
+    !member.isModerator && canDeleteWorktree(member, props.roomClosed, props.worktree);
   const capabilities = provider?.capabilities ?? null;
   // The moderator is replaced, never removed (design-m5 13.1).
   const replace = member.isModerator && !props.roomClosed ? props.onReplace : undefined;
@@ -260,6 +263,7 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
           {replace !== undefined && (
             <button
               type="button"
+              aria-haspopup="dialog"
               aria-label={`Replace ${member.name}`}
               onClick={() => replace(member.id)}
             >

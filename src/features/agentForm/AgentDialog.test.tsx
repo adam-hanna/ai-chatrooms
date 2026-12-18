@@ -210,6 +210,9 @@ describe("the uses of the table of design-m5 15.2", () => {
     fireEvent.change(box.getByLabelText("Prompt"), { target: { value: "x".repeat(65 * 1024) } });
     const line = box.getByText("Prompts of the room: 66 of 64 KB.");
     expect(line.classList.contains("field-error")).toBe(true);
+    // The prompt names the size line, so a screen reader reads it with the field.
+    const described = box.getByLabelText("Prompt").getAttribute("aria-describedby") ?? "";
+    expect(described.split(" ")).toContain(line.id);
   });
 
   test("Wizard, the moderator: the fields, the permissions line, the focus on Provider", async () => {
@@ -243,7 +246,8 @@ describe("the uses of the table of design-m5 15.2", () => {
     const box = within(dialog);
     expect(document.activeElement).toBe(box.getByLabelText("Model"));
     expect((box.getByLabelText("Provider") as HTMLSelectElement).disabled).toBe(true);
-    expect(box.getByText(MODERATOR_PROVIDER_NOTE)).toBeTruthy();
+    const note = box.getByText(MODERATOR_PROVIDER_NOTE);
+    expect(box.getByLabelText("Provider").getAttribute("aria-describedby")).toContain(note.id);
     expect(box.queryByRole("region", { name: "Always allow rules" })).toBeNull();
     expect((box.getByLabelText("Name") as HTMLInputElement).readOnly).toBe(true);
     expect(box.getAllByText("Applies at the next turn.").length).toBe(3);

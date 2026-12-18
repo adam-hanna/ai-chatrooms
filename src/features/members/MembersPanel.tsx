@@ -277,8 +277,9 @@ export function MembersPanel(
             defaults={props.defaults}
             onSetModerator={props.onSetModerator}
             onClose={() => onAddModeratorClose?.()}
-            // The banner button of `RoomView` had the focus at the open.
-            returnFocus={[]}
+            // First the control that opened it (`AddModerator` keeps it);
+            // after an add the banner is gone, so the heading.
+            returnFocus={[heading]}
           />
         )}
         {open === "template" && (

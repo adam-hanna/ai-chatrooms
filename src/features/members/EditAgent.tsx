@@ -25,13 +25,7 @@ import type { RulesApi } from "../agentForm/AgentForm";
 import { otherPromptBytes } from "../agentForm/promptSize";
 import { agentRolePreset } from "../agentForm/rolePresets";
 import { Modal } from "../roomSettings/Modal";
-import {
-  agentOfMember,
-  BUILT_IN_DEFAULTS,
-  memberPreset,
-  settingsOf,
-  thresholdError,
-} from "./agentSettings";
+import { agentOfMember, BUILT_IN_DEFAULTS, settingsOf, thresholdError } from "./agentSettings";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 
 export type EditAgentProps = {
@@ -135,7 +129,6 @@ function ReadDialog(
       returnFocus={props.returnFocus}
       busy={false}
       onClose={props.onClose}
-      className="agent-dialog"
     >
       <h2 id={`${id}-title`} className="agent-dialog-title">
         <span className="members-untrusted">{titleOf(props)}</span>
@@ -307,7 +300,9 @@ function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element 
         prompt: blankToEmpty(settings.prompt),
         model: modelOf(settings.model),
         effort: settings.effort,
-        permissionPreset: memberPreset(member),
+        // A moderator runs on Ask (design-m5 13.2). A view with no preset is
+        // not Full auto here (`memberPreset` is the rule of an agent of M1).
+        permissionPreset: member.permissionPreset ?? "ask",
         contextPolicy: settings.contextPolicy ?? member.contextPolicy,
         compactThreshold: settings.compactThreshold ?? member.compactThreshold,
       });

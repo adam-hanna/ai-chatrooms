@@ -3,7 +3,7 @@
 // `RoomView` opens the dialog from the button of its banner (issue 3.3), and
 // the members panel shows it.
 
-import { type JSX, type RefObject, useState } from "react";
+import { type JSX, type RefObject, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOptions } from "../../bindings/ModelOptions";
@@ -77,6 +77,16 @@ export function AddModerator(props: {
     newModerator(props.members, props.providers),
   );
   const [fill] = useState(() => moderatorRoleDefault(props.defaults));
+  // The control that had the focus at the open (the banner button of
+  // `RoomView`), read before the dialog makes the page inert. After an add
+  // the banner goes away: then the focus goes to the next target of
+  // `returnFocus`.
+  const opener = useRef<HTMLElement | null>(null);
+  const [openerAtOpen] = useState(() => {
+    const active = document.activeElement;
+    return active instanceof HTMLElement && active !== document.body ? active : null;
+  });
+  opener.current = openerAtOpen;
 
   async function submit(): Promise<void> {
     const { settings } = value;
@@ -105,7 +115,7 @@ export function AddModerator(props: {
       onChange={setValue}
       onSubmit={submit}
       onClose={props.onClose}
-      returnFocus={props.returnFocus}
+      returnFocus={[opener, ...props.returnFocus]}
       takenNames={takenNames(props.members)}
       fillOnOpen={fill}
       failurePrefix="The moderator was not added:"

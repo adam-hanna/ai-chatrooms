@@ -3,6 +3,7 @@
 // Add agent, Edit, Replace and Add moderator in the agent dialog.
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { type JSX, useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberView } from "../../bindings/MemberView";
@@ -152,6 +153,25 @@ describe("the member cards (design-m5 15.2)", () => {
     expect(within(details).queryByText("Branch")).toBeNull();
   });
 
+  test("a closed room: the moderator card offers no Delete worktree (design-m5 13.6)", () => {
+    renderPanel({
+      room: summary({ hasModerator: true, state: "closed" }),
+      members: [
+        HUMAN,
+        { ...MODERATOR, worktreePath: "/repo/wt/moderator", branch: "aichatrooms/moderator" },
+        member("impl", { worktreePath: "/repo/wt/impl", branch: "aichatrooms/impl" }),
+      ],
+      worktreeStatus: () => new Promise<never>(() => undefined),
+    });
+    expect(
+      within(card("moderator")).queryByRole("button", { name: /Delete the worktree/ }),
+    ).toBeNull();
+    // An agent of the same closed room still has it (M2).
+    expect(
+      within(card("impl")).getByRole("button", { name: "Delete the worktree of impl" }),
+    ).toBeTruthy();
+  });
+
   test("a closed room: no Replace", () => {
     renderPanel({ room: summary({ hasModerator: true, state: "closed" }) });
     expect(
@@ -218,6 +238,21 @@ describe("Add agent and Edit open the agent dialog", () => {
     expect(document.activeElement).toBe(edit);
   });
 
+  test("Edit of a moderator with no stored preset sends Ask, not Full auto", async () => {
+    const onEdit = vi.fn((_id: string, _settings: AgentSettings) => Promise.resolve());
+    renderPanel({
+      onEdit,
+      members: [HUMAN, { ...MODERATOR, permissionPreset: null }],
+    });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit moderator" })));
+    const dialog = screen.getByRole("dialog", { name: "Edit moderator" });
+    await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Save" })));
+    expect(onEdit).toHaveBeenCalledWith(
+      "mod",
+      expect.objectContaining({ permissionPreset: "ask" }),
+    );
+  });
+
   test("Edit of an agent: the size line counts the others, not the agent itself", async () => {
     renderPanel({ readSettings: () => Promise.resolve({ ...SETTINGS, prompt: "" }) });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
@@ -281,13 +316,45 @@ describe("Replace moderator", () => {
   });
 });
 
-describe("Add moderator", () => {
-  const NO_MODERATOR: MemberView[] = [
-    HUMAN,
-    member("impl", { promptBytes: 100 }),
-    member("moderator", { removed: true }),
-  ];
+const NO_MODERATOR: MemberView[] = [
+  HUMAN,
+  member("impl", { promptBytes: 100 }),
+  member("moderator", { removed: true }),
+];
 
+/** The room view of issue 3.3: a banner button that opens the dialog and goes away after the add. */
+function BannerPage(props: {
+  onSetModerator: (moderator: NewModerator) => Promise<void>;
+}): JSX.Element {
+  const [hasModerator, setHasModerator] = useState(false);
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      {!hasModerator && (
+        <button type="button" onClick={() => setOpen(true)}>
+          Banner: Add moderator
+        </button>
+      )}
+      <MembersPanel
+        members={NO_MODERATOR}
+        providers={[provider("provider-a")]}
+        activity={{}}
+        onRetry={() => Promise.resolve()}
+        {...ROOM_PROPS}
+        room={summary({ hasModerator })}
+        defaults={AGENT_DEFAULTS}
+        onSetModerator={async (moderator) => {
+          await props.onSetModerator(moderator);
+          setHasModerator(true);
+        }}
+        addModeratorOpen={open}
+        onAddModeratorClose={() => setOpen(false)}
+      />
+    </div>
+  );
+}
+
+describe("Add moderator", () => {
   test("the first free name", () => {
     expect(firstFreeName([])).toBe("moderator");
     expect(firstFreeName(["moderator"])).toBe("moderator-2");
@@ -326,6 +393,25 @@ describe("Add moderator", () => {
       },
     });
     expect(onAddModeratorClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("the focus returns to the banner button at Cancel, and to the heading after an add", async () => {
+    render(<BannerPage onSetModerator={() => Promise.resolve()} />);
+    const banner = screen.getByRole("button", { name: "Banner: Add moderator" });
+    banner.focus();
+    await settle(() => fireEvent.click(banner));
+    let dialog = screen.getByRole("dialog", { name: "Add moderator" });
+    await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" })));
+    expect(document.activeElement).toBe(banner);
+    // An add: the banner goes away, so the focus goes to the heading.
+    await settle(() => fireEvent.click(banner));
+    dialog = screen.getByRole("dialog", { name: "Add moderator" });
+    await settle(() =>
+      fireEvent.click(within(dialog).getByRole("button", { name: "Add moderator" })),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(banner.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Room members" }));
   });
 
   test("Cancel calls onAddModeratorClose", async () => {

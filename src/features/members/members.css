@@ -359,3 +359,18 @@
 .member-more .member-facts {
   margin-top: var(--space-1);
 }
+
+/*
+ * In "More" a long term ("Working directory") and a long path share a row.
+ * In a narrow column the value goes on its own line, so that the path does
+ * not wrap in a column of a few characters.
+ */
+.member-more .member-facts > div {
+  flex-wrap: wrap;
+  column-gap: var(--space-2);
+  row-gap: 0;
+}
+
+.member-more .member-facts dd {
+  flex: 1 1 10rem;
+}

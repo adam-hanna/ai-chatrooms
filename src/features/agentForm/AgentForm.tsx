@@ -520,6 +520,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
         disabled={editing}
         aria-invalid={providerFieldError !== null}
         aria-describedby={describedBy(
+          editing && `${id}-provider-note`,
           (providerFieldError !== null || reasons !== null) && `${id}-provider-error`,
         )}
         onChange={(event) => {
@@ -544,7 +545,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
         )}
       </select>
       {editing && (
-        <p className="hint">
+        <p className="hint" id={`${id}-provider-note`}>
           {moderator ? MODERATOR_PROVIDER_NOTE : "The provider cannot change."}
         </p>
       )}
@@ -786,7 +787,10 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             id={`${id}-prompt`}
             rows={4}
             value={value.prompt}
-            aria-describedby={`${id}-prompt-hint`}
+            aria-describedby={describedBy(
+              `${id}-prompt-hint`,
+              props.roomPromptBytes !== undefined && `${id}-prompt-size`,
+            )}
             onChange={(event) => change({ prompt: event.target.value })}
           />
           <div className="hint" id={`${id}-prompt-hint`}>
@@ -794,7 +798,10 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             {props.roomPromptBytes !== undefined && <p>{PROMPT_SHARED_NOTE}</p>}
           </div>
           {props.roomPromptBytes !== undefined && (
-            <PromptSizeLine bytes={props.roomPromptBytes + textBytes(value.prompt)} />
+            <PromptSizeLine
+              id={`${id}-prompt-size`}
+              bytes={props.roomPromptBytes + textBytes(value.prompt)}
+            />
           )}
           {nextTurn}
         </div>
@@ -976,9 +983,13 @@ function ThresholdField(props: {
  * The size line of the prompts of the room. Over the limit it is an error:
  * the hub refuses the save (`RosterTooLarge`).
  */
-function PromptSizeLine(props: { bytes: number }): JSX.Element {
+function PromptSizeLine(props: { id: string; bytes: number }): JSX.Element {
   const over = props.bytes > ROOM_PROMPT_LIMIT_BYTES;
-  return <p className={over ? "field-error" : "hint"}>{roomPromptLine(props.bytes)}</p>;
+  return (
+    <p id={props.id} className={over ? "field-error" : "hint"}>
+      {roomPromptLine(props.bytes)}
+    </p>
+  );
 }
 
 function isNumber(text: string): boolean {
