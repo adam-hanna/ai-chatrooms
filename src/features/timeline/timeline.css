@@ -208,6 +208,19 @@
   max-width: 24ch;
 }
 
+/*
+ * A low and narrow window (issue #414): each label goes next to its select,
+ * so that the filters take two lines and not four. In a window of 1101 px
+ * or more in width, the four parts are on one line, as before.
+ */
+@media (max-height: 760px) and (max-width: 1100px) {
+  .timeline-filters {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    padding-block: var(--space-1);
+  }
+}
+
 .timeline-name {
   unicode-bidi: isolate;
 }

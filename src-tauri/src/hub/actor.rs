@@ -505,6 +505,10 @@ impl Hub {
                 let result = self.set_moderator(&room, moderator).await;
                 self.answer("set_moderator", reply, result);
             }
+            HubCommand::UpgradeRoomOf { member, reply } => {
+                let result = self.upgrade_room_of(&member).await;
+                self.answer("upgrade_room_of", reply, result);
+            }
         }
         None
     }
@@ -1238,6 +1242,11 @@ impl Hub {
             0
         };
         let mut result = self.gate_and_claim(&recipient, &room, input, closed).await;
+        // Issue 3.1: the messages of the human of an earlier version that the
+        // claim converted (section 13.8). Only a committed claim has them.
+        if let Ok((_, _, after)) = &mut result {
+            self.after_converted(after).await;
+        }
         // Closed deliveries can make the room quiet (review of PR #241), on
         // each path, also when a later step failed.
         if closed > 0 {
@@ -1717,7 +1726,7 @@ impl Hub {
     }
 
     /// The summary of a room as the store has it now.
-    async fn room_summary_now(&self, room: &RoomId) -> Result<RoomSummary, HubError> {
+    pub(super) async fn room_summary_now(&self, room: &RoomId) -> Result<RoomSummary, HubError> {
         let row = self.room_row(room).await?;
         let roster = self.store.members(room).await?;
         let needs_human = self.store.needs_human_count(room).await?;

@@ -23,11 +23,11 @@ use std::collections::HashMap;
 use super::HubError;
 use super::actor::{After, Hub};
 use super::members::agent_fields;
-use super::validate::{check_brief, validate_new_member, validate_settings};
+use super::validate::{check_brief, check_new_member_gate, validate_new_member, validate_settings};
 use crate::events::UiEvent;
 use crate::model::{
     CatchUp, CatchUpKind, ContextRevs, LaunchEnv, Member, MemberId, MemberKind, MemberState,
-    MemberStatus, MemberView, MessageKind, MessageView, NewMember, PauseReason, RoomAction,
+    MemberStatus, MemberView, MessageKind, MessageView, NewMember, PauseReason, Room, RoomAction,
     RoomEventKind, RoomId, RoomPatch, RoomState, RoomSummary, RoutingState, Seq,
 };
 use crate::store::{NewMessage, StoreError};
@@ -179,22 +179,23 @@ impl Hub {
         {
             return Err(HubError::TurnBudgetReached { budget });
         }
-        let members = self.store.members(room).await?;
-        let needs_human = self.store.needs_human_count(room).await?;
-        let pending = match action {
+        let mut members = self.store.members(room).await?;
+        let mut needs_human = self.store.needs_human_count(room).await?;
+        let mut pending = match action {
             RoomAction::Reopen => self.pending_counts(room).await?,
             RoomAction::Pause | RoomAction::Resume | RoomAction::Close => HashMap::new(),
         };
-        let agents: Vec<&Member> = members
+        let agents: Vec<Member> = members
             .iter()
             .filter(|member| is_active_agent(member))
+            .cloned()
             .collect();
 
         // A failure here changes no state: the human can close again.
         if action == RoomAction::Close && row.close_proposal.is_some() {
             self.writer.set_close_proposal(room, None).await?;
         }
-        let updated = self.writer.set_room_state(room, state, reason).await?;
+        let mut updated = self.writer.set_room_state(room, state, reason).await?;
         tracing::info!(room = %room, %action, "the hub changed the state of a room");
 
         // After the commit: no step that can fail the command.
@@ -220,8 +221,36 @@ impl Hub {
                 // M5 (`docs/design-m5.md`, sections 9.1, 13.6 and 13.8): the
                 // upgrade of the room, before the deadlines and before the
                 // supervisor starts the agents.
-                if let Err(error) = self.upgrade_room(&updated, &mut after).await {
-                    tracing::error!(room = %room, %error, "cannot upgrade a reopened room");
+                let mut agents = agents;
+                match self.upgrade_room(&updated, &mut after).await {
+                    // The upgrade can change the room, the moderator row and
+                    // the counts: the events, `seen` and the summary below
+                    // carry the rows after it (review of PR #413, P2-2).
+                    Ok(()) if self.gate => match self.reopen_rows(room).await {
+                        Ok((row, rows, count, counts)) => {
+                            updated = row;
+                            agents = rows
+                                .iter()
+                                .filter(|member| is_active_agent(member))
+                                .cloned()
+                                .collect();
+                            members = rows;
+                            needs_human = count;
+                            pending = counts;
+                        }
+                        Err(error) => {
+                            tracing::warn!(room = %room, %error, "cannot read the room after its upgrade")
+                        }
+                    },
+                    Ok(()) => {}
+                    // The actor of the moderator runs the upgrade again
+                    // before it launches (`UpgradeRoomOf`), and shows a
+                    // failure. The claim of the moderator and each escalation
+                    // convert a message of the human of an earlier version
+                    // first, so the gate stays closed to it.
+                    Err(error) => {
+                        tracing::error!(room = %room, %error, "cannot upgrade a reopened room");
+                    }
                 }
                 for agent in &agents {
                     // The status keeps the stored route, so that the new
@@ -264,6 +293,19 @@ impl Hub {
         Ok((summary, after))
     }
 
+    /// The rows of a reopened room after its upgrade: the room, the
+    /// members, the count of `needs_human` and the pending counts.
+    async fn reopen_rows(
+        &self,
+        room: &RoomId,
+    ) -> Result<(Room, Vec<Member>, u32, HashMap<MemberId, u32>), HubError> {
+        let row = self.room_row(room).await?;
+        let members = self.store.members(room).await?;
+        let needs_human = self.store.needs_human_count(room).await?;
+        let pending = self.pending_counts(room).await?;
+        Ok((row, members, needs_human, pending))
+    }
+
     /// `AddMember`: a late joiner with its catch-up (`docs/design-m2.md`,
     /// sections 5.7, 7.4 and 9). The room is `running` or `paused`.
     ///
@@ -283,6 +325,11 @@ impl Hub {
         }
         let roster = self.store.members(room).await?;
         validate_new_member(&member, &row, &roster)?;
+        // M5 (`docs/design-m5.md`, sections 9.1, 12.2 and 13.1), with the
+        // gate switch on: no marked agent, and the prompt limit of the room.
+        if self.gate {
+            check_new_member_gate(&member, &roster)?;
+        }
         let needs_human = self.store.needs_human_count(room).await?;
         // The summary request needs the human and the moderator.
         let request = match member.catch_up.kind {
@@ -492,6 +539,11 @@ impl Hub {
                 "only an agent can be removed from a room".into(),
             ));
         }
+        // M5 (`docs/design-m5.md`, sections 9.1 and 13.1), with the gate
+        // switch on: the moderator is replaced, never removed.
+        if self.gate && row.is_moderator {
+            return Err(HubError::ModeratorRequired);
+        }
         let room = self.room_row(&row.room_id).await?;
         let roster = self.store.members(&room.id).await?;
         let needs_human = self.store.needs_human_count(&room.id).await?;
@@ -524,6 +576,8 @@ impl Hub {
             waiters.retain(|waiter| waiter != member);
         }
         self.last_turn_depths.remove(member);
+        // The M2 writes of a removed moderator: only with the gate switch
+        // off (above, the gate refuses the remove).
         if row.is_moderator
             && let Err(error) = self.moderator_removed(&room, member, &mut after).await
         {
