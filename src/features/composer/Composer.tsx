@@ -482,89 +482,93 @@ export function Composer(props: {
           </div>
         )}
       </div>
-      <div className="composer-status composer-sr-only" role="status">
-        {listOpen ? `${options.length} ${options.length === 1 ? "name" : "names"}.` : ""}
-      </div>
-      {error !== null && (
-        <p id={ids.error} className="field-error composer-error" role="alert">
-          {error}
-        </p>
-      )}
-      {timedOut && (
-        <p id={ids.notice} className="field-error" role="alert">
-          {SEND_TIMEOUT_TEXT}
-        </p>
-      )}
-      <p
-        id={ids.to}
-        className={
-          noRecipient && !stored && !toModerator ? "composer-to composer-to-none" : "composer-to"
-        }
-      >
-        {route}
-        {others !== null && <span className="composer-others"> {others}</span>}
-      </p>
-      {warning !== null && (
-        <p id={ids.names} className="field-error">
-          {warning}
-        </p>
-      )}
-      {hint !== null && (
-        <p id={ids.hint} className="hint">
-          {hint}
-        </p>
-      )}
-      <p id={ids.urgentHelp} className="hint composer-urgent-help">
-        {urgentBlock ?? URGENT_HELP}
-      </p>
-      <div className="composer-actions">
-        <label className="composer-kind" htmlFor={ids.kind}>
-          <span>Kind</span>
-          <select
-            id={ids.kind}
-            value={kind}
-            disabled={sending}
-            onChange={(event) => {
-              const next = HUMAN_KINDS.find((value) => value === event.target.value);
-              if (next !== undefined) {
-                setKind(next);
-              }
-            }}
-          >
-            {HUMAN_KINDS.map((value) => (
-              <option key={value} value={value}>
-                {HUMAN_KIND_LABELS[value]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="composer-urgent" htmlFor={ids.urgent}>
-          <input
-            id={ids.urgent}
-            type="checkbox"
-            checked={urgent}
-            disabled={sending || urgentBlock !== null}
-            aria-describedby={ids.urgentHelp}
-            onChange={(event) => setUrgentOn(event.target.checked)}
-          />
-          <span>Urgent</span>
-        </label>
-        <p id={ids.keys} className="hint composer-keys">
-          Enter sends. Shift+Enter adds a line.
-        </p>
-        <button
-          type="submit"
-          className="primary"
-          disabled={!canSend}
-          aria-busy={sending}
-          aria-describedby={ids.to}
+      {/* Issue #414: in a low window, only this part scrolls. The text box
+          stays visible, and the list of names above it is not cut. */}
+      <div className="composer-below">
+        <div className="composer-status composer-sr-only" role="status">
+          {listOpen ? `${options.length} ${options.length === 1 ? "name" : "names"}.` : ""}
+        </div>
+        {error !== null && (
+          <p id={ids.error} className="field-error composer-error" role="alert">
+            {error}
+          </p>
+        )}
+        {timedOut && (
+          <p id={ids.notice} className="field-error" role="alert">
+            {SEND_TIMEOUT_TEXT}
+          </p>
+        )}
+        <p
+          id={ids.to}
+          className={
+            noRecipient && !stored && !toModerator ? "composer-to composer-to-none" : "composer-to"
+          }
         >
-          {sending
-            ? "Sending…"
-            : unanswered !== null && unanswered === text
-              ? "Send again"
-              : "Send"}
-        </button>
+          {route}
+          {others !== null && <span className="composer-others"> {others}</span>}
+        </p>
+        {warning !== null && (
+          <p id={ids.names} className="field-error">
+            {warning}
+          </p>
+        )}
+        {hint !== null && (
+          <p id={ids.hint} className="hint">
+            {hint}
+          </p>
+        )}
+        <p id={ids.urgentHelp} className="hint composer-urgent-help">
+          {urgentBlock ?? URGENT_HELP}
+        </p>
+        <div className="composer-actions">
+          <label className="composer-kind" htmlFor={ids.kind}>
+            <span>Kind</span>
+            <select
+              id={ids.kind}
+              value={kind}
+              disabled={sending}
+              onChange={(event) => {
+                const next = HUMAN_KINDS.find((value) => value === event.target.value);
+                if (next !== undefined) {
+                  setKind(next);
+                }
+              }}
+            >
+              {HUMAN_KINDS.map((value) => (
+                <option key={value} value={value}>
+                  {HUMAN_KIND_LABELS[value]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="composer-urgent" htmlFor={ids.urgent}>
+            <input
+              id={ids.urgent}
+              type="checkbox"
+              checked={urgent}
+              disabled={sending || urgentBlock !== null}
+              aria-describedby={ids.urgentHelp}
+              onChange={(event) => setUrgentOn(event.target.checked)}
+            />
+            <span>Urgent</span>
+          </label>
+          <p id={ids.keys} className="hint composer-keys">
+            Enter sends. Shift+Enter adds a line.
+          </p>
+          <button
+            type="submit"
+            className="primary"
+            disabled={!canSend}
+            aria-busy={sending}
+            aria-describedby={ids.to}
+          >
+            {sending
+              ? "Sending…"
+              : unanswered !== null && unanswered === text
+                ? "Send again"
+                : "Send"}
+          </button>
+        </div>
       </div>
     </form>
   );

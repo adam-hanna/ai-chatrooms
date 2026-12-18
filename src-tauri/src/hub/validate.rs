@@ -865,8 +865,11 @@ fn check_urgent(
 }
 
 /// The size limits of the role and the prompt of an agent
-/// (`docs/design-m4.md`, section 13.3). The error text names the field,
-/// the agent when `name` is given, and the limit.
+/// (`docs/design-m4.md`, section 13.3), and the characters that a body
+/// cannot have ([`refused`]; issue #415): the JSON of a control character is
+/// 6 bytes, so a prompt of them would pass the size of the largest answer
+/// of `members(prompts: true)`. The error text names the field, the agent
+/// when `name` is given, and the limit or the characters.
 fn check_agent_texts(name: Option<&str>, role: &str, prompt: &str) -> Result<(), String> {
     let of = name.map_or_else(String::new, |name| format!(" of \"{}\"", echo(name)));
     let chars = role.chars().count();
@@ -880,6 +883,25 @@ fn check_agent_texts(name: Option<&str>, role: &str, prompt: &str) -> Result<(),
             "the prompt{of} has {} bytes; the limit is {MAX_PROMPT_BYTES} bytes",
             prompt.len()
         ));
+    }
+    for (field, text) in [("role", role), ("prompt", prompt)] {
+        let found = tally(
+            with_lines(text)
+                .filter_map(|(c, line)| refused(c).map(|kind| (c, kind.describe(), line))),
+        );
+        if !found.is_empty() {
+            let total: usize = found.iter().map(|each| each.count).sum();
+            return Err(format!(
+                "the {field}{of} has {total} {} that it cannot have: {}. Remove each of them. \
+                 Tab, line feed, carriage return and form feed are permitted.",
+                if total == 1 {
+                    "character"
+                } else {
+                    "characters"
+                },
+                list_entries(&found)
+            ));
+        }
     }
     Ok(())
 }
@@ -4157,6 +4179,70 @@ mod m4_tests {
         .unwrap_err();
     }
 
+    /// Issue #415: a role and a prompt cannot have the characters that a
+    /// body cannot have, at create, add, `SetModerator` and an Edit that
+    /// changes the text. Tab, line feed, carriage return and form feed stay.
+    /// A stored text that the Edit does not change passes.
+    #[test]
+    fn a_role_and_a_prompt_refuse_the_characters_of_a_body() {
+        let good = "Plan.\tCheck.\r\nTest.\u{c}";
+        validate_new_room(
+            &spec(String::new(), new_agent(good.into(), good.into())),
+            &[],
+        )
+        .unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit(good.into(), good.into())).unwrap();
+        let bad = "a\u{1}b\u{1}\u{1b}";
+        let prompt_text = "the prompt of \"impl\" has 3 characters that it cannot have: \
+            U+0001 (control character) 2 times, first on line 1; U+001B (escape, starts an \
+            ANSI colour code) 1 time, on line 1. Remove each of them. Tab, line feed, carriage return \
+            and form feed are permitted.";
+        let error = validate_new_room(&spec(String::new(), new_agent("r".into(), bad.into())), &[])
+            .unwrap_err();
+        assert_eq!(error.to_string(), prompt_text);
+        let error = validate_new_room(&spec(String::new(), new_agent(bad.into(), "p".into())), &[])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("the role of \"impl\" has 3 characters"),
+            "{error}"
+        );
+        let error = validate_new_member(
+            &joiner(new_agent("r".into(), "\u{7f}".into())),
+            &room(0),
+            &roster()[1..],
+        )
+        .unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        let error = check_edited_texts(&AgentSettings::default(), &edit("r".into(), bad.into()))
+            .unwrap_err();
+        assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+        assert!(
+            error.to_string().starts_with("the prompt has 3 characters"),
+            "{error}"
+        );
+        // A stored row of an earlier version keeps its text: an Edit that
+        // does not change it passes, an Edit that changes it is checked.
+        let stored = edit(bad.into(), bad.into());
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                compact_threshold: 80,
+                ..stored.clone()
+            },
+        )
+        .unwrap();
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                prompt: "b\u{1}".into(),
+                ..stored.clone()
+            },
+        )
+        .unwrap_err();
+    }
+
     #[test]
     fn the_brief_has_at_most_the_body_limit() {
         assert_eq!(MAX_BRIEF_BYTES, MAX_BODY_BYTES);
@@ -4472,6 +4558,23 @@ mod m5_tests {
             check_edit_gate(&big[2], &longer, &big),
             Err(HubError::RosterTooLarge { .. })
         ));
+    }
+
+    /// Issue #415: `SetModerator` refuses a prompt with a character that a
+    /// body cannot have.
+    #[test]
+    fn set_moderator_refuses_a_control_character_in_the_prompt() {
+        let roster = vec![row("a", ""), super::fixtures::human()];
+        let mut lead = moderator("lead");
+        lead.settings.prompt = "decide\u{202e}".into();
+        let error = check_set_moderator(&lead, &roster).unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("the prompt of \"lead\" has 1 character"),
+            "{error}"
+        );
     }
 
     /// Section 13.4: the checks of `SetModerator`.

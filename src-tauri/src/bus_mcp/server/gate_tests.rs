@@ -19,7 +19,7 @@ use rmcp::service::RunningService;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
-use super::tests::{NoSupervisor, connect, listed_names, text, timed_call};
+use super::tests::{NoSupervisor, connect, json_of, listed_names, text, timed_call};
 use super::{BusServer, tools};
 use crate::bus_mcp::tools::testing::Fixture;
 use crate::bus_mcp::{BusEndpoints, MemberRef};
@@ -141,7 +141,7 @@ async fn ok(client: &Client, tool: &'static str, args: Value) -> Value {
         "{tool} {args}: {}",
         text(&result)
     );
-    result.structured_content.unwrap()
+    json_of(&result)
 }
 
 /// The text of a call that must be a tool error.
