@@ -130,9 +130,9 @@ For a redirect and a refusal, the moderator must give a reason. The app then sen
 - It starts in an empty folder of the app. It gets no worktree, and the app never trusts that folder, so no settings file of a repository loads for it.
 - It runs on the preset Ask, and the app denies each permission request of the moderator at once, with no request in the approvals tray. No "Always allow" rule of the app applies to it. So it cannot edit a file.
 - A Claude Code moderator works only in its empty folder: a read outside that folder is a permission request, and the app denies it.
-- A Codex moderator can read more. On Ask, the Codex sandbox stops writes, not reads: the moderator can read each file that your user account can read, also the repository, and can run a command that only reads, with no request. It cannot write.
+- A Codex moderator also works only in its empty folder. The app gives it a Codex permission profile that can read only that folder and the system files that programs need, and turns off its shell tool. A read outside the folder fails or is a permission request, and the app denies it. It cannot write.
 - The allow rules in your own Claude settings (`~/.claude/settings.json`) also apply to a Claude Code moderator. Such a rule lets it act with no request.
-- The moderator reads each message between agents, so a hostile message can make it decide wrongly, and can make a Codex moderator read a file. The moderator is thus not a security boundary. Do not keep secrets where an agent CLI can read them.
+- The moderator reads each message between agents, so a hostile message can make it decide wrongly. The moderator is thus not a security boundary. Do not keep secrets where an agent CLI can read them.
 
 ### The cost
 

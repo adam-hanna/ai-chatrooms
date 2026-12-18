@@ -18,8 +18,8 @@ use ai_chatrooms::drivers::{
 };
 use ai_chatrooms::logging::{self, LogCapture};
 use ai_chatrooms::model::{
-    CompactionCause, Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId,
-    TurnId,
+    CompactionCause, Effort, InputId, LaunchEnv, MemberId, PermissionPreset, RepoTrust, Route,
+    SessionId, TurnId,
 };
 use ai_chatrooms::process::{
     ChildSpec, ManagedChild, ProcessError, ProcessManager, ProcessSpawner, platform,
@@ -3294,6 +3294,53 @@ async fn each_preset_goes_on_each_start_resume_and_turn() {
         if let Some(roots) = line["params"]["sandboxPolicy"]["writableRoots"].as_array() {
             assert!(roots.is_empty(), "{text}");
         }
+    }
+    harness.assert_clean().await;
+}
+
+/// Issue #422 (`docs/design-m5.md`, section 10.1): a folder in no repository
+/// (the launch of a moderator) gets the read limit on the start, the resume
+/// and each turn: the permission profile and the shell tool off in the
+/// thread `config`, no `sandbox`, and no `sandboxPolicy` on `turn/start`.
+#[tokio::test]
+async fn a_folder_in_no_repository_gets_the_read_limit_on_start_resume_and_turn() {
+    let harness = Harness::new(&[]).await;
+    let mut cfg = harness.config();
+    cfg.permission_preset = PermissionPreset::Ask;
+    cfg.repo_trust = RepoTrust::NoRepository;
+    let (mut driver, mut events) = harness.driver().await;
+    let session = driver.start(&cfg).await.unwrap();
+    turn(&mut driver, &mut events, "hello").await;
+    driver.shutdown().await.unwrap();
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&cfg, &session).await.unwrap();
+    turn(&mut driver, &mut events, "hello").await;
+    driver.shutdown().await.unwrap();
+    let opened: Vec<Value> = harness
+        .stdin()
+        .into_iter()
+        .filter(|line| line["method"] == "thread/start" || line["method"] == "thread/resume")
+        .collect();
+    assert_eq!(opened.len(), 2);
+    for line in &opened {
+        let params = &line["params"];
+        assert!(params.get("sandbox").is_none(), "{params}");
+        assert_eq!(params["approvalPolicy"], "on-request");
+        let config = &params["config"];
+        let profile = ai_chatrooms::drivers::codex::protocol::READ_LIMIT_PROFILE;
+        assert_eq!(config["default_permissions"], profile);
+        assert_eq!(
+            config["permissions"][profile]["filesystem"],
+            json!({ ":minimal": "read", ":workspace_roots": { ".": "read" } })
+        );
+        assert_eq!(config["features.shell_tool"], false);
+        assert_eq!(config["features.apps"], false);
+    }
+    let turns = harness.requests("turn/start");
+    assert_eq!(turns.len(), 2);
+    for line in &turns {
+        assert!(line["params"].get("sandboxPolicy").is_none(), "{line}");
+        assert_eq!(line["params"]["approvalPolicy"], "on-request");
     }
     harness.assert_clean().await;
 }

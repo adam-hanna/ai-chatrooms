@@ -22,7 +22,10 @@
 //!    `"features.apps": false`, the trust of the working directory, the card,
 //!    the approvals reviewer, the approval policy and the sandbox
 //!    (`docs/drivers.md`, "Send again on each start and resume"). The thread
-//!    must use the model provider `openai` (#32).
+//!    must use the model provider `openai` (#32). Issue #422: a folder in no
+//!    repository (`RepoTrust::NoRepository`) gets the permission profile of
+//!    the read limit and the shell tool off in place of the sandbox, and its
+//!    `turn/start` has no `sandboxPolicy` ([`protocol::has_read_limit`]).
 //! 6. `mcpServerStatus/list {threadId}`: only the bus started, and it is
 //!    connected (#9). A server of step 3 with the status `null` is asked for
 //!    alone: it must be `disabled` (#368).
