@@ -2130,12 +2130,12 @@ fn gate_switch_hits(source: &str) -> Vec<String> {
             hits.push(format!("line {}: {name}", line_at(&code, found.start())));
         }
     }
+    let field = Regex::new(r"[{,\]]\s*(?:pub(?:\([^)]*\))?\s+)?(gate)\s*:").unwrap();
     for ty in GATE_OPTION_TYPES {
         let start = Regex::new(&format!(r"\bstruct\s+{ty}\b[^{{;]*\{{")).unwrap();
         for found in start.find_iter(&code) {
             let open = found.end() - 1;
             let close = close_of(&code, open).unwrap_or(code.len());
-            let field = Regex::new(r"[{,\]]\s*(?:pub(?:\([^)]*\))?\s+)?(gate)\s*:").unwrap();
             if let Some(field) = field.captures(&code[open..close]).and_then(|c| c.get(1)) {
                 let line = line_at(&code, open + field.start());
                 hits.push(format!("line {line}: the field gate of {ty}"));
@@ -2165,7 +2165,10 @@ fn no_gate_switch_is_left() {
             hits.push(format!("{file}: {hit}"));
         }
     }
-    assert!(hits.is_empty(), "the switch of the gate is left:\n{hits:#?}");
+    assert!(
+        hits.is_empty(),
+        "the switch of the gate is left:\n{hits:#?}"
+    );
 }
 
 #[test]
@@ -2206,5 +2209,9 @@ const TEXT: &str = \"set_gate\";
 impl Hub { fn decide(&self) {} }
 impl HubWriter { pub async fn decide_gate(&mut self) {} }
 ";
-    assert!(gate_switch_hits(quiet).is_empty(), "{:?}", gate_switch_hits(quiet));
+    assert!(
+        gate_switch_hits(quiet).is_empty(),
+        "{:?}",
+        gate_switch_hits(quiet)
+    );
 }

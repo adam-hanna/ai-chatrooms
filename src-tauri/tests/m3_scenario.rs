@@ -1259,7 +1259,9 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     // The lost task comes only as the delivery of the next turn.
     let fresh = &all[at];
     assert!(!fresh.contains("f: the lost task body"), "{fresh}");
-    let next = all.get(at + 1).expect("the delivery turn after Start fresh");
+    let next = all
+        .get(at + 1)
+        .expect("the delivery turn after Start fresh");
     assert!(next.contains("f: the lost task body"), "{next}");
     assert!(next.contains(&format!("#{lost} from \"human\"")), "{next}");
     assert!(

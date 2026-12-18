@@ -178,14 +178,15 @@ impl Harness {
             "test",
             "0",
             self.dir.path(),
-            vec![new_factory_with_limits(
-                ai_chatrooms::catalog::builtin_entry(
-                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
-                )
-                .unwrap(),
-                limits,
-            ) as Arc<dyn DriverFactory>,
-            moderator_factory as Arc<dyn DriverFactory>,
+            vec![
+                new_factory_with_limits(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                    limits,
+                ) as Arc<dyn DriverFactory>,
+                moderator_factory as Arc<dyn DriverFactory>,
             ],
             self.sink.clone() as Arc<dyn EventSink>,
             options,

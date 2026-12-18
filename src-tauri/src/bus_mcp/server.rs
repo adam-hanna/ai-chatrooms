@@ -2821,10 +2821,10 @@ mod tests {
             assert_eq!(
                 json_of(&routed),
                 json!({
-                "seq": asked,
-                "delivered_to": ["reviewer"],
-                "to_human": false,
-                "notice_seq": duplicate + 1
+                    "seq": asked,
+                    "delivered_to": ["reviewer"],
+                    "to_human": false,
+                    "notice_seq": duplicate + 1
                 })
             );
             // The first decision wins. A second call is a result, not an

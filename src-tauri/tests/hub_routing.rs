@@ -212,8 +212,7 @@ impl Harness {
         self.hub.ready().await.unwrap();
         self.sink.take();
         self.link.take();
-        let id = room.lock().unwrap().take().unwrap();
-        id
+        room.lock().unwrap().take().unwrap()
     }
 
     async fn id(&self, room: &RoomId, name: &str) -> MemberId {
@@ -958,7 +957,7 @@ async fn an_undecided_message_is_flagged_again_one_time() {
     let lead_id = h.id(&room, "lead").await;
     assert_eq!(
         h.link.take_wakes(),
-        [lead_id.clone()],
+        std::slice::from_ref(&lead_id),
         "the re-flag wakes the moderator"
     );
     let counts: Vec<u32> = h
@@ -1031,9 +1030,14 @@ async fn an_undecided_message_goes_to_the_human_at_the_timeout() {
     );
     assert_eq!(h.room_counts(), [1]);
     // The moderator can still decide it (M5: with a reason).
-    h.decide_as(&room, "lead", asked.seq, route(&["reviewer"], Some("yours")))
-        .await
-        .unwrap();
+    h.decide_as(
+        &room,
+        "lead",
+        asked.seq,
+        route(&["reviewer"], Some("yours")),
+    )
+    .await
+    .unwrap();
     assert_eq!(h.needs_human(&room).await, 0);
 }
 
@@ -1042,9 +1046,14 @@ async fn a_decided_message_does_not_escalate() {
     let h = Harness::new().await;
     let room = h.moderated().await;
     let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
-    h.decide_as(&room, "lead", asked.seq, route(&["reviewer"], Some("yours")))
-        .await
-        .unwrap();
+    h.decide_as(
+        &room,
+        "lead",
+        asked.seq,
+        route(&["reviewer"], Some("yours")),
+    )
+    .await
+    .unwrap();
     h.clock.advance(timeout() * 2);
     h.settle(&room).await;
     assert_eq!(h.state(&room, asked.seq).await, RoutingState::Routed);

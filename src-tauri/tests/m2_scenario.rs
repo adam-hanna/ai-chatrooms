@@ -826,7 +826,11 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     // #1 the task of w4, #2 the message of w4 to nobody, #3 the decision
     // notice to w4, #4 the answer of w1.
     let log = messages(&core, &room_a).await;
-    assert_eq!(log.len(), 4, "the task, the message, the notice, the answer");
+    assert_eq!(
+        log.len(),
+        4,
+        "the task, the message, the notice, the answer"
+    );
     let routed = &log[1];
     assert_eq!(
         (routed.seq, &routed.from, routed.body.as_str()),
@@ -967,7 +971,10 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     // M5 (section 16): Continue of a message of an agent to an agent is the
     // gate decision `allow` of the human.
     assert_eq!(continued.routing_state, RoutingState::Routed);
-    let decision = continued.decision.as_ref().expect("the decision of Continue");
+    let decision = continued
+        .decision
+        .as_ref()
+        .expect("the decision of Continue");
     assert_eq!(
         (decision.action, &decision.decided_by),
         (DecisionAction::Allow, &b_ids["human"])

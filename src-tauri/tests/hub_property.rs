@@ -512,7 +512,10 @@ impl EventSink for Recorder {
                     let read = read_now(store.room_events(&view.room_id, Some(view.id - 1), 1));
                     match read {
                         Ok(rows) => {
-                            if !rows.first().is_some_and(|row| row.id == view.id && row.kind == view.kind) {
+                            if !rows
+                                .first()
+                                .is_some_and(|row| row.id == view.id && row.kind == view.kind)
+                            {
                                 self.problem(format!(
                                     "room://event {} ({:?}) came, but the store has {rows:?}",
                                     view.id, view.kind
@@ -643,13 +646,7 @@ fn launch(
             Some(clock) => clock,
             None => Arc::new(SystemClock),
         };
-        let (hub, task) = spawn_hub_with(
-            writer,
-            store,
-            link,
-            events,
-            HubOptions { clock },
-        );
+        let (hub, task) = spawn_hub_with(writer, store, link, events, HubOptions { clock });
         (hub, task, report)
     }
 }
@@ -682,7 +679,9 @@ async fn open_store(path: &Path, clock: Option<&Arc<ManualClock>>) -> Store {
 async fn raw_connection(path: &Path) -> sqlx::SqliteConnection {
     use sqlx::Connection;
     let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
-    sqlx::SqliteConnection::connect_with(&options).await.unwrap()
+    sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap()
 }
 
 impl Harness {
@@ -1588,13 +1587,10 @@ impl GateModel {
             let message = self.msg(*seq);
             message.from == from
                 && message.routing == RoutingState::Dismissed
-                && message
-                    .decision
-                    .as_ref()
-                    .is_some_and(|decision| {
-                        decision.action == DecisionAction::Refuse
-                            && decision.at >= now.saturating_sub(REFUSED_WINDOW)
-                    })
+                && message.decision.as_ref().is_some_and(|decision| {
+                    decision.action == DecisionAction::Refuse
+                        && decision.at >= now.saturating_sub(REFUSED_WINDOW)
+                })
                 && message.body == body
                 && message.to.iter().copied().collect::<BTreeSet<Who>>() == wanted
         });
@@ -1610,7 +1606,8 @@ impl GateModel {
         let seq = self.next_seq();
         let gate = message.routing == RoutingState::NeedsRouting;
         for recipient in recipients {
-            self.deliveries.insert((seq, *recipient), GateDel::new(gate));
+            self.deliveries
+                .insert((seq, *recipient), GateDel::new(gate));
         }
         self.messages.push(message);
         seq
@@ -2405,7 +2402,9 @@ impl GateRows {
     }
 
     fn kind(&self, member: &str) -> &str {
-        self.members.get(member).map_or("unknown", |row| row.0.as_str())
+        self.members
+            .get(member)
+            .map_or("unknown", |row| row.0.as_str())
     }
 
     fn is_moderator(&self, member: &str) -> bool {
@@ -2425,7 +2424,10 @@ fn check_gate_rows(rows: &GateRows, end: bool, step: &str) {
     // `seq` has no gap.
     let seqs: Vec<Seq> = rows.messages.iter().map(|row| row.seq).collect();
     let no_gap: Vec<Seq> = (1..=Seq::try_from(seqs.len()).unwrap()).collect();
-    assert_eq!(seqs, no_gap, "{step}: the seq values are 1 to n with no gap");
+    assert_eq!(
+        seqs, no_gap,
+        "{step}: the seq values are 1 to n with no gap"
+    );
     let message = |seq: Seq| &rows.messages[usize::try_from(seq - 1).unwrap()];
     let decision = |seq: Seq| rows.decisions.iter().find(|row| row.seq == seq);
     for row in &rows.messages {
@@ -2507,7 +2509,9 @@ fn check_gate_rows(rows: &GateRows, end: bool, step: &str) {
             .map(|del| del.recipient.as_str())
             .collect();
         assert!(
-            recipients.iter().all(|recipient| *recipient == decided.from)
+            recipients
+                .iter()
+                .all(|recipient| *recipient == decided.from)
                 && (recipients.len() == 1 || !rows.is_active_agent(&decided.from)),
             "{step}: the decision notice {notice} has the deliveries {recipients:?}"
         );
@@ -2592,7 +2596,10 @@ fn check_sent_events(seen: &mut Vec<GateEvent>, model: &mut GateModel, step: &st
     seen.sort();
     let mut expected = std::mem::take(&mut model.sent);
     expected.sort();
-    assert_eq!(*seen, expected, "{step}: the room events of the gate that the hub sent");
+    assert_eq!(
+        *seen, expected,
+        "{step}: the room events of the gate that the hub sent"
+    );
 }
 
 /// The last `MessageAppended` of each message in an operation shows the state
@@ -3374,7 +3381,11 @@ impl Runner {
                 .map(|agent| self.names[*agent].clone())
                 .collect()
         };
-        assert_eq!(receipt.delivered_to, delivered, "{}: delivered_to", self.step);
+        assert_eq!(
+            receipt.delivered_to, delivered,
+            "{}: delivered_to",
+            self.step
+        );
         assert_eq!(
             receipt.to_human,
             message.to.contains(&Who::Human),
@@ -3504,7 +3515,12 @@ impl Runner {
         let step = std::mem::take(&mut self.step);
         self.step = format!("{step}: the moderator decides message {seq}");
         let moderator = self.model.moderator();
-        let choice = if self.model.gate.allow_targets(seq, Some(moderator)).is_empty() {
+        let choice = if self
+            .model
+            .gate
+            .allow_targets(seq, Some(moderator))
+            .is_empty()
+        {
             Choice::Refuse { reason: true }
         } else {
             Choice::Allow
@@ -5329,16 +5345,13 @@ fn case3() -> impl Strategy<Value = Case2> {
 }
 
 fn case2() -> impl Strategy<Value = Case2> {
-    (
-        2..=M2_MAX_AGENTS,
-        settings_pick(),
-        vec(op2(), 1..=40),
-    )
-        .prop_map(|(agents, settings, ops)| Case2 {
+    (2..=M2_MAX_AGENTS, settings_pick(), vec(op2(), 1..=40)).prop_map(|(agents, settings, ops)| {
+        Case2 {
             agents,
             settings,
             ops,
-        })
+        }
+    })
 }
 
 // ----- The M2 model -----
@@ -5618,7 +5631,9 @@ impl Model2 {
     }
 
     fn active_agents(&self) -> Vec<usize> {
-        (0..self.n()).filter(|agent| !self.removed(*agent)).collect()
+        (0..self.n())
+            .filter(|agent| !self.removed(*agent))
+            .collect()
     }
 }
 
@@ -5749,7 +5764,14 @@ type MsgRow = (
 
 /// One decision row, with names for the members: seq, decided by, action,
 /// to, note, notice seq.
-type DecisionRow = (Seq, String, String, Vec<String>, Option<String>, Option<Seq>);
+type DecisionRow = (
+    Seq,
+    String,
+    String,
+    Vec<String>,
+    Option<String>,
+    Option<Seq>,
+);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Rows {
@@ -6024,10 +6046,10 @@ impl Runner2 {
                 "SELECT seq, decided_by, action, to_json, note, notice_seq \
                  FROM routing_decisions WHERE room_id = ? ORDER BY seq",
             )
-        .bind(&room_id)
-        .fetch_all(&mut self.raw)
-        .await
-        .unwrap();
+            .bind(&room_id)
+            .fetch_all(&mut self.raw)
+            .await
+            .unwrap();
         let turns: Vec<(String, String, bool)> = sqlx::query_as(
             "SELECT t.id, t.member_id, t.counted FROM turns t \
              JOIN members m ON m.id = t.member_id WHERE m.room_id = ? ORDER BY t.id",
@@ -6914,7 +6936,13 @@ impl Runner2 {
                 receipt.waiting,
                 receipt.notice_seq
             ),
-            (seq, delivered, resolved.contains(&Who::Human), waiting, None),
+            (
+                seq,
+                delivered,
+                resolved.contains(&Who::Human),
+                waiting,
+                None
+            ),
             "{}: the receipt (seq, delivered_to, to_human, waiting, notice_seq)",
             self.step
         );
@@ -7167,12 +7195,12 @@ impl Runner2 {
         let model = &self.model;
         let moderator = model.gate.moderator.unwrap();
         let entry = |other: usize| RosterEntry {
-                name: self.names[other].clone(),
-                role: model.roles[other].clone(),
-                kind: MemberKind::Agent,
-                is_moderator: model.gate.moderator == Some(other),
-                prompt: (other != agent && model.roster_at[other] > seen)
-                    .then(|| model.prompts[other].clone()),
+            name: self.names[other].clone(),
+            role: model.roles[other].clone(),
+            kind: MemberKind::Agent,
+            is_moderator: model.gate.moderator == Some(other),
+            prompt: (other != agent && model.roster_at[other] > seen)
+                .then(|| model.prompts[other].clone()),
         };
         let human = roster
             .iter()
@@ -7290,7 +7318,12 @@ impl Runner2 {
     }
 
     /// The undecided, capped or other message that an operation names.
-    fn pick_seq(&self, pick: u8, prefer: impl Fn(&GateMsg) -> bool, preferred: bool) -> Option<Seq> {
+    fn pick_seq(
+        &self,
+        pick: u8,
+        prefer: impl Fn(&GateMsg) -> bool,
+        preferred: bool,
+    ) -> Option<Seq> {
         let len = self.model.gate.len();
         if len == 0 {
             return None;
@@ -7333,9 +7366,7 @@ impl Runner2 {
             .deliveries
             .iter()
             .filter(|((_, recipient), del)| {
-                *recipient == agent
-                    && del.needs_routing
-                    && del.input.as_deref() == Some(input)
+                *recipient == agent && del.needs_routing && del.input.as_deref() == Some(input)
             })
             .map(|((seq, _), _)| *seq)
             .collect();
@@ -7430,7 +7461,9 @@ impl Runner2 {
             // message and the reason.
             assert!(
                 body.contains(&format!("#{seq}"))
-                    && reason.as_ref().is_none_or(|reason| body.contains(reason.as_str())),
+                    && reason
+                        .as_ref()
+                        .is_none_or(|reason| body.contains(reason.as_str())),
                 "{}: the decision notice {notice} is {body:?}",
                 self.step
             );
@@ -7491,7 +7524,11 @@ impl Runner2 {
                 .collect()
         };
         assert_eq!(
-            (receipt.seq, receipt.delivered_to.clone(), receipt.notice_seq),
+            (
+                receipt.seq,
+                receipt.delivered_to.clone(),
+                receipt.notice_seq
+            ),
             (seq, delivered, None),
             "{}: the receipt of Continue (allowed: {})",
             self.step,
@@ -8913,7 +8950,8 @@ impl Runner2 {
             .await;
         let answer = self.accepted(answer);
         let model = &self.model;
-        let claimable: Vec<Seq> = if model.gate.removed[agent] || model.state != RoomState::Running {
+        let claimable: Vec<Seq> = if model.gate.removed[agent] || model.state != RoomState::Running
+        {
             Vec::new()
         } else {
             model

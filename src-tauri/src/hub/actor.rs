@@ -2244,7 +2244,7 @@ mod tests {
             .await
             .unwrap();
         assert!(receipt.delivered_to.is_empty());
-        assert_eq!(h.link.take_wakes(), [moderator.clone()]);
+        assert_eq!(h.link.take_wakes(), std::slice::from_ref(&moderator));
         assert_eq!(h.allow_waiting(&room, "m1").await, [receipt.seq]);
         assert_eq!(
             h.deliveries(&room, receipt.seq)
