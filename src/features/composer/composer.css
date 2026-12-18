@@ -14,6 +14,14 @@
   position: relative;
 }
 
+/* All parts below the text box. It has the gap of `.composer`, so that a
+   high window shows no change. */
+.composer-below {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
 .composer-text {
   display: block;
   min-height: 4.5em;
@@ -135,4 +143,34 @@
 
 .composer-others {
   color: var(--color-muted);
+}
+
+/*
+ * A low window (issue #414): at the minimum window (800 x 500) the composer
+ * took all the height of the timeline column. `.room-composer` (room.css)
+ * then has a maximum height. The text box is shorter and stays visible,
+ * and the part below it scrolls. A control that gets the focus scrolls into
+ * view. The padding keeps the focus outline inside the scroll box; the
+ * negative margin keeps the position of the controls.
+ */
+@media (max-height: 760px) {
+  .composer {
+    min-height: 0;
+  }
+
+  .composer-field {
+    flex: none;
+  }
+
+  .composer-text {
+    min-height: 3em;
+    max-height: 6em;
+  }
+
+  .composer-below {
+    min-height: 2.75rem;
+    margin: -4px;
+    padding: 4px;
+    overflow-y: auto;
+  }
 }
