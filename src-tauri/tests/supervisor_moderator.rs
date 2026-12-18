@@ -33,7 +33,7 @@ use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
     add_member_with, create_room_with, delete_room_with, edit_member_with,
     get_member_settings_with, get_room_with, list_approvals_with, post_message_with,
-    restart_member_with, set_room_state_with, start_fresh_with,
+    restart_member_with, set_room_state_with, start_fresh_with, stop_turn_with,
 };
 use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeResume, FakeScript, FakeStep, FakeTurn,
@@ -50,7 +50,7 @@ use ai_chatrooms::model::{
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use ai_chatrooms::store::DATABASE_FILE;
-use ai_chatrooms::supervisor::actor::Workspace;
+use ai_chatrooms::supervisor::actor::{Workspace, moderator_temp_root};
 use ai_chatrooms::supervisor::machine::approval::MODERATOR_DENY_REASON;
 use ai_chatrooms::supervisor::manager::SupervisorOptions;
 use ai_chatrooms::worktree::trust::trust_root;
@@ -99,10 +99,20 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_data(false)
+    }
+
+    /// `in_repo`: the data directory is inside the repository of the room,
+    /// as `.dev-data/` of a debug build is inside the repository of the app.
+    fn with_data(in_repo: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let real = std::fs::canonicalize(dir.path()).unwrap();
-        let data = real.join("data");
         let repo = real.join("repo");
+        let data = if in_repo {
+            repo.join(".dev-data")
+        } else {
+            real.join("data")
+        };
         std::fs::create_dir_all(&data).unwrap();
         // A repository: its root is the folder with `.git`.
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -543,6 +553,107 @@ async fn with_the_switch_off_a_moderator_launches_as_an_agent_of_m4() {
     assert_eq!(cfg.permission_preset, PermissionPreset::FullAuto);
     assert_eq!(cfg.repo_trust, RepoTrust::Trusted);
     assert!(!h.moderator_folder(&ids["lead"]).exists());
+    h.shut_down(&core).await;
+}
+
+/// Section 10.1: the folder of a moderator is in no git repository. With
+/// the data directory inside the repository of the room (`.dev-data/` of a
+/// debug build), the moderator works in a private folder of the temporary
+/// folder of the OS. The next start of the core sweeps that root, and
+/// Delete room removes the folder of the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_data_directory_in_a_repository_the_moderator_works_outside_it() {
+    let h = Harness::with_data(true);
+    let root = moderator_temp_root(&h.data.join(SCRATCH_DIR));
+    let core = h.start(true).await;
+    let (room, ids) = h.room(&core, &["lead"]).await;
+    let lead = ids["lead"].clone();
+    let cfg = last_launch(&h.a, &lead);
+    let folder = root.join(lead.as_str());
+    assert_eq!(cfg.cwd, folder);
+    assert!(!cfg.cwd.starts_with(&h.repo));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    let real = std::fs::canonicalize(&folder).unwrap();
+    assert!(
+        real.ancestors().all(|dir| !dir.join(".git").exists()),
+        "{real:?} is in a git repository"
+    );
+    assert_eq!(cfg.permission_preset, PermissionPreset::Ask);
+    assert_eq!(cfg.repo_trust, RepoTrust::NoRepository);
+    assert!(!h.moderator_folder(&lead).exists());
+    h.shut_down(&core).await;
+
+    // The sweep at the next start removes what an earlier core left.
+    let left = root.join("left-by-an-old-core");
+    std::fs::create_dir_all(&left).unwrap();
+    let core = h.start(true).await;
+    wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
+    assert!(!left.exists());
+    assert_eq!(resumes(&h.a, &lead), 1, "the resume has the same folder");
+    assert_eq!(last_launch(&h.a, &lead).cwd, folder);
+
+    set_room_state_with(&core, room.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    delete_room_with(&core, room).await.unwrap();
+    assert!(!folder.exists());
+    h.shut_down(&core).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Section 10.1: each Edit of the moderator sees Ask. A moderator row with a
+/// stored Full auto (a moderator of an earlier version, or an Edit that set
+/// a preset) gets no `set_permission_preset` other than Ask on its live
+/// session, and its next launch is on Ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_of_the_moderator_keeps_ask() {
+    let h = Harness::new();
+    let core = h.start(true).await;
+    let (room, ids) = h.room(&core, &["lead"]).await;
+    let lead = ids["lead"].clone();
+    h.shut_down(&core).await;
+    sql(
+        &h.data,
+        "UPDATE members SET permission_preset = 'full_auto' WHERE id = ?",
+        &lead,
+    )
+    .await;
+    let core = h.start(true).await;
+    wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
+
+    // An Edit with the stored Full auto, and one that sets Full auto.
+    for prompt in ["the-new-prompt-of-lead.", "the-third-prompt-of-lead."] {
+        let mut settings = get_member_settings_with(&core, lead.clone()).await.unwrap();
+        settings.prompt = prompt.to_owned();
+        settings.permission_preset = PermissionPreset::FullAuto;
+        edit_member_with(&core, lead.clone(), settings)
+            .await
+            .unwrap();
+        // Stop turn goes through the inbox after `Edited`: its reply tells
+        // that the actor handled the Edit.
+        assert!(stop_turn_with(&core, lead.clone()).await.is_err());
+        let seq = post(&core, &room, "lead", prompt).await;
+        wait_done(&h.sink, &core, &room, seq, &lead).await;
+    }
+    let presets: Vec<_> =
+        h.a.calls(&lead)
+            .into_iter()
+            .filter_map(|call| match call {
+                FakeCall::SetPermissionPreset(preset) => Some(preset),
+                _ => None,
+            })
+            .collect();
+    assert!(
+        presets
+            .iter()
+            .all(|preset| *preset == PermissionPreset::Ask),
+        "{presets:?}"
+    );
+    h.shut_down(&core).await;
+
+    let core = h.start(true).await;
+    wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
+    assert_moderator_launch(&h, &last_launch(&h.a, &lead), &lead);
     h.shut_down(&core).await;
 }
 

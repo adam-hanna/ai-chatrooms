@@ -455,6 +455,9 @@ async fn wait_for_children(core: &Core, members: &[MemberId]) {
 /// logged (section 8.3).
 async fn remove_scratch(root: PathBuf, members: Vec<MemberId>) {
     let result = tokio::task::spawn_blocking(move || {
+        // M5 (`docs/design-m5.md`, section 10.1): the folder of a moderator
+        // in the temporary folder of the OS, when it has one.
+        crate::supervisor::actor::remove_moderator_temp_folders(&root, &members);
         for member in members {
             let mut parts = Path::new(member.as_str()).components();
             if !matches!(

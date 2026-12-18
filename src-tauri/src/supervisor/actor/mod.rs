@@ -2680,15 +2680,154 @@ pub(super) fn launch_row(gate: bool, mut row: Member) -> Member {
 /// a symbolic link at the folder.
 async fn moderator_folder(scratch_dir: &std::path::Path) -> std::io::Result<PathBuf> {
     let folder = scratch_dir.join(MODERATOR_FOLDER);
-    let removed = match tokio::fs::symlink_metadata(&folder).await {
-        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(&folder).await,
-        Ok(_) => tokio::fs::remove_file(&folder).await,
+    make_empty_folder(&folder).await?;
+    Ok(folder)
+}
+
+/// Removes what is at `folder` (a folder, a file or a symbolic link; a link
+/// is removed, not followed), then makes `folder` again, empty, mode 0700.
+async fn make_empty_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    remove_path(folder).await?;
+    let folder = folder.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::process::platform::create_private_dir(&folder))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Removes a folder, a file or a symbolic link at `path`, and follows no
+/// link. Nothing at `path` is not an error.
+async fn remove_path(path: &std::path::Path) -> std::io::Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await,
+        Ok(_) => tokio::fs::remove_file(path).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// `folder` or a folder above it has a `.git` entry: the folder is in a git
+/// repository (the rule of [`trust_root`]; file reads only, no git run). A
+/// folder whose real path cannot be read counts as in a repository.
+fn in_git_repository(folder: &std::path::Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(folder) else {
+        return true;
     };
-    removed?;
-    tokio::fs::create_dir(&folder).await?;
+    real.ancestors()
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+}
+
+/// The folder of the moderator folders of one data directory in the
+/// temporary folder of the OS (`docs/design-m5.md`, section 10.1):
+/// `<temp>/aichatrooms-moderators-<16 hex of the SHA-256 of the scratch
+/// root>`. The name is stable, so a resume gets the folder of its session.
+pub fn moderator_temp_root(scratch_root: &std::path::Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(scratch_root.to_string_lossy().as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::env::temp_dir().join(format!("aichatrooms-moderators-{hex}"))
+}
+
+/// The working directory of a moderator (`docs/design-m5.md`, section
+/// 10.1), empty, in no git repository:
+///
+/// 1. `<scratch dir>/moderator` when the scratch folder is in no git
+///    repository (the usual case of a release build).
+/// 2. Else `<moderator temp root>/<member id>` ([`moderator_temp_root`]),
+///    for example for a debug build, whose data directory `.dev-data/` is in
+///    the repository of the app. The temp root is made with mode 0700, and a
+///    temp root that is not a private folder of this user is refused.
+/// 3. When that folder is in a git repository too: an error, and the
+///    moderator does not start.
+async fn moderator_workdir(
+    scratch_root: &std::path::Path,
+    scratch_dir: &std::path::Path,
+    member: &MemberId,
+) -> Result<PathBuf, DriverError> {
+    let io = |error: std::io::Error| DriverError::Process(ProcessError::Io(error));
+    let dir = scratch_dir.to_path_buf();
+    let in_repo = tokio::task::spawn_blocking(move || in_git_repository(&dir))
+        .await
+        .unwrap_or(true);
+    if !in_repo {
+        return moderator_folder(scratch_dir).await.map_err(io);
+    }
+    let root = moderator_temp_root(scratch_root);
+    tracing::info!(member = %member, "the scratch folder is in a git repository; the moderator works in the temporary folder");
+    let made = {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || {
+            match crate::process::platform::create_private_dir(&root) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error),
+            }?;
+            if crate::process::platform::is_own_private_dir(&root) {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "the temporary folder of the moderator is not a private folder of this user",
+                ))
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|result| result)
+    };
+    made.map_err(io)?;
+    let folder = root.join(member.as_str());
+    make_empty_folder(&folder).await.map_err(io)?;
+    let check = folder.clone();
+    let in_repo = tokio::task::spawn_blocking(move || in_git_repository(&check))
+        .await
+        .unwrap_or(true);
+    if in_repo {
+        return Err(DriverError::InvalidConfig(
+            "the moderator needs a folder that is in no git repository, and the temporary folder is in one".to_owned(),
+        ));
+    }
     Ok(folder)
+}
+
+/// Removes the temporary folder of the moderator of each member in
+/// `members` (Delete room). Blocking; the caller runs it off the async
+/// runtime. A member ID that is not one plain path part is skipped. An error
+/// is only logged.
+pub fn remove_moderator_temp_folders(scratch_root: &std::path::Path, members: &[MemberId]) {
+    let root = moderator_temp_root(scratch_root);
+    for member in members {
+        let mut parts = std::path::Path::new(member.as_str()).components();
+        if !matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            continue;
+        }
+        remove_blocking(&root.join(member.as_str()));
+    }
+}
+
+/// Removes the whole temporary root of the moderator folders of this data
+/// directory (the scratch sweep at the start of the core). Blocking. An
+/// error is only logged.
+pub fn remove_moderator_temp_root(scratch_root: &std::path::Path) {
+    remove_blocking(&moderator_temp_root(scratch_root));
+}
+
+fn remove_blocking(path: &std::path::Path) {
+    let removed = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) => Err(error),
+    };
+    match removed {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(%error, "a temporary folder of a moderator stays"),
+    }
 }
 
 impl LaunchJob {
@@ -2725,9 +2864,9 @@ impl LaunchJob {
             // Section 10.1: an empty folder of the app, never the repository
             // and never a worktree. The fallback to the repository of the
             // room is not in this path.
-            match moderator_folder(&scratch_dir).await {
+            match moderator_workdir(&self.ctx.scratch_root, &scratch_dir, &self.member.id).await {
                 Ok(folder) => folder,
-                Err(error) => return fail(DriverError::Process(ProcessError::Io(error))),
+                Err(error) => return fail(error),
             }
         } else {
             let Some(cwd) = self.member.cwd.clone().or_else(|| room.repo_path.clone()) else {
@@ -2796,6 +2935,11 @@ impl LaunchJob {
 /// The room row and its members now, for the card of a launch
 /// (`docs/design-m5.md`, section 12.3). A failed read fails the launch: a
 /// card from an old copy would miss prompts that no later update brings.
+///
+/// The order of the two reads matters: the room row (with its revisions)
+/// comes first, then the members. An edit between the two reads is then in
+/// the card but not in `card_revs`, so the update comes again (a repeat),
+/// and never the other way round (a loss).
 async fn card_rows(store: &Store, room: &RoomId) -> Result<(Room, Vec<Member>), DriverError> {
     let failed = |error: &dyn fmt::Display| {
         DriverError::Protocol(format!("the card cannot be built: {error}"))
@@ -3837,6 +3981,148 @@ pub(crate) mod tests {
         store.close().await;
         assert!(store.repo_trusted(&text(&repo)).await.is_err());
         assert_eq!(trust(&in_repo).await, RepoTrust::NotTrusted);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): `edited_before_batch` keeps
+    /// Ask for a moderator whose stored row has another preset. The machine
+    /// gets the new model, never the stored preset.
+    #[tokio::test]
+    async fn an_edit_before_a_batch_keeps_ask_for_a_moderator() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        actor.ctx.gate = true;
+        actor.member.is_moderator = true;
+        let mut stored = actor.member.clone();
+        stored.permission_preset = Some(PermissionPreset::FullAuto);
+        stored.model = Some("model-2".to_owned());
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&stored))
+            .await
+            .unwrap();
+        actor.member.model = None;
+        actor.member = launch_row(true, actor.member.clone());
+        session::edited_before_batch(&mut actor).await;
+        let edits: Vec<_> = actor
+            .ready
+            .iter()
+            .filter_map(|input| match input {
+                Input::Edited(settings) => Some(settings.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].model.as_deref(), Some("model-2"));
+        assert_eq!(edits[0].permission_preset, PermissionPreset::Ask);
+        assert_eq!(actor.member.permission_preset, Some(PermissionPreset::Ask));
+        // The same row again: no change, no input.
+        actor.ready.clear();
+        session::edited_before_batch(&mut actor).await;
+        assert!(actor.ready.is_empty());
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): the actor loads no "Always
+    /// allow" rule for a moderator with the switch on. The rule stays in the
+    /// store, and an agent or a moderator with the switch off gets it.
+    #[tokio::test]
+    async fn the_actor_loads_no_rule_for_a_moderator() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        store_room(&mut actor).await;
+        let supervisor = actor.ctx.store.supervisor();
+        let row = supervisor
+            .open_approval(&crate::model::NewApproval {
+                member_id: actor.member.id.clone(),
+                room_id: actor.room.id.clone(),
+                turn_id: None,
+                permission_id: crate::model::PermissionId::from("p0"),
+                tool: "Bash".to_owned(),
+                input_json: "{}".to_owned(),
+                match_key: "ls".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        supervisor
+            .answer_approval(&row.id, crate::model::ApprovalState::Allowed, true, None)
+            .await
+            .unwrap();
+        let mut moderator = actor.member.clone();
+        moderator.is_moderator = true;
+        let store = &actor.ctx.store;
+        assert!(approval::rules(store, &moderator, true).await.is_empty());
+        assert_eq!(approval::rules(store, &moderator, false).await.len(), 1);
+        assert_eq!(approval::rules(store, &actor.member, true).await.len(), 1);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): the folder of a moderator is
+    /// in no git repository. A scratch folder in a repository (the data
+    /// directory of a debug build) gives a private folder in the temporary
+    /// folder of the OS, empty at each launch; Delete room and the sweep
+    /// remove it.
+    #[tokio::test]
+    async fn a_scratch_folder_in_a_repository_gives_a_folder_in_the_temporary_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = MemberId::from("m1");
+        // Not in a repository: the scratch folder of the member.
+        let scratch_root = dir.path().join("plain/scratch");
+        let scratch_dir = scratch_root.join(member.as_str());
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let folder = moderator_workdir(&scratch_root, &scratch_dir, &member)
+            .await
+            .unwrap();
+        assert_eq!(folder, scratch_dir.join(MODERATOR_FOLDER));
+        // In a repository: the temporary folder.
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let scratch_root = repo.join(".dev-data/scratch");
+        let scratch_dir = scratch_root.join(member.as_str());
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let root = moderator_temp_root(&scratch_root);
+        remove_moderator_temp_root(&scratch_root);
+        let folder = moderator_workdir(&scratch_root, &scratch_dir, &member)
+            .await
+            .unwrap();
+        assert_eq!(folder, root.join(member.as_str()));
+        assert!(!in_git_repository(&folder));
+        assert!(crate::process::platform::is_own_private_dir(&root));
+        assert!(crate::process::platform::is_own_private_dir(&folder));
+        std::fs::write(folder.join("left.txt"), "x").unwrap();
+        let again = moderator_workdir(&scratch_root, &scratch_dir, &member)
+            .await
+            .unwrap();
+        assert_eq!(again, folder);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        // Another data directory has another root.
+        assert_ne!(root, moderator_temp_root(&dir.path().join("other")));
+        // Delete room removes the folder of the member, the sweep the root.
+        remove_moderator_temp_folders(&scratch_root, std::slice::from_ref(&member));
+        assert!(!folder.exists());
+        assert!(root.exists());
+        remove_moderator_temp_root(&scratch_root);
+        assert!(!root.exists());
+    }
+
+    /// M5: a temporary root that is not a private folder of this user (here
+    /// a symbolic link) is refused, and the link is not followed.
+    #[tokio::test]
+    async fn a_temporary_root_that_is_not_private_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = MemberId::from("m1");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let scratch_root = repo.join(".dev-data/scratch-link");
+        let scratch_dir = scratch_root.join(member.as_str());
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let root = moderator_temp_root(&scratch_root);
+        remove_moderator_temp_root(&scratch_root);
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        crate::process::platform::symlink(&target, &root).unwrap();
+        let refused = moderator_workdir(&scratch_root, &scratch_dir, &member).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        remove_moderator_temp_root(&scratch_root);
+        assert!(!root.exists());
+        assert!(target.exists());
     }
 
     /// M5 (`docs/design-m5.md`, section 10.1): the folder of a moderator
