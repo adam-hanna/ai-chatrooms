@@ -498,9 +498,24 @@ impl Store {
     /// The catch-up: the last `count` messages of the room with
     /// `seq < before`, in `seq` order.
     ///
-    /// M5 (`docs/design-m5.md`, section 8.2): `reader` is the member that
-    /// gets the catch-up. Issue 3.2 leaves out the messages of section 7.4
-    /// for it. Until then the read is the M4 read and does not use `reader`.
+    /// M5 (`docs/design-m5.md`, sections 7.4 and 8.2): `reader` is the
+    /// member that gets the catch-up. The read leaves out, for it:
+    ///
+    /// - a message that waits for a gate decision or was refused
+    ///   (`needs_routing`, `needs_human`, `dismissed`), when the reader is not
+    ///   its sender and not the active moderator. So the catch-up never shows
+    ///   a body that `read_log` withholds;
+    /// - a message with a `pending` or `in_turn` delivery for the reader: it
+    ///   comes to the reader as a delivery, so a new session of the moderator
+    ///   does not read a waiting message two times.
+    ///
+    /// `count` counts the messages that the reader gets.
+    ///
+    /// The two rules have the switch of the gate (section 9.5): with
+    /// [`Store::gate`] off the read is the M4 read and does not use `reader`.
+    /// The second rule changes what a test of M1 to M4 sees: the first turn of
+    /// Start fresh of M3 repeats a message that waits for the reader as a
+    /// delivery. Issue 4.1 removes the switch.
     ///
     /// # Errors
     ///
@@ -512,21 +527,52 @@ impl Store {
         before: Seq,
         count: u32,
     ) -> StoreResult<Vec<Message>> {
-        let _ = reader;
-        let rows = sqlx::query(concat!(
-            "SELECT * FROM (SELECT ",
-            message_columns!(),
-            " FROM messages m WHERE m.room_id = ? AND m.seq < ? ORDER BY m.seq DESC LIMIT ?) \
-             ORDER BY seq"
-        ))
-        .bind(room.as_str())
-        .bind(before)
-        .bind(i64::from(count))
-        .fetch_all(&self.reader)
-        .await?;
+        let rows = if self.gate {
+            sqlx::query(MESSAGES_BEFORE)
+                .bind(room.as_str())
+                .bind(before)
+                .bind(reader.as_str())
+                .bind(reader.as_str())
+                .bind(reader.as_str())
+                .bind(i64::from(count))
+                .fetch_all(&self.reader)
+                .await?
+        } else {
+            sqlx::query(MESSAGES_BEFORE_M4)
+                .bind(room.as_str())
+                .bind(before)
+                .bind(i64::from(count))
+                .fetch_all(&self.reader)
+                .await?
+        };
         rows.iter().map(rows::message_from_row).collect()
     }
 }
+
+/// The query of [`Store::messages_before`] with the switch of the gate off:
+/// the M4 read. Issue 4.1 removes it.
+const MESSAGES_BEFORE_M4: &str = concat!(
+    "SELECT * FROM (SELECT ",
+    message_columns!(),
+    " FROM messages m WHERE m.room_id = ? AND m.seq < ? ORDER BY m.seq DESC LIMIT ?) \
+     ORDER BY seq"
+);
+
+/// The query of [`Store::messages_before`] with the switch on: the two rules of
+/// `docs/design-m5.md`, section 7.4, for the reader. The parameters: the room,
+/// `before`, the reader three times, the count.
+const MESSAGES_BEFORE: &str = concat!(
+    "SELECT * FROM (SELECT ",
+    message_columns!(),
+    " FROM messages m WHERE m.room_id = ? AND m.seq < ? \
+       AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.room_id = m.room_id \
+         AND d.seq = m.seq AND d.recipient = ? AND d.state IN ('pending', 'in_turn')) \
+       AND (m.routing_state NOT IN ('needs_routing', 'needs_human', 'dismissed') \
+         OR m.from_member = ? \
+         OR EXISTS (SELECT 1 FROM members r WHERE r.id = ? AND r.room_id = m.room_id \
+           AND r.is_moderator = 1 AND r.removed_at IS NULL)) \
+     ORDER BY m.seq DESC LIMIT ?) ORDER BY seq"
+);
 
 /// The query of [`Store::needs_human_count`]. The states are literals, not
 /// parameters: SQLite uses the partial index `messages_undecided` only when
@@ -1074,7 +1120,9 @@ mod tests {
     use super::super::hub::testing::{agent, draft, human, open, room, send};
     use super::super::{DATABASE_FILE, InputOutcome, StoreError};
     use super::*;
-    use crate::model::{InputId, MemberState, MemberStatus, MessageKind, RoomState, Route, TurnId};
+    use crate::model::{
+        InputId, MemberState, MemberStatus, MessageKind, RoomState, Route, RoutingState, TurnId,
+    };
 
     fn seqs(messages: &[Message]) -> Vec<Seq> {
         messages.iter().map(|message| message.seq).collect()
@@ -2182,9 +2230,10 @@ mod tests {
     async fn messages_before_gives_the_last_messages_before_a_seq_in_order() {
         let (_dir, store, mut writer) = open().await;
         let alpha = room("alpha");
-        let (h, a) = (human(&alpha), agent(&alpha, "impl"));
+        // The reader has no delivery of the messages (a late joiner).
+        let (h, a, late) = (human(&alpha), agent(&alpha, "impl"), agent(&alpha, "late"));
         writer
-            .create_room(&alpha, &[h.clone(), a.clone()])
+            .create_room(&alpha, &[h.clone(), a.clone(), late.clone()])
             .await
             .unwrap();
         for _ in 0..8 {
@@ -2193,7 +2242,7 @@ mod tests {
         let before = |seq, count| {
             let store = store.clone();
             let id = alpha.id.clone();
-            let reader = a.id.clone();
+            let reader = late.id.clone();
             async move {
                 seqs(
                     &store
@@ -2208,6 +2257,124 @@ mod tests {
         assert_eq!(before(99, 2).await, vec![7, 8]);
         assert_eq!(before(1, 5).await, Vec::<Seq>::new());
         assert_eq!(before(6, 0).await, Vec::<Seq>::new());
+    }
+
+    /// The two rules of `docs/design-m5.md`, section 7.4, for the catch-up:
+    /// a message that waits or was refused only for its sender and the
+    /// moderator, and no message with a live delivery for the reader.
+    #[tokio::test]
+    async fn messages_before_leaves_out_the_withheld_messages_and_the_live_deliveries() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a, b, late) = (
+            human(&alpha),
+            agent(&alpha, "a"),
+            agent(&alpha, "b"),
+            agent(&alpha, "late"),
+        );
+        let mut lead = agent(&alpha, "lead");
+        lead.is_moderator = true;
+        let mut gone = agent(&alpha, "gone");
+        gone.is_moderator = true;
+        gone.removed_at = Some(1);
+        writer
+            .create_room(
+                &alpha,
+                &[
+                    h.clone(),
+                    a.clone(),
+                    b.clone(),
+                    late.clone(),
+                    lead.clone(),
+                    gone.clone(),
+                ],
+            )
+            .await
+            .unwrap();
+        let mut append = async |state: RoutingState,
+                                kind: MessageKind,
+                                to: &[&Member],
+                                recipients: &[&Member]| {
+            let mut message = draft(&alpha, &a, to);
+            message.routing_state = state;
+            message.kind = kind;
+            let ids: Vec<MemberId> = recipients.iter().map(|member| member.id.clone()).collect();
+            writer.append_message(&message, &ids).await.unwrap().seq
+        };
+        // 1: waits, with its gate delivery to the moderator.
+        let waits = append(
+            RoutingState::NeedsRouting,
+            MessageKind::Task,
+            &[&b],
+            &[&lead],
+        )
+        .await;
+        // 2: waits for the human.
+        let asks = append(RoutingState::NeedsHuman, MessageKind::Task, &[&b], &[]).await;
+        // 3: refused.
+        let refused = append(RoutingState::Dismissed, MessageKind::Task, &[&b], &[]).await;
+        // 4 to 7: readable for each member.
+        let fyi = append(RoutingState::StoredOnly, MessageKind::Fyi, &[&b], &[]).await;
+        let to_human = append(RoutingState::Addressed, MessageKind::Result, &[&h], &[]).await;
+        let allowed = append(RoutingState::Routed, MessageKind::Task, &[&b], &[]).await;
+        let capped = append(RoutingState::Capped, MessageKind::Task, &[&b], &[]).await;
+        // 8 and 9: a live delivery for `b`, one pending and one in a turn.
+        let pending = send(&mut writer, &alpha, &h, &[&b]).await;
+        let in_turn = send(&mut writer, &alpha, &h, &[&b, &late]).await;
+        writer
+            .claim_deliveries(&b.id, &InputId::from("in-b"))
+            .await
+            .unwrap();
+        // With the switch off the read is the M4 read (section 9.5).
+        assert_eq!(
+            seqs(
+                &store
+                    .messages_before(&alpha.id, &late.id, 99, 50)
+                    .await
+                    .unwrap()
+            ),
+            (1..=9).collect::<Vec<_>>()
+        );
+        let store = store.with_gate(true);
+        let read = async |reader: &Member| {
+            seqs(
+                &store
+                    .messages_before(&alpha.id, &reader.id, 99, 50)
+                    .await
+                    .unwrap(),
+            )
+        };
+        let open = [fyi, to_human, allowed, capped];
+        // Another agent: no withheld message. `late` has the live delivery
+        // of 9 only as a delivery of its own: it reads 8 and not 9.
+        assert_eq!(read(&late).await, [open.as_slice(), &[pending]].concat());
+        // `b` has both live deliveries.
+        assert_eq!(read(&b).await, open);
+        // The sender reads each of its messages.
+        assert_eq!(
+            read(&a).await,
+            [&[waits, asks, refused][..], &open, &[pending, in_turn]].concat()
+        );
+        // The moderator reads each message but its gate delivery.
+        assert_eq!(
+            read(&lead).await,
+            [&[asks, refused][..], &open, &[pending, in_turn]].concat()
+        );
+        // A removed moderator is not the moderator.
+        assert_eq!(
+            read(&gone).await,
+            [open.as_slice(), &[pending, in_turn]].concat()
+        );
+        // `count` counts the messages that the reader gets.
+        assert_eq!(
+            seqs(
+                &store
+                    .messages_before(&alpha.id, &late.id, 99, 2)
+                    .await
+                    .unwrap()
+            ),
+            [capped, pending]
+        );
     }
 
     #[tokio::test]

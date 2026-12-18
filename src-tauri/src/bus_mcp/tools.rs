@@ -1,6 +1,8 @@
 //! The bus tools `send`, `members` and `read_log`, with the input schemas and
-//! results of `docs/design.md`, section 5.2, the moderator tools `route`,
-//! `dismiss` and `close_room` of `docs/design-m2.md`, section 8, and the
+//! results of `docs/design.md`, section 5.2, the moderator tools `allow`,
+//! `redirect` and `refuse` of `docs/design-m5.md`, section 7 (they replace the
+//! M2 tools `route` and `dismiss`), `close_room` of `docs/design-m2.md`,
+//! section 8, `request_compact` of `docs/design-m3.md`, section 11.3, and the
 //! function behind `BusServer::call`.
 //!
 //! This file has no HTTP in it. The caller gives the [`MemberRef`] of the
@@ -10,9 +12,13 @@
 //! the token.
 //!
 //! The tools of a member depend on its row: [`tool_specs_of`] reads it at
-//! each `tools/list`. The moderator gets seven tools (M3 adds
-//! `request_compact`), each other agent the first three. A call of a moderator tool reads the row again, so a member
+//! each `tools/list`. The moderator gets eight tools, each other agent the
+//! first three. A call of a moderator tool reads the row again, so a member
 //! that is not the moderator gets `NotModerator` also when it knows the name.
+//!
+//! `read_log` withholds the body of a message that waits for a gate decision
+//! or was refused from each member but its sender and the moderator
+//! (`docs/design-m5.md`, section 7.4).
 //!
 //! Each tool answers at once (PRD 9). A hub or a store that does not answer in
 //! [`ANSWER_LIMIT`] gives a tool error, so that the agent gets an answer before
@@ -30,7 +36,8 @@ use serde_json::{Value, json};
 use super::{MemberRef, ToolError, ToolOutcome};
 use crate::hub::{HubError, HubHandle, PostOrigin};
 use crate::model::{
-    DecisionDraft, Member, MemberId, Message, MessageDraft, MessageKind, PostReceipt, Seq,
+    DecisionDraft, Member, MemberId, MemberKind, Message, MessageDraft, MessageKind, PostReceipt,
+    RoutingState, Seq, WaitReason,
 };
 use crate::store::{Store, StoreError};
 
@@ -41,10 +48,15 @@ pub const MEMBERS: &str = "members";
 /// The name of the tool that reads the message log.
 pub const READ_LOG: &str = "read_log";
 
-/// The name of the moderator tool that routes a message.
-pub const ROUTE: &str = "route";
-/// The name of the moderator tool that dismisses a message.
-pub const DISMISS: &str = "dismiss";
+/// The name of the moderator tool that delivers a message at the gate to the
+/// members that its sender named (`docs/design-m5.md`, section 7.2).
+pub const ALLOW: &str = "allow";
+/// The name of the moderator tool that delivers a message at the gate to
+/// other members.
+pub const REDIRECT: &str = "redirect";
+/// The name of the moderator tool that delivers a message at the gate to no
+/// member.
+pub const REFUSE: &str = "refuse";
 /// The name of the moderator tool that proposes to close the room.
 pub const CLOSE_ROOM: &str = "close_room";
 /// The name of the moderator tool that asks for a compaction or a restart of
@@ -54,14 +66,16 @@ pub const REQUEST_COMPACT: &str = "request_compact";
 /// The names of the tools of each agent, in the order of `tools/list`.
 pub const TOOL_NAMES: [&str; 3] = [SEND, MEMBERS, READ_LOG];
 /// The names of the tools of the moderator, in the order of `tools/list`:
-/// the tools of each agent, then the moderator tools (`docs/design-m2.md`,
-/// section 8; `docs/design-m3.md`, section 11.3).
-pub const MODERATOR_TOOL_NAMES: [&str; 7] = [
+/// the tools of each agent, then the moderator tools (`docs/design-m5.md`,
+/// section 7). The M2 tools `route` and `dismiss` are gone: a call gets the
+/// error of an unknown tool.
+pub const MODERATOR_TOOL_NAMES: [&str; 8] = [
     SEND,
     MEMBERS,
     READ_LOG,
-    ROUTE,
-    DISMISS,
+    ALLOW,
+    REDIRECT,
+    REFUSE,
     CLOSE_ROOM,
     REQUEST_COMPACT,
 ];
@@ -110,17 +124,22 @@ pub struct ToolSpec {
 }
 
 /// Each tool, in the order of [`MODERATOR_TOOL_NAMES`]. The input schemas are
-/// the schemas of `docs/design.md`, section 5.2, and of `docs/design-m2.md`,
-/// section 8. The first three are the tools of each agent ([`TOOL_NAMES`]).
-/// `tools/list` gives the tools of one member: [`tool_specs_of`].
+/// the schemas of `docs/design.md`, section 5.2, of `docs/design-m2.md`,
+/// section 8, and of `docs/design-m5.md`, section 7. The descriptions of
+/// `send`, `allow`, `redirect` and `refuse` are the texts of
+/// `docs/design-m5.md`, sections 7.1 and 7.2. The first three are the tools of
+/// each agent ([`TOOL_NAMES`]). `tools/list` gives the tools of one member:
+/// [`tool_specs_of`].
 pub fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: SEND,
-            description: "Send a message to the room. Each agent in `to` gets a turn with it, \
-                except for the kind fyi. The result gives the seq of the message. \
-                `delivered_to` names the agents that get a turn. `to_human` is true when the \
-                human got the message: the human reads the room and gets no turn.",
+            description: "Send a message to the room. A message to another agent waits for the \
+                decision of the moderator: the result then has `waiting`, and `delivered_to` is \
+                empty. Do not send it again. A message to the moderator only or to the human \
+                only does not wait. The kind fyi gives nobody a turn. The result gives the seq \
+                of the message. `to_human` is true when the human got the message: the human \
+                reads the room and gets no turn.",
             input_schema: json!({
                 "type": "object", "required": ["to", "body"], "additionalProperties": false,
                 "properties": {
@@ -139,15 +158,20 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: MEMBERS,
             description: "List the members of the room with their name, role, kind, provider \
-                and state.",
+                and state, and which one is the moderator. With prompts true, also the full \
+                prompt of each agent.",
             input_schema: json!({
-                "type": "object", "additionalProperties": false, "properties": {}
+                "type": "object", "additionalProperties": false,
+                "properties": { "prompts": { "type": "boolean", "default": false,
+                    "description": "true: also the full prompt of each agent." } }
             }),
         },
         ToolSpec {
             name: READ_LOG,
             description: "Read the messages of the room in seq order. With since_seq, the \
-                messages after it. Without it, the last messages.",
+                messages after it. Without it, the last messages. A message that waits for a \
+                decision of the moderator, or that was refused, has an empty body and \
+                `withheld`, unless you sent it.",
             input_schema: json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
@@ -159,31 +183,41 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: ROUTE,
-            description: "Moderator only. Route a message that needs routing to the members \
-                that must act on it. Each agent in `to` gets a turn with the message and your \
-                note. The result names the agents that get a turn, and `to_human` is true when \
-                `to` names the human. The first decision of a message wins.",
+            name: ALLOW,
+            description: "Moderator only. Deliver a message that waits for your decision to the \
+                members that its sender named. The first decision of a message wins.",
             input_schema: json!({
-                "type": "object", "required": ["seq", "to"], "additionalProperties": false,
+                "type": "object", "required": ["seq"], "additionalProperties": false,
                 "properties": {
-                    "seq":  { "type": "integer", "minimum": 1, "description": "The seq of a message that needs routing." },
-                    "to":   { "type": "array", "items": { "type": "string" }, "minItems": 1,
-                              "description": "Member names, or \"all\". The sender of the message and you are left out." },
-                    "note": { "type": "string", "maxLength": 280, "description": "Shown to the recipients with the message." }
-                }
+                    "seq": { "type": "integer", "minimum": 1, "description": "The seq of a message that waits for your decision." } }
             }),
         },
         ToolSpec {
-            name: DISMISS,
-            description: "Moderator only. Mark a message that needs routing as one that needs \
-                no action. Nobody gets a turn with it. Give the reason in one short sentence.",
+            name: REDIRECT,
+            description: "Moderator only. Deliver a message that waits for your decision to \
+                other members than its sender named. The sender gets a message with your reason \
+                before the new recipients get the message. You cannot change the text of the \
+                message.",
+            input_schema: json!({
+                "type": "object", "required": ["seq", "to", "reason"], "additionalProperties": false,
+                "properties": {
+                    "seq":    { "type": "integer", "minimum": 1 },
+                    "to":     { "type": "array", "items": { "type": "string" }, "minItems": 1,
+                                "description": "The members that get the message, and not the members that the sender named. Member names, or \"all\". The sender and you are left out." },
+                    "reason": { "type": "string", "minLength": 1, "maxLength": 280,
+                                "description": "One or two short sentences. The sender and the new recipients get it." } }
+            }),
+        },
+        ToolSpec {
+            name: REFUSE,
+            description: "Moderator only. Do not deliver a message that waits for your \
+                decision. The sender gets a message with your reason. Nobody else gets a turn.",
             input_schema: json!({
                 "type": "object", "required": ["seq", "reason"], "additionalProperties": false,
                 "properties": {
                     "seq":    { "type": "integer", "minimum": 1 },
-                    "reason": { "type": "string", "minLength": 1, "maxLength": 280 }
-                }
+                    "reason": { "type": "string", "minLength": 1, "maxLength": 280,
+                                "description": "One or two short sentences. The sender gets it." } }
             }),
         },
         ToolSpec {
@@ -269,8 +303,9 @@ pub async fn call(
         SEND => send(hub, member, args).await,
         MEMBERS => members(store, member, args).await,
         READ_LOG => read_log(store, member, args).await,
-        ROUTE => route(hub, store, member, args).await,
-        DISMISS => dismiss(hub, store, member, args).await,
+        ALLOW => allow(hub, store, member, args).await,
+        REDIRECT => redirect(hub, store, member, args).await,
+        REFUSE => refuse(hub, store, member, args).await,
         CLOSE_ROOM => close_room(hub, store, member, args).await,
         REQUEST_COMPACT => request_compact(hub, store, member, args).await,
         _ => Err(ToolError::new(format!(
@@ -337,15 +372,24 @@ async fn send(hub: &HubHandle, member: &MemberRef, args: Value) -> ToolOutcome {
     }
 }
 
-/// The result of `send` (`docs/design.md`, section 5.2).
+/// The result of `send` (`docs/design.md`, section 5.2; `docs/design-m5.md`,
+/// section 7.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SendResult {
     pub seq: Seq,
-    /// The agents that get a turn. Never the human.
+    /// The agents that get a turn. Never the human. Empty for a message that
+    /// waits at the gate.
     pub delivered_to: Vec<String>,
     /// `true` when `to` names the human. The human gets no delivery and no
     /// turn, but sees the message in the timeline.
     pub to_human: bool,
+    /// M5: why the message waits at the gate. Absent when it does not wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<WaitReason>,
+    /// M5: the text for the agent when the message waits
+    /// ([`waiting_note`]). Absent when it does not wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
 
 /// The result of `send` for a receipt of the hub. The HTTP server and
@@ -354,14 +398,28 @@ pub fn send_result(receipt: &PostReceipt) -> Value {
     let result = SendResult {
         seq: receipt.seq,
         delivered_to: receipt.delivered_to.clone(),
-        to_human: to_human(receipt),
+        to_human: receipt.to_human,
+        waiting: receipt.waiting,
+        note: receipt.waiting.map(waiting_note),
     };
     json!(result)
 }
 
-/// The `to_human` of a receipt: the hub sets it when `to` names the human.
-fn to_human(receipt: &PostReceipt) -> bool {
-    receipt.to_human
+/// The text of a `send` result for a message that waits at the gate
+/// (`docs/design-m5.md`, section 7.1). It tells the agent that the message is
+/// stored, so that the agent does not send it again.
+pub fn waiting_note(reason: WaitReason) -> &'static str {
+    match reason {
+        WaitReason::Moderator => {
+            "the message waits for the decision of the moderator; do not send it again"
+        }
+        WaitReason::ModeratorUnavailable => {
+            "the message waits for a decision; the moderator cannot run now. Do not send it again"
+        }
+        WaitReason::NoModerator => {
+            "the message waits for the decision of the human: the room has no moderator. Do not send it again"
+        }
+    }
 }
 
 fn parse_kind(text: &str) -> Result<MessageKind, ToolError> {
@@ -380,57 +438,108 @@ fn parse_kind(text: &str) -> Result<MessageKind, ToolError> {
     }
 }
 
-/// The arguments of `route`.
+/// The arguments of `allow`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RouteArgs {
+struct AllowArgs {
+    seq: Value,
+}
+
+/// `allow` (`docs/design-m5.md`, section 7.2). With the gate switch off the
+/// hub refuses it (section 9.5).
+async fn allow(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
+    check_moderator(store, member).await?;
+    let args: AllowArgs = parse_args(args)?;
+    let seq = message_seq(args.seq)?;
+    let receipt = match decide(hub, member, seq, DecisionDraft::Allow, ALLOW).await? {
+        Decided::Now(receipt) => receipt,
+        Decided::Before(answer) => return Ok(answer),
+    };
+    Ok(json!({
+        "seq": receipt.seq,
+        "delivered_to": receipt.delivered_to,
+        "to_human": receipt.to_human,
+    }))
+}
+
+/// The arguments of `redirect`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedirectArgs {
     seq: Value,
     to: Vec<String>,
     #[serde(default, deserialize_with = "present")]
-    note: Option<Value>,
+    reason: Option<Value>,
 }
 
-async fn route(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
+/// `redirect` (`docs/design-m5.md`, section 7.2). With the gate switch off
+/// the hub runs the M2 route, with the reason as its note (section 9.5).
+async fn redirect(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
     check_moderator(store, member).await?;
-    let args: RouteArgs = parse_args(args)?;
+    let args: RedirectArgs = parse_args(args)?;
     let seq = message_seq(args.seq)?;
     if args.to.is_empty() {
         return Err(invalid("to must name at least one member"));
     }
-    // The hub checks the note: the body rule and `MAX_NOTE_CHARS`.
-    let note = optional_string("note", args.note)?;
-    // M5, issue 0.1a: the M2 tool builds the M5 draft. Issue 3.2 replaces
-    // the tool with `redirect` (`docs/design-m5.md`, section 7.2).
+    let reason = reason(args.reason)?;
     let decision = DecisionDraft::Redirect {
         to: args.to,
-        reason: note,
+        reason: Some(reason),
     };
-    let receipt = decide(hub, member, seq, decision).await?;
-    Ok(send_result(&receipt))
+    let receipt = match decide(hub, member, seq, decision, REDIRECT).await? {
+        Decided::Now(receipt) => receipt,
+        Decided::Before(answer) => return Ok(answer),
+    };
+    let mut result = json!({
+        "seq": receipt.seq,
+        "delivered_to": receipt.delivered_to,
+        "to_human": receipt.to_human,
+    });
+    if let Some(notice) = receipt.notice_seq {
+        result["notice_seq"] = json!(notice);
+    }
+    Ok(result)
 }
 
-/// The arguments of `dismiss`.
+/// The arguments of `refuse`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DismissArgs {
+struct RefuseArgs {
     seq: Value,
-    reason: Value,
+    #[serde(default, deserialize_with = "present")]
+    reason: Option<Value>,
 }
 
-async fn dismiss(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
+/// `refuse` (`docs/design-m5.md`, section 7.2). With the gate switch off the
+/// hub runs the M2 dismiss (section 9.5).
+async fn refuse(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
     check_moderator(store, member).await?;
-    let args: DismissArgs = parse_args(args)?;
+    let args: RefuseArgs = parse_args(args)?;
     let seq = message_seq(args.seq)?;
-    // The hub checks the reason: not empty, the body rule and
-    // `MAX_NOTE_CHARS`.
-    let reason = optional_string("reason", Some(args.reason))?.unwrap_or_default();
-    // M5, issue 0.1a: the M2 tool builds the M5 draft. Issue 3.2 replaces
-    // the tool with `refuse` (`docs/design-m5.md`, section 7.2).
+    let reason = reason(args.reason)?;
     let decision = DecisionDraft::Refuse {
         reason: Some(reason),
     };
-    let receipt = decide(hub, member, seq, decision).await?;
-    Ok(json!({ "seq": receipt.seq }))
+    let receipt = match decide(hub, member, seq, decision, REFUSE).await? {
+        Decided::Now(receipt) => receipt,
+        Decided::Before(answer) => return Ok(answer),
+    };
+    let mut result = json!({ "seq": receipt.seq });
+    if let Some(notice) = receipt.notice_seq {
+        result["notice_seq"] = json!(notice);
+    }
+    Ok(result)
+}
+
+/// The reason of `redirect` and `refuse`. The moderator must give one
+/// (`docs/design-m5.md`, section 5.3, check 8): an absent reason, or one with
+/// only white space, gets the text of `ReasonRequired`. The hub checks the
+/// rest: the body rule and `MAX_NOTE_CHARS`.
+fn reason(value: Option<Value>) -> Result<String, ToolError> {
+    match optional_string("reason", value)? {
+        Some(text) if !text.trim().is_empty() => Ok(text),
+        _ => Err(hub_error(&HubError::ReasonRequired)),
+    }
 }
 
 /// The arguments of `close_room`.
@@ -505,21 +614,49 @@ fn message_seq(value: Value) -> Result<Seq, ToolError> {
     }
 }
 
+/// The answer of the hub to a gate decision of the moderator.
+enum Decided {
+    /// The hub committed this decision.
+    Now(PostReceipt),
+    /// The message had a decision before this call: the result for the
+    /// moderator ([`already_decided`]).
+    Before(Value),
+}
+
 /// `Decide` as the member of the token, in the room of the token.
+///
+/// `AlreadyDecided` is not a tool error. A second call for one message comes
+/// after a timeout of the bus, or when a CLI gives one tool call two times.
+/// The message is decided, so the moderator must not try again
+/// (`docs/design-m5.md`, sections 7.2 and 7.5).
 async fn decide(
     hub: &HubHandle,
     member: &MemberRef,
     seq: Seq,
     decision: DecisionDraft,
-) -> Result<PostReceipt, ToolError> {
-    // The name of the tool for the log. No M2 tool sends `Allow`.
-    let tool = match decision {
-        DecisionDraft::Allow | DecisionDraft::Redirect { .. } => ROUTE,
-        DecisionDraft::Refuse { .. } => DISMISS,
-    };
+    tool: &'static str,
+) -> Result<Decided, ToolError> {
     let origin = PostOrigin::Member(member.member.clone());
     let answer = hub.decide(origin, member.room.clone(), seq, decision);
-    moderator_answer(answer, member, tool).await
+    match tokio::time::timeout(ANSWER_LIMIT, answer).await {
+        Ok(Err(HubError::AlreadyDecided { seq, by })) => {
+            tracing::debug!(member = %member.member, tool, seq, "the message has a decision");
+            Ok(Decided::Before(already_decided(seq, &by)))
+        }
+        other => moderator_result(other, member, tool).map(Decided::Now),
+    }
+}
+
+/// The result of a gate decision for a message that has a decision: who
+/// decided it, and that nothing is left to do.
+pub fn already_decided(seq: Seq, by: &str) -> Value {
+    json!({
+        "seq": seq,
+        "already_decided_by": by,
+        "note": format!(
+            "message #{seq} is already decided by \"{by}\"; nothing is left to do for it"
+        ),
+    })
 }
 
 /// Waits for the answer of the hub to a moderator tool for at most
@@ -529,7 +666,21 @@ async fn moderator_answer<T>(
     member: &MemberRef,
     tool: &'static str,
 ) -> Result<T, ToolError> {
-    match tokio::time::timeout(ANSWER_LIMIT, answer).await {
+    moderator_result(
+        tokio::time::timeout(ANSWER_LIMIT, answer).await,
+        member,
+        tool,
+    )
+}
+
+/// The tool result of an answer of the hub to a moderator tool, or of no
+/// answer in [`ANSWER_LIMIT`].
+fn moderator_result<T>(
+    answer: Result<Result<T, HubError>, tokio::time::error::Elapsed>,
+    member: &MemberRef,
+    tool: &'static str,
+) -> Result<T, ToolError> {
+    match answer {
         Ok(Ok(receipt)) => Ok(receipt),
         Ok(Err(error)) => {
             if matches!(error, HubError::Store(_) | HubError::Stopped) {
@@ -544,24 +695,40 @@ async fn moderator_answer<T>(
     }
 }
 
-/// The arguments of `members`: none.
+/// The arguments of `members`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NoArgs {}
+struct MembersArgs {
+    #[serde(default, deserialize_with = "present")]
+    prompts: Option<Value>,
+}
 
+/// `members` (`docs/design-m5.md`, section 7.3). Each row has `moderator`.
+/// With `prompts: true` each agent row has its full prompt, as the card has
+/// it: the hub never cuts a prompt (section 12.2).
 async fn members(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
-    let NoArgs {} = parse_args(args)?;
+    let args: MembersArgs = parse_args(args)?;
+    let prompts = match args.prompts {
+        None => false,
+        Some(Value::Bool(prompts)) => prompts,
+        Some(_) => return Err(invalid("prompts must be true or false")),
+    };
     let roster = active_roster(store, member).await?;
     let members: Vec<Value> = roster
         .iter()
         .map(|member| {
-            json!({
+            let mut row = json!({
                 "name": member.name,
                 "role": member.role,
                 "kind": member.kind.as_str(),
                 "provider": member.provider.as_ref().map(|provider| provider.as_str()),
                 "state": member.status.state.as_str(),
-            })
+                "moderator": member.is_moderator,
+            });
+            if prompts && member.kind == MemberKind::Agent {
+                row["prompt"] = json!(member.prompt);
+            }
+            row
         })
         .collect();
     Ok(json!({ "members": members }))
@@ -579,6 +746,9 @@ struct ReadLogArgs {
     from: Option<Value>,
 }
 
+/// `read_log` (`docs/design.md`, section 5.2; `docs/design-m5.md`, section
+/// 7.4). Each message of the range is a row, so the log has no hole: a
+/// withheld body is an empty body with `withheld`.
 async fn read_log(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
     let args: ReadLogArgs = parse_args(args)?;
     let since: Option<Seq> = match optional_integer("since_seq", args.since_seq)? {
@@ -596,6 +766,7 @@ async fn read_log(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome
     // messages.
     let roster = read(store.members(&member.room)).await?;
     let active = check_caller(&roster, member)?;
+    let moderator = is_active_moderator(&roster, member);
     let from = match optional_string("from", args.from)? {
         None => None,
         Some(name) => Some(member_by_name(&roster, &active, &name)?),
@@ -613,17 +784,39 @@ async fn read_log(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome
     let messages: Vec<Value> = messages
         .iter()
         .map(|message: &Message| {
-            json!({
+            let withheld = (!moderator && message.from != member.member)
+                .then(|| withheld(message.routing_state))
+                .flatten();
+            let mut row = json!({
                 "seq": message.seq,
                 "from": name_of(&message.from),
                 "to": message.to.iter().map(&name_of).collect::<Vec<_>>(),
                 "kind": message.kind.as_str(),
                 "reply_to": message.reply_to,
-                "body": message.body,
-            })
+                "body": if withheld.is_some() { "" } else { message.body.as_str() },
+            });
+            if let Some(why) = withheld {
+                row["withheld"] = json!(why);
+            }
+            row
         })
         .collect();
     Ok(json!({ "messages": messages }))
+}
+
+/// The `withheld` mark of `read_log` for a message of this state, for a
+/// reader that is not its sender and not the moderator (`docs/design-m5.md`,
+/// section 7.4, decision P14). `None`: the body is readable.
+pub fn withheld(state: RoutingState) -> Option<&'static str> {
+    match state {
+        RoutingState::NeedsRouting | RoutingState::NeedsHuman => Some("waiting"),
+        RoutingState::Dismissed => Some("refused"),
+        RoutingState::Addressed
+        | RoutingState::Routed
+        | RoutingState::StoredOnly
+        | RoutingState::Answered
+        | RoutingState::Capped => None,
+    }
 }
 
 /// The members of the room of the token that are not removed, in roster
@@ -801,20 +994,37 @@ pub(super) mod testing {
         pub old: Member,
         /// The moderator `lead`, after [`Fixture::with_moderator`].
         pub moderator: Option<Member>,
+        /// The agent `tester`, after [`Fixture::with_tester`].
+        pub tester: Option<Member>,
     }
 
     impl Fixture {
         pub async fn new() -> Self {
-            Self::build(false).await
+            Self::build(false, false, &[]).await
         }
 
         /// The room of [`Fixture::new`] with one more agent: the moderator
         /// `lead`, after `reviewer`.
         pub async fn with_moderator() -> Self {
-            Self::build(true).await
+            Self::build(true, false, &[]).await
         }
 
-        async fn build(with_moderator: bool) -> Self {
+        /// The room of [`Fixture::with_moderator`] with these prompts, by
+        /// member name. Each other member has an empty prompt.
+        pub async fn with_prompts(prompts: &[(&str, &str)]) -> Self {
+            Self::build(true, false, prompts).await
+        }
+
+        /// The room of [`Fixture::with_moderator`] with one more agent:
+        /// `tester`, after `lead`. The row of `lead` has `replace_count` 1,
+        /// as after one replace (`docs/design-m5.md`, section 10.2): the
+        /// session of the moderator is replaced only when a test opens a
+        /// session row with a lower count.
+        pub async fn with_tester() -> Self {
+            Self::build(true, true, &[]).await
+        }
+
+        async fn build(with_moderator: bool, with_tester: bool, prompts: &[(&str, &str)]) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
             let mut writer = store.take_hub_writer().unwrap();
@@ -845,8 +1055,10 @@ pub(super) mod testing {
             let moderator = with_moderator.then(|| {
                 let mut lead = member(&room, "lead", MemberKind::Agent);
                 lead.is_moderator = true;
+                lead.replace_count = u32::from(with_tester);
                 lead
             });
+            let tester = with_tester.then(|| member(&room, "tester", MemberKind::Agent));
             let mut members = vec![
                 human.clone(),
                 implementer.clone(),
@@ -854,6 +1066,12 @@ pub(super) mod testing {
                 old.clone(),
             ];
             members.extend(moderator.clone());
+            members.extend(tester.clone());
+            for row in &mut members {
+                if let Some((_, prompt)) = prompts.iter().find(|(name, _)| *name == row.name) {
+                    row.prompt = (*prompt).to_owned();
+                }
+            }
             writer.create_room(&room, &members).await.unwrap();
             Self {
                 _dir: dir,
@@ -865,6 +1083,7 @@ pub(super) mod testing {
                 reviewer,
                 old,
                 moderator,
+                tester,
             }
         }
 
@@ -1171,6 +1390,47 @@ mod tests {
         }
     }
 
+    /// The result of a `send` that waits at the gate (`docs/design-m5.md`,
+    /// section 7.1): `waiting` with the value of the receipt, an empty
+    /// `delivered_to`, and a text that tells the agent not to send it again.
+    #[tokio::test]
+    async fn send_gives_waiting_and_its_note_for_a_message_at_the_gate() {
+        let fixture = Fixture::new().await;
+        let caller = fixture.member_ref(&fixture.implementer);
+        for (reason, value) in [
+            (WaitReason::Moderator, "moderator"),
+            (WaitReason::ModeratorUnavailable, "moderator_unavailable"),
+            (WaitReason::NoModerator, "no_moderator"),
+        ] {
+            let (hub, rx) = hub();
+            answer_posts(rx, move |_| {
+                Ok(PostReceipt {
+                    waiting: Some(reason),
+                    ..receipt(9, &[])
+                })
+            });
+            let result = call(
+                &hub,
+                &fixture.store,
+                &caller,
+                SEND,
+                json!({"to": ["reviewer"], "body": "please review"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result,
+                json!({"seq": 9, "delivered_to": [], "to_human": false, "waiting": value,
+                       "note": waiting_note(reason)})
+            );
+            assert!(
+                waiting_note(reason).ends_with("do not send it again")
+                    || waiting_note(reason).ends_with("Do not send it again"),
+                "{reason:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn send_refuses_a_sender_argument_and_each_other_unknown_field() {
         let fixture = Fixture::new().await;
@@ -1373,20 +1633,23 @@ mod tests {
             result,
             json!({"members": [
                 {"name": "human", "role": "the role of human", "kind": "human",
-                 "provider": null, "state": "starting"},
+                 "provider": null, "state": "starting", "moderator": false},
                 {"name": "impl", "role": "the role of impl", "kind": "agent",
-                 "provider": "fake", "state": "idle"},
+                 "provider": "fake", "state": "idle", "moderator": false},
                 {"name": "reviewer", "role": "the role of reviewer", "kind": "agent",
-                 "provider": "fake", "state": "idle"},
+                 "provider": "fake", "state": "idle", "moderator": false},
             ]})
         );
-        // An empty object is also valid. An argument is not.
-        assert_eq!(
-            call(&hub, &fixture.store, &caller, MEMBERS, json!({}))
-                .await
-                .unwrap(),
-            result
-        );
+        // An empty object and `prompts: false` are also valid. An unknown
+        // argument is not, and `prompts` is a boolean.
+        for args in [json!({}), json!({"prompts": false})] {
+            assert_eq!(
+                call(&hub, &fixture.store, &caller, MEMBERS, args)
+                    .await
+                    .unwrap(),
+                result
+            );
+        }
         let error = call(&hub, &fixture.store, &caller, MEMBERS, json!({"room": "x"}))
             .await
             .unwrap_err();
@@ -1394,6 +1657,76 @@ mod tests {
             error
                 .message
                 .starts_with("invalid arguments: unknown field `room`")
+        );
+        for bad in [json!("yes"), json!(1), json!(null)] {
+            let error = call(
+                &hub,
+                &fixture.store,
+                &caller,
+                MEMBERS,
+                json!({"prompts": bad}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.message,
+                "invalid arguments: prompts must be true or false"
+            );
+        }
+    }
+
+    /// `members(prompts: true)` (`docs/design-m5.md`, sections 7.3 and
+    /// 12.1): each agent row has its full prompt, with no cut, also a prompt
+    /// at the limit of one prompt. The human row has none. `moderator` marks
+    /// the moderator.
+    #[tokio::test]
+    async fn members_with_prompts_gives_the_full_prompt_of_each_agent() {
+        let long = format!(
+            "{}\nthe end",
+            "x".repeat(crate::hub::validate::MAX_PROMPT_BYTES - 8)
+        );
+        assert_eq!(long.len(), crate::hub::validate::MAX_PROMPT_BYTES);
+        let fixture = Fixture::with_prompts(&[
+            ("reviewer", &long),
+            ("impl", "Write the code.\n\nRun the tests."),
+        ])
+        .await;
+        let (hub, _rx) = hub();
+        let caller = fixture.member_ref(&fixture.implementer);
+        let result = call(
+            &hub,
+            &fixture.store,
+            &caller,
+            MEMBERS,
+            json!({"prompts": true}),
+        )
+        .await
+        .unwrap();
+        let rows = result["members"].as_array().unwrap();
+        let names: Vec<&str> = rows
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["human", "impl", "reviewer", "lead"]);
+        assert!(rows[0].get("prompt").is_none(), "{}", rows[0]);
+        assert_eq!(rows[1]["prompt"], "Write the code.\n\nRun the tests.");
+        assert_eq!(rows[2]["prompt"], json!(long));
+        assert_eq!(rows[3]["prompt"], "");
+        let moderators: Vec<bool> = rows
+            .iter()
+            .map(|row| row["moderator"].as_bool().unwrap())
+            .collect();
+        assert_eq!(moderators, [false, false, false, true]);
+        // Without `prompts`, no row has a prompt.
+        let plain = call(&hub, &fixture.store, &caller, MEMBERS, json!({}))
+            .await
+            .unwrap();
+        assert!(
+            plain["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("prompt").is_none())
         );
     }
 
@@ -1682,24 +2015,49 @@ mod tests {
             error.message,
             "unknown tool \"compact\"; the tools are: send, members, read_log"
         );
+        // The M2 tools `route` and `dismiss` are gone (`docs/design-m5.md`,
+        // section 7): a call gets the text of an unknown tool.
         let moderator = fixture.member_ref(fixture.moderator.as_ref().unwrap());
-        let error = call(&hub, &fixture.store, &moderator, "compact", json!({}))
+        for tool in ["compact", "route", "dismiss"] {
+            let error = call(
+                &hub,
+                &fixture.store,
+                &moderator,
+                tool,
+                json!({"seq": 1, "to": ["reviewer"]}),
+            )
             .await
             .unwrap_err();
-        assert_eq!(
-            error.message,
-            "unknown tool \"compact\"; the tools are: send, members, read_log, route, dismiss, close_room, request_compact"
-        );
+            assert_eq!(
+                error.message,
+                format!(
+                    "unknown tool \"{tool}\"; the tools are: send, members, read_log, allow, redirect, refuse, close_room, request_compact"
+                )
+            );
+        }
     }
 
     #[tokio::test]
-    async fn tools_list_gives_six_tools_to_the_moderator_and_three_to_each_other_agent() {
+    async fn tools_list_gives_eight_tools_to_the_moderator_and_three_to_each_other_agent() {
         let fixture = Fixture::with_moderator().await;
         let names = |specs: Vec<ToolSpec>| specs.iter().map(|spec| spec.name).collect::<Vec<_>>();
         let moderator = fixture.member_ref(fixture.moderator.as_ref().unwrap());
         assert_eq!(
             names(tool_specs_of(&fixture.store, &moderator).await),
             MODERATOR_TOOL_NAMES
+        );
+        assert_eq!(
+            MODERATOR_TOOL_NAMES,
+            [
+                "send",
+                "members",
+                "read_log",
+                "allow",
+                "redirect",
+                "refuse",
+                "close_room",
+                "request_compact"
+            ]
         );
         for member in [&fixture.implementer, &fixture.reviewer, &fixture.old] {
             let caller = fixture.member_ref(member);
@@ -1730,8 +2088,8 @@ mod tests {
     }
 
     /// A failed read lists each tool, so that a moderator keeps its tools
-    /// for its session (review of PR #246, P2-1). A call of a moderator tool
-    /// still reads the row, and fails.
+    /// for its session (review of PR #246, P2-1). A call of each moderator
+    /// tool still reads the row, and fails.
     #[tokio::test]
     async fn a_failed_read_lists_each_tool_and_a_moderator_tool_still_checks_the_row() {
         let capture = crate::logging::capture(tracing::Level::WARN);
@@ -1748,16 +2106,21 @@ mod tests {
             );
         }
         let caller = fixture.member_ref(&fixture.implementer);
-        let error = call(
-            &hub,
-            &fixture.store,
-            &caller,
-            ROUTE,
-            json!({"seq": 1, "to": ["reviewer"]}),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.message, READ_FAILED_TEXT);
+        for (tool, args) in [
+            (ALLOW, json!({"seq": 1})),
+            (
+                REDIRECT,
+                json!({"seq": 1, "to": ["reviewer"], "reason": "x"}),
+            ),
+            (REFUSE, json!({"seq": 1, "reason": "x"})),
+            (CLOSE_ROOM, json!({"summary": "done"})),
+            (REQUEST_COMPACT, json!({"member": "impl"})),
+        ] {
+            let error = call(&hub, &fixture.store, &caller, tool, args)
+                .await
+                .unwrap_err();
+            assert_eq!(error.message, READ_FAILED_TEXT, "{tool}");
+        }
         assert!(seen.lock().unwrap().is_empty(), "no call reached the hub");
         let text = capture.text();
         assert!(
@@ -1839,6 +2202,9 @@ mod tests {
         );
     }
 
+    /// `allow`, `redirect` and `refuse` send `HubCommand::Decide` with the
+    /// draft of `docs/design-m5.md`, section 6.3, and `PostOrigin::Member` of
+    /// the token. The results are those of section 7.2.
     #[tokio::test]
     async fn the_moderator_tools_decide_as_the_member_of_the_token() {
         let fixture = Fixture::with_moderator().await;
@@ -1846,16 +2212,25 @@ mod tests {
         let (hub, rx) = hub();
         let seen = answer_moderation(rx, |command| match command {
             Moderation::Decide {
+                decision: DecisionDraft::Allow,
+                seq,
+                ..
+            } => Ok(receipt(*seq, &["reviewer"])),
+            Moderation::Decide {
                 decision: DecisionDraft::Redirect { .. },
+                seq,
                 ..
             } => Ok(PostReceipt {
-                seq: 41,
+                seq: *seq,
                 delivered_to: vec!["reviewer".into()],
                 to_human: true,
-                notice_seq: None,
+                notice_seq: (*seq == 41).then_some(44),
                 waiting: None,
             }),
-            Moderation::Decide { seq, .. } => Ok(receipt(*seq, &[])),
+            Moderation::Decide { seq, .. } => Ok(PostReceipt {
+                notice_seq: (*seq == 42).then_some(45),
+                ..receipt(*seq, &[])
+            }),
             Moderation::ProposeClose { .. } => Ok(PostReceipt {
                 seq: 77,
                 delivered_to: Vec::new(),
@@ -1865,86 +2240,123 @@ mod tests {
             }),
         });
         let caller = fixture.member_ref(&lead);
-        let routed = call(
-            &hub,
-            &fixture.store,
-            &caller,
-            ROUTE,
-            json!({"seq": 41, "to": ["@reviewer", "human"], "note": "you own correctness"}),
-        )
-        .await
-        .unwrap();
+        let run = async |tool: &str, args: Value| {
+            call(&hub, &fixture.store, &caller, tool, args)
+                .await
+                .unwrap()
+        };
         assert_eq!(
-            routed,
-            json!({"seq": 41, "delivered_to": ["reviewer"], "to_human": true})
+            run(ALLOW, json!({"seq": 40})).await,
+            json!({"seq": 40, "delivered_to": ["reviewer"], "to_human": false})
         );
-        let dismissed = call(
-            &hub,
-            &fixture.store,
-            &caller,
-            DISMISS,
-            json!({"seq": 42.0, "reason": "a duplicate of #41"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(dismissed, json!({"seq": 42}));
-        let proposed = call(
-            &hub,
-            &fixture.store,
-            &caller,
-            CLOSE_ROOM,
-            json!({"summary": "The fix is merged."}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(proposed, json!({"seq": 77}));
-        // A route with no note.
-        call(
-            &hub,
-            &fixture.store,
-            &caller,
-            ROUTE,
-            json!({"seq": 43, "to": ["all"]}),
-        )
-        .await
-        .unwrap();
+        assert_eq!(
+            run(
+                REDIRECT,
+                json!({"seq": 41, "to": ["@reviewer", "human"], "reason": "you own correctness"})
+            )
+            .await,
+            json!({"seq": 41, "delivered_to": ["reviewer"], "to_human": true, "notice_seq": 44})
+        );
+        assert_eq!(
+            run(REFUSE, json!({"seq": 42.0, "reason": "a duplicate of #41"})).await,
+            json!({"seq": 42, "notice_seq": 45})
+        );
+        assert_eq!(
+            run(CLOSE_ROOM, json!({"summary": "The fix is merged."})).await,
+            json!({"seq": 77})
+        );
+        // With the gate switch off the hub writes no decision notice
+        // (`docs/design-m5.md`, section 9.5): the result has no `notice_seq`.
+        assert_eq!(
+            run(
+                REDIRECT,
+                json!({"seq": 43, "to": ["all"], "reason": "all of you"})
+            )
+            .await,
+            json!({"seq": 43, "delivered_to": ["reviewer"], "to_human": true})
+        );
+        assert_eq!(
+            run(REFUSE, json!({"seq": 46, "reason": "no"})).await,
+            json!({"seq": 46})
+        );
 
         let origin = PostOrigin::Member(lead.id.clone());
+        let decide = |seq, decision| Moderation::Decide {
+            origin: origin.clone(),
+            room: fixture.room.id.clone(),
+            seq,
+            decision,
+        };
         assert_eq!(
             *seen.lock().unwrap(),
             [
-                Moderation::Decide {
-                    origin: origin.clone(),
-                    room: fixture.room.id.clone(),
-                    seq: 41,
-                    decision: DecisionDraft::Redirect {
+                decide(40, DecisionDraft::Allow),
+                decide(
+                    41,
+                    DecisionDraft::Redirect {
                         to: vec!["@reviewer".into(), "human".into()],
                         reason: Some("you own correctness".into()),
-                    },
-                },
-                Moderation::Decide {
-                    origin: origin.clone(),
-                    room: fixture.room.id.clone(),
-                    seq: 42,
-                    decision: DecisionDraft::Refuse {
+                    }
+                ),
+                decide(
+                    42,
+                    DecisionDraft::Refuse {
                         reason: Some("a duplicate of #41".into()),
-                    },
-                },
+                    }
+                ),
                 Moderation::ProposeClose {
                     member: lead.id.clone(),
                     summary: "The fix is merged.".into(),
                 },
-                Moderation::Decide {
-                    origin,
-                    room: fixture.room.id.clone(),
-                    seq: 43,
-                    decision: DecisionDraft::Redirect {
+                decide(
+                    43,
+                    DecisionDraft::Redirect {
                         to: vec!["all".into()],
-                        reason: None,
-                    },
-                },
+                        reason: Some("all of you".into()),
+                    }
+                ),
+                decide(
+                    46,
+                    DecisionDraft::Refuse {
+                        reason: Some("no".into()),
+                    }
+                ),
             ]
         );
+    }
+
+    /// A second decision of one message is not a tool error: the message is
+    /// decided, and a moderator that got an error would try again
+    /// (`docs/design-m5.md`, section 7.2).
+    #[tokio::test]
+    async fn already_decided_is_a_result_that_names_the_decider() {
+        let fixture = Fixture::with_moderator().await;
+        let caller = fixture.member_ref(fixture.moderator.as_ref().unwrap());
+        for (tool, args) in [
+            (ALLOW, json!({"seq": 4})),
+            (
+                REDIRECT,
+                json!({"seq": 4, "to": ["reviewer"], "reason": "x"}),
+            ),
+            (REFUSE, json!({"seq": 4, "reason": "x"})),
+        ] {
+            let (hub, rx) = hub();
+            answer_moderation(rx, |_| {
+                Err(HubError::AlreadyDecided {
+                    seq: 4,
+                    by: "human".into(),
+                })
+            });
+            let result = call(&hub, &fixture.store, &caller, tool, args)
+                .await
+                .unwrap();
+            assert_eq!(
+                result,
+                json!({"seq": 4, "already_decided_by": "human",
+                       "note": "message #4 is already decided by \"human\"; nothing is left to do for it"}),
+                "{tool}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1954,11 +2366,17 @@ mod tests {
         let seen = answer_moderation(rx, |_| Ok(receipt(1, &[])));
         let not_moderator = HubError::NotModerator.to_string();
         for (tool, args) in [
-            (ROUTE, json!({"seq": 1, "to": ["reviewer"]})),
-            (DISMISS, json!({"seq": 1, "reason": "no"})),
+            (ALLOW, json!({"seq": 1})),
+            (
+                REDIRECT,
+                json!({"seq": 1, "to": ["reviewer"], "reason": "x"}),
+            ),
+            (REFUSE, json!({"seq": 1, "reason": "no"})),
             (CLOSE_ROOM, json!({"summary": "done"})),
             // The check comes before the check of the arguments.
-            (ROUTE, json!({"from": "lead"})),
+            (REDIRECT, json!({"from": "lead"})),
+            (REFUSE, json!({})),
+            (ALLOW, json!({"seq": "x"})),
         ] {
             for member in [&fixture.implementer, &fixture.reviewer] {
                 let caller = fixture.member_ref(member);
@@ -1990,88 +2408,129 @@ mod tests {
             &hub,
             &fixture.store,
             &fixture.member_ref(&lead),
-            ROUTE,
-            json!({"seq": 1, "to": ["reviewer"]}),
+            REFUSE,
+            json!({"seq": 1, "reason": "x"}),
         )
         .await
         .unwrap_err();
         assert_eq!(error.message, NOT_A_MEMBER_TEXT);
     }
 
+    /// The schemas of `docs/design-m5.md`, section 7.2: each one refuses an
+    /// unknown field, and `redirect` and `refuse` refuse a missing and an
+    /// empty reason with the text of `ReasonRequired` (section 9.4).
     #[tokio::test]
     async fn the_moderator_tools_check_their_arguments_before_the_hub() {
         let fixture = Fixture::with_moderator().await;
         let (hub, rx) = hub();
         let seen = answer_moderation(rx, |_| Ok(receipt(1, &[])));
         let caller = fixture.member_ref(fixture.moderator.as_ref().unwrap());
+        let reason_required = HubError::ReasonRequired.to_string();
         let cases = [
+            (ALLOW, json!({}), "invalid arguments: missing field `seq`"),
             (
-                ROUTE,
-                json!({"to": ["reviewer"]}),
-                "invalid arguments: missing field `seq`",
-            ),
-            (
-                ROUTE,
-                json!({"seq": 1}),
-                "invalid arguments: missing field `to`",
-            ),
-            (
-                ROUTE,
-                json!({"seq": 0, "to": ["reviewer"]}),
+                ALLOW,
+                json!({"seq": 0}),
                 "invalid arguments: seq must be 1 or more",
             ),
             (
-                ROUTE,
-                json!({"seq": "1", "to": ["reviewer"]}),
+                ALLOW,
+                json!({"seq": 1, "to": ["reviewer"]}),
+                "invalid arguments: unknown field `to`",
+            ),
+            (
+                ALLOW,
+                json!({"seq": 1, "reason": "x"}),
+                "invalid arguments: unknown field `reason`",
+            ),
+            (
+                REDIRECT,
+                json!({"to": ["reviewer"], "reason": "x"}),
+                "invalid arguments: missing field `seq`",
+            ),
+            (
+                REDIRECT,
+                json!({"seq": 1, "reason": "x"}),
+                "invalid arguments: missing field `to`",
+            ),
+            (
+                REDIRECT,
+                json!({"seq": 0, "to": ["reviewer"], "reason": "x"}),
+                "invalid arguments: seq must be 1 or more",
+            ),
+            (
+                REDIRECT,
+                json!({"seq": "1", "to": ["reviewer"], "reason": "x"}),
                 "invalid arguments: seq must be an integer",
             ),
             (
-                ROUTE,
-                json!({"seq": 1.5, "to": ["reviewer"]}),
+                REDIRECT,
+                json!({"seq": 1.5, "to": ["reviewer"], "reason": "x"}),
                 "invalid arguments: seq must be an integer",
             ),
             (
-                ROUTE,
-                json!({"seq": 1, "to": []}),
+                REDIRECT,
+                json!({"seq": 1, "to": [], "reason": "x"}),
                 "invalid arguments: to must name at least one member",
             ),
             (
-                ROUTE,
-                json!({"seq": 1, "to": "reviewer"}),
+                REDIRECT,
+                json!({"seq": 1, "to": "reviewer", "reason": "x"}),
                 "invalid arguments: invalid type",
             ),
             (
-                ROUTE,
-                json!({"seq": 1, "to": ["reviewer"], "note": 1}),
-                "invalid arguments: note must be a string",
+                REDIRECT,
+                json!({"seq": 1, "to": ["reviewer"]}),
+                reason_required.as_str(),
             ),
             (
-                ROUTE,
-                json!({"seq": 1, "to": ["reviewer"], "from": "x"}),
+                REDIRECT,
+                json!({"seq": 1, "to": ["reviewer"], "reason": ""}),
+                reason_required.as_str(),
+            ),
+            (
+                REDIRECT,
+                json!({"seq": 1, "to": ["reviewer"], "reason": " \n\t"}),
+                reason_required.as_str(),
+            ),
+            (
+                REDIRECT,
+                json!({"seq": 1, "to": ["reviewer"], "reason": 1}),
+                "invalid arguments: reason must be a string",
+            ),
+            (
+                REDIRECT,
+                json!({"seq": 1, "to": ["reviewer"], "note": "x"}),
+                "invalid arguments: unknown field `note`",
+            ),
+            (
+                REDIRECT,
+                json!({"seq": 1, "to": ["reviewer"], "reason": "x", "from": "x"}),
                 "invalid arguments: unknown field `from`",
             ),
+            (REFUSE, json!({"seq": 1}), reason_required.as_str()),
             (
-                DISMISS,
-                json!({"seq": 1}),
-                "invalid arguments: missing field `reason`",
+                REFUSE,
+                json!({"seq": 1, "reason": ""}),
+                reason_required.as_str(),
             ),
             (
-                DISMISS,
+                REFUSE,
                 json!({"reason": "x"}),
                 "invalid arguments: missing field `seq`",
             ),
             (
-                DISMISS,
+                REFUSE,
                 json!({"seq": -3, "reason": "x"}),
                 "invalid arguments: seq must be 1 or more",
             ),
             (
-                DISMISS,
+                REFUSE,
                 json!({"seq": 1, "reason": null}),
                 "invalid arguments: reason must be a string",
             ),
             (
-                DISMISS,
+                REFUSE,
                 json!({"seq": 1, "reason": "x", "room": "y"}),
                 "invalid arguments: unknown field `room`",
             ),
@@ -2106,35 +2565,46 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty(), "no call reached the hub");
     }
 
+    /// Each error of `docs/design-m5.md`, section 7.2, has the text of the
+    /// hub (section 9.4). `AlreadyDecided` is a result:
+    /// [`already_decided_is_a_result_that_names_the_decider`].
     #[tokio::test]
     async fn each_hub_error_of_a_moderator_tool_gives_its_text() {
         let fixture = Fixture::with_moderator().await;
         let caller = fixture.member_ref(fixture.moderator.as_ref().unwrap());
         let errors: Vec<fn() -> HubError> = vec![
+            || HubError::SessionReplaced,
             || HubError::NotModerator,
+            || HubError::UnknownSeq(99),
             || HubError::NotUndecided {
                 seq: 4,
                 state: crate::model::RoutingState::Addressed,
             },
-            || HubError::AlreadyDecided {
-                seq: 4,
-                by: "lead".into(),
-            },
-            || HubError::NoRouteTarget,
-            || HubError::UnknownSeq(99),
+            || HubError::DecideEarlierFirst { seq: 4, earlier: 2 },
+            || HubError::ReasonRequired,
             || HubError::NoteTooLong { limit: 280 },
-            || HubError::CloseProposalOpen(12),
+            || HubError::NothingToAllow { seq: 4 },
+            || HubError::NoRouteTarget,
+            || HubError::UnknownMember {
+                name: "nobody".into(),
+                members: vec!["impl".into()],
+            },
             || HubError::InvalidRoomState {
                 state: crate::model::RoomState::Closed,
             },
-            || HubError::InvalidArguments("the reason is empty".into()),
+            || HubError::CloseProposalOpen(12),
+            || HubError::InvalidArguments("allow is a decision of the gate".into()),
             || HubError::Stopped,
         ];
         for make in errors {
             let text = make().to_string();
             for (tool, args) in [
-                (ROUTE, json!({"seq": 4, "to": ["reviewer"]})),
-                (DISMISS, json!({"seq": 4, "reason": "x"})),
+                (ALLOW, json!({"seq": 4})),
+                (
+                    REDIRECT,
+                    json!({"seq": 4, "to": ["reviewer"], "reason": "x"}),
+                ),
+                (REFUSE, json!({"seq": 4, "reason": "x"})),
                 (CLOSE_ROOM, json!({"summary": "done"})),
             ] {
                 let (hub, rx) = hub();
@@ -2145,6 +2615,12 @@ mod tests {
                 assert_eq!(error.message, text, "{tool}");
             }
         }
+        // The texts that name a seq name the earlier message and the
+        // decided message.
+        assert_eq!(
+            HubError::DecideEarlierFirst { seq: 4, earlier: 2 }.to_string(),
+            "decide message #2 first: it is an earlier message of the same sender that waits"
+        );
     }
 
     /// The wait for the hub of each moderator tool. The test calls the wait
@@ -2164,16 +2640,22 @@ mod tests {
             kept.len()
         });
         let caller = fixture.member_ref(fixture.moderator.as_ref().unwrap());
-        let route = DecisionDraft::Redirect {
+        let redirect = DecisionDraft::Redirect {
             to: vec!["reviewer".into()],
-            reason: None,
-        };
-        let dismiss = DecisionDraft::Refuse {
             reason: Some("x".into()),
         };
-        for decision in [route, dismiss] {
+        let refuse = DecisionDraft::Refuse {
+            reason: Some("x".into()),
+        };
+        for (decision, tool) in [
+            (DecisionDraft::Allow, ALLOW),
+            (redirect, REDIRECT),
+            (refuse, REFUSE),
+        ] {
             let start = tokio::time::Instant::now();
-            let error = decide(&hub, &caller, 4, decision).await.unwrap_err();
+            let Err(error) = decide(&hub, &caller, 4, decision, tool).await else {
+                panic!("{tool} got an answer");
+            };
             assert_eq!(error.message, DECIDE_TIMEOUT_TEXT);
             let waited = start.elapsed();
             assert!(waited >= ANSWER_LIMIT, "{waited:?}");
@@ -2187,7 +2669,7 @@ mod tests {
         assert_eq!(error.message, DECIDE_TIMEOUT_TEXT);
         assert!(start.elapsed() >= ANSWER_LIMIT);
         drop(hub);
-        assert_eq!(keeper.await.unwrap(), 3);
+        assert_eq!(keeper.await.unwrap(), 4);
     }
 
     #[tokio::test]
@@ -2237,10 +2719,8 @@ mod tests {
         // Block 0: `send`. Block 1: the result of `members`. Block 2: `read_log`.
         assert_eq!(specs[0].input_schema, blocks[0]);
         assert_eq!(specs[2].input_schema, blocks[2]);
-        assert_eq!(
-            specs[1].input_schema,
-            json!({"type": "object", "additionalProperties": false, "properties": {}})
-        );
+        // `members` has the schema of `docs/design-m5.md`, section 7.3:
+        // `the_m5_schemas_and_descriptions_are_the_texts_of_design_m5_7`.
         assert_eq!(
             blocks[2]["properties"]["limit"]["maximum"],
             json!(MAX_LOG_LIMIT)
@@ -2290,22 +2770,139 @@ mod tests {
             .collect()
     }
 
+    /// `close_room` keeps its schema of `docs/design-m2.md`, section 8. The
+    /// schemas of `route` and `dismiss` of that block are gone.
     #[test]
-    fn the_moderator_schemas_are_the_schemas_of_design_m2_8() {
+    fn close_room_has_the_schema_of_design_m2_8() {
         let schemas = design_m2_8_schemas();
-        let specs = tool_specs();
         assert_eq!(schemas.len(), 3);
-        for (spec, schema) in specs[3..].iter().zip(&schemas) {
-            assert_eq!(&spec.input_schema, schema, "{}", spec.name);
+        let specs = tool_specs();
+        let close = specs.iter().find(|spec| spec.name == CLOSE_ROOM).unwrap();
+        assert_eq!(close.input_schema, schemas[2]);
+    }
+
+    /// The section of `docs/design-m5.md` that starts at `start` and ends
+    /// at `end`.
+    fn design_m5_section(start: &str, end: &str) -> &'static str {
+        let design = include_str!("../../../docs/design-m5.md");
+        let from = design.find(start).unwrap();
+        let to = from + design[from..].find(end).unwrap();
+        &design[from..to]
+    }
+
+    /// The JSON values of the first code block of a section, with no comment
+    /// line.
+    fn json_values(section: &str) -> Vec<Value> {
+        let block = section.split("```json").nth(1).unwrap();
+        let block = &block[..block.find("```").unwrap()];
+        let json: String = block
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        serde_json::Deserializer::from_str(&json)
+            .into_iter::<Value>()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// The text between the first two quotes after `mark` in `section`.
+    fn quoted_after(section: &str, mark: &str) -> String {
+        let rest = &section[section.find(mark).unwrap() + mark.len()..];
+        let rest = &rest[rest.find('"').unwrap() + 1..];
+        rest[..rest.find("\"\n").unwrap()].to_owned()
+    }
+
+    /// The schemas and the descriptions of the tools that M5 changes are the
+    /// texts of `docs/design-m5.md`, sections 7.1 to 7.3. A CLI shows them to
+    /// the model as they are.
+    #[test]
+    fn the_m5_schemas_and_descriptions_are_the_texts_of_design_m5_7() {
+        let specs = tool_specs();
+        let spec = |name: &str| specs.iter().find(|spec| spec.name == name).unwrap();
+        // 7.1: the description of `send`. The schema does not change.
+        let send_section = design_m5_section("### 7.1 `send`", "### 7.2 ");
+        assert_eq!(
+            spec(SEND).description,
+            quoted_after(send_section, "The description of the tool becomes:")
+        );
+        // 7.2: the three schemas, in order, and the three descriptions.
+        let decide_section = design_m5_section("### 7.2 `allow`", "### 7.3 ");
+        let schemas = json_values(decide_section);
+        assert_eq!(schemas.len(), 3);
+        for (name, schema) in [ALLOW, REDIRECT, REFUSE].into_iter().zip(&schemas) {
+            assert_eq!(&spec(name).input_schema, schema, "{name}");
+            assert_eq!(
+                spec(name).description,
+                quoted_after(decide_section, &format!("- `{name}`:")),
+                "{name}"
+            );
         }
+        for schema in &schemas[1..] {
+            assert_eq!(
+                schema["properties"]["reason"]["maxLength"],
+                json!(crate::model::MAX_NOTE_CHARS)
+            );
+        }
+        // 7.3: the schema of `members`.
+        let members_section = design_m5_section("### 7.3 `members`", "### 7.4 ");
         assert_eq!(
-            schemas[0]["properties"]["note"]["maxLength"],
-            json!(crate::model::MAX_NOTE_CHARS)
+            json_values(members_section),
+            [spec(MEMBERS).input_schema.clone()]
         );
-        assert_eq!(
-            schemas[1]["properties"]["reason"]["maxLength"],
-            json!(crate::model::MAX_NOTE_CHARS)
-        );
+        // The tool list of the moderator in 7 is the order of the code.
+        let list = design_m5_section("## 7. Bus tools", "### 7.1 ");
+        let names: Vec<String> = MODERATOR_TOOL_NAMES
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect();
+        assert!(list.contains(&names.join(", ")), "{list}");
+    }
+
+    /// The tool and parameter names of the card text of the moderator are
+    /// the names of the tools (review of PR #405): `allow(seq)`,
+    /// `redirect(seq, to, reason)`, `refuse(seq, reason)` and
+    /// `read_log(since_seq: seq - 1, limit: 1)`.
+    #[test]
+    fn the_card_of_the_moderator_names_the_tools_and_their_parameters() {
+        let card = include_str!("../../templates/moderator_card.txt");
+        let specs = tool_specs();
+        let parameters = |name: &str| -> Vec<String> {
+            let spec = specs.iter().find(|spec| spec.name == name).unwrap();
+            spec.input_schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        for (call, name, names) in [
+            ("allow(seq)", ALLOW, vec!["seq"]),
+            (
+                "redirect(seq, to, reason)",
+                REDIRECT,
+                vec!["seq", "to", "reason"],
+            ),
+            ("refuse(seq, reason)", REFUSE, vec!["seq", "reason"]),
+            (
+                "read_log(since_seq: seq - 1, limit: 1)",
+                READ_LOG,
+                vec!["since_seq", "limit"],
+            ),
+        ] {
+            assert!(card.contains(call), "the card has no {call}");
+            let known = parameters(name);
+            for parameter in names {
+                assert!(
+                    known.iter().any(|key| key == parameter),
+                    "{name} {parameter}"
+                );
+            }
+        }
+        assert!(card.contains("close_room"));
+        for gone in ["route(", "dismiss("] {
+            assert!(!card.contains(gone), "{gone}");
+        }
     }
 
     // After issue #65 no function of `bus_mcp/` returns the stub variant of

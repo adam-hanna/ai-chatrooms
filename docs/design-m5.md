@@ -602,6 +602,28 @@ The rule in one sentence: the gate controls which messages start a turn of anoth
 - a message that waits or was refused, for a reader that is not its sender and not the moderator;
 - a message that has a `pending` or `in_turn` delivery for the reader: it comes as a delivery. Without this rule a new session of the moderator (section 10.2) would read each waiting message and each pending message for it two times.
 
+### 7.5 As built (issue 3.2)
+
+- **The note of a `send` that waits.** The result of 7.1 also has `note`, a text that tells the agent not to send the message again (`tools::waiting_note`). It is absent when `waiting` is absent:
+
+  | `waiting` | `note` |
+  | --- | --- |
+  | `"moderator"` | `the message waits for the decision of the moderator; do not send it again` |
+  | `"moderator_unavailable"` | `the message waits for a decision; the moderator cannot run now. Do not send it again` |
+  | `"no_moderator"` | `the message waits for the decision of the human: the room has no moderator. Do not send it again` |
+
+- **`AlreadyDecided` is a result, not a tool error.** A second call for one message comes after a timeout of the bus, or when a CLI gives one tool call two times (Codex can). A tool error would make the moderator try again. So `allow`, `redirect` and `refuse` answer `AlreadyDecided { seq, by }` with `{"seq": 41, "already_decided_by": "lead", "note": "message #41 is already decided by \"lead\"; nothing is left to do for it"}` (`tools::already_decided`), with the switch on and off. Each other error of 7.2 is a tool error with the text of the hub.
+- **A missing reason.** `redirect` and `refuse` answer a missing reason, an empty reason and a reason of only white space with the text of `ReasonRequired`, before the hub. `null` and a reason that is not a string give `invalid arguments: reason must be a string`. The hub checks the length (`NoteTooLong`).
+- **The results.** `allow` gives `seq`, `delivered_to` and `to_human`. `redirect` gives the same and `notice_seq`. `refuse` gives `seq` and `notice_seq`. With the switch off the hub writes no decision notice, so `notice_seq` is absent.
+- **The order of the checks.** A decision tool reads the member row first (`NotModerator`, `NOT_A_MEMBER_TEXT`), then its arguments, then sends `HubCommand::Decide` with `PostOrigin::Member` of the token. The hub then refuses a session that was replaced (`SessionReplaced`).
+- **The new descriptions.** The design gives no text for these two, so the code has:
+  - `members`: "List the members of the room with their name, role, kind, provider and state, and which one is the moderator. With prompts true, also the full prompt of each agent."
+  - `read_log`: "Read the messages of the room in seq order. With since_seq, the messages after it. Without it, the last messages. A message that waits for a decision of the moderator, or that was refused, has an empty body and `withheld`, unless you sent it."
+- **`members(prompts: true)`.** Each row with the kind `agent` gets `prompt`, the moderator too. The row of the human gets none. The prompt is the stored text with no cut, as the card has it.
+- **`read_log`.** The rule of 7.4 reads `routing_state`: `needs_routing` and `needs_human` give `"withheld": "waiting"`, `dismissed` gives `"withheld": "refused"`. A `dismissed` message of M2 to M4 is thus withheld too. Each other state (also `capped`) is readable. The rule has no switch. The reader is the moderator when its row is the active row with `is_moderator`.
+- **`Store::messages_before`.** One query (`MESSAGES_BEFORE` in `store/read.rs`) applies both rules of 7.4, so `count` counts the messages that the reader gets. **The two rules have the switch of the gate** (`Store::gate`, section 9.5): with the switch off the read is the M4 read. The second rule changes what a test of M1 to M4 sees, so it is a fifth store rule with two forms (section 8.2): `tests/m3_scenario.rs` asserts that the first turn of Start fresh holds a message that is also a `pending` delivery of the reader (`fresh.contains("f: the lost task body")`). Issue 4.1 removes the switch and changes that assertion: with the rule, the message comes only as the delivery of the next turn.
+- **The bus has no switch.** The tool names, the results and the `read_log` rule are the same with the switch on and off. No test of M1 to M4 reads a withheld body with `read_log`.
+
 ## 8. Store
 
 ### 8.1 The migration

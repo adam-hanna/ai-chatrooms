@@ -977,6 +977,11 @@ impl ServerHandler for BusHandler {
     }
 }
 
+/// The bus tools with the gate switch on (`docs/design-m5.md`, section 7),
+/// over HTTP with the real hub. It uses the helpers of `tests`.
+#[cfg(test)]
+mod gate_tests;
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
@@ -1016,11 +1021,11 @@ mod tests {
         url.expose().rsplit('/').next().unwrap().to_owned()
     }
 
-    fn object(value: Value) -> JsonObject {
+    pub(super) fn object(value: Value) -> JsonObject {
         value.as_object().unwrap().clone()
     }
 
-    async fn connect(url: &BusUrl) -> RunningService<RoleClient, ()> {
+    pub(super) async fn connect(url: &BusUrl) -> RunningService<RoleClient, ()> {
         ().serve(StreamableHttpClientTransport::from_uri(
             url.expose().to_owned(),
         ))
@@ -1028,7 +1033,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn call_tool(
+    pub(super) async fn call_tool(
         client: &RunningService<RoleClient, ()>,
         name: &'static str,
         args: Value,
@@ -1040,7 +1045,7 @@ mod tests {
     }
 
     /// The text of the first content block.
-    fn text(result: &CallToolResult) -> String {
+    pub(super) fn text(result: &CallToolResult) -> String {
         serde_json::to_value(result).unwrap()["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -2624,7 +2629,7 @@ mod tests {
     }
 
     /// A link of the hub that does nothing: the test has no supervisor.
-    struct NoSupervisor;
+    pub(super) struct NoSupervisor;
 
     impl crate::hub::SupervisorLink for NoSupervisor {
         fn member_added(&self, _member: MemberId) {}
@@ -2634,7 +2639,7 @@ mod tests {
 
     /// Calls a tool, checks that it answers in less than `ANSWER_LIMIT`, and
     /// returns its result.
-    async fn timed_call(
+    pub(super) async fn timed_call(
         client: &RunningService<RoleClient, ()>,
         name: &'static str,
         args: Value,
@@ -2647,7 +2652,7 @@ mod tests {
     }
 
     /// The tool names of `tools/list` for a client.
-    async fn listed_names(client: &RunningService<RoleClient, ()>) -> Vec<String> {
+    pub(super) async fn listed_names(client: &RunningService<RoleClient, ()>) -> Vec<String> {
         client
             .list_all_tools()
             .await
@@ -2657,10 +2662,12 @@ mod tests {
             .collect()
     }
 
-    /// The moderator tools over HTTP, with the real hub (`docs/design-m2.md`,
-    /// section 8): the tool lists, the results of `route`, `dismiss` and
-    /// `close_room`, `NotModerator`, `AlreadyDecided`, `send` to `all`, and no
-    /// token in a log line.
+    /// The moderator tools over HTTP, with the real hub and the gate switch
+    /// off (`docs/design-m2.md`, section 8; `docs/design-m5.md`, section 9.5):
+    /// the tool lists, the results of `redirect`, `refuse` and `close_room`
+    /// (the M2 route and dismiss of the hub), `allow` with the error of the
+    /// hub, `NotModerator`, `AlreadyDecided`, `send` to `all`, and no token in
+    /// a log line. `gate_tests` has the same tools with the switch on.
     #[tokio::test]
     async fn the_moderator_tools_work_over_http_with_the_real_hub() {
         let capture = capture_trace();
@@ -2717,8 +2724,12 @@ mod tests {
 
             // Another agent gets `NotModerator`, also with a valid seq.
             for (tool, args) in [
-                ("route", json!({"seq": asked, "to": ["reviewer"]})),
-                ("dismiss", json!({"seq": asked, "reason": "no"})),
+                ("allow", json!({"seq": asked})),
+                (
+                    "redirect",
+                    json!({"seq": asked, "to": ["reviewer"], "reason": "x"}),
+                ),
+                ("refuse", json!({"seq": asked, "reason": "no"})),
                 ("close_room", json!({"summary": "done"})),
             ] {
                 let refused = timed_call(&agent, tool, args).await;
@@ -2726,10 +2737,18 @@ mod tests {
                 assert_eq!(text(&refused), HubError::NotModerator.to_string(), "{tool}");
             }
 
+            // With the switch off the hub of M4 refuses `allow`.
+            let allowed = timed_call(&moderator, "allow", json!({"seq": asked})).await;
+            assert_eq!(allowed.is_error, Some(true));
+            assert!(
+                text(&allowed).starts_with("invalid arguments: allow is a decision of the gate"),
+                "{}",
+                text(&allowed)
+            );
             let routed = timed_call(
                 &moderator,
-                "route",
-                json!({"seq": asked, "to": ["reviewer"], "note": "you own correctness"}),
+                "redirect",
+                json!({"seq": asked, "to": ["reviewer"], "reason": "you own correctness"}),
             )
             .await;
             assert_eq!(routed.is_error, Some(false), "{}", text(&routed));
@@ -2737,22 +2756,23 @@ mod tests {
                 routed.structured_content,
                 Some(json!({"seq": asked, "delivered_to": ["reviewer"], "to_human": false}))
             );
-            // The first decision wins.
-            let again =
-                timed_call(&moderator, "route", json!({"seq": asked, "to": ["human"]})).await;
-            assert_eq!(again.is_error, Some(true));
+            // The first decision wins. A second call is a result, not an
+            // error (`docs/design-m5.md`, section 7.2).
+            let again = timed_call(
+                &moderator,
+                "redirect",
+                json!({"seq": asked, "to": ["human"], "reason": "x"}),
+            )
+            .await;
+            assert_eq!(again.is_error, Some(false));
             assert_eq!(
-                text(&again),
-                HubError::AlreadyDecided {
-                    seq: asked,
-                    by: "lead".into()
-                }
-                .to_string()
+                again.structured_content,
+                Some(tools::already_decided(asked, "lead"))
             );
 
             let dismissed = timed_call(
                 &moderator,
-                "dismiss",
+                "refuse",
                 json!({"seq": duplicate, "reason": "the same question as before"}),
             )
             .await;
