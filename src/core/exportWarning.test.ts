@@ -22,7 +22,7 @@ describe("the export warning (docs/design-m4.md, section 8.2)", () => {
   // docs/design-m5.md, section 12.1: the export is the view of the human.
   test("the text names the prompts and what some agents could not read", () => {
     expect(EXPORT_WARNING).toContain("the prompt of each agent");
-    expect(EXPORT_WARNING).toContain("each message and each reason of a gate decision");
-    expect(EXPORT_WARNING).toContain("some agents could not read");
+    expect(EXPORT_WARNING).toContain("each message and the reason of each gate decision");
+    expect(EXPORT_WARNING).toContain("other agents could not read");
   });
 });

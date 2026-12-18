@@ -334,7 +334,7 @@ fn markdown_has_each_part_of_the_export() {
     );
     // The facts of M5: no active moderator in this room, and the counts.
     assert!(text.contains(
-        "- Moderator: none. Each message of an agent to another agent waits for the human.\n"
+        "- Moderator: none. From the gate notice in the timeline on (or from the start of the room when it has no gate notice), each message of an agent to another agent waits for the human.\n"
     ));
     assert!(text.contains("- Turns: 0, of them 0 turns of the moderator\n"));
     assert!(text.contains("routing timeout 300 s, 120 turns of the moderator in an hour, 5 waiting messages for each agent\n"));
@@ -804,7 +804,9 @@ fn markdown_shows_each_gate_decision_next_to_its_message() {
     }
     assert!(block_of(&text, 1).contains("routing addressed*\n"));
     // The room events of M5, with the names of the members.
-    assert!(text.contains("*#0 room event: moderator\\_set, member \"lead\", replaced true ("));
+    assert!(text.contains(
+        "*#0 room event: moderator\\_set, member \"lead\", replaced true. The moderator was replaced: \"lead\" runs in a new session, with the settings of the member table. The file keeps no earlier settings. ("
+    ));
     let earlier = text
         .lines()
         .find(|line| line.contains("earlier\\_moderator\\_replaced"))
@@ -813,6 +815,7 @@ fn markdown_shows_each_gate_decision_next_to_its_message() {
         "member \"lead\"",
         "worktreePath \"/work/repo/.aichatrooms/worktrees/lead\"",
         "branch \"aichatrooms/r/lead\"",
+        ". The app replaced the moderator of an earlier version: \"lead\" runs in a new session, with no worktree, on the preset ask. Its earlier worktree and branch stay on disk. The app does not delete them. (",
     ] {
         assert!(earlier.contains(part), "{earlier}");
     }
@@ -917,5 +920,42 @@ fn json_has_each_gate_decision_and_the_m5_rows() {
     assert_eq!(
         events[1]["kind"],
         json!({ "type": "moderator_set", "member": "m-lead", "replaced": true })
+    );
+}
+
+/// Review of PR #420, P2-1: a room of an earlier version. Its message of an
+/// agent to another agent before the gate notice was delivered with no gate
+/// decision. The file says from which line the gate applies, in the facts
+/// of the room, in the line of the gate notice and in the text under the
+/// timeline, so that the history does not contradict the facts.
+#[test]
+fn a_room_of_an_earlier_version_says_where_the_gate_starts() {
+    let mut export = export();
+    export.events.push(RoomEvent {
+        id: 3,
+        room_id: RoomId::from("room-1"),
+        at_seq: 2,
+        kind: RoomEventKind::GateNotice,
+        created_at: 951_782_404_000,
+    });
+    let text = render(ExportFormat::Markdown, &export, &[Vec::new()]);
+    assert!(text.contains(
+        "- Moderator: none. From the gate notice in the timeline on (or from the start of the room when it has no gate notice), each message of an agent to another agent waits for the human.\n"
+    ));
+    let line = "*#2 room event: gate\\_notice. From here on, each message of an agent to another agent waits for a gate decision. A message before this line was delivered with no gate decision. (2000-02-29T00:00:04Z)*";
+    assert!(text.contains(line), "{text}");
+    // The message of `impl` to `review` of the earlier version comes first,
+    // with its state and its decision of M4 (no gate decision).
+    let message = text
+        .find("### #2 \"impl\" to \"human\", \"review\" (task)")
+        .unwrap();
+    assert!(message < text.find(line).unwrap());
+    assert!(text.contains("*#2 decision by \"review\": route to \"human\""));
+    assert!(!text.contains("gate decision by"));
+    let legend = super::markdown::LEGEND;
+    assert!(legend.contains("before the `gate_notice` line"));
+    assert!(legend.contains("Deliver, Redirect and Dismiss"));
+    assert!(
+        legend.contains("Only the sender, the moderator and the human read a decision notice.")
     );
 }

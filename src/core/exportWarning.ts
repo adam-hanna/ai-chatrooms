@@ -11,4 +11,4 @@
 
 /** The text that the Export control shows before the save panel opens. */
 export const EXPORT_WARNING =
-  "The export holds the full transcripts of the agents and the prompt of each agent: file contents, command output, paths and branch names. It also holds each message and each reason of a gate decision, also those that some agents could not read. It can hold secrets, for example keys in a file that an agent read. Check it before you share it.";
+  "The export holds the full transcripts of the agents and the prompt of each agent: file contents, command output, paths and branch names. It also holds each message and the reason of each gate decision, also those that other agents could not read: a message that waits or that was refused, and a decision notice. It can hold secrets, for example keys in a file that an agent read. Check it before you share it.";

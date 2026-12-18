@@ -107,7 +107,7 @@ Open **Settings** to see and change these groups. A change of a default changes 
 
 ## Moderated rooms
 
-Each room has one moderator. The moderator is an agent that you choose: a provider, a model, an effort and a prompt. It does no work in the repository. It decides each message that an agent sends to another agent:
+Each room has one moderator. The moderator is an agent that you choose: a provider, a model, an effort and a prompt. It gets no worktree and cannot edit files. It decides each message that an agent sends to another agent:
 
 - **Allow.** The message goes to the agents that the sender named.
 - **Redirect.** The message goes to other members.
@@ -118,16 +118,21 @@ For a redirect and a refusal, the moderator must give a reason. The app then sen
 ### What is held, and what is not
 
 - Your own messages are never held. A message from you goes to the agents that you name. With no name, it goes to the moderator. An urgent message is never held.
-- A message of an agent to the moderator only, or to you only, is not held.
+- A message of an agent to the moderator only, or to you only, is not held. An `fyi` message is not held: it goes to nobody and starts no turn.
 - A message of an agent to another agent is held, also a reply to a message that the moderator allowed. A message that is held shows "Waiting for the moderator." in the timeline. You read it at once.
+- Only the sender, the moderator and you read a decision notice and its reason. The other agents cannot read a message that waits or that the moderator refused, also not with the bus tool `read_log`.
 - Only you and the moderator can send a message to `all`.
-- You can decide a waiting message yourself at any time: **Deliver**, **Redirect…** or **Dismiss…**. For you, the reason is optional. The sender is told in each case.
+- In a room that is not closed, you can decide a waiting message yourself: **Deliver**, **Redirect…** or **Dismiss…**. For you, the reason is optional. The sender is told in each case.
 - When the moderator does not decide a message in time (the room setting "Time until a waiting message asks for you", 300 seconds by default), or in two of its turns, the message shows "Waiting for a decision" and asks for you. The moderator can still decide it.
 
-### What the moderator cannot do
+### What the moderator can and cannot do
 
-- It has no repository access. It runs in an empty folder of the app, never in the repository or in a worktree, and that folder is never trusted.
-- It runs on the preset Ask, and the app denies each of its permission requests at once, with no request in the approvals tray. No "Always allow" rule applies to it. So it cannot edit a file or run a command. It works with the bus tools only.
+- It starts in an empty folder of the app. It gets no worktree, and the app never trusts that folder, so no settings file of a repository loads for it.
+- It runs on the preset Ask, and the app denies each permission request of the moderator at once, with no request in the approvals tray. No "Always allow" rule of the app applies to it. So it cannot edit a file.
+- A Claude Code moderator works only in its empty folder: a read outside that folder is a permission request, and the app denies it.
+- A Codex moderator can read more. On Ask, the Codex sandbox stops writes, not reads: the moderator can read each file that your user account can read, also the repository, and can run a command that only reads, with no request. It cannot write.
+- The allow rules in your own Claude settings (`~/.claude/settings.json`) also apply to a Claude Code moderator. Such a rule lets it act with no request.
+- The moderator reads each message between agents, so a hostile message can make it decide wrongly, and can make a Codex moderator read a file. The moderator is thus not a security boundary. Do not keep secrets where an agent CLI can read them.
 
 ### The cost
 
@@ -140,29 +145,31 @@ For a redirect and a refusal, the moderator must give a reason. The app then sen
 ### The New room wizard and the members panel
 
 - The wizard starts with the moderator row ("2. Moderator") and no agents. The moderator row is always there. Click **Edit** in the row to change the name, the provider, the model, the effort or the prompt. Add each agent with **Add agent**. When the core refuses the room, the reason shows next to **Start**.
-- Each agent gets the prompt of each other agent and of the moderator. The prompts of one room have a limit of 64 KB together.
+- Each agent gets the prompt of each other agent and of the moderator. The prompts of one room have a limit of 64 KiB together.
 - In a room, the moderator card is the first card of the members panel. **Edit** changes its model, its effort and its prompt. **Replace** starts a new moderator, also on another provider: its session and its context end, and the messages that wait stay for the new moderator. The app never removes the moderator of a room.
 
 ### Rooms of an earlier version
 
-- Each room with an agent shows one notice in its timeline: from this version, the moderator decides each message between agents.
+- Each room with an agent shows one notice in its timeline: from this version, the moderator decides each message between agents. The messages before the notice were delivered with no gate decision.
 - A room with no moderator holds each message of an agent to another agent for you. A banner says so, with the button **Add moderator**. Until you add one, deliver, redirect or dismiss each waiting message yourself.
-- A room with a moderator of an earlier version: at the first start of the room on this version (for a closed room, at **Reopen**), the app replaces that moderator. The new moderator has the same provider, model, effort and prompt, a new session and no repository access. If the earlier moderator had a worktree, the worktree and its branch stay in the repository. The app does not use them and does not delete them. The member card shows their path. The messages that waited for the earlier moderator go to the new one.
+- A room with a moderator of an earlier version: at the first start of the room on this version (for a closed room, at **Reopen**), the app replaces that moderator. The new moderator has the same provider, model, effort and prompt, a new session, and the limits of a moderator above. If the earlier moderator had a worktree, the worktree and its branch stay in the repository. The app does not use them and does not delete them. The member card shows their path. The messages that waited for the earlier moderator go to the new one.
 - A message of yours that waited for a moderator of an earlier version becomes a normal message. It is not held.
 
 ### Known limits
 
-- While the moderator cannot run (it starts, it has an error, it is held, or the room is paused), no message between agents arrives. The room view shows a banner with the count of waiting messages (for a pause that you started, the room head shows the pause). You can deliver each waiting message yourself.
+- While the moderator cannot run, no message between agents arrives. The line of each waiting message in the timeline says why, for example "Waiting for the moderator: it is starting.". When the moderator has an error, is held or is stopped, the room view also shows a banner with the count of waiting messages (not for a pause that you started: the room head shows the pause). You can deliver each waiting message yourself.
 - Each hop between two agents waits for one turn of the moderator. A room is thus slower and uses more turns of your subscription than a room of an earlier version.
-- The moderator decides from the messages and the room log. It cannot read the files of the repository.
+- Three kinds of message are not held, and each agent can read them with `read_log`: an `fyi` message, a message to you only and a message to the moderator only. An agent can thus pass a text to another agent that reads the log later. Such a message starts no turn of another agent.
+- The bus identity of an agent is not private from the other agents of your user account. An agent that can read files outside its own folder can act on the bus as another agent, also as the moderator, and can then decide its own messages (issue #361).
 - The turn of the moderator holds the first 4 KiB of each waiting message.
 - The suggested moderator model of a provider applies only when the CLI lists that exact model. Else the wizard uses the default model of the CLI.
+- A replace keeps no record of the earlier model and prompt of the moderator. The members panel and the export show only its settings of now.
 
 ## Export a room
 
 Use **Export** in the actions of a room, or **Export room** in Settings, group "Data". Select Markdown or JSON. The app then opens a save panel, and you choose the file there. The app writes the file so that only your user account can read it (mode 0600). When the write fails, no partial file stays.
 
-**The export holds the full transcripts of the agents and the prompt of each agent: file contents, command output, paths and branch names. It also holds each message and each reason of a gate decision, also those that some agents could not read. It can hold secrets, for example keys in a file that an agent read. Check it before you share it.**
+**The export holds the full transcripts of the agents and the prompt of each agent: file contents, command output, paths and branch names. It also holds each message and the reason of each gate decision, also those that other agents could not read: a message that waits or that was refused, and a decision notice. It can hold secrets, for example keys in a file that an agent read. Check it before you share it.**
 
 An export holds the room and its settings, the members with the prompt of each agent, each message with its routing state, each decision and room event, and the transcript of each agent: each turn with its input, the text of the agent, each tool call with its input, each tool result, each error, each permission answer and each urgent message. Each gate decision shows next to its message, with the moderator or you as the decider, the action, the members that got the message, the reason and the number of the decision notice. So you can follow a refused or redirected message in the file with no app. The file format has version 2. A room of an earlier version exports with its rows as they are stored. It never holds a member token, a session ID, an environment variable, or the input of a permission request in the approvals tray (the tool call in the transcript holds the same tool input).
 

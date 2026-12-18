@@ -28,8 +28,8 @@ use std::fmt::Write as _;
 
 use super::{Cursor, EXPORT_WARNING, FORMAT_NAME, FORMAT_VERSION, Header, Item, Names, Writer};
 use crate::model::{
-    DecisionAction, Member, MemberId, MemberKind, Message, MessageKind, RoomEvent, RoutingDecision,
-    RoutingState, Seq,
+    DecisionAction, Member, MemberId, MemberKind, Message, MessageKind, RoomEvent, RoomEventKind,
+    RoutingDecision, RoutingState, Seq,
 };
 use crate::store::{RoomExport, TurnExport};
 use crate::supervisor::turn_input::quote;
@@ -165,7 +165,54 @@ impl MarkdownWriter {
                 let _ = write!(line, ", {}", parts.join(", "));
             }
         }
+        if let Some(meaning) = self.meaning(&event.kind) {
+            let _ = write!(line, ". {meaning}");
+        }
         let _ = write!(out, "*{line} ({})*\n\n", super::utc_time(event.created_at));
+    }
+
+    /// The meaning of a room event of M5 in words, for a reader with no app
+    /// (`docs/design-m5.md`, sections 8.1, 13.4 and 13.6). `None` for each
+    /// other event: its type and its fields say enough.
+    fn meaning(&self, kind: &RoomEventKind) -> Option<String> {
+        match kind {
+            RoomEventKind::GateNotice => Some(
+                "From here on, each message of an agent to another agent waits for a gate \
+                 decision. A message before this line was delivered with no gate decision."
+                    .to_owned(),
+            ),
+            RoomEventKind::ModeratorSet {
+                member,
+                replaced: false,
+            } => Some(format!("{} is the moderator now.", self.name(member))),
+            RoomEventKind::ModeratorSet {
+                member,
+                replaced: true,
+            } => Some(format!(
+                "The moderator was replaced: {} runs in a new session, with the settings of the \
+                 member table. The file keeps no earlier settings.",
+                self.name(member)
+            )),
+            RoomEventKind::EarlierModeratorReplaced {
+                member,
+                worktree_path,
+                ..
+            } => {
+                let mut text = format!(
+                    "The app replaced the moderator of an earlier version: {} runs in a new \
+                     session, with no worktree, on the preset ask.",
+                    self.name(member)
+                );
+                if worktree_path.is_some() {
+                    text.push_str(
+                        " Its earlier worktree and branch stay on disk. The app does not delete \
+                         them.",
+                    );
+                }
+                Some(text)
+            }
+            _ => None,
+        }
     }
 
     /// A field of a room event: a member ID as the quoted name, a text as a
@@ -294,8 +341,9 @@ impl Writer for MarkdownWriter {
                 let _ = writeln!(out, "- Moderator: {}", inline(&quote(&member.name)));
             }
             None => out.push_str(
-                "- Moderator: none. Each message of an agent to another agent waits for the \
-                 human.\n",
+                "- Moderator: none. From the gate notice in the timeline on (or from the start \
+                 of the room when it has no gate notice), each message of an agent to another \
+                 agent waits for the human.\n",
             ),
         }
         let _ = writeln!(
@@ -393,7 +441,11 @@ impl Writer for MarkdownWriter {
 pub(crate) const LEGEND: &str = "Each message shows its routing state. A decision is the italic line right \
      after its message. A gate decision names the decider (the moderator or the human), the action \
      (allow, redirect or refuse), the members that got the message, the reason, and the number of \
-     the decision notice: the message of the kind `decision` that told the sender.\n\n";
+     the decision notice: the message of the kind `decision` that told the sender. Only the \
+     sender, the moderator and the human read a decision notice. In the app, the buttons Deliver, \
+     Redirect and Dismiss of the human give allow, redirect and refuse by \"human\", and Continue \
+     of a message of an agent to another agent that the depth cap held gives allow by \"human\". A message of an agent to another agent before the `gate_notice` line of a room of an \
+     earlier version was delivered with no gate decision.\n\n";
 
 /// The routing state of a message. A state in which the message waits or
 /// got no delivery has its meaning (`docs/design-m5.md`, section 4.2).

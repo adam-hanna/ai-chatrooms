@@ -462,7 +462,7 @@ async fn each_format_holds_the_full_transcripts_and_no_secret() {
     // notice, the room has no moderator, and each agent has its prompt.
     assert!(text.contains("Format `aichatrooms.room-export`, version 2."));
     assert!(text.contains(
-        "- Moderator: none. Each message of an agent to another agent waits for the human.\n"
+        "- Moderator: none. From the gate notice in the timeline on (or from the start of the room when it has no gate notice), each message of an agent to another agent waits for the human.\n"
     ));
     assert!(!text.contains("gate decision by"));
     assert!(text.contains("## Prompts\n\n### \"impl\"\n\n```\nthe prompt\n```\n"));
@@ -1657,7 +1657,7 @@ mod m5 {
             timed_out[2]
         )));
         assert!(
-            text.contains("room event: moderator\\_set, member \"lead\", replaced true"),
+            text.contains("room event: moderator\\_set, member \"lead\", replaced true. The moderator was replaced:"),
             "{text}"
         );
 
@@ -1873,6 +1873,10 @@ mod m5 {
             "{event}"
         );
         assert!(event.contains("worktreePath \""), "{event}");
+        assert!(
+            event.contains("The app replaced the moderator of an earlier version: \"lead\" runs in a new session, with no worktree, on the preset ask. Its earlier worktree and branch stay on disk."),
+            "{event}"
+        );
         let human = block_of(&text, human_task);
         assert!(human.contains("routing addressed*"), "{human}");
         assert!(!human.contains("decision by"), "{human}");
