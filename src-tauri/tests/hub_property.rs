@@ -108,7 +108,7 @@ use ai_chatrooms::model::{
     WaitReason,
 };
 use ai_chatrooms::store::{
-    DATABASE_FILE, InputOutcome, NewTurn, RecoveryReport, Store, StoreError,
+    DATABASE_FILE, InputOutcome, NewMessage, NewTurn, RecoveryReport, Store, StoreError,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -5474,6 +5474,36 @@ enum Op2 {
     OldSessionFinish {
         outcome: Outcome,
     },
+    /// With `send` a gated send first, then a claim of the moderator with no
+    /// finish: the next operations meet an `in_turn` gate delivery (review
+    /// of PR #423, P2-5). `then` picks a command that meets it at once:
+    /// Pause and Resume, Close and Reopen, a remove (two of six), a crash,
+    /// or Pause.
+    ModeratorClaim {
+        send: bool,
+        then: Option<(u8, u8)>,
+    },
+    /// A gated send, a claim of the moderator, `SetModerator`, then the
+    /// finish of the old turn with `outcome`, or with `None` a crash and
+    /// `recover` (invariant 10 with each outcome; review of PR #423,
+    /// P2-2).
+    ReplaceInTurn {
+        outcome: Option<Outcome>,
+    },
+    /// The refused resend of section 5.1: a gated send that the human
+    /// refuses, the same body to the same members after the duplicate
+    /// window (`RefusedBefore`), then after more than one hour (accepted).
+    /// Review of PR #423, P2-3.
+    RefusedResend {
+        reason: bool,
+    },
+    /// A gated send, then three turns of the moderator that end with a
+    /// counted retry: the gate delivery fails and its message goes to
+    /// `needs_human`. With `crash`, two such turns, a claim, then a crash:
+    /// `recover` fails it at its last attempt. Review of PR #423, P2-4.
+    CountedTurns {
+        crash: bool,
+    },
 }
 
 /// One step of `Op2::ModeratorTurn`: the moderator (or with `human` the
@@ -5555,7 +5585,9 @@ enum Start5 {
 #[derive(Debug, Clone, Copy)]
 enum Earlier {
     /// The human to nobody: `needs_routing` with a delivery to the moderator
-    /// of M2 (only with one; section 13.8 changes it).
+    /// of M2. With no moderator: `needs_human` with no delivery, as in a room
+    /// that lost its moderator. Section 13.8 changes it to `addressed` or
+    /// `stored_only`.
     HumanToNobody { state: u8 },
     /// An agent to nobody: `needs_routing` with a gate delivery to the
     /// moderator of M2, or `needs_human` with no moderator.
@@ -5844,15 +5876,18 @@ fn m5_op() -> impl Strategy<Value = Op2> {
         ]
     };
     let split = prop_oneof![
-        2 => (
+        3 => (
             prop_oneof![1 => Just(Caller::Human), 1 => Just(Caller::Moderator)],
             any::<u8>(),
             choice(name()),
         )
             .prop_map(|(by, pick, choice)| Split::Decide { by, pick, choice }),
-        1 => Just(Split::SetModerator),
-        2 => outcome().prop_map(|outcome| Split::Finish { outcome }),
-        1 => Just(Split::Escalate),
+        2 => Just(Split::SetModerator),
+        // The finish fails only when it sends a message to `needs_human`:
+        // mostly `Done` (review of PR #423, P2-1).
+        4 => prop_oneof![4 => Just(Outcome::Done), 1 => Just(Outcome::CountedRetry)]
+            .prop_map(|outcome| Split::Finish { outcome }),
+        2 => Just(Split::Escalate),
     ];
     prop_oneof![
         8 => (agent(), vec(name(), 0..=3), proptest::option::weighted(0.2, any::<u8>()))
@@ -5861,12 +5896,12 @@ fn m5_op() -> impl Strategy<Value = Op2> {
             .prop_map(|(count, plain, steps)| Op2::Burst { count, plain, steps }),
         6 => (
             vec(step5(), 0..=5),
-            proptest::option::weighted(0.2, any::<u8>()),
+            proptest::option::weighted(0.5, any::<u8>()),
             outcome(),
         )
             .prop_map(|(steps, advance, outcome)| Op2::ModeratorTurn { steps, advance, outcome }),
         2 => Just(Op2::UndecidedTurns),
-        1 => (agent(), agent()).prop_map(|(a, b)| Op2::OrderedContinue { a, b }),
+        3 => (agent(), agent()).prop_map(|(a, b)| Op2::OrderedContinue { a, b }),
         3 => (
             proptest::bool::weighted(0.4),
             proptest::bool::weighted(0.25),
@@ -5875,12 +5910,26 @@ fn m5_op() -> impl Strategy<Value = Op2> {
             .prop_map(|(during_turn, twice, advance)| Op2::SetModerator { during_turn, twice, advance }),
         2 => Just(Op2::NewSession),
         1 => (0..3u8).prop_map(|state| Op2::ModeratorDown { state }),
-        1 => Just(Op2::OldSessionClaim),
+        2 => Just(Op2::OldSessionClaim),
         2 => (any::<u8>(), choice(name()))
             .prop_map(|(pick, choice)| Op2::OldSessionDecide { pick, choice }),
-        1 => vec(name(), 0..=2).prop_map(|to| Op2::OldSessionSend { to }),
+        2 => vec(name(), 0..=2).prop_map(|to| Op2::OldSessionSend { to }),
         2 => outcome().prop_map(|outcome| Op2::OldSessionFinish { outcome }),
-        2 => split.prop_map(Op2::Split),
+        3 => split.prop_map(Op2::Split),
+        5 => (
+            proptest::bool::weighted(0.6),
+            proptest::option::weighted(0.6, (0..6u8, any::<u8>())),
+        )
+            .prop_map(|(send, then)| Op2::ModeratorClaim { send, then }),
+        5 => prop_oneof![
+            1 => Just(Some(Outcome::Done)),
+            1 => Just(Some(Outcome::CountedRetry)),
+            1 => Just(Some(Outcome::UncountedRetry)),
+            2 => Just(None),
+        ]
+        .prop_map(|outcome| Op2::ReplaceInTurn { outcome }),
+        2 => any::<bool>().prop_map(|reason| Op2::RefusedResend { reason }),
+        3 => any::<bool>().prop_map(|crash| Op2::CountedTurns { crash }),
     ]
 }
 
@@ -5891,11 +5940,17 @@ fn earlier(moderator: bool) -> impl Strategy<Value = Vec<Earlier>> {
         3 => (any::<u8>(), 0..4u8).prop_map(|(agent, state)| Earlier::AgentToNobody { agent, state }),
         1 => any::<u8>().prop_map(|agent| Earlier::HumanToAgent { agent }),
     ];
-    // M4 refused a message of the human to nobody with no moderator.
-    vec(one, 0..=5).prop_map(move |rows| {
-        rows.into_iter()
-            .filter(|row| moderator || !matches!(row, Earlier::HumanToNobody { .. }))
-            .collect()
+    // A failed write of section 13.8 needs a message of the human that
+    // waits, so a room of a moderator of M2 always has one.
+    vec(one, 0..=5).prop_map(move |mut rows| {
+        if moderator
+            && !rows
+                .iter()
+                .any(|row| matches!(row, Earlier::HumanToNobody { .. }))
+        {
+            rows.push(Earlier::HumanToNobody { state: 0 });
+        }
+        rows
     })
 }
 
@@ -5905,12 +5960,12 @@ fn earlier(moderator: bool) -> impl Strategy<Value = Vec<Earlier>> {
 fn start5() -> impl Strategy<Value = Start5> {
     prop_oneof![
         2 => Just(Start5::Moderated),
-        1 => earlier(false).prop_map(|earlier| Start5::NoModerator { earlier }),
-        1 => (
+        2 => earlier(false).prop_map(|earlier| Start5::NoModerator { earlier }),
+        2 => (
             earlier(true),
             proptest::option::weighted(
-                0.4,
-                prop_oneof![Just(Split::Convert), Just(Split::Upgrade)],
+                0.6,
+                prop_oneof![3 => Just(Split::Convert), 2 => Just(Split::Upgrade)],
             ),
         )
             .prop_map(|(earlier, split)| Start5::EarlierModerator { earlier, split }),
@@ -6416,6 +6471,8 @@ struct Runner2 {
     deleted: bool,
     /// M5: the count of `SetModerator` calls, for a new prompt in each.
     moderator_prompts: u32,
+    /// M5: the drain lets the moderator decide first (half of the cases).
+    moderator_first: bool,
 }
 
 impl Runner2 {
@@ -6498,7 +6555,7 @@ impl Runner2 {
             events: Vec::new(),
             deadlines: BTreeMap::new(),
             waiters: VecDeque::new(),
-            agent_state: Vec::new(),
+            agent_state: vec![String::new(); n],
             // The supervisor starts each actor, and each one claims.
             armed: vec![true; n],
             timer: vec![None; n],
@@ -6534,6 +6591,7 @@ impl Runner2 {
             deleting: false,
             deleted: false,
             moderator_prompts: 0,
+            moderator_first: case.ops.len().is_multiple_of(2),
         };
         // M5 (issue 5.2): the earlier messages, then the first start of the
         // hub on M5.
@@ -6544,14 +6602,17 @@ impl Runner2 {
                 runner.earlier_start(earlier, split.as_ref()).await;
             }
         }
-        // The state of each agent row after the creation of the room.
-        let rows = runner.read_rows().await;
-        runner.model.agent_state = rows
-            .members
-            .iter()
-            .filter(|(name, _, _)| name != HUMAN_MEMBER_NAME)
-            .map(|(_, state, _)| state.clone())
-            .collect();
+        // The state of each agent row after the creation of a new room. The
+        // model of a room of an earlier version has it from its start.
+        if matches!(case.start, Start5::Moderated) {
+            let rows = runner.read_rows().await;
+            runner.model.agent_state = rows
+                .members
+                .iter()
+                .filter(|(name, _, _)| name != HUMAN_MEMBER_NAME)
+                .map(|(_, state, _)| state.clone())
+                .collect();
+        }
         runner.h.rec.take_seen();
         runner.check(&[]).await;
         runner
@@ -7394,6 +7455,10 @@ impl Runner2 {
                 }
                 None => self.check(&[]).await,
             },
+            Op2::ModeratorClaim { send, then } => self.moderator_claim(*send, *then).await,
+            Op2::ReplaceInTurn { outcome } => self.replace_in_turn(*outcome).await,
+            Op2::RefusedResend { reason } => self.refused_resend(*reason).await,
+            Op2::CountedTurns { crash } => self.counted_turns(*crash).await,
             Op2::OldSessionFinish { outcome } => match self.model.gate.active_moderator() {
                 Some(moderator) if !self.model.open[moderator].is_empty() => {
                     let inputs: Vec<String> = self.model.open[moderator]
@@ -8235,18 +8300,16 @@ impl Runner2 {
             .fetch_one(&mut self.raw)
             .await
             .unwrap();
-            // The text of `templates/notice.txt`: it names the decided
-            // message and the reason.
-            assert!(
-                body.contains(&format!("#{seq}"))
-                    && reason
-                        .as_ref()
-                        .is_none_or(|reason| body.contains(reason.as_str())),
-                "{}: the decision notice {notice} is {body:?}",
+            // The text of section 5.4, from the model (review of PR #423,
+            // P3-1).
+            let expected = self.notice_text(seq);
+            assert_eq!(
+                body, expected,
+                "{}: the body of the decision notice {notice}",
                 self.step
             );
             assert_eq!(created_at, now, "{}: created_at of the notice", self.step);
-            self.model.gate.msg_mut(notice).body = body;
+            self.model.gate.msg_mut(notice).body = expected;
         }
         let model = &mut self.model;
         model.deadlines.remove(&seq);
@@ -8602,6 +8665,16 @@ impl Runner2 {
         {
             self.step = "drain: the new session of the moderator".to_owned();
             self.new_session().await;
+        }
+        // In half of the cases the moderator decides first, in two turns
+        // (invariant 5, the half of the moderator; review of PR #423, P3-3).
+        if self.moderator_first
+            && let Some(moderator) = self.model.gate.active_moderator()
+        {
+            for round in 0..2 {
+                self.step = format!("drain: the moderator decides, turn {round}");
+                self.moderator_drain_turn(moderator).await;
+            }
         }
         // The human decides each undecided message in `seq` order, so that
         // the order rule holds: `allow`, else a refusal.
@@ -10272,12 +10345,14 @@ impl Runner2 {
 // operation goes through the checks of the M2 runner: each row against the
 // model, `check_gate_rows` (the invariants 1 to 3, 6 and 7 of section 19.1
 // on the rows), the wakes (invariant 8 and liveness), the batches against
-// the claim of the model (invariant 11), and `seen.roster` of the model
-// (the roster delta). The model refuses what the hub must refuse: a claim,
-// a decision and a send of a session that was replaced (invariant 9), a
-// decision out of order (invariant 4). The rows of a replace (invariant 10)
-// and the two-turn rule (invariant 12) are rows of the model. After the
-// drain the human decided each waiting message (invariant 5).
+// the claim of the model (invariant 11), `seen.roster` of the model (the
+// roster delta), and the body of each decision notice against the texts of
+// section 5.4. The model refuses what the hub must refuse: a claim, a
+// decision and a send of a session that was replaced (invariant 9), a
+// decision out of order (invariant 4), a refused resend in the hour. The
+// rows of a replace (invariant 10) and the two-turn rule (invariant 12) are
+// rows of the model. The drain lets the moderator decide first in half of
+// the cases, then the human decides each waiting message (invariant 5).
 impl Runner2 {
     /// `replaced` of the gate model, from the model of the two rows: the
     /// open session row has a lower `replace_count` than the member row. A
@@ -10368,15 +10443,39 @@ impl Runner2 {
             };
             let names: Vec<String> = to.iter().map(|who| self.name(*who)).collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            let seq = common::earlier::earlier_post(
-                &mut writer,
-                &store,
-                &self.room,
-                &self.name(from),
-                &names,
-                &body,
-            )
-            .await;
+            let seq = if from == Who::Human && to.is_empty() && moderator.is_none() {
+                // A room that lost its moderator: the message waits with no
+                // delivery (`earlier_post` writes no such row).
+                writer
+                    .append_message(
+                        &NewMessage {
+                            room_id: self.room.clone(),
+                            from: self.human.clone(),
+                            to: Vec::new(),
+                            kind: MessageKind::Message,
+                            body: body.clone(),
+                            reply_to: None,
+                            depth: 0,
+                            urgent: false,
+                            routing_state: RoutingState::NeedsHuman,
+                            sent_in_turn: None,
+                        },
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .seq
+            } else {
+                common::earlier::earlier_post(
+                    &mut writer,
+                    &store,
+                    &self.room,
+                    &self.name(from),
+                    &names,
+                    &body,
+                )
+                .await
+            };
             // The routing of M2: a message to nobody goes to the moderator,
             // or waits for the human with none.
             let (routing, recipients) = match (to.first(), moderator) {
@@ -10461,8 +10560,10 @@ impl Runner2 {
         if moderator.is_some() {
             self.set_moderator_model(String::new());
         }
+        // `recover` sets each agent of a running room to `starting`.
         for agent in self.model.active_agents() {
             self.model.armed[agent] = true;
+            self.model.agent_state[agent] = "starting".to_owned();
         }
         self.model.rearm();
         self.sync_replaced();
@@ -10790,13 +10891,27 @@ impl Runner2 {
     /// model refuses it, or the hub answers the store error and changes
     /// nothing.
     async fn split_decide(&mut self, by: Caller, pick: u8, choice: &Choice) {
+        // A moderator that can decide, and a message that it can decide
+        // (review of PR #423).
+        let base = self.step.clone();
+        self.fresh_moderator().await;
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        self.step = base;
         let by = self.caller(by);
+        // An undecided message with no earlier waiting message of its
+        // sender, so that the order rule holds.
+        let gate = &self.model.gate;
         let undecided = |message: &GateMsg| {
             message.decision.is_none()
                 && matches!(
                     message.routing,
                     RoutingState::NeedsRouting | RoutingState::NeedsHuman
                 )
+                && gate
+                    .waiting_of(message.from)
+                    .first()
+                    .is_some_and(|first| gate.msg(*first).body == message.body)
         };
         let Some(seq) = self.pick_seq(pick, undecided, true) else {
             self.check(&[]).await;
@@ -10871,11 +10986,15 @@ impl Runner2 {
     /// `needs_human`. A finish that sends no message to `needs_human`
     /// commits.
     async fn split_finish(&mut self, outcome: Outcome) {
+        self.fresh_moderator().await;
         let Some(moderator) = self.model.gate.active_moderator() else {
             self.check(&[]).await;
             return;
         };
         let base = self.step.clone();
+        // A gate item, so that the second finish reaches the split point.
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
         self.step = format!("{base}: a turn with no decision");
         self.moderator_turn(&[], None, Outcome::Done).await;
         let before = self.model.open[moderator].len();
@@ -10917,6 +11036,11 @@ impl Runner2 {
     /// timer of the hub ran in the barrier, and the next start sends each
     /// due message to `needs_human`.
     async fn split_escalate(&mut self) {
+        // A gate item, so that a deadline is due.
+        let base = self.step.clone();
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        self.step = base;
         self.set_split_flag(Some("needs_human")).await;
         let by = STEPS[STEPS.len() - 1];
         self.clock.advance(by);
@@ -10926,6 +11050,276 @@ impl Runner2 {
             .mark_read(self.room.clone(), 0)
             .await
             .unwrap_or_else(|error| panic!("{}: the barrier failed: {error:?}", self.step));
+    }
+
+    /// A gated send of an agent that is not the moderator: to another such
+    /// agent, or to nobody when it is the only one. The sender is the one
+    /// with the fewest waiting messages. Returns the `seq` of the message
+    /// when the hub stored it undecided.
+    async fn gated_item(&mut self) -> Option<Seq> {
+        let senders: Vec<usize> = self
+            .model
+            .active_agents()
+            .into_iter()
+            .filter(|agent| self.model.gate.moderator != Some(*agent))
+            .collect();
+        let from = *senders
+            .iter()
+            .min_by_key(|agent| self.model.gate.waiting_of(Who::Agent(**agent)).len())?;
+        let to: Vec<To> = senders
+            .iter()
+            .find(|agent| **agent != from)
+            .map(|agent| To::Agent(*agent))
+            .into_iter()
+            .collect();
+        let seq = self.model.gate.next_seq();
+        self.send(Who::Agent(from), &to, false, None, false).await;
+        (seq <= self.model.gate.len() && self.model.gate.is_undecided(seq)).then_some(seq)
+    }
+
+    /// The new session of a moderator that was replaced (`NewSession`), so
+    /// that the next steps reach the gate items. The operations of the old
+    /// session (`OldSession*`) do not call it. `ReplaceInTurn` calls it
+    /// before its claim.
+    async fn fresh_moderator(&mut self) {
+        if self
+            .model
+            .gate
+            .active_moderator()
+            .is_some_and(|moderator| self.model.gate.replaced[moderator])
+        {
+            let base = self.step.clone();
+            self.step = format!("{base}: the new session of the moderator");
+            self.new_session().await;
+            self.step = base;
+        }
+    }
+
+    /// `Op2::ModeratorClaim`.
+    async fn moderator_claim(&mut self, send: bool, then: Option<(u8, u8)>) {
+        self.fresh_moderator().await;
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let base = self.step.clone();
+        if send {
+            self.step = format!("{base}: a gated send");
+            self.gated_item().await;
+        }
+        self.step = format!("{base}: the claim of the moderator");
+        self.claim(moderator, true).await;
+        if let Some((then, pick)) = then {
+            self.step = format!("{base}: then {then}");
+            match then {
+                0 => {
+                    self.room_action(RoomAction::Pause).await;
+                    self.room_action(RoomAction::Resume).await;
+                }
+                1 => {
+                    self.room_action(RoomAction::Close).await;
+                    self.room_action(RoomAction::Reopen).await;
+                }
+                2 | 5 => self.remove(usize::from(pick) % self.n()).await,
+                3 => self.crash().await,
+                _ => self.room_action(RoomAction::Pause).await,
+            }
+        }
+        self.step = base;
+    }
+
+    /// `Op2::ReplaceInTurn`: a gate item, the claim of the moderator, a
+    /// replace, then the finish of the old turn with `outcome`, or a crash.
+    async fn replace_in_turn(&mut self, outcome: Option<Outcome>) {
+        self.fresh_moderator().await;
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let base = self.step.clone();
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        self.step = format!("{base}: the claim of the moderator");
+        self.claim(moderator, true).await;
+        self.step = format!("{base}: the replace");
+        self.set_moderator().await;
+        match outcome {
+            Some(outcome) if !self.model.open[moderator].is_empty() => {
+                let inputs: Vec<String> = self.model.open[moderator]
+                    .iter()
+                    .map(|open| open.id.clone())
+                    .collect();
+                self.step = format!("{base}: the old session finishes {outcome:?}");
+                self.finish(moderator, inputs, outcome).await;
+            }
+            Some(_) => {}
+            None => {
+                self.step = format!("{base}: a crash");
+                self.crash().await;
+            }
+        }
+        self.step = base;
+    }
+
+    /// `Op2::RefusedResend`: the human refuses a gated message, then its
+    /// sender sends the same body to the same members again: after the
+    /// duplicate window (the hub answers `RefusedBefore`), then after more
+    /// than one hour (the hub accepts it). The model decides each answer.
+    async fn refused_resend(&mut self, reason: bool) {
+        let base = self.step.clone();
+        self.step = format!("{base}: a gated send");
+        let Some(seq) = self.gated_item().await else {
+            self.step = base;
+            return;
+        };
+        // The order rule: the earlier messages of the sender first.
+        let from = self.model.gate.msg(seq).from;
+        for earlier in self.model.gate.waiting_of(from) {
+            if earlier < seq {
+                self.step = format!("{base}: the human allows {earlier}");
+                self.decide_seq(Caller::Human, earlier, &Choice::Allow)
+                    .await;
+            }
+        }
+        self.step = format!("{base}: the human refuses {seq}");
+        self.decide_seq(Caller::Human, seq, &Choice::Refuse { reason })
+            .await;
+        // After the duplicate window of 60 s.
+        self.step = format!("{base}: the clock");
+        self.advance(STEPS[1]).await;
+        self.step = format!("{base}: the resend in the hour");
+        self.send(from, &[], false, None, true).await;
+        self.step = format!("{base}: the clock passes the hour");
+        self.advance(STEPS[3]).await;
+        self.step = format!("{base}: the resend after the hour");
+        self.send(from, &[], false, None, true).await;
+        self.step = base;
+    }
+
+    /// `Op2::CountedTurns`: a gate item, then three turns of the moderator
+    /// that end with a counted retry, or two such turns, a claim and a
+    /// crash. The gate delivery fails at its last attempt, and its message
+    /// goes to `needs_human` (section 4.3).
+    async fn counted_turns(&mut self, crash: bool) {
+        self.fresh_moderator().await;
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let base = self.step.clone();
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        let turns = if crash { 2 } else { 3 };
+        for turn in 0..turns {
+            self.step = format!("{base}: counted turn {turn}");
+            self.moderator_turn(&[], None, Outcome::CountedRetry).await;
+        }
+        if crash {
+            self.step = format!("{base}: the last claim");
+            self.claim(moderator, true).await;
+            self.step = format!("{base}: a crash");
+            self.crash().await;
+        }
+        self.step = base;
+    }
+
+    /// The text of the decision notice of message `seq` (section 5.4), from
+    /// the decision of the model and the templates of `templates/notice.txt`.
+    fn notice_text(&self, seq: Seq) -> String {
+        let message = self.model.gate.msg(seq);
+        let decision = message.decision.as_ref().unwrap();
+        let name = |who: &Who| -> String {
+            let name = match who {
+                Who::Human => HUMAN_MEMBER_NAME.to_owned(),
+                Who::Agent(agent) => self.names[*agent].clone(),
+            };
+            format!("\"{name}\"")
+        };
+        let list =
+            |members: &[Who]| -> String { members.iter().map(name).collect::<Vec<_>>().join(", ") };
+        let named: Vec<Who> = message
+            .to
+            .iter()
+            .copied()
+            .filter(|who| *who != message.from)
+            .collect();
+        let to = list(&named);
+        let new = list(&decision.to);
+        let redirect = decision.action == DecisionAction::Redirect;
+        match (&decision.note, redirect, named.is_empty()) {
+            (Some(reason), false, false) => {
+                format!("Your message #{seq} to {to} was not delivered. Reason: {reason}")
+            }
+            (Some(reason), false, true) => {
+                format!("Your message #{seq} went to no member. Reason: {reason}")
+            }
+            (Some(reason), true, false) => format!(
+                "Your message #{seq} to {to} went to {new} and not to {to}. Reason: {reason}"
+            ),
+            (Some(reason), true, true) => {
+                format!("Your message #{seq} went to {new}. Reason: {reason}")
+            }
+            (None, false, false) => format!("The human dismissed your message #{seq} to {to}."),
+            (None, false, true) => format!("The human dismissed your message #{seq}."),
+            (None, true, false) => {
+                format!("The human sent your message #{seq} to {new} instead of {to}.")
+            }
+            (None, true, true) => format!("The human sent your message #{seq} to {new}."),
+        }
+    }
+
+    /// One turn of the moderator in the drain: the open turn ends, then a
+    /// claim, and the moderator decides each gate item of its batch in
+    /// `seq` order (`allow`, else a refusal with a reason; every third item
+    /// a refusal), then the turn ends `Done`.
+    async fn moderator_drain_turn(&mut self, moderator: usize) {
+        let base = self.step.clone();
+        let open: Vec<String> = self.model.open[moderator]
+            .iter()
+            .map(|open| open.id.clone())
+            .collect();
+        if !open.is_empty() {
+            self.step = format!("{base}: the open turn ends");
+            self.finish(moderator, open, Outcome::Done).await;
+        }
+        let before = self.model.open[moderator].len();
+        self.step = format!("{base}: the claim");
+        self.claim(moderator, true).await;
+        if self.model.open[moderator].len() == before {
+            self.step = base;
+            return;
+        }
+        let input = self.model.open[moderator].back().unwrap().id.clone();
+        let items: Vec<Seq> = self
+            .model
+            .gate
+            .deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == moderator
+                    && del.needs_routing
+                    && del.input.as_deref() == Some(input.as_str())
+            })
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        for (index, seq) in items.into_iter().enumerate() {
+            let choice = if index % 3 == 2 || self.model.gate.allow_targets(seq, None).is_empty() {
+                Choice::Refuse { reason: true }
+            } else {
+                Choice::Allow
+            };
+            self.step = format!("{base}: the moderator decides {seq} ({choice:?})");
+            self.decide_seq(Caller::Agent(moderator), seq, &choice)
+                .await;
+        }
+        self.step = format!("{base}: the finish");
+        if self.model.open[moderator]
+            .iter()
+            .any(|open| open.id == input)
+        {
+            self.finish(moderator, vec![input], Outcome::Done).await;
+        }
+        self.step = base;
     }
 }
 
@@ -11019,10 +11413,13 @@ proptest! {
     /// decision (also of the human in the same turn, a wrong order, the time
     /// limit in the turn), bursts over the claim cap, two turns with no
     /// decision, Continue under the order rule, the set and the replace of
-    /// the moderator with the calls of the session that was replaced, a
-    /// moderator that cannot run, and a crash inside each transaction of
-    /// the gate, in new rooms and in rooms of an earlier version. Each row
-    /// follows the one gate model, and the twelve invariants hold.
+    /// the moderator with the calls of the session that was replaced (also
+    /// a replace in a turn with each end of the old turn), a moderator that
+    /// cannot run, a claim of the moderator that the room actions, a remove
+    /// and a crash meet, the refused resend, a gate delivery that fails at
+    /// its last attempt, and a crash inside each transaction of the gate, in
+    /// new rooms and in rooms of an earlier version. Each row follows the
+    /// one gate model, and the twelve invariants hold.
     #[test]
     fn m5_operations_keep_the_gate_the_decisions_and_the_deliveries_correct(
         case in case5()
