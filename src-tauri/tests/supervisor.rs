@@ -47,7 +47,7 @@ use ai_chatrooms::process::{ProcessManager, ProcessSpawner};
 use ai_chatrooms::state::{Core, CoreParts};
 use ai_chatrooms::store::{DATABASE_FILE, Store, StoreError};
 use ai_chatrooms::supervisor::actor::{Clock, Limits, ManualClock, Workspace};
-use ai_chatrooms::supervisor::card::{first_turn_text, render_instructions};
+use ai_chatrooms::supervisor::card::{first_turn_text, render_instructions_with};
 use ai_chatrooms::supervisor::manager::{
     ACTOR_FAILED_TEXT, SupervisorOptions, spawn_supervisor_with,
 };
@@ -1341,9 +1341,17 @@ async fn the_launch_config_holds_the_instructions_the_cwd_full_auto_and_the_issu
     let launch = &launches[0];
     let member = h.store.member(a).await.unwrap().unwrap();
     let roster = h.store.members(&room.id).await.unwrap();
+    // M5 (`docs/design-m5.md`, section 11.1): the card marker is new at
+    // each render, so the test renders with the marker of the launch.
     assert_eq!(
         launch.instructions,
-        render_instructions(&room, &member, &roster).0
+        render_instructions_with(
+            &room,
+            &member,
+            &roster,
+            &card_marker_of(&launch.instructions)
+        )
+        .0
     );
     assert!(launch.instructions.contains(&prompt_of("a")));
     assert_eq!(launch.cwd, h.repo);
@@ -5061,4 +5069,17 @@ async fn a_reopen_during_the_cleanup_of_a_panic_starts_the_agent_after_it() {
         .await;
     h.wait_last_state(a, MemberState::Idle).await;
     h.finish().await;
+}
+
+/// The card marker of an instruction text (`docs/design-m5.md`, section
+/// 11.1): the 32 hex characters after `where C is `. A card with no other
+/// agent has no marker; any marker then gives the same text.
+fn card_marker_of(instructions: &str) -> TurnMarker {
+    let mut bytes = [0u8; MARKER_BYTES];
+    if let Some((_, rest)) = instructions.split_once("where C is ") {
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&rest[2 * index..2 * index + 2], 16).unwrap();
+        }
+    }
+    TurnMarker::from_bytes(bytes)
 }

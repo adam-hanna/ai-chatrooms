@@ -322,7 +322,9 @@ async fn an_edit_writes_each_field_with_its_revisions_its_events_and_the_link_ca
     // (change, roster_rev + 1, prompt_rev + 1)
     let cases: [(&str, Change, bool, bool); 7] = [
         ("role", |s| s.role = "reviewer".into(), true, true),
-        ("prompt", |s| s.prompt = "new prompt".into(), false, true),
+        // M5 (`docs/design-m5.md`, section 12.3): a new prompt also adds 1
+        // to `roster_rev`.
+        ("prompt", |s| s.prompt = "new prompt".into(), true, true),
         ("model", |s| s.model = Some("a-model".into()), false, false),
         ("effort", |s| s.effort = Some(Effort::High), false, false),
         (
@@ -379,7 +381,13 @@ async fn an_edit_writes_each_field_with_its_revisions_its_events_and_the_link_ca
 
         let events = h.sink.take();
         assert_eq!(member_changes(&events), 1, "{field}");
-        assert_eq!(room_changes(&events), usize::from(roster_up), "{field}");
+        // `RoomChanged` comes for a new role only: a new prompt changes
+        // `roster_rev` (M5) and no field of the room summary.
+        assert_eq!(
+            room_changes(&events),
+            usize::from(field == "role"),
+            "{field}"
+        );
         let kinds: Vec<RoomEventKind> = room_events_of(&events)
             .into_iter()
             .map(|(_, kind)| kind)
@@ -522,13 +530,26 @@ async fn a_new_role_or_prompt_comes_once_in_the_you_block_and_the_role_reaches_t
     let roster = other.roster.expect("a roster line");
     let entry = roster.iter().find(|entry| entry.name == "impl").unwrap();
     assert_eq!(entry.role, "reviewer");
+    h.finish(&room, "review", "r0").await;
 
-    // A prompt change alone gives the block and no roster line.
+    // A prompt change alone gives the block. M5 (`docs/design-m5.md`,
+    // section 12.3): it also changes the roster, but the reader gets its own
+    // prompt only in the [you] block; the other agent gets the prompt.
     h.edit(&room, "impl", |s| s.prompt = "only the prompt".into())
         .await;
     let batch = h.turn(&room, "impl", "i3").await;
     assert_eq!(batch.you.unwrap().prompt, "only the prompt");
-    assert_eq!(batch.roster, None);
+    let roster = batch.roster.expect("a roster line");
+    assert!(roster.iter().all(|entry| entry.prompt.is_none()));
+    h.finish(&room, "impl", "i3").await;
+    let other = h.turn(&room, "review", "r1").await;
+    let prompts: Vec<_> = other
+        .roster
+        .expect("a roster line")
+        .into_iter()
+        .filter_map(|entry| Some((entry.name, entry.prompt?)))
+        .collect();
+    assert_eq!(prompts, [("impl".to_owned(), "only the prompt".to_owned())]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

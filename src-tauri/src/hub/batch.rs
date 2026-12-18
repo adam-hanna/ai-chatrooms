@@ -15,9 +15,12 @@
 //! now as its `seen` ([`Hub::seen_at_start`]).
 
 use super::actor::Hub;
-use super::{ItemRouting, PartialRevs, RosterEntry, SelfUpdate, TurnBatch, TurnItem};
+use super::{
+    Addressee, Cut, ItemRouting, PartialRevs, RosterEntry, SelfUpdate, TurnBatch, TurnItem,
+};
 use crate::model::{
-    ContextRevs, Delivery, InputId, Member, MemberId, MemberKind, Message, Room, RoomState,
+    ContextRevs, Delivery, GATE_PREVIEW_BYTES, InputId, Member, MemberId, MemberKind, Message,
+    Room, RoomState,
 };
 use crate::store::InputOutcome;
 
@@ -52,6 +55,7 @@ impl Hub {
                          the turn input names its member ID"
                     );
                 }
+                let (body, routing) = item_routing(member, delivery, message, roster);
                 TurnItem {
                     seq: message.seq,
                     from_name: sender
@@ -59,8 +63,8 @@ impl Hub {
                     from_kind: sender.map_or(MemberKind::Agent, |row| row.kind),
                     kind: message.kind,
                     reply_to: message.reply_to,
-                    body: message.body.clone(),
-                    routing: item_routing(delivery, message.depth, roster),
+                    body,
+                    routing,
                 }
             })
             .collect();
@@ -92,7 +96,7 @@ impl Hub {
             room_name: room.name.clone(),
             recipient_name: member.name.clone(),
             items,
-            roster: roster_changed.then(|| roster_entries(roster)),
+            roster: roster_changed.then(|| roster_entries(member, roster)),
             brief: brief_changed.then(|| room.brief.clone()),
             needs_routing: u32::try_from(needs_routing).unwrap_or(u32::MAX),
             you: you_changed.then(|| SelfUpdate {
@@ -235,24 +239,37 @@ fn raise(seen: ContextRevs, carried: PartialRevs) -> ContextRevs {
     }
 }
 
-/// The routing label of one claimed delivery (`docs/design-m2.md`, section
-/// 7.2). A delivery of rule 4 needs routing; a delivery that a decision made
-/// names who routed it. A route turns a `needs_routing` row into a routed
-/// row (section 5.4), so a row is never both.
+/// The body and the routing label of one claimed delivery
+/// (`docs/design-m2.md`, section 7.2; `docs/design-m5.md`, section 11.3). A
+/// delivery that a decision made names who routed it. A redirect turns a
+/// `needs_routing` row into a routed row, so a row is never both.
 ///
-/// M5 (`docs/design-m5.md`, section 6.4): a gate delivery gives
-/// `ItemRouting::Waits`. Issue 1.3 fills `to` and `cut`; until then they are
-/// empty and the turn input keeps the M2 text.
-fn item_routing(delivery: &Delivery, depth: u32, roster: &[Member]) -> ItemRouting {
+/// A gate delivery (`needs_routing`) gives `ItemRouting::Waits`: the named
+/// members of the message (`to`), its depth, and the cut. Only a gate item
+/// is cut: a body with more than `GATE_PREVIEW_BYTES` bytes keeps its first
+/// part, up to the last character boundary at or before that size.
+fn item_routing(
+    reader: &Member,
+    delivery: &Delivery,
+    message: &Message,
+    roster: &[Member],
+) -> (String, ItemRouting) {
     if delivery.needs_routing {
-        return ItemRouting::Waits {
+        let (body, cut) = gate_preview(&message.body);
+        let to = message
+            .to
+            .iter()
+            .map(|id| addressee(reader, id, roster))
+            .collect();
+        let routing = ItemRouting::Waits {
             again: delivery.reflagged,
-            to: Vec::new(),
-            depth,
-            cut: None,
+            to,
+            depth: message.depth,
+            cut,
         };
+        return (body.to_owned(), routing);
     }
-    match &delivery.routed_by {
+    let routing = match &delivery.routed_by {
         Some(router) => ItemRouting::RoutedBy {
             name: roster
                 .iter()
@@ -261,11 +278,44 @@ fn item_routing(delivery: &Delivery, depth: u32, roster: &[Member]) -> ItemRouti
             note: delivery.route_note.clone(),
         },
         None => ItemRouting::Plain,
+    };
+    (message.body.clone(), routing)
+}
+
+/// One named member of a gate item. The roster holds each member of the
+/// room, also a removed one: a member row is never deleted. A missing row
+/// gives its member ID as the name.
+fn addressee(reader: &Member, id: &MemberId, roster: &[Member]) -> Addressee {
+    let row = roster.iter().find(|row| &row.id == id);
+    Addressee {
+        name: row.map_or_else(|| id.to_string(), |row| row.name.clone()),
+        kind: row.map_or(MemberKind::Agent, |row| row.kind),
+        you: id == &reader.id,
+        removed: row.is_some_and(|row| row.removed_at.is_some()),
     }
 }
 
-/// The roster line: each active member, in roster order.
-fn roster_entries(roster: &[Member]) -> Vec<RosterEntry> {
+/// The shown part of the body of a gate item, and the cut when the body has
+/// more than `GATE_PREVIEW_BYTES` bytes (`docs/design-m5.md`, section 11.3).
+fn gate_preview(body: &str) -> (&str, Option<Cut>) {
+    if body.len() <= GATE_PREVIEW_BYTES {
+        return (body, None);
+    }
+    let shown = body.floor_char_boundary(GATE_PREVIEW_BYTES);
+    let cut = Cut {
+        shown,
+        total: body.len(),
+    };
+    (&body[..shown], Some(cut))
+}
+
+/// The roster line: each active member, in roster order. Each other active
+/// agent whose roster entry changed after the last roster that the reader
+/// got (`roster_at > seen.roster`) has its prompt (`docs/design-m5.md`,
+/// section 12.3): its join, a new role, a new prompt, or a replace of the
+/// moderator. The reader gets a change of its own prompt in the `[you]`
+/// block, and the human has no prompt.
+fn roster_entries(reader: &Member, roster: &[Member]) -> Vec<RosterEntry> {
     roster
         .iter()
         .filter(|row| row.removed_at.is_none())
@@ -274,9 +324,10 @@ fn roster_entries(roster: &[Member]) -> Vec<RosterEntry> {
             role: row.role.clone(),
             kind: row.kind,
             is_moderator: row.is_moderator,
-            // M5 (section 12.3): issue 1.3 gives the prompts that are new
-            // for the reader.
-            prompt: None,
+            prompt: (row.id != reader.id
+                && row.kind == MemberKind::Agent
+                && row.roster_at > reader.seen.roster)
+                .then(|| row.prompt.clone()),
         })
         .collect()
 }
@@ -295,6 +346,7 @@ mod tests {
         Claim, HubHandle, ItemRouting, PostOrigin, RosterEntry, SupervisorLink, TurnBatch,
         spawn_hub,
     };
+    use crate::model::GATE_PREVIEW_BYTES;
     use crate::model::{
         CatchUp, CatchUpKind, ContextRevs, DecisionDraft, InputId, MemberId, MemberKind,
         MessageDraft, NewAgent, NewMember, NewRoom, ProviderId, RoomAction, RoomId, RoomPatch,
@@ -813,5 +865,391 @@ mod tests {
         h.hub.remove_member(late).await.unwrap();
         let roster = h.turn("impl", "b", DONE).await.roster.unwrap();
         assert_eq!(names(&roster), ["lead", "impl", "human"]);
+    }
+
+    // ---- M5: the full prompts and the gate items (`docs/design-m5.md`,
+    // sections 11.3 and 12.3) ----
+
+    impl Harness {
+        async fn edit_prompt(&self, name: &str, prompt: &str) {
+            let id = self.id(name).await;
+            let member = self.store.member(&id).await.unwrap().unwrap();
+            let settings = crate::model::AgentSettings {
+                prompt: prompt.to_owned(),
+                ..member.agent_settings()
+            };
+            self.hub.edit_member(id, settings).await.unwrap();
+        }
+
+        async fn member(&self, name: &str) -> crate::model::Member {
+            let id = self.id(name).await;
+            self.store.member(&id).await.unwrap().unwrap()
+        }
+    }
+
+    /// The names and prompts of the entries that carry a prompt.
+    fn prompts(batch: &TurnBatch) -> Vec<(String, String)> {
+        batch
+            .roster
+            .iter()
+            .flatten()
+            .filter_map(|entry| Some((entry.name.clone(), entry.prompt.clone()?)))
+            .collect()
+    }
+
+    fn pair(name: &str, prompt: &str) -> (String, String) {
+        (name.to_owned(), prompt.to_owned())
+    }
+
+    /// Acceptance of issue 1.3: after a prompt edit of B, the next input of
+    /// A has the block of B only, one time. B gets its own prompt in the
+    /// `[you]` block, not in its roster.
+    #[tokio::test]
+    async fn a_prompt_edit_reaches_each_other_agent_one_time() {
+        let h = Harness::new(&["lead", "impl", "rev"]).await;
+        let before = h.store.room(&h.room).await.unwrap().unwrap().roster_rev;
+        h.edit_prompt("rev", "Review each change twice.").await;
+        // A new prompt adds 1 to `roster_rev` and sets `roster_at`.
+        let room = h.store.room(&h.room).await.unwrap().unwrap();
+        assert_eq!(room.roster_rev, before + 1);
+        assert_eq!(h.member("rev").await.roster_at, room.roster_rev);
+        // The update starts no turn.
+        assert!(h.link.take().is_empty());
+
+        let batch = h.turn("impl", "a", DONE).await;
+        assert_eq!(prompts(&batch), [pair("rev", "Review each change twice.")]);
+        assert_eq!(h.turn("impl", "b", DONE).await.roster, None);
+        // The moderator gets the same roster.
+        let batch = h.turn("lead", "c", DONE).await;
+        assert_eq!(prompts(&batch), [pair("rev", "Review each change twice.")]);
+        // The editor itself: the `[you]` block, and no prompt in its roster.
+        let batch = h.turn("rev", "d", DONE).await;
+        assert_eq!(
+            batch.you.as_ref().map(|you| you.prompt.as_str()),
+            Some("Review each change twice.")
+        );
+        assert!(prompts(&batch).is_empty(), "{batch:?}");
+        // A change of a setting that is not the role or the prompt: no
+        // update.
+        let id = h.id("impl").await;
+        let member = h.store.member(&id).await.unwrap().unwrap();
+        let settings = crate::model::AgentSettings {
+            compact_threshold: if member.compact_threshold == 60 {
+                70
+            } else {
+                60
+            },
+            ..member.agent_settings()
+        };
+        h.hub.edit_member(id, settings).await.unwrap();
+        assert_eq!(h.turn("rev", "e", DONE).await.roster, None);
+    }
+
+    /// A join is a change of the roster entry: each other agent gets the
+    /// prompt of the joiner one time. The joiner's card holds each prompt,
+    /// so its first delivery turn has none.
+    #[tokio::test]
+    async fn a_joiner_brings_its_prompt_to_each_other_agent() {
+        let h = Harness::new(&["impl", "rev"]).await;
+        h.add("late").await;
+        let batch = h.turn("impl", "a", DONE).await;
+        // `NewAgent` of the tests has an empty prompt: an empty block.
+        assert_eq!(prompts(&batch), [pair("late", "")]);
+        assert_eq!(h.turn("late", "b", DONE).await.roster, None);
+        assert_eq!(prompts(&h.turn("rev", "c", DONE).await), [pair("late", "")]);
+    }
+
+    /// Two edits before the next turn of the reader: each changed prompt
+    /// comes, once, with its last text. The human never has a prompt.
+    #[tokio::test]
+    async fn the_prompts_of_two_edits_come_together_in_roster_order() {
+        let h = Harness::new(&["lead", "impl", "rev", "tester"]).await;
+        h.edit_prompt("tester", "t1").await;
+        h.edit_prompt("lead", "l1").await;
+        h.edit_prompt("tester", "t2").await;
+        let batch = h.turn("impl", "a", DONE).await;
+        assert_eq!(prompts(&batch), [pair("lead", "l1"), pair("tester", "t2")]);
+        let human = batch
+            .roster
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.kind == MemberKind::Human)
+            .unwrap();
+        assert_eq!(human.prompt, None);
+    }
+
+    /// A retry with no attempt brings the prompt again; a counted retry
+    /// does not. A restart of the hub in the turn brings it again.
+    #[tokio::test]
+    async fn a_retry_with_no_attempt_or_a_restart_brings_the_prompt_again() {
+        let mut h = Harness::new(&["impl", "rev"]).await;
+        h.open_session("impl").await;
+        h.edit_prompt("rev", "new").await;
+        let first = h.turn("impl", "a", NO_ATTEMPT).await;
+        assert_eq!(prompts(&first), [pair("rev", "new")]);
+        let again = h.claim("impl", "b").await;
+        assert_eq!(prompts(&again), [pair("rev", "new")]);
+        h.restart().await;
+        let after_crash = h.claim("impl", "c").await;
+        assert_eq!(prompts(&after_crash), [pair("rev", "new")]);
+        h.finish("impl", "c", COUNTED).await;
+        assert_eq!(h.turn("impl", "d", DONE).await.roster, None);
+    }
+
+    /// After a compaction (`ResetSeen` with the revisions of the card), the
+    /// next input carries each change of a prompt since the card, also the
+    /// ones that an earlier input already carried (PRD 8.4,
+    /// "Re-injection").
+    #[tokio::test]
+    async fn after_reset_seen_the_input_has_each_prompt_change_since_the_card() {
+        let h = Harness::new(&["lead", "impl", "rev", "tester"]).await;
+        let card = h.seen("impl").await;
+        h.edit_prompt("rev", "r1").await;
+        assert_eq!(
+            prompts(&h.turn("impl", "a", DONE).await),
+            [pair("rev", "r1")]
+        );
+        h.edit_prompt("tester", "t1").await;
+        assert_eq!(
+            prompts(&h.turn("impl", "b", DONE).await),
+            [pair("tester", "t1")]
+        );
+        let id = h.id("impl").await;
+        h.hub.reset_seen(id, card).await.unwrap();
+        let batch = h.turn("impl", "c", DONE).await;
+        assert_eq!(prompts(&batch), [pair("rev", "r1"), pair("tester", "t1")]);
+        assert_eq!(h.turn("impl", "d", DONE).await.roster, None);
+    }
+
+    /// A steer claim carries no roster and no prompt (the M4 rule): the
+    /// prompt comes in the next delivery turn.
+    #[tokio::test]
+    async fn a_steer_batch_has_no_prompt() {
+        let h = Harness::new(&["impl", "rev"]).await;
+        h.edit_prompt("rev", "new").await;
+        let draft = MessageDraft {
+            to: vec!["impl".to_owned()],
+            body: "now".to_owned(),
+            kind: None,
+            reply_to: None,
+            urgent: true,
+        };
+        h.hub
+            .post(
+                PostOrigin::Human {
+                    room: h.room.clone(),
+                },
+                draft,
+            )
+            .await
+            .unwrap();
+        let id = h.id("impl").await;
+        let claim = h
+            .hub
+            .claim_urgent(id.clone(), InputId::from("s"))
+            .await
+            .unwrap();
+        let Claim::Batch(steer) = claim else {
+            panic!("an urgent claim: {claim:?}");
+        };
+        assert_eq!((steer.roster, steer.brief, steer.you), (None, None, None));
+        h.finish("impl", "s", DONE).await;
+        assert_eq!(
+            prompts(&h.turn("impl", "a", DONE).await),
+            [pair("rev", "new")]
+        );
+    }
+
+    fn row(room: &RoomId, id: &str, name: &str, kind: MemberKind) -> crate::model::Member {
+        crate::model::Member {
+            id: MemberId::from(id),
+            room_id: room.clone(),
+            name: name.to_owned(),
+            kind,
+            role: String::new(),
+            is_moderator: false,
+            provider: None,
+            model: None,
+            effort: None,
+            prompt: format!("prompt of {name}"),
+            permission_preset: None,
+            launch_env: crate::model::LaunchEnv::Native,
+            cwd: None,
+            status: crate::model::MemberStatus::new(crate::model::MemberState::Idle),
+            joined_seq: 0,
+            removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: ContextRevs::default(),
+            context_policy: crate::model::ContextPolicy::Compact,
+            compact_threshold: crate::model::DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
+        }
+    }
+
+    fn gate_rows(body: &str, to: &[&str]) -> (crate::model::Delivery, crate::model::Message) {
+        let room = RoomId::from("r");
+        let delivery = crate::model::Delivery {
+            room_id: room.clone(),
+            seq: 9,
+            recipient: MemberId::from("lead"),
+            state: crate::model::DeliveryState::Pending,
+            attempts: 0,
+            input_id: None,
+            turn_id: None,
+            needs_routing: true,
+            reflagged: true,
+            routed_by: None,
+            route_note: None,
+        };
+        let message = crate::model::Message {
+            room_id: room,
+            seq: 9,
+            from: MemberId::from("impl"),
+            to: to.iter().map(|id| MemberId::from(*id)).collect(),
+            kind: crate::model::MessageKind::Task,
+            body: body.to_owned(),
+            reply_to: None,
+            depth: 4,
+            urgent: false,
+            routing_state: crate::model::RoutingState::NeedsRouting,
+            sent_in_turn: None,
+            created_at: 0,
+        };
+        (delivery, message)
+    }
+
+    /// `docs/design-m5.md`, section 11.3: a gate item names the members of
+    /// `messages.to_json` in its order, with the human, the reader and a
+    /// removed member marked, and its depth.
+    #[test]
+    fn a_gate_item_names_the_members_and_the_depth() {
+        let room = RoomId::from("r");
+        let mut lead = row(&room, "lead", "lead", MemberKind::Agent);
+        lead.is_moderator = true;
+        let mut gone = row(&room, "gone", "gone", MemberKind::Agent);
+        gone.removed_at = Some(3);
+        let roster = vec![
+            row(&room, "h", "human", MemberKind::Human),
+            lead.clone(),
+            row(&room, "rev", "rev", MemberKind::Agent),
+            gone,
+        ];
+        let (delivery, message) = gate_rows("body", &["rev", "h", "lead", "gone", "unknown"]);
+        let (body, routing) = super::item_routing(&lead, &delivery, &message, &roster);
+        assert_eq!(body, "body");
+        let to = |name: &str, kind, you, removed| super::Addressee {
+            name: name.to_owned(),
+            kind,
+            you,
+            removed,
+        };
+        assert_eq!(
+            routing,
+            ItemRouting::Waits {
+                again: true,
+                to: vec![
+                    to("rev", MemberKind::Agent, false, false),
+                    to("human", MemberKind::Human, false, false),
+                    to("lead", MemberKind::Agent, true, false),
+                    to("gone", MemberKind::Agent, false, true),
+                    to("unknown", MemberKind::Agent, false, false),
+                ],
+                depth: 4,
+                cut: None,
+            }
+        );
+        // No named member: `to nobody`.
+        let (delivery, message) = gate_rows("body", &[]);
+        let (_, routing) = super::item_routing(&lead, &delivery, &message, &roster);
+        assert!(matches!(routing, ItemRouting::Waits { ref to, .. } if to.is_empty()));
+    }
+
+    /// The cut (`docs/design-m5.md`, section 11.3): only a gate item with
+    /// more than `GATE_PREVIEW_BYTES` bytes, at the last character boundary
+    /// at or before that size.
+    #[test]
+    fn the_cut_is_at_a_character_boundary_and_only_for_a_gate_item() {
+        let room = RoomId::from("r");
+        let lead = row(&room, "lead", "lead", MemberKind::Agent);
+        let roster = vec![lead.clone()];
+        let limit = GATE_PREVIEW_BYTES;
+        let cases = [
+            ("a".repeat(limit), None),
+            ("a".repeat(limit + 1), Some(limit)),
+            // A 2-byte character across the limit: the cut is before it.
+            (
+                format!("{}é{}", "a".repeat(limit - 1), "b".repeat(9)),
+                Some(limit - 1),
+            ),
+            // A 4-byte character that ends at the limit stays.
+            (format!("{}😀b", "a".repeat(limit - 4)), Some(limit)),
+            // A 3-byte character with one byte before the limit.
+            (
+                format!("{}€{}", "a".repeat(limit - 1), "c".repeat(20)),
+                Some(limit - 1),
+            ),
+        ];
+        for (body, shown) in cases {
+            let (delivery, message) = gate_rows(&body, &["lead"]);
+            let (item_body, routing) = super::item_routing(&lead, &delivery, &message, &roster);
+            let ItemRouting::Waits { cut, .. } = routing else {
+                panic!("a gate item");
+            };
+            match shown {
+                None => {
+                    assert_eq!(cut, None);
+                    assert_eq!(item_body, body);
+                }
+                Some(shown) => {
+                    assert_eq!(
+                        cut,
+                        Some(super::Cut {
+                            shown,
+                            total: body.len()
+                        })
+                    );
+                    assert_eq!(item_body, body[..shown]);
+                    assert!(body.starts_with(&item_body));
+                }
+            }
+            // The same body in a delivery that is not a gate item: no cut.
+            let (mut plain, message) = gate_rows(&body, &["lead"]);
+            plain.needs_routing = false;
+            let (item_body, routing) = super::item_routing(&lead, &plain, &message, &roster);
+            assert_eq!((item_body, routing), (body.clone(), ItemRouting::Plain));
+            // A routed delivery: no cut.
+            plain.routed_by = Some(MemberId::from("lead"));
+            let (item_body, _) = super::item_routing(&lead, &plain, &message, &roster);
+            assert_eq!(item_body, body);
+        }
+    }
+
+    /// The hub path: a claim of the moderator gives the gate item with its
+    /// depth and the cut body.
+    #[tokio::test]
+    async fn a_claimed_gate_item_is_cut_and_has_its_depth() {
+        let h = Harness::new(&["lead", "impl"]).await;
+        let body = format!("{}é tail", "x".repeat(GATE_PREVIEW_BYTES - 1));
+        h.post_as("impl", &body).await;
+        let batch = h.claim("lead", "a").await;
+        assert_eq!(batch.needs_routing, 1);
+        assert_eq!(batch.items[0].body, body[..GATE_PREVIEW_BYTES - 1]);
+        assert_eq!(
+            batch.items[0].routing,
+            ItemRouting::Waits {
+                again: false,
+                to: Vec::new(),
+                depth: 1,
+                cut: Some(super::Cut {
+                    shown: GATE_PREVIEW_BYTES - 1,
+                    total: body.len(),
+                }),
+            }
+        );
     }
 }
