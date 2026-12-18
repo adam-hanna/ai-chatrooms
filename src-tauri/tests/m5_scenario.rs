@@ -1296,11 +1296,42 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     .await;
     let old_url = url_of(&h.a, &mod_id);
     let old_shutdowns = shutdowns(&h.a, &mod_id);
+    // The new session (on fake-b) holds its gate turn until the late calls
+    // of the old session are done, so that only the old session can decide
+    // G in that time. With no hold, the new session can allow G before the
+    // late calls end on a slow machine (CI run 50278337764).
+    h.b.script(
+        &mod_id,
+        FakeScript {
+            turns: vec![turn(vec![
+                wait("new-moderator"),
+                FakeStep::DecideEach(FakeDecision::Allow),
+            ])],
+            ..FakeScript::default()
+        },
+    );
     let replaced = set_moderator_with(&core, room.clone(), moderator(MOD, P_B))
         .await
         .unwrap();
     assert_eq!(replaced.id, mod_id, "a replace keeps the row");
     assert_eq!(replaced.provider, Some(ProviderId::from(P_B)));
+    h.until(&core, &room, "the new session holds G and H", async || {
+        prompts(&h.b, &mod_id)
+            .iter()
+            .any(|text| header(text, seq_g).is_some() && header(text, seq_h).is_some())
+    })
+    .await;
+    h.until(
+        &core,
+        &room,
+        "G is in the turn of the new session",
+        async || {
+            delivery_of(&core, &room, seq_g, &mod_id)
+                .await
+                .is_some_and(|row| row.state == DeliveryState::InTurn)
+        },
+    )
+    .await;
     // The old session decides, sends and reads nothing: each tool call is
     // refused, and G stays undecided. The supervisor revokes the token of
     // the old session in the replace (section 10.2), before this call, so
@@ -1331,6 +1362,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     // The new session: the catch-up holds no waiting message; its first
     // delivery turn holds each waiting message once, with no "second time"
     // mark; it allows them.
+    h.b.release("new-moderator");
     h.until(
         &core,
         &room,
@@ -1371,6 +1403,15 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     }
     // The moderator reads the full body of a cut gate item.
     let new_url = url_of(&h.b, &mod_id);
+    // Each allow of G and H came over the URL of the new session; no fake
+    // called `allow` with the URL of the old session.
+    wait_fake_calls(&h, &core, &room, Some(&new_url), "allow", 2).await;
+    let allowed: Vec<Value> = fake_calls(&h, Some(&new_url), "allow")
+        .into_iter()
+        .map(|outcome| outcome.unwrap()["seq"].clone())
+        .collect();
+    assert_eq!(allowed, [json!(seq_g), json!(seq_h)]);
+    assert!(fake_calls(&h, Some(&old_url), "allow").is_empty());
     let rows = read_log(&new_url, json!({ "since_seq": seq_g - 1, "limit": 1 })).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["body"], json!(long_body));
