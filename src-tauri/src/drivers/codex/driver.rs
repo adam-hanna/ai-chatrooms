@@ -38,6 +38,26 @@
 //! ID, into the active turn of the driver only (`AppServer::steer`). The
 //! route check reads the route of the context.
 //!
+//! M5 (`docs/design-m5.md`, section 18; decision 10): the helper-agent tools
+//! of Codex are off for each member, on each preset. Step 5 also sends the
+//! three keys of [`protocol::HELPER_AGENT_KEYS`] in the thread `config`, each
+//! `false`: `agents.enabled`, `features.multi_agent` and
+//! `features.multi_agent_v2`. The three together remove the tools in
+//! codex-cli 0.177.4 (L3 of `docs/drivers.md`, "M5 live checks (#382)"); which
+//! key is sufficient alone is not tested. The safety net, when an item of a
+//! helper agent still comes (`collabAgentToolCall` of any tool, or
+//! `subAgentActivity`, in any thread of the shared process: `server.rs`):
+//! `turn/interrupt` for the turn of the item, the stop of the Codex process
+//! through the stop procedure of `process/`, and the report of a stop of the
+//! app. The member of the item gets `Error { kind: HelperAgentStarted,
+//! recoverable: false }` with [`super::server::HELPER_AGENT_STARTED_TEXT`],
+//! each other member of the process gets `StoppedByApp`, and no driver sends
+//! `Exited` for this stop. A main call that fails because of the stop
+//! returns its error after that last event (`end_call`). A side call
+//! (`steer`, `interrupt`, `answer_permission`) does not wait: after the start
+//! of the stop, a steer gets `NotSteerable`, and an interrupt and an answer
+//! write nothing and return `Ok`. The next `create` starts a new process.
+//!
 //! The driver never writes the configuration of Codex: it sends no write
 //! request of the configuration, and no answer carries a rule that Codex
 //! keeps (`acceptWithExecpolicyAmendment`, `acceptForSession`). The trust of
@@ -55,7 +75,9 @@ use super::protocol::{
     self, ApprovalDecision, McpCheckFailure, McpStartupState, McpStatusPages, RouteProblem,
     RpcError, TurnSettings, method,
 };
-use super::server::{AppServer, CodexOptions, MemberHandle, MemberKey, UNLOAD_POLL};
+use super::server::{
+    APP_STOP_NOT_STEERABLE, AppServer, CodexOptions, MemberHandle, MemberKey, UNLOAD_POLL,
+};
 use crate::drivers::{
     AgentDriver, Capabilities, Decision, DriverError, DriverEvent, DriverResult, LaunchConfig,
     ModelInfo, ModelList, SessionSummary, StartCheck, TurnInput,
@@ -148,8 +170,37 @@ impl CodexDriver {
         }
     }
 
-    /// The start of each call but `shutdown`.
-    fn begin(&mut self, call: &'static str) -> DriverResult<Arc<AppServer>> {
+    /// The start of each main call: [`Self::begin_now`], and after a stop of
+    /// the app its error returns after the last event of the member
+    /// ([`Self::end_call`]).
+    async fn begin(&mut self, call: &'static str) -> DriverResult<Arc<AppServer>> {
+        let result = self.begin_now(call);
+        match (result, self.server.clone()) {
+            (Err(error @ DriverError::Exited { .. }), Some(server)) => {
+                self.end_call(&server, Err(error)).await
+            }
+            (result, _) => result,
+        }
+    }
+
+    /// The start of a side call (`steer`, `interrupt`, `answer_permission`),
+    /// with no `.await`. `Ok(None)`: a stop of the app began (design-m5 18),
+    /// and the call writes nothing.
+    fn begin_side(&mut self, call: &'static str) -> DriverResult<Option<Arc<AppServer>>> {
+        if !self.in_call
+            && !self.broken
+            && self
+                .server
+                .as_ref()
+                .is_some_and(|server| server.stopped_by_app())
+        {
+            return Ok(None);
+        }
+        self.begin_now(call).map(Some)
+    }
+
+    /// The checks at the start of each call but `shutdown`.
+    fn begin_now(&mut self, call: &'static str) -> DriverResult<Arc<AppServer>> {
         if self.in_call {
             self.broken = true;
         }
@@ -171,6 +222,25 @@ impl CodexDriver {
         }
         self.in_call = true;
         Ok(server)
+    }
+
+    /// The end of each main call (not `shutdown` and not a side call of
+    /// [`Self::begin_side`]). M5 (`docs/design-m5.md`, section 18): after a
+    /// stop of the app, an error returns only when the
+    /// last event of the member (`StoppedByApp`, or the error of the member
+    /// that started a helper agent) is in the channel of the supervisor. The
+    /// supervisor then reads that event before the result, and does not take
+    /// the error for an exit of the process (`DriverEvent::StoppedByApp`).
+    async fn end_call<T>(
+        &mut self,
+        server: &AppServer,
+        result: DriverResult<T>,
+    ) -> DriverResult<T> {
+        if result.is_err() && server.stopped_by_app() {
+            self.handle.wait_drained(self.options.request_timeout).await;
+        }
+        self.in_call = false;
+        result
     }
 
     /// [`Self::open`] in `start_timeout`, which is shorter than the limit of
@@ -332,9 +402,9 @@ impl AgentDriver for CodexDriver {
     }
 
     async fn list_models(&mut self) -> DriverResult<ModelList> {
-        let server = self.begin("list_models")?;
+        let server = self.begin("list_models").await?;
         let result = list_models(&server, &self.options).await;
-        self.in_call = false;
+        let result = self.end_call(&server, result).await;
         // M4: the Codex entry of the catalog has no fallback list
         // (`docs/design-m4.md`, section 5.2).
         result.map(|models| ModelList {
@@ -344,50 +414,55 @@ impl AgentDriver for CodexDriver {
     }
 
     async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
-        let server = self.begin("start")?;
+        let server = self.begin("start").await?;
         let result = self.open_in_time(&server, cfg, None).await;
-        self.in_call = false;
-        result
+        self.end_call(&server, result).await
     }
 
     async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
-        let server = self.begin("resume")?;
+        let server = self.begin("resume").await?;
         let result = self.open_in_time(&server, cfg, Some(id)).await.map(|_| ());
-        self.in_call = false;
-        result
+        self.end_call(&server, result).await
     }
 
     /// `thread/list` of the working directory (design-m3 5.3; C9 of #271).
     /// It holds the threads of the app too (source `vscode`): the supervisor
     /// filters them.
     async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
-        let server = self.begin("list_sessions")?;
+        let server = self.begin("list_sessions").await?;
         let result = list_threads(&server, cwd, &self.options).await;
-        self.in_call = false;
-        result
+        self.end_call(&server, result).await
     }
 
     async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
-        let server = self.begin("prompt")?;
+        let server = self.begin("prompt").await?;
         let result = self.prompt_on(&server, &input).await;
-        self.in_call = false;
-        result
+        self.end_call(&server, result).await
     }
 
     /// `turn/steer` into the running turn of the driver (`docs/design-m4.md`,
     /// sections 7.2 and 7.3). Returns after the write, with no `.await`: the
     /// call cannot be dropped in its middle. `NotSteerable` writes nothing.
+    /// M5: after the start of a stop of the app, `NotSteerable` (design-m5
+    /// 18): the supervisor holds the input, and `StoppedByApp` returns it
+    /// with no attempt. Never `Exited`, which the supervisor would take for
+    /// an exit of the process before it reads `StoppedByApp`.
     async fn steer(&mut self, input: TurnInput) -> DriverResult<()> {
-        let server = self.begin("steer")?;
+        let Some(server) = self.begin_side("steer")? else {
+            return Err(DriverError::NotSteerable(APP_STOP_NOT_STEERABLE));
+        };
         let result = server.steer(self.key, &input);
         self.in_call = false;
         result
     }
 
     /// Returns after the write, with no `.await`: the call cannot be dropped
-    /// in its middle (design-m3 5.1).
+    /// in its middle (design-m3 5.1). M5: after the start of a stop of the
+    /// app it writes nothing and returns `Ok`: `StoppedByApp` ends the turn.
     async fn interrupt(&mut self) -> DriverResult<()> {
-        let server = self.begin("interrupt")?;
+        let Some(server) = self.begin_side("interrupt")? else {
+            return Ok(());
+        };
         let result = server.interrupt(self.key);
         self.in_call = false;
         result
@@ -401,7 +476,7 @@ impl AgentDriver for CodexDriver {
                 "a keep text of a Codex compaction",
             ));
         }
-        let server = self.begin("compact")?;
+        let server = self.begin("compact").await?;
         let result = server
             .compact(
                 self.key,
@@ -409,15 +484,18 @@ impl AgentDriver for CodexDriver {
                 self.options.compact_timeout,
             )
             .await;
-        self.in_call = false;
-        result
+        self.end_call(&server, result).await
     }
 
     /// Allow is `accept`, Deny is `decline` (the reason goes with
     /// `turn/steer`), Deny and stop is `cancel` (design-m3 5.3). Returns
     /// after the write, with no `.await`.
     async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
-        let server = self.begin("answer_permission")?;
+        // M5: after the start of a stop of the app, nothing: the request
+        // gets `PermissionClosed` before `StoppedByApp`.
+        let Some(server) = self.begin_side("answer_permission")? else {
+            return Ok(());
+        };
         let (decision, reason) = match &d {
             Decision::Allow => (ApprovalDecision::Accept, None),
             Decision::Deny { reason } => (ApprovalDecision::Decline, reason.as_deref()),
@@ -429,25 +507,23 @@ impl AgentDriver for CodexDriver {
     }
 
     async fn set_model(&mut self, model: Option<&str>, effort: Option<Effort>) -> DriverResult<()> {
-        let server = self.begin("set_model")?;
+        let server = self.begin("set_model").await?;
         let result = self.change_model(&server, model, effort).await;
-        self.in_call = false;
-        result
+        self.end_call(&server, result).await
     }
 
     /// `thread/read` with no turns (C9 of #271). An unknown thread is
     /// `UnknownSession`.
     async fn describe_session(&mut self, id: &SessionId) -> DriverResult<SessionSummary> {
-        let server = self.begin("describe_session")?;
+        let server = self.begin("describe_session").await?;
         let result = read_thread(&server, id, &self.options).await;
-        self.in_call = false;
-        result
+        self.end_call(&server, result).await
     }
 
     /// The preset of the next turns: `turn/start` carries it (design-m3
     /// 5.3). No restart is necessary.
     async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
-        let _server = self.begin("set_permission_preset")?;
+        let _server = self.begin("set_permission_preset").await?;
         let result = match &mut self.settings {
             Some(settings) => {
                 settings.preset = preset;

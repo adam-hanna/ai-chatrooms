@@ -1491,6 +1491,9 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     let cwd = cwd_text(&cfg.cwd)?;
     let mut config = Map::new();
     config.insert("features.apps".into(), json!(false));
+    for key in HELPER_AGENT_KEYS {
+        config.insert(key.into(), json!(false));
+    }
     config.insert("mcp_servers".into(), Value::Object(servers));
     if let Some(effort) = cfg.effort {
         config.insert("model_reasoning_effort".into(), json!(effort_value(effort)));
@@ -1544,6 +1547,46 @@ pub const APPROVALS_REVIEWER: &str = "user";
 /// explicit `$<name>` mention in the turn input can still load a skill of
 /// the repository (`collect_explicit_skill_mentions`).
 pub const SKILLS_CATALOG_KEY: &str = "skills.include_instructions";
+
+/// M5 (`docs/design-m5.md`, section 18; decision 10): the thread `config`
+/// keys that turn off the helper-agent tools of Codex (`spawn_agent`,
+/// `send_input`, `wait_agent`, `resume_agent`, `close_agent`), each `false`,
+/// on each `thread/start` and `thread/resume`, on each preset. codex-cli
+/// 0.177.4 has the tools on by default. The three keys together remove them
+/// (L3 of `docs/drivers.md`, "M5 live checks (#382)"). Which key is
+/// sufficient alone is not tested, so the driver sends each one.
+pub const HELPER_AGENT_KEYS: [&str; 3] = [
+    "agents.enabled",
+    "features.multi_agent",
+    "features.multi_agent_v2",
+];
+
+/// The item kinds of the helper agents (`docs/drivers.md`, "Codex item kinds
+/// (#374)"): a helper-agent tool call (each tool: `spawnAgent`,
+/// `resumeAgent`, `sendInput`, `sendMessage`, `followupTask`, `wait`,
+/// `closeAgent`, `interruptAgent`, `listAgents` in 0.177.4, and each later
+/// one), and the activity of a helper agent.
+pub const HELPER_ITEM_KINDS: [&str; 2] = ["collabAgentToolCall", "subAgentActivity"];
+
+/// M5 (design-m5 18): `true` for an `item/started` or `item/completed` of a
+/// kind of [`HELPER_ITEM_KINDS`], whatever its tool. With the keys of
+/// [`HELPER_AGENT_KEYS`] no such item comes. When one comes, the keys did not
+/// work, and a helper thread can run or start: several tools start or drive
+/// a helper with no `spawnAgent` (`resumeAgent` opens a closed helper thread
+/// again; `sendInput`, `sendMessage` and `followupTask` start a turn of a
+/// helper), and a later Codex can add a tool. The check reads only the kind,
+/// never the tool, the item ID (the live item of L3.3 came from code mode,
+/// `exec-...`) or the receivers (empty at `item/started` in L3.3).
+pub fn is_helper_item(method: &str, params: &Value) -> bool {
+    if method != "item/started" && method != "item/completed" {
+        return false;
+    }
+    params
+        .get("item")
+        .and_then(|item| item.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| HELPER_ITEM_KINDS.contains(&kind))
+}
 
 /// Issue #370: the text after the instructions of the app when the
 /// repository is not trusted. The `untrusted` level makes Codex skip each
@@ -3404,6 +3447,9 @@ mod tests {
                 "model": "model-from-the-list",
                 "config": {
                     "features.apps": false,
+                    "agents.enabled": false,
+                    "features.multi_agent": false,
+                    "features.multi_agent_v2": false,
                     "model_reasoning_effort": "low",
                     "mcp_servers": {
                         "room": {
@@ -3420,6 +3466,62 @@ mod tests {
                 },
             })
         );
+    }
+
+    /// M5 (design-m5 18): the helper items, through the pruned parse of a
+    /// line. The `spawnAgent` item has the shape of the live item of L3.3
+    /// (`docs/drivers.md`, "M5 live checks (#382)"): an ID of code mode and
+    /// no receiver at `item/started`. Each tool of `CollabAgentTool` of
+    /// 0.177.4, a tool that the driver does not know, no tool, and the
+    /// activity of a helper are helper items.
+    #[test]
+    fn is_helper_item_reads_the_kind_only() {
+        let line = |method: &str, item: Value| {
+            let text = json!({ "method": method, "params": { "item": item,
+                "threadId": "t", "turnId": "u" } })
+            .to_string();
+            let Ok(Incoming::Notification { method, params }) = parse_line(&text) else {
+                panic!("not a notification: {text}");
+            };
+            is_helper_item(&method, &params)
+        };
+        let collab = |id: &str, tool: Value, receivers: Value| {
+            json!({ "type": "collabAgentToolCall", "id": id, "tool": tool,
+                "status": "inProgress", "senderThreadId": "t",
+                "receiverThreadIds": receivers, "prompt": "p", "model": null,
+                "reasoningEffort": null, "agentsStates": {} })
+        };
+        for tool in [
+            "spawnAgent",
+            "resumeAgent",
+            "sendInput",
+            "sendMessage",
+            "followupTask",
+            "wait",
+            "closeAgent",
+            "interruptAgent",
+            "listAgents",
+            "aToolOfALaterCodex",
+        ] {
+            for receivers in [json!([]), json!(["t-child"])] {
+                let item = collab("exec-1", json!(tool), receivers);
+                assert!(line("item/started", item.clone()), "{tool}");
+                assert!(line("item/completed", item), "{tool}");
+            }
+        }
+        assert!(line("item/started", collab("x", Value::Null, json!([]))));
+        let activity = json!({ "type": "subAgentActivity", "id": "subagent-1",
+            "kind": "started", "agentThreadId": "t-child", "agentPath": "/root/x" });
+        assert!(line("item/started", activity.clone()));
+        assert!(line("item/completed", activity));
+        // Each other item kind, also with a tool of a helper, is no helper
+        // item, and another method is none.
+        for kind in ["mcpToolCall", "dynamicToolCall", "commandExecution"] {
+            let item = json!({ "type": kind, "id": "x", "tool": "spawnAgent" });
+            assert!(!line("item/started", item), "{kind}");
+        }
+        let item = collab("x", json!("spawnAgent"), json!([]));
+        assert!(!is_helper_item("item/updated", &json!({ "item": item })));
     }
 
     #[test]
@@ -3543,6 +3645,11 @@ mod tests {
                     "trusted"
                 );
                 assert_eq!(params["config"]["features.apps"], false);
+                // M5 (design-m5 18): the helper agents are off on each
+                // preset, at each start and each resume.
+                for key in HELPER_AGENT_KEYS {
+                    assert_eq!(params["config"][key], false, "{key}");
+                }
             }
         }
         let mut cfg = config();
