@@ -191,6 +191,19 @@ impl Harness {
             settings: RoomSettings::default(),
             moderator: None,
         };
+        // Issue 3.1: with the gate switch on, a create needs `moderator`
+        // and at least one other agent. The marked agent `lead` moves to
+        // `moderator` (`NewRoom::upgraded`), and a room of `lead` only gets
+        // the idle agent `helper`.
+        let spec = if core.store().gate() {
+            let mut spec = spec.upgraded();
+            if spec.agents.is_empty() {
+                spec.agents.push(agent("helper"));
+            }
+            spec
+        } else {
+            spec
+        };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot
             .members
@@ -454,9 +467,10 @@ fn ask(id: &str, command: &str) -> FakeStep {
 /// Section 10.1: the moderator starts in its empty folder, on Ask, with no
 /// repository, and with no worktree step. The agent next to it launches as
 /// in M4: in the repository, on its preset, trusted. After a restart of the
-/// app, a resume of the moderator has the same launch, also with a row that
-/// has a `cwd` in the repository, a `worktree_path`, a branch and Full auto
-/// (a moderator of an earlier version): the worktree folder is not touched.
+/// app, a row that has a `cwd` in the repository, a `worktree_path`, a branch
+/// and Full auto (a moderator of an earlier version) gets the same launch:
+/// from issue 3.1 the hub replaces it at the start, so it is a new session.
+/// The worktree folder is not touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moderator_starts_and_resumes_in_its_empty_folder_on_ask_and_not_trusted() {
     let h = Harness::new();
@@ -503,11 +517,11 @@ async fn a_moderator_starts_and_resumes_in_its_empty_folder_on_ask_and_not_trust
     let core = h.start(true).await;
     wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
     wait_state(&h.sink, &core, &room, "dev", MemberState::Idle).await;
-    assert_eq!(
-        resumes(&h.a, &lead),
-        1,
-        "the session of the moderator resumes"
-    );
+    // Issue 3.1 (section 13.6): the hub replaces a moderator row with a
+    // `cwd` at the start, so the actor ends the old session row and starts
+    // a new session (the crash table of section 10.2), with no resume.
+    assert_eq!(resumes(&h.a, &lead), 0, "the old session is not resumed");
+    assert_eq!(starts(&h.a, &lead), 2, "a new session of the moderator");
     assert_moderator_launch(&h, &last_launch(&h.a, &lead), &lead);
     assert!(h.workspace_calls().is_empty(), "{:?}", h.workspace_calls());
     let names: Vec<_> = std::fs::read_dir(&worktree)

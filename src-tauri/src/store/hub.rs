@@ -403,8 +403,10 @@ impl HubWriter {
     /// with at most `GATE_PREVIEW_BYTES` of its body, and takes at most
     /// `MAX_GATE_ITEMS` gate deliveries, the first ones in `seq` order. It
     /// leaves each later gate delivery `pending` and goes on with the plain
-    /// rows after them ([`MODERATOR_CLAIM`]). With no switch: the claim of a
-    /// session that was replaced takes no row.
+    /// rows after them ([`MODERATOR_CLAIM`]). Before that, in the same
+    /// transaction, it does the step of [`Self::convert_human_waiting`] for
+    /// the room (issue 3.1). With no switch: the claim of a session that was
+    /// replaced takes no row.
     ///
     /// # Errors
     ///
@@ -428,14 +430,14 @@ impl HubWriter {
         urgent_only: bool,
     ) -> StoreResult<Vec<(Delivery, Message)>> {
         let mut tx = rows::begin_write(&self.writer).await?;
-        let facts: Option<(String, bool, bool)> = sqlx::query_as(
-            "SELECT r.state, m.removed_at IS NOT NULL, m.is_moderator FROM members m \
+        let facts: Option<(String, bool, bool, String)> = sqlx::query_as(
+            "SELECT r.state, m.removed_at IS NOT NULL, m.is_moderator, m.room_id FROM members m \
              JOIN rooms r ON r.id = m.room_id WHERE m.id = ?",
         )
         .bind(member.as_str())
         .fetch_optional(&mut *tx)
         .await?;
-        let (room_state, removed, is_moderator) =
+        let (room_state, removed, is_moderator, room) =
             facts.ok_or_else(|| StoreError::NotFound(format!("member {member}")))?;
         let room_state: RoomState = room_state
             .parse()
@@ -451,6 +453,11 @@ impl HubWriter {
         // M5, the gate switch on (section 5.2): the two limits of the claim of
         // the moderator.
         if self.gate && is_moderator {
+            // Issue 3.1 (section 13.8): an undecided message of the human of
+            // an earlier version becomes a normal message before the claim,
+            // also when the upgrade of the room failed. So the claim never
+            // gives such a message as a gate item: no decision can take it.
+            convert_human_rows(&mut tx, &RoomId(room)).await?;
             let changed: Vec<i64> = sqlx::query_scalar(MODERATOR_CLAIM)
                 .bind(DeliveryState::InTurn.as_str())
                 .bind(input.as_str())
@@ -2297,10 +2304,166 @@ async fn gate_deliveries(
     Ok(())
 }
 
+/// M5 (`docs/design-m5.md`, sections 12.3 and 13.4): the fields that
+/// `set_moderator` writes to each moderator row, from the room after its
+/// change (`room.roster_rev` is the new revision).
+fn moderator_fields(room: &Room, moderator: &Member, prompt_rev: u32) -> Member {
+    Member {
+        permission_preset: Some(crate::model::PermissionPreset::Ask),
+        cwd: None,
+        adopt_session: None,
+        joined_seq: room.next_seq,
+        roster_at: room.roster_rev,
+        seen: ContextRevs {
+            roster: room.roster_rev,
+            brief: room.brief_rev,
+            prompt: prompt_rev,
+        },
+        prompt_rev,
+        ..moderator.clone()
+    }
+}
+
+/// The add of [`HubWriter::set_moderator`]: a new moderator row, in the
+/// transaction of the caller. `Conflict` when the name is taken in the room
+/// (also by a removed member), or when the room has an active moderator.
+async fn add_moderator_row(
+    tx: &mut Transaction<'static, Sqlite>,
+    room: &Room,
+    moderator: &Member,
+) -> StoreResult<Member> {
+    let taken: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM members WHERE room_id = ? AND name = ?")
+            .bind(room.id.as_str())
+            .bind(&moderator.name)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if taken.is_some() {
+        return Err(StoreError::Conflict(format!(
+            "room {} has a member with the name {:?}",
+            room.id, moderator.name
+        )));
+    }
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM members WHERE room_id = ? AND is_moderator = 1 AND removed_at IS NULL",
+    )
+    .bind(room.id.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(current) = current {
+        return Err(StoreError::Conflict(format!(
+            "room {} has the moderator {current:?}",
+            room.id
+        )));
+    }
+    let row = Member {
+        replace_count: 0,
+        removed_at: None,
+        ..moderator_fields(room, moderator, moderator.prompt_rev)
+    };
+    insert_member(tx, &row).await?;
+    Ok(row)
+}
+
+/// The replace of [`HubWriter::set_moderator`]: the new settings of the
+/// stored moderator row, in the transaction of the caller. `NotFound` for
+/// an unknown ID, `Conflict` for a row that is removed, of another room or
+/// not the moderator.
+async fn replace_moderator_row(
+    tx: &mut Transaction<'static, Sqlite>,
+    room: &Room,
+    moderator: &Member,
+) -> StoreResult<Member> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        member_columns!(),
+        " FROM members WHERE id = ?"
+    ))
+    .bind(moderator.id.as_str())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| StoreError::NotFound(format!("member {}", moderator.id)))?;
+    let old = rows::member_from_row(&row)?;
+    if old.room_id != room.id || old.removed_at.is_some() || !old.is_moderator {
+        return Err(StoreError::Conflict(format!(
+            "member {} is not the active moderator of room {}",
+            old.id, room.id
+        )));
+    }
+    let new = moderator_fields(room, moderator, old.prompt_rev.saturating_add(1));
+    let row = sqlx::query(concat!(
+        "UPDATE members SET provider = ?, model = ?, effort = ?, prompt = ?, \
+           context_policy = ?, compact_threshold = ?, permission_preset = ?, cwd = NULL, \
+           adopt_session = NULL, joined_seq = ?, catch_up_json = ?, seen_json = ?, \
+           prompt_rev = ?, roster_at = ?, replace_count = replace_count + 1 \
+         WHERE id = ? RETURNING ",
+        member_columns!()
+    ))
+    .bind(new.provider.as_ref().map(|provider| provider.as_str()))
+    .bind(new.model.as_deref())
+    .bind(new.effort.map(|effort| effort.as_str()))
+    .bind(&new.prompt)
+    .bind(new.context_policy.as_str())
+    .bind(f64::from(new.compact_threshold))
+    .bind(new.permission_preset.map(|preset| preset.as_str()))
+    .bind(new.joined_seq)
+    .bind(rows::to_json(&new.catch_up, "catch_up_json")?)
+    .bind(rows::to_json(&new.seen, "seen_json")?)
+    .bind(new.prompt_rev)
+    .bind(new.roster_at)
+    .bind(old.id.as_str())
+    .fetch_one(&mut **tx)
+    .await?;
+    rows::member_from_row(&row)
+}
+
+/// The step of [`HubWriter::convert_human_waiting`] (`docs/design-m5.md`,
+/// section 13.8), in the transaction of the caller. Returns the seq of each
+/// changed message, in order.
+async fn convert_human_rows(
+    tx: &mut Transaction<'static, Sqlite>,
+    room: &RoomId,
+) -> StoreResult<Vec<Seq>> {
+    let seqs: Vec<Seq> = sqlx::query_scalar(
+        "SELECT m.seq FROM messages m JOIN members s ON s.id = m.from_member \
+         WHERE m.room_id = ?1 AND s.kind = ?2 AND m.routing_state IN (?3, ?4) \
+           AND NOT EXISTS (SELECT 1 FROM routing_decisions rd \
+             WHERE rd.room_id = m.room_id AND rd.seq = m.seq) \
+         ORDER BY m.seq",
+    )
+    .bind(room.as_str())
+    .bind(MemberKind::Human.as_str())
+    .bind(RoutingState::NeedsRouting.as_str())
+    .bind(RoutingState::NeedsHuman.as_str())
+    .fetch_all(&mut **tx)
+    .await?;
+    for seq in &seqs {
+        sqlx::query(
+            "UPDATE deliveries SET needs_routing = 0, reflagged = 0 \
+             WHERE room_id = ? AND seq = ? AND (needs_routing = 1 OR reflagged = 1)",
+        )
+        .bind(room.as_str())
+        .bind(seq)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "UPDATE messages SET routing_state = CASE WHEN EXISTS (SELECT 1 FROM deliveries d \
+               WHERE d.room_id = messages.room_id AND d.seq = messages.seq) THEN ?1 ELSE ?2 END \
+             WHERE room_id = ?3 AND seq = ?4",
+        )
+        .bind(RoutingState::Addressed.as_str())
+        .bind(RoutingState::StoredOnly.as_str())
+        .bind(room.as_str())
+        .bind(seq)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(seqs)
+}
+
 /// The M5 writes (`docs/design-m5.md`, section 8.2). Issue 2.1 wrote
-/// `decide_gate`, `continue_allowed` and `escalate`. `set_moderator` is a
-/// stub of issue 0.1a: issue 3.1 writes it. Only the hub with the gate on
-/// calls them.
+/// `decide_gate`, `continue_allowed` and `escalate`. Issue 3.1 wrote
+/// `set_moderator` and `convert_human_waiting`.
 impl HubWriter {
     /// One transaction: the decision row (with `notice_seq`), the decision
     /// notice with its delivery, the deliveries of the decided message, the
@@ -2485,21 +2648,147 @@ impl HubWriter {
     /// row: `pending`, `reflagged = 0`, attempts 0. An `in_turn` row: no
     /// change (it returns through the finish of the old turn, section 4.3).
     /// `event`: `ModeratorSet` or `EarlierModeratorReplaced`, written in the
-    /// same transaction. Returns the member, the room and the seq of each
-    /// undecided message.
+    /// same transaction. Returns the member, the room, the seq of each
+    /// undecided message and the written room event.
+    ///
+    /// As built (issue 3.1):
+    ///
+    /// - The room gets `roster_rev + 1`, and the member `roster_at` = the new
+    ///   revision, `joined_seq` = the next `seq`, and `seen` = the revisions
+    ///   of the room after the change, with its own `prompt_rev`.
+    /// - The row has `permission_preset = ask`, no `cwd` and no
+    ///   `adopt_session`, whatever `moderator` holds (section 13.2).
+    /// - An add (`replaced: false`) inserts `moderator` with `replace_count`
+    ///   0. A replace (`replaced: true`) changes the stored row with the ID
+    ///   of `moderator`: the provider, the model, the effort, the prompt,
+    ///   the context policy, the threshold and the catch-up of `moderator`,
+    ///   `prompt_rev + 1` and `replace_count + 1`. The name, the role,
+    ///   `worktree_path` and `branch` stay.
+    /// - The undecided messages are the messages of an agent with no
+    ///   decision, in `needs_routing` or `needs_human`. A message of the human
+    ///   is never a gate item (PRD 7.2; section 13.8 converts each one of an
+    ///   earlier version), so this method never gives one a gate delivery.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotImplemented`] until issue 3.1.
+    /// Returns [`StoreError::NotFound`] when the room or (a replace) the
+    /// member does not exist. Returns [`StoreError::Conflict`] when the room
+    /// is closed, when `moderator` is not a moderator of this room, at an
+    /// add when the name is taken in the room (also by a removed member) or
+    /// the room has an active moderator, and at a replace when the stored row
+    /// is removed, of another room or not the moderator. Then nothing
+    /// changes.
     pub async fn set_moderator(
         &mut self,
         room: &RoomId,
         moderator: &Member,
         replaced: bool,
         event: &RoomEventKind,
-    ) -> StoreResult<(Member, Room, Vec<Seq>)> {
-        let _ = (room, moderator, replaced, event);
-        Err(StoreError::NotImplemented)
+    ) -> StoreResult<(Member, Room, Vec<Seq>, RoomEvent)> {
+        if moderator.room_id != *room
+            || !moderator.is_moderator
+            || moderator.kind != MemberKind::Agent
+        {
+            return Err(StoreError::Conflict(format!(
+                "member {:?} ({}) is not a moderator of room {room}",
+                moderator.name, moderator.id
+            )));
+        }
+        let now = self.clock.now();
+        let mut tx = rows::begin_write(&self.writer).await?;
+        // 1. The room: the roster changes.
+        let row = sqlx::query(concat!(
+            "UPDATE rooms SET roster_rev = roster_rev + 1 WHERE id = ? RETURNING ",
+            room_columns!()
+        ))
+        .bind(room.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
+        let updated = rows::room_from_row(&row)?;
+        if updated.state == RoomState::Closed {
+            return Err(StoreError::Conflict(format!("room {room} is closed")));
+        }
+        // 2. The member row.
+        let member = if replaced {
+            replace_moderator_row(&mut tx, &updated, moderator).await?
+        } else {
+            add_moderator_row(&mut tx, &updated, moderator).await?
+        };
+        // 3. Each undecided message of an agent goes to the moderator.
+        let seqs: Vec<Seq> = sqlx::query_scalar(
+            "SELECT m.seq FROM messages m JOIN members s ON s.id = m.from_member \
+             WHERE m.room_id = ?1 AND s.kind = ?2 AND m.routing_state IN (?3, ?4) \
+               AND NOT EXISTS (SELECT 1 FROM routing_decisions rd \
+                 WHERE rd.room_id = m.room_id AND rd.seq = m.seq) \
+             ORDER BY m.seq",
+        )
+        .bind(room.as_str())
+        .bind(MemberKind::Agent.as_str())
+        .bind(RoutingState::NeedsRouting.as_str())
+        .bind(RoutingState::NeedsHuman.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+        for seq in &seqs {
+            sqlx::query(
+                "UPDATE messages SET routing_state = ?1 \
+                 WHERE room_id = ?2 AND seq = ?3 AND routing_state <> ?1",
+            )
+            .bind(RoutingState::NeedsRouting.as_str())
+            .bind(room.as_str())
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+            // No row: a new `pending` gate delivery. A `pending`, `done` or
+            // `failed` row: `pending` as new. An `in_turn` row does not
+            // change: it returns through the finish of the old turn
+            // (sections 4.3 and 10.2).
+            sqlx::query(
+                "INSERT INTO deliveries (room_id, seq, recipient, state, needs_routing) \
+                 VALUES (?1, ?2, ?3, ?4, 1) \
+                 ON CONFLICT (room_id, seq, recipient) DO UPDATE SET \
+                   state = excluded.state, needs_routing = 1, reflagged = 0, attempts = 0, \
+                   input_id = NULL, turn_id = NULL \
+                 WHERE deliveries.state <> ?5",
+            )
+            .bind(room.as_str())
+            .bind(seq)
+            .bind(member.id.as_str())
+            .bind(DeliveryState::Pending.as_str())
+            .bind(DeliveryState::InTurn.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        // 4. The room event: the time limit of each waiting message starts
+        // at it (section 5.5).
+        let written = insert_room_event(&mut tx, room, event, now).await?;
+        tx.commit().await?;
+        Ok((member, updated, seqs, written))
+    }
+
+    /// M5 (`docs/design-m5.md`, section 13.8): each undecided message of the
+    /// human in the room becomes a normal message, in one transaction. Its
+    /// deliveries lose the mark of a gate delivery (`needs_routing = 0`,
+    /// `reflagged = 0`) and keep their state. The message goes to
+    /// `addressed` when it has a delivery, else to `stored_only`. No new
+    /// delivery. Returns the seq of each changed message, in order. A second
+    /// call finds nothing.
+    ///
+    /// Issue 3.1 adds this method to the contract of section 8.2. The hub
+    /// calls it in `members::upgrade_room` and before `set_moderator`. The
+    /// claim of the moderator with the gate switch on does the same step in
+    /// its own transaction first ([`Self::claim_deliveries`]), so that a
+    /// failed upgrade never gives the moderator a message of the human as a
+    /// gate item.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn convert_human_waiting(&mut self, room: &RoomId) -> StoreResult<Vec<Seq>> {
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let seqs = convert_human_rows(&mut tx, room).await?;
+        tx.commit().await?;
+        Ok(seqs)
     }
 
     /// Adds one counted delivery turn of the moderator to
@@ -5730,11 +6019,13 @@ mod tests {
                 .await,
             Err(StoreError::NotFound(_))
         ));
+        // Issue 3.1: `set_moderator` of a member that is not a moderator
+        // writes nothing.
         assert!(matches!(
             writer
                 .set_moderator(&alpha.id, &a, false, &RoomEventKind::GateNotice)
                 .await,
-            Err(StoreError::NotImplemented)
+            Err(StoreError::Conflict(_))
         ));
         assert_eq!(
             writer.escalate(&alpha.id, &[1]).await.unwrap(),

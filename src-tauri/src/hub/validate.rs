@@ -14,9 +14,9 @@ use std::path::Path;
 
 use crate::model::{
     ALL_MEMBERS, AdoptSession, AgentSettings, COMPACT_THRESHOLD_RANGE, CatchUpKind,
-    HUMAN_MEMBER_NAME, MAX_BODY_BYTES, MAX_CATCH_UP_COUNT, MAX_NAME_LEN, Member, MemberId,
-    MemberKind, MessageDraft, MessageKind, NewMember, NewRoom, Room, RoomId, RoomSettings,
-    RoomState, SETTINGS_LIMITS, Seq,
+    HUMAN_MEMBER_NAME, MAX_BODY_BYTES, MAX_CATCH_UP_COUNT, MAX_NAME_LEN, MAX_ROSTER_PROMPT_BYTES,
+    Member, MemberId, MemberKind, MessageDraft, MessageKind, NewMember, NewModerator, NewRoom,
+    Room, RoomId, RoomSettings, RoomState, SETTINGS_LIMITS, Seq,
 };
 
 use super::HubError;
@@ -216,22 +216,204 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
 
 /// The checks of `CreateRoom`: [`validate_new_room`], then the checks of
 /// `spec.moderator` ([`check_new_moderator`]). `gate` is the switch of the
-/// gate (`docs/design-m5.md`, section 9.5). The hub actor gives it, so that
-/// issue 3.1 adds the M5 rules of section 9.1 for `gate: true` in this file
-/// only (`ModeratorRequired`, the refusal of a marked agent, 1 to 11
-/// agents). Today the value changes nothing.
+/// gate (`docs/design-m5.md`, section 9.5). With the switch on, the M5
+/// rules of sections 9.1, 12.2 and 13.1 follow: a spec with no moderator is
+/// refused ([`HubError::ModeratorRequired`]), a marked agent is refused
+/// (`check_new_moderator`), the room has 1 to 11 agents with the moderator,
+/// and the prompts of the room have at most [`MAX_ROSTER_PROMPT_BYTES`]
+/// bytes. With the switch off, the M4 rules.
 ///
 /// # Errors
 ///
-/// The errors of [`validate_new_room`] and of [`check_new_moderator`].
+/// The errors of [`validate_new_room`] and of [`check_new_moderator`];
+/// with the switch on also [`HubError::ModeratorRequired`],
+/// [`HubError::InvalidRoom`] for the agent count and
+/// [`HubError::RosterTooLarge`].
 pub fn validate_create_room(
     spec: &NewRoom,
     existing_room_names: &[String],
     gate: bool,
 ) -> Result<(), HubError> {
-    let _ = gate;
     validate_new_room(spec, existing_room_names)?;
-    check_new_moderator(spec)
+    // M5 (`docs/design-m5.md`, sections 9.1 and 13.1): with the gate switch
+    // on, a new room has exactly one moderator, in `spec.moderator`.
+    let Some(moderator) = spec.moderator.as_ref().filter(|_| gate) else {
+        if gate {
+            return Err(HubError::ModeratorRequired);
+        }
+        return check_new_moderator(spec);
+    };
+    check_new_moderator(spec)?;
+    // `MAX_AGENTS` counts the moderator (section 13.2).
+    if spec.agents.len() >= MAX_AGENTS {
+        return Err(invalid_room(format!(
+            "the room has {} agents and the moderator; the limit is {} agents and the moderator",
+            spec.agents.len(),
+            MAX_AGENTS - 1
+        )));
+    }
+    // The prompt limit of the room (section 12.2).
+    let total = spec
+        .agents
+        .iter()
+        .map(|agent| agent.prompt.len())
+        .fold(moderator.settings.prompt.len(), usize::saturating_add);
+    check_roster_prompts(0, total)
+}
+
+/// M5 (`docs/design-m5.md`, section 12.2): the bytes of the prompts of the
+/// active agents of a room, the moderator with them. `roster` can hold
+/// removed members and the human: they count nothing.
+pub fn roster_prompt_bytes(roster: &[Member]) -> usize {
+    roster
+        .iter()
+        .filter(|member| member.kind == MemberKind::Agent && member.removed_at.is_none())
+        .map(|member| member.prompt.len())
+        .fold(0, usize::saturating_add)
+}
+
+/// M5 (`docs/design-m5.md`, section 12.2): the prompt limit of a room. A
+/// change from `old` to `new` bytes passes when `new` is at or below
+/// [`MAX_ROSTER_PROMPT_BYTES`], or when it does not make the total larger (a
+/// room of an earlier version over the limit takes such a change: the M4
+/// rule "a stored text over a limit does not block another change"). The
+/// hub never cuts a prompt.
+///
+/// # Errors
+///
+/// [`HubError::RosterTooLarge`] with `new` and the limit.
+pub fn check_roster_prompts(old: usize, new: usize) -> Result<(), HubError> {
+    if new > MAX_ROSTER_PROMPT_BYTES && new > old {
+        return Err(HubError::RosterTooLarge {
+            bytes: new,
+            limit: MAX_ROSTER_PROMPT_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// M5 (`docs/design-m5.md`, sections 9.1, 12.2 and 13.1): the checks of
+/// `AddMember` with the gate switch on, after [`validate_new_member`]. No
+/// agent is marked as the moderator: the moderator of a room comes with the
+/// create or with `SetModerator` (so an adopted session is never the
+/// moderator, decision P10). The prompt of the new agent keeps the prompts
+/// of the room within the limit. `roster` holds each member of the room.
+///
+/// # Errors
+///
+/// [`HubError::InvalidRoom`] for a marked agent, and
+/// [`HubError::RosterTooLarge`].
+pub fn check_new_member_gate(member: &NewMember, roster: &[Member]) -> Result<(), HubError> {
+    if member.agent.is_moderator {
+        return Err(invalid_room(format!(
+            "the agent \"{}\" is marked as the moderator; a room has one moderator: \
+             use Add moderator or Replace, and remove the mark of the agent",
+            echo(&member.agent.name)
+        )));
+    }
+    let old = roster_prompt_bytes(roster);
+    check_roster_prompts(old, old.saturating_add(member.agent.prompt.len()))
+}
+
+/// M5 (`docs/design-m5.md`, sections 9.1, 12.2 and 13.7): the checks of an
+/// Edit with the gate switch on, after [`validate_agent_settings`] and
+/// [`check_edited_texts`]. For the moderator the role and the preset stay
+/// the stored values (the provider changes only with Replace). An Edit
+/// cannot change `is_moderator`, a folder or a worktree: [`AgentSettings`]
+/// has no such field. The new prompt keeps the prompts of the room within
+/// the limit. `roster` holds each member of the room, also `old`.
+///
+/// # Errors
+///
+/// [`HubError::InvalidArguments`] for the role or the preset of the
+/// moderator, and [`HubError::RosterTooLarge`].
+pub fn check_edit_gate(
+    old: &Member,
+    settings: &AgentSettings,
+    roster: &[Member],
+) -> Result<(), HubError> {
+    if old.is_moderator {
+        let stored = old.agent_settings();
+        if settings.role != stored.role {
+            return Err(HubError::InvalidArguments(
+                "the role of the moderator does not change".into(),
+            ));
+        }
+        if settings.permission_preset != stored.permission_preset {
+            return Err(HubError::InvalidArguments(
+                "the preset of the moderator is always Ask".into(),
+            ));
+        }
+    }
+    let old_total = roster_prompt_bytes(roster);
+    let new_total = old_total
+        .saturating_sub(old.prompt.len())
+        .saturating_add(settings.prompt.len());
+    check_roster_prompts(old_total, new_total)
+}
+
+/// M5 (`docs/design-m5.md`, sections 12.2 and 13.4): the checks of
+/// `SetModerator`. `roster` holds each member of the room, also the removed
+/// ones. Returns the active moderator of the room: `Some` for a replace,
+/// `None` for an add.
+///
+/// The rules, in this order: the moderator has a provider, and its prompt
+/// has at most [`MAX_PROMPT_BYTES`] bytes. A replace keeps the name of the
+/// moderator. An add follows the name rules of an agent, and no member of
+/// the room has the name, also no removed member (the M2 error of
+/// `AddMember`). The agent limit does not apply to an add. The prompts of
+/// the room stay within the limit ([`check_roster_prompts`]).
+///
+/// # Errors
+///
+/// [`HubError::InvalidRoom`] with a text that tells what to correct, and
+/// [`HubError::RosterTooLarge`].
+pub fn check_set_moderator<'a>(
+    moderator: &NewModerator,
+    roster: &'a [Member],
+) -> Result<Option<&'a Member>, HubError> {
+    let settings = &moderator.settings;
+    if settings.provider.as_str().trim().is_empty() {
+        return Err(invalid_room(format!(
+            "the moderator \"{}\" has no provider; select a provider",
+            echo(&moderator.name)
+        )));
+    }
+    check_agent_texts(Some(&moderator.name), "", &settings.prompt).map_err(invalid_room)?;
+    let current = roster.iter().find(|member| {
+        member.kind == MemberKind::Agent && member.removed_at.is_none() && member.is_moderator
+    });
+    match current {
+        Some(current) if current.name != moderator.name => {
+            return Err(invalid_room(format!(
+                "the moderator of the room is \"{}\"; a replace keeps its name",
+                current.name
+            )));
+        }
+        Some(_) => {}
+        None => {
+            check_moderator_name(&moderator.name)?;
+            if let Some(taken) = roster.iter().find(|member| member.name == moderator.name) {
+                return Err(invalid_room(if taken.removed_at.is_some() {
+                    format!(
+                        "a removed agent of this room had the name \"{}\"; use a different name",
+                        moderator.name
+                    )
+                } else {
+                    format!(
+                        "the room has a member with the name \"{}\"; use a different name",
+                        moderator.name
+                    )
+                }));
+            }
+        }
+    }
+    let old_total = roster_prompt_bytes(roster);
+    let new_total = old_total
+        .saturating_sub(current.map_or(0, |current| current.prompt.len()))
+        .saturating_add(settings.prompt.len());
+    check_roster_prompts(old_total, new_total)?;
+    Ok(current)
 }
 
 /// M5 (`docs/design-m5.md`, section 13.2): the checks of `spec.moderator`,
@@ -263,19 +445,7 @@ pub fn check_new_moderator(spec: &NewRoom) -> Result<(), HubError> {
             echo(&marked.name)
         )));
     }
-    if !is_valid_member_name(&moderator.name) {
-        return Err(invalid_room(format!(
-            "the moderator name \"{}\" is not valid; use 1 to {MAX_NAME_LEN} characters: \
-             lowercase letters a to z, digits 0 to 9 and -",
-            echo(&moderator.name)
-        )));
-    }
-    if moderator.name == ALL_MEMBERS || moderator.name == HUMAN_MEMBER_NAME {
-        return Err(invalid_room(format!(
-            "the moderator name \"{}\" is reserved; use a different name",
-            moderator.name
-        )));
-    }
+    check_moderator_name(&moderator.name)?;
     if spec.agents.iter().any(|agent| agent.name == moderator.name) {
         return Err(invalid_room(format!(
             "the moderator and an agent have the name \"{}\"; give the agent a \
@@ -290,6 +460,24 @@ pub fn check_new_moderator(spec: &NewRoom) -> Result<(), HubError> {
         )));
     }
     check_agent_texts(Some(&moderator.name), "", &moderator.settings.prompt).map_err(invalid_room)
+}
+
+/// The name rules of the moderator: the rules of an agent name, with the
+/// texts of the moderator.
+fn check_moderator_name(name: &str) -> Result<(), HubError> {
+    if !is_valid_member_name(name) {
+        return Err(invalid_room(format!(
+            "the moderator name \"{}\" is not valid; use 1 to {MAX_NAME_LEN} characters: \
+             lowercase letters a to z, digits 0 to 9 and -",
+            echo(name)
+        )));
+    }
+    if name == ALL_MEMBERS || name == HUMAN_MEMBER_NAME {
+        return Err(invalid_room(format!(
+            "the moderator name \"{name}\" is reserved; use a different name"
+        )));
+    }
+    Ok(())
 }
 
 /// The most active agents in one room (PRD 1; `docs/design-m2.md`, section
@@ -4040,11 +4228,13 @@ mod m5_tests {
         }
     }
 
+    /// A valid moderator passes with each switch value. A spec with no
+    /// moderator passes only with the switch off: with the switch on it is
+    /// `ModeratorRequired` (issue 3.1).
     #[test]
-    fn a_valid_moderator_and_no_moderator_pass_with_each_switch_value() {
+    fn a_valid_moderator_passes_and_no_moderator_passes_only_with_the_switch_off() {
         let dir = tempfile::tempdir().unwrap();
         for gate in [false, true] {
-            validate_create_room(&spec(dir.path(), &["lead"], None), &[], gate).unwrap();
             validate_create_room(
                 &spec(dir.path(), &["lead", "dev"], Some(moderator("moderator"))),
                 &[],
@@ -4052,6 +4242,287 @@ mod m5_tests {
             )
             .unwrap();
         }
+        validate_create_room(&spec(dir.path(), &["lead"], None), &[], false).unwrap();
+        assert!(matches!(
+            validate_create_room(&spec(dir.path(), &["lead"], None), &[], true),
+            Err(HubError::ModeratorRequired)
+        ));
+    }
+
+    // ----- Issue 3.1: the rules of sections 9.1, 12.2 and 13.1 -----
+
+    /// Section 13.1, "A new room has a moderator".
+    #[test]
+    fn a_new_room_has_a_moderator() {
+        let dir = tempfile::tempdir().unwrap();
+        // Also a spec of an earlier version with a marked agent.
+        let mut marked = spec(dir.path(), &["lead", "dev"], None);
+        marked.agents[0].is_moderator = true;
+        for spec in [spec(dir.path(), &["lead"], None), marked] {
+            assert!(matches!(
+                validate_create_room(&spec, &[], true),
+                Err(HubError::ModeratorRequired)
+            ));
+        }
+    }
+
+    /// Section 13.2: 1 to 11 agents with the moderator.
+    #[test]
+    fn a_room_has_one_to_eleven_agents_with_the_moderator() {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..MAX_AGENTS).map(|n| format!("a{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let eleven = spec(dir.path(), &names[..11], Some(moderator("moderator")));
+        validate_create_room(&eleven, &[], true).unwrap();
+        let twelve = spec(dir.path(), &names, Some(moderator("moderator")));
+        assert_eq!(
+            refused(&twelve, true),
+            "the room has 12 agents and the moderator; the limit is 11 agents and the moderator"
+        );
+        // The M4 rule with the switch off: 12 agents and a moderator row.
+        validate_create_room(&twelve, &[], false).unwrap();
+        let none = spec(dir.path(), &[], Some(moderator("moderator")));
+        assert_eq!(refused(&none, true), "add at least one agent");
+    }
+
+    /// Section 12.2 at `CreateRoom`: at the limit, and one byte over.
+    #[test]
+    fn the_prompt_limit_at_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut at = spec(dir.path(), &["a", "b"], Some(moderator("moderator")));
+        let used = at.moderator.as_ref().unwrap().settings.prompt.len();
+        at.agents[0].prompt = "p".repeat(MAX_PROMPT_BYTES);
+        at.agents[1].prompt = "p".repeat(MAX_ROSTER_PROMPT_BYTES - MAX_PROMPT_BYTES - used);
+        validate_create_room(&at, &[], true).unwrap();
+        let mut over = at.clone();
+        over.agents[1].prompt.push('p');
+        match validate_create_room(&over, &[], true) {
+            Err(HubError::RosterTooLarge { bytes, limit }) => {
+                assert_eq!(
+                    (bytes, limit),
+                    (MAX_ROSTER_PROMPT_BYTES + 1, MAX_ROSTER_PROMPT_BYTES)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // The M4 rules with the switch off.
+        validate_create_room(&over, &[], false).unwrap();
+    }
+
+    #[test]
+    fn check_roster_prompts_refuses_only_a_larger_total_over_the_limit() {
+        let limit = MAX_ROSTER_PROMPT_BYTES;
+        check_roster_prompts(0, limit).unwrap();
+        check_roster_prompts(limit + 10, limit + 10).unwrap();
+        check_roster_prompts(limit + 10, limit + 5).unwrap();
+        assert!(matches!(
+            check_roster_prompts(limit, limit + 1),
+            Err(HubError::RosterTooLarge { bytes, .. }) if bytes == limit + 1
+        ));
+        assert!(matches!(
+            check_roster_prompts(limit + 10, limit + 11),
+            Err(HubError::RosterTooLarge { .. })
+        ));
+    }
+
+    fn row(name: &str, prompt: &str) -> Member {
+        Member {
+            prompt: prompt.into(),
+            ..super::fixtures::agent(name)
+        }
+    }
+
+    fn moderator_row(name: &str, prompt: &str) -> Member {
+        Member {
+            is_moderator: true,
+            role: crate::model::MODERATOR_ROLE.into(),
+            permission_preset: Some(crate::model::PermissionPreset::Ask),
+            ..row(name, prompt)
+        }
+    }
+
+    /// Section 13.1, "No agent is marked later", and the prompt limit of
+    /// `AddMember` (section 12.2).
+    #[test]
+    fn add_member_refuses_a_marked_agent_and_a_prompt_over_the_limit() {
+        let roster = vec![
+            row("a", &"p".repeat(MAX_PROMPT_BYTES)),
+            moderator_row("lead", &"p".repeat(MAX_PROMPT_BYTES - 10)),
+            super::fixtures::human(),
+        ];
+        let mut joiner = NewMember {
+            agent: new_agent("b"),
+            catch_up: Default::default(),
+            adopt: None,
+        };
+        joiner.agent.prompt = "p".repeat(10);
+        check_new_member_gate(&joiner, &roster).unwrap();
+        joiner.agent.prompt.push('p');
+        assert!(matches!(
+            check_new_member_gate(&joiner, &roster),
+            Err(HubError::RosterTooLarge { bytes, .. }) if bytes == MAX_ROSTER_PROMPT_BYTES + 1
+        ));
+        joiner.agent.prompt.clear();
+        joiner.agent.is_moderator = true;
+        let Err(HubError::InvalidRoom(text)) = check_new_member_gate(&joiner, &roster) else {
+            panic!("a marked agent passed");
+        };
+        assert!(text.contains("is marked as the moderator"), "{text}");
+        // A removed agent counts nothing.
+        let mut removed = row("gone", &"p".repeat(MAX_PROMPT_BYTES));
+        removed.removed_at = Some(1);
+        joiner.agent.is_moderator = false;
+        joiner.agent.prompt = "p".repeat(10);
+        let mut with_removed = roster.clone();
+        with_removed.push(removed);
+        check_new_member_gate(&joiner, &with_removed).unwrap();
+    }
+
+    /// Section 13.7: the edit rules of the moderator, and the prompt limit of
+    /// `EditMember`. A room over the limit takes an edit that does not make
+    /// it larger.
+    #[test]
+    fn the_edit_rules_of_the_moderator_and_the_prompt_limit_of_an_edit() {
+        let lead = moderator_row("lead", "keep order");
+        let a = row("a", &"p".repeat(MAX_PROMPT_BYTES));
+        let roster = vec![a.clone(), lead.clone(), super::fixtures::human()];
+        let stored = lead.agent_settings();
+        let other_model = AgentSettings {
+            model: Some("another-model".into()),
+            prompt: "a new prompt".into(),
+            ..stored.clone()
+        };
+        check_edit_gate(&lead, &other_model, &roster).unwrap();
+        let other_role = AgentSettings {
+            role: "reviewer".into(),
+            ..stored.clone()
+        };
+        assert!(matches!(
+            check_edit_gate(&lead, &other_role, &roster),
+            Err(HubError::InvalidArguments(text)) if text == "the role of the moderator does not change"
+        ));
+        let other_preset = AgentSettings {
+            permission_preset: crate::model::PermissionPreset::FullAuto,
+            ..stored
+        };
+        assert!(matches!(
+            check_edit_gate(&lead, &other_preset, &roster),
+            Err(HubError::InvalidArguments(text)) if text == "the preset of the moderator is always Ask"
+        ));
+        // An agent may change its role and its preset.
+        let agent_edit = AgentSettings {
+            role: "reviewer".into(),
+            permission_preset: crate::model::PermissionPreset::Ask,
+            ..a.agent_settings()
+        };
+        check_edit_gate(&a, &agent_edit, &roster).unwrap();
+
+        // The limit: at the limit, then one byte over.
+        let free = MAX_ROSTER_PROMPT_BYTES - roster_prompt_bytes(&roster);
+        let at = AgentSettings {
+            prompt: format!("{}{}", lead.prompt, "p".repeat(free)),
+            ..lead.agent_settings()
+        };
+        check_edit_gate(&lead, &at, &roster).unwrap();
+        let over = AgentSettings {
+            prompt: format!("{}p", at.prompt),
+            ..at.clone()
+        };
+        assert!(matches!(
+            check_edit_gate(&lead, &over, &roster),
+            Err(HubError::RosterTooLarge { bytes, .. }) if bytes == MAX_ROSTER_PROMPT_BYTES + 1
+        ));
+        // A room over the limit: an edit that does not make it larger passes.
+        let big = vec![
+            row("a", &"p".repeat(MAX_PROMPT_BYTES)),
+            row("b", &"p".repeat(MAX_PROMPT_BYTES)),
+            moderator_row("lead", "0123456789"),
+        ];
+        let shorter = AgentSettings {
+            prompt: "012345678".into(),
+            ..big[2].agent_settings()
+        };
+        check_edit_gate(&big[2], &shorter, &big).unwrap();
+        let same_size = AgentSettings {
+            prompt: "9876543210".into(),
+            ..big[2].agent_settings()
+        };
+        check_edit_gate(&big[2], &same_size, &big).unwrap();
+        let longer = AgentSettings {
+            prompt: "01234567890".into(),
+            ..big[2].agent_settings()
+        };
+        assert!(matches!(
+            check_edit_gate(&big[2], &longer, &big),
+            Err(HubError::RosterTooLarge { .. })
+        ));
+    }
+
+    /// Section 13.4: the checks of `SetModerator`.
+    #[test]
+    fn the_checks_of_set_moderator() {
+        let a = row("a", "");
+        let mut gone = row("old", "");
+        gone.removed_at = Some(1);
+        let roster = vec![a, gone, super::fixtures::human()];
+        // An add: the name rules, the names of the room (also of a removed
+        // member).
+        assert!(
+            check_set_moderator(&moderator("moderator"), &roster)
+                .unwrap()
+                .is_none()
+        );
+        for (name, text) in [
+            (
+                "a",
+                "the room has a member with the name \"a\"; use a different name",
+            ),
+            (
+                "old",
+                "a removed agent of this room had the name \"old\"; use a different name",
+            ),
+            (
+                "human",
+                "the moderator name \"human\" is reserved; use a different name",
+            ),
+        ] {
+            assert!(matches!(
+                check_set_moderator(&moderator(name), &roster),
+                Err(HubError::InvalidRoom(got)) if got == text
+            ));
+        }
+        // A replace keeps the name.
+        let mut with_lead = roster.clone();
+        with_lead.push(moderator_row("lead", "old prompt"));
+        let current = check_set_moderator(&moderator("lead"), &with_lead)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.name, "lead");
+        assert!(matches!(
+            check_set_moderator(&moderator("moderator"), &with_lead),
+            Err(HubError::InvalidRoom(got))
+                if got == "the moderator of the room is \"lead\"; a replace keeps its name"
+        ));
+        // No provider, a long prompt.
+        let mut no_provider = moderator("lead");
+        no_provider.settings.provider = ProviderId::from("");
+        assert!(matches!(
+            check_set_moderator(&no_provider, &with_lead),
+            Err(HubError::InvalidRoom(_))
+        ));
+        // The prompt limit: the old prompt of the moderator does not count.
+        let mut big = with_lead.clone();
+        big.push(row("b", &"p".repeat(MAX_PROMPT_BYTES)));
+        big.push(row("c", &"p".repeat(MAX_PROMPT_BYTES / 2)));
+        let free = MAX_ROSTER_PROMPT_BYTES - roster_prompt_bytes(&big) + "old prompt".len();
+        let mut at = moderator("lead");
+        at.settings.prompt = "p".repeat(free);
+        check_set_moderator(&at, &big).unwrap();
+        at.settings.prompt.push('p');
+        assert!(matches!(
+            check_set_moderator(&at, &big),
+            Err(HubError::RosterTooLarge { bytes, .. }) if bytes == MAX_ROSTER_PROMPT_BYTES + 1
+        ));
     }
 
     #[test]
@@ -4106,10 +4577,12 @@ mod m5_tests {
                 "the room has the moderator \"moderator\", and the agent \"lead\" is marked as \
                  the moderator; a room has one moderator: remove the mark of the agent"
             );
-            // A marked agent with no `moderator` is the spec of M4.
-            spec.moderator = None;
-            validate_create_room(&spec, &[], gate).unwrap();
         }
+        // A marked agent with no `moderator` is the spec of M4: it passes
+        // only with the switch off.
+        let mut spec = spec(dir.path(), &["lead", "dev"], None);
+        spec.agents[0].is_moderator = true;
+        validate_create_room(&spec, &[], false).unwrap();
     }
 
     #[test]

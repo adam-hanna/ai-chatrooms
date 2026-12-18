@@ -665,10 +665,13 @@ impl HubWriter {
     /// `pending`, `reflagged = 0`, attempts 0. An `in_turn` row: no change (it
     /// returns through the finish of the old turn, section 4.3).
     /// `event`: `ModeratorSet` or `EarlierModeratorReplaced`, written in the
-    /// same transaction. Returns the member, the room and the seq of each
-    /// undecided message.
+    /// same transaction. Returns the member, the room, the seq of each
+    /// undecided message and the written room event (issue 3.1).
     pub async fn set_moderator(&mut self, room: &RoomId, moderator: &Member, replaced: bool,
-                               event: &RoomEventKind) -> StoreResult<(Member, Room, Vec<Seq>)>;
+                               event: &RoomEventKind) -> StoreResult<(Member, Room, Vec<Seq>, RoomEvent)>;
+    /// Issue 3.1: the step of section 13.8 for one room, in one transaction.
+    /// Returns the seq of each changed message.
+    pub async fn convert_human_waiting(&mut self, room: &RoomId) -> StoreResult<Vec<Seq>>;
     /// `moderator_turns + 1`; returns the new count.
     pub async fn add_moderator_turn(&mut self, room: &RoomId) -> StoreResult<u32>;
     /// Issue 2.1: Continue of a `capped` message as the gate decision `allow`
@@ -748,6 +751,12 @@ Changed:
 - **Continue is one transaction with its room event.** `release_capped` (M2, also with the switch off) and `continue_allowed` write the room event `Continued` in the transaction of the release and return it: `release_capped` returns `(Message, RoomEvent)`. The deadline of a message at the gate starts at that event (section 5.5), so a crash after the commit cannot lose it.
 - `Store::refused_of` reads the partial index `routing_decisions_refused` (`routing_decisions(room_id, decided_at) WHERE action = 'refuse'`, migration `m5_refused_index`) and has no other bound.
 - **One notification for a room** (section 5.5): each change of the count of `needs_human` of a room has its `room://changed`. The notifier (`notify/rules.rs`) gives one guardrail notice of the kind "waits for you" (the text of section 15.5) when that count of a room goes from 0 to 1 or more. It seeds the count of each room at its start. The rule has the switch of the gate: `Rules::set_gate`, which `Notifier::start` sets from `Store::gate` of the store that it gets (the store of the core has the switch, so no glue file changes). With the switch off, an escalation of M2 to M4 gives no new notice, as in M4. So a post of rule 7, an escalation of a finish, of `recover` and of the time limit all ask for the notification by the one route, and `hub/actor.rs` needs no call. An escalation of `recover` at the start of the app gives the notice at the next `room://changed` of the room.
+
+**As built (issue 3.1).**
+
+- `set_moderator` returns the written room event, so that the hub emits `room://event` from the row of the transaction (the rule of issue 2.1). The transaction: `roster_rev + 1` of the room; the member row with `roster_at` = the new revision, `joined_seq` = the next `seq`, `seen` = the revisions of the room after the change with its own `prompt_rev`, `permission_preset = ask`, no `cwd` and no `adopt_session` (whatever the given row holds); for a replace also `prompt_rev + 1` and `replace_count + 1`, and the name, the role, `worktree_path` and `branch` stay; then the gate deliveries; then the room event. It refuses (`Conflict`) a closed room, a row that is not a moderator of the room, at an add a taken name or an active moderator, and at a replace a stored row that is removed or not the moderator.
+- The undecided messages of `set_moderator` are the messages **of an agent** with no decision in `needs_routing` or `needs_human`. A message of the human never gets a gate delivery, also when the step of section 13.8 did not run.
+- `convert_human_waiting` is new: the step of section 13.8 (the deliveries lose `needs_routing` and `reflagged` and keep their state; the message goes to `addressed`, or to `stored_only` with no delivery). `members::upgrade_room` and `SetModerator` (with the switch on) call it first. **The claim of the moderator with the switch on does the same step for its room first, in its own transaction.** So a failed upgrade keeps the gate closed to a message of the human: the claim fails while the step fails, and after the step the moderator gets the message as a normal message. No decision takes a message of the human (`NotUndecided`), so such a message never stays as a gate item or as a permanent `needs_human` row.
 
 `tests/architecture.rs` keeps its rule: only `store/hub.rs` writes the hub tables.
 
@@ -1295,6 +1304,16 @@ One command for both cases. The room is `running` or `paused`.
 | Signal | `member_added` | `member_replaced` (section 10.2) |
 
 Each write is in one transaction (`HubWriter::set_moderator`). The other deliveries of the old moderator (messages for it) stay `pending`: the new session gets them.
+
+**As built (issue 3.1).**
+
+- The add gets the catch-up of section 13.2 (none): the table gives the catch-up of the last messages only to a replace. The waiting messages reach the new moderator as gate items.
+- The checks (`validate::check_set_moderator`), in this order: a provider; the prompt of at most 32 KiB; a replace keeps the name (`InvalidRoom`: `the moderator of the room is "{name}"; a replace keeps its name`); an add follows the name rules of the moderator and the M2 errors of a name in use; the prompt limit of section 12.2 (the old prompt of the moderator does not count). The room is `running` or `paused` (`InvalidRoomState`).
+- After the commit: the deadline of each waiting message is the time of the room event plus the time limit (section 5.5), then `member://changed`, `message://appended` of each waiting message, `room://event` and `room://changed`, then the signal. A replace applies the events itself and then calls `member_replaced`, as `edit_member` does with its M3 signal.
+- With the switch off, `SetModerator` works the same way with no step of section 13.8, so that the command of the UI does not answer `NotImplemented` before issue 4.1. The M4 hub then treats the row as an M2 moderator (as the moderator row of a create since issue 0.1b).
+- The checks of `CreateRoom`, `AddMember`, `RemoveMember` and `EditMember` of section 9.1, and the prompt limit of section 12.2 at those three commands, apply only with the switch on (the issue draft: "by the M4 rules with it off"). `SetModerator` applies the prompt limit with each switch value.
+- `EditMember` cannot change `is_moderator`, a folder or a worktree: `AgentSettings` has no such field. For the moderator a different role or preset is `InvalidArguments` (`the role of the moderator does not change`, `the preset of the moderator is always Ask`).
+- At a Reopen the hub reads the members again after `upgrade_room`, so that the `member://changed` of the start carries the row after the replace.
 
 **The name.** The name of each member is unique in its room, also against a removed member (M2). The dialog "Add moderator" starts with the first free name of `moderator`, `moderator-2`, `moderator-3`, and the user can change it. The error of the hub for a name that is in use is the M2 error of `AddMember`. The dialog shows under the name field: "A name of a removed member cannot be used again."
 

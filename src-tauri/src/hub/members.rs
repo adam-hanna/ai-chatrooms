@@ -6,9 +6,9 @@
 //! M4 (`docs/design-m4.md`, sections 7.4 and 8.3): `ClaimUrgent` and
 //! `DeleteRoom`. `MemberEvent` also takes `RouteChanged` (section 6.3).
 //!
-//! M5 (`docs/design-m5.md`, sections 9.1, 13.4, 13.6 and 13.8): the hooks
-//! `set_moderator` and `upgrade_room`. Issue 0.1b made them as stubs, and
-//! issue 3.1 writes them.
+//! M5 (`docs/design-m5.md`, sections 9.1, 13.4, 13.6, 13.7 and 13.8): the
+//! hooks `set_moderator` and `upgrade_room` (issue 3.1), and the edit rules
+//! of the moderator.
 //!
 //! `actor.rs` dispatches each command to this file. Each command keeps the
 //! rules of that file: it reads the rows that it needs before its write, and
@@ -19,14 +19,19 @@
 //! its events itself first.
 
 use super::actor::{After, Hub};
-use super::validate::{check_edited_texts, compact_target, validate_agent_settings};
+use super::validate::{
+    check_edit_gate, check_edited_texts, check_set_moderator, compact_target,
+    validate_agent_settings,
+};
 use super::{Claim, ContextAction, HubError};
 use crate::events::UiEvent;
 use crate::model::{
-    AgentSettings, ContextPolicy, ContextRequest, ContextRevs, ContextTrigger,
-    DEFAULT_COMPACT_THRESHOLD, InputId, Member, MemberId, MemberKind, MemberView, NewAgent,
-    NewMember, NewModerator, PermissionPreset, Room, RoomDeleted, RoomEvent, RoomEventKind,
-    RoomEventView, RoomId, RoomState, SessionId, clamp_compact_threshold,
+    AgentSettings, CatchUp, CatchUpKind, ContextPolicy, ContextRequest, ContextRevs,
+    ContextTrigger, DEFAULT_CATCH_UP_COUNT, DEFAULT_COMPACT_THRESHOLD, InputId, LaunchEnv,
+    MODERATOR_ROLE, Member, MemberId, MemberKind, MemberState, MemberStatus, MemberView,
+    MessageView, NewAgent, NewMember, NewModerator, PermissionPreset, Room, RoomDeleted, RoomEvent,
+    RoomEventKind, RoomEventView, RoomId, RoomState, Seq, SessionId, UnixMillis,
+    clamp_compact_threshold,
 };
 use crate::store::DeletedRoom;
 
@@ -60,6 +65,74 @@ pub fn agent_fields(agent: &NewAgent) -> AgentFields {
     }
 }
 
+/// M5 (`docs/design-m5.md`, sections 10.2 and 13.4): the catch-up of a
+/// replaced moderator: the last messages.
+fn replace_catch_up() -> CatchUp {
+    CatchUp {
+        kind: CatchUpKind::LastMessages,
+        count: DEFAULT_CATCH_UP_COUNT,
+    }
+}
+
+/// M5 (`docs/design-m5.md`, sections 13.2 and 13.4): the moderator row that
+/// `SetModerator` gives to the store. An add (`current` is `None`) gets a
+/// new row of section 13.2. A replace keeps the row of `current` (its ID,
+/// name, role, worktree path and branch) with the settings of the spec and
+/// the catch-up of the last messages. The store sets the preset Ask, no
+/// folder, `joined_seq`, `seen`, `roster_at` and the counts. A setting with
+/// no value takes the default of the role, as at a create.
+fn moderator_row(room: &Room, current: Option<&Member>, moderator: NewModerator) -> Member {
+    let settings = moderator.settings;
+    let context_policy = settings
+        .context_policy
+        .unwrap_or_else(|| ContextPolicy::default_for(true));
+    let compact_threshold = settings
+        .compact_threshold
+        .map_or(DEFAULT_COMPACT_THRESHOLD, |threshold| {
+            clamp_compact_threshold(f64::from(threshold))
+        });
+    if let Some(current) = current {
+        return Member {
+            provider: Some(settings.provider),
+            model: settings.model,
+            effort: settings.effort,
+            prompt: settings.prompt,
+            context_policy,
+            compact_threshold,
+            catch_up: replace_catch_up(),
+            ..current.clone()
+        };
+    }
+    Member {
+        id: MemberId::new_v7(),
+        room_id: room.id.clone(),
+        name: moderator.name,
+        kind: MemberKind::Agent,
+        role: MODERATOR_ROLE.to_owned(),
+        is_moderator: true,
+        provider: Some(settings.provider),
+        model: settings.model,
+        effort: settings.effort,
+        prompt: settings.prompt,
+        permission_preset: Some(PermissionPreset::Ask),
+        launch_env: LaunchEnv::Native,
+        cwd: None,
+        status: MemberStatus::new(MemberState::Starting),
+        joined_seq: 0,
+        removed_at: None,
+        worktree_path: None,
+        branch: None,
+        catch_up: CatchUp::default(),
+        seen: ContextRevs::default(),
+        context_policy,
+        compact_threshold,
+        prompt_rev: 0,
+        adopt_session: None,
+        replace_count: 0,
+        roster_at: 0,
+    }
+}
+
 /// `true` for an agent that is not removed.
 fn is_active_agent(member: &Member) -> bool {
     member.kind == MemberKind::Agent && member.removed_at.is_none()
@@ -80,21 +153,171 @@ fn event_member(kind: &RoomEventKind) -> Option<&MemberId> {
 }
 
 impl Hub {
-    /// M5 (`docs/design-m5.md`, section 13.4): `SetModerator`. Adds the
-    /// moderator of a room that has none (signal `member_added`), or
-    /// replaces the settings of the moderator (signal `member_replaced`), in
-    /// one transaction of `HubWriter::set_moderator`.
+    /// M5 (`docs/design-m5.md`, sections 10.2 and 13.4): `SetModerator`.
+    /// Adds the moderator of a room that has none (signal `member_added`),
+    /// or replaces the settings of the moderator (signal `member_replaced`),
+    /// in one transaction of `HubWriter::set_moderator`. The room is
+    /// `running` or `paused`.
     ///
-    /// # Errors
+    /// The steps: the checks ([`check_set_moderator`]: the name, the
+    /// provider, the prompt limits; no agent limit for an add). With the
+    /// gate switch on, the step of section 13.8 first
+    /// ([`HubWriter::convert_human_waiting`]): its failure fails the
+    /// command. Then the one transaction: the row (a replace keeps the
+    /// member ID, sets the preset Ask, no folder, the catch-up of the last
+    /// messages, `replace_count + 1`), `roster_rev + 1` with `roster_at`,
+    /// `joined_seq` and `seen`, the gate delivery of each undecided message
+    /// of an agent, and the room event `ModeratorSet`. After the commit: the
+    /// deadline of each waiting message starts again at the room event, the
+    /// events (`member://changed`, `message://appended` of each waiting
+    /// message, `room://event`, `room://changed`), then the signal. A last
+    /// replace wins: each one commits, then signals.
     ///
-    /// Stub until issue 3.1: [`HubError::NotImplemented`].
+    /// With the gate switch off the command works the same way, with no
+    /// step of section 13.8: the hub of M4 then treats the row as an M2
+    /// moderator.
     pub(super) async fn set_moderator(
         &mut self,
         room: &RoomId,
         moderator: NewModerator,
     ) -> Result<(MemberView, After), HubError> {
-        let _ = (room, moderator);
-        Err(HubError::NotImplemented("set_moderator"))
+        let row = self.room_row(room).await?;
+        if !matches!(row.state, RoomState::Running | RoomState::Paused) {
+            return Err(HubError::InvalidRoomState { state: row.state });
+        }
+        let roster = self.store.members(room).await?;
+        let current = check_set_moderator(&moderator, &roster)?.cloned();
+        let replaced = current.is_some();
+        let member = moderator_row(&row, current.as_ref(), moderator);
+
+        let mut after = After::default();
+        // Section 13.8 before any gate delivery of the room. Its events go
+        // out also when the next write fails.
+        if self.gate {
+            let converted = self.writer.convert_human_waiting(room).await?;
+            self.converted(room, &converted, &mut after).await;
+        }
+        let event = RoomEventKind::ModeratorSet {
+            member: member.id.clone(),
+            replaced,
+        };
+        let (written, updated, waiting, event) = match self
+            .writer
+            .set_moderator(room, &member, replaced, &event)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.apply(after);
+                return Err(error.into());
+            }
+        };
+        tracing::info!(
+            room = %room,
+            member = %written.id,
+            replaced,
+            waiting = waiting.len(),
+            "the hub set the moderator of a room"
+        );
+
+        // After the commit: no step that can fail the command.
+        self.moderator_set_effects(&updated, &written, &waiting, &event, &mut after)
+            .await;
+        let view = after
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                UiEvent::MemberChanged(view) if view.id == written.id => Some(view.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| MemberView::from_member(&written, 0));
+        if replaced {
+            // The events first, then the signal, then the answer (section
+            // 10.2, step 3).
+            self.apply(after);
+            self.link.member_replaced(written.id.clone());
+            return Ok((view, After::default()));
+        }
+        after.added.push(written.id.clone());
+        Ok((view, after))
+    }
+
+    /// The effects of a committed `set_moderator` of the store, in `after`:
+    /// the deadline of each waiting message from the room event (section
+    /// 5.5), `member://changed` of the moderator, `message://appended` of
+    /// each waiting message, `room://event` and `room://changed`. The reads
+    /// come after the commit: a failed read is logged, and the next read of
+    /// the UI shows the rows.
+    async fn moderator_set_effects(
+        &mut self,
+        room: &Room,
+        moderator: &Member,
+        waiting: &[Seq],
+        event: &RoomEvent,
+        after: &mut After,
+    ) {
+        let at = event.created_at.saturating_add(
+            UnixMillis::from(room.settings.routing_timeout_secs).saturating_mul(1000),
+        );
+        for seq in waiting {
+            self.forget_deadline(&room.id, *seq);
+            self.deadlines.insert((at, room.id.clone(), *seq));
+        }
+        let pending = match self.pending_of(moderator).await {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::warn!(member = %moderator.id, %error, "cannot read the pending count of the moderator");
+                0
+            }
+        };
+        after
+            .events
+            .push(UiEvent::MemberChanged(MemberView::from_member(
+                moderator, pending,
+            )));
+        self.message_views(&room.id, waiting, after).await;
+        after
+            .events
+            .push(UiEvent::RoomEvent(RoomEventView::from_event(event)));
+        match self.summary_of(room).await {
+            Ok(summary) => after.events.push(UiEvent::RoomChanged(summary)),
+            Err(error) => {
+                tracing::warn!(room = %room.id, %error, "cannot read the room after a set of the moderator; the next change sends it");
+            }
+        }
+        self.refresh_quiet(&room.id, after).await;
+    }
+
+    /// `message://appended` of each of these messages as the store has it
+    /// now. A failed read is logged.
+    async fn message_views(&self, room: &RoomId, seqs: &[Seq], after: &mut After) {
+        for seq in seqs {
+            let read = async {
+                let message = self.message_row(room, *seq).await?;
+                let failed_for = self.failed_for(room, *seq).await?;
+                Ok::<_, HubError>(MessageView::from_message(&message, failed_for))
+            };
+            match read.await {
+                Ok(view) => after.events.push(UiEvent::MessageAppended(view)),
+                Err(error) => {
+                    tracing::warn!(room = %room, seq, %error, "cannot read a message after its change; the next read shows it");
+                }
+            }
+        }
+    }
+
+    /// The effects of the step of section 13.8: no deadline for the changed
+    /// messages, and their `message://appended`.
+    async fn converted(&mut self, room: &RoomId, seqs: &[Seq], after: &mut After) {
+        if seqs.is_empty() {
+            return;
+        }
+        tracing::info!(room = %room, count = seqs.len(), "messages of the human of an earlier version became normal messages");
+        for seq in seqs {
+            self.forget_deadline(room, *seq);
+        }
+        self.message_views(room, seqs, after).await;
     }
 
     /// M5 (`docs/design-m5.md`, sections 13.6 and 13.8): the upgrade of a
@@ -105,17 +328,73 @@ impl Hub {
     /// With the gate switch off it does nothing. It adds its events to
     /// `after`. The callers log an error.
     ///
+    /// The mark of a moderator of an earlier version is stored: an active
+    /// moderator row with a `cwd`. Its replace is the replace of section
+    /// 13.4 with the settings of the row (the same name, role, provider,
+    /// model, effort, prompt, context policy and threshold) and the room
+    /// event `EarlierModeratorReplaced` with its worktree path and branch.
+    /// After it the row has no `cwd`, so a second start finds nothing. The
+    /// worktree folder and the "Always allow" rules of the member are not
+    /// touched.
+    ///
+    /// A failed step 13.8 returns its error before step 13.6, so that the
+    /// replace never runs with an undecided message of the human. The gate
+    /// of the room still stays closed to such a message: the claim of the
+    /// moderator does the same step in its own transaction first, and no
+    /// decision takes a message of the human (`NotUndecided`).
+    ///
     /// # Errors
     ///
-    /// A [`HubError`] of the store (issue 3.1).
-    ///
-    /// Stub until issue 3.1: it does nothing.
+    /// A [`HubError`] of the store.
     pub(super) async fn upgrade_room(
         &mut self,
         room: &Room,
         after: &mut After,
     ) -> Result<(), HubError> {
-        let _ = (room, after, self.gate);
+        if !self.gate {
+            return Ok(());
+        }
+        // 1. Section 13.8.
+        let converted = self.writer.convert_human_waiting(&room.id).await?;
+        self.converted(&room.id, &converted, after).await;
+        // 2. Section 13.6.
+        let roster = self.store.members(&room.id).await?;
+        let Some(earlier) = roster
+            .iter()
+            .find(|member| is_active_agent(member) && member.is_moderator && member.cwd.is_some())
+            .cloned()
+        else {
+            if !converted.is_empty() {
+                match self.summary_of(room).await {
+                    Ok(summary) => after.events.push(UiEvent::RoomChanged(summary)),
+                    Err(error) => {
+                        tracing::warn!(room = %room.id, %error, "cannot read the room after its upgrade; the next change sends it");
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let member = Member {
+            catch_up: replace_catch_up(),
+            ..earlier.clone()
+        };
+        let event = RoomEventKind::EarlierModeratorReplaced {
+            member: earlier.id.clone(),
+            worktree_path: earlier.worktree_path.clone(),
+            branch: earlier.branch.clone(),
+        };
+        let (written, updated, waiting, event) = self
+            .writer
+            .set_moderator(&room.id, &member, true, &event)
+            .await?;
+        tracing::info!(
+            room = %room.id,
+            member = %written.id,
+            waiting = waiting.len(),
+            "the hub replaced the moderator of an earlier version"
+        );
+        self.moderator_set_effects(&updated, &written, &waiting, &event, after)
+            .await;
         Ok(())
     }
 
@@ -173,6 +452,13 @@ impl Hub {
         validate_agent_settings(settings)?;
         // M4 (`docs/design-m4.md`, section 13.3): only a changed text.
         check_edited_texts(&old.agent_settings(), settings)?;
+        // M5 (`docs/design-m5.md`, sections 9.1, 12.2 and 13.7), with the
+        // gate switch on: the role and the preset of the moderator stay, and
+        // the prompt limit of the room.
+        if self.gate {
+            let roster = self.store.members(&room.id).await?;
+            check_edit_gate(&old, settings, &roster)?;
+        }
         let pending = self.pending_of(&old).await?;
         if *settings == old.agent_settings() {
             return Ok((MemberView::from_member(&old, pending), After::default()));

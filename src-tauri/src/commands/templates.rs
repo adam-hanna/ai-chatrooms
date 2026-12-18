@@ -9,9 +9,11 @@ use tauri::State;
 
 use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::{CommandError, ErrorKind};
+use crate::hub::HubError;
 use crate::hub::validate::{check_new_moderator, validate_new_room};
 use crate::model::{
-    NewAgent, NewRoom, PermissionPreset, RoomId, RoomTemplate, TemplateId, TemplateSummary,
+    Member, NewAgent, NewRoom, PermissionPreset, Room, RoomId, RoomTemplate, TemplateId,
+    TemplateSummary,
 };
 use crate::state::{Core, CoreState};
 use crate::store::StoreError;
@@ -127,20 +129,27 @@ pub async fn save_template_with(
             "the template needs a name",
         ));
     }
-    let mut checked = spec.clone();
-    if checked.name.trim().is_empty() {
-        TEMPLATE_PLACEHOLDER_ROOM_NAME.clone_into(&mut checked.name);
-    }
-    validate_new_room(&checked, &[]).map_err(|error| hub_error(COMMAND, error))?;
-    // M5 (`docs/design-m5.md`, section 13.2): the moderator of the template,
-    // when it has one, by the rules of a create.
-    check_new_moderator(&checked).map_err(|error| hub_error(COMMAND, error))?;
+    check_template(&spec).map_err(|error| hub_error(COMMAND, error))?;
     let template = core
         .store()
         .save_template(name, &spec, replace)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
     Ok(TemplateSummary::from_template(&template))
+}
+
+/// The check of a template spec: the check of a new room, with
+/// [`TEMPLATE_PLACEHOLDER_ROOM_NAME`] when it has no room name, then the
+/// moderator by the rules of a create (`docs/design-m5.md`, section 13.2),
+/// when the spec has one. A spec with no moderator passes (section 13.3):
+/// the wizard fills the moderator step from the defaults.
+fn check_template(spec: &NewRoom) -> Result<(), HubError> {
+    let mut checked = spec.clone();
+    if checked.name.trim().is_empty() {
+        TEMPLATE_PLACEHOLDER_ROOM_NAME.clone_into(&mut checked.name);
+    }
+    validate_new_room(&checked, &[])?;
+    check_new_moderator(&checked)
 }
 
 /// Deletes a room template.
@@ -201,8 +210,15 @@ pub async fn room_template_with(core: &Core, room_id: RoomId) -> Result<NewRoom,
     else {
         return Err(room_not_found(COMMAND, room_id));
     };
-    let agents = rows
-        .members
+    Ok(room_spec(rows.room, &rows.members))
+}
+
+/// The template spec of a room and its members (also the removed ones): each
+/// active agent with its fields. M5 (`docs/design-m5.md`, sections 6.3 and
+/// 13.3): the moderator row moves to `moderator`, so a room of an earlier
+/// version with no moderator gives `moderator: None`.
+fn room_spec(room: Room, members: &[Member]) -> NewRoom {
+    let agents = members
         .iter()
         .filter(|member| member.removed_at.is_none())
         .filter_map(|member| {
@@ -224,16 +240,185 @@ pub async fn room_template_with(core: &Core, room_id: RoomId) -> Result<NewRoom,
             })
         })
         .collect();
-    Ok(NewRoom {
-        name: rows.room.name,
-        brief: rows.room.brief,
-        repo_path: rows.room.repo_path.unwrap_or_default(),
-        base_branch: rows.room.base_branch,
-        settings: rows.room.settings,
+    NewRoom {
+        name: room.name,
+        brief: room.brief,
+        repo_path: room.repo_path.unwrap_or_default(),
+        base_branch: room.base_branch,
+        settings: room.settings,
         agents,
         moderator: None,
     }
-    // M5 (`docs/design-m5.md`, sections 6.3 and 13.3): the moderator row
-    // moves to `moderator`.
-    .upgraded())
+    .upgraded()
+}
+
+#[cfg(test)]
+mod tests {
+    //! M5 (`docs/design-m5.md`, section 13.3; issue 3.1): the templates of
+    //! an earlier version, and a spec with no moderator.
+
+    use super::*;
+    use crate::model::{
+        DEFAULT_COMPACT_THRESHOLD, MODERATOR_ROLE, ModeratorSettings, NewModerator, ProviderId,
+        RoomSettings, RoomState,
+    };
+
+    fn agent(name: &str, is_moderator: bool) -> NewAgent {
+        NewAgent {
+            name: name.into(),
+            role: if is_moderator {
+                MODERATOR_ROLE
+            } else {
+                "builder"
+            }
+            .into(),
+            provider: ProviderId::from("fake"),
+            model: Some("small".into()),
+            effort: None,
+            prompt: format!("the prompt of {name}"),
+            is_moderator,
+            worktree: false,
+            permission_preset: PermissionPreset::FullAuto,
+            context_policy: None,
+            compact_threshold: None,
+        }
+    }
+
+    fn spec(agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
+        NewRoom {
+            name: String::new(),
+            brief: String::new(),
+            repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
+            base_branch: None,
+            settings: RoomSettings::default(),
+            agents,
+            moderator,
+        }
+    }
+
+    /// `save_template` accepts a spec with no moderator, and a spec of an
+    /// earlier version with a marked agent. A spec with a moderator and a
+    /// marked agent is refused.
+    #[test]
+    fn save_template_accepts_a_spec_with_no_moderator() {
+        check_template(&spec(vec![agent("dev", false)], None)).unwrap();
+        check_template(&spec(vec![agent("lead", true), agent("dev", false)], None)).unwrap();
+        let moderator = NewModerator {
+            name: "moderator".into(),
+            settings: ModeratorSettings {
+                provider: ProviderId::from("fake"),
+                model: None,
+                effort: None,
+                prompt: String::new(),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        };
+        check_template(&spec(vec![agent("dev", false)], Some(moderator.clone()))).unwrap();
+        assert!(matches!(
+            check_template(&spec(vec![agent("lead", true)], Some(moderator))),
+            Err(HubError::InvalidRoom(_))
+        ));
+    }
+
+    /// A template of an earlier version with a marked agent gets that agent
+    /// as its moderator; one with none has no moderator (the read of
+    /// `get_template`).
+    #[test]
+    fn a_template_of_an_earlier_version_gets_the_form_of_m5() {
+        let marked = spec(vec![agent("lead", true), agent("dev", false)], None).upgraded();
+        let moderator = marked.moderator.unwrap();
+        assert_eq!(moderator.name, "lead");
+        assert_eq!(moderator.settings.prompt, "the prompt of lead");
+        assert_eq!(moderator.settings.model.as_deref(), Some("small"));
+        let names: Vec<&str> = marked.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["dev"]);
+        assert!(marked.agents.iter().all(|agent| !agent.is_moderator));
+
+        let none = spec(vec![agent("dev", false)], None).upgraded();
+        assert_eq!(none.moderator, None);
+        assert_eq!(none.agents.len(), 1);
+    }
+
+    fn member(name: &str, is_moderator: bool) -> Member {
+        Member {
+            id: crate::model::MemberId::from(name),
+            room_id: RoomId::from("r"),
+            name: name.into(),
+            kind: crate::model::MemberKind::Agent,
+            role: if is_moderator {
+                MODERATOR_ROLE
+            } else {
+                "builder"
+            }
+            .into(),
+            is_moderator,
+            provider: Some(ProviderId::from("fake")),
+            model: None,
+            effort: None,
+            prompt: format!("the prompt of {name}"),
+            permission_preset: Some(PermissionPreset::Ask),
+            launch_env: crate::model::LaunchEnv::Native,
+            cwd: None,
+            status: crate::model::MemberStatus::new(crate::model::MemberState::Idle),
+            joined_seq: 0,
+            removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: Default::default(),
+            seen: Default::default(),
+            context_policy: crate::model::ContextPolicy::Restart,
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            prompt_rev: 0,
+            adopt_session: None,
+            replace_count: 0,
+            roster_at: 0,
+        }
+    }
+
+    fn room() -> Room {
+        Room {
+            id: RoomId::from("r"),
+            name: "billing".into(),
+            brief: String::new(),
+            repo_path: Some("/repo".into()),
+            state: RoomState::Running,
+            next_seq: 1,
+            created_at: 0,
+            base_branch: None,
+            settings: RoomSettings::default(),
+            pause_reason: None,
+            quiet: false,
+            read_seq: 0,
+            turns_used: 0,
+            roster_rev: 0,
+            brief_rev: 0,
+            close_proposal: None,
+            moderator_turns: 0,
+        }
+    }
+
+    /// `room_template` builds `moderator` from the moderator row, also from
+    /// the row of a moderator of an earlier version with a worktree. A room
+    /// with no moderator gives none.
+    #[test]
+    fn room_template_builds_the_moderator_from_the_moderator_row() {
+        let mut lead = member("lead", true);
+        lead.worktree_path = Some("/repo/.worktrees/lead".into());
+        let mut gone = member("gone", false);
+        gone.removed_at = Some(1);
+        let spec = room_spec(room(), &[member("dev", false), lead, gone]);
+        let moderator = spec.moderator.unwrap();
+        assert_eq!(moderator.name, "lead");
+        assert_eq!(moderator.settings.prompt, "the prompt of lead");
+        assert_eq!(
+            moderator.settings.context_policy,
+            Some(crate::model::ContextPolicy::Restart)
+        );
+        let names: Vec<&str> = spec.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["dev"]);
+
+        let none = room_spec(room(), &[member("dev", false)]);
+        assert_eq!(none.moderator, None);
+    }
 }
