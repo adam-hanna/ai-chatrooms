@@ -100,8 +100,15 @@ export type AgentDialogProps =
       onChange(next: NewModerator): void;
       /** New and Add: the names that the moderator cannot have. */
       takenNames?: readonly string[] | undefined;
-      /** Add: the role default of `moderator` that the form applies at the open. */
+      /** The role default of `moderator`: step 1 of the start values (design-m5 14). */
       fillOnOpen?: RoleDefault | undefined;
+      /**
+       * When the start values of design-m5 14 apply (see `AgentFormProps`).
+       * With no value: `open` for "add", `change` for "new" and "replace",
+       * none for "edit". The wizard gives `open` while its moderator has its
+       * start values.
+       */
+      startValues?: "open" | "change" | undefined;
     });
 
 /** The label of the submit button of each use, with no `submitLabel`. */
@@ -345,7 +352,9 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
               // Design-m5 14: the start values of a new moderator. Add starts
               // from them; each use but Edit applies them to a new provider.
               startValues={
-                props.mode === "add" ? "open" : props.mode === "edit" ? undefined : "change"
+                props.mode === "edit"
+                  ? undefined
+                  : (props.startValues ?? (props.mode === "add" ? "open" : "change"))
               }
               modelHint={MODERATOR_MODEL_HINT}
             />

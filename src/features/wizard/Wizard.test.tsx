@@ -437,6 +437,13 @@ describe("a new room from scratch", () => {
     expect(MAX_OTHER_AGENTS).toBe(11);
     const add = screen.getByRole<HTMLButtonElement>("button", { name: "Add agent" });
     expect(add.disabled).toBe(true);
+    // The dialog cannot give the focus back to the disabled button: the Edit
+    // button of the new row has it (review of PR #418, P2-1).
+    expect(document.activeElement).toBe(
+      within(row(`agent-${MAX_OTHER_AGENTS}`)).getByRole("button", {
+        name: `Edit agent-${MAX_OTHER_AGENTS}`,
+      }),
+    );
     expect(screen.getByText("A room has at most 11 agents and the moderator.")).toBeTruthy();
     fireEvent.click(within(row("agent-1")).getByRole("button", { name: "Remove agent-1" }));
     expect(screen.queryByRole("listitem", { name: "agent-1" })).toBeNull();
@@ -461,6 +468,66 @@ describe("a new room from scratch", () => {
     ]);
   });
 
+  test("the empty agent step says what to do", async () => {
+    renderWizard();
+    await settle();
+    const agents = screen.getByRole("region", { name: "3. Agents" });
+    expect(within(agents).getByText("No agents yet. Add one agent or more.")).toBeTruthy();
+    await fillRoom();
+    await start();
+    // After Start the error replaces the line.
+    expect(within(agents).queryByText("No agents yet. Add one agent or more.")).toBeNull();
+    expect(within(agents).getByText("Add one agent or more.")).toBeTruthy();
+  });
+
+  test("a template of an earlier version with twelve agents: Start asks to remove one", async () => {
+    const agent = TEMPLATE_SPEC.agents[1] as NewRoom["agents"][0];
+    const api = makeApi({
+      getTemplate: () =>
+        Promise.resolve({
+          ...TEMPLATE,
+          spec: {
+            ...TEMPLATE_SPEC,
+            agents: Array.from({ length: MAX_AGENTS }, (_, index) => ({
+              ...agent,
+              name: `agent-${index + 1}`,
+            })),
+            moderator: null,
+          },
+        }),
+    });
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(errorItems()).toEqual([
+      "Agents: A room has at most 11 agents and the moderator. Remove 1.",
+    ]);
+    fireEvent.click(within(row("agent-12")).getByRole("button", { name: "Remove agent-12" }));
+    await start();
+    expect(lastSpec(onCreate).agents).toHaveLength(MAX_OTHER_AGENTS);
+  });
+
+  test("an agent that arrives with the moderator flag goes to the core with no flag", async () => {
+    const marked = { ...(TEMPLATE_SPEC.agents[0] as NewRoom["agents"][0]), isModerator: true };
+    const api = makeApi({
+      getTemplate: () =>
+        Promise.resolve({
+          ...TEMPLATE,
+          spec: { ...TEMPLATE_SPEC, agents: [marked] },
+        }),
+    });
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    await start();
+    expect(lastSpec(onCreate).agents.map((agent) => [agent.name, agent.isModerator])).toEqual([
+      ["lead", false],
+    ]);
+    expect(lastSpec(onCreate).moderator?.name).toBe("chair");
+  });
+
   test("an agent with the name of the moderator has the error at its row", async () => {
     const api = makeApi({
       getTemplate: () =>
@@ -481,6 +548,11 @@ describe("a new room from scratch", () => {
     const agents = screen.getByRole("region", { name: "3. Agents" });
     const chair = within(agents).getByRole("listitem", { name: "chair" });
     expect(chair.textContent).toContain("Has errors");
+    // The mark is linked to the Edit button of its row.
+    const editChair = within(chair).getByRole("button", { name: "Edit chair" });
+    expect(
+      document.getElementById(editChair.getAttribute("aria-describedby") ?? "")?.textContent,
+    ).toBe(" Has errors");
     expect(moderatorRow().textContent).not.toContain("Has errors");
     // The dialog of the row shows the error at once.
     await settle(() => fireEvent.click(within(chair).getByRole("button", { name: "Edit chair" })));
@@ -489,21 +561,43 @@ describe("a new room from scratch", () => {
     ).toBeTruthy();
   });
 
-  test("the prompts of the room over 64 KB are an error with the size", async () => {
+  test("the prompt limit counts UTF-8 bytes: exactly 64 KiB starts, one byte more is refused", async () => {
     const { onCreate } = renderWizard();
     await settle();
     await fillRoom();
-    // The moderator prompt and this prompt are together over the limit.
-    await addAgent("impl", { prompt: "x".repeat(ROOM_PROMPT_LIMIT_BYTES) });
+    // Each prompt is under the core limit of one prompt (32 KiB). "é" has two
+    // bytes: the characters of the room are far under 65 536, the bytes are not.
+    const wide = "é".repeat(16_000);
+    expect(new TextEncoder().encode(wide).length).toBe(32_000);
+    const moderatorBytes = new TextEncoder().encode(DEFAULT_MODERATOR_PROMPT).length;
+    const rest = ROOM_PROMPT_LIMIT_BYTES - 64_000 - moderatorBytes;
+    await addAgent("one", { prompt: wide });
+    await addAgent("two", { prompt: wide });
+    await addAgent("three", { prompt: "x".repeat(rest + 1) });
     await start();
     expect(onCreate).not.toHaveBeenCalled();
-    const total =
-      ROOM_PROMPT_LIMIT_BYTES + new TextEncoder().encode(DEFAULT_MODERATOR_PROMPT).length;
-    const kb = (Math.ceil((total * 10) / 1024) / 10).toFixed(1);
-    const error = `The prompts of the room have ${kb} KB. The limit is 64 KB.`;
+    const error = "The prompts of the room have 64.1 KB. The limit is 64 KB.";
     expect(errorItems()).toEqual([error]);
     const agents = screen.getByRole("region", { name: "3. Agents" });
     expect(within(agents).getByText(error)).toBeTruthy();
+    // Exactly 65 536 bytes: accepted.
+    await settle(() =>
+      fireEvent.click(within(row("three")).getByRole("button", { name: "Edit three" })),
+    );
+    fireEvent.change(text("Prompt", dialog("Edit three")), { target: { value: "x".repeat(rest) } });
+    await settle(() =>
+      fireEvent.click(within(dialog("Edit three")).getByRole("button", { name: "Done" })),
+    );
+    await start();
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    const spec = lastSpec(onCreate);
+    const bytes = [
+      ...spec.agents.map((agent) => agent.prompt),
+      spec.moderator?.settings.prompt ?? "",
+    ]
+      .map((prompt) => new TextEncoder().encode(prompt).length)
+      .reduce((sum, count) => sum + count, 0);
+    expect(bytes).toBe(ROOM_PROMPT_LIMIT_BYTES);
   });
 
   test("two quick clicks of Start send one command", async () => {
@@ -662,7 +756,168 @@ describe("the moderator step (docs/design-m5.md, sections 13.3 and 14)", () => {
     await start();
     expect(onCreate).not.toHaveBeenCalled();
     expect(errorItems()).toContain("Choose a provider for the moderator.");
-    expect(moderatorRow().textContent).toContain("Choose a provider for the moderator.");
+    // One line in the row, not two.
+    expect(moderatorRow().textContent).not.toContain("Choose a provider for the moderator.");
+  });
+
+  test("a template moderator on a provider that is not usable: the row names it and Start refuses", async () => {
+    const notLoggedIn = { ...READY_B, usable: false, credential: "login_needed" as const };
+    const { onCreate } = renderWizard({
+      providers: [READY_A, notLoggedIn],
+      templates: [SUMMARY],
+    });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    expect(moderatorRow().textContent).toContain("Beta CLI is not usable.");
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(errorItems()).toContain("Choose a provider for the moderator.");
+    expect(
+      [...moderatorRow().querySelectorAll(".field-error")].map((line) => line.textContent),
+    ).toEqual([" Has errors", "Beta CLI is not usable."]);
+    // The agent row of that provider says the same before Start.
+    expect(row("impl").textContent).toContain("Beta CLI is not usable.");
+  });
+
+  describe("the dialog shows the start values of the row (review of PR #418, P1-1)", () => {
+    const SUGGEST_B = provider("b", {
+      displayName: "Beta CLI",
+      moderatorDefault: { model: "fast", effort: "medium" },
+    });
+
+    function rerenderable(defaults: AgentDefaults, api = makeApi()) {
+      const props = {
+        providers: [READY_A, SUGGEST_B],
+        templates: [],
+        api,
+        onCreate: vi.fn((_spec: NewRoom) => Promise.resolve()),
+        onCancel: () => {},
+      };
+      const view = render(<Wizard {...props} defaults={defaults} />);
+      return {
+        ...view,
+        props,
+        api,
+        with(next: AgentDefaults) {
+          view.rerender(<Wizard {...props} defaults={next} />);
+        },
+      };
+    }
+
+    async function openModerator(): Promise<HTMLElement> {
+      await settle(() =>
+        fireEvent.click(within(moderatorRow()).getByRole("button", { name: "Edit moderator" })),
+      );
+      return dialog("Edit moderator");
+    }
+
+    async function done(box: HTMLElement): Promise<void> {
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+    }
+
+    const LATE_A: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { moderator: { provider: "a", model: null, effort: null } },
+    };
+
+    test.each([
+      [
+        "A: a role default with a model that the list no longer has",
+        { model: "retired", effort: null },
+      ],
+      [
+        "B: a role default with an effort that the model does not have",
+        { model: null, effort: "max" },
+      ],
+    ] as const)("%s", async (_name, change) => {
+      const view = rerenderable({
+        ...BUILT_IN_DEFAULTS,
+        roles: { moderator: { provider: "b", ...change } },
+      });
+      await settle();
+      expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+      const box = await openModerator();
+      expect(within(box).getByLabelText<HTMLSelectElement>("Provider").value).toBe("b");
+      expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
+      expect(within(box).getByLabelText<HTMLSelectElement>("Effort").value).toBe("medium");
+      await done(box);
+      expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+      // Done with no change did not pin the moderator: later defaults still apply.
+      view.with(LATE_A);
+      await settle();
+      expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · Low");
+    });
+
+    test("C: Edit before the first list_models answer; the dialog takes the start values when the list comes", async () => {
+      const answers: ((models: ModelOption[]) => void)[] = [];
+      const api = makeApi({
+        listModels: () =>
+          new Promise((resolve) => {
+            answers.push((models) => resolve({ models, fromFallback: false }));
+          }),
+      });
+      const view = rerenderable(
+        {
+          ...BUILT_IN_DEFAULTS,
+          roles: { moderator: { provider: "b", model: null, effort: null } },
+        },
+        api,
+      );
+      await settle();
+      expect(moderatorRow().textContent).toContain("Beta CLI · Provider default · CLI default");
+      const box = await openModerator();
+      expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("");
+      // The answers of the row and of the dialog come.
+      await settle(() => {
+        for (const answer of answers.splice(0)) answer(MODELS);
+      });
+      expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
+      expect(within(box).getByLabelText<HTMLSelectElement>("Effort").value).toBe("medium");
+      // A change of only the prompt does not pin the model.
+      fireEvent.change(text("Prompt", box), { target: { value: "Decide fast." } });
+      await done(box);
+      expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+      view.with(LATE_A);
+      await settle(() => {
+        for (const answer of answers.splice(0)) answer(MODELS);
+      });
+      expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · Low");
+      await fillRoom();
+      await addAgent("impl");
+      await settle(() => {
+        for (const answer of answers.splice(0)) answer(MODELS);
+      });
+      await start();
+      expect(lastSpec(view.props.onCreate).moderator?.settings.prompt).toBe("Decide fast.");
+    });
+
+    test("C: a field that the user set before the list came stays", async () => {
+      const answers: ((models: ModelOption[]) => void)[] = [];
+      const api = makeApi({
+        listModels: () =>
+          new Promise((resolve) => {
+            answers.push((models) => resolve({ models, fromFallback: false }));
+          }),
+      });
+      rerenderable(
+        {
+          ...BUILT_IN_DEFAULTS,
+          roles: { moderator: { provider: "b", model: null, effort: null } },
+        },
+        api,
+      );
+      await settle();
+      const box = await openModerator();
+      fireEvent.change(within(box).getByLabelText("Effort"), { target: { value: "high" } });
+      await settle(() => {
+        for (const answer of answers.splice(0)) answer(MODELS);
+      });
+      expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
+      expect(within(box).getByLabelText<HTMLSelectElement>("Effort").value).toBe("high");
+      await done(box);
+      // A choice of the user: the row takes it and keeps it.
+      expect(moderatorRow().textContent).toContain("Beta CLI · fast · High");
+    });
   });
 
   test("Edit opens the moderator dialog; a new provider takes its start values; Done keeps them", async () => {
@@ -996,7 +1251,10 @@ describe("templates", () => {
     const { api } = renderWizard();
     await settle();
     await fillRoom();
-    await addAgent("impl", { prompt: "y".repeat(ROOM_PROMPT_LIMIT_BYTES) });
+    // Three prompts under the core limit of one prompt, together over 64 KiB.
+    await addAgent("one", { prompt: "y".repeat(30_000) });
+    await addAgent("two", { prompt: "y".repeat(30_000) });
+    await addAgent("three", { prompt: "y".repeat(6_000) });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(errorItems()[0]).toMatch(/^The prompts of the room have .* KB\. The limit is 64 KB\.$/);

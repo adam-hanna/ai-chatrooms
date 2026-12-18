@@ -29,7 +29,7 @@ import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { AgentDialog } from "../agentForm/AgentDialog";
 import { moderatorStartProvider, moderatorStartValues } from "../agentForm/moderatorStart";
-import { agentErrors, hasErrors } from "../agentForm/validate";
+import { agentErrors, hasErrors, providerError } from "../agentForm/validate";
 import { BUILT_IN_DEFAULTS, withPolicy } from "../members/agentSettings";
 import { effortLabel } from "../members/memberText";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
@@ -69,6 +69,9 @@ import "./wizard.css";
 /** The hint of the moderator step (design-m5 15.1). */
 export const MODERATOR_STEP_HINT =
   "Each room has one moderator. It decides each message that an agent sends to another agent: it allows it, sends it to another agent, or refuses it. It does no work in the repository.";
+
+/** The line of the agent step with no agent (a text of issue 4.2). */
+export const NO_AGENTS_TEXT = "No agents yet. Add one agent or more.";
 
 /** The hint of the agent step (design-m5 15.1). */
 export const AGENT_STEP_HINT = "Each agent gets the prompts of the other agents.";
@@ -175,15 +178,15 @@ function defaultProvider(providers: readonly ProviderStatus[], index: number): s
 
 /** The open dialog of the wizard: the moderator, a new agent, or an agent of the list. */
 type DialogState =
-  | { kind: "moderator"; value: NewModerator }
+  | { kind: "moderator"; value: NewModerator; opened: NewModerator }
   | { kind: "agent"; key: number | null; value: NewAgent; showErrors: boolean };
 
-/** Tells if the provider, the model or the effort of the moderator changed. */
-function startFieldsChanged(before: NewModerator, after: NewModerator): boolean {
+/** Tells if two moderators have the same provider, model and effort (the start values). */
+function sameStartFields(a: NewModerator, b: NewModerator): boolean {
   return (
-    before.settings.provider !== after.settings.provider ||
-    before.settings.model !== after.settings.model ||
-    before.settings.effort !== after.settings.effort
+    a.settings.provider === b.settings.provider &&
+    a.settings.model === b.settings.model &&
+    a.settings.effort === b.settings.effort
   );
 }
 
@@ -232,6 +235,9 @@ export function Wizard(props: WizardProps): JSX.Element {
   const templatesRef = useRef<HTMLHeadingElement>(null);
   const [focusSummary, setFocusSummary] = useState(0);
   const [focusAdd, setFocusAdd] = useState(0);
+  // The key of a new row whose Edit button takes the focus (the list is full).
+  const [focusRow, setFocusRow] = useState<number | null>(null);
+  const editButtons = useRef(new Map<number, HTMLButtonElement>());
 
   // The providers can arrive after the wizard. Give each agent with no provider a default.
   useEffect(() => {
@@ -309,6 +315,14 @@ export function Wizard(props: WizardProps): JSX.Element {
       addButton.current?.focus();
     }
   }, [focusAdd]);
+
+  // After the return of the focus of the dialog, which can only find the
+  // disabled "Add agent".
+  useEffect(() => {
+    if (focusRow === null) return;
+    editButtons.current.get(focusRow)?.focus();
+    setFocusRow(null);
+  }, [focusRow]);
 
   // The git state applies only to the path that it was read for.
   const repoPath = draft.repoPath.trim();
@@ -424,10 +438,16 @@ export function Wizard(props: WizardProps): JSX.Element {
       return;
     }
     const { key, value } = dialog;
+    const addedKey = key === null ? newKey() : null;
+    // The eleventh agent disables "Add agent": the focus goes to the Edit
+    // button of the new row, not to the disabled button.
+    if (addedKey !== null && draft.agents.length + 1 >= MAX_OTHER_AGENTS) {
+      setFocusRow(addedKey);
+    }
     setDraft((current) => {
-      if (key === null) {
+      if (addedKey !== null) {
         const added: AgentDraft = {
-          key: newKey(),
+          key: addedKey,
           agent: value,
           chosen: chosenAfter(NOTHING_CHOSEN, emptyAgentFor(current), value),
         };
@@ -450,17 +470,31 @@ export function Wizard(props: WizardProps): JSX.Element {
     return emptyAgent(defaultProvider(providers, current.agents.length), defaults, hasGit.current);
   }
 
-  /** Done of the moderator dialog (the dialog checked the value). */
+  /**
+   * Done of the moderator dialog (the dialog checked the value). The
+   * provider, the model and the effort count as a choice only when they
+   * differ from the value at the open of the dialog and from the current
+   * draft (start values that came while the dialog was open). With no such
+   * change the draft keeps its values and `fixed` stays: a change of only
+   * the prompt does not pin the model.
+   */
   async function submitModerator(): Promise<void> {
     if (dialog?.kind !== "moderator") return;
-    const value = dialog.value;
-    setDraft((current) => ({
-      ...current,
-      moderator: {
-        value,
-        fixed: current.moderator.fixed || startFieldsChanged(current.moderator.value, value),
-      },
-    }));
+    const { value, opened } = dialog;
+    setDraft((current) => {
+      const now = current.moderator.value;
+      const chosen = !sameStartFields(value, opened) && !sameStartFields(value, now);
+      const { provider, model, effort } = now.settings;
+      return {
+        ...current,
+        moderator: {
+          value: chosen
+            ? value
+            : { ...value, settings: { ...value.settings, provider, model, effort } },
+          fixed: current.moderator.fixed || chosen,
+        },
+      };
+    });
     closeDialog();
   }
 
@@ -789,7 +823,13 @@ export function Wizard(props: WizardProps): JSX.Element {
                 providers={providers}
                 errors={errors.moderator}
                 buttonRef={moderatorButton}
-                onEdit={() => setDialog({ kind: "moderator", value: draft.moderator.value })}
+                onEdit={() =>
+                  setDialog({
+                    kind: "moderator",
+                    value: draft.moderator.value,
+                    opened: draft.moderator.value,
+                  })
+                }
               />
             </ul>
           </section>
@@ -803,6 +843,9 @@ export function Wizard(props: WizardProps): JSX.Element {
                 in worktree. They take the saved defaults when the app reads them.
               </p>
             )}
+            {draft.agents.length === 0 && errors.agents === undefined && (
+              <p className="muted">{NO_AGENTS_TEXT}</p>
+            )}
             {draft.agents.length > 0 && (
               <ol className="wizard-rows">
                 {draft.agents.map((item, index) => (
@@ -812,6 +855,10 @@ export function Wizard(props: WizardProps): JSX.Element {
                     index={index}
                     providers={providers}
                     hasError={errors.agent[item.key] !== undefined}
+                    editRef={(button) => {
+                      if (button === null) editButtons.current.delete(item.key);
+                      else editButtons.current.set(item.key, button);
+                    }}
                     onEdit={(button) => openAgent(item, button)}
                     onRemove={() => removeAgent(item.key)}
                   />
@@ -962,8 +1009,12 @@ export function Wizard(props: WizardProps): JSX.Element {
           takenNames={agentNames(draft)}
           // The role default shows its status line only while the moderator
           // has its start values; then the fill changes nothing.
-          fillOnOpen={draft.moderator.fixed ? undefined : role}
-          onChange={(value) => setDialog({ kind: "moderator", value })}
+          // One rule with the row (design-m5 14): while the moderator has its
+          // start values, the dialog applies the same chain when the model
+          // list comes, with the role default as step 1.
+          fillOnOpen={role}
+          startValues={draft.moderator.fixed ? "change" : "open"}
+          onChange={(value) => setDialog({ ...dialog, value })}
           onSubmit={submitModerator}
           onClose={closeDialog}
           returnFocus={[moderatorButton]}
@@ -1027,6 +1078,22 @@ function withModeratorStart(
   };
 }
 
+/**
+ * The provider part of a summary row: the display name, or one error line
+ * that says what to do ("Choose a provider." with no known provider, the
+ * text of the form for a provider that is not usable).
+ */
+function ProviderFact(props: { provider: string; providers: ProviderStatus[] }): JSX.Element {
+  const status = props.providers.find((item) => item.id === props.provider);
+  if (status === undefined) return <span className="field-error">Choose a provider.</span>;
+  const error = providerError(props.provider, props.providers);
+  return error === null ? (
+    <bdi>{status.displayName}</bdi>
+  ) : (
+    <span className="field-error">{error}</span>
+  );
+}
+
 /** The summary row of the moderator (design-m5 15.1). It is never empty. */
 function ModeratorRow(props: {
   moderator: NewModerator;
@@ -1037,11 +1104,7 @@ function ModeratorRow(props: {
 }): JSX.Element {
   const id = useId();
   const { settings } = props.moderator;
-  const status = props.providers.find((item) => item.id === settings.provider);
-  const usable = status?.usable === true;
-  const errors = [props.errors?.name, props.errors?.provider].filter(
-    (text): text is string => text !== undefined,
-  );
+  const hasError = props.errors !== undefined;
   return (
     <li className="wizard-summary-row" aria-labelledby={`${id}-name`}>
       <div className="wizard-summary-main">
@@ -1049,30 +1112,29 @@ function ModeratorRow(props: {
           <span id={`${id}-name`} className="wizard-summary-name wizard-untrusted">
             {props.moderator.name.length > 0 ? props.moderator.name : "(no name)"}
           </span>
-          {errors.length > 0 && <span className="field-error"> Has errors</span>}
+          {hasError && (
+            <span className="field-error" id={`${id}-errors`}>
+              {" "}
+              Has errors
+            </span>
+          )}
         </p>
         <p className="wizard-summary-facts muted">
-          {status === undefined || !usable ? (
-            <span className="field-error">Choose a provider.</span>
-          ) : (
-            <bdi>{status.displayName}</bdi>
-          )}
+          <ProviderFact provider={settings.provider} providers={props.providers} />
           {" · "}
           <span className="wizard-untrusted">{rowModel(settings.model)}</span>
           {" · "}
           {effortLabel(settings.effort)}
         </p>
-        {errors.map((text) => (
-          <p key={text} className="field-error">
-            {text}
-          </p>
-        ))}
+        {/* The provider error shows in the facts above: one line, not two. */}
+        {props.errors?.name !== undefined && <p className="field-error">{props.errors.name}</p>}
       </div>
       <div className="wizard-summary-actions">
         <button
           type="button"
           ref={props.buttonRef}
           aria-label="Edit moderator"
+          aria-describedby={hasError ? `${id}-errors` : undefined}
           onClick={props.onEdit}
         >
           Edit
@@ -1088,13 +1150,13 @@ function AgentRow(props: {
   index: number;
   providers: ProviderStatus[];
   hasError: boolean;
+  editRef: (button: HTMLButtonElement | null) => void;
   onEdit: (button: HTMLButtonElement | null) => void;
   onRemove: () => void;
 }): JSX.Element {
   const { agent } = props;
   const id = useId();
-  const edit = useRef<HTMLButtonElement>(null);
-  const status = props.providers.find((item) => item.id === agent.provider);
+  const edit = useRef<HTMLButtonElement | null>(null);
   const name = agent.name.trim();
   const label = name.length > 0 ? name : `agent ${props.index + 1}`;
   const role = agent.role.trim();
@@ -1112,7 +1174,12 @@ function AgentRow(props: {
             </>
           )}
           {agent.worktree && <span className="wizard-summary-mark">Own worktree</span>}
-          {props.hasError && <span className="field-error"> Has errors</span>}
+          {props.hasError && (
+            <span className="field-error" id={`${id}-errors`}>
+              {" "}
+              Has errors
+            </span>
+          )}
         </p>
         <p className="wizard-summary-facts muted">
           {role.length > 0 && (
@@ -1121,11 +1188,7 @@ function AgentRow(props: {
               {" · "}
             </>
           )}
-          {status === undefined ? (
-            <span className="field-error">Choose a provider.</span>
-          ) : (
-            <bdi>{status.displayName}</bdi>
-          )}
+          <ProviderFact provider={agent.provider} providers={props.providers} />
           {" · "}
           <span className="wizard-untrusted">{rowModel(agent.model)}</span>
           {" · "}
@@ -1135,8 +1198,12 @@ function AgentRow(props: {
       <div className="wizard-summary-actions">
         <button
           type="button"
-          ref={edit}
+          ref={(button) => {
+            edit.current = button;
+            props.editRef(button);
+          }}
           aria-label={`Edit ${label}`}
+          aria-describedby={props.hasError ? `${id}-errors` : undefined}
           onClick={() => props.onEdit(edit.current)}
         >
           Edit

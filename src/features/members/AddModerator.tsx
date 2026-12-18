@@ -13,6 +13,7 @@ import type { RoleDefault } from "../../bindings/RoleDefault";
 import { AgentDialog } from "../agentForm/AgentDialog";
 import { otherPromptBytes } from "../agentForm/promptSize";
 import { MODERATOR_PROMPT, MODERATOR_ROLE } from "../agentForm/rolePresets";
+import { moderatorForCreate, moderatorOf } from "../wizard/draft";
 import { takenNames } from "./AddAgent";
 import { BUILT_IN_DEFAULTS } from "./agentSettings";
 
@@ -89,16 +90,10 @@ export function AddModerator(props: {
   opener.current = openerAtOpen;
 
   async function submit(): Promise<void> {
-    const { settings } = value;
-    const model = settings.model?.trim() ?? "";
-    await props.onSetModerator({
-      name: value.name.trim(),
-      settings: {
-        ...settings,
-        model: model.length === 0 ? null : model,
-        prompt: settings.prompt.trim(),
-      },
-    });
+    // The model as `null`, never "", and the policy and the threshold of the
+    // user's defaults, explicitly: `None` gives the built-in defaults of the
+    // core (review of PR #418, as the wizard does).
+    await props.onSetModerator(moderatorForCreate(moderatorOf(value), props.defaults));
     props.onClose();
   }
 

@@ -388,8 +388,9 @@ describe("Add moderator", () => {
         model: null,
         effort: null,
         prompt: MODERATOR_PROMPT,
-        contextPolicy: null,
-        compactThreshold: null,
+        // The defaults of the user, sent explicitly (review of PR #418).
+        contextPolicy: AGENT_DEFAULTS.moderatorPolicy,
+        compactThreshold: AGENT_DEFAULTS.compactThreshold,
       },
     });
     expect(onAddModeratorClose).toHaveBeenCalledTimes(1);

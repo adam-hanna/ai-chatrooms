@@ -1437,7 +1437,8 @@ One page, as today, with one new step:
 **As built (issue 4.2).**
 
 - `ModeratorDraft = { value: NewModerator; fixed: boolean }` in place of `chosen: ChosenFields`. The policy and the threshold of the moderator stay `null` in the draft until the user sets them, so they follow the defaults; Start sends the value of the defaults (`moderatorForCreate`: `None` would give the built-in defaults of the core, not those of the user). `fixed` is true after a template with a moderator, or after Done in the dialog with a changed provider, model or effort. Until then the start values of section 14 follow the providers, the role default and the model list, also when they come after the wizard opened.
-- The start values (section 14) are one pure module, `agentForm/moderatorStart.ts`. The wizard reads the model list of the provider of the moderator itself, so the summary row shows the model and the effort before the dialog opens. The form applies steps 2 and 3 through the prop `startValues` (`open` for Add moderator, `change` for the wizard and Replace: after each change of the provider by the user), for each of the model and the effort that the user and the role default did not set. Step 2 uses the effort of the suggestion only for the model of the suggestion; else the effort is `low` when the model has it.
+- The start values (section 14) are one pure module, `agentForm/moderatorStart.ts`, and one rule for the row and the dialog (review of PR #418, P1-1). The wizard reads the model list of the provider of the moderator itself, so the summary row shows the model and the effort before the dialog opens. While the moderator is not `fixed`, the dialog applies the same chain when its model list comes (`startValues: "open"`, the role default as step 1), so a dialog that opened before the first answer of `list_models` takes the start values for each field that the user did not touch. Add moderator uses the same chain. Step 2 uses the effort of the suggestion only for the model of the suggestion; else the effort is `low` when the model has it.
+- Done of the moderator dialog compares the provider, the model and the effort with the value at the open of the dialog and with the current draft. With no change of them the draft keeps its values and `fixed` stays: a change of only the prompt does not pin the model.
 - The clash of a name between the moderator and an agent shows at the agent (its row and its dialog), and the moderator dialog refuses the name of an agent. The error list names the moderator errors as "Moderator: {error}" and "Choose a provider for the moderator.".
 - The wizard starts with no agent. "Add agent" opens the dialog.
 - `ROOM_SETTING_FIELDS` of `roomSettings/form.ts` is the one list of the labels and hints of the guardrails: the room settings, the wizard and "Defaults for new rooms" use it. `SETTING_FIELDS` of `wizard/draft.ts` goes.
@@ -1544,10 +1545,14 @@ type AgentDialogProps =
       fillOnOpen?: RoleDefault });      // add (and the wizard): the role default of `moderator`
 // AgentFormProps gets the optional fields variant ("agent" | "moderator"), nameLocked,
 // nameNote, roomPromptBytes and fillOnOpen. Modal gets the optional className.
-// Issue 4.2: AgentFormProps also gets startValues ("open" | "change", the steps 2 and 3
-// of section 14) and modelHint (the hint under the Model field). The moderator kind of
-// AgentDialog passes MODERATOR_MODEL_HINT, and startValues "open" for "add", "change"
-// for "new" and "replace".
+// Issue 4.2: AgentFormProps also gets startValues ("open" | "change": the start values of
+// section 14, one rule with the row of the wizard, with fillOnOpen as step 1 and not the
+// fill of design-m4 9) and modelHint (the hint under the Model field). The moderator kind
+// of AgentDialog gets the optional startValues and passes MODERATOR_MODEL_HINT. With no
+// startValues: "open" for "add", "change" for "new" and "replace", none for "edit". The
+// wizard passes "open" while its moderator is not fixed, else "change". "open": at the
+// open (also the provider of the role default) and after each change of the provider by
+// the user, for each field that the user did not set, when the model list comes.
 // src/features/timeline/Controls.tsx
 type GateControlsProps = { message: MessageView; targets: MemberView[]; canDeliver: boolean;
                            onDecide(decision: DecisionDraft): Promise<void>;
