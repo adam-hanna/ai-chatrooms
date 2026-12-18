@@ -147,8 +147,8 @@ fn script(turns: Vec<FakeTurn>) -> FakeScript {
 fn scripts() -> Vec<(&'static str, &'static str, FakeScript)> {
     let wait = |gate: &str| FakeStep::Wait(gate.to_owned());
     let route = FakeStep::Tool {
-        tool: "route".to_owned(),
-        args: json!({"seq": 1, "to": ["w1"], "note": ROUTE_NOTE}),
+        tool: "redirect".to_owned(),
+        args: json!({"seq": 1, "to": ["w1"], "reason": ROUTE_NOTE}),
     };
     let ping = (1..=LOOP_TURNS)
         .map(|index| FakeTurn::new(vec![send(PONG, &ping_body(index))]))
@@ -810,12 +810,13 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
             ..Item::plain(1, "human", UNADDRESSED)
         }],
     );
-    // The moderator called `route` over HTTP.
+    // The moderator called `redirect` over HTTP (the M5 name of `route`:
+    // `docs/design-m5.md`, section 9.5).
     let routes: Vec<_> = h
         .bus
         .calls()
         .into_iter()
-        .filter(|(_, tool, _)| tool == "route")
+        .filter(|(_, tool, _)| tool == "redirect")
         .collect();
     assert_eq!(routes.len(), 1);
     assert_eq!(
