@@ -106,12 +106,15 @@ impl Harness {
     }
 
     /// M5 (design-m5 18): the fake CLI behind a filter of its stdout. When
-    /// the file `helper` of the directory exists, the filter reads its tool
-    /// names and deletes it. Before the next text delta `working` (the turn
-    /// `hang`) it sends one `collabAgentToolCall` item for each name, with
-    /// the shape of the live item of L3.3 (`docs/drivers.md`, "M5 live
-    /// checks (#382)"): an ID that starts with `exec-` (code mode) and no
-    /// receiver at `item/started`. The filter writes its own pid to `pids`.
+    /// the file `helper` of the directory exists, the filter reads its words
+    /// and deletes it. Before the next text delta `working` (the turn `hang`)
+    /// it sends one item for each word: `subAgentActivity` (kind `started`),
+    /// or a `collabAgentToolCall` with the word as the tool, with the shape
+    /// of the live item of L3.3 (`docs/drivers.md`, "M5 live checks (#382)"):
+    /// an ID that starts with `exec-` (code mode) and no receiver at
+    /// `item/started`. `<word>@<thread>` puts the item in another thread
+    /// (the turn ID stays that of the delta). The filter writes its own pid
+    /// to `pids`.
     async fn with_helper_items(vars: &[(&str, &str)]) -> Self {
         let mut harness = Self::new(vars).await;
         let script = harness.dir.path().join("codex-with-helper-items");
@@ -129,9 +132,16 @@ printf '%s\n' "$$" >>"$dir/pids"
 			thread=$(printf '%s\n' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
 			turn=$(printf '%s\n' "$line" | sed -n 's/.*"turnId":"\([^"]*\)".*/\1/p')
 			n=0
-			for tool in $tools; do
+			for word in $tools; do
 				n=$((n + 1))
-				printf '{{"method":"item/started","params":{{"item":{{"type":"collabAgentToolCall","id":"exec-%s-%s","tool":"%s","status":"inProgress","senderThreadId":"%s","receiverThreadIds":[],"prompt":"SECRET prompt of the helper","model":null,"reasoningEffort":null,"agentsStates":{{}}}},"threadId":"%s","turnId":"%s"}},"emittedAtMs":1}}\n' "$turn" "$n" "$tool" "$thread" "$thread" "$turn"
+				tool=${{word%%@*}}
+				on=$thread
+				case "$word" in *@*) on=${{word#*@}} ;; esac
+				if [ "$tool" = subAgentActivity ]; then
+					printf '{{"method":"item/started","params":{{"item":{{"type":"subAgentActivity","id":"subagent-%s","kind":"started","agentThreadId":"t-child","agentPath":"/root/helper","model":null,"reasoningEffort":null}},"threadId":"%s","turnId":"%s"}},"emittedAtMs":1}}\n' "$n" "$on" "$turn"
+				else
+					printf '{{"method":"item/started","params":{{"item":{{"type":"collabAgentToolCall","id":"exec-%s-%s","tool":"%s","status":"inProgress","senderThreadId":"%s","receiverThreadIds":[],"prompt":"SECRET prompt of the helper","model":null,"reasoningEffort":null,"agentsStates":{{}}}},"threadId":"%s","turnId":"%s"}},"emittedAtMs":1}}\n' "$turn" "$n" "$tool" "$on" "$on" "$turn"
+				fi
 			done
 		fi
 		;;
@@ -149,7 +159,7 @@ done
         harness
     }
 
-    /// The next turn `hang` gets one helper item for each tool.
+    /// The next turn `hang` gets one helper item for each word.
     fn helper_items(&self, tools: &[&str]) {
         std::fs::write(self.dir.path().join("helper"), tools.join(" ")).unwrap();
     }
@@ -3696,60 +3706,401 @@ async fn a_helper_agent_stops_the_process_and_each_driver_reports_a_stop_of_the_
     harness.assert_clean().await;
 }
 
-/// A `collabAgentToolCall` item with another tool: no helper exists. Only
-/// the turn stops (`turn/interrupt`, the turn ends `Failed`), with a
-/// recoverable error after the row of the item. The process runs on.
+/// The text of the error of the member whose thread had the helper item
+/// (design-m5 18).
+const HELPER_TEXT: &str = "Codex started a helper agent although the app turned them off. \
+    The app stopped Codex to end the helper agent. The other Codex agents start again by \
+    themselves. Click Retry to start this agent again.";
+
+fn helper_error() -> DriverEvent {
+    DriverEvent::Error {
+        message: HELPER_TEXT.into(),
+        kind: ErrorKind::HelperAgentStarted,
+        recoverable: false,
+    }
+}
+
+/// Waits until the process `pid` ended.
+async fn wait_gone(pid: u32) {
+    let deadline = Instant::now() + LIMIT;
+    while platform::facts(pid).is_some() {
+        assert!(Instant::now() < deadline, "the process did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The events of a channel up to its end.
+async fn rest(events: &mut mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent> {
+    let mut out = Vec::new();
+    while let Some(event) = tokio::time::timeout(LIMIT, events.recv()).await.unwrap() {
+        out.push(event);
+    }
+    out
+}
+
+/// Each item of a helper agent stops the process, not only `spawnAgent`
+/// (design-m5 18): a tool that opens or drives a helper with no
+/// `spawnAgent`, a tool with no helper, a tool of a later Codex, and the
+/// activity of a helper. The member of the item gets the error after the row
+/// of the item, and the other member `StoppedByApp`.
 #[tokio::test]
-async fn a_helper_agent_tool_other_than_spawn_agent_stops_only_the_turn() {
+async fn each_helper_item_stops_the_process() {
+    for word in [
+        "resumeAgent",
+        "sendInput",
+        "followupTask",
+        "wait",
+        "aToolOfALaterCodex",
+        "subAgentActivity",
+    ] {
+        let harness = Harness::with_helper_items(&[]).await;
+        let (mut a, mut a_events, _) = started(&harness).await;
+        let (mut b, mut b_events, _) = started(&harness).await;
+        let pid = harness.factory.server_pid().await.unwrap();
+        harness.helper_items(&[word]);
+        a.prompt(input("hang")).await.unwrap();
+        let got = rest(&mut a_events).await;
+        assert_eq!(got.len(), 3, "{word}: {got:?}");
+        assert!(matches!(got[0], DriverEvent::TurnStarted { .. }), "{word}");
+        let DriverEvent::ToolCall { name, .. } = &got[1] else {
+            panic!("{word}: {got:?}");
+        };
+        let kind = if word == "subAgentActivity" {
+            "subAgentActivity"
+        } else {
+            "collabAgentToolCall"
+        };
+        assert_eq!(name, kind, "{word}");
+        assert_eq!(got[2], helper_error(), "{word}");
+        assert_eq!(
+            rest(&mut b_events).await,
+            [DriverEvent::StoppedByApp],
+            "{word}"
+        );
+        assert_eq!(harness.requests("turn/interrupt").len(), 1, "{word}");
+        wait_gone(pid).await;
+        for driver in [&mut a, &mut b] {
+            driver.shutdown().await.unwrap();
+        }
+        harness.assert_clean().await;
+    }
+}
+
+/// Helper items of two members in one write: one stop, one interrupt, the
+/// error for the member of the first item only, and `StoppedByApp` for the
+/// other one (no second stop of the app on one process).
+#[tokio::test]
+async fn helper_items_of_two_members_in_one_write_give_one_stop() {
+    let harness = Harness::with_helper_items(&[]).await;
+    let (mut a, mut a_events, a_session) = started(&harness).await;
+    let (mut b, mut b_events, b_session) = started(&harness).await;
+    b.prompt(input("hang")).await.unwrap();
+    until(&mut b_events, |event| {
+        matches!(event, DriverEvent::TextDelta { .. })
+    })
+    .await;
+    let other = format!("spawnAgent@{}", b_session.as_str());
+    harness.helper_items(&["spawnAgent", &other, "sendInput"]);
+    a.prompt(input("hang")).await.unwrap();
+    let a_got = rest(&mut a_events).await;
+    assert_eq!(a_got.last(), Some(&helper_error()), "{a_got:?}");
+    assert_eq!(
+        a_got
+            .iter()
+            .filter(|event| matches!(event, DriverEvent::Error { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(rest(&mut b_events).await, [DriverEvent::StoppedByApp]);
+    let interrupts = harness.requests("turn/interrupt");
+    assert_eq!(interrupts.len(), 1, "{interrupts:?}");
+    assert_eq!(interrupts[0]["params"]["threadId"], a_session.as_str());
+    for driver in [&mut a, &mut b] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// A helper item in a thread that no driver holds (a helper thread, or a
+/// late turn of a driver that left) also stops the process: no member gets
+/// the error, and each member gets `StoppedByApp`.
+#[tokio::test]
+async fn a_helper_item_in_a_thread_with_no_driver_stops_the_process() {
     let harness = Harness::with_helper_items(&[]).await;
     let (mut a, mut a_events, _) = started(&harness).await;
+    let (mut b, mut b_events, _) = started(&harness).await;
     let pid = harness.factory.server_pid().await.unwrap();
-    harness.helper_items(&["wait", "closeAgent"]);
-    let a_input = input("hang");
-    let a_id = a_input.id.clone();
-    let a_turn = a.prompt(a_input).await.unwrap();
-    let got = until(&mut a_events, is_completed).await;
-    let errors: Vec<&DriverEvent> = got
-        .iter()
-        .filter(|event| matches!(event, DriverEvent::Error { .. }))
-        .collect();
+    harness.helper_items(&["sendInput@a-thread-of-a-helper"]);
+    let a_turn = a.prompt(input("hang")).await.unwrap();
+    let a_got = rest(&mut a_events).await;
     assert_eq!(
-        errors,
-        [&DriverEvent::Error {
-            message: "Codex called a helper-agent tool although the app turned them off. \
-                No helper agent runs. The app stopped the turn."
-                .into(),
-            kind: ErrorKind::Other,
-            recoverable: true,
-        }]
+        a_got,
+        [
+            DriverEvent::TurnStarted { turn_id: a_turn },
+            DriverEvent::StoppedByApp
+        ]
     );
-    let calls: Vec<&DriverEvent> = got
-        .iter()
-        .filter(|event| matches!(event, DriverEvent::ToolCall { .. }))
-        .collect();
-    assert_eq!(calls.len(), 2, "{got:?}");
-    let first_call = got
-        .iter()
-        .position(|event| matches!(event, DriverEvent::ToolCall { .. }))
-        .unwrap();
-    let error = got
-        .iter()
-        .position(|event| matches!(event, DriverEvent::Error { .. }))
-        .unwrap();
-    assert!(first_call < error, "{got:?}");
-    assert_eq!(
-        got.last().unwrap(),
-        &DriverEvent::TurnCompleted {
-            turn_id: a_turn,
-            stop: StopReason::Failed,
-            inputs: vec![a_id],
+    assert_eq!(rest(&mut b_events).await, [DriverEvent::StoppedByApp]);
+    let interrupts = harness.requests("turn/interrupt");
+    assert_eq!(interrupts.len(), 1, "{interrupts:?}");
+    assert_eq!(interrupts[0]["params"]["threadId"], "a-thread-of-a-helper");
+    wait_gone(pid).await;
+    for driver in [&mut a, &mut b] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// The state of each other member at the stop of the app: a compaction that
+/// waits, a resume that waits (the thread opens), an open permission
+/// request, and a running turn that gets a steer, an interrupt and an answer
+/// after the start of the stop. Each one ends with `StoppedByApp`, and no
+/// side call returns `Exited`.
+#[tokio::test]
+async fn each_state_of_another_member_ends_with_stopped_by_app() {
+    let harness = Harness::with_helper_items(&[
+        ("FAKE_CODEX_SILENT", "thread/compact/start"),
+        ("FAKE_CODEX_SILENT_ONCE", "thread/resume"),
+    ])
+    .await;
+    let (mut a, mut a_events, _) = started(&harness).await;
+    let (mut b, mut b_events, _) = started(&harness).await;
+    let (mut c, mut c_events) = harness.driver().await;
+    // D on Ask, with an open permission request.
+    let mut ask = harness.config();
+    ask.permission_preset = PermissionPreset::Ask;
+    let (mut d, mut d_events) = harness.driver().await;
+    d.start(&ask).await.unwrap();
+    d_events.try_recv().unwrap();
+    let (_, request) = request_of(&mut d, &mut d_events, "approve").await;
+    // E with a running turn.
+    let (mut e, mut e_events, _) = started(&harness).await;
+    e.prompt(input("hang")).await.unwrap();
+    until(&mut e_events, |event| {
+        matches!(event, DriverEvent::TextDelta { .. })
+    })
+    .await;
+
+    let unknown = SessionId::from("a-thread-to-resume");
+    let config = harness.config();
+    let a_side = async {
+        // The compaction of B and the resume of C wait for their answers.
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let methods = harness.methods();
+            if methods.iter().any(|m| m == "thread/compact/start")
+                && methods.iter().any(|m| m == "thread/resume")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{methods:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        harness.helper_items(&["spawnAgent"]);
+        a.prompt(input("hang")).await.unwrap();
+        until(&mut a_events, |event| {
+            matches!(event, DriverEvent::Error { .. })
+        })
+        .await
+    };
+    let (compacted, resumed, a_got) =
+        tokio::join!(b.compact(None), c.resume(&config, &unknown), a_side);
+    assert_eq!(a_got.last(), Some(&helper_error()));
+    // The main calls fail after `StoppedByApp` is in the channel.
+    assert!(
+        matches!(compacted, Err(DriverError::Exited { .. })),
+        "{compacted:?}"
     );
-    assert_eq!(harness.requests("turn/interrupt").len(), 1);
-    // No stop: the same process runs the next turn.
-    let (_, _, got) = turn(&mut a, &mut a_events, "hello").await;
-    assert_eq!(completed_of(&got).1, StopReason::Completed);
-    assert_eq!(harness.factory.server_pid().await, Some(pid));
-    a.shutdown().await.unwrap();
+    assert!(
+        matches!(resumed, Err(DriverError::Exited { .. })),
+        "{resumed:?}"
+    );
+    assert_eq!(b_events.try_recv().ok(), Some(DriverEvent::StoppedByApp));
+    assert_eq!(c_events.try_recv().ok(), Some(DriverEvent::StoppedByApp));
+    // The side calls after the start of the stop: no write, no `Exited`.
+    let steered = e.steer(input("urgent")).await;
+    assert!(
+        matches!(steered, Err(DriverError::NotSteerable(_))),
+        "{steered:?}"
+    );
+    e.interrupt().await.unwrap();
+    d.answer_permission(request.id.clone(), Decision::Allow)
+        .await
+        .unwrap();
+    assert!(harness.requests("turn/steer").is_empty());
+    assert!(decisions(&harness).is_empty());
+    // The open request closes before `StoppedByApp`.
+    assert_eq!(
+        rest(&mut d_events).await,
+        [
+            DriverEvent::PermissionClosed { id: request.id },
+            DriverEvent::StoppedByApp
+        ]
+    );
+    assert_eq!(rest(&mut e_events).await, [DriverEvent::StoppedByApp]);
+    assert!(rest(&mut b_events).await.is_empty());
+    assert!(rest(&mut c_events).await.is_empty());
+    // After the end of the process too.
+    assert!(matches!(
+        e.steer(input("later")).await,
+        Err(DriverError::NotSteerable(_))
+    ));
+    e.interrupt().await.unwrap();
+    for driver in [&mut a, &mut b, &mut c, &mut d, &mut e] {
+        driver.shutdown().await.unwrap();
+    }
+    harness.assert_clean().await;
+}
+
+/// P1-2 of the review of #403: an urgent message for member B in the stop
+/// window. The supervisor state machine of B gets the real results and
+/// events of the Codex driver of B in the order of the actor: the steer is
+/// refused with `NotSteerable`, and `StoppedByApp` returns both inputs with
+/// no attempt, uses no automatic restart, and starts B again.
+#[tokio::test]
+async fn a_steer_in_the_stop_window_counts_no_attempt_and_uses_no_restart() {
+    use ai_chatrooms::drivers::Capabilities;
+    use ai_chatrooms::hub::{TurnBatch, TurnItem};
+    use ai_chatrooms::model::{MemberKind, MemberState, MessageKind};
+    use ai_chatrooms::store::InputOutcome;
+    use ai_chatrooms::supervisor::machine::{Effect, Input, Machine, MachineSetup, step};
+
+    fn batch(seq: i64) -> TurnBatch {
+        TurnBatch {
+            room_name: "room".to_owned(),
+            recipient_name: "b".to_owned(),
+            items: vec![TurnItem {
+                seq,
+                from_name: "human".to_owned(),
+                from_kind: MemberKind::Human,
+                kind: MessageKind::Task,
+                reply_to: None,
+                body: "hang".to_owned(),
+                routing: Default::default(),
+            }],
+            roster: None,
+            brief: None,
+            needs_routing: 0,
+            you: None,
+        }
+    }
+
+    let harness = Harness::with_helper_items(&[]).await;
+    let (mut a, mut a_events, _) = started(&harness).await;
+    let (mut b, mut b_events, b_session) = started(&harness).await;
+
+    let mut setup = MachineSetup::with_session(Some(b_session.clone()));
+    setup.capabilities = Capabilities {
+        steer: true,
+        interrupt: true,
+        permission_requests: true,
+        ..Capabilities::default()
+    };
+    setup.start_limit = Duration::from_secs(60);
+    let mut n = 0u32;
+    let mut m = Machine::with_setup(
+        setup,
+        Box::new(move || {
+            n += 1;
+            InputId::from(format!("in-{n}").as_str())
+        }),
+    );
+    let id = |n: u32| InputId::from(format!("in-{n}").as_str());
+    step(&mut m, Input::Begin);
+    step(&mut m, Input::Resumed(Ok(())));
+    step(
+        &mut m,
+        Input::Driver(DriverEvent::SessionReady {
+            session_id: b_session,
+            route: Route::Subscription,
+        }),
+    );
+    assert_eq!(m.state(), MemberState::Idle);
+    // The delivery turn of `in-1`, with the real driver.
+    step(&mut m, Input::Claimed(id(1), Some(batch(1))));
+    let turn = b
+        .prompt(TurnInput {
+            id: id(1),
+            text: "hang".into(),
+        })
+        .await
+        .unwrap();
+    step(&mut m, Input::Prompted(id(1), Ok(turn)));
+    for event in until(&mut b_events, |event| {
+        matches!(event, DriverEvent::TextDelta { .. })
+    })
+    .await
+    {
+        step(&mut m, Input::Driver(event));
+    }
+    assert_eq!(m.state(), MemberState::Running);
+
+    // A starts a helper agent. In the stop window, an urgent message for B.
+    harness.helper_items(&["spawnAgent"]);
+    a.prompt(input("hang")).await.unwrap();
+    until(&mut a_events, |event| {
+        matches!(event, DriverEvent::Error { .. })
+    })
+    .await;
+    let mut effects = step(&mut m, Input::Urgent);
+    effects.extend(step(&mut m, Input::UrgentClaimed(id(2), Some(batch(2)))));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Steer(..))),
+        "{effects:?}"
+    );
+    let steered = b
+        .steer(TurnInput {
+            id: id(2),
+            text: "urgent".into(),
+        })
+        .await;
+    assert!(
+        matches!(steered, Err(DriverError::NotSteerable(_))),
+        "{steered:?}"
+    );
+    effects.extend(step(&mut m, Input::Steered(id(2), steered)));
+    for event in rest(&mut b_events).await {
+        effects.extend(step(&mut m, Input::Driver(event)));
+    }
+    // Each input returns with no attempt, and none is counted.
+    let mut returned = Vec::new();
+    for effect in &effects {
+        if let Effect::FinishInputs {
+            inputs, outcome, ..
+        } = effect
+        {
+            assert_eq!(
+                outcome,
+                &InputOutcome::Retry {
+                    count_attempt: false
+                },
+                "{effects:?}"
+            );
+            returned.extend(inputs.iter().cloned());
+        }
+    }
+    returned.sort_by(|x, y| x.as_str().cmp(y.as_str()));
+    assert_eq!(returned, [id(1), id(2)], "{effects:?}");
+    // The stop of the app: the member starts again on the normal path,
+    // with no automatic restart.
+    let logs: Vec<String> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Log(text) => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        logs.iter()
+            .any(|log| log.contains("the app stopped the process")),
+        "{logs:?}"
+    );
+    assert!(!logs.iter().any(|log| log.contains("restart")), "{logs:?}");
+    assert_eq!(m.state(), MemberState::Starting);
+    for driver in [&mut a, &mut b] {
+        driver.shutdown().await.unwrap();
+    }
     harness.assert_clean().await;
 }

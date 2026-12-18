@@ -1561,41 +1561,31 @@ pub const HELPER_AGENT_KEYS: [&str; 3] = [
     "features.multi_agent_v2",
 ];
 
-/// The item kind of a helper-agent tool call (`docs/drivers.md`, "Codex item
-/// kinds (#374)").
-pub const HELPER_TOOL_ITEM: &str = "collabAgentToolCall";
+/// The item kinds of the helper agents (`docs/drivers.md`, "Codex item kinds
+/// (#374)"): a helper-agent tool call (each tool: `spawnAgent`,
+/// `resumeAgent`, `sendInput`, `sendMessage`, `followupTask`, `wait`,
+/// `closeAgent`, `interruptAgent`, `listAgents` in 0.177.4, and each later
+/// one), and the activity of a helper agent.
+pub const HELPER_ITEM_KINDS: [&str; 2] = ["collabAgentToolCall", "subAgentActivity"];
 
-/// The tool of a [`HELPER_TOOL_ITEM`] that starts a helper agent.
-pub const SPAWN_AGENT_TOOL: &str = "spawnAgent";
-
-/// What a notification says about the helper-agent tools (design-m5 18).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelperItem {
-    /// An `item/started` or `item/completed` of a [`HELPER_TOOL_ITEM`] with
-    /// the tool [`SPAWN_AGENT_TOOL`]: a helper thread can run already. The
-    /// live item of L3.3 came from code mode (its ID starts with `exec-`),
-    /// and its `receiverThreadIds` was empty at `item/started`. So the check
-    /// reads only the kind and the tool, never the ID or the receivers.
-    Spawn,
-    /// An `item/started` of a [`HELPER_TOOL_ITEM`] with another tool, or
-    /// with no tool.
-    OtherTool,
-}
-
-/// The [`HelperItem`] of one notification, or `None`.
-pub fn helper_item(method: &str, params: &Value) -> Option<HelperItem> {
-    let started = method == "item/started";
-    if !started && method != "item/completed" {
-        return None;
+/// M5 (design-m5 18): `true` for an `item/started` or `item/completed` of a
+/// kind of [`HELPER_ITEM_KINDS`], whatever its tool. With the keys of
+/// [`HELPER_AGENT_KEYS`] no such item comes. When one comes, the keys did not
+/// work, and a helper thread can run or start: several tools start or drive
+/// a helper with no `spawnAgent` (`resumeAgent` opens a closed helper thread
+/// again; `sendInput`, `sendMessage` and `followupTask` start a turn of a
+/// helper), and a later Codex can add a tool. The check reads only the kind,
+/// never the tool, the item ID (the live item of L3.3 came from code mode,
+/// `exec-...`) or the receivers (empty at `item/started` in L3.3).
+pub fn is_helper_item(method: &str, params: &Value) -> bool {
+    if method != "item/started" && method != "item/completed" {
+        return false;
     }
-    let item = params.get("item")?;
-    if item.get("type").and_then(Value::as_str) != Some(HELPER_TOOL_ITEM) {
-        return None;
-    }
-    if item.get("tool").and_then(Value::as_str) == Some(SPAWN_AGENT_TOOL) {
-        return Some(HelperItem::Spawn);
-    }
-    started.then_some(HelperItem::OtherTool)
+    params
+        .get("item")
+        .and_then(|item| item.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| HELPER_ITEM_KINDS.contains(&kind))
 }
 
 /// Issue #370: the text after the instructions of the app when the
@@ -3481,9 +3471,11 @@ mod tests {
     /// M5 (design-m5 18): the helper items, through the pruned parse of a
     /// line. The `spawnAgent` item has the shape of the live item of L3.3
     /// (`docs/drivers.md`, "M5 live checks (#382)"): an ID of code mode and
-    /// no receiver at `item/started`.
+    /// no receiver at `item/started`. Each tool of `CollabAgentTool` of
+    /// 0.177.4, a tool that the driver does not know, no tool, and the
+    /// activity of a helper are helper items.
     #[test]
-    fn helper_item_reads_the_kind_and_the_tool_only() {
+    fn is_helper_item_reads_the_kind_only() {
         let line = |method: &str, item: Value| {
             let text = json!({ "method": method, "params": { "item": item,
                 "threadId": "t", "turnId": "u" } })
@@ -3491,40 +3483,45 @@ mod tests {
             let Ok(Incoming::Notification { method, params }) = parse_line(&text) else {
                 panic!("not a notification: {text}");
             };
-            helper_item(&method, &params)
+            is_helper_item(&method, &params)
         };
-        let collab = |id: &str, tool: &str, receivers: Value| {
+        let collab = |id: &str, tool: Value, receivers: Value| {
             json!({ "type": "collabAgentToolCall", "id": id, "tool": tool,
                 "status": "inProgress", "senderThreadId": "t",
                 "receiverThreadIds": receivers, "prompt": "p", "model": null,
                 "reasoningEffort": null, "agentsStates": {} })
         };
-        let spawn = collab("exec-1", "spawnAgent", json!([]));
-        assert_eq!(line("item/started", spawn.clone()), Some(HelperItem::Spawn));
-        assert_eq!(line("item/completed", spawn), Some(HelperItem::Spawn));
-        let spawned = collab("call_s", "spawnAgent", json!(["t-child"]));
-        assert_eq!(line("item/started", spawned), Some(HelperItem::Spawn));
-        for tool in ["wait", "sendInput", "resumeAgent", "closeAgent", ""] {
-            let other = collab("call_w", tool, json!(["t-child"]));
-            assert_eq!(
-                line("item/started", other.clone()),
-                Some(HelperItem::OtherTool),
-                "{tool}"
-            );
-            assert_eq!(line("item/completed", other), None, "{tool}");
+        for tool in [
+            "spawnAgent",
+            "resumeAgent",
+            "sendInput",
+            "sendMessage",
+            "followupTask",
+            "wait",
+            "closeAgent",
+            "interruptAgent",
+            "listAgents",
+            "aToolOfALaterCodex",
+        ] {
+            for receivers in [json!([]), json!(["t-child"])] {
+                let item = collab("exec-1", json!(tool), receivers);
+                assert!(line("item/started", item.clone()), "{tool}");
+                assert!(line("item/completed", item), "{tool}");
+            }
         }
-        // Each other item kind, also with the tool name, is no helper item.
-        for kind in ["mcpToolCall", "dynamicToolCall", "subAgentActivity"] {
+        assert!(line("item/started", collab("x", Value::Null, json!([]))));
+        let activity = json!({ "type": "subAgentActivity", "id": "subagent-1",
+            "kind": "started", "agentThreadId": "t-child", "agentPath": "/root/x" });
+        assert!(line("item/started", activity.clone()));
+        assert!(line("item/completed", activity));
+        // Each other item kind, also with a tool of a helper, is no helper
+        // item, and another method is none.
+        for kind in ["mcpToolCall", "dynamicToolCall", "commandExecution"] {
             let item = json!({ "type": kind, "id": "x", "tool": "spawnAgent" });
-            assert_eq!(line("item/started", item), None, "{kind}");
+            assert!(!line("item/started", item), "{kind}");
         }
-        assert_eq!(
-            helper_item(
-                "item/updated",
-                &json!({ "item": collab("x", "spawnAgent", json!([])) })
-            ),
-            None
-        );
+        let item = collab("x", json!("spawnAgent"), json!([]));
+        assert!(!is_helper_item("item/updated", &json!({ "item": item })));
     }
 
     #[test]

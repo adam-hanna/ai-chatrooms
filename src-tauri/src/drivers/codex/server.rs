@@ -65,25 +65,27 @@
 //! and then `Exited`. Each open request fails with `DriverError::Exited`. The
 //! factory starts a new process at the next `create`.
 //!
-//! M5 (`docs/design-m5.md`, section 18): the stop of the app. A
-//! `collabAgentToolCall` item with the tool `spawnAgent` in any thread of the
-//! process ([`protocol::helper_item`]) means that a helper thread can run,
-//! with no driver and no transcript. The reader routes the item as usual (the
+//! M5 (`docs/design-m5.md`, section 18): the stop of the app. Each item of a
+//! helper agent (`collabAgentToolCall` of any tool, or `subAgentActivity`) in
+//! any thread of the process ([`protocol::is_helper_item`]) means that the
+//! keys did not work and that a helper thread can run or start, with no
+//! driver and no transcript. The reader routes the item as usual (the
 //! transcript row of #374), and then, in this order: `turn/interrupt` for the
 //! turn of the item, the stop of the process (the stop procedure of
 //! `process/`, as at the drop of the last handle), and the report. The
 //! member whose thread has the item gets `Error { kind: HelperAgentStarted,
 //! recoverable: false }` at once, and its queue ends: no later event and no
 //! `Exited`. From the item on, the reader routes no notification and answers
-//! no request of the server. When the process ended, each other member gets
-//! `StoppedByApp` and no `Exited`, and no `TurnCompleted` of its open turn:
+//! no request of the server, no new request goes out, a steer gets
+//! `NotSteerable`, and an interrupt or an answer to a permission request
+//! writes nothing and returns `Ok`. When the process ended, each other
+//! member gets `PermissionClosed` for each open request and then
+//! `StoppedByApp`, with no `TurnCompleted` of its open turn and no `Exited`:
 //! the supervisor ends that turn itself with no attempt. One process has at
-//! most one stop of the app: a second `spawnAgent` item comes after the
-//! first one and is not routed. A driver call that fails because of the stop
-//! returns its error only after the last event of the member went to the
-//! supervisor ([`MemberHandle::wait_drained`]). A `collabAgentToolCall` item
-//! with another tool in the active turn of a member gets only the interrupt
-//! (the turn ends `Failed`, as at an overflow) and a recoverable `Error`.
+//! most one stop of the app: a later helper item is not routed. A main call
+//! (not `steer`, `interrupt` or `answer_permission`) that fails because of
+//! the stop returns its error only after the last event of the member went
+//! to the supervisor ([`MemberHandle::wait_drained`]).
 //!
 //! The process stops when the last [`AppServer`] handle is dropped: close
 //! stdin, wait, then `ChildControl::stop`.
@@ -208,11 +210,9 @@ pub const HELPER_AGENT_STARTED_TEXT: &str = "Codex started a helper agent althou
      turned them off. The app stopped Codex to end the helper agent. The other Codex agents \
      start again by themselves. Click Retry to start this agent again.";
 
-/// M5 (section 18): the text of the recoverable `Error` of a helper-agent
-/// tool other than `spawnAgent`. No helper agent exists, so the app stops
-/// only the turn.
-pub const HELPER_TOOL_TEXT: &str = "Codex called a helper-agent tool although the app turned \
-     them off. No helper agent runs. The app stopped the turn.";
+/// M5 (section 18): the text of `DriverError::NotSteerable` for a steer
+/// after the start of a stop of the app.
+pub const APP_STOP_NOT_STEERABLE: &str = "the app stops the Codex process";
 
 /// The memory of one JSON value in place: the `Value` itself.
 pub const VALUE_COST: usize = std::mem::size_of::<Value>();
@@ -1829,7 +1829,7 @@ struct State {
     /// The approval requests that get `cancel` after the lock is free: the
     /// requests of a driver that left (M3).
     cancels: Vec<Value>,
-    /// M5 (design-m5 18): the stop of the app began at a `spawnAgent` item.
+    /// M5 (design-m5 18): the stop of the app began at a helper item.
     /// From then on the reader routes no notification.
     app_stop: Option<AppStop>,
 }
@@ -1837,7 +1837,7 @@ struct State {
 /// M5: a stop of the app (design-m5 18).
 #[derive(Debug, Clone, Copy)]
 struct AppStop {
-    /// The member whose thread had the `spawnAgent` item. `None`: a thread
+    /// The member whose thread had the helper item. `None`: a thread
     /// that no driver holds (a late turn, or a helper thread). Then each
     /// member gets `StoppedByApp`.
     cause: Option<MemberKey>,
@@ -1872,7 +1872,7 @@ impl State {
         }
     }
 
-    /// M5 (design-m5 18): a `spawnAgent` item came in `thread`. Collects
+    /// M5 (design-m5 18): a helper item came in `thread`. Collects
     /// `turn/interrupt` for the turn of the item, sends the `Error` of the
     /// member of the thread, and ends its queue. Returns `false` when a stop
     /// of the app already began: one process has at most one.
@@ -2613,23 +2613,6 @@ impl State {
             }
             Err(error) => interrupts.extend(member.on_parse_error(method, &error)),
         }
-        // M5 (design-m5 18): a helper-agent tool other than `spawnAgent` in
-        // the active turn. No helper exists (a `spawnAgent` item stops the
-        // process first), so only the turn stops: the interrupt, and the
-        // turn ends `Failed` as at an overflow. One error for each turn.
-        if protocol::helper_item(method, params) == Some(protocol::HelperItem::OtherTool)
-            && vendor.is_some()
-            && vendor == member.parser.active_vendor_turn()
-            && let Some(interrupt) = member.overflow_interrupt()
-        {
-            tracing::warn!("Codex called a helper-agent tool; the driver stops the turn");
-            interrupts.push(interrupt);
-            interrupts.extend(member.deliver(DriverEvent::Error {
-                message: HELPER_TOOL_TEXT.into(),
-                kind: ErrorKind::Other,
-                recoverable: true,
-            }));
-        }
         // Rule 3 of `ThreadParser`, after each notification and after
         // `fail_active_turn`.
         interrupts.extend(member.take_interrupts());
@@ -2909,7 +2892,9 @@ impl Shared {
         let (reply, answer) = oneshot::channel();
         let id = {
             let mut state = self.lock();
-            if state.exit.is_some() {
+            // M5 (design-m5 18): after the start of a stop of the app, no new
+            // request goes out: the process ends.
+            if state.exit.is_some() || state.app_stop.is_some() {
                 return Err(state.exit_error());
             }
             state.open_pending(Pending { kind, reply })
@@ -3235,7 +3220,7 @@ impl Shared {
         // The item goes to its member first, so that the transcript has its
         // row (#374), and the stop of the app comes after it.
         self.route_notification(method, params);
-        if protocol::helper_item(method, params) != Some(protocol::HelperItem::Spawn) {
+        if !protocol::is_helper_item(method, params) {
             return false;
         }
         let thread = thread_id_of(params);
@@ -3536,7 +3521,11 @@ impl AppServer {
     /// `false` when the process ended, stops, or failed its handshake.
     pub(crate) fn is_usable(&self) -> bool {
         let handshake_failed = matches!(*self.shared.ready.borrow(), Some(Err(_)));
-        !*self.shared.stop.borrow() && !handshake_failed && self.shared.lock().exit.is_none()
+        let state = self.shared.lock();
+        !*self.shared.stop.borrow()
+            && !handshake_failed
+            && state.exit.is_none()
+            && state.app_stop.is_none()
     }
 
     /// The exit code, when the process ended.
@@ -3981,6 +3970,12 @@ impl AppServer {
     pub(crate) fn interrupt(&self, key: MemberKey) -> DriverResult<()> {
         let open = {
             let mut state = self.shared.lock();
+            // M5 (design-m5 18): a stop of the app ends each turn of the
+            // process. The interrupt writes nothing, and it is no error:
+            // `StoppedByApp` ends the turn for the supervisor.
+            if state.app_stop.is_some() {
+                return Ok(());
+            }
             if state.exit.is_some() {
                 return Err(state.exit_error());
             }
@@ -4041,6 +4036,12 @@ impl AppServer {
     pub(crate) fn steer(&self, key: MemberKey, input: &TurnInput) -> DriverResult<()> {
         let (id, answer) = {
             let mut state = self.shared.lock();
+            // M5 (design-m5 18): no steer after the start of a stop of the
+            // app. The supervisor holds the input, and `StoppedByApp`
+            // returns it with no attempt.
+            if state.app_stop.is_some() {
+                return Err(DriverError::NotSteerable(APP_STOP_NOT_STEERABLE));
+            }
             if state.exit.is_some() {
                 return Err(state.exit_error());
             }
@@ -4103,7 +4104,8 @@ impl AppServer {
     ) -> DriverResult<()> {
         let rpc_id = {
             let mut state = self.shared.lock();
-            if state.exit.is_some() {
+            // M5: after the start of a stop of the app, as after an exit.
+            if state.exit.is_some() || state.app_stop.is_some() {
                 return Ok(());
             }
             let Some(member) = state.members.get_mut(&key) else {
