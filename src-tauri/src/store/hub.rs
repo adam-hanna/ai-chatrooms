@@ -297,8 +297,13 @@ impl HubWriter {
             )
         })?;
 
+        // `docs/design-m5.md`, sections 8.2 and 12.3: the roster entry of
+        // each first member has the roster revision of the new room. Its
+        // prompt is in the card of each other agent, so it is not new.
         for member in members {
-            insert_member(&mut tx, member).await?;
+            let mut row = member.clone();
+            row.roster_at = room.roster_rev;
+            insert_member(&mut tx, &row).await?;
         }
 
         tx.commit().await?;
@@ -802,6 +807,10 @@ impl HubWriter {
 
         let mut joiner = member.clone();
         joiner.joined_seq = updated.next_seq;
+        // `docs/design-m5.md`, section 12.3: the join is a change of the
+        // roster entry, so the prompt of the joiner is new for each other
+        // agent.
+        joiner.roster_at = updated.roster_rev;
         joiner.seen = ContextRevs {
             roster: updated.roster_rev,
             brief: updated.brief_rev,
@@ -1153,8 +1162,9 @@ pub(super) const LAST_COMPACTED: &str = concat!(
 /// The M3 writes (`docs/design-m3.md`, section 4.2).
 impl HubWriter {
     /// Replaces the [`AgentSettings`] of an active agent (section 10.1). A
-    /// new role adds `roster_rev + 1` to the room, so that the other agents
-    /// see it. A new role or a new prompt adds `prompt_rev + 1` to the
+    /// new role or a new prompt adds `roster_rev + 1` to the room and sets
+    /// `roster_at` of the member to it (M5), so that the other agents see
+    /// it. A new role or a new prompt adds `prompt_rev + 1` to the
     /// member, so that the agent sees it in its `[you]` block (section
     /// 11.4). One transaction. Returns the row after the change and the
     /// room.
@@ -1192,10 +1202,29 @@ impl HubWriter {
         }
         let new_role = settings.role != old.role;
         let new_prompt = settings.prompt != old.prompt;
+        let changed = new_role || new_prompt;
+        // M5 (`docs/design-m5.md`, sections 8.2 and 12.3): a new prompt also
+        // adds 1 to `roster_rev`, and a new role or prompt sets `roster_at`
+        // of the member to the new revision. So the other agents get the
+        // prompt in their next roster update.
+        let room = sqlx::query(concat!(
+            "UPDATE rooms SET roster_rev = roster_rev + ? WHERE id = ? RETURNING ",
+            room_columns!()
+        ))
+        .bind(i64::from(changed))
+        .bind(old.room_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let room = rows::room_from_row(&room)?;
+        let roster_at = if changed {
+            room.roster_rev
+        } else {
+            old.roster_at
+        };
         let row = sqlx::query(concat!(
             "UPDATE members SET role = ?, prompt = ?, model = ?, effort = ?, \
                permission_preset = ?, context_policy = ?, compact_threshold = ?, \
-               prompt_rev = prompt_rev + ? \
+               prompt_rev = prompt_rev + ?, roster_at = ? \
              WHERE id = ? RETURNING ",
             member_columns!()
         ))
@@ -1206,20 +1235,12 @@ impl HubWriter {
         .bind(settings.permission_preset.as_str())
         .bind(settings.context_policy.as_str())
         .bind(f64::from(settings.compact_threshold))
-        .bind(i64::from(new_role || new_prompt))
+        .bind(i64::from(changed))
+        .bind(i64::from(roster_at))
         .bind(member.as_str())
         .fetch_one(&mut *tx)
         .await?;
         let edited = rows::member_from_row(&row)?;
-        let room = sqlx::query(concat!(
-            "UPDATE rooms SET roster_rev = roster_rev + ? WHERE id = ? RETURNING ",
-            room_columns!()
-        ))
-        .bind(i64::from(new_role))
-        .bind(edited.room_id.as_str())
-        .fetch_one(&mut *tx)
-        .await?;
-        let room = rows::room_from_row(&room)?;
         tx.commit().await?;
         Ok((edited, room))
     }
@@ -4889,8 +4910,10 @@ mod tests {
                 .moderator_turns,
             3
         );
+        // Issue 1.3 (`docs/design-m5.md`, section 8.2): `roster_at` of a
+        // first member is the roster revision of the new room.
         let row = store.member(&a.id).await.unwrap().unwrap();
-        assert_eq!((row.roster_at, row.replace_count), (2, 4));
+        assert_eq!((row.roster_at, row.replace_count), (alpha.roster_rev, 4));
 
         let decision = RoutingDecision {
             room_id: alpha.id.clone(),
@@ -5054,10 +5077,13 @@ mod tests {
             }
         );
         assert_eq!(stored.catch_up, late.catch_up);
+        // M5 (`docs/design-m5.md`, section 12.3): the join sets `roster_at`.
+        assert_eq!(stored.roster_at, room.roster_rev);
         assert_eq!(
             Member {
                 joined_seq: late.joined_seq,
                 seen: late.seen,
+                roster_at: late.roster_at,
                 ..stored
             },
             late
@@ -5213,7 +5239,10 @@ mod m3_tests {
         assert_eq!(room.roster_rev, start.roster_rev);
         assert_eq!(store.member(&a.id).await.unwrap(), Some(member.clone()));
 
-        // A new prompt: prompt_rev + 1 only.
+        assert_eq!(member.roster_at, a.roster_at);
+
+        // A new prompt: prompt_rev + 1, and (M5, `docs/design-m5.md`,
+        // section 12.3) roster_rev + 1 with `roster_at` at the new value.
         let prompt = AgentSettings {
             prompt: "a new prompt".to_owned(),
             ..settings.clone()
@@ -5221,7 +5250,8 @@ mod m3_tests {
         let (member, room) = writer.edit_member(&a.id, &prompt).await.unwrap();
         assert_eq!(member.prompt, "a new prompt");
         assert_eq!(member.prompt_rev, 1);
-        assert_eq!(room.roster_rev, start.roster_rev);
+        assert_eq!(room.roster_rev, start.roster_rev + 1);
+        assert_eq!(member.roster_at, room.roster_rev);
 
         // A new role and a new prompt: roster_rev + 1 and prompt_rev + 1.
         let role = AgentSettings {
@@ -5232,7 +5262,8 @@ mod m3_tests {
         let (member, room) = writer.edit_member(&a.id, &role).await.unwrap();
         assert_eq!(member.role, "a new role");
         assert_eq!(member.prompt_rev, 2);
-        assert_eq!(room.roster_rev, start.roster_rev + 1);
+        assert_eq!(room.roster_rev, start.roster_rev + 2);
+        assert_eq!(member.roster_at, room.roster_rev);
         assert_eq!(store.room(&alpha.id).await.unwrap(), Some(room.clone()));
         assert_eq!(store.member(&a.id).await.unwrap(), Some(member));
     }
