@@ -35,7 +35,6 @@ import {
   eventParts,
   gateWaitText,
   isFiltered,
-  isUndecided,
   KIND_LABELS,
   memberName,
   messageMatches,
@@ -50,6 +49,7 @@ import {
   UNKNOWN_MEMBER,
   waitingCount,
   waitingCountText,
+  waitsAtGate,
 } from "./describe";
 import { Filters } from "./Filters";
 import "./timeline.css";
@@ -523,39 +523,60 @@ function TimelineView(props: TimelineProps): JSX.Element {
   }, [onScroll]);
 
   // M5 (design-m5 15.3): the count of messages that wait for a decision, and
-  // its jump to the oldest one. The count comes from the core. The oldest one
-  // is the oldest that waits in the cache; when the cache has none, the
-  // older pages are read until one comes, or until the room has no more.
+  // its jump to the oldest one. The count comes from the core. While the
+  // cache holds fewer waiting messages than the count and the room has older
+  // pages, the jump reads the older pages first; a read that brings no older
+  // message ends the reads. Then it goes to the oldest waiting message of the
+  // cache.
   const waiting = waitingCount(room);
   // The first cached seq at the last read of an older page of the seek, or
-  // `null` when no seek runs. A read that brings no older message ends it.
+  // `null` when no seek runs.
   const seekFrom = useRef<number | null>(null);
   const firstCached = all[0]?.seq ?? null;
-  const oldestWaiting = all.find(isUndecided)?.seq ?? null;
+  const cachedWaiting = useMemo(
+    () => all.filter((message) => waitsAtGate(message, members)),
+    [all, members],
+  );
+  const oldestWaiting = cachedWaiting[0]?.seq ?? null;
+  const missing = cachedWaiting.length < waiting;
+  const canReadOlder = props.hasOlder === true && onLoadOlder !== undefined;
   const toWaiting = useCallback(() => {
-    if (oldestWaiting !== null) {
-      seekFrom.current = null;
-      jump(oldestWaiting);
-    } else if (canLoadOlder) {
+    if (loadingOlder) {
+      return;
+    }
+    if (missing && canReadOlder) {
       seekFrom.current = firstCached ?? Number.POSITIVE_INFINITY;
       void loadOlder();
+    } else if (oldestWaiting !== null) {
+      seekFrom.current = null;
+      jump(oldestWaiting);
     }
-  }, [oldestWaiting, canLoadOlder, firstCached, jump, loadOlder]);
+  }, [loadingOlder, missing, canReadOlder, oldestWaiting, firstCached, jump, loadOlder]);
   useEffect(() => {
     const from = seekFrom.current;
     if (from === null || loadingOlder) {
       return;
     }
-    if (oldestWaiting !== null) {
-      seekFrom.current = null;
-      jump(oldestWaiting);
-    } else if (canLoadOlder && olderError === null && firstCached !== null && firstCached < from) {
+    const progress = firstCached !== null && firstCached < from;
+    if (missing && canReadOlder && olderError === null && progress) {
       seekFrom.current = firstCached;
       void loadOlder();
-    } else {
-      seekFrom.current = null;
+      return;
     }
-  }, [oldestWaiting, loadingOlder, canLoadOlder, olderError, firstCached, jump, loadOlder]);
+    seekFrom.current = null;
+    if (oldestWaiting !== null) {
+      jump(oldestWaiting);
+    }
+  }, [
+    missing,
+    loadingOlder,
+    canReadOlder,
+    olderError,
+    firstCached,
+    oldestWaiting,
+    jump,
+    loadOlder,
+  ]);
 
   // The calls of the rows through refs, so that a new function object of
   // the parent does not render each row again.
@@ -760,7 +781,7 @@ const NO_TARGETS: readonly MemberView[] = [];
 function rowOf(message: MessageView, context: RowContext, formatted: boolean): Row {
   const { members, firstSeq, lastSeq, today } = context;
   const sender = members[message.from];
-  const needs = isUndecided(message)
+  const needs = waitsAtGate(message, members)
     ? message.routingState === "needs_routing"
       ? "moderator"
       : "human"
@@ -904,10 +925,23 @@ const TimelineRow = memo(function TimelineRow(props: RowProps): JSX.Element {
     classes.push("timeline-message-own");
   }
   const replyTo = row.replyTo;
+  const decidable = row.decidable;
+  // The actions go away for a reason that is not a click of the human, for
+  // example the moderator decided while a form of the human was open. When
+  // the focus was in them, it fell to the page: put it on this message.
+  const open = decidable !== null;
+  const wasOpen = useRef(open);
+  useLayoutEffect(() => {
+    const closed = wasOpen.current && !open;
+    wasOpen.current = open;
+    const active = document.activeElement;
+    if (closed && (active === null || active === document.body)) {
+      article.current?.focus();
+    }
+  }, [open]);
   if (row.notice !== null) {
     return <NoticeRow row={row} notice={row.notice} onJump={onJump} />;
   }
-  const decidable = row.decidable;
   return (
     <li className="timeline-item" data-seq={row.seq}>
       <article

@@ -42,7 +42,9 @@ export function controlErrorText(reason: unknown): string {
     return text;
   }
   const head = String.fromCodePoint(first);
-  return head.toUpperCase() + text.slice(head.length);
+  const sentence = head.toUpperCase() + text.slice(head.length);
+  // A sentence ends with a stop, as the example of 15.4.
+  return /[.?!…]$/.test(sentence) ? sentence : `${sentence}.`;
 }
 
 /**
@@ -176,8 +178,8 @@ export function GateControls(props: GateControlsProps): JSX.Element {
   const errorId = `${id}-error`;
   const reasonDescribed = `${id}-count ${id}-hint${call.error === null ? "" : ` ${errorId}`}`;
   return (
-    <div className="timeline-controls">
-      <div className="timeline-control-buttons">
+    <div className="timeline-controls timeline-gate">
+      <div className="timeline-control-buttons timeline-gate-buttons">
         <button
           type="button"
           className="primary"

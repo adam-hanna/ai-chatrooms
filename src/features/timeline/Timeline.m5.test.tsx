@@ -4,7 +4,7 @@
 // lines of a decided message; the decision notice; the room events of M5;
 // and the count of the head with its jump.
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { type JSX, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { DecisionDraft } from "../../bindings/DecisionDraft";
@@ -360,12 +360,12 @@ describe("the actions on a message that waits (design-m5 5.6, 15.4)", () => {
     [
       "DecideEarlierFirst",
       "decide message #10 first: it is an earlier message of the same sender that waits",
-      "Decide message #10 first: it is an earlier message of the same sender that waits",
+      "Decide message #10 first: it is an earlier message of the same sender that waits.",
     ],
     [
       "NothingToAllow",
       "message #1 names no agent that can get it; use redirect or refuse",
-      "Message #1 names no agent that can get it; use redirect or refuse",
+      "Message #1 names no agent that can get it; use redirect or refuse.",
     ],
   ])("an error of the hub (%s) shows under the buttons", async (_name, text, shown) => {
     const { onDecide } = renderTimeline({
@@ -398,8 +398,65 @@ describe("the actions on a message that waits (design-m5 5.6, 15.4)", () => {
       target: { value: "no need" },
     });
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Dismiss" })));
-    expect(within(row(1)).getByRole("alert").textContent).toBe("Already decided by mod");
+    expect(within(row(1)).getByRole("alert").textContent).toBe("Already decided by mod.");
     expect(within(form).getByLabelText("Reason (optional)")).toHaveProperty("value", "no need");
+  });
+
+  test("two clicks before a render send one command (the ref guard)", async () => {
+    const answer = deferred<void>();
+    const { onDecide } = renderTimeline({ messages: [waits(1)], onDecide: () => answer.promise });
+    const deliver = within(row(1)).getByRole("button", { name: "Deliver message #1" });
+    // In one act, React renders after both clicks: the button is not disabled yet.
+    act(() => {
+      deliver.click();
+      deliver.click();
+    });
+    expect(onDecide).toHaveBeenCalledTimes(1);
+    await settle(() => answer.resolve());
+  });
+
+  test("the moderator decides while a form of the human is open: the focus goes to the message", () => {
+    const { update } = renderTimeline({ messages: [waits(1)] });
+    fireEvent.click(within(row(1)).getByRole("button", { name: "Dismiss message #1" }));
+    const reason = within(row(1)).getByLabelText("Reason (optional)");
+    reason.focus();
+    fireEvent.change(reason, { target: { value: "half typed" } });
+    update({
+      messages: [waits(1, { routingState: "routed", decision: decision({ to: [REVIEWER.id] }) })],
+    });
+    expect(within(row(1)).queryByRole("form")).toBeNull();
+    expect(document.activeElement).toBe(row(1));
+  });
+
+  test("the time limit changes the state: the open form, its reason and the focus stay", () => {
+    const { update } = renderTimeline({ messages: [waits(1)] });
+    fireEvent.click(within(row(1)).getByRole("button", { name: "Redirect message #1" }));
+    fireEvent.click(within(row(1)).getByRole("checkbox", { name: "reviewer" }));
+    const reason = within(row(1)).getByLabelText("Reason (optional)");
+    reason.focus();
+    fireEvent.change(reason, { target: { value: "half typed" } });
+    update({ messages: [waits(1, { routingState: "needs_human" })] });
+    expect(notice(1)).toBe(NOT_DECIDED_TEXT);
+    const form = within(row(1)).getByRole("form", { name: "Redirect message #1" });
+    expect(within(form).getByLabelText("Reason (optional)")).toHaveProperty("value", "half typed");
+    expect(within(form).getByRole("checkbox", { name: "reviewer" })).toHaveProperty(
+      "checked",
+      true,
+    );
+    expect(document.activeElement).toBe(within(form).getByLabelText("Reason (optional)"));
+  });
+
+  test("a message whose sender is not an agent shows no wait line and no actions", () => {
+    renderTimeline({
+      messages: [
+        message(1, { from: HUMAN.id, to: [], routingState: "needs_routing" }),
+        message(2, { from: "nobody-known", to: [], routingState: "needs_human" }),
+      ],
+    });
+    for (const seq of [1, 2]) {
+      expect(row(seq).querySelector(".timeline-needs")).toBeNull();
+      expect(within(row(seq)).queryByRole("button")).toBeNull();
+    }
   });
 
   test("while a call runs, each action is disabled, and two clicks send one command", async () => {
@@ -472,6 +529,19 @@ describe("the lines of a decided message (design-m5 15.4)", () => {
     expect(decisionText(1)).toBe("mod sent this to impl, reviewer and not to gone:");
     expect(row(1).querySelector(".timeline-decision-note")?.textContent).toBe("impl owns it");
     expect(decisionText(2)).toBe("mod sent this to reviewer:");
+  });
+
+  test("the moderator that decided is not in the list of left-out recipients", () => {
+    renderTimeline({
+      messages: [
+        waits(1, {
+          to: [MOD.id, REVIEWER.id],
+          routingState: "routed",
+          decision: decision({ action: "redirect", to: [IMPL.id], note: "impl owns it" }),
+        }),
+      ],
+    });
+    expect(decisionText(1)).toBe("mod sent this to impl and not to reviewer:");
   });
 
   test("redirect by the human: with no reason, and with one", () => {
@@ -647,15 +717,20 @@ describe("the room events of M5 (design-m5 15.4)", () => {
  * A timeline whose older pages come from `pages` (the last one first), as
  * the controller gives them: the page is in the cache when the read resolves.
  */
-function PagedTimeline(props: { pages: MessageView[][]; reads: () => void }): JSX.Element {
+function PagedTimeline(props: {
+  pages: MessageView[][];
+  reads: () => void;
+  first?: MessageView[];
+  waiting?: number;
+}): JSX.Element {
   const { pages, reads } = props;
-  const [cached, setCached] = useState([message(43), message(44)]);
+  const [cached, setCached] = useState(props.first ?? [message(43), message(44)]);
   return (
     <Timeline
       messages={cached}
       members={MEMBERS}
       events={[]}
-      room={summary({ hasModerator: true, waiting: 1 })}
+      room={summary({ hasModerator: true, waiting: props.waiting ?? 1 })}
       onDecide={() => Promise.resolve()}
       onContinue={() => Promise.resolve()}
       onAnswerClose={() => Promise.resolve()}
@@ -725,6 +800,38 @@ describe("the count of the head (design-m5 15.3)", () => {
     expect(document.activeElement).toBe(row(39));
   });
 
+  test("the jump goes to the oldest one, also when an older page holds it (review of PR #411)", async () => {
+    // The cache has #43 that waits; an older page has #39 that waits; the count is 2.
+    const pages = [[waits(39), message(40), message(41), message(42)]];
+    const reads = vi.fn();
+    render(
+      <PagedTimeline pages={pages} reads={reads} first={[waits(43), message(44)]} waiting={2} />,
+    );
+    await settle(() =>
+      fireEvent.click(screen.getByRole("button", { name: "2 messages wait for a decision" })),
+    );
+    await settle();
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(row(39));
+  });
+
+  test("with each waiting message in the cache, the jump reads no page", async () => {
+    const reads = vi.fn();
+    render(
+      <PagedTimeline
+        pages={[[waits(39)]]}
+        reads={reads}
+        first={[waits(43), message(44)]}
+        waiting={1}
+      />,
+    );
+    await settle(() =>
+      fireEvent.click(screen.getByRole("button", { name: "1 message waits for a decision" })),
+    );
+    expect(reads).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(row(43));
+  });
+
   test("a read that brings no older message ends the seek", async () => {
     const onLoadOlder = vi.fn(() => Promise.resolve());
     renderTimeline({
@@ -757,7 +864,7 @@ describe("Continue with the gate (design-m5 16)", () => {
     expect(onContinue).toHaveBeenCalledWith(4);
     const box = document.querySelector(".timeline-event-depth_capped") as HTMLElement;
     expect(within(box).getByRole("alert").textContent).toBe(
-      text.charAt(0).toUpperCase() + text.slice(1),
+      `${text.charAt(0).toUpperCase()}${text.slice(1)}.`,
     );
   });
 });

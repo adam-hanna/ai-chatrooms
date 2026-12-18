@@ -140,13 +140,16 @@ describe("messages", () => {
     expect(row(2).classList).not.toContain("muted");
   });
 
-  test("a needs_human message (also one migrated from M1) says that no moderator decides it", () => {
-    renderTimeline([
-      message(1, { from: HUMAN.id, to: [], routingState: "needs_human" }),
-      fromImpl(2),
-    ]);
+  test("a needs_human message of an agent says that no moderator decides it", () => {
+    renderTimeline([fromImpl(1, { to: [], routingState: "needs_human" }), fromImpl(2)]);
     expect(within(row(1)).getByText(NO_MODERATOR_TEXT)).not.toBeNull();
     expect(within(row(2)).queryByText(NO_MODERATOR_TEXT)).toBeNull();
+  });
+
+  test("an undecided message of the human (one migrated from M1) shows no gate line (design-m5 13.8)", () => {
+    renderTimeline([message(1, { from: HUMAN.id, to: [], routingState: "needs_human" })]);
+    expect(row(1).querySelector(".timeline-needs")).toBeNull();
+    expect(within(row(1)).queryByRole("button")).toBeNull();
   });
 
   test("each member in failedFor shows not delivered, with its name", () => {

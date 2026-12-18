@@ -377,3 +377,28 @@
   border-inline-start-color: var(--color-warning-border);
   color: var(--color-text);
 }
+
+/* The actions of a message that waits (review of PR #411): one row that
+   never wraps. A narrow column (the smallest window: 240 to 310 px) shows
+   them as a column of full-width buttons. */
+.timeline-gate {
+  container-type: inline-size;
+}
+
+.timeline-gate-buttons {
+  flex-wrap: nowrap;
+  gap: var(--space-1);
+}
+
+.timeline-gate-buttons > button {
+  flex: none;
+  padding: var(--space-1) var(--space-2);
+  white-space: nowrap;
+}
+
+@container (max-width: 16rem) {
+  .timeline-gate-buttons {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

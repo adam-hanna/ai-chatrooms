@@ -85,6 +85,33 @@ describe("the card", () => {
     );
   });
 
+  test("a held moderator shows the turn limit of the moderator (design-m5 6.2, review of PR #411)", () => {
+    renderPanel({
+      room: summary({
+        hasModerator: true,
+        settings: {
+          ...ROOM_PROPS.room.settings,
+          turnsPerAgentPerHour: 7,
+          moderatorTurnsPerHour: 90,
+        },
+      }),
+      members: [
+        member("lead", {
+          isModerator: true,
+          state: "held",
+          hold: { reason: "turn_limit", until: null },
+        }),
+        member("impl", { state: "held", hold: { reason: "turn_limit", until: null } }),
+      ],
+    });
+    expect(card("lead").querySelector(".member-state")?.textContent).toBe(
+      "State: Held: 90 turns in an hour",
+    );
+    expect(card("impl").querySelector(".member-state")?.textContent).toBe(
+      "State: Held: 7 turns in an hour",
+    );
+  });
+
   test("a rate-limited member shows Rate limited with its time (#211)", () => {
     const until = new Date();
     until.setHours(14, 5, 0, 0);

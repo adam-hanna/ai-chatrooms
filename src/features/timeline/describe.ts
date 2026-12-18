@@ -213,8 +213,9 @@ export function decisionParts(
       if (human) {
         return line;
       }
-      // The recipients that the sender named and the redirect left out.
-      const notTo = sentTo.filter((id) => !decision.to.includes(id));
+      // The recipients that the sender named and the redirect left out. The
+      // moderator that decided is not one: it had the message at the gate.
+      const notTo = sentTo.filter((id) => !decision.to.includes(id) && id !== decision.decidedBy);
       return notTo.length === 0 ? line : [...line, " and not to ", ...commaParts(members, notTo)];
     }
     case "refuse":
@@ -495,6 +496,16 @@ export function messageMatches(
     (message.decision?.to.includes(id) ?? false) ||
     (id === moderator && isUndecided(message))
   );
+}
+
+/**
+ * The message waits at the gate (design-m5 4.2): it is undecided and its
+ * sender is an agent. A message of the human is never a gate item; an
+ * undecided one of an earlier version (design-m5 13.8) shows no wait line
+ * and no action.
+ */
+export function waitsAtGate(message: MessageView, members: Record<string, MemberView>): boolean {
+  return isUndecided(message) && members[message.from]?.kind === "agent";
 }
 
 /** The message needs routing: `needs_routing` or `needs_human`, with no decision. */

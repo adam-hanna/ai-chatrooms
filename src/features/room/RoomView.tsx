@@ -312,7 +312,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   };
   const moderator = useMemo(() => activeModerator(room.members), [room.members]);
   const banner = gateBanner(summary, moderator);
-  useGateFocus(addModeratorOpen, banner === "no_moderator", addModeratorButton, heading);
+  useGateFocus(addModeratorOpen, banner, addModeratorButton, heading);
   const sessions = useMemo<MembersM3Props["sessions"]>(
     () => ({
       // The sessions of the provider in the folder of this room.
@@ -366,9 +366,15 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         </span>
         {pauseReason !== null && <span className="room-pause-reason">{pauseReason}</span>}
         {/* M5 (design-m5 15.5): the cost of the gate. */}
-        <span className="room-cost" title={moderatorTurnsTitle(summary.turnsUsed)}>
-          Moderator turns: {summary.moderatorTurns}
-          <span className="room-sr-only">. {moderatorTurnsTitle(summary.turnsUsed)}</span>
+        {/* The title is for the pointer; a screen reader reads the hidden
+            text once, and not the title of the visible part. */}
+        <span className="room-cost">
+          <span aria-hidden="true" title={moderatorTurnsTitle(summary.turnsUsed)}>
+            Moderator turns: {summary.moderatorTurns}
+          </span>
+          <span className="room-sr-only">
+            Moderator turns: {summary.moderatorTurns}. {moderatorTurnsTitle(summary.turnsUsed)}
+          </span>
         </span>
         {warnings.map((warning) => (
           <PresetWarningBadge key={warning} warning={warning} />
@@ -538,13 +544,13 @@ export function moderatorTurnsTitle(turnsUsed: number): string {
  * The focus after the Add moderator dialog (design-m5 15.7). The dialog
  * gives the focus back to the control that had it at the open. In WebKit a
  * click does not focus a button, so after the close the focus goes to the
- * banner button when it still exists. When the banner goes away (the room
- * got its moderator) while the focus was in it, the focus goes to the room
- * heading, a target that still exists.
+ * banner button when it still exists. When a banner goes away (the room got
+ * its moderator, or a Retry of the moderator worked) while the focus was in
+ * it, the focus goes to the room heading, a target that still exists.
  */
 function useGateFocus(
   open: boolean,
-  bannerShown: boolean,
+  banner: ReturnType<typeof gateBanner>,
   button: RefObject<HTMLButtonElement | null>,
   heading: RefObject<HTMLHeadingElement | null>,
 ): void {
@@ -562,14 +568,14 @@ function useGateFocus(
       heading.current?.focus();
     }
   }, [open, button, heading]);
-  const wasShown = useRef(bannerShown);
+  const shown = useRef(banner);
   useEffect(() => {
-    const gone = wasShown.current && !bannerShown;
-    wasShown.current = bannerShown;
+    const gone = shown.current !== null && shown.current !== banner;
+    shown.current = banner;
     if (gone && !open && focusLost()) {
       heading.current?.focus();
     }
-  }, [bannerShown, open, heading]);
+  }, [banner, open, heading]);
 }
 
 /** No element has the focus: the one that had it left the page. */

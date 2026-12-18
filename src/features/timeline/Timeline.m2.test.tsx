@@ -421,7 +421,7 @@ describe("Continue on a depth-cap event (design-m2 5.5)", () => {
     await settle(() =>
       fireEvent.click(within(box).getByRole("button", { name: "Continue message #1" })),
     );
-    expect(within(box).getByRole("alert").textContent).toBe("The message is not capped");
+    expect(within(box).getByRole("alert").textContent).toBe("The message is not capped.");
     expect(within(box).getByRole("button", { name: "Continue message #1" })).toHaveProperty(
       "disabled",
       false,
@@ -506,7 +506,7 @@ describe("the close proposal (design-m2 5.8)", () => {
     });
     const box = eventBox(/proposes to close/);
     await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Keep open" })));
-    expect(within(box).getByRole("alert").textContent).toBe("No open proposal");
+    expect(within(box).getByRole("alert").textContent).toBe("No open proposal.");
   });
 });
 

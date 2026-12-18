@@ -27,9 +27,14 @@ export function waitingAgentsText(count: number): string {
 /** The states in which the moderator cannot run (design-m5 15.3). */
 const CANNOT_RUN: readonly MemberView["state"][] = ["error", "held", "stopped"];
 
-/** Which banner the room shows, or `null`. A closed room shows none. */
+/**
+ * Which banner the room shows, or `null`. A closed room shows none. A
+ * moderator that is held only because the user paused the room shows no
+ * banner: the head of the room shows the pause (design-m5 15.3, a decision
+ * of the orchestrator in the review of PR #411).
+ */
 export function gateBanner(
-  room: Pick<RoomSummary, "state" | "hasModerator" | "waiting">,
+  room: Pick<RoomSummary, "state" | "hasModerator" | "waiting" | "pauseReason">,
   moderator: MemberView | null,
 ): "no_moderator" | "cannot_run" | null {
   if (room.state === "closed") {
@@ -38,10 +43,15 @@ export function gateBanner(
   if (!room.hasModerator) {
     return "no_moderator";
   }
-  if (moderator !== null && CANNOT_RUN.includes(moderator.state) && room.waiting > 0) {
-    return "cannot_run";
+  if (moderator === null || !CANNOT_RUN.includes(moderator.state) || room.waiting === 0) {
+    return null;
   }
-  return null;
+  const pausedByUser =
+    moderator.state === "held" &&
+    moderator.hold?.reason === "room_paused" &&
+    room.state === "paused" &&
+    room.pauseReason === "human";
+  return pausedByUser ? null : "cannot_run";
 }
 
 /** The banner of a room with no moderator, with "Add moderator". */

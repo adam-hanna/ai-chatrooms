@@ -191,7 +191,7 @@ describe("the events of a gate decision (design-m5 5.3, 9.3)", () => {
       ),
     );
     expect(within(row(1)).getByRole("alert").textContent).toBe(
-      "Decide message #10 first: it is an earlier message of the same sender that waits",
+      "Decide message #10 first: it is an earlier message of the same sender that waits.",
     );
     expect(within(row(1)).getByText(WAITING_FOR_MODERATOR_TEXT)).toBeTruthy();
   });

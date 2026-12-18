@@ -223,6 +223,53 @@ describe("the banner of a moderator that cannot run (design-m5 15.3, 17)", () =>
     expect(within(banner).getByRole("alert").textContent).toBe("Retry failed: no login");
   });
 
+  test("a Retry that works: the banner goes away, and the focus goes to the room heading", async () => {
+    const failed: MemberView = {
+      ...MOD,
+      state: "error",
+      error: { kind: "process_exited", message: "exit 1" },
+    };
+    const { core, screen } = await startRoom(room, [HUMAN, failed, IMPL]);
+    const retry = within(bannerOf(screen, "The moderator cannot run") as HTMLElement).getByRole(
+      "button",
+      { name: "Retry" },
+    );
+    retry.focus();
+    await settle(() => fireEvent.click(retry));
+    await settle(() => core.resolve("retryMember", undefined));
+    await settle(() => core.emit(memberChanged({ ...MOD, state: "starting" })));
+    expect(bannerOf(screen, "The moderator cannot run")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 }));
+  });
+
+  test("no banner when the only cause is a pause of the room by the user", async () => {
+    const held: MemberView = {
+      ...MOD,
+      state: "held",
+      hold: { reason: "room_paused", until: null },
+    };
+    const { screen } = await startRoom({ ...room, state: "paused", pauseReason: "human" }, [
+      HUMAN,
+      held,
+      IMPL,
+    ]);
+    expect(bannerOf(screen, "The moderator cannot run")).toBeNull();
+  });
+
+  test("a pause of the turn budget still shows the banner", async () => {
+    const held: MemberView = {
+      ...MOD,
+      state: "held",
+      hold: { reason: "room_paused", until: null },
+    };
+    const { screen } = await startRoom({ ...room, state: "paused", pauseReason: "turn_budget" }, [
+      HUMAN,
+      held,
+      IMPL,
+    ]);
+    expect(bannerOf(screen, "The moderator cannot run")).toBeTruthy();
+  });
+
   test.each<[string, Partial<RoomSummary>, Partial<MemberView>]>([
     ["no message waits for it", { waiting: 0 }, { state: "error" }],
     ["it runs", {}, { state: "running" }],
@@ -240,15 +287,22 @@ describe("the banner of a moderator that cannot run (design-m5 15.3, 17)", () =>
 
 describe("the head of the room (design-m5 15.3, 15.5)", () => {
   test("the cost line has the count and its title", async () => {
-    const { screen } = await startRoom(
-      summary({ hasModerator: true, moderatorTurns: 7, turnsUsed: 40 }),
-      [HUMAN, MOD, IMPL],
-    );
-    const cost = screen.getByText(/^Moderator turns: 7/);
-    expect(cost.getAttribute("title")).toBe(
+    await startRoom(summary({ hasModerator: true, moderatorTurns: 7, turnsUsed: 40 }), [
+      HUMAN,
+      MOD,
+      IMPL,
+    ]);
+    const cost = document.querySelector(".room-cost") as HTMLElement;
+    // The visible part has the title; a screen reader reads the hidden text once.
+    const visible = cost.querySelector("[aria-hidden='true']");
+    expect(visible?.textContent).toBe("Moderator turns: 7");
+    expect(visible?.getAttribute("title")).toBe(
       "Of 40 turns in this room. The count of moderator turns starts with moderated rooms.",
     );
-    expect(moderatorTurnsTitle(40)).toBe(cost.getAttribute("title"));
+    expect(moderatorTurnsTitle(40)).toBe(visible?.getAttribute("title"));
+    expect(cost.querySelector(".room-sr-only")?.textContent).toBe(
+      "Moderator turns: 7. Of 40 turns in this room. The count of moderator turns starts with moderated rooms.",
+    );
   });
 
   test("a quiet room with a waiting message shows the count and no Quiet mark", async () => {

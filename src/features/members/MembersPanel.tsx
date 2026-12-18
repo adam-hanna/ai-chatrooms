@@ -319,7 +319,12 @@ export function MembersPanel(
                   provider={providers.find((status) => status.id === member.provider)}
                   activity={activity[member.id]}
                   onRetry={retry}
-                  turnLimit={room.settings.turnsPerAgentPerHour}
+                  // The moderator has its own turn limit (design-m5 6.2, 16).
+                  turnLimit={
+                    member.isModerator
+                      ? room.settings.moderatorTurnsPerHour
+                      : room.settings.turnsPerAgentPerHour
+                  }
                   worktree={reads[member.id]}
                   roomClosed={roomClosed}
                   onRemove={props.onRemove}
