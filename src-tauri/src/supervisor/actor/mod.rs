@@ -897,6 +897,16 @@ fn machine_setup(
 
 /// Runs the actor of one member until `Shutdown`. The task holds `token` for
 /// its whole life, so that `Core::abort` waits for it.
+/// The error text of a member whose row cannot be read at the start of its
+/// actor.
+const READ_FAILED: &str = "the database cannot be read now; click Retry";
+
+/// Issue 3.1 (`docs/design-m5.md`, section 13.6): the error text of a
+/// moderator whose room the hub cannot upgrade. Its earlier session does
+/// not resume.
+pub const UPGRADE_FAILED: &str = "the app cannot upgrade this moderator to the new version, \
+     so it does not start; its earlier session does not resume; click Retry";
+
 pub(crate) async fn run_actor(
     member: MemberId,
     ctx: ActorContext,
@@ -906,8 +916,28 @@ pub(crate) async fn run_actor(
 ) -> ActorExit {
     let _token = token;
     tracing::info!(member = %member, "the member actor starts");
+    // Issue 3.1 (`docs/design-m5.md`, section 13.6): with the gate switch
+    // on, the actor of a moderator asks the hub to upgrade its room before
+    // it launches. A failure shows the error and waits for Retry, which
+    // asks again: the session of a moderator of an earlier version never
+    // resumes, also when its upgrade failed.
+    let mut upgraded = false;
     let loaded = loop {
-        match load(&ctx.store, &member).await {
+        let failure = match load(&ctx.store, &member).await {
+            Ok(Some(loaded)) if ctx.gate && loaded.member.is_moderator && !upgraded => {
+                match ctx.hub.upgrade_room_of(member.clone()).await {
+                    Ok(()) => {
+                        // Read the rows again: the upgrade can replace the
+                        // moderator.
+                        upgraded = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(member = %member, %error, "cannot upgrade the room of the moderator; the actor waits for Retry");
+                        UPGRADE_FAILED
+                    }
+                }
+            }
             Ok(Some(mut loaded)) => {
                 loaded.member = launch_row(ctx.gate, loaded.member);
                 break loaded;
@@ -918,65 +948,68 @@ pub(crate) async fn run_actor(
             }
             Err(error) => {
                 tracing::warn!(member = %member, %error, "cannot read the member; the actor waits for Retry");
-                // Each status keeps the stored route (issue #347). When the
-                // row cannot be read, the hub cannot write the status also.
-                // When only this read fails, the next `SessionReady` gives
-                // one more `RouteChanged` (a timeline row, no other effect).
-                let route = ctx
-                    .store
-                    .member(&member)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|row| row.status.route);
-                let status = MemberStatus {
-                    state: MemberState::Error,
-                    error: Some(MemberError {
-                        kind: MemberErrorKind::Other,
-                        message: "the database cannot be read now; click Retry".to_owned(),
-                    }),
-                    route,
-                    ..MemberStatus::new(MemberState::Error)
-                };
-                if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await {
-                    tracing::warn!(member = %member, %error, "cannot set the member status");
+                READ_FAILED
+            }
+        };
+        // Each status keeps the stored route (issue #347). When the
+        // row cannot be read, the hub cannot write the status also.
+        // When only this read fails, the next `SessionReady` gives
+        // one more `RouteChanged` (a timeline row, no other effect).
+        let route = ctx
+            .store
+            .member(&member)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.status.route);
+        let status = MemberStatus {
+            state: MemberState::Error,
+            error: Some(MemberError {
+                kind: MemberErrorKind::Other,
+                message: failure.to_owned(),
+            }),
+            route,
+            ..MemberStatus::new(MemberState::Error)
+        };
+        if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await {
+            tracing::warn!(member = %member, %error, "cannot set the member status");
+        }
+        loop {
+            let Some(command) = inbox.recv().await else {
+                return ActorExit::Stopped;
+            };
+            match answer_with_no_machine(command) {
+                None => {}
+                Some(MemberCommand::Shutdown { reply }) => {
+                    let _ = reply.send(());
+                    return ActorExit::Stopped;
                 }
-                loop {
-                    let Some(command) = inbox.recv().await else {
+                Some(_) => {
+                    let inputs = signals.take();
+                    // A stop wins over a Retry (review of PR #232):
+                    // the actor has no driver and no input, so it
+                    // ends. The manager ends the session row of a
+                    // removed member (`ActorExit::Stopped`).
+                    if inputs
+                        .iter()
+                        .any(|input| matches!(input, Input::Stop { .. }))
+                    {
+                        tracing::info!(member = %member, "a stop before the member was read; the actor ends");
+                        let status = MemberStatus {
+                            route,
+                            ..MemberStatus::new(MemberState::Stopped)
+                        };
+                        if let Err(error) = ctx.hub.set_member_status(member.clone(), status).await
+                        {
+                            tracing::warn!(member = %member, %error, "cannot set the status stopped");
+                        }
                         return ActorExit::Stopped;
-                    };
-                    match answer_with_no_machine(command) {
-                        None => {}
-                        Some(MemberCommand::Shutdown { reply }) => {
-                            let _ = reply.send(());
-                            return ActorExit::Stopped;
-                        }
-                        Some(_) => {
-                            let inputs = signals.take();
-                            // A stop wins over a Retry (review of PR #232):
-                            // the actor has no driver and no input, so it
-                            // ends. The manager ends the session row of a
-                            // removed member (`ActorExit::Stopped`).
-                            if inputs
-                                .iter()
-                                .any(|input| matches!(input, Input::Stop { .. }))
-                            {
-                                tracing::info!(member = %member, "a stop before the member was read; the actor ends");
-                                let status = MemberStatus {
-                                    route,
-                                    ..MemberStatus::new(MemberState::Stopped)
-                                };
-                                if let Err(error) =
-                                    ctx.hub.set_member_status(member.clone(), status).await
-                                {
-                                    tracing::warn!(member = %member, %error, "cannot set the status stopped");
-                                }
-                                return ActorExit::Stopped;
-                            }
-                            if inputs.iter().any(|input| matches!(input, Input::Retry)) {
-                                break;
-                            }
-                        }
+                    }
+                    // A Retry reads the member again, and asks
+                    // for the upgrade again.
+                    if inputs.iter().any(|input| matches!(input, Input::Retry)) {
+                        upgraded = false;
+                        break;
                     }
                 }
             }

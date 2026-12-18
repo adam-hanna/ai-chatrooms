@@ -29,7 +29,9 @@ pub async fn set_moderator(
 }
 
 /// The body of [`set_moderator`]. The hub checks the settings and the room
-/// (issue 3.1 of M5).
+/// (issue 3.1 of M5). The provider must be a provider of the app, as at
+/// `create_room`: the hub has no catalog, so the command checks it, and a
+/// replace with an unknown provider never stops a working moderator.
 ///
 /// # Errors
 ///
@@ -41,6 +43,19 @@ pub async fn set_moderator_with(
 ) -> Result<MemberView, CommandError> {
     const COMMAND: &str = "set_moderator";
     tracing::debug!(command = COMMAND, room = %room_id, name = %moderator.name, "command");
+    if core
+        .providers()
+        .capabilities(&moderator.settings.provider)
+        .is_none()
+    {
+        return Err(hub_error(
+            COMMAND,
+            HubError::InvalidRoom(
+                "the provider of the moderator is not a provider of the app; select a provider"
+                    .to_owned(),
+            ),
+        ));
+    }
     core.hub()
         .set_moderator(room_id, moderator)
         .await

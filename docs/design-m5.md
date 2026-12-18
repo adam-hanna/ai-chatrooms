@@ -696,10 +696,16 @@ impl HubWriter {
     /// `pending`, `reflagged = 0`, attempts 0. An `in_turn` row: no change (it
     /// returns through the finish of the old turn, section 4.3).
     /// `event`: `ModeratorSet` or `EarlierModeratorReplaced`, written in the
-    /// same transaction. Returns the member, the room and the seq of each
-    /// undecided message.
+    /// same transaction. Returns the member, the room, the seq of each
+    /// undecided message and the written room event (issue 3.1).
     pub async fn set_moderator(&mut self, room: &RoomId, moderator: &Member, replaced: bool,
-                               event: &RoomEventKind) -> StoreResult<(Member, Room, Vec<Seq>)>;
+                               event: &RoomEventKind) -> StoreResult<(Member, Room, Vec<Seq>, RoomEvent)>;
+    /// Issue 3.1: the step of section 13.8 for one room, in one transaction.
+    /// Returns the seq of each changed message.
+    pub async fn convert_human_waiting(&mut self, room: &RoomId) -> StoreResult<Vec<Seq>>;
+    /// Issue 3.1: the messages that the last committed claim, finish or
+    /// `escalate` converted by section 13.8 in its transaction, one time.
+    pub fn take_converted(&mut self) -> Vec<(RoomId, Seq)>;
     /// `moderator_turns + 1`; returns the new count.
     pub async fn add_moderator_turn(&mut self, room: &RoomId) -> StoreResult<u32>;
     /// Issue 2.1: Continue of a `capped` message as the gate decision `allow`
@@ -781,6 +787,15 @@ Changed:
 - `Store::refused_of` reads the partial index `routing_decisions_refused` (`routing_decisions(room_id, decided_at) WHERE action = 'refuse'`, migration `m5_refused_index`) and has no other bound.
 - **One notification for a room** (section 5.5): each change of the count of `needs_human` of a room has its `room://changed`. The notifier (`notify/rules.rs`) gives one guardrail notice of the kind "waits for you" (the text of section 15.5) when that count of a room goes from 0 to 1 or more. It seeds the count of each room at its start. The rule has the switch of the gate: `Rules::set_gate`, which `Notifier::start` sets from `Store::gate` of the store that it gets (the store of the core has the switch, so no glue file changes). With the switch off, an escalation of M2 to M4 gives no new notice, as in M4. So a post of rule 7, an escalation of a finish, of `recover` and of the time limit all ask for the notification by the one route, and `hub/actor.rs` needs no call. An escalation of `recover` at the start of the app gives the notice at the next `room://changed` of the room.
 
+**As built (issue 3.1).**
+
+- `set_moderator` returns the written room event, so that the hub emits `room://event` from the row of the transaction (the rule of issue 2.1). The transaction: `roster_rev + 1` of the room; the member row with `roster_at` = the new revision, `joined_seq` = the next `seq`, `seen` = the revisions of the room after the change with its own `prompt_rev`, `permission_preset = ask`, no `cwd` and no `adopt_session` (whatever the given row holds); for a replace also `prompt_rev + 1` and `replace_count + 1`, and the name, the role, `worktree_path` and `branch` stay; then the gate deliveries; then the room event. It refuses (`Conflict`) a closed room, a row that is not a moderator of the room, at an add a taken name or an active moderator, and at a replace a stored row that is removed or not the moderator.
+- The undecided messages of `set_moderator` are the messages **of an agent** with no decision in `needs_routing` or `needs_human`. A message of the human never gets a gate delivery, also when the step of section 13.8 did not run.
+- `convert_human_waiting` is new: the step of section 13.8 (the deliveries lose `needs_routing` and `reflagged` and keep their state; the message goes to `addressed`, or to `stored_only` with no delivery). `members::upgrade_room` and `SetModerator` (with the switch on) call it first. **The claim of the moderator with the switch on does the same step for its room first, in its own transaction.** So a failed upgrade keeps the gate closed to a message of the human: the claim fails while the step fails, and after the step the moderator gets the message as a normal message. No decision takes a message of the human (`NotUndecided`), so such a message never stays as a gate item or as a permanent `needs_human` row.
+- **No escalation of a message of the human** (review of PR #413, P2-4). `escalate_message`, the one write of each escalation (the time limit, the gate forms of `finish_inputs` and of `recover`), escalates only a message of an agent. An undecided message of a sender that is not an agent is converted by section 13.8 in the same transaction. So no path sends a message of the human to "waits for you", also after a failed upgrade.
+- `take_converted` is new: the claim, `finish_inputs` and `escalate` keep the messages that they converted, and the hub sends `message://appended` of each one and `room://changed` after the commit. (`recover` sends nothing: the hub reads the room after its start.)
+- The queries of the undecided messages of `convert_human_waiting`, of the claim and of `set_moderator` write the states and the kind as literals, so that SQLite reads the partial index `messages_undecided` (as `NEEDS_HUMAN_COUNT` of `read.rs`). The conversion in each claim of a moderator thus reads only the undecided messages of the room. A store test checks the plan.
+
 `tests/architecture.rs` keeps its rule: only `store/hub.rs` writes the hub tables.
 
 ## 9. Hub
@@ -838,9 +853,13 @@ pub enum HubCommand { /* ... */
     /// (section 13.6, "When"). `Core::start_with` calls `HubHandle::ready`
     /// before it starts the manager of the supervisor.
     Ready { reply: Reply<()> },
+    /// Issue 3.1: the upgrade of the room of a moderator before its actor
+    /// launches (section 13.6, "A failed upgrade"). `Ok` when nothing is to do.
+    UpgradeRoomOf { member: MemberId, reply: Reply<()> },
 }
 impl HubHandle { pub async fn set_moderator(&self, room: RoomId, moderator: NewModerator) -> Result<MemberView, HubError>;
-                 pub async fn ready(&self) -> Result<(), HubError>; }
+                 pub async fn ready(&self) -> Result<(), HubError>;
+                 pub async fn upgrade_room_of(&self, member: MemberId) -> Result<(), HubError>; }   // issue 3.1
 // hub/routing.rs
 pub fn route(draft: &CheckedDraft, moderator: Option<&MemberId>, gate: bool) -> Result<Routing, HubError>;
 pub fn wait_reason(routing: &Routing, moderator: Option<&Member>) -> Option<WaitReason>;   // the stored row of the active moderator
@@ -1329,6 +1348,18 @@ One command for both cases. The room is `running` or `paused`.
 
 Each write is in one transaction (`HubWriter::set_moderator`). The other deliveries of the old moderator (messages for it) stay `pending`: the new session gets them.
 
+**As built (issue 3.1).**
+
+- The add gets the catch-up of section 13.2 (none): the table gives the catch-up of the last messages only to a replace. The waiting messages reach the new moderator as gate items.
+- The checks (`validate::check_set_moderator`), in this order: a provider; a model that is `None` or has a visible character (the same rule at `CreateRoom`, as the model of an agent: the UI sends `null`, never `""`); the prompt of at most 32 KiB; a replace keeps the name (`InvalidRoom`: `the moderator of the room is "{name}"; a replace keeps its name`); an add follows the name rules of the moderator and the M2 errors of a name in use; the prompt limit of section 12.2 (the old prompt of the moderator does not count). The room is `running` or `paused` (`InvalidRoomState`). The command `set_moderator` first checks the provider against the catalog, as `create_room` does, so a replace with an unknown provider never stops a working moderator.
+- After the commit: the deadline of each waiting message is the time of the room event plus the time limit (section 5.5), then `member://changed`, `message://appended` of each waiting message, `room://event` and `room://changed`, then the signal. A replace applies the events itself and then calls `member_replaced`, as `edit_member` does with its M3 signal.
+- With the switch off, `SetModerator` works the same way with no step of section 13.8, so that the command of the UI does not answer `NotImplemented` before issue 4.1. The M4 hub then treats the row as an M2 moderator (as the moderator row of a create since issue 0.1b).
+- The checks of `CreateRoom`, `AddMember`, `RemoveMember` and `EditMember` of section 9.1, and the prompt limit of section 12.2 at those three commands, apply only with the switch on (the issue draft: "by the M4 rules with it off"). `SetModerator` applies the prompt limit with each switch value.
+- `EditMember` cannot change `is_moderator`, a folder or a worktree: `AgentSettings` has no such field. For the moderator a different role or preset is `InvalidArguments` (`the role of the moderator does not change`, `the preset of the moderator is always Ask`).
+- At a Reopen the hub reads the room, the members, the count of `needs_human` and the pending counts again after a successful `upgrade_room`. The `member://changed` of the start, `seen` of the agents with no session, the reply and the last `room://changed` thus carry the rows after the upgrade, and no count that the store does not hold (review of PR #413, P2-2).
+- `save_template` applies each rule of a create with the gate to a spec with a moderator: 1 to 11 agents with the moderator and the prompt limit of section 12.2. A spec with no moderator gets the M4 check.
+- Two clicks of "Add moderator" with the same name before the first answer are an add, then a replace: a second session of the new moderator. The dialog of section 2.3 is busy while it waits, so issue 4.2 keeps that state.
+
 **The name.** The name of each member is unique in its room, also against a removed member (M2). The dialog "Add moderator" starts with the first free name of `moderator`, `moderator-2`, `moderator-3`, and the user can change it. The error of the hub for a name that is in use is the M2 error of `AddMember`. The dialog shows under the name field: "A name of a removed member cannot be used again."
 
 ### 13.5 A room of an earlier version with no moderator (decision 9)
@@ -1351,6 +1382,7 @@ No migration changes its row. **The hub replaces it at the first start of its ro
 - **The "Always allow" rules** of the member stay in the store and apply to nothing (section 10.1).
 - **One time.** After the replace the row has no `cwd`, so the hook finds nothing at the next start. A crash in the replace is the first crash case of section 10.2: the transaction did not commit, and the next start does it again.
 - **While M5 is built** (`gate: false`, section 9.5) the hook does nothing.
+- **A failed upgrade (as built, issue 3.1; review of PR #413, P2-4).** A failure of the step of section 13.8 stops the step of section 13.6: the replace never runs with an undecided message of the human. The hub logs a failure at the start or at a Reopen. Then the actor of each moderator, with the switch on, asks the hub to upgrade its room before it launches a session (`HubCommand::UpgradeRoomOf`, `HubHandle::upgrade_room_of`; it does nothing when the room has nothing to upgrade). When the upgrade fails, the actor launches nothing: the session of the earlier version never resumes. The moderator goes to the state `error` with the text `UPGRADE_FAILED` of `supervisor/actor` ("the app cannot upgrade this moderator to the new version, so it does not start; its earlier session does not resume; click Retry"). This is the path of the member status (`member://changed`) that the card of the moderator already shows, with its Retry button. Retry asks the hub to upgrade again, so both steps run again. While the failure holds, the agent messages wait for the moderator, and the claim conversion and the escalation rule above keep each message of the human out of the gate.
 
 So each moderator on M5 runs under the same rules, the text of the moderator card ("the app denies each such request") is true for each one, and the UI needs no second kind of moderator.
 
