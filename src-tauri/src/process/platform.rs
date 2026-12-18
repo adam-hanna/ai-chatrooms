@@ -341,6 +341,21 @@ pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
+/// M5 (`docs/design-m5.md`, section 10.1): `path` is a directory, not a
+/// symbolic link, that the user of the core owns and that no other user can
+/// open (no permission bit for the group or the others). The supervisor
+/// uses a folder in the shared temporary folder only when this is true.
+#[allow(unsafe_code)]
+pub fn is_own_private_dir(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    // SAFETY: `geteuid` only reads.
+    let uid = unsafe { libc::geteuid() };
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0
+}
+
 /// Makes the new file `path` with mode 0600 and writes `bytes`. The file is
 /// never readable by another user: the mode is set when the file is made, in
 /// one step (`O_CREAT | O_EXCL`). The call fails when `path` exists, also as

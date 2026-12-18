@@ -88,6 +88,16 @@
 //! - **The route of the last session.** `MachineSetup.last_route` is the
 //!   `route` of the stored member status.
 //!
+//! # M5 (`docs/design-m5.md`, sections 10.1 and 12.3)
+//!
+//! - **The launch of the moderator.** With the switch of the gate on, a
+//!   member with `is_moderator` ([`moderator_launch`]) gets no worktree step,
+//!   an empty folder of the app as its working directory, the preset Ask,
+//!   the trust `NoRepository`, no "Always allow" rule, and
+//!   `MachineSetup.deny_requests`. The rule reads only `is_moderator`.
+//! - **The card at each launch.** `LaunchJob::prepare` reads the room and
+//!   the members again for each card. The actor keeps no roster.
+//!
 //! # The transcript and the UI (design 4.3)
 //!
 //! The actor joins text deltas into one `text` row of `turn_events`, and
@@ -145,8 +155,8 @@ use crate::hub::{Claim, HubHandle, ItemRouting, RosterEntry, TurnItem};
 use crate::model::{
     ActivityEvent, ActivityKind, CatchUpKind, ContextRevs, FirstTurnKind, HoldReason, InputId,
     Member, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
-    ProviderId, RepoTrust, Room, Route, SessionId, SessionOrigin, SessionRowId, StopReason,
-    TurnEventKind, TurnId, TurnTrigger, UnixMillis,
+    PermissionPreset, ProviderId, RepoTrust, Room, RoomId, Route, SessionId, SessionOrigin,
+    SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger, UnixMillis,
 };
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
@@ -750,7 +760,6 @@ struct TurnLog {
 struct Loaded {
     member: Member,
     room: Room,
-    roster: Vec<Member>,
     session: Option<SessionRow>,
     /// M3 (`docs/design-m3.md`, section 6.5).
     facts: StartFacts,
@@ -760,8 +769,9 @@ struct Actor {
     ctx: ActorContext,
     supervisor_store: SupervisorStore,
     member: Member,
+    /// The room row of the start. The launch reads the room again for the
+    /// card (`docs/design-m5.md`, section 12.3).
     room: Room,
-    roster: Vec<Member>,
     inbox: mpsc::Receiver<MemberCommand>,
     signals: Arc<Signals>,
     machine: Machine,
@@ -870,6 +880,7 @@ fn machine_setup(
     capabilities: crate::drivers::Capabilities,
     rules: Vec<crate::model::ApprovalRule>,
     limits: &Limits,
+    gate: bool,
 ) -> MachineSetup {
     MachineSetup {
         facts: loaded.facts.clone(),
@@ -878,9 +889,9 @@ fn machine_setup(
         rules,
         last_route: loaded.member.status.route,
         start_limit: limits.start,
-        // M5 (`docs/design-m5.md`, section 10.1): issue 2.2 sets it from
-        // `is_moderator` with the gate switch on.
-        deny_requests: false,
+        // M5 (`docs/design-m5.md`, section 10.1): each request of the
+        // moderator is denied at once.
+        deny_requests: moderator_launch(gate, &loaded.member),
     }
 }
 
@@ -897,7 +908,10 @@ pub(crate) async fn run_actor(
     tracing::info!(member = %member, "the member actor starts");
     let loaded = loop {
         match load(&ctx.store, &member).await {
-            Ok(Some(loaded)) => break loaded,
+            Ok(Some(mut loaded)) => {
+                loaded.member = launch_row(ctx.gate, loaded.member);
+                break loaded;
+            }
             Ok(None) => {
                 tracing::info!(member = %member, "the member is not an active agent; its actor ends");
                 return ActorExit::NotRunnable;
@@ -990,8 +1004,8 @@ pub(crate) async fn run_actor(
         .as_ref()
         .and_then(|provider| ctx.providers.capabilities(provider))
         .unwrap_or_default();
-    let rules = approval::rules(&ctx.store, &member).await;
-    let setup = machine_setup(&loaded, capabilities, rules, &ctx.limits);
+    let rules = approval::rules(&ctx.store, &loaded.member, ctx.gate).await;
+    let setup = machine_setup(&loaded, capabilities, rules, &ctx.limits, ctx.gate);
     let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
     let launch_replace_count = loaded.member.replace_count;
     let actor = Actor {
@@ -999,7 +1013,6 @@ pub(crate) async fn run_actor(
         ctx,
         member: loaded.member,
         room: loaded.room,
-        roster: loaded.roster,
         inbox,
         signals,
         machine,
@@ -1036,8 +1049,9 @@ pub(crate) async fn run_actor(
     actor.run().await
 }
 
-/// Reads the member, its room, the roster and the open session row. `None`
-/// when the member is not an active agent.
+/// Reads the member, its room and the open session row. `None` when the
+/// member is not an active agent. The roster is not read here: the launch
+/// reads it for each card (`LaunchJob::prepare`).
 async fn load(store: &Store, member: &MemberId) -> Result<Option<Loaded>, StoreError> {
     let Some(row) = store.member(member).await? else {
         return Ok(None);
@@ -1048,7 +1062,6 @@ async fn load(store: &Store, member: &MemberId) -> Result<Option<Loaded>, StoreE
     let Some(room) = store.room(&row.room_id).await? else {
         return Ok(None);
     };
-    let roster = store.members(&room.id).await?;
     let supervisor = store.supervisor();
     let mut session = supervisor.open_session_of(member).await?;
     // M5 (`docs/design-m5.md`, section 10.2, step 4): the start fact. An
@@ -1072,7 +1085,6 @@ async fn load(store: &Store, member: &MemberId) -> Result<Option<Loaded>, StoreE
     Ok(Some(Loaded {
         member: row,
         room,
-        roster,
         session,
         facts,
     }))
@@ -1293,12 +1305,13 @@ impl Actor {
                 self.ready.push_back(Input::StartFresh);
             }
             MemberCommand::RulesChanged => {
-                let rules = approval::rules(&self.ctx.store, &self.member.id).await;
+                let rules = approval::rules(&self.ctx.store, &self.member, self.ctx.gate).await;
                 self.ready.push_back(Input::RulesChanged(rules));
             }
             MemberCommand::Edited => match self.ctx.store.member(&self.member.id).await {
                 // The next launch uses the new row (section 10.1).
                 Ok(Some(row)) => {
+                    let row = launch_row(self.ctx.gate, row);
                     let settings = row.agent_settings();
                     self.member = row;
                     self.ready.push_back(Input::Edited(settings));
@@ -1865,8 +1878,16 @@ impl Actor {
             self.poisoned = false;
         }
         // `docs/design-m2.md`, section 6.4: the worktree step comes first. A
-        // member with no worktree has no plan.
-        let Some(plan) = WorktreePlan::of_member(&self.room, &self.member) else {
+        // member with no worktree has no plan. M5 (`docs/design-m5.md`,
+        // section 10.1): a moderator has no worktree step, also when its
+        // row has a `worktree_path` (a replaced moderator of an earlier
+        // version). The app does not use that worktree and does not touch it.
+        let plan = if moderator_launch(self.ctx.gate, &self.member) {
+            None
+        } else {
+            WorktreePlan::of_member(&self.room, &self.member)
+        };
+        let Some(plan) = plan else {
             self.begin_prepare(call);
             return;
         };
@@ -1916,7 +1937,6 @@ impl Actor {
             ctx: self.ctx.clone(),
             member: self.member.clone(),
             room: self.room.clone(),
-            roster: self.roster.clone(),
             call,
             deadline,
         };
@@ -2624,15 +2644,202 @@ struct Activity {
 struct LaunchJob {
     ctx: ActorContext,
     member: Member,
+    /// The room row of the actor. `prepare` reads the room again for the
+    /// card, and uses this copy only for its ID.
     room: Room,
-    roster: Vec<Member>,
     call: LaunchCall,
     deadline: Duration,
+}
+
+/// The name of the working directory of a moderator in the scratch folder
+/// of the member (`docs/design-m5.md`, section 10.1).
+pub(crate) const MODERATOR_FOLDER: &str = "moderator";
+
+/// M5 (`docs/design-m5.md`, section 10.1): the launch rule of the moderator
+/// applies to this member. The rule reads only the stored `is_moderator`,
+/// never `cwd` or `worktree_path`. With the switch of the gate off (section
+/// 9.5) a moderator launches as an agent of M4.
+pub(super) fn moderator_launch(gate: bool, member: &Member) -> bool {
+    gate && member.is_moderator
+}
+
+/// The member row as the actor keeps it. With the launch rule of the
+/// moderator, the preset is Ask, whatever the row holds (a moderator of an
+/// earlier version can have another preset): the machine, the launch and
+/// each Edit then see Ask (`docs/design-m5.md`, section 10.1).
+pub(super) fn launch_row(gate: bool, mut row: Member) -> Member {
+    if moderator_launch(gate, &row) {
+        row.permission_preset = Some(PermissionPreset::Ask);
+    }
+    row
+}
+
+/// The empty working directory of a moderator: `<scratch dir>/moderator`,
+/// made again at each launch (`docs/design-m5.md`, section 10.1). A folder
+/// that an earlier process left is removed first. The remove does not follow
+/// a symbolic link at the folder.
+async fn moderator_folder(scratch_dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    let folder = scratch_dir.join(MODERATOR_FOLDER);
+    make_empty_folder(&folder).await?;
+    Ok(folder)
+}
+
+/// Removes what is at `folder` (a folder, a file or a symbolic link; a link
+/// is removed, not followed), then makes `folder` again, empty, mode 0700.
+async fn make_empty_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    remove_path(folder).await?;
+    let folder = folder.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::process::platform::create_private_dir(&folder))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Removes a folder, a file or a symbolic link at `path`, and follows no
+/// link. Nothing at `path` is not an error.
+async fn remove_path(path: &std::path::Path) -> std::io::Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await,
+        Ok(_) => tokio::fs::remove_file(path).await,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// `folder` or a folder above it has a `.git` entry: the folder is in a git
+/// repository (the rule of [`trust_root`]; file reads only, no git run). A
+/// folder whose real path cannot be read counts as in a repository.
+fn in_git_repository(folder: &std::path::Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(folder) else {
+        return true;
+    };
+    real.ancestors()
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+}
+
+/// The folder of the moderator folders of one data directory in the
+/// temporary folder of the OS (`docs/design-m5.md`, section 10.1):
+/// `<temp>/aichatrooms-moderators-<16 hex of the SHA-256 of the scratch
+/// root>`. The name is stable, so a resume gets the folder of its session.
+pub fn moderator_temp_root(scratch_root: &std::path::Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(scratch_root.to_string_lossy().as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::env::temp_dir().join(format!("aichatrooms-moderators-{hex}"))
+}
+
+/// The working directory of a moderator (`docs/design-m5.md`, section
+/// 10.1), empty, in no git repository:
+///
+/// 1. `<scratch dir>/moderator` when the scratch folder is in no git
+///    repository (the usual case of a release build).
+/// 2. Else `<moderator temp root>/<member id>` ([`moderator_temp_root`]),
+///    for example for a debug build, whose data directory `.dev-data/` is in
+///    the repository of the app. The temp root is made with mode 0700, and a
+///    temp root that is not a private folder of this user is refused.
+/// 3. When that folder is in a git repository too: an error, and the
+///    moderator does not start.
+async fn moderator_workdir(
+    scratch_root: &std::path::Path,
+    scratch_dir: &std::path::Path,
+    member: &MemberId,
+) -> Result<PathBuf, DriverError> {
+    let io = |error: std::io::Error| DriverError::Process(ProcessError::Io(error));
+    let dir = scratch_dir.to_path_buf();
+    let in_repo = tokio::task::spawn_blocking(move || in_git_repository(&dir))
+        .await
+        .unwrap_or(true);
+    if !in_repo {
+        return moderator_folder(scratch_dir).await.map_err(io);
+    }
+    let root = moderator_temp_root(scratch_root);
+    tracing::info!(member = %member, "the scratch folder is in a git repository; the moderator works in the temporary folder");
+    let made = {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || {
+            match crate::process::platform::create_private_dir(&root) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error),
+            }?;
+            if crate::process::platform::is_own_private_dir(&root) {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "the temporary folder of the moderator is not a private folder of this user",
+                ))
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|result| result)
+    };
+    made.map_err(io)?;
+    let folder = root.join(member.as_str());
+    make_empty_folder(&folder).await.map_err(io)?;
+    let check = folder.clone();
+    let in_repo = tokio::task::spawn_blocking(move || in_git_repository(&check))
+        .await
+        .unwrap_or(true);
+    if in_repo {
+        return Err(DriverError::InvalidConfig(
+            "the moderator needs a folder that is in no git repository, and the temporary folder is in one".to_owned(),
+        ));
+    }
+    Ok(folder)
+}
+
+/// Removes the temporary folder of the moderator of each member in
+/// `members` (Delete room). Blocking; the caller runs it off the async
+/// runtime. A member ID that is not one plain path part is skipped. An error
+/// is only logged.
+pub fn remove_moderator_temp_folders(scratch_root: &std::path::Path, members: &[MemberId]) {
+    let root = moderator_temp_root(scratch_root);
+    for member in members {
+        let mut parts = std::path::Path::new(member.as_str()).components();
+        if !matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            continue;
+        }
+        remove_blocking(&root.join(member.as_str()));
+    }
+}
+
+/// Removes the whole temporary root of the moderator folders of this data
+/// directory (the scratch sweep at the start of the core). Blocking. An
+/// error is only logged.
+pub fn remove_moderator_temp_root(scratch_root: &std::path::Path) {
+    remove_blocking(&moderator_temp_root(scratch_root));
+}
+
+fn remove_blocking(path: &std::path::Path) {
+    let removed = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) => Err(error),
+    };
+    match removed {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(%error, "a temporary folder of a moderator stays"),
+    }
 }
 
 impl LaunchJob {
     /// The readiness check, a new bus URL, the `LaunchConfig`, the event
     /// channel and `create` (issue #72, "Contract").
+    ///
+    /// M5 (`docs/design-m5.md`, section 12.3): the card comes from the room
+    /// and the members as the store has them now, read at each launch. A new
+    /// session (Start fresh, a restart with handoff, an automatic restart, a
+    /// replace) thus gets the current prompts, brief and roles, and each
+    /// agent that joined after the start of the actor. `card_revs` come from
+    /// the same read.
     async fn prepare(self) -> LaunchStep {
         let resume = matches!(self.call, LaunchCall::Resume(_));
         let fail = |error| LaunchStep::Failed(Box::new(launch_failed(resume, error)));
@@ -2644,42 +2851,58 @@ impl LaunchJob {
             Ok(ready) => ready,
             Err(error) => return LaunchStep::Failed(Box::new(Input::ProviderFailed(error))),
         };
-        let Some(cwd) = self
-            .member
-            .cwd
-            .clone()
-            .or_else(|| self.room.repo_path.clone())
-        else {
-            return fail(DriverError::InvalidConfig(
-                "the member has no working directory".to_owned(),
-            ));
+        let (room, roster) = match card_rows(&self.ctx.store, &self.room.id).await {
+            Ok(rows) => rows,
+            Err(error) => return fail(error),
+        };
+        let moderator = moderator_launch(self.ctx.gate, &self.member);
+        let scratch_dir = self.ctx.scratch_root.join(self.member.id.as_str());
+        if let Err(error) = tokio::fs::create_dir_all(&scratch_dir).await {
+            return fail(DriverError::Process(ProcessError::Io(error)));
+        }
+        let cwd = if moderator {
+            // Section 10.1: an empty folder of the app, never the repository
+            // and never a worktree. The fallback to the repository of the
+            // room is not in this path.
+            match moderator_workdir(&self.ctx.scratch_root, &scratch_dir, &self.member.id).await {
+                Ok(folder) => folder,
+                Err(error) => return fail(error),
+            }
+        } else {
+            let Some(cwd) = self.member.cwd.clone().or_else(|| room.repo_path.clone()) else {
+                return fail(DriverError::InvalidConfig(
+                    "the member has no working directory".to_owned(),
+                ));
+            };
+            PathBuf::from(cwd)
         };
         let member_ref = MemberRef {
             member: self.member.id.clone(),
-            room: self.room.id.clone(),
+            room: room.id.clone(),
         };
         let bus_url = match issue_bus_url(&*self.ctx.bus, &member_ref) {
             Ok(url) => url,
             Err(error) => return fail(error),
         };
-        let scratch_dir = self.ctx.scratch_root.join(self.member.id.as_str());
-        if let Err(error) = tokio::fs::create_dir_all(&scratch_dir).await {
-            return fail(DriverError::Process(ProcessError::Io(error)));
-        }
-        let (instructions, card_revs) = render_instructions(&self.room, &self.member, &self.roster);
+        let (instructions, card_revs) = render_instructions(&room, &self.member, &roster);
         // Issue #370: the record of the app, read again at each launch, so a
         // change applies at the next start or resume.
-        let repo_trust = launch_trust(&self.ctx.store, &self.room, &self.member).await;
+        let repo_trust = launch_trust(&self.ctx.store, &room, &self.member, moderator).await;
+        let permission_preset = if moderator {
+            PermissionPreset::Ask
+        } else {
+            // Issue #361: a row with no preset gets "Edit in worktree",
+            // never Full auto (PRD 6.4).
+            self.member.launch_preset()
+        };
         let cfg = LaunchConfig {
             launch_env: self.member.launch_env,
-            cwd: PathBuf::from(cwd),
+            cwd,
             model: self.member.model.clone(),
             effort: self.member.effort,
             instructions,
             bus_url,
-            // Issue #361: a row with no preset gets "Edit in worktree",
-            // never Full auto (PRD 6.4).
-            permission_preset: self.member.launch_preset(),
+            permission_preset,
             repo_trust,
         };
         let (sender, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -2709,6 +2932,27 @@ impl LaunchJob {
     }
 }
 
+/// The room row and its members now, for the card of a launch
+/// (`docs/design-m5.md`, section 12.3). A failed read fails the launch: a
+/// card from an old copy would miss prompts that no later update brings.
+///
+/// The order of the two reads matters: the room row (with its revisions)
+/// comes first, then the members. An edit between the two reads is then in
+/// the card but not in `card_revs`, so the update comes again (a repeat),
+/// and never the other way round (a loss).
+async fn card_rows(store: &Store, room: &RoomId) -> Result<(Room, Vec<Member>), DriverError> {
+    let failed = |error: &dyn fmt::Display| {
+        DriverError::Protocol(format!("the card cannot be built: {error}"))
+    };
+    let row = store
+        .room(room)
+        .await
+        .map_err(|error| failed(&error))?
+        .ok_or_else(|| failed(&"the room is gone"))?;
+    let members = store.members(room).await.map_err(|error| failed(&error))?;
+    Ok((row, members))
+}
+
 /// The trust of the repository of a member at a launch (issue #370;
 /// `docs/design-m4.md`, section 20.2). The folder is the repository path of
 /// the room for an agent with a worktree (the worktrees of the app belong to
@@ -2716,7 +2960,21 @@ impl LaunchJob {
 /// adopted session works in its own folder). The record key is the root of
 /// that folder ([`trust_root`]). No folder, no root, a root that is not text,
 /// no record or a store error: not trusted.
-pub(crate) async fn launch_trust(store: &Store, room: &Room, member: &Member) -> RepoTrust {
+///
+/// M5 (`docs/design-m5.md`, section 10.1): a member with the launch rule of
+/// the moderator (`moderator`) gets [`RepoTrust::NoRepository`] before the
+/// function reads `worktree_path`, `cwd` or a record: its folder is an empty
+/// folder of the app, never trusted, and it gets no note about the files of
+/// a repository.
+pub(crate) async fn launch_trust(
+    store: &Store,
+    room: &Room,
+    member: &Member,
+    moderator: bool,
+) -> RepoTrust {
+    if moderator {
+        return RepoTrust::NoRepository;
+    }
     let folder = if member.worktree_path.is_some() {
         room.repo_path.clone()
     } else {
@@ -2865,7 +3123,6 @@ pub fn backoff_delay(failures: u32) -> Duration {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::PermissionPreset;
 
     /// A bus with no server, for the actor of a unit test.
     struct NoBus;
@@ -3004,7 +3261,6 @@ pub(crate) mod tests {
         let actor = Actor {
             supervisor_store: store.supervisor(),
             ctx,
-            roster: vec![member.clone()],
             member,
             room,
             inbox,
@@ -3128,7 +3384,6 @@ pub(crate) mod tests {
             ctx: actor.ctx.clone(),
             member: actor.member.clone(),
             room: actor.room.clone(),
-            roster: actor.roster.clone(),
             call: LaunchCall::Start,
             deadline: Duration::from_secs(60),
         };
@@ -3339,7 +3594,6 @@ pub(crate) mod tests {
         let loaded = Loaded {
             member,
             room: actor.room.clone(),
-            roster: Vec::new(),
             session: None,
             facts: StartFacts::default(),
         };
@@ -3352,11 +3606,52 @@ pub(crate) mod tests {
             crate::drivers::Capabilities::default(),
             Vec::new(),
             &limits,
+            false,
         );
         assert_eq!(setup.last_route, Some(crate::model::Route::ApiKey));
         assert_eq!(setup.start_limit, Duration::from_secs(77));
+        assert!(!setup.deny_requests);
         let machine = Machine::with_setup(setup, Box::new(InputId::new_v7));
         assert_eq!(machine.status().route, Some(crate::model::Route::ApiKey));
+    }
+
+    /// M5 (`docs/design-m5.md`, sections 9.5 and 10.1): `deny_requests`
+    /// and the preset Ask come only from `is_moderator` with the switch of
+    /// the gate on. With the switch off a moderator is an agent of M4.
+    #[tokio::test]
+    async fn only_a_moderator_with_the_switch_on_gets_the_deny_and_ask() {
+        let (_dir, _hub, actor, _fake) = test_actor().await;
+        for (is_moderator, gate, moderator) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut member = actor.member.clone();
+            member.is_moderator = is_moderator;
+            member.permission_preset = Some(PermissionPreset::FullAuto);
+            let member = launch_row(gate, member);
+            let loaded = Loaded {
+                member,
+                room: actor.room.clone(),
+                session: None,
+                facts: StartFacts::default(),
+            };
+            let setup = machine_setup(
+                &loaded,
+                crate::drivers::Capabilities::default(),
+                Vec::new(),
+                &Limits::default(),
+                gate,
+            );
+            assert_eq!(setup.deny_requests, moderator, "{is_moderator} {gate}");
+            let preset = if moderator {
+                PermissionPreset::Ask
+            } else {
+                PermissionPreset::FullAuto
+            };
+            assert_eq!(setup.settings.permission_preset, preset);
+        }
     }
 
     #[tokio::test]
@@ -3492,6 +3787,16 @@ pub(crate) mod tests {
         clock.sleep_until(Duration::from_secs(1)).await;
     }
 
+    /// Writes the room and the member of `test_actor` into the store: the
+    /// launch reads the room and the members for the card.
+    async fn store_room(actor: &mut Actor) {
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&actor.member))
+            .await
+            .unwrap();
+    }
+
     /// M4: an environment that differs from `ProviderService::env()`, for the
     /// tests of `docs/design-m4.md`, section 6.3 ("The supervisor builds
     /// each `DriverContext` from `ReadyProvider`").
@@ -3506,7 +3811,8 @@ pub(crate) mod tests {
     /// not `ProviderService::env()`.
     #[tokio::test]
     async fn a_launch_gives_the_driver_the_environment_and_route_of_ready_provider() {
-        let (_dir, _hub, actor, fake) = test_actor().await;
+        let (_dir, _hub, mut actor, fake) = test_actor().await;
+        store_room(&mut actor).await;
         let marked = marked_env();
         actor
             .ctx
@@ -3516,7 +3822,6 @@ pub(crate) mod tests {
             ctx: actor.ctx.clone(),
             member: actor.member.clone(),
             room: actor.room.clone(),
-            roster: actor.roster.clone(),
             call: LaunchCall::Start,
             deadline: Duration::from_secs(60),
         };
@@ -3535,7 +3840,8 @@ pub(crate) mod tests {
     /// preset keeps it.
     #[tokio::test]
     async fn a_member_with_no_preset_launches_on_edit_in_worktree() {
-        let (_dir, _hub, actor, _fake) = test_actor().await;
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        store_room(&mut actor).await;
         for (row, launched) in [
             (None, PermissionPreset::EditWorktree),
             (Some(PermissionPreset::FullAuto), PermissionPreset::FullAuto),
@@ -3547,7 +3853,6 @@ pub(crate) mod tests {
                 ctx: actor.ctx.clone(),
                 member: member.clone(),
                 room: actor.room.clone(),
-                roster: actor.roster.clone(),
                 call: LaunchCall::Start,
                 deadline: Duration::from_secs(60),
             };
@@ -3632,7 +3937,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let trust = |member: &Member| {
             let (store, room, member) = (store.clone(), room.clone(), member.clone());
-            async move { launch_trust(&store, &room, &member).await }
+            async move { launch_trust(&store, &room, &member, false).await }
         };
         // No record: nothing is trusted.
         for member in [&in_worktree, &in_repo, &adopted, &no_folder] {
@@ -3667,7 +3972,7 @@ pub(crate) mod tests {
             ..room.clone()
         };
         assert_eq!(
-            launch_trust(&store, &no_repo, &no_folder).await,
+            launch_trust(&store, &no_repo, &no_folder, false).await,
             RepoTrust::NotTrusted
         );
         // A store read that fails: not trusted, although the record says
@@ -3676,6 +3981,175 @@ pub(crate) mod tests {
         store.close().await;
         assert!(store.repo_trusted(&text(&repo)).await.is_err());
         assert_eq!(trust(&in_repo).await, RepoTrust::NotTrusted);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): `edited_before_batch` keeps
+    /// Ask for a moderator whose stored row has another preset. The machine
+    /// gets the new model, never the stored preset.
+    #[tokio::test]
+    async fn an_edit_before_a_batch_keeps_ask_for_a_moderator() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        actor.ctx.gate = true;
+        actor.member.is_moderator = true;
+        let mut stored = actor.member.clone();
+        stored.permission_preset = Some(PermissionPreset::FullAuto);
+        stored.model = Some("model-2".to_owned());
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&stored))
+            .await
+            .unwrap();
+        actor.member.model = None;
+        actor.member = launch_row(true, actor.member.clone());
+        session::edited_before_batch(&mut actor).await;
+        let edits: Vec<_> = actor
+            .ready
+            .iter()
+            .filter_map(|input| match input {
+                Input::Edited(settings) => Some(settings.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].model.as_deref(), Some("model-2"));
+        assert_eq!(edits[0].permission_preset, PermissionPreset::Ask);
+        assert_eq!(actor.member.permission_preset, Some(PermissionPreset::Ask));
+        // The same row again: no change, no input.
+        actor.ready.clear();
+        session::edited_before_batch(&mut actor).await;
+        assert!(actor.ready.is_empty());
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): the actor loads no "Always
+    /// allow" rule for a moderator with the switch on. The rule stays in the
+    /// store, and an agent or a moderator with the switch off gets it.
+    #[tokio::test]
+    async fn the_actor_loads_no_rule_for_a_moderator() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        store_room(&mut actor).await;
+        let supervisor = actor.ctx.store.supervisor();
+        let row = supervisor
+            .open_approval(&crate::model::NewApproval {
+                member_id: actor.member.id.clone(),
+                room_id: actor.room.id.clone(),
+                turn_id: None,
+                permission_id: crate::model::PermissionId::from("p0"),
+                tool: "Bash".to_owned(),
+                input_json: "{}".to_owned(),
+                match_key: "ls".to_owned(),
+                note: None,
+            })
+            .await
+            .unwrap();
+        supervisor
+            .answer_approval(&row.id, crate::model::ApprovalState::Allowed, true, None)
+            .await
+            .unwrap();
+        let mut moderator = actor.member.clone();
+        moderator.is_moderator = true;
+        let store = &actor.ctx.store;
+        assert!(approval::rules(store, &moderator, true).await.is_empty());
+        assert_eq!(approval::rules(store, &moderator, false).await.len(), 1);
+        assert_eq!(approval::rules(store, &actor.member, true).await.len(), 1);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): the folder of a moderator is
+    /// in no git repository. A scratch folder in a repository (the data
+    /// directory of a debug build) gives a private folder in the temporary
+    /// folder of the OS, empty at each launch; Delete room and the sweep
+    /// remove it.
+    #[tokio::test]
+    async fn a_scratch_folder_in_a_repository_gives_a_folder_in_the_temporary_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = MemberId::from("m1");
+        // Not in a repository: the scratch folder of the member.
+        let scratch_root = dir.path().join("plain/scratch");
+        let scratch_dir = scratch_root.join(member.as_str());
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let folder = moderator_workdir(&scratch_root, &scratch_dir, &member)
+            .await
+            .unwrap();
+        assert_eq!(folder, scratch_dir.join(MODERATOR_FOLDER));
+        // In a repository: the temporary folder.
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let scratch_root = repo.join(".dev-data/scratch");
+        let scratch_dir = scratch_root.join(member.as_str());
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let root = moderator_temp_root(&scratch_root);
+        remove_moderator_temp_root(&scratch_root);
+        let folder = moderator_workdir(&scratch_root, &scratch_dir, &member)
+            .await
+            .unwrap();
+        assert_eq!(folder, root.join(member.as_str()));
+        assert!(!in_git_repository(&folder));
+        assert!(crate::process::platform::is_own_private_dir(&root));
+        assert!(crate::process::platform::is_own_private_dir(&folder));
+        std::fs::write(folder.join("left.txt"), "x").unwrap();
+        let again = moderator_workdir(&scratch_root, &scratch_dir, &member)
+            .await
+            .unwrap();
+        assert_eq!(again, folder);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        // Another data directory has another root.
+        assert_ne!(root, moderator_temp_root(&dir.path().join("other")));
+        // Delete room removes the folder of the member, the sweep the root.
+        remove_moderator_temp_folders(&scratch_root, std::slice::from_ref(&member));
+        assert!(!folder.exists());
+        assert!(root.exists());
+        remove_moderator_temp_root(&scratch_root);
+        assert!(!root.exists());
+    }
+
+    /// M5: a temporary root that is not a private folder of this user (here
+    /// a symbolic link) is refused, and the link is not followed.
+    #[tokio::test]
+    async fn a_temporary_root_that_is_not_private_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = MemberId::from("m1");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let scratch_root = repo.join(".dev-data/scratch-link");
+        let scratch_dir = scratch_root.join(member.as_str());
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let root = moderator_temp_root(&scratch_root);
+        remove_moderator_temp_root(&scratch_root);
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        crate::process::platform::symlink(&target, &root).unwrap();
+        let refused = moderator_workdir(&scratch_root, &scratch_dir, &member).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        remove_moderator_temp_root(&scratch_root);
+        assert!(!root.exists());
+        assert!(target.exists());
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): the folder of a moderator
+    /// is empty at each launch. A file or a folder that an earlier process
+    /// left is removed, and a symbolic link at the folder is removed, not
+    /// followed.
+    #[tokio::test]
+    async fn the_folder_of_a_moderator_is_made_empty_at_each_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("member");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let folder = moderator_folder(&scratch).await.unwrap();
+        assert_eq!(folder, scratch.join(MODERATOR_FOLDER));
+        std::fs::write(folder.join("left.txt"), "x").unwrap();
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let folder = moderator_folder(&scratch).await.unwrap();
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        // A link to another folder: the link goes, the target stays.
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "x").unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        crate::process::platform::symlink(&target, &folder).unwrap();
+        let folder = moderator_folder(&scratch).await.unwrap();
+        assert!(!std::fs::symlink_metadata(&folder).unwrap().is_symlink());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        assert!(target.join("keep.txt").exists());
     }
 
     /// Issue #370: the default of the trust is "not trusted", so a launch

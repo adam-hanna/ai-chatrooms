@@ -19,6 +19,12 @@ pub enum RepoTrust {
     /// user still apply.
     #[default]
     NotTrusted,
+    /// M5 (`docs/design-m5.md`, section 10.1): the working directory is an
+    /// empty folder of the app, in no repository. The CLI loads no settings
+    /// file of a repository, as for [`RepoTrust::NotTrusted`]. The agent gets
+    /// no note that tells it to read the instruction files of a repository:
+    /// no repository exists for it.
+    NoRepository,
 }
 
 impl RepoTrust {

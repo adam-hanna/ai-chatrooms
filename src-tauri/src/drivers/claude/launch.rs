@@ -259,7 +259,7 @@ pub fn launch(
     // settings of a repository are not an action of the agent.
     match cfg.repo_trust {
         RepoTrust::Trusted => {}
-        RepoTrust::NotTrusted => {
+        RepoTrust::NotTrusted | RepoTrust::NoRepository => {
             args.push("--setting-sources".into());
             args.push(UNTRUSTED_SETTING_SOURCES.into());
         }
@@ -307,10 +307,12 @@ pub fn write_launch_files(dir: &Path, cfg: &LaunchConfig) -> io::Result<LaunchFi
 }
 
 /// The content of the instruction file: the instructions of the app, and
-/// [`UNTRUSTED_NOTE`] when the repository is not trusted (issue #370).
+/// [`UNTRUSTED_NOTE`] when the repository is not trusted (issue #370). A
+/// folder in no repository gets no note (M5, `docs/design-m5.md`, section
+/// 10.1).
 pub fn instructions_text(cfg: &LaunchConfig) -> String {
     match cfg.repo_trust {
-        RepoTrust::Trusted => cfg.instructions.clone(),
+        RepoTrust::Trusted | RepoTrust::NoRepository => cfg.instructions.clone(),
         RepoTrust::NotTrusted => format!("{}\n\n{UNTRUSTED_NOTE}", cfg.instructions),
     }
 }

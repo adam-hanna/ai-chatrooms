@@ -541,7 +541,13 @@ fn launch_maps_the_trust_of_the_repository_on_each_preset() {
     let mut config = cfg(Path::new("/repo"));
     config.instructions = "the card".to_owned();
     let dir = tempfile::tempdir().unwrap();
-    for trust in [RepoTrust::Trusted, RepoTrust::NotTrusted] {
+    // M5 (`docs/design-m5.md`, section 10.1): `NoRepository`, the empty
+    // folder of a moderator, loads only the user settings and gets no note.
+    for trust in [
+        RepoTrust::Trusted,
+        RepoTrust::NotTrusted,
+        RepoTrust::NoRepository,
+    ] {
         config.repo_trust = trust;
         for preset in [
             PermissionPreset::Ask,
@@ -559,7 +565,7 @@ fn launch_maps_the_trust_of_the_repository_on_each_preset() {
                     .collect();
                 match trust {
                     RepoTrust::Trusted => assert_eq!(sources, [] as [usize; 0], "{args:?}"),
-                    RepoTrust::NotTrusted => {
+                    RepoTrust::NotTrusted | RepoTrust::NoRepository => {
                         assert_eq!(sources.len(), 1, "{args:?}");
                         assert_eq!(args[sources[0]], "--setting-sources");
                         assert_eq!(args[sources[0] + 1], "user", "{args:?}");
@@ -578,7 +584,7 @@ fn launch_maps_the_trust_of_the_repository_on_each_preset() {
         let written = write_launch_files(&launch_dir, &config).unwrap();
         let text = std::fs::read_to_string(&written.instructions).unwrap();
         match trust {
-            RepoTrust::Trusted => assert_eq!(text, "the card"),
+            RepoTrust::Trusted | RepoTrust::NoRepository => assert_eq!(text, "the card"),
             RepoTrust::NotTrusted => {
                 assert_eq!(text, format!("the card\n\n{}", launch::UNTRUSTED_NOTE));
             }
