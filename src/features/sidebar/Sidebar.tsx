@@ -23,11 +23,14 @@ export function byCreation(a: RoomSummary, b: RoomSummary): number {
 
 /**
  * One row for each room, in the order of creation: the name, the state
- * (Running, Paused, Quiet, Closed), the unread count (`lastSeq - readSeq`;
- * none on the row of the room that shows), a badge with the count of
- * messages that need routing, and a badge with the count of agents that
- * wait for an approval (`needsApproval`, docs/design-m3.md 13.4). The
- * buttons New room and Templates open the wizard.
+ * (Running, Paused, Quiet, Closed; not Quiet while a message waits for a
+ * decision), the unread count (`lastSeq - readSeq`; none on the row of the
+ * room that shows), a badge with the count of messages that wait for the
+ * human (`needsRouting`, the messages in `needs_human`, design-m5 15.5),
+ * the badge "No moderator" (a room of an earlier version), and a badge with
+ * the count of agents that wait for an approval (`needsApproval`,
+ * docs/design-m3.md 13.4). The buttons New room and Templates open the
+ * wizard.
  */
 export function Sidebar(props: SidebarProps): JSX.Element {
   const rooms = useMemo(() => [...props.rooms].sort(byCreation), [props.rooms]);
@@ -94,7 +97,13 @@ function RoomRow(props: {
           <span className="badge badge-warning sidebar-needs-routing" data-testid="needs-routing">
             <span className="sidebar-sr-only">, </span>
             {room.needsRouting}
-            <span className="sidebar-sr-only"> need routing</span>
+            <span className="sidebar-sr-only"> wait for your decision</span>
+          </span>
+        )}
+        {!room.hasModerator && (
+          <span className="badge badge-warning sidebar-no-moderator" data-testid="no-moderator">
+            <span className="sidebar-sr-only">, </span>
+            No moderator
           </span>
         )}
         {room.needsApproval > 0 && (

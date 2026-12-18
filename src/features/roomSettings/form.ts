@@ -10,6 +10,47 @@ import { SETTINGS_LIMITS } from "./limits";
 
 export type SettingsErrors = Partial<Record<SettingKey, string>>;
 
+/** One field of the guardrails, in the order of the form. */
+export type SettingField = { key: SettingKey; label: string; hint: string };
+
+/** The label of `routingTimeoutSecs` from M5 (design-m5 15.6). */
+export const ROUTING_TIMEOUT_LABEL = "Time until a waiting message asks for you (seconds)";
+export const ROUTING_TIMEOUT_HINT =
+  "A message that the moderator does not decide in this time shows for you. The moderator can still decide it.";
+
+/**
+ * The two limits of M5 (design-m5 6.2 and 15.6). The labels are those of the
+ * design. The hints are texts of issue 3.3: the design gives none.
+ */
+export const M5_SETTING_FIELDS: readonly SettingField[] = [
+  {
+    key: "moderatorTurnsPerHour",
+    label: "Moderator turns in one hour",
+    hint: "The moderator waits after this count of turns.",
+  },
+  {
+    key: "waitingPerAgent",
+    label: "Waiting messages for each agent",
+    hint: "An agent with this count of messages that wait for a decision cannot send one more.",
+  },
+];
+
+const M5_KEYS = new Set<SettingKey>(M5_SETTING_FIELDS.map((field) => field.key));
+
+/**
+ * The fields of the room settings dialog: the M2 fields with the M5 label of
+ * the time limit, then the two M5 limits. Each key of `RoomSettings` has
+ * one field, so the checks and the patch cover each setting.
+ */
+export const ROOM_SETTING_FIELDS: readonly SettingField[] = [
+  ...SETTING_FIELDS.filter((field) => !M5_KEYS.has(field.key)).map((field) =>
+    field.key === "routingTimeoutSecs"
+      ? { ...field, label: ROUTING_TIMEOUT_LABEL, hint: ROUTING_TIMEOUT_HINT }
+      : field,
+  ),
+  ...M5_SETTING_FIELDS,
+];
+
 /** The error of the text of one setting, or `null`. An optional setting may be empty (off). */
 export function settingError(text: string, range: SettingRange, optional: boolean): string | null {
   const trimmed = text.trim();
@@ -37,7 +78,7 @@ export function checkSettings(draft: SettingsDraft): {
   settings: RoomSettings | null;
 } {
   const errors: SettingsErrors = {};
-  for (const field of SETTING_FIELDS) {
+  for (const field of ROOM_SETTING_FIELDS) {
     const error = settingError(
       draft[field.key],
       SETTINGS_LIMITS[field.key],
@@ -60,8 +101,6 @@ export function checkSettings(draft: SettingsDraft): {
       turnBudget: budget.length === 0 ? null : Number(budget),
       duplicateWindowSecs: Number(draft.duplicateWindowSecs.trim()),
       routingTimeoutSecs: Number(draft.routingTimeoutSecs.trim()),
-      // M5: the form has no field for them yet (issue 3.3). The draft keeps
-      // the values of the room.
       moderatorTurnsPerHour: Number(draft.moderatorTurnsPerHour.trim()),
       waitingPerAgent: Number(draft.waitingPerAgent.trim()),
     },
@@ -69,7 +108,7 @@ export function checkSettings(draft: SettingsDraft): {
 }
 
 function sameSettings(a: RoomSettings, b: RoomSettings): boolean {
-  return SETTING_FIELDS.every((field) => a[field.key] === b[field.key]);
+  return ROOM_SETTING_FIELDS.every((field) => a[field.key] === b[field.key]);
 }
 
 /**

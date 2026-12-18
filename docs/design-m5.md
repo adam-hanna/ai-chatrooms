@@ -1444,7 +1444,7 @@ The card has no trust mark: the trust of the repository settings stays in the ro
 ### 15.3 The room view (`src/features/room/`)
 
 - **A room with no moderator** (`hasModerator` is false, the room is not closed): a banner above the timeline. "This room has no moderator. Messages between agents wait until you add one. You can deliver a waiting message yourself." Button: "Add moderator".
-- **The moderator cannot run** (its state is `error`, `held` or `stopped` in a room that is not closed, and `waiting > 0`): a banner. "The moderator cannot run now. {n} messages between agents wait." with the state text of its card. For `error`: the button "Retry" of the card.
+- **The moderator cannot run** (its state is `error`, `held` or `stopped` in a room that is not closed, and `waiting > 0`): a banner. "The moderator cannot run now. {n} messages between agents wait." with the state text of its card. For `error`: the button "Retry" of the card. No banner when the only cause is a pause of the room by the user (the moderator is `held` with `room_paused`, and the room is `paused` with the reason `human`): the head of the room shows the pause. This rule is a decision of the orchestrator (review of PR #411): it waits for the owner.
 - **The count.** When `waiting + needsRouting > 0`, the head of the timeline shows a button: "{n} messages wait for a decision". It moves to the oldest one. While the count is above 0, the room view and the sidebar do not show the mark "Quiet" of M2: a room with a message that waits for the human is not shown as quiet, also when the hub rule of M2 calls it quiet (a room with no moderator has no gate delivery).
 - **The moderator dialog.** `RoomView` holds one state, "the Add moderator dialog is open". The banner button sets it, and `MembersPanel` gets it as a prop and shows the dialog (section 15.7). So the banner (issue 3.3) and the dialog (issue 2.3) are in two files, and issue 0.1b makes the seam.
 
@@ -1506,7 +1506,8 @@ type AgentDialogProps =
 // nameNote, roomPromptBytes and fillOnOpen. Modal gets the optional className.
 // src/features/timeline/Controls.tsx
 type GateControlsProps = { message: MessageView; targets: MemberView[]; canDeliver: boolean;
-                           onDecide(decision: DecisionDraft): Promise<void> };
+                           onDecide(decision: DecisionDraft): Promise<void>;
+                           onDone?(): void };   // issue 3.3: after a decision that the core took
 // src/features/room/RoomView.tsx. `roomCalls` of src/App.tsx builds the new call from `actions.setModerator`.
 type RoomCalls = { /* M2 to M4 */ setModerator(moderator: NewModerator): Promise<void> };
 // src/features/members/MembersPanel.tsx: three new props. RoomView passes them.

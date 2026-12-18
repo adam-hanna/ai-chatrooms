@@ -6,8 +6,8 @@ import type { RoomPatch } from "../../bindings/RoomPatch";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { SETTING_FIELDS, settingsDraft } from "../wizard/draft";
-import { checkSettings, patchOf } from "./form";
+import { settingsDraft } from "../wizard/draft";
+import { checkSettings, patchOf, ROOM_SETTING_FIELDS } from "./form";
 import { SETTINGS_LIMITS } from "./limits";
 import "./roomSettings.css";
 
@@ -51,7 +51,7 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
     setChecked(true);
     setError(null);
     if (found.settings === null) {
-      const first = SETTING_FIELDS.find((field) => found.errors[field.key] !== undefined);
+      const first = ROOM_SETTING_FIELDS.find((field) => found.errors[field.key] !== undefined);
       if (first !== undefined) {
         document.getElementById(`${id}-setting-${first.key}`)?.focus();
       }
@@ -105,7 +105,7 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
         </div>
         <h3>Guardrails</h3>
         <div className="room-settings-grid">
-          {SETTING_FIELDS.map((field) => {
+          {ROOM_SETTING_FIELDS.map((field) => {
             const fieldError = errors[field.key];
             const range = SETTINGS_LIMITS[field.key];
             const fieldId = `${id}-setting-${field.key}`;
