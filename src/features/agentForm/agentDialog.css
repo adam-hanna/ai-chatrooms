@@ -1,0 +1,78 @@
+/*
+ * The agent dialog (docs/design-m5.md, section 15.2). The box and the layer
+ * are the modal dialog of the room actions (`room-actions-dialog` in
+ * roomSettings.css). This file makes the box wider, so that the grid of the
+ * agent form has two or three columns. Each class here starts with
+ * "agent-dialog".
+ */
+
+.room-actions-dialog.agent-dialog {
+  width: min(52rem, 100%);
+  gap: var(--space-3);
+}
+
+.agent-dialog-title {
+  overflow-wrap: anywhere;
+}
+
+.agent-dialog-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.agent-dialog-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.agent-dialog-warning {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+  background: var(--color-warning-bg);
+}
+
+.agent-dialog-discard {
+  min-width: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface-muted);
+}
+
+.agent-dialog-discard p {
+  font-weight: 600;
+}
+
+.agent-dialog-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/*
+ * `.room-actions-dialog p { margin: 0 }` of roomSettings.css is stronger than
+ * the margins of `.hint` and `.field-error`: give each one its space under
+ * its control again.
+ */
+.agent-dialog .hint,
+.agent-dialog .field-error {
+  margin-top: var(--space-1);
+}
+
+/* A submit that is busy or blocked (`aria-disabled`) looks disabled. */
+.agent-dialog-buttons button[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.55;
+}

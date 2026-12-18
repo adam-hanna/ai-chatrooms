@@ -17,6 +17,7 @@ import { ContextActionsPart, ContextMeter, type MemberM3Calls } from "./ContextC
 import {
   canDeleteWorktree,
   DeleteWorktreeControl,
+  type Fact,
   FactRows,
   RemoveControl,
   worktreeFacts,
@@ -66,11 +67,43 @@ export type MemberCardProps = {
   onWorktreeChanged: (memberId: string) => void;
   /** Moves the focus when the card goes away with the focus in Remove. */
   onFocusLost: () => void;
+  /**
+   * M5: the moderator only. The count of messages that wait for its gate
+   * decision (`RoomSummary.waiting`).
+   */
+  waiting?: number | undefined;
+  /** M5: opens "Replace moderator". `undefined`: the card offers no Replace. */
+  onReplace?: ((memberId: string) => void) | undefined;
 } & MemberM3Calls;
+
+/** The line of "More" on the card of each moderator (design-m5 15.2). */
+export const NO_REPO_ACCESS = "No repository access.";
+
+/**
+ * The line of "More" for a moderator of an earlier version with a worktree
+ * (design-m5 13.6 and 15.2).
+ */
+export function earlierWorktreeText(path: string, branch: string | null): string {
+  const where = branch === null || branch.length === 0 ? path : `${path} (branch ${branch})`;
+  return `Earlier worktree: ${where}. The moderator does not use it, and the app does not delete it.`;
+}
+
+/** The label of a model on the card: "Provider default" for the default of the CLI. */
+export function cardModelLabel(model: string | null): string {
+  return model === null || model.trim().length === 0 ? "Provider default" : modelLabel(model);
+}
 
 /**
  * The card of one agent (PRD 11.4, the parts of M1). It shows the `MemberView`
  * that the core sent and computes no state.
+ *
+ * M5 (docs/design-m5.md, section 15.2): the card shows the basic data only:
+ * the head with the badges and the state, one line (role, provider, model,
+ * effort), the meter, the counts, the activity and the error. "More"
+ * (folded) holds the route, the worktree facts and the working directory.
+ * Each detail is edited in the agent dialog (Edit). The moderator card has
+ * Replace in place of Remove, and "More" says that it has no repository
+ * access.
  *
  * The card is `memo`: an activity event changes only the `activity` value of
  * its own member, so only that card renders again.
@@ -92,8 +125,34 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
   const state =
     member.state === "held" ? holdText(member.hold, props.turnLimit) : stateLabel(member.state);
   const facts = worktreeFacts(member, props.worktree);
-  const deletable = canDeleteWorktree(member, props.roomClosed, props.worktree);
+  // The app never deletes the earlier worktree of a moderator (design-m5
+  // 13.6: M5 adds no button that deletes it; the user removes it with git).
+  const deletable =
+    !member.isModerator && canDeleteWorktree(member, props.roomClosed, props.worktree);
   const capabilities = provider?.capabilities ?? null;
+  // The moderator is replaced, never removed (design-m5 13.1).
+  const replace = member.isModerator && !props.roomClosed ? props.onReplace : undefined;
+  const lineParts = [
+    ...(member.role.length > 0
+      ? [{ key: "role", label: "Role", text: firstChars(member.role, ROLE_LIMIT) }]
+      : []),
+    { key: "provider", label: "Provider", text: providerName },
+    { key: "model", label: "Model", text: cardModelLabel(member.model) },
+    // An effort with no value is the default of the CLI: the line leaves it out.
+    ...(member.effort === null
+      ? []
+      : [{ key: "effort", label: "Effort", text: effortLabel(member.effort) }]),
+  ];
+  // "More": the route, the worktree facts (not for a moderator: it has no
+  // repository access, and an earlier worktree has its own line), the
+  // working directory.
+  const moreFacts: Fact[] = [
+    ...(route === null ? [] : [{ term: "Route", value: route.text }]),
+    ...(member.isModerator ? [] : facts),
+    ...(member.cwd === null || member.isModerator
+      ? []
+      : [{ term: "Working directory", value: member.cwd, untrusted: true }]),
+  ];
 
   return (
     // The card takes the focus when its Retry button goes away (see
@@ -116,53 +175,35 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
       <div className="member-flags" id={`${id}-flags`}>
         {member.isModerator && <span className="badge member-moderator">Moderator</span>}
         {warning !== null && <PresetWarningBadge warning={warning} />}
+        {route?.warning === true && <span className="badge badge-warning">{route.text}</span>}
         <span className={`member-state member-state-${tone}`}>
           <span className="member-state-mark" aria-hidden="true" />
           <span className="members-sr-only">State: </span>
           {state}
         </span>
       </div>
-      {member.role.length > 0 && (
-        <p className="member-role members-untrusted" dir="auto">
-          {firstChars(member.role, ROLE_LIMIT)}
-        </p>
-      )}
-      <dl className="member-facts">
-        <div>
-          <dt>Provider</dt>
-          <dd className="members-untrusted" dir="auto">
-            {providerName}
-          </dd>
-        </div>
-        <div>
-          <dt>Model</dt>
-          <dd className="members-untrusted" dir="auto">
-            {modelLabel(member.model)}
-          </dd>
-        </div>
-        <div>
-          <dt>Effort</dt>
-          <dd>{effortLabel(member.effort)}</dd>
-        </div>
-        {route !== null && (
-          <div>
-            <dt>Route</dt>
-            <dd>
-              <span className={route.warning ? "badge badge-warning" : "member-route"}>
-                {route.text}
+      <p className="member-line">
+        {lineParts.map((part, index) => (
+          <span key={part.key}>
+            {index > 0 && (
+              <span className="member-line-dot" aria-hidden="true">
+                {" · "}
               </span>
-            </dd>
-          </div>
-        )}
-        {member.pendingDeliveries > 0 && (
-          <div>
-            <dt>Pending deliveries</dt>
-            <dd>{member.pendingDeliveries}</dd>
-          </div>
-        )}
-        <FactRows facts={facts} />
-      </dl>
+            )}
+            <span className="members-sr-only">{part.label}: </span>
+            <span className={`member-line-${part.key} members-untrusted`} dir="auto">
+              {part.text}
+            </span>
+          </span>
+        ))}
+      </p>
       <ContextMeter member={member} capabilities={capabilities} />
+      <p className="member-counts">
+        <span>Pending deliveries: {member.pendingDeliveries}</span>
+        {member.isModerator && props.waiting !== undefined && (
+          <span>Waiting for a decision: {props.waiting}</span>
+        )}
+      </p>
       {line !== null && (
         <div className="member-activity">
           <span className="member-activity-label">{line.kind === "tool" ? "Tool:" : "Now:"}</span>
@@ -192,6 +233,20 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
           onRetry={props.onRetry}
         />
       )}
+      <details className="member-more">
+        <summary>More</summary>
+        {member.isModerator && <p className="member-more-line">{NO_REPO_ACCESS}</p>}
+        {member.isModerator && member.worktreePath !== null && (
+          <p className="member-more-line members-untrusted" dir="auto">
+            {earlierWorktreeText(member.worktreePath, member.branch)}
+          </p>
+        )}
+        {moreFacts.length > 0 && (
+          <dl className="member-facts">
+            <FactRows facts={moreFacts} />
+          </dl>
+        )}
+      </details>
       <ContextActionsPart
         member={member}
         capabilities={capabilities}
@@ -203,8 +258,18 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
         onOpenTranscript={props.onOpenTranscript}
         onOpenEdit={props.onOpenEdit}
       />
-      {(props.onRemove !== undefined || deletable) && (
+      {(props.onRemove !== undefined || replace !== undefined || deletable) && (
         <div className="member-actions">
+          {replace !== undefined && (
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              aria-label={`Replace ${member.name}`}
+              onClick={() => replace(member.id)}
+            >
+              Replace
+            </button>
+          )}
           {props.onRemove !== undefined && (
             <RemoveControl
               member={member}

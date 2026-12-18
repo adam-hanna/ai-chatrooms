@@ -480,7 +480,7 @@ describe("Add agent", () => {
     const view = renderPanel(change);
     fireEvent.click(screen.getByRole("button", { name: "Add agent" }));
     await settle();
-    const form = screen.getByRole("region", { name: "Add agent" });
+    const form = screen.getByRole("dialog", { name: "Add agent" });
     return { ...view, form: within(form) };
   }
 
@@ -513,7 +513,7 @@ describe("Add agent", () => {
       },
     ]);
     // The form closes after the add.
-    expect(screen.queryByRole("region", { name: "Add agent" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Add agent" })).toBeNull();
   });
 
   test("Moderator summary is disabled with no moderator", async () => {
@@ -568,7 +568,7 @@ describe("Add agent", () => {
   test("Cancel closes the form and gives the focus back to Add agent", async () => {
     const { form } = await openAdd();
     await settle(() => fireEvent.click(form.getByRole("button", { name: "Cancel" })));
-    expect(screen.queryByRole("region", { name: "Add agent" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Add agent" })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add agent" }));
   });
 
@@ -585,7 +585,7 @@ describe("Add agent", () => {
   test("an open form closes when the room closes", async () => {
     const { update } = await openAdd();
     update({ room: summary({ state: "closed" }) });
-    expect(screen.queryByRole("region", { name: "Add agent" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Add agent" })).toBeNull();
   });
 
   test("a closed room has no Add agent", () => {

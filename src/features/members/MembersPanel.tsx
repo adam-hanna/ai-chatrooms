@@ -24,6 +24,7 @@ import type { MemberActivity } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
 import { SaveTemplateDialog } from "../templates/SaveTemplateDialog";
 import { AddAgent } from "./AddAgent";
+import { AddModerator } from "./AddModerator";
 import type { MemberM3Calls } from "./ContextControls";
 import { EditAgent } from "./EditAgent";
 import { canDeleteWorktree, DeleteWorktreeControl, FactRows, worktreeFacts } from "./MemberActions";
@@ -62,15 +63,21 @@ import "./members.css";
  * each card and the card actions Stop turn, Compact, Restart with handoff,
  * Start fresh, Edit and Transcript (`ContextControls.tsx`). Each action
  * shows only with the capability of the provider and in the states where
- * the core takes it. Edit opens the agent form in edit mode below the card
- * (`EditAgent`). `defaults` and `sessions` go to the form of Add agent,
+ * the core takes it. Edit opens the agent form in edit mode (`EditAgent`;
+ * from M5 in the agent dialog). `defaults` and `sessions` go to the form of Add agent,
  * `rules` to the form of Edit.
+ *
+ * M5 (docs/design-m5.md, sections 13.4 and 15.2): Add agent, Edit, Replace
+ * and Add moderator open the agent dialog (a modal dialog, no inline form).
+ * The cards show the basic data only, in the order of `memberOrder`: the
+ * moderator, the other agents by join, the human, the removed members.
  */
 /**
  * M5 (docs/design-m5.md, section 15.7): the props of the moderator dialog.
- * `RoomView` passes them. Issue 2.3 uses them; until then the panel declares
- * them and does not use them. They are optional, so that a test that
- * renders the panel with no moderator still builds.
+ * `RoomView` passes them. Replace and "Add moderator" call
+ * `onSetModerator`. They are optional, so that a test that renders the panel
+ * with no moderator still builds: with no `onSetModerator` the moderator card
+ * has no Replace.
  */
 export type ModeratorDialogProps = {
   /** Add moderator and Replace. */
@@ -121,6 +128,13 @@ export function MembersPanel(
   const warnings = new Set(roomWarnings(members));
   const { reads, refresh } = useWorktreeStatus(members, props.worktreeStatus);
   const [open, setOpen] = useState<"none" | "add" | "template">("none");
+  // The dialog of one member: Edit, or Replace of the moderator.
+  const [memberDialog, setMemberDialog] = useState<{
+    use: "edit" | "replace";
+    id: string;
+  } | null>(null);
+  // The button that opened the dialog of a member: the focus goes back to it.
+  const dialogOpener = useRef<HTMLElement | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const templateButton = useRef<HTMLButtonElement>(null);
   const roomClosed = room.state === "closed";
@@ -129,30 +143,47 @@ export function MembersPanel(
   const focusHeading = useCallback(() => heading.current?.focus(), []);
   // A closed room takes no new agent (`add_member` needs `running` or `paused`).
   const showAdd = open === "add" && !roomClosed;
-  // The member of the Edit dialog. The dialog closes when the member is
-  // removed or the room closes (`edit_member` needs an active agent of a
-  // room that is not closed).
-  const [editing, setEditing] = useState<string | null>(null);
-  const editMember = editing === null ? undefined : members.find((item) => item.id === editing);
+  // The member of the dialog. The dialog closes when the member is removed
+  // or the room closes (`edit_member` and `set_moderator` need an active
+  // member of a room that is not closed).
+  const dialogMember =
+    memberDialog === null ? undefined : members.find((item) => item.id === memberDialog.id);
   const canEdit = props.onEdit !== undefined && props.readSettings !== undefined;
-  const editShown =
-    editMember !== undefined && !isRemoved(editMember) && !roomClosed && canEdit
-      ? editMember
+  const dialogShown =
+    memberDialog !== null &&
+    dialogMember !== undefined &&
+    !isRemoved(dialogMember) &&
+    !roomClosed &&
+    canEdit &&
+    (memberDialog.use === "edit" ||
+      (dialogMember.isModerator && props.onSetModerator !== undefined))
+      ? { use: memberDialog.use, member: dialogMember }
       : null;
-  const openEdit = useCallback((memberId: string) => setEditing(memberId), []);
-  const editBack = useRef<string | null>(null);
+  /** Opens the dialog of a member, and keeps the button that opened it. */
+  const openDialog = useCallback((use: "edit" | "replace", memberId: string) => {
+    const member = latestMembers.current.find((item) => item.id === memberId);
+    const label = `${use === "edit" ? "Edit" : "Replace"} ${member?.name ?? ""}`;
+    dialogOpener.current =
+      root.current?.querySelector<HTMLElement>(`button[aria-label="${CSS.escape(label)}"]`) ?? null;
+    setMemberDialog({ use, id: memberId });
+  }, []);
+  const openEdit = useCallback((memberId: string) => openDialog("edit", memberId), [openDialog]);
+  const openReplace = useCallback(
+    (memberId: string) => openDialog("replace", memberId),
+    [openDialog],
+  );
+  const latestMembers = useRef(members);
+  latestMembers.current = members;
   const root = useRef<HTMLDivElement>(null);
+  // "Add moderator" (design-m5 13.5): only a room that is not closed and has
+  // no active moderator. `RoomView` opens it (the banner, issue 3.3).
+  const canAddModerator = !roomClosed && !room.hasModerator && props.onSetModerator !== undefined;
+  const addModeratorShown = props.addModeratorOpen === true && canAddModerator;
+  const { addModeratorOpen, onAddModeratorClose } = props;
   useEffect(() => {
-    if (editing === null && editBack.current !== null) {
-      const name = editBack.current;
-      editBack.current = null;
-      // Back to the Edit button of the card.
-      const button = root.current?.querySelector<HTMLButtonElement>(
-        `button[aria-label="${CSS.escape(`Edit ${name}`)}"]`,
-      );
-      button?.focus();
-    }
-  }, [editing]);
+    // The room got a moderator or closed while the state is open: close it.
+    if (addModeratorOpen === true && !canAddModerator) onAddModeratorClose?.();
+  }, [addModeratorOpen, canAddModerator, onAddModeratorClose]);
   const m3: MemberM3Calls = {
     onCompact: props.onCompact,
     onRestart: props.onRestart,
@@ -162,7 +193,8 @@ export function MembersPanel(
     onOpenEdit: canEdit ? openEdit : undefined,
   };
 
-  // After a close, the focus goes back to the button that opened the part.
+  // After a close of the template part, the focus goes back to its button.
+  // The dialogs give it back themselves (`Modal`).
   const back = useRef<RefObject<HTMLButtonElement | null> | null>(null);
   useEffect(() => {
     if (open === "none" && back.current !== null) {
@@ -172,7 +204,7 @@ export function MembersPanel(
   }, [open]);
 
   function close(from: "add" | "template"): void {
-    back.current = from === "add" ? addButton : templateButton;
+    if (from === "template") back.current = templateButton;
     setOpen("none");
   }
 
@@ -187,8 +219,8 @@ export function MembersPanel(
             <button
               type="button"
               ref={addButton}
-              aria-expanded={showAdd}
-              onClick={() => setOpen(showAdd ? "none" : "add")}
+              aria-haspopup="dialog"
+              onClick={() => setOpen("add")}
             >
               Add agent
             </button>
@@ -211,9 +243,43 @@ export function MembersPanel(
             listModels={props.listModels}
             onAddAgent={props.onAddAgent}
             onClose={() => close("add")}
+            returnFocus={[addButton, heading]}
             defaults={props.defaults}
             defaultsFailed={props.defaultsFailed === true}
             sessions={props.sessions}
+          />
+        )}
+        {dialogShown !== null && props.onEdit !== undefined && props.readSettings !== undefined && (
+          <EditAgent
+            // A new member or use starts a new dialog.
+            key={`${dialogShown.use}-${dialogShown.member.id}`}
+            use={dialogShown.use}
+            member={dialogShown.member}
+            members={members}
+            providers={providers}
+            repo={props.repo}
+            roomHasModerator={room.hasModerator}
+            listModels={props.listModels}
+            defaults={props.defaults}
+            rules={props.rules}
+            readSettings={props.readSettings}
+            onEdit={props.onEdit}
+            onSetModerator={props.onSetModerator}
+            onClose={() => setMemberDialog(null)}
+            returnFocus={[dialogOpener, heading]}
+          />
+        )}
+        {addModeratorShown && props.onSetModerator !== undefined && (
+          <AddModerator
+            members={members}
+            providers={providers}
+            listModels={props.listModels}
+            defaults={props.defaults}
+            onSetModerator={props.onSetModerator}
+            onClose={() => onAddModeratorClose?.()}
+            // First the control that opened it (`AddModerator` keeps it);
+            // after an add the banner is gone, so the heading.
+            returnFocus={[heading]}
           />
         )}
         {open === "template" && (
@@ -244,7 +310,7 @@ export function MembersPanel(
           // WebKit removes the list role of a list with no bullets, so set it again.
           // biome-ignore lint/a11y/noRedundantRoles: VoiceOver does not read a ul with list-style none as a list.
           <ul className="members-list" role="list">
-            {members.map((member) => (
+            {memberOrder(members).map((member) => (
               <li key={member.id}>
                 <MemberRow
                   member={member}
@@ -260,29 +326,12 @@ export function MembersPanel(
                   onDeleteWorktree={props.onDeleteWorktree}
                   onWorktreeChanged={refresh}
                   onFocusLost={focusHeading}
+                  waiting={member.isModerator ? room.waiting : undefined}
+                  onReplace={
+                    canEdit && props.onSetModerator !== undefined ? openReplace : undefined
+                  }
                   {...m3}
                 />
-                {editShown !== null &&
-                  editShown.id === member.id &&
-                  props.onEdit !== undefined &&
-                  props.readSettings !== undefined && (
-                    <EditAgent
-                      member={editShown}
-                      members={members}
-                      providers={providers}
-                      repo={props.repo}
-                      roomHasModerator={room.hasModerator}
-                      listModels={props.listModels}
-                      defaults={props.defaults}
-                      rules={props.rules}
-                      readSettings={props.readSettings}
-                      onEdit={props.onEdit}
-                      onClose={() => {
-                        editBack.current = editShown.name;
-                        setEditing(null);
-                      }}
-                    />
-                  )}
               </li>
             ))}
           </ul>
@@ -298,6 +347,24 @@ export function MembersPanel(
       <ProviderList providers={providers} />
     </div>
   );
+}
+
+/**
+ * The order of the list (design-m5 15.2): the moderator, the other agents by
+ * join, the human, the removed members. The sort is stable, so members of
+ * one group with the same join keep the order of the snapshot.
+ */
+export function memberOrder(members: readonly MemberView[]): MemberView[] {
+  const group = (member: MemberView): number => {
+    if (isRemoved(member)) return 3;
+    if (member.isModerator) return 0;
+    return member.kind === "human" ? 2 : 1;
+  };
+  return [...members].sort((a, b) => {
+    const order = group(a) - group(b);
+    if (order !== 0) return order;
+    return group(a) === 1 ? a.joinedSeq - b.joinedSeq : 0;
+  });
 }
 
 /** How a member shows in the list. */
@@ -338,6 +405,8 @@ function MemberRow(
     onDeleteWorktree: (memberId: string, force: boolean) => Promise<void>;
     onWorktreeChanged: (memberId: string) => void;
     onFocusLost: () => void;
+    waiting: number | undefined;
+    onReplace: ((memberId: string) => void) | undefined;
   } & MemberM3Calls,
 ): JSX.Element {
   const { member } = props;
@@ -364,7 +433,10 @@ function MemberRow(
           worktree={props.worktree}
           roomClosed={props.roomClosed}
           // Only an agent can be removed (the hub refuses each other kind).
-          onRemove={member.kind === "agent" ? props.onRemove : undefined}
+          // The moderator is replaced, never removed (design-m5 13.1).
+          onRemove={member.kind === "agent" && !member.isModerator ? props.onRemove : undefined}
+          waiting={props.waiting}
+          onReplace={props.onReplace}
           onDeleteWorktree={props.onDeleteWorktree}
           onWorktreeChanged={props.onWorktreeChanged}
           onFocusLost={props.onFocusLost}

@@ -1,7 +1,8 @@
 // Add agent (PRD F2, PRD 11.4; docs/design-m2.md, sections 5.7, 10 and 11.4):
-// the agent form with its catch-up part.
+// the agent form with its catch-up part. M5 (docs/design-m5.md, section
+// 15.2): the form shows in the agent dialog, not inline.
 
-import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
+import { type JSX, type RefObject, useEffect, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { CatchUp } from "../../bindings/CatchUp";
 import type { MemberView } from "../../bindings/MemberView";
@@ -11,12 +12,10 @@ import type { NewMember } from "../../bindings/NewMember";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSummary } from "../../bindings/RoomSummary";
-import { errorText } from "../../core/coreText";
-import { toCoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
+import { AgentDialog } from "../agentForm/AgentDialog";
 import {
   type AdoptDraft,
-  AgentForm,
   adoptError,
   adoptOf,
   CATCH_UP_DEFAULT,
@@ -24,10 +23,10 @@ import {
   NO_ADOPT,
   type SessionsApi,
 } from "../agentForm/AgentForm";
+import { otherPromptBytes } from "../agentForm/promptSize";
 import { agentErrors, hasErrors } from "../agentForm/validate";
 import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
 import { BUILT_IN_DEFAULTS, type ChangedDefaults, withDefaults, withPolicy } from "./agentSettings";
-import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 
 export type AddAgentProps = {
   room: RoomSummary;
@@ -38,8 +37,10 @@ export type AddAgentProps = {
   listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   /** Adds the member. Rejects with a `CoreError`. */
   onAddAgent: (member: NewMember) => Promise<void>;
-  /** Closes the form: after an add, and for Cancel. */
+  /** Closes the dialog: after an add, and for Cancel. */
   onClose: () => void;
+  /** The controls that get the focus back at the close (the button Add agent). */
+  returnFocus: RefObject<HTMLElement | null>[];
   /** M3: the defaults for new agents (PRD 11.8), or `undefined` before the first read. */
   defaults?: AgentDefaults | undefined;
   /** M3: the last read of the defaults failed. */
@@ -98,7 +99,6 @@ function catchUpOf(catchUp: CatchUp): CatchUp {
 export function AddAgent(props: AddAgentProps): JSX.Element {
   const { room, members, providers, repo } = props;
   const hasGit = repo?.isGit === true;
-  const id = useId();
   const [agent, setAgent] = useState<NewAgent>(() =>
     newAgent(providers.find((status) => status.usable)?.id ?? "", props.defaults, hasGit),
   );
@@ -117,16 +117,9 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   // The user set the worktree toggle. Else it follows the default.
   const worktreeSet = useRef(false);
   const [showErrors, setShowErrors] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
   // The default fields that the user changed. The defaults that come after
   // the form opened apply to the other ones.
   const changed = useRef<ChangedDefaults>({ permissionPreset: false, compactThreshold: false });
-
-  useEffect(() => {
-    heading.current?.focus();
-  }, []);
 
   // The defaults or the git state of the room came (or changed) while the
   // form is open. The worktree follows the default only when the user did
@@ -161,98 +154,68 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   const adoptProblem = props.sessions === undefined ? null : adoptError(adopt, room.repoPath);
   const blocked = hasErrors(errors) || catchUpProblem !== null || adoptProblem !== null || full;
 
-  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (busy) return;
+  async function submit(): Promise<void> {
     setShowErrors(true);
-    setFailure(null);
     if (blocked) {
       return;
     }
-    setBusy(true);
-    try {
-      await props.onAddAgent({
-        agent: withPolicy(trimmed(agent), props.defaults),
-        catchUp: catchUpOf(catchUp),
-        adopt: props.sessions === undefined ? null : adoptOf(adopt),
-      });
-      props.onClose();
-    } catch (reason: unknown) {
-      setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
-      setBusy(false);
-    }
+    // A rejection shows in the dialog.
+    await props.onAddAgent({
+      agent: withPolicy(trimmed(agent), props.defaults),
+      catchUp: catchUpOf(catchUp),
+      adopt: props.sessions === undefined ? null : adoptOf(adopt),
+    });
+    props.onClose();
   }
 
   return (
-    <section className="members-add" aria-labelledby={`${id}-title`}>
-      <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
-        Add agent
-      </h2>
-      <form
-        noValidate
-        onSubmit={(event) => void submit(event)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !busy) {
-            event.preventDefault();
-            props.onClose();
-          }
-        }}
-      >
-        <fieldset className="members-plain" disabled={busy}>
-          <AgentForm
-            value={agent}
-            providers={providers}
-            repo={repo}
-            roomHasModerator={room.hasModerator}
-            listModels={props.listModels}
-            catchUp={{ value: catchUp, moderatorPresent: room.hasModerator, onChange: setCatchUp }}
-            onChange={change}
-            takenNames={taken}
-            showErrors={showErrors}
-            mode="add"
-            defaults={props.defaults}
-            sessions={props.sessions}
-            adopt={{
-              roomId: room.id,
-              roomPath: room.repoPath,
-              value: adopt,
-              onChange: setAdopt,
-            }}
-          />
-          {props.defaults === undefined && props.defaultsFailed === true && (
-            <p className="hint">
-              The defaults for new agents could not be read. The form uses the built-in defaults
-              (Edit in worktree).
-            </p>
-          )}
-          {full && (
-            <p className="field-error">
-              A room has at most {MAX_AGENTS} agents. Remove an agent before you add one.
-            </p>
-          )}
-          {showErrors && blocked && (
-            <p className="field-error" role="alert">
-              Correct the fields above, then click Add agent again.
-            </p>
-          )}
-          <div className="members-add-actions">
-            <button type="submit" className="primary" aria-disabled={blocked && showErrors}>
-              {busy ? "Adding…" : "Add agent"}
-            </button>
-            <button type="button" onClick={props.onClose}>
-              Cancel
-            </button>
-          </div>
-        </fieldset>
-      </form>
-      {failure !== null && (
-        <p className="field-error" role="alert">
-          The agent was not added:{" "}
-          <span className="members-untrusted" dir="auto">
-            {failure}
-          </span>
+    <AgentDialog
+      kind="agent"
+      mode="add"
+      title="Add agent"
+      roomPromptBytes={otherPromptBytes(members)}
+      onSubmit={submit}
+      onClose={props.onClose}
+      returnFocus={props.returnFocus}
+      failurePrefix="The agent was not added:"
+      submitBlocked={blocked && showErrors}
+      form={{
+        value: agent,
+        providers,
+        repo,
+        roomHasModerator: room.hasModerator,
+        listModels: props.listModels,
+        catchUp: { value: catchUp, moderatorPresent: room.hasModerator, onChange: setCatchUp },
+        onChange: change,
+        takenNames: taken,
+        showErrors,
+        mode: "add",
+        defaults: props.defaults,
+        sessions: props.sessions,
+        adopt: {
+          roomId: room.id,
+          roomPath: room.repoPath,
+          value: adopt,
+          onChange: setAdopt,
+        },
+      }}
+    >
+      {props.defaults === undefined && props.defaultsFailed === true && (
+        <p className="hint">
+          The defaults for new agents could not be read. The form uses the built-in defaults (Edit
+          in worktree).
         </p>
       )}
-    </section>
+      {full && (
+        <p className="field-error">
+          A room has at most {MAX_AGENTS} agents. Remove an agent before you add one.
+        </p>
+      )}
+      {showErrors && blocked && (
+        <p className="field-error" role="alert">
+          Correct the fields above, then click Add agent again.
+        </p>
+      )}
+    </AgentDialog>
   );
 }

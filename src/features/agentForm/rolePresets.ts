@@ -45,10 +45,32 @@ export const ROLE_PRESETS: readonly RolePreset[] = [
   },
 ];
 
+/** The role of the moderator (`MODERATOR_ROLE` of the core). */
+export const MODERATOR_ROLE = "moderator";
+
+/**
+ * M5 (docs/design-m5.md, sections 13.3 and 15.2): the presets that the role
+ * field of the agent form offers. The moderator has its own dialog, so an
+ * agent cannot take the preset `moderator`. The settings page still lists
+ * each preset of `ROLE_PRESETS`.
+ */
+export const AGENT_ROLE_PRESETS: readonly RolePreset[] = ROLE_PRESETS.filter(
+  (preset) => preset.role !== MODERATOR_ROLE,
+);
+
 /** The preset of a role, or `undefined` for a free-text role. */
 export function rolePreset(role: string): RolePreset | undefined {
   const key = role.trim().toLowerCase();
   return ROLE_PRESETS.find((preset) => preset.role === key);
+}
+
+/**
+ * The preset of a role in the agent form, or `undefined` for a free-text
+ * role. `moderator` is free text there (`AGENT_ROLE_PRESETS`).
+ */
+export function agentRolePreset(role: string): RolePreset | undefined {
+  const key = role.trim().toLowerCase();
+  return AGENT_ROLE_PRESETS.find((preset) => preset.role === key);
 }
 
 /** Tells if the prompt is empty or is the default prompt of a preset, so that a new preset can replace it. */
@@ -58,11 +80,11 @@ export function isDefaultPrompt(prompt: string): boolean {
 }
 
 /**
- * The prompt after a change of the role. A preset fills its default prompt
- * when the user did not write a prompt of their own.
+ * The prompt after a change of the role in the agent form. A preset fills
+ * its default prompt when the user did not write a prompt of their own.
  */
 export function promptForRole(role: string, prompt: string): string {
-  const preset = rolePreset(role);
+  const preset = agentRolePreset(role);
   if (preset === undefined || !isDefaultPrompt(prompt)) {
     return prompt;
   }
