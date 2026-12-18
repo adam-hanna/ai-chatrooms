@@ -143,6 +143,56 @@ A driver does not write these outputs to a log above debug level, does not show 
 | Both: the environment of a child process | Keys and tokens | PRD 12 |
 | Both: the value of a plan field | The driver tests only that the field is present | #32 |
 
+### Size of a bus tool result (#415)
+
+The documentation and the public source of each CLI give these limits for the result of one MCP tool call. They are **not tested live**: issue #397 checks them (see the list at the end). The sources were read on 17 December 2026.
+
+| | Claude Code | Codex |
+| --- | --- | --- |
+| Which part the model gets | One form only. The documentation is silent. Public bug reports say that the CLI gives the model only the JSON of `structuredContent` when it is present. A live fixture (`claude-2.1.341/m4-live/steer-held-stop/stdout.jsonl`) shows one copy in the `tool_result` | One form only: the JSON of `structuredContent` when it is present and not `null`, else the content blocks (`codex-rs/protocol/src/models.rs`, `as_function_call_output_payload`, tag `rust-v0.177.4`) |
+| Default limit | 25 000 tokens (`MAX_MCP_OUTPUT_TOKENS`), and 50 000 characters of text for a call in the foreground, whatever its count of tokens | The truncation policy of the model, which the server of the model gives. The fallback model information has 10 000 bytes, and the examples in the source have 10 000 tokens or 10 000 bytes. The limit of the test model is not known. Codex adds 20 % and counts 4 bytes as one token (`codex-rs/core/src/tools/context.rs`, `McpToolOutput::response_payload`; `codex-rs/models-manager/src/model_info.rs`) |
+| Over the limit | A successful result with no image goes into a file in the `tool-results` directory of the session. The model gets a message with the path, and must read the file. An error result of more than about 11 000 characters keeps its first 5 000 and last 5 000 characters | Codex cuts the middle of the text and puts a "tokens truncated" mark in it. The model never gets the rest |
+| Settings | The `_meta` key `anthropic/maxResultSizeChars` of a tool in `tools/list`: the limit for its text result, in characters, up to a ceiling of 500 000. It replaces `MAX_MCP_OUTPUT_TOKENS` for the text of that tool. `MAX_MCP_OUTPUT_TOKENS` (an environment variable) does not change the limit of 50 000 characters | `mcp_servers.<id>.tools.<tool>.output_token_limit`: "Token budget for one MCP tool's output, before the standard 20% serialization allowance". It replaces the limit of the model for that tool. `tool_output_token_limit` changes the limit of each tool, also of the shell |
+| Response size | 16 MiB for one HTTP response body or one event of an event stream: over it the request fails | No limit found for the HTTP response |
+| Source | https://code.claude.com/docs/en/mcp, "MCP output limits and warnings" and "Raise the limit for a specific tool" | https://learn.chatgpt.com/docs/config-file/config-reference (row `mcp_servers.<id>.tools.<tool>.output_token_limit`); https://github.com/openai/codex (`codex-rs/config/src/mcp_types.rs`, `McpServerToolConfig`; `codex-rs/codex-mcp/src/binding.rs`, `output_token_limit`; `codex-rs/core/tests/suite/truncation.rs`, `mcp_tool_output_limit_*`), tag `rust-v0.177.4` and `main` |
+
+The MCP specification (https://modelcontextprotocol.io/specification/2025-11-25/server/tools, "Structured Content" and "Output Schema") makes `structuredContent` optional. Only a tool with an `outputSchema` must give it. A tool that gives it "SHOULD also return the serialized JSON in a TextContent block". The bus tools have no output schema.
+
+What the app does:
+
+- **One form.** Each bus tool result is one text block with the JSON, and no `structuredContent` (`bus_mcp/server.rs`). Before, `rmcp` sent the JSON two times. Each CLI gives the model one form only, so the model gets the same text, and the answer on the wire is half as large.
+- **The result limit of the bus.** `bus_mcp::tools::MAX_RESULT_BYTES` is 200 000 bytes of JSON text. A character has at least one byte, so it is also a limit in characters.
+- **Claude Code.** `tools/list` gives `members` and `read_log` (`LARGE_RESULT_TOOLS`) the `_meta` `{"anthropic/maxResultSizeChars": 200000}`. The key is in `drivers/claude/launch.rs`, and `drivers::large_result_tool_meta` gives it to the bus. The CLI lists the tools at each start and each resume, so it gets the key each time. No environment variable and no settings file changes.
+- **Codex.** The bus entry of `config.mcp_servers` in `thread/start` and `thread/resume` has `tools.members.output_token_limit` and `tools.read_log.output_token_limit` of 50 000 (`LARGE_RESULT_TOKEN_LIMIT`): 240 000 bytes with the 20 %, for 200 000 bytes and the `Wall time` line of Codex.
+- **`read_log`.** The rows of one answer have at most `LOG_ROWS_BUDGET_BYTES` (100 000) bytes of JSON together, and at least one row. With `since_seq`, the first rows stay; without it, the last rows stay. The answer then has `left_out` (the count) and a `note` with the `since_seq` and the `limit` (`left_out`) of the call that reads the rest, so that the call reads no row two times. No body is cut.
+- **The characters of a prompt and of a role.** `serde_json` writes each C0 control character other than tab, line feed, carriage return, form feed and backspace as `\u00XX`: 6 bytes for each byte. A prompt of such characters would make a `members` answer of about 409 000 bytes. So the hub refuses in a prompt and in a role the characters that a body cannot have (`hub/validate.rs`, `check_agent_texts`, the rule `refused`), at create, add, `SetModerator`, an Edit and the save of a template. Tab, line feed, carriage return and form feed stay: their JSON has 2 bytes. The JSON of each other legal character has at most two bytes for each byte (a test checks each code point). A stored row of an earlier version keeps its text: an Edit that does not change the prompt or the role passes, an Edit that changes it is checked.
+
+The largest legal answers, as the tests measure them (the JSON text that the model gets):
+
+| Answer | Before | After | Limit |
+| --- | --- | --- | --- |
+| `members(prompts: true)`, 3 agents, 64 KiB of prompts in ASCII (the issue) | 66 028 bytes each part, 132 256 bytes the whole result | 66 028 bytes, one part | 200 000 |
+| The same, prompts of only line ends or only quotes | 131 564 bytes each part, 328 864 or 394 400 bytes the whole result | 131 564 bytes | 200 000 |
+| `members(prompts: true)`, the human and 12 agents, names of 24 characters, roles of 200 characters of 4 bytes, 64 KiB of prompts of quotes | not measured | 142 284 bytes: a margin of 29 % | 200 000 |
+| `read_log(limit: 100)`, 100 bodies of 32 KiB | about 3.3 MB (ASCII) to 6.6 MB (quotes) each part, two parts | at most 98 759 bytes, with `left_out` | 200 000 |
+| `read_log` of one waiting body of 32 KiB (the moderator, `limit: 1`) | 32 865 (ASCII) to 65 633 (quotes) bytes each part | the same, one part | 200 000 |
+
+`members(prompts: true)` with the worst legal content (the last row of the table) has 142 284 bytes: 29 % under the limit of 200 000 bytes, and 41 % under the limit of Codex (240 000 bytes).
+
+Before the change, each row over 50 000 characters went into a file in Claude Code, and in Codex each answer over about 12 000 bytes (a limit of 10 000 bytes) or 48 000 bytes (a limit of 10 000 tokens) was cut. A room of an earlier version with prompts over 64 KiB can answer more than 200 000 bytes.
+
+**For the live test (#397).** Record the version of each CLI with the result: the documentation of Claude Code gives no first version for `anthropic/maxResultSizeChars`, and `testedVersions` must stay true. Codex cuts the middle of a long output and keeps both ends, so each check of Codex uses a marker from the middle of the answer. The room has 64 KiB of prompts of quotes (131 564 bytes of JSON).
+
+1. Claude Code: `members(prompts: true)` gives the full JSON in `tool_result`, and no message with a path in `tool-results`. The agent repeats a marker from the middle of the middle prompt and a marker from the end of the last prompt. `tool_use_result` has `content` and no `structuredContent`.
+2. Claude Code, the moderator: `read_log(since_seq: seq - 1, limit: 1)` of a waiting body of 32 KiB of quotes (65 633 characters, over the default 50 000) comes inline. The moderator runs on Ask with each request denied, so it could not read a file of `tool-results`.
+3. Claude Code: `read_log(limit: 100)` after 100 bodies of 32 KiB gives `left_out` and `note`, and the agent reads the rest with the calls of the notes. Each message comes once.
+4. Codex: `thread/start` and `thread/resume` (a restart or an adopted session) with the `tools` table do not fail. `mcpServerStatus/list` after the start still shows only `room` as ready, and the bus tools need no approval.
+5. Codex: `members(prompts: true)` with the same room. The agent repeats the marker from the middle of the middle prompt (a marker at an end also comes through a cut). If the test can read the `function_call_output`, it has no "truncated" mark.
+6. Codex: `read_log(limit: 100)` with the 100 bodies of 32 KiB (about 98 700 bytes, over the default cut of about 48 000 bytes). The agent repeats a marker from the middle row, and the answer has `left_out` and `note`.
+7. Both CLIs: a text-only result of `send` and of a moderator tool works as before, and an `isError` result shows its text to the model.
+
+The `item/completed` of an `mcpToolCall` holds a copy of the result that Codex cuts to a fixed size (`DEFAULT_OUTPUT_BYTES_CAP`). The model copy is not cut there. The Codex parser reads the text of that copy (`drivers/codex/parser.rs`, `mcp_result`) only for the summary of the tool call in the transcript, so a cut copy only makes that summary shorter.
+
 ### Contradictions between spikes
 
 Where two spikes disagree, the PRD uses the more careful version.

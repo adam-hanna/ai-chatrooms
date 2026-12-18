@@ -59,7 +59,10 @@ pub async fn call_over_http(url: &str, tool: &str, args: Value) -> ToolOutcome {
         let text = value["content"][0]["text"].as_str().unwrap_or_default();
         return Err(ToolError::new(text));
     }
-    Ok(value["structuredContent"].clone())
+    // One text block with the JSON, and no `structuredContent` (issue #415).
+    assert!(value.get("structuredContent").is_none(), "{value}");
+    let text = value["content"][0]["text"].as_str().unwrap_or_default();
+    Ok(serde_json::from_str(text).unwrap())
 }
 
 #[async_trait]

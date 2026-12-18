@@ -1235,7 +1235,7 @@ pub const SERVER_NAME: &str = "room";
 
 An `invalid arguments` reason repeats a part of the input (for example an unknown field name) with each character that is not printable ASCII escaped (`\u{1b}`), and cut to 200 characters.
 
-**Size of `read_log`.** One result holds at most 100 messages of at most 32 KB each: about 3.3 MB of JSON, more with escapes, two times (the text block and `structuredContent`). The drivers (#66, #67) must check the tool output limit of each CLI before M2. If a CLI cuts the result, lower `MAX_LOG_LIMIT`.
+**Size of `read_log`.** One result holds at most 100 messages of at most 32 KB each: about 3.3 MB of JSON, more with escapes. Issue #415 changed this: the rows of one result have at most 100 000 bytes, and the result says how many rows it left out (`docs/design-m5.md`, section 7.5; `docs/drivers.md`, "Size of a bus tool result (#415)").
 
 ### 5.2 Tools in M1
 
@@ -1297,7 +1297,7 @@ A leading `@` on a name is removed. The sender's own name in `to` is ignored. `a
 
 Result: `{"messages": [{"seq": 41, "from": "impl", "to": ["reviewer"], "kind": "task", "reply_to": 38, "body": "..."}]}`, in `seq` order. With no `since_seq`, the result is the last `limit` messages.
 
-Each result is one MCP text block that holds the JSON, and the same value as `structuredContent`.
+Each result is one MCP text block that holds the JSON. Until issue #415 the result also had the same value as `structuredContent`.
 
 ### 5.3 Tool errors
 
