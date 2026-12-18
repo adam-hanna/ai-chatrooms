@@ -90,8 +90,7 @@
 //!
 //! # M5 (`docs/design-m5.md`, sections 10.1 and 12.3)
 //!
-//! - **The launch of the moderator.** With the switch of the gate on, a
-//!   member with `is_moderator` ([`moderator_launch`]) gets no worktree step,
+//! - **The launch of the moderator.** A member with `is_moderator` ([`moderator_launch`]) gets no worktree step,
 //!   an empty folder of the app as its working directory, the preset Ask,
 //!   the trust `NoRepository`, no "Always allow" rule, and
 //!   `MachineSetup.deny_requests`. The rule reads only `is_moderator`.
@@ -4036,8 +4035,8 @@ pub(crate) mod tests {
     }
 
     /// M5 (`docs/design-m5.md`, section 10.1): the actor loads no "Always
-    /// allow" rule for a moderator with the switch on. The rule stays in the
-    /// store, and an agent or a moderator with the switch off gets it.
+    /// allow" rule for a moderator. The rule stays in the store, and an
+    /// agent gets it.
     #[tokio::test]
     async fn the_actor_loads_no_rule_for_a_moderator() {
         let (_dir, _hub, mut actor, _fake) = test_actor().await;

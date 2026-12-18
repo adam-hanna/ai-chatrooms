@@ -515,9 +515,9 @@ impl Hub {
     /// `RemoveMember`: `removed_at`, `roster_rev + 1`, room event
     /// `MemberLeft`, each `pending` delivery to `failed` (with
     /// `MessageAppended` and its `failedFor`), and
-    /// `stop_member(m, end_session: true)`. A removed moderator calls
-    /// `moderation::moderator_removed` (`docs/design-m2.md`, sections 5.4
-    /// and 5.7).
+    /// `stop_member(m, end_session: true)` (`docs/design-m2.md`, section
+    /// 5.7). M5 (`docs/design-m5.md`, section 13.1): the moderator is never
+    /// removed (`ModeratorRequired`): `SetModerator` replaces it.
     ///
     /// A delivery that is `in_turn` stays: the stop of the actor finishes
     /// its input with `Retry`, and the store then sets it `failed`. The

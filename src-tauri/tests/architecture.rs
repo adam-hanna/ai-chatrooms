@@ -2107,3 +2107,104 @@ fn the_login_shell_check_closes_the_gaps_of_review_round_1_of_pr_142() {
         .is_empty()
     );
 }
+
+// ---------------------------------------------------------------------------
+// M5, issue 4.1 (`docs/design-m5.md`, section 9.5): no switch of the gate
+
+/// The option types that had the field `gate` while M5 was built.
+const GATE_OPTION_TYPES: &[&str] = &["HubOptions", "SupervisorOptions", "CoreConfig"];
+
+/// The M2 methods of `HubWriter` that issue 4.1 removed with the switch.
+const M2_WRITER_METHODS: &[&str] = &["decide", "append_reply", "reflag"];
+
+/// Each hit of the switch of the gate in the code (not in comments or
+/// strings) of one file of `src/`: the names `set_gate` and `with_gate`, a
+/// field `gate` in the body of one of [`GATE_OPTION_TYPES`], and a method of
+/// [`M2_WRITER_METHODS`] in an `impl HubWriter` block.
+fn gate_switch_hits(source: &str) -> Vec<String> {
+    let code = lex(source).code;
+    let mut hits = Vec::new();
+    let word = |name: &str| Regex::new(&format!(r"\b{name}\b")).unwrap();
+    for name in ["set_gate", "with_gate"] {
+        for found in word(name).find_iter(&code) {
+            hits.push(format!("line {}: {name}", line_at(&code, found.start())));
+        }
+    }
+    for ty in GATE_OPTION_TYPES {
+        let start = Regex::new(&format!(r"\bstruct\s+{ty}\b[^{{;]*\{{")).unwrap();
+        for found in start.find_iter(&code) {
+            let open = found.end() - 1;
+            let close = close_of(&code, open).unwrap_or(code.len());
+            let field = Regex::new(r"[{,\]]\s*(?:pub(?:\([^)]*\))?\s+)?(gate)\s*:").unwrap();
+            if let Some(field) = field.captures(&code[open..close]).and_then(|c| c.get(1)) {
+                let line = line_at(&code, open + field.start());
+                hits.push(format!("line {line}: the field gate of {ty}"));
+            }
+        }
+    }
+    let writer = Regex::new(r"\bimpl\s+HubWriter\s*\{").unwrap();
+    for found in writer.find_iter(&code) {
+        let open = found.end() - 1;
+        let close = close_of(&code, open).unwrap_or(code.len());
+        for method in M2_WRITER_METHODS {
+            let def = Regex::new(&format!(r"\bfn\s+{method}\s*[<(]")).unwrap();
+            if let Some(def) = def.find(&code[open..close]) {
+                let line = line_at(&code, open + def.start());
+                hits.push(format!("line {line}: HubWriter::{method}"));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn no_gate_switch_is_left() {
+    let mut hits = Vec::new();
+    for (file, source) in rust_files(&src_dir()) {
+        for hit in gate_switch_hits(&source) {
+            hits.push(format!("{file}: {hit}"));
+        }
+    }
+    assert!(hits.is_empty(), "the switch of the gate is left:\n{hits:#?}");
+}
+
+#[test]
+fn the_gate_switch_check_finds_each_form() {
+    let source = "\
+pub struct HubOptions {
+    pub clock: Clock,
+    pub gate: bool,
+}
+pub struct SupervisorOptions { gate: bool }
+pub struct Other { pub gate: bool }
+impl Store { pub fn with_gate(self) -> Self { self } }
+fn f(w: &mut HubWriter) { w.set_gate(true); }
+impl HubWriter {
+    pub async fn decide(&mut self) {}
+    pub async fn append_reply(&mut self) {}
+    pub async fn reflag(&mut self) {}
+    pub async fn decide_gate(&mut self) {}
+}
+";
+    assert_eq!(
+        gate_switch_hits(source),
+        [
+            "line 8: set_gate",
+            "line 7: with_gate",
+            "line 3: the field gate of HubOptions",
+            "line 5: the field gate of SupervisorOptions",
+            "line 10: HubWriter::decide",
+            "line 11: HubWriter::append_reply",
+            "line 12: HubWriter::reflag",
+        ]
+    );
+    // Comments, strings, other types and other names are not hits.
+    let quiet = "\
+/// Issue 4.1 removed `set_gate` and `with_gate`.
+pub struct CoreConfig { pub gates: u8 }
+const TEXT: &str = \"set_gate\";
+impl Hub { fn decide(&self) {} }
+impl HubWriter { pub async fn decide_gate(&mut self) {} }
+";
+    assert!(gate_switch_hits(quiet).is_empty(), "{:?}", gate_switch_hits(quiet));
+}

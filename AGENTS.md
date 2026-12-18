@@ -11,7 +11,7 @@ The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.m
 
 ## Current state
 
-Milestones M0 to M3 (PRD 13) are complete. The M3 "done when" passed with the live test `live_m3` on 12 December 2026 (`docs/drivers.md`, "The M3 live test (#285)", "The runs of 12 December 2026"). Milestone M4 ("Breadth", epic #30) is in progress. Milestone M5 ("Moderated rooms", epic #378) is designed and not built. It comes before the first release.
+Milestones M0 to M3 (PRD 13) are complete. The M3 "done when" passed with the live test `live_m3` on 12 December 2026 (`docs/drivers.md`, "The M3 live test (#285)", "The runs of 12 December 2026"). Milestone M4 ("Breadth", epic #30) is in progress. Milestone M5 ("Moderated rooms", epic #378) is in progress. It comes before the first release.
 
 The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (not `permission_prompt`: `docs/design-m3.md`, decision 2), routing and guardrails, worktrees, process cleanup, adopted sessions, the permission presets and the approvals tray, compaction, restart with handoff, Edit and Stop turn. The React UI has the New room wizard, templates, the members panel, the transcript drawer, the approvals tray and the settings group "Defaults for new agents".
 
@@ -35,7 +35,7 @@ Each later design adds to the earlier ones, and the earlier ones stay valid wher
 
 The code blocks of each design are the contract between the issues of its milestone: change a contract only together with that document, in the same PR. Each issue lists the files that it owns. Do not edit a file that your issue does not own. The common rules of each M4 issue are at the top of `docs/design-m4-issues.md`, and of each M5 issue at the top of `docs/design-m5-issues.md`.
 
-M5 is not built yet. The PRD already describes the app after M5: a PRD passage with the mark "M5" is not in the code until its issue merges. While M5 is built, the hub, the store and the supervisor have one switch for the gate (`docs/design-m5.md`, sections 8.2 and 9.5). With the switch off they are those of M4. Section 9.5 names each test of M1 to M4 that changes before issue 4.1 of M5, which removes the switch. Between the merge of issue 1.3 and the merge of issue 4.1 of M5, the card of each new session describes the gate and the hub of `develop` has the gate off: do not use a `develop` build of that time for real work.
+M5 is in progress. Each room is a moderated room: a create needs a moderator, and the hub replaces the moderator but never removes it. The gate is always on: the hub, the store and the supervisor have no switch (issue 4.1 of M5 removed it; `docs/design-m5.md`, section 9.5). Each test room has a moderator, and a `FakeProvider` moderator allows each gate item by default. Only a room of an earlier version has no moderator: its agent-to-agent messages wait for the human. The PRD describes the app after M5: a PRD passage with the mark "M5" that a later issue of `docs/design-m5-issues.md` builds is not in the code until that issue merges.
 
 The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`. Read "Summary for the drivers" in that file before you write driver code.
 

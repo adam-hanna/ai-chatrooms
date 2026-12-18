@@ -1522,8 +1522,8 @@ async fn is_active_agent(
     Ok(found.is_some())
 }
 
-/// M5 (`docs/design-m5.md`, section 5.2): the claim of the moderator with
-/// the gate switch on. The binds of the M1 claim (?1 to ?6), then
+/// M5 (`docs/design-m5.md`, section 5.2): the claim of the moderator. The
+/// binds of the M1 claim (?1 to ?6), then
 /// `GATE_PREVIEW_BYTES` (?7) and `MAX_GATE_ITEMS` (?8).
 ///
 /// The inner query numbers the gate deliveries (`needs_routing = 1`) of the
@@ -2561,7 +2561,7 @@ impl HubWriter {
     ///
     /// Issue 3.1 adds this method to the contract of section 8.2. The hub
     /// calls it in `members::upgrade_room` and before `set_moderator`. The
-    /// claim of the moderator with the gate switch on does the same step in
+    /// claim of the moderator does the same step in
     /// its own transaction first ([`Self::claim_deliveries`]), so that a
     /// failed upgrade never gives the moderator a message of the human as a
     /// gate item.

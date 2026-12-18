@@ -977,8 +977,8 @@ impl ServerHandler for BusHandler {
     }
 }
 
-/// The bus tools with the gate switch on (`docs/design-m5.md`, section 7),
-/// over HTTP with the real hub. It uses the helpers of `tests`.
+/// The bus tools of the gate (`docs/design-m5.md`, section 7), over HTTP
+/// with the real hub. It uses the helpers of `tests`.
 #[cfg(test)]
 mod gate_tests;
 

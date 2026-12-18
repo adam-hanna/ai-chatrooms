@@ -846,8 +846,8 @@ impl Hub {
             })
             .collect();
         // M5 (`docs/design-m5.md`, section 13.2): the moderator row, after
-        // the agents. With the gate switch off a spec with no moderator still
-        // makes a room (issue 3.1 adds the check).
+        // the agents. `validate_create_room` refused a spec with no
+        // moderator.
         if let Some(moderator) = spec.moderator {
             members.push(moderator_row(&room, moderator, seen));
         }
