@@ -129,6 +129,7 @@
 //! 2. [`FakeControl::script_for_text`]: the member whose instruction text (the
 //!    protocol card, the brief and the agent prompt) holds a text, for example
 //!    a unique agent prompt, takes the script at its first start or resume.
+//!    The blocks of the other agents in the card (M5) do not count.
 //! 3. [`FakeControl::script`] by member ID, when the test makes the room before
 //!    the supervisor runs.
 //!
@@ -483,6 +484,36 @@ impl FakeDecision {
 /// M5: the names of the decision tools of the moderator
 /// (`docs/design-m5.md`, section 7.2).
 const DECISION_TOOLS: [&str; 3] = ["allow", "redirect", "refuse"];
+
+/// M5 (issue 1.3): the instruction text with no block of the roster of the
+/// card (`docs/design-m5.md`, section 11.1). Each card holds the prompt of
+/// each other agent, so [`FakeControl::script_for_text`] matches a text only
+/// in the own part of the card, the brief and the agent prompt. The card
+/// marker grows past each text of the card, so the last end line with the
+/// marker is the end of the last block.
+fn without_member_blocks(instructions: &str) -> std::borrow::Cow<'_, str> {
+    const START: &str = "The other agents of the room:\n";
+    let Some(start) = instructions.find(START) else {
+        return instructions.into();
+    };
+    let Some((_, rest)) = instructions[start..].split_once("where C is ") else {
+        return instructions.into();
+    };
+    let marker: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        .collect();
+    let end_line = format!("<<<{marker} end member>>>");
+    match instructions.rfind(end_line.as_str()) {
+        Some(end) if !marker.is_empty() && end > start => format!(
+            "{}{}",
+            &instructions[..start],
+            &instructions[end + end_line.len()..]
+        )
+        .into(),
+        _ => instructions.into(),
+    }
+}
 
 /// M5: the `seq` of each gate item of a turn input, in the order of the
 /// input (`docs/design-m5.md`, section 11.3). A gate item has a header line
@@ -1242,10 +1273,11 @@ impl SharedState {
             .get(member)
             .is_some_and(|fake| fake.script.is_some());
         if !has_script {
+            let own = without_member_blocks(instructions);
             let script = match self
                 .text_scripts
                 .iter()
-                .position(|(text, _)| instructions.contains(text.as_str()))
+                .position(|(text, _)| own.contains(text.as_str()))
             {
                 Some(index) => self.text_scripts.remove(index).1,
                 None => self.default_script.clone(),

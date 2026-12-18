@@ -916,30 +916,89 @@ impl Store {
     }
 }
 
-/// The M5 reads (`docs/design-m5.md`, section 8.2). `waiting_of`,
-/// `undecided_of` and `refused_of` are stubs of issue 0.1a until issue 1.1.
-/// Issue 0.1b wrote `waiting_count` and `open_session_replace_count`.
+/// The query of [`Store::waiting_of`]. "Undecided" is `needs_routing` or
+/// `needs_human` with no decision row (`docs/design-m5.md`, section 4.2).
+/// It repeats the condition of the partial index `messages_undecided`, as
+/// [`NEEDS_HUMAN_COUNT`] does, so SQLite reads only the undecided messages
+/// of the room. A test checks the plan.
+const WAITING_OF: &str = "SELECT m.seq FROM messages m \
+     WHERE m.room_id = ? AND m.from_member = ? \
+       AND m.routing_state IN ('needs_routing', 'needs_human') \
+       AND NOT EXISTS (SELECT 1 FROM routing_decisions d \
+                       WHERE d.room_id = m.room_id AND d.seq = m.seq) \
+     ORDER BY m.seq";
+
+/// The query of [`Store::undecided_of`]: as [`WAITING_OF`], for each sender.
+const UNDECIDED_OF: &str = concat!(
+    "SELECT ",
+    message_columns!(),
+    " FROM messages m \
+     WHERE m.room_id = ? AND m.routing_state IN ('needs_routing', 'needs_human') \
+       AND NOT EXISTS (SELECT 1 FROM routing_decisions d \
+                       WHERE d.room_id = m.room_id AND d.seq = m.seq) \
+     ORDER BY m.seq"
+);
+
+/// The query of [`Store::refused_of`]: the messages of a sender with a
+/// decision `refuse` at or after a time. It walks the index
+/// `messages_by_sender` of the sender, newest first, from the time
+/// `created_at >= ?` on, and reads the decision of each message by its
+/// primary key. With `LIMIT` the read is bounded: it never reads the
+/// history of the room or of the sender before the bound. A test checks the
+/// plan.
+///
+/// The binds: the room, the sender, the scan bound
+/// (`since - REFUSED_SCAN_SLACK`), `since`.
+const REFUSED_OF: &str = concat!(
+    "SELECT ",
+    message_columns!(),
+    " FROM messages m \
+     JOIN routing_decisions d ON d.room_id = m.room_id AND d.seq = m.seq \
+     WHERE m.room_id = ? AND m.from_member = ? AND m.created_at >= ? \
+       AND m.routing_state = 'dismissed' \
+       AND d.action = 'refuse' AND d.decided_at >= ? \
+     ORDER BY m.created_at DESC, m.seq DESC LIMIT 100"
+);
+
+/// How long before the window of the refused resend [`Store::refused_of`]
+/// looks for a message. A message refused in the window, but sent more than
+/// this before the window, is not found: the bound keeps the read of each
+/// gated post small. A partial index on the decisions `refuse` (issue 2.1)
+/// can remove the bound.
+pub const REFUSED_SCAN_SLACK: UnixMillis = 24 * 3_600_000;
+
+/// The M5 reads (`docs/design-m5.md`, section 8.2). Issue 1.1 wrote
+/// `waiting_of`, `undecided_of` and `refused_of`. Issue 0.1b wrote
+/// `waiting_count` and `open_session_replace_count`.
 impl Store {
     /// The undecided messages of one sender, in seq order (the order rule
-    /// and the waiting limit).
+    /// and the waiting limit): `needs_routing` or `needs_human` with no
+    /// decision row.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotImplemented`] until issue 1.1.
+    /// Returns a [`super::StoreError`].
     pub async fn waiting_of(&self, room: &RoomId, sender: &MemberId) -> StoreResult<Vec<Seq>> {
-        let _ = (room, sender);
-        Err(StoreError::NotImplemented)
+        let seqs: Vec<Seq> = sqlx::query_scalar(WAITING_OF)
+            .bind(room.as_str())
+            .bind(sender.as_str())
+            .fetch_all(&self.reader)
+            .await?;
+        Ok(seqs)
     }
 
     /// The undecided messages of a room, in seq order (the set of a
-    /// moderator).
+    /// moderator): `needs_routing` or `needs_human` with no decision row.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotImplemented`] until issue 1.1.
+    /// Returns a [`super::StoreError`].
     pub async fn undecided_of(&self, room: &RoomId) -> StoreResult<Vec<Message>> {
-        let _ = room;
-        Err(StoreError::NotImplemented)
+        let rows = sqlx::query(UNDECIDED_OF)
+            .bind(room.as_str())
+            .fetch_all(&self.reader)
+            .await?;
+        rows.iter().map(rows::message_from_row).collect()
     }
 
     /// The count of messages in `needs_routing` (`RoomSummary.waiting`). It
@@ -958,19 +1017,35 @@ impl Store {
     }
 
     /// The refused messages of a sender since a time, with their decisions
-    /// (the resend rule).
+    /// (the resend rule): each message of `sender` in `room` with a
+    /// decision `refuse` whose `decided_at` is `since` or later, in seq
+    /// order. A `dismiss` of M2 to M4 is not a refusal. The read is bounded
+    /// ([`REFUSED_OF`]): a message sent more than [`REFUSED_SCAN_SLACK`]
+    /// before `since` is not read, and at most the 100 newest refused
+    /// messages come.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotImplemented`] until issue 1.1.
+    /// Returns a [`super::StoreError`].
     pub async fn refused_of(
         &self,
         room: &RoomId,
         sender: &MemberId,
         since: UnixMillis,
     ) -> StoreResult<Vec<Message>> {
-        let _ = (room, sender, since);
-        Err(StoreError::NotImplemented)
+        let rows = sqlx::query(REFUSED_OF)
+            .bind(room.as_str())
+            .bind(sender.as_str())
+            .bind(since.saturating_sub(REFUSED_SCAN_SLACK))
+            .bind(since)
+            .fetch_all(&self.reader)
+            .await?;
+        let mut messages = rows
+            .iter()
+            .map(rows::message_from_row)
+            .collect::<StoreResult<Vec<Message>>>()?;
+        messages.sort_by_key(|message| message.seq);
+        Ok(messages)
     }
 
     /// The `replace_count` of the open session row of a member. `None`: no
@@ -2790,13 +2865,267 @@ mod m4_tests {
     }
 }
 
-/// The tests of the M5 reads of issue 0.1b (`docs/design-m5.md`, sections
-/// 8.2 and 10.2).
+/// The tests of the M5 reads of issues 0.1b and 1.1 (`docs/design-m5.md`,
+/// sections 4.2, 5.1, 8.2 and 10.2).
 #[cfg(test)]
 mod m5_tests {
     use super::super::hub::testing::{agent, draft, human, open, room};
     use super::*;
-    use crate::model::{Route, RoutingState, SessionOrigin};
+    use crate::model::{DecisionAction, Route, RoutingState, SessionOrigin};
+
+    /// Appends a message of `from` with this routing state and no delivery.
+    async fn append(
+        writer: &mut super::super::HubWriter,
+        room: &Room,
+        from: &Member,
+        to: &[&Member],
+        body: &str,
+        state: RoutingState,
+    ) -> Seq {
+        let mut message = draft(room, from, to);
+        message.body = body.to_owned();
+        message.routing_state = state;
+        writer.append_message(&message, &[]).await.unwrap().seq
+    }
+
+    /// A decision of M2 (`dismiss` or `route`) through the store. The store
+    /// writes the M5 actions only with `decide_gate` (issue 2.1), and only
+    /// `store/hub.rs` writes the hub tables (`tests/architecture.rs`): the
+    /// tests with rows of the action `refuse` are in `tests/hub_gate_post.rs`.
+    async fn decide_m2(
+        writer: &mut super::super::HubWriter,
+        room: &Room,
+        seq: Seq,
+        by: &Member,
+        action: DecisionAction,
+        recipients: &[MemberId],
+    ) {
+        let decision = crate::model::RoutingDecision {
+            room_id: room.id.clone(),
+            seq,
+            decided_by: by.id.clone(),
+            action,
+            to: recipients.to_vec(),
+            note: None,
+            decided_at: 1,
+            notice_seq: None,
+        };
+        let state = if action == DecisionAction::Route {
+            RoutingState::Routed
+        } else {
+            RoutingState::Dismissed
+        };
+        writer.decide(&decision, recipients, state).await.unwrap();
+    }
+
+    /// `waiting_of` and `undecided_of` give the messages in `needs_routing`
+    /// or `needs_human` with no decision row, in seq order: of one sender,
+    /// and of the room. Another state, a decided message and another room
+    /// are not in them.
+    #[tokio::test]
+    async fn waiting_of_and_undecided_of_give_the_undecided_messages_in_seq_order() {
+        let (_dir, store, mut writer) = open().await;
+        let (alpha, beta) = (room("alpha"), room("beta"));
+        let (h, a, b) = (human(&alpha), agent(&alpha, "a"), agent(&alpha, "b"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let ob = agent(&beta, "a");
+        writer
+            .create_room(&beta, &[human(&beta), ob.clone()])
+            .await
+            .unwrap();
+        assert!(store.waiting_of(&alpha.id, &a.id).await.unwrap().is_empty());
+        assert!(store.undecided_of(&alpha.id).await.unwrap().is_empty());
+
+        let one = append(
+            &mut writer,
+            &alpha,
+            &a,
+            &[&b],
+            "one",
+            RoutingState::NeedsRouting,
+        )
+        .await;
+        let two = append(
+            &mut writer,
+            &alpha,
+            &b,
+            &[&a],
+            "two",
+            RoutingState::NeedsHuman,
+        )
+        .await;
+        let three = append(
+            &mut writer,
+            &alpha,
+            &a,
+            &[&b],
+            "three",
+            RoutingState::NeedsHuman,
+        )
+        .await;
+        // Not undecided: other states, and a decision row.
+        for state in [
+            RoutingState::Addressed,
+            RoutingState::StoredOnly,
+            RoutingState::Capped,
+        ] {
+            append(&mut writer, &alpha, &a, &[&b], "other", state).await;
+        }
+        let decided = append(
+            &mut writer,
+            &alpha,
+            &a,
+            &[&b],
+            "decided",
+            RoutingState::NeedsRouting,
+        )
+        .await;
+        decide_m2(
+            &mut writer,
+            &alpha,
+            decided,
+            &h,
+            DecisionAction::Dismiss,
+            &[],
+        )
+        .await;
+        let four = append(
+            &mut writer,
+            &alpha,
+            &a,
+            &[],
+            "four",
+            RoutingState::NeedsRouting,
+        )
+        .await;
+        append(
+            &mut writer,
+            &beta,
+            &ob,
+            &[],
+            "beta",
+            RoutingState::NeedsRouting,
+        )
+        .await;
+
+        assert_eq!(
+            store.waiting_of(&alpha.id, &a.id).await.unwrap(),
+            vec![one, three, four]
+        );
+        assert_eq!(store.waiting_of(&alpha.id, &b.id).await.unwrap(), vec![two]);
+        assert!(store.waiting_of(&alpha.id, &h.id).await.unwrap().is_empty());
+        // The id of the agent of the other room reads only its own room.
+        assert!(
+            store
+                .waiting_of(&alpha.id, &ob.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let undecided = store.undecided_of(&alpha.id).await.unwrap();
+        assert_eq!(
+            undecided.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![one, two, three, four]
+        );
+        assert_eq!(undecided[0].body, "one");
+        assert_eq!(undecided[0].to, vec![b.id.clone()]);
+        assert_eq!(undecided[1].routing_state, RoutingState::NeedsHuman);
+        assert_eq!(store.undecided_of(&beta.id).await.unwrap().len(), 1);
+    }
+
+    /// `refused_of` reads only the action `refuse`: a `dismiss` and a
+    /// `route` of M2 are not refusals. The rows of the action `refuse` come
+    /// in `tests/hub_gate_post.rs`
+    /// (`refused_of_gives_the_refusals_of_a_sender_since_a_time`).
+    #[tokio::test]
+    async fn refused_of_leaves_out_the_decisions_of_m2() {
+        let (_dir, store, mut writer) = open().await;
+        let alpha = room("alpha");
+        let (h, a, b) = (human(&alpha), agent(&alpha, "a"), agent(&alpha, "b"));
+        writer
+            .create_room(&alpha, &[h.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        assert!(
+            store
+                .refused_of(&alpha.id, &a.id, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let dismissed = append(
+            &mut writer,
+            &alpha,
+            &a,
+            &[],
+            "x",
+            RoutingState::NeedsRouting,
+        )
+        .await;
+        decide_m2(
+            &mut writer,
+            &alpha,
+            dismissed,
+            &h,
+            DecisionAction::Dismiss,
+            &[],
+        )
+        .await;
+        let routed = append(&mut writer, &alpha, &a, &[], "x", RoutingState::NeedsHuman).await;
+        decide_m2(
+            &mut writer,
+            &alpha,
+            routed,
+            &h,
+            DecisionAction::Route,
+            std::slice::from_ref(&b.id),
+        )
+        .await;
+        assert!(
+            store
+                .refused_of(&alpha.id, &a.id, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The three reads of issue 1.1 use an index of their room and read no
+    /// table from its start.
+    #[tokio::test]
+    async fn the_m5_reads_of_the_gate_use_their_indexes() {
+        let (_dir, store, _writer) = open().await;
+        for (query, binds, index) in [
+            (WAITING_OF, &["x", "y"][..], "messages_undecided"),
+            (UNDECIDED_OF, &["x"][..], "messages_undecided"),
+            (REFUSED_OF, &["x", "y", "0", "0"][..], "messages_by_sender"),
+        ] {
+            let text = format!("EXPLAIN QUERY PLAN {query}");
+            let mut plan = sqlx::query(sqlx::AssertSqlSafe(text));
+            for bind in binds {
+                plan = plan.bind(*bind);
+            }
+            let plan: Vec<String> = plan
+                .fetch_all(&store.reader)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| rows::get_text(row, "detail").unwrap())
+                .collect();
+            let text = plan.join("\n");
+            assert!(
+                plan.iter().any(|step| step.contains(index)),
+                "{query}: {text}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{query}: {text}"
+            );
+        }
+    }
 
     /// `waiting_count` counts the messages of the room in `needs_routing`,
     /// not the ones in `needs_human` and not the ones of another room.

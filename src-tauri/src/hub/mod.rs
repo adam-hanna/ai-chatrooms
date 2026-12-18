@@ -302,10 +302,10 @@ pub enum ItemRouting {
     Plain,
     /// M5 (`docs/design-m5.md`, section 6.4): a gate delivery to the
     /// moderator. It replaces `NeedsRouting { again }` of M2. `again`: the
-    /// second time. `to`: the named members of the message, `depth`: its
-    /// depth, `cut`: the part of the body that the item shows (section
-    /// 11.3). Until issue 1.3 the hub gives `to` empty and `cut` `None`, and
-    /// the turn input keeps the M2 text.
+    /// second time. `to`: the named members of the message, in the order of
+    /// `messages.to_json`, `depth`: its depth, `cut`: `Some` when the body
+    /// of the item is cut to `GATE_PREVIEW_BYTES` (section 11.3). The body
+    /// of the item is then the shown part.
     Waits {
         again: bool,
         to: Vec<Addressee>,
@@ -323,6 +323,8 @@ pub struct Addressee {
     pub kind: MemberKind,
     /// The member is the reader of the turn input.
     pub you: bool,
+    /// The member is removed from the room (` (removed)`, section 11.3).
+    pub removed: bool,
 }
 
 /// M5 (`docs/design-m5.md`, section 6.4): the cut of the body of a gate
@@ -341,8 +343,9 @@ pub struct RosterEntry {
     pub kind: MemberKind,
     pub is_moderator: bool,
     /// M5 (`docs/design-m5.md`, sections 6.4 and 12.3): `Some` when the
-    /// prompt of this member is new for the reader of the input. `None`
-    /// until issue 1.3.
+    /// prompt of this member is new for the reader of the input: the
+    /// member is another active agent with `roster_at > seen.roster` of
+    /// the reader. Always `None` in a catch-up.
     pub prompt: Option<String>,
 }
 
@@ -495,7 +498,7 @@ pub enum HubError {
     #[error("give the reason in one or two short sentences; the sender gets it")]
     ReasonRequired,
     /// The waiting limit of an agent (section 16).
-    #[error("{limit} of your messages wait for the moderator; send no more until it decides them")]
+    #[error("{limit} of your messages wait for a decision; send no more until they are decided")]
     WaitingLimit { limit: u32 },
     /// The refused resend (section 5.1).
     #[error("this message was refused as #{seq}; do not send it again")]
@@ -1238,7 +1241,7 @@ mod tests {
             ),
             (
                 HubError::WaitingLimit { limit: 5 },
-                "5 of your messages wait for the moderator; send no more until it decides them",
+                "5 of your messages wait for a decision; send no more until they are decided",
             ),
             (
                 HubError::RefusedBefore { seq: 12 },

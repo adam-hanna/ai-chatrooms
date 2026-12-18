@@ -1243,7 +1243,7 @@ const M5_STUB_FILES: &[&[&str]] = &[
 const STUBS_M5_0_1B: &[&str] = &[];
 
 /// Issue 1.1: `waiting_of`, `undecided_of` and `refused_of`.
-const STUBS_M5_1_1: &[&str] = &["store/read.rs"];
+const STUBS_M5_1_1: &[&str] = &[];
 
 /// Issue 1.3: the gate forms of `hub/batch.rs` (`ItemRouting::Waits` with
 /// `to` and `cut`, `RosterEntry.prompt`). Its hooks keep the M4 text and
