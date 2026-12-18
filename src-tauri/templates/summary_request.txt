@@ -1,1 +1,1 @@
-"{name}" joined the room. Write a short summary of the room for "{name}": the goal, the current tasks, the decisions, the open questions and the relevant commits. Send it with send(to: ["{name}"]).
+"{name}" joined the room. Write a short summary of the room for "{name}": the goal, the current tasks, the decisions, the open questions and the relevant commits. Leave out each message that waits for a decision or was refused, and the reason of each refusal or redirect. Send it with send(to: ["{name}"]).
