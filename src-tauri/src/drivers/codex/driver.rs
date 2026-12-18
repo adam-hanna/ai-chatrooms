@@ -26,6 +26,9 @@
 //!    repository (`RepoTrust::NoRepository`) gets the permission profile of
 //!    the read limit and the shell tool off in place of the sandbox, and its
 //!    `turn/start` has no `sandboxPolicy` ([`protocol::has_read_limit`]).
+//!    The `sandbox` of the result must be `readOnly` with no network, and no
+//!    `configWarning` of the start may name the profile: else the start
+//!    fails ([`protocol::read_limit_applied`], [`protocol::names_read_limit`]).
 //! 6. `mcpServerStatus/list {threadId}`: only the bus started, and it is
 //!    connected (#9). A server of step 3 with the status `null` is asked for
 //!    alone: it must be `disabled` (#368).
@@ -128,6 +131,17 @@ const BUS_FAILED: &str = "required MCP servers failed to initialize";
 const REVIEWER_TEXT: &str = "Codex does not send the approval requests of this thread to the \
      app (the approvals reviewer is not \"user\"). A managed Codex configuration can require \
      another reviewer";
+
+/// The text of [`DriverError::InvalidConfig`] when Codex did not apply the
+/// read limit of a thread in a folder with no repository (issue #422): the
+/// `sandbox` of the result is not `readOnly` with no network, or a
+/// `configWarning` of the start named the profile of the app.
+const READ_LIMIT_TEXT: &str = "Codex did not apply the read limit of the app to this thread \
+     (its sandbox is not read-only with no network, or Codex warned about the permission \
+     profile \"aichatrooms-no-repository\"). A managed Codex configuration with a list of \
+     allowed permission profiles, or a Codex CLI older than 0.131, can cause this. Update the \
+     Codex CLI, or ask the administrator to allow the profile; else use an agent of another \
+     provider for this role";
 
 /// The driver of one Codex member.
 pub struct CodexDriver {
@@ -726,6 +740,8 @@ async fn open_checked_thread(
     resume: Option<&SessionId>,
     options: &CodexOptions,
 ) -> DriverResult<SessionId> {
+    let read_limit = protocol::has_read_limit(cfg.repo_trust);
+    let warnings = server.read_limit_warnings();
     let (result, isolation) = open_thread(server, key, cfg, resume, options).await?;
     let thread = protocol::opened_thread(&result)?;
     if let Some(id) = resume
@@ -744,6 +760,12 @@ async fn open_checked_thread(
     // The approval requests must come to the app (#368 review).
     if thread.approvals_reviewer.as_deref() != Some(protocol::APPROVALS_REVIEWER) {
         return Err(DriverError::InvalidConfig(REVIEWER_TEXT.into()));
+    }
+    // Issue #422: the read limit must be in effect. Codex sends the warnings
+    // of the start before the result, so the count is complete here.
+    if read_limit && (!thread.sandbox_read_only || server.read_limit_warnings() != warnings) {
+        tracing::warn!("Codex did not apply the read limit of the thread");
+        return Err(DriverError::InvalidConfig(READ_LIMIT_TEXT.into()));
     }
     check_servers(server, key, &thread.id, &isolation, options).await?;
     Ok(thread.id)
