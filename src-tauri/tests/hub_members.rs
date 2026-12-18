@@ -135,7 +135,10 @@ impl Harness {
                 },
             ],
             moderator: None,
-        };
+        }
+        // M5 (`docs/design-m5.md`, section 13.3): the marked agent `lead`
+        // moves to `moderator`. Its row stays after the agents.
+        .upgraded();
         let snapshot = self.hub.create_room(spec).await.unwrap();
         self.sink.take();
         self.link.take();
@@ -801,11 +804,22 @@ async fn request_compact_gives_each_error_in_order() {
             .all(|signal| !matches!(signal, Signal::Context(..)))
     );
 
-    // A removed moderator is no moderator.
+    // A removed moderator is no moderator. M5 (`docs/design-m5.md`, section
+    // 13.1): the hub never removes the moderator, so only the M4 hub wrote
+    // such a row. The test writes it on a second connection.
     let h = Harness::new().await;
     let room = h.room().await;
     let lead = h.id(&room, "lead").await;
-    h.hub.remove_member(lead.clone()).await.unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(h.dir.path().join(DATABASE_FILE))
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::query("UPDATE members SET removed_at = 1 WHERE id = ?")
+        .bind(lead.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
     let error = h.compact(&lead, "impl").await.unwrap_err();
     assert!(matches!(error, HubError::NotModerator), "{error:?}");
 }

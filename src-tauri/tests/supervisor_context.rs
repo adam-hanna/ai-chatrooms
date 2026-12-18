@@ -40,6 +40,25 @@ use tempfile::TempDir;
 
 const PROVIDER: &str = "fake";
 
+/// The name of the moderator of each room of this file.
+const MODERATOR: &str = "moderator";
+
+/// M5 (`docs/design-m5.md`, section 13.1): the moderator of each room of
+/// this file. A create needs one. The fake moderator allows each gate item.
+fn moderator() -> ai_chatrooms::model::NewModerator {
+    ai_chatrooms::model::NewModerator {
+        name: MODERATOR.to_owned(),
+        settings: ai_chatrooms::model::ModeratorSettings {
+            provider: ProviderId::from(PROVIDER),
+            model: None,
+            effort: None,
+            prompt: "Keep the agents on the brief.".to_owned(),
+            context_policy: None,
+            compact_threshold: None,
+        },
+    }
+}
+
 /// The line of `machine::context::DEFAULT_KEEP_LINE` (section 8.3).
 const KEEP_LINE: &str = "Keep: your name and role, the room rules, the current task, the open \
                          questions and the commit hashes.";
@@ -98,7 +117,7 @@ impl Harness {
             agents,
             base_branch: None,
             settings: RoomSettings::default(),
-            moderator: None,
+            moderator: Some(moderator()),
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot

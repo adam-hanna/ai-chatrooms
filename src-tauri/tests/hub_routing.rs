@@ -12,13 +12,16 @@
 //! stops the hub, writes the rows with the `HubWriter` of a new `Store` on the
 //! same file, and starts a new hub, as a restart of the app does.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ai_chatrooms::clock::{ManualClock, SystemClock, WallClock};
 use ai_chatrooms::events::{RecordingSink, UiEvent};
 use ai_chatrooms::hub::{
-    Claim, HubError, HubHandle, HubOptions, PostOrigin, SupervisorLink, TurnBatch, spawn_hub_with,
+    Claim, HubError, HubHandle, HubOptions, ItemRouting, PostOrigin, SupervisorLink, TurnBatch,
+    spawn_hub_with,
 };
 use ai_chatrooms::model::{
     DecisionAction, DecisionDraft, Delivery, DeliveryState, Effort, InputId, MemberId, Message,
@@ -138,10 +141,10 @@ impl Harness {
         self.restart_with(async |_| {}).await;
     }
 
-    /// A room with these agents. An agent with the name `lead` is the
-    /// moderator.
-    async fn room_with(&self, name: &str, agents: &[&str], settings: RoomSettings) -> RoomId {
-        let spec = NewRoom {
+    /// The spec of a room with these agents. An agent with the name `lead`
+    /// is marked as the moderator.
+    fn spec(&self, name: &str, agents: &[&str], settings: RoomSettings) -> NewRoom {
+        NewRoom {
             name: name.to_owned(),
             brief: String::new(),
             repo_path: repo(self.dir.path()),
@@ -164,7 +167,14 @@ impl Harness {
                 })
                 .collect(),
             moderator: None,
-        };
+        }
+    }
+
+    /// A room with these agents. The agent `lead` moves to `moderator`
+    /// (`NewRoom::upgraded`, `docs/design-m5.md`, section 13.3): its row
+    /// comes after the agents.
+    async fn room_with(&self, name: &str, agents: &[&str], settings: RoomSettings) -> RoomId {
+        let spec = self.spec(name, agents, settings).upgraded();
         let snapshot = self.hub.create_room(spec).await.unwrap();
         self.sink.take();
         self.link.take();
@@ -181,10 +191,29 @@ impl Harness {
         .await
     }
 
-    /// A room with no moderator: `impl` and `reviewer`.
-    async fn plain(&self) -> RoomId {
-        self.room_with("plain", &["impl", "reviewer"], RoomSettings::default())
-            .await
+    async fn plain(&mut self) -> RoomId {
+        self.plain_with(RoomSettings::default()).await
+    }
+
+    /// A room with no moderator: `impl` and `reviewer`. M5
+    /// (`docs/design-m5.md`, section 13.1): only a room of an earlier
+    /// version has no moderator. Its rows are those of the M4 hub
+    /// (`common::earlier`), written while the hub is stopped.
+    async fn plain_with(&mut self, settings: RoomSettings) -> RoomId {
+        let spec = self.spec("plain", &["impl", "reviewer"], settings);
+        let now = self.clock.now();
+        let room = Arc::new(Mutex::new(None));
+        let written = Arc::clone(&room);
+        self.restart_with(async move |writer| {
+            let row = common::earlier::earlier_room(writer, spec, now).await;
+            *written.lock().unwrap() = Some(row.id);
+        })
+        .await;
+        self.hub.ready().await.unwrap();
+        self.sink.take();
+        self.link.take();
+        let id = room.lock().unwrap().take().unwrap();
+        id
     }
 
     async fn id(&self, room: &RoomId, name: &str) -> MemberId {
@@ -485,11 +514,14 @@ async fn rule_2_an_fyi_and_an_empty_to_of_the_moderator_are_stored_only() {
 async fn rule_3_each_named_agent_but_the_sender_gets_one_delivery() {
     let h = Harness::new().await;
     let room = h.moderated().await;
+    // M5 (`docs/design-m5.md`, section 4.1): rule 3 is the rule of the
+    // human and the moderator. A message of an agent to another agent waits
+    // at the gate (rule 6: `tests/hub_gate_post.rs`).
     let receipt = h
         .agent(
             &room,
-            "impl",
-            draft(&["impl", "reviewer", "human"], "review"),
+            "lead",
+            draft(&["lead", "reviewer", "human"], "review"),
         )
         .await
         .unwrap();
@@ -502,7 +534,7 @@ async fn rule_3_each_named_agent_but_the_sender_gets_one_delivery() {
     assert!(!deliveries[0].1.needs_routing);
     assert_eq!(h.link.take_wakes(), [h.id(&room, "reviewer").await]);
 
-    // An agent can name the moderator: a plain delivery, no routing.
+    // An agent can name the moderator: a plain delivery, no gate (rule 5).
     let receipt = h
         .agent(&room, "impl", draft(&["lead"], "a question"))
         .await
@@ -511,15 +543,19 @@ async fn rule_3_each_named_agent_but_the_sender_gets_one_delivery() {
     assert!(!h.deliveries(&room, receipt.seq).await[0].1.needs_routing);
 }
 
+/// M5 (`docs/design-m5.md`, section 4.1): a message of an agent with an
+/// empty `to` is a gate item of the moderator (rule 6). A message of the
+/// human with an empty `to` is a plain delivery to the moderator (rule 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rule_4_an_empty_to_goes_to_the_moderator_as_needs_routing() {
+async fn rules_4_and_6_an_empty_to_goes_to_the_moderator() {
     let h = Harness::new().await;
     let room = h.moderated().await;
     let receipt = h
         .agent(&room, "impl", draft(&[], "who can?"))
         .await
         .unwrap();
-    assert_eq!(receipt.delivered_to, ["lead"]);
+    // A gate item is not a delivery of the message.
+    assert!(receipt.delivered_to.is_empty());
     assert_eq!(
         h.state(&room, receipt.seq).await,
         RoutingState::NeedsRouting
@@ -533,18 +569,19 @@ async fn rule_4_an_empty_to_goes_to_the_moderator_as_needs_routing() {
     // A needs_routing message is not a needs_human message.
     assert_eq!(h.needs_human(&room).await, 0);
 
-    // The human with an empty `to`: rule 4 too.
+    // The human with an empty `to`: rule 4, a plain delivery.
     let receipt = h.human(&room, draft(&[], "please plan")).await.unwrap();
     assert_eq!(receipt.delivered_to, ["lead"]);
-    assert_eq!(
-        h.state(&room, receipt.seq).await,
-        RoutingState::NeedsRouting
-    );
+    assert_eq!(h.state(&room, receipt.seq).await, RoutingState::Addressed);
+    let deliveries = h.deliveries(&room, receipt.seq).await;
+    assert_eq!(deliveries.len(), 1);
+    assert!(!deliveries[0].1.needs_routing);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rule_5_an_empty_to_with_no_moderator_waits_for_the_human() {
-    let h = Harness::new().await;
+/// M5: rule 7 (a room of an earlier version) and rule 4 with no moderator.
+async fn rule_7_an_empty_to_with_no_moderator_waits_for_the_human() {
+    let mut h = Harness::new().await;
     let room = h.plain().await;
     let receipt = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
     assert!(receipt.delivered_to.is_empty());
@@ -562,8 +599,14 @@ async fn rule_5_an_empty_to_with_no_moderator_waits_for_the_human() {
 /// moderator. No new row gets that state from a room with no moderator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_new_row_gets_needs_routing_in_a_room_with_no_moderator() {
-    let h = Harness::new().await;
-    let room = h.plain().await;
+    let mut h = Harness::new().await;
+    // M5 (`docs/design-m5.md`, section 5.1): the waiting limit also holds a
+    // message of rule 7. This test sends 8 messages of `impl`.
+    let settings = RoomSettings {
+        waiting_per_agent: 50,
+        ..RoomSettings::default()
+    };
+    let room = h.plain_with(settings).await;
     for (from, to) in [
         ("impl", &[][..]),
         ("impl", &["impl"][..]),
@@ -604,7 +647,8 @@ async fn all_from_the_human_and_the_moderator_expands_and_an_agent_is_refused() 
     let h = Harness::new().await;
     let room = h.moderated().await;
     let receipt = h.human(&room, draft(&["all"], "start")).await.unwrap();
-    assert_eq!(receipt.delivered_to, ["lead", "impl", "reviewer"]);
+    // M5: the moderator row comes after the agents.
+    assert_eq!(receipt.delivered_to, ["impl", "reviewer", "lead"]);
     let receipt = h
         .agent(&room, "lead", draft(&["@all"], "plan"))
         .await
@@ -662,16 +706,23 @@ async fn route_delivers_with_routed_by_and_the_first_decision_wins() {
     assert_eq!(routed.route_note.as_deref(), Some("reviewer knows billing"));
     assert_eq!(routed.state, DeliveryState::Pending);
     let decision = h.decision(&room, asked.seq).await.unwrap();
-    assert_eq!(decision.action, DecisionAction::Route);
+    // M5: the gate decision `redirect`.
+    assert_eq!(decision.action, DecisionAction::Redirect);
     assert_eq!(decision.decided_by, lead);
     assert_eq!(decision.to, std::slice::from_ref(&reviewer));
-    assert_eq!(h.link.take_wakes(), [reviewer]);
+    // M5 (`docs/design-m5.md`, section 5.4): the redirect has a decision
+    // notice to the sender `impl`, so `impl` gets a wake too.
+    let notice = h.message(&room, asked.seq + 1).await;
+    assert_eq!(notice.kind, MessageKind::Decision);
+    let impl_id = h.id(&room, "impl").await;
+    assert_eq!(notice.to, std::slice::from_ref(&impl_id));
+    assert_eq!(h.link.take_wakes(), [reviewer, impl_id]);
     let views = h.appended(asked.seq);
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].routing_state, RoutingState::Routed);
     assert_eq!(
         views[0].decision.as_ref().unwrap().action,
-        DecisionAction::Route
+        DecisionAction::Redirect
     );
     // The message is not a hop: its depth does not change.
     assert_eq!(h.message(&room, asked.seq).await.depth, 1);
@@ -701,15 +752,17 @@ async fn only_the_moderator_and_the_human_decide_and_a_route_needs_a_target() {
             .unwrap_err();
         assert!(matches!(error, HubError::NotModerator), "{error:?}");
     }
+    // M5: the redirect of the moderator has a reason (section 5.3, check
+    // 8), so the target checks get one.
     for to in [&[][..], &["impl"][..], &["lead", "impl"][..]] {
         let error = h
-            .decide_as(&room, "lead", asked.seq, route(to, None))
+            .decide_as(&room, "lead", asked.seq, route(to, Some("why")))
             .await
             .unwrap_err();
         assert!(matches!(error, HubError::NoRouteTarget), "{to:?}");
     }
     let error = h
-        .decide_as(&room, "lead", asked.seq, route(&["nobody"], None))
+        .decide_as(&room, "lead", asked.seq, route(&["nobody"], Some("why")))
         .await
         .unwrap_err();
     assert!(matches!(error, HubError::UnknownMember { .. }));
@@ -728,11 +781,9 @@ async fn only_the_moderator_and_the_human_decide_and_a_route_needs_a_target() {
         .await
         .unwrap_err();
     assert!(matches!(error, HubError::UnknownSeq(99)));
-    // An addressed message needs no routing.
-    let addressed = h
-        .agent(&room, "impl", draft(&["reviewer"], "x"))
-        .await
-        .unwrap();
+    // An addressed message needs no routing. M5: a message of an agent to
+    // an agent waits at the gate, so the human sends it.
+    let addressed = h.human(&room, draft(&["reviewer"], "x")).await.unwrap();
     let error = h
         .decide_as(&room, "lead", addressed.seq, dismiss("x"))
         .await
@@ -754,7 +805,7 @@ async fn only_the_moderator_and_the_human_decide_and_a_route_needs_a_target() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_human_routes_a_needs_human_message_and_the_count_falls() {
-    let h = Harness::new().await;
+    let mut h = Harness::new().await;
     let room = h.plain().await;
     let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
     h.sink.take();
@@ -786,7 +837,8 @@ async fn the_human_routes_a_needs_routing_message_to_the_moderator() {
         )
         .await
         .unwrap();
-    assert_eq!(receipt.delivered_to, ["lead", "reviewer"]);
+    // M5: the moderator row comes after the agents.
+    assert_eq!(receipt.delivered_to, ["reviewer", "lead"]);
     let deliveries = h.deliveries(&room, asked.seq).await;
     assert_eq!(deliveries.len(), 2, "the moderator has one row");
     let lead = &deliveries
@@ -815,7 +867,8 @@ async fn dismiss_writes_its_decision_and_the_state() {
     assert!(receipt.delivered_to.is_empty());
     assert_eq!(h.state(&room, asked.seq).await, RoutingState::Dismissed);
     let decision = h.decision(&room, asked.seq).await.unwrap();
-    assert_eq!(decision.action, DecisionAction::Dismiss);
+    // M5: the gate decision `refuse`.
+    assert_eq!(decision.action, DecisionAction::Refuse);
     assert_eq!(decision.note.as_deref(), Some("answered in #1"));
     assert!(decision.to.is_empty());
     let error = h
@@ -823,63 +876,48 @@ async fn dismiss_writes_its_decision_and_the_state() {
         .await
         .unwrap_err();
     assert!(matches!(error, HubError::AlreadyDecided { .. }));
-    // A dismiss needs a reason.
+    // A refusal of the moderator needs a reason (M5: `ReasonRequired`).
     let other = h.agent(&room, "impl", draft(&[], "again?")).await.unwrap();
     let error = h
         .decide_as(&room, "lead", other.seq, dismiss(" \n"))
         .await
         .unwrap_err();
-    assert!(matches!(error, HubError::InvalidArguments(_)), "{error:?}");
+    assert!(matches!(error, HubError::ReasonRequired), "{error:?}");
 }
 
+/// M5 (`docs/design-m5.md`, section 9.5): the reply decision of M2 is
+/// removed. A reply of the moderator or of the human is a plain message and
+/// decides nothing: the message waits until a gate decision. The gate
+/// decisions have their tests in `tests/hub_gate.rs`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reply_of_the_moderator_or_the_human_answers_the_message() {
-    let h = Harness::new().await;
+async fn a_reply_of_the_moderator_or_the_human_decides_nothing() {
+    let mut h = Harness::new().await;
     let room = h.moderated().await;
     let asked = h
         .agent(&room, "impl", draft(&[], "is it done?"))
         .await
         .unwrap();
-    // A reply of another agent decides nothing.
-    h.agent(&room, "reviewer", reply(&["impl"], "no idea", asked.seq))
-        .await
-        .unwrap();
-    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
-    h.sink.take();
-
     let answer = h
         .agent(&room, "lead", reply(&["impl"], "yes", asked.seq))
         .await
         .unwrap();
     assert_eq!(answer.delivered_to, ["impl"]);
-    assert_eq!(h.state(&room, asked.seq).await, RoutingState::Answered);
-    let decision = h.decision(&room, asked.seq).await.unwrap();
-    assert_eq!(decision.action, DecisionAction::Reply);
-    assert_eq!(decision.decided_by, h.id(&room, "lead").await);
-    let views = h.appended(asked.seq);
-    assert_eq!(views.len(), 1);
-    assert_eq!(views[0].routing_state, RoutingState::Answered);
-    assert!(views[0].decision.is_some());
     // The reply itself is a plain message of rule 3.
     assert_eq!(h.state(&room, answer.seq).await, RoutingState::Addressed);
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    assert!(h.decision(&room, asked.seq).await.is_none());
 
-    // The human answers a needs_human message: the count falls.
+    // The reply of the human to a `needs_human` message of a room of an
+    // earlier version: the count does not fall.
     let plain = h.plain().await;
     let asked = h.agent(&plain, "impl", draft(&[], "who?")).await.unwrap();
     assert_eq!(h.needs_human(&plain).await, 1);
-    h.sink.take();
     h.human(&plain, reply(&["impl"], "you", asked.seq))
         .await
         .unwrap();
-    assert_eq!(h.state(&plain, asked.seq).await, RoutingState::Answered);
-    assert_eq!(h.needs_human(&plain).await, 0);
-    // The UI gets the new count in one `RoomChanged` (review of PR #241).
-    assert_eq!(h.room_counts(), [0]);
-    // A second reply decides nothing more.
-    h.human(&plain, reply(&["impl"], "again", asked.seq))
-        .await
-        .unwrap();
-    assert_eq!(h.state(&plain, asked.seq).await, RoutingState::Answered);
+    assert_eq!(h.state(&plain, asked.seq).await, RoutingState::NeedsHuman);
+    assert!(h.decision(&plain, asked.seq).await.is_none());
+    assert_eq!(h.needs_human(&plain).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -896,9 +934,12 @@ async fn a_decided_needs_routing_delivery_does_not_reach_the_moderator() {
     assert_eq!(lead.turn_id, None, "no turn took it");
 }
 
-/// PRD 7.3: "The re-flag starts no turn by itself". The re-flagged delivery
-/// gets no wake, is not in the pending count, and the claim after the turn
-/// gives nothing. The next delivery turn of the moderator takes it.
+/// M5 (`docs/design-m5.md`, sections 4.3 and 5.5): a turn of the moderator
+/// that ends with no gate decision flags the item again, in the transaction
+/// of the finish. The re-flagged row is `pending` and counts in the pending
+/// count, and the hub wakes the moderator: the next claim takes it with the
+/// mark "second time". A second turn with no decision asks for the human.
+/// (M2: the re-flag woke nobody and was not counted.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undecided_message_is_flagged_again_one_time() {
     let h = Harness::new().await;
@@ -913,8 +954,13 @@ async fn an_undecided_message_is_flagged_again_one_time() {
     assert_eq!(lead.state, DeliveryState::Pending);
     assert!(lead.reflagged);
     assert!(lead.needs_routing);
-    assert!(h.link.take_wakes().is_empty(), "the re-flag wakes nobody");
+    assert_eq!(lead.attempts, 0);
     let lead_id = h.id(&room, "lead").await;
+    assert_eq!(
+        h.link.take_wakes(),
+        [lead_id.clone()],
+        "the re-flag wakes the moderator"
+    );
     let counts: Vec<u32> = h
         .sink
         .take()
@@ -924,26 +970,25 @@ async fn an_undecided_message_is_flagged_again_one_time() {
             _ => None,
         })
         .collect();
-    assert_eq!(counts.last(), Some(&0), "{counts:?}");
+    assert_eq!(counts.last(), Some(&1), "{counts:?}");
     let pending = h.store.pending_counts(&room).await.unwrap();
-    assert!(!pending.iter().any(|(member, _)| *member == lead_id));
-    // The claim after the turn takes nothing.
-    assert!(h.claim(&room, "lead", "in-after").await.is_none());
-    assert_eq!(
-        h.deliveries(&room, asked.seq).await[0].1.state,
-        DeliveryState::Pending
-    );
+    assert!(pending.contains(&(lead_id.clone(), 1)), "{pending:?}");
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
 
-    // The next delivery of the moderator brings it, labelled again.
-    h.human(&room, draft(&["lead"], "status?")).await.unwrap();
+    // The claim after the turn takes it, with the mark "second time".
     let batch = h.claim(&room, "lead", "in-2").await.unwrap();
     let seqs: Vec<Seq> = batch.items.iter().map(|item| item.seq).collect();
-    assert_eq!(seqs, [asked.seq, asked.seq + 1]);
+    assert_eq!(seqs, [asked.seq]);
+    assert!(matches!(
+        batch.items[0].routing,
+        ItemRouting::Waits { again: true, .. }
+    ));
     h.finish(&room, "lead", "in-2").await;
+    // One time only: the second turn with no decision asks for the human.
     let lead = &h.deliveries(&room, asked.seq).await[0].1;
     assert_eq!(lead.state, DeliveryState::Done);
     assert!(h.claim(&room, "lead", "in-3").await.is_none());
-    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsRouting);
+    assert_eq!(h.state(&room, asked.seq).await, RoutingState::NeedsHuman);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -985,8 +1030,8 @@ async fn an_undecided_message_goes_to_the_human_at_the_timeout() {
         RoutingState::NeedsHuman
     );
     assert_eq!(h.room_counts(), [1]);
-    // The moderator can still decide it.
-    h.decide_as(&room, "lead", asked.seq, route(&["reviewer"], None))
+    // The moderator can still decide it (M5: with a reason).
+    h.decide_as(&room, "lead", asked.seq, route(&["reviewer"], Some("yours")))
         .await
         .unwrap();
     assert_eq!(h.needs_human(&room).await, 0);
@@ -997,7 +1042,7 @@ async fn a_decided_message_does_not_escalate() {
     let h = Harness::new().await;
     let room = h.moderated().await;
     let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
-    h.decide_as(&room, "lead", asked.seq, route(&["reviewer"], None))
+    h.decide_as(&room, "lead", asked.seq, route(&["reviewer"], Some("yours")))
         .await
         .unwrap();
     h.clock.advance(timeout() * 2);
@@ -1061,7 +1106,7 @@ async fn at_startup_the_messages_of_a_removed_moderator_go_to_the_human_at_once(
         h.room_events(&room).await,
         [RoomEventKind::RoutingEscalated { seq: asked.seq }]
     );
-    // With no moderator, the room uses rule 5 now.
+    // With no moderator, the room uses rule 7 now.
     let next = h.agent(&room, "impl", draft(&[], "anyone?")).await.unwrap();
     assert_eq!(h.state(&room, next.seq).await, RoutingState::NeedsHuman);
     assert_eq!(h.needs_human(&room).await, 2);
@@ -1117,7 +1162,10 @@ async fn continue_delivers_a_capped_message_at_depth_0_one_time() {
     assert_eq!(receipt.delivered_to, ["reviewer"]);
     let message = h.message(&room, capped).await;
     assert_eq!(message.depth, 0);
-    assert_eq!(message.routing_state, RoutingState::Addressed);
+    // M5 (`docs/design-m5.md`, section 16, "Continue"): Continue of a capped
+    // message of an agent for an agent is the gate decision `allow` of the
+    // human, so the message is `routed`.
+    assert_eq!(message.routing_state, RoutingState::Routed);
     assert_eq!(h.delivery_names(&room, capped).await, ["reviewer"]);
     assert_eq!(h.link.take_wakes(), [h.id(&room, "reviewer").await]);
     assert_eq!(
@@ -1132,8 +1180,8 @@ async fn continue_delivers_a_capped_message_at_depth_0_one_time() {
     assert!(matches!(error, HubError::InvalidArguments(_)), "{error:?}");
     assert_eq!(h.delivery_names(&room, capped).await, ["reviewer"]);
 
-    // A capped message with an empty `to` goes to the moderator (rule 4)
-    // and gets a deadline from the Continue.
+    // A capped message with an empty `to` goes to the gate (rule 6) and
+    // gets a deadline from the Continue.
     let capped = seed_capped(&mut h, &room, "impl", &[]).await;
     h.hub.continue_message(room.clone(), capped).await.unwrap();
     assert_eq!(h.state(&room, capped).await, RoutingState::NeedsRouting);
@@ -1184,7 +1232,7 @@ async fn a_route_of_a_deep_message_is_not_capped() {
     })
     .await;
     let receipt = h
-        .decide_as(&room, "lead", 1, route(&["reviewer"], None))
+        .decide_as(&room, "lead", 1, route(&["reviewer"], Some("yours")))
         .await
         .unwrap();
     assert_eq!(receipt.delivered_to, ["reviewer"]);
@@ -1463,23 +1511,24 @@ async fn lead_row(h: &Harness, room: &RoomId, seq: Seq) -> Delivery {
         .unwrap()
 }
 
-/// Review of PR #257, P2-1: a decision of the human (a dismiss, a reply, a
-/// route to another member) closes the re-flagged row of the moderator, with
-/// no turn. A later remove of the moderator thus fails none of them.
+/// Review of PR #257, P2-1: a gate decision of the human (M5: a refusal,
+/// an allow, a redirect to another member) closes the re-flagged row of the
+/// moderator, with no turn. (The M2 reply decision and the remove of the
+/// moderator are removed in M5: `docs/design-m5.md`, sections 9.5 and 13.1.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_decision_of_the_human_closes_the_re_flagged_row_of_the_moderator() {
     let h = Harness::new().await;
     let room = h.moderated().await;
-    let dismissed = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
-    let answered = h
-        .agent(&room, "reviewer", draft(&[], "and who?"))
+    let refused = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
+    let allowed = h
+        .agent(&room, "reviewer", draft(&["impl"], "and who?"))
         .await
         .unwrap();
     let routed = h
         .agent(&room, "impl", draft(&[], "which one?"))
         .await
         .unwrap();
-    let seqs = [dismissed.seq, answered.seq, routed.seq];
+    let seqs = [refused.seq, allowed.seq, routed.seq];
     h.claim(&room, "lead", "in-1").await.unwrap();
     h.finish(&room, "lead", "in-1").await;
     for seq in seqs {
@@ -1488,10 +1537,10 @@ async fn a_decision_of_the_human_closes_the_re_flagged_row_of_the_moderator() {
         assert!(row.reflagged, "#{seq}");
     }
 
-    h.decide_as(&room, "human", dismissed.seq, dismiss("not needed"))
+    h.decide_as(&room, "human", refused.seq, dismiss("not needed"))
         .await
         .unwrap();
-    h.human(&room, reply(&["reviewer"], "you do", answered.seq))
+    h.decide_as(&room, "human", allowed.seq, DecisionDraft::Allow)
         .await
         .unwrap();
     h.decide_as(&room, "human", routed.seq, route(&["reviewer"], None))
@@ -1502,24 +1551,18 @@ async fn a_decision_of_the_human_closes_the_re_flagged_row_of_the_moderator() {
         assert_eq!(row.state, DeliveryState::Done, "#{seq}");
         assert_eq!(row.turn_id, None, "#{seq}: no turn took it");
     }
-
-    h.sink.take();
     let lead = h.id(&room, "lead").await;
-    h.hub.remove_member(lead.clone()).await.unwrap();
-    for seq in seqs {
-        assert!(
-            h.appended(seq)
-                .iter()
-                .all(|view| !view.failed_for.contains(&lead)),
-            "#{seq}"
-        );
-        assert_eq!(lead_row(&h, &room, seq).await.state, DeliveryState::Done);
-    }
+    let pending = h.store.pending_counts(&room).await.unwrap();
+    assert!(
+        pending.iter().all(|(member, _)| *member != lead),
+        "{pending:?}"
+    );
 }
 
-/// A route of a re-flagged message to the moderator makes one routed row,
-/// and the pending count of the moderator grows by one (the re-flagged row
-/// was not counted).
+/// A route of a re-flagged message to the moderator makes one routed row.
+/// M5 (`docs/design-m5.md`, section 4.3): the re-flagged row counts as
+/// pending, and the routed row takes its place, so the pending count of the
+/// moderator stays 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_of_a_re_flagged_message_to_the_moderator_counts_one_pending_row() {
     let h = Harness::new().await;
@@ -1527,11 +1570,18 @@ async fn a_route_of_a_re_flagged_message_to_the_moderator_counts_one_pending_row
     let asked = h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
     h.claim(&room, "lead", "in-1").await.unwrap();
     h.finish(&room, "lead", "in-1").await;
+    let lead = h.id(&room, "lead").await;
+    assert!(
+        h.store
+            .pending_counts(&room)
+            .await
+            .unwrap()
+            .contains(&(lead.clone(), 1))
+    );
     h.sink.take();
     h.decide_as(&room, "human", asked.seq, route(&["lead"], Some("yours")))
         .await
         .unwrap();
-    let lead = h.id(&room, "lead").await;
     let counts: Vec<u32> = h
         .sink
         .take()
@@ -1549,10 +1599,12 @@ async fn a_route_of_a_re_flagged_message_to_the_moderator_counts_one_pending_row
     assert_eq!(batch.items.len(), 1);
 }
 
-/// Review of PR #257, P3-1: a retry that returns a re-flagged row and a new
-/// row adds only the new row to the pending count, as `pending_counts` does.
+/// Review of PR #257, P3-1: the count of the events after a retry is the
+/// count of `pending_counts`. M5 (`docs/design-m5.md`, section 4.3): the
+/// re-flagged row counts as pending, so a retry that returns it and a new
+/// row gives 2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retry_counts_no_re_flagged_row_as_pending() {
+async fn a_retry_counts_the_re_flagged_row_as_pending() {
     let h = Harness::new().await;
     let room = h.moderated().await;
     h.agent(&room, "impl", draft(&[], "who?")).await.unwrap();
@@ -1591,6 +1643,6 @@ async fn a_retry_counts_no_re_flagged_row_as_pending() {
         .into_iter()
         .find(|(member, _)| *member == lead)
         .map_or(0, |(_, count)| count);
-    assert_eq!(store_count, 1);
+    assert_eq!(store_count, 2);
     assert_eq!(counts.last(), Some(&store_count), "{counts:?}");
 }

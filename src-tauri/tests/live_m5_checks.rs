@@ -124,7 +124,7 @@ use ai_chatrooms::bus_mcp::tokens::redact_token_paths;
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::drivers::codex::protocol as codex_proto;
 use ai_chatrooms::drivers::fake::{
-    FakeCall, FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn,
+    FakeCall, FakeControl, FakeDecision, FakeProvider, FakeScript, FakeStep, FakeTurn,
 };
 use ai_chatrooms::drivers::{
     AgentDriver, Decision, DriverEvent, DriverFactory, ErrorKind, LaunchConfig, claude, codex,
@@ -2137,6 +2137,9 @@ async fn group_moderator(
     let cwd = ctx.moderator_dir(group)?;
     if let (Some(fake), Some(case)) = (&side.fake, ctx.dry) {
         fake.script(&side.rig.member(LEAD), dry_moderator_script(case, provider));
+        // The fake allows each gate item that no step decides (issue 4.1
+        // of M5). The scripts of this file decide with their own steps.
+        fake.set_decision(&side.rig.member(LEAD), FakeDecision::Nothing);
     }
     let cfg = ctx.moderator_config(side, &cwd, small_card());
     let (mut agent, took) = match start_agent(ctx, side, group, &cfg).await {

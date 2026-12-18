@@ -459,7 +459,19 @@ async fn one_turn_logged(rust_log: &str) -> String {
             }],
             base_branch: None,
             settings: Default::default(),
-            moderator: None,
+            // M5 (`docs/design-m5.md`, section 13.1): each room has a
+            // moderator.
+            moderator: Some(ai_chatrooms::model::NewModerator {
+                name: "moderator".into(),
+                settings: ai_chatrooms::model::ModeratorSettings {
+                    provider: ProviderId::from(FAKE),
+                    model: None,
+                    effort: None,
+                    prompt: String::new(),
+                    context_policy: None,
+                    compact_threshold: None,
+                },
+            }),
         })
         .await
         .unwrap();

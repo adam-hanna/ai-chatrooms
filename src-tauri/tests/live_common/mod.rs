@@ -751,7 +751,21 @@ impl Rig {
                 .collect(),
             base_branch: None,
             settings: Default::default(),
-            moderator: None,
+            // M5 (`docs/design-m5.md`, section 13.1): a create needs a
+            // moderator. The rig starts no actor (`NoLink`), so this row
+            // never runs: a message of an agent to another agent waits at the
+            // gate. A live test that needs such a delivery must decide it.
+            moderator: Some(ai_chatrooms::model::NewModerator {
+                name: "rig-moderator".to_owned(),
+                settings: ai_chatrooms::model::ModeratorSettings {
+                    provider: provider.clone(),
+                    model: None,
+                    effort: None,
+                    prompt: String::new(),
+                    context_policy: None,
+                    compact_threshold: None,
+                },
+            }),
         };
         let snapshot = hub.create_room(spec).await.unwrap();
         let agents = agents

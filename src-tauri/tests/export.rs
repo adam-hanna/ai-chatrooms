@@ -774,7 +774,7 @@ async fn delete_room_refuses_a_room_that_is_not_closed() {
         }],
         base_branch: None,
         settings: Default::default(),
-        moderator: None,
+        moderator: Some(moderator_of(P_FAKE)),
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id.clone();
@@ -1057,7 +1057,7 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
         }],
         base_branch: None,
         settings: Default::default(),
-        moderator: None,
+        moderator: Some(moderator_of(PROVIDER_ID)),
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id.clone();
@@ -1133,4 +1133,20 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
         .await
         .expect("no task of the core is left");
     assert!(processes.live_children().is_empty());
+}
+
+/// M5 (`docs/design-m5.md`, section 13.1): each room has a moderator. It
+/// runs on the provider of the agents of the test.
+fn moderator_of(provider: &str) -> ai_chatrooms::model::NewModerator {
+    ai_chatrooms::model::NewModerator {
+        name: "moderator".to_owned(),
+        settings: ai_chatrooms::model::ModeratorSettings {
+            provider: ProviderId::from(provider),
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            context_policy: None,
+            compact_threshold: None,
+        },
+    }
 }

@@ -18,14 +18,24 @@
 //!
 //! The six steps of section 12.1:
 //!
-//! 1. Room A: a moderator and 4 workers, worktrees on. Room B: 3 agents, no
-//!    moderator, worktrees off, depth cap 4. Each agent reaches `idle`, and
-//!    each worktree of room A exists on its branch.
-//! 2. An unaddressed message in room A: the moderator routes it, the decision
-//!    is in `read_messages`, and the worker gets the routed-by header and
-//!    answers.
+//! 1. Room A: a moderator and 4 workers, worktrees on. Room B: 3 agents and
+//!    a moderator that allows each gate item, worktrees off, depth cap 4.
+//!    Each agent reaches `idle`, and each worktree of room A exists on its
+//!    branch.
+//! 2. An unaddressed message of an agent in room A: the moderator redirects
+//!    it, the gate decision is in `read_messages`, the sender gets the
+//!    decision notice, and the worker gets the routed-by header and answers.
 //! 3. Two agents of room B reply to each other for ever. The depth cap stops
 //!    the loop, and Continue delivers the capped message at depth 0.
+//!
+//! M5 (`docs/design-m5.md`, sections 4.1 and 13.1): each room has a
+//! moderator, and each message of an agent to another agent waits at the
+//! gate. The M2 rule 4 (the human to nobody goes to the moderator for a
+//! routing decision) does not exist in M5: a message of the human is never a
+//! gate item. So step 2 starts with a message of an agent to nobody (rule 6).
+//! The moderator of room A is the marked agent `lead` (`NewRoom::upgraded`),
+//! with no worktree (section 10.1). The moderator of room B runs on its own
+//! fake provider with no script, so it allows each gate item.
 //! 4. An agent joins room A with the catch-up "last 5 messages". The other
 //!    agents get the roster line at their next turn. The new agent answers.
 //! 5. A turn of room A and a turn of room B run at the same time.
@@ -64,6 +74,10 @@ use serde_json::json;
 
 const PROVIDER_A: &str = "fake-a";
 const PROVIDER_B: &str = "fake-b";
+/// The provider of the moderator of room B. It has no script.
+const PROVIDER_M: &str = "fake-m";
+/// The moderator of room B.
+const MODERATOR_B: &str = "moderator";
 
 const ROOM_A: &str = "room-a";
 const ROOM_B: &str = "room-b";
@@ -95,6 +109,7 @@ const LOOP_TURNS: usize = 20;
 
 /// The texts of the scenario. Each body is unique, so that no send meets the
 /// duplicate check and the test finds each message by its body.
+const W4_ASK: &str = "w4: ask who can fix the invoice totals.";
 const UNADDRESSED: &str = "Who can fix the invoice totals?";
 const ROUTE_NOTE: &str = "you own the invoices";
 const W1_ANSWER: &str = "w1: the invoice totals are fixed.";
@@ -148,7 +163,7 @@ fn scripts() -> Vec<(&'static str, &'static str, FakeScript)> {
     let wait = |gate: &str| FakeStep::Wait(gate.to_owned());
     let route = FakeStep::Tool {
         tool: "redirect".to_owned(),
-        args: json!({"seq": 1, "to": ["w1"], "reason": ROUTE_NOTE}),
+        args: json!({"seq": 2, "to": ["w1"], "reason": ROUTE_NOTE}),
     };
     let ping = (1..=LOOP_TURNS)
         .map(|index| FakeTurn::new(vec![send(PONG, &ping_body(index))]))
@@ -176,7 +191,15 @@ fn scripts() -> Vec<(&'static str, &'static str, FakeScript)> {
             "w3",
             script(vec![FakeTurn::new(vec![send("human", W3_ANSWER)])]),
         ),
-        (ROOM_A, "w4", FakeScript::default()),
+        (
+            ROOM_A,
+            "w4",
+            script(vec![FakeTurn::new(vec![FakeStep::Send {
+                to: Vec::new(),
+                body: UNADDRESSED.to_owned(),
+                kind: None,
+            }])]),
+        ),
         (
             ROOM_A,
             LATE,
@@ -267,6 +290,8 @@ struct Harness {
     provider_a: Arc<FakeProvider>,
     b: FakeControl,
     provider_b: Arc<FakeProvider>,
+    m: FakeControl,
+    provider_m: Arc<FakeProvider>,
     bus: Arc<HttpFakeBus>,
 }
 
@@ -274,9 +299,11 @@ impl Harness {
     fn new(root: &Path) -> Self {
         let (provider_a, a) = FakeProvider::new(PROVIDER_A);
         let (provider_b, b) = FakeProvider::new(PROVIDER_B);
+        let (provider_m, m) = FakeProvider::new(PROVIDER_M);
         let bus = Arc::new(HttpFakeBus::default());
         a.bus(bus.clone() as Arc<dyn FakeBus>);
         b.bus(bus.clone() as Arc<dyn FakeBus>);
+        m.bus(bus.clone() as Arc<dyn FakeBus>);
         for (room, name, script) in scripts() {
             let control = if provider_of(name) == PROVIDER_A {
                 &a
@@ -295,6 +322,8 @@ impl Harness {
             provider_a,
             b,
             provider_b,
+            m,
+            provider_m,
             bus,
         }
     }
@@ -315,17 +344,23 @@ impl Harness {
             vec![
                 self.provider_a.clone() as Arc<dyn DriverFactory>,
                 self.provider_b.clone() as Arc<dyn DriverFactory>,
+                self.provider_m.clone() as Arc<dyn DriverFactory>,
             ],
             self.sink.clone() as Arc<dyn EventSink>,
             // The agent environment is also the environment of git.
             ProviderOptions::for_fake_providers(
                 self.git_env.clone(),
-                &[ProviderId::from(PROVIDER_A), ProviderId::from(PROVIDER_B)],
+                &[
+                    ProviderId::from(PROVIDER_A),
+                    ProviderId::from(PROVIDER_B),
+                    ProviderId::from(PROVIDER_M),
+                ],
             ),
         );
         let core = Core::start_with(config).await.unwrap();
         self.a.hold_core_token(core.weak_token());
         self.b.hold_core_token(core.weak_token());
+        self.m.hold_core_token(core.weak_token());
         core
     }
 
@@ -368,7 +403,7 @@ impl Harness {
         tokio::time::timeout(WAIT, core.abort())
             .await
             .expect("no task of the core is left after the shutdown");
-        for fake in [&self.a, &self.b] {
+        for fake in [&self.a, &self.b, &self.m] {
             assert_eq!(fake.live_tasks(), 0);
             assert_eq!(fake.violations(), Vec::<String>::new());
         }
@@ -454,7 +489,9 @@ async fn create_room(
     agents: Vec<NewAgent>,
     settings: RoomSettings,
 ) -> (RoomId, HashMap<String, MemberId>) {
-    let spec = NewRoom {
+    // M5: the marked agent moves to `moderator`. A room with no marked agent
+    // gets the moderator of room B, on its own fake provider.
+    let mut spec = NewRoom {
         name: name.to_owned(),
         brief: format!("The brief of {name}."),
         repo_path: repo.to_string_lossy().into_owned(),
@@ -462,7 +499,21 @@ async fn create_room(
         base_branch: None,
         settings,
         moderator: None,
-    };
+    }
+    .upgraded();
+    if spec.moderator.is_none() {
+        spec.moderator = Some(ai_chatrooms::model::NewModerator {
+            name: MODERATOR_B.to_owned(),
+            settings: ai_chatrooms::model::ModeratorSettings {
+                provider: ProviderId::from(PROVIDER_M),
+                model: None,
+                effort: None,
+                prompt: prompt_of(name, MODERATOR_B),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        });
+    }
     let snapshot = create_room_with(core, spec).await.unwrap();
     let ids = snapshot
         .members
@@ -710,7 +761,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
 
     // -----------------------------------------------------------------
     // Step 1: room A (5 agents, a moderator, worktrees on) and room B
-    // (3 agents, no moderator, worktrees off, depth cap 4).
+    // (3 agents and a moderator, worktrees off, depth cap 4).
     // -----------------------------------------------------------------
     let mut a_agents = vec![agent(ROOM_A, LEAD, true, true)];
     a_agents.extend(WORKERS.iter().map(|name| agent(ROOM_A, name, false, true)));
@@ -725,8 +776,8 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         ..RoomSettings::default()
     };
     let (room_b, b_ids) = create_room(&core, ROOM_B, &repo, b_agents, b_settings).await;
-    assert_eq!(a_ids.len(), 6, "the human and 5 agents");
-    assert_eq!(b_ids.len(), 4, "the human and 3 agents");
+    assert_eq!(a_ids.len(), 6, "the human, the moderator and 4 workers");
+    assert_eq!(b_ids.len(), 5, "the human, the moderator and 3 agents");
     h.wait_at_rest(&core, &room_a).await;
     h.wait_at_rest(&core, &room_b).await;
 
@@ -742,10 +793,15 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     }
 
     // Each worktree of room A exists on its branch, and is the working
-    // directory of its agent. Room B has no worktree.
+    // directory of its agent. Room B has no worktree. M5 (section 10.1): the
+    // moderator has no worktree, also when its spec asked for one.
     let mut a_names: Vec<&str> = vec![LEAD];
     a_names.extend(WORKERS);
-    assert_worktrees(&h, &core, &room_a, &repo, &a_names).await;
+    let mut a_workers: Vec<&str> = WORKERS.to_vec();
+    assert_worktrees(&h, &core, &room_a, &repo, &a_workers).await;
+    let lead_view = member(&core, &room_a, LEAD).await;
+    assert!(lead_view.is_moderator);
+    assert_eq!((lead_view.worktree_path, lead_view.branch), (None, None));
     for name in [PING, PONG, THIRD] {
         let view = member(&core, &room_b, name).await;
         assert_eq!((view.worktree_path, view.branch), (None, None), "{name}");
@@ -754,40 +810,64 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     }
 
     // -----------------------------------------------------------------
-    // Step 2: an unaddressed message; the moderator routes it to w1.
+    // Step 2: an unaddressed message of an agent; the moderator redirects
+    // it to w1 (M5, rule 6 and the gate decision `redirect`).
     // -----------------------------------------------------------------
-    assert_eq!(post(&core, &room_a, &[], UNADDRESSED).await, 1);
+    assert_eq!(post(&core, &room_a, &["w4"], W4_ASK).await, 1);
     h.eventually("the answer of w1", async || {
-        messages(&core, &room_a).await.len() >= 2
+        messages(&core, &room_a)
+            .await
+            .iter()
+            .any(|m| m.body == W1_ANSWER)
     })
     .await;
     h.wait_at_rest(&core, &room_a).await;
 
+    // #1 the task of w4, #2 the message of w4 to nobody, #3 the decision
+    // notice to w4, #4 the answer of w1.
     let log = messages(&core, &room_a).await;
-    assert_eq!(log.len(), 2, "the message and the answer of w1 only");
-    let routed = &log[0];
+    assert_eq!(log.len(), 4, "the task, the message, the notice, the answer");
+    let routed = &log[1];
+    assert_eq!(
+        (routed.seq, &routed.from, routed.body.as_str()),
+        (2, &a_ids["w4"], UNADDRESSED)
+    );
+    assert!(routed.to.is_empty());
+    assert_eq!(routed.depth, 1);
     assert_eq!(routed.routing_state, RoutingState::Routed);
-    let decision = routed.decision.as_ref().expect("the decision of #1");
+    let decision = routed.decision.as_ref().expect("the decision of #2");
     assert_eq!(decision.decided_by, a_ids[LEAD]);
-    assert_eq!(decision.action, DecisionAction::Route);
+    assert_eq!(decision.action, DecisionAction::Redirect);
     assert_eq!(decision.to, vec![a_ids["w1"].clone()]);
     assert_eq!(decision.note.as_deref(), Some(ROUTE_NOTE));
+    assert_eq!(decision.notice_seq, Some(3));
     assert_eq!(
-        delivery(&core, &room_a, 1, &a_ids[LEAD]).await,
+        delivery(&core, &room_a, 2, &a_ids[LEAD]).await,
         Some(DeliveryState::Done)
     );
     assert_eq!(
-        delivery(&core, &room_a, 1, &a_ids["w1"]).await,
+        delivery(&core, &room_a, 2, &a_ids["w1"]).await,
         Some(DeliveryState::Done)
     );
-    let answer = &log[1];
+    // The decision notice goes to the sender only (section 5.4).
+    let notice = &log[2];
+    assert_eq!(notice.seq, 3);
+    assert_eq!(notice.kind, ai_chatrooms::model::MessageKind::Decision);
+    assert_eq!(notice.to, vec![a_ids["w4"].clone()]);
+    assert!(notice.body.contains("#2"), "{}", notice.body);
+    assert!(notice.body.contains(ROUTE_NOTE), "{}", notice.body);
+    assert_eq!(
+        delivery(&core, &room_a, 3, &a_ids["w4"]).await,
+        Some(DeliveryState::Done)
+    );
+    let answer = &log[3];
     assert_eq!(
         (answer.seq, &answer.from, answer.body.as_str()),
-        (2, &a_ids["w1"], W1_ANSWER)
+        (4, &a_ids["w1"], W1_ANSWER)
     );
     assert_eq!(answer.to, vec![a_ids["human"].clone()]);
-    // The moderator got #1 as a gate item (design-m5 11.3); w1 got it with the
-    // routed-by header and the note.
+    // The moderator got #2 as a gate item (design-m5 11.3); w1 got it with
+    // the routed-by header and the reason.
     assert_turn_input(
         &prompts(&h.a, &a_ids[LEAD])[1],
         ROOM_A,
@@ -795,8 +875,8 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         1,
         None,
         &[Item {
-            routing: ", to nobody, depth 0, waits for your decision".to_owned(),
-            ..Item::plain(1, "human", UNADDRESSED)
+            routing: ", to nobody, depth 1, waits for your decision".to_owned(),
+            ..Item::plain(2, "w4", UNADDRESSED)
         }],
     );
     assert_turn_input(
@@ -807,11 +887,10 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         None,
         &[Item {
             routing: format!(", routed to you by \"{LEAD}\" (\"{ROUTE_NOTE}\")"),
-            ..Item::plain(1, "human", UNADDRESSED)
+            ..Item::plain(2, "w4", UNADDRESSED)
         }],
     );
-    // The moderator called `redirect` over HTTP (the M5 name of `route`:
-    // `docs/design-m5.md`, section 9.5).
+    // The moderator called `redirect` over HTTP.
     let routes: Vec<_> = h
         .bus
         .calls()
@@ -821,7 +900,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     assert_eq!(routes.len(), 1);
     assert_eq!(
         routes[0].2.as_ref().unwrap(),
-        &json!({"seq": 1, "delivered_to": ["w1"], "to_human": false})
+        &json!({"seq": 2, "delivered_to": ["w1"], "to_human": false, "notice_seq": 3})
     );
 
     // -----------------------------------------------------------------
@@ -885,7 +964,14 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     h.wait_at_rest(&core, &room_b).await;
     let continued = message(&core, &room_b, capped).await;
     assert_eq!(continued.depth, 0);
-    assert_eq!(continued.routing_state, RoutingState::Addressed);
+    // M5 (section 16): Continue of a message of an agent to an agent is the
+    // gate decision `allow` of the human.
+    assert_eq!(continued.routing_state, RoutingState::Routed);
+    let decision = continued.decision.as_ref().expect("the decision of Continue");
+    assert_eq!(
+        (decision.action, &decision.decided_by),
+        (DecisionAction::Allow, &b_ids["human"])
+    );
     assert_eq!(
         delivery(&core, &room_b, capped, &b_ids[PONG]).await,
         Some(DeliveryState::Done)
@@ -949,10 +1035,13 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     h.wait_at_rest(&core, &room_b).await;
     let w3_task = post(&core, &room_a, &["w3"], W3_TASK).await;
     h.eventually("the answer of w3", async || {
-        messages(&core, &room_a).await.len() >= 6
+        messages(&core, &room_a).await.len() >= 8
     })
     .await;
     h.wait_at_rest(&core, &room_a).await;
+    // #3 is the decision notice of step 2: its body is not a text of the
+    // test.
+    let notice_body = message(&core, &room_a, 3).await.body;
     let log_a: Vec<(i64, String)> = messages(&core, &room_a)
         .await
         .iter()
@@ -961,7 +1050,9 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     assert_eq!(
         log_a,
         [
+            W4_ASK,
             UNADDRESSED,
+            notice_body.as_str(),
             W1_ANSWER,
             OVERLAP_A,
             W2_ANSWER,
@@ -973,7 +1064,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         .map(|(index, body)| (index as i64 + 1, (*body).to_owned()))
         .collect::<Vec<_>>()
     );
-    assert_eq!(w3_task, 5);
+    assert_eq!(w3_task, 7);
 
     // -----------------------------------------------------------------
     // Step 4: late joins room A with the catch-up "last 5 messages".
@@ -1006,7 +1097,8 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     );
     let snapshot = get_room_with(&core, room_a.clone()).await.unwrap();
     let roster = roster_line(&snapshot.members);
-    // The first turn of late holds #2 to #6 (not #1) in the catch-up form.
+    // The first turn of late holds #4 to #8 (not #1 to #3) in the catch-up
+    // form.
     let late_prompts = prompts(&h.b, &late);
     assert_eq!(late_prompts.len(), 1);
     assert_catch_up(
@@ -1014,18 +1106,20 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         ROOM_A,
         &roster,
         &[
-            Item::plain(2, "w1", W1_ANSWER),
-            Item::plain(3, "human", OVERLAP_A),
-            Item::plain(4, "w2", W2_ANSWER),
-            Item::plain(5, "human", W3_TASK),
-            Item::plain(6, "w3", W3_ANSWER),
+            Item::plain(4, "w1", W1_ANSWER),
+            Item::plain(5, "human", OVERLAP_A),
+            Item::plain(6, "w2", W2_ANSWER),
+            Item::plain(7, "human", W3_TASK),
+            Item::plain(8, "w3", W3_ANSWER),
         ],
     );
-    // Joining starts no turn for the other agents.
+    // Joining starts no turn for the other agents. w4 had the turns of its
+    // task (#1) and of the decision notice (#3).
     for name in a_names.iter() {
         let count = prompts(h.control(name), &a_ids[*name]).len();
         let expected = match *name {
             LEAD | "w1" | "w2" | "w3" => 2,
+            "w4" => 3,
             _ => 1,
         };
         assert_eq!(count, expected, "{name}");
@@ -1153,6 +1247,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     h.wait_state(&core, &room_a, "w4", MemberState::Held).await;
     h.wait_state(&core, &room_a, LATE, MemberState::Held).await;
     a_names.push(LATE);
+    a_workers.push(LATE);
     let mut sessions = HashMap::new();
     let mut calls_before = HashMap::new();
     for name in &a_names {
@@ -1252,7 +1347,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     assert!(events.contains(&RoomEventKind::Reopened));
 
     // Each worktree of room A, also the one of late, is still on its branch.
-    assert_worktrees(&h, &core, &room_a, &repo, &a_names).await;
+    assert_worktrees(&h, &core, &room_a, &repo, &a_workers).await;
 
     h.shut_down(&core).await;
 }

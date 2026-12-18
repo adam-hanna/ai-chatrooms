@@ -132,12 +132,36 @@ impl Sink {
 }
 
 // ---------------------------------------------------------------------------
+// The moderators: the faults of a test spare them.
+// ---------------------------------------------------------------------------
+
+/// M5 (`docs/design-m5.md`, section 13.1): each room has a moderator, and
+/// its actor runs next to the actors of the agents. The faults of this file
+/// (of the bus, the factory, the driver and the hub proxy) are for the
+/// agents of a test, so they spare the moderator. The proxy adds each member
+/// that sends `UpgradeRoomOf`: the actor of a moderator sends it first,
+/// before it issues a bus URL, makes a driver or claims (section 13.6).
+#[derive(Default)]
+struct Moderators(Mutex<std::collections::HashSet<MemberId>>);
+
+impl Moderators {
+    fn add(&self, member: &MemberId) {
+        self.0.lock().unwrap().insert(member.clone());
+    }
+
+    fn contains(&self, member: &MemberId) -> bool {
+        self.0.lock().unwrap().contains(member)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The bus: tokens in memory, and the tool `send` through the real hub.
 // ---------------------------------------------------------------------------
 
 struct TestBus {
     hub: HubHandle,
     progress: Progress,
+    moderators: Arc<Moderators>,
     state: Mutex<BusState>,
     /// Bumped at each call of the tool `members`, for the slow store test.
     members_calls: AtomicUsize,
@@ -191,7 +215,7 @@ impl BusEndpoints for TestBus {
     }
 
     fn issue(&self, member: &MemberRef) -> Result<BusUrl, BusError> {
-        if take_one(&self.fail_issues) {
+        if !self.moderators.contains(&member.member) && take_one(&self.fail_issues) {
             self.progress.bump();
             return Err(BusError::NoRandom("a test fault".to_owned()));
         }
@@ -258,6 +282,37 @@ impl FakeBus for TestBus {
                     "to_human": receipt.to_human,
                 }))
             }
+            // M5 (`docs/design-m5.md`, section 7.2): the gate decisions of
+            // the moderator, through the real hub.
+            "allow" | "redirect" | "refuse" => {
+                let names = |key: &str| {
+                    args[key]
+                        .as_array()
+                        .map(|names| {
+                            names
+                                .iter()
+                                .filter_map(|name| name.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let reason = args["reason"].as_str().map(str::to_owned);
+                let draft = match tool {
+                    "allow" => ai_chatrooms::model::DecisionDraft::Allow,
+                    "redirect" => ai_chatrooms::model::DecisionDraft::Redirect {
+                        to: names("to"),
+                        reason,
+                    },
+                    _ => ai_chatrooms::model::DecisionDraft::Refuse { reason },
+                };
+                let seq = args["seq"].as_i64().unwrap_or_default();
+                let receipt = self
+                    .hub
+                    .decide(PostOrigin::Member(member.member), member.room, seq, draft)
+                    .await
+                    .map_err(|error| ToolError::new(error.to_string()))?;
+                Ok(json!({ "seq": seq, "receipt": format!("{receipt:?}") }))
+            }
             "members" => {
                 self.members_calls.fetch_add(1, Ordering::SeqCst);
                 self.progress.bump();
@@ -286,6 +341,8 @@ impl FakeBus for TestBus {
 /// calls that it gets), and puts each break in `violations`.
 struct TestFactory {
     inner: Arc<FakeProvider>,
+    /// The driver of a moderator is the fake with no fault.
+    moderators: Arc<Moderators>,
     fail_creates: AtomicU32,
     hold_creates: watch::Sender<bool>,
     knobs: Arc<DriverKnobs>,
@@ -346,6 +403,9 @@ impl DriverFactory for TestFactory {
     }
 
     async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
+        if self.moderators.contains(&ctx.member) {
+            return self.inner.create(ctx).await;
+        }
         let mut hold = self.hold_creates.subscribe();
         let _ = hold.wait_for(|held| !*held).await;
         if take_one(&self.fail_creates) {
@@ -630,11 +690,40 @@ fn injected() -> HubError {
     HubError::Store(StoreError::Corrupt("a test fault".to_owned()))
 }
 
-fn spawn_hub_proxy(real: HubHandle, faults: Arc<HubFaults>, progress: Progress) -> HubHandle {
+fn spawn_hub_proxy(
+    real: HubHandle,
+    faults: Arc<HubFaults>,
+    moderators: Arc<Moderators>,
+    progress: Progress,
+) -> HubHandle {
     let (proxy, mut rx) = HubHandle::channel(256);
     tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
             match command {
+                // The commands of a moderator pass with no fault.
+                HubCommand::ClaimDeliveries {
+                    member,
+                    input,
+                    reply,
+                } if moderators.contains(&member) => {
+                    let _ = reply.send(real.claim_deliveries(member, input).await);
+                }
+                HubCommand::FinishInputs {
+                    member,
+                    inputs,
+                    turn,
+                    outcome,
+                    reply,
+                } if moderators.contains(&member) => {
+                    let _ = reply.send(real.finish_inputs(member, inputs, turn, outcome).await);
+                }
+                HubCommand::SetMemberStatus {
+                    member,
+                    status,
+                    reply,
+                } if moderators.contains(&member) => {
+                    let _ = reply.send(real.set_member_status(member, status).await);
+                }
                 HubCommand::ClaimDeliveries {
                     member,
                     input,
@@ -691,7 +780,13 @@ fn spawn_hub_proxy(real: HubHandle, faults: Arc<HubFaults>, progress: Progress) 
                     real.shutdown().await;
                     let _ = reply.send(());
                 }
-                // The M2 commands: the M1 supervisor sends none of them.
+                // M5 (`docs/design-m5.md`, section 13.6): the actor of the
+                // moderator calls it before each launch.
+                HubCommand::UpgradeRoomOf { member, reply } => {
+                    moderators.add(&member);
+                    let _ = reply.send(real.upgrade_room_of(member).await);
+                }
+                // The other M2 commands: the supervisor sends none of them.
                 other => panic!("the supervisor sent an M2 hub command: {other:?}"),
             }
             progress.bump();
@@ -793,7 +888,13 @@ impl Harness {
             None => ai_chatrooms::hub::spawn_hub(writer, store.clone(), link, Arc::clone(&events)),
         };
         let faults = Arc::new(HubFaults::default());
-        let proxy = spawn_hub_proxy(hub.clone(), Arc::clone(&faults), progress.clone());
+        let moderators = Arc::new(Moderators::default());
+        let proxy = spawn_hub_proxy(
+            hub.clone(),
+            Arc::clone(&faults),
+            Arc::clone(&moderators),
+            progress.clone(),
+        );
 
         let (inner, fake) = FakeProvider::new(FAKE);
         if let Some(script) = config.default_script {
@@ -807,6 +908,7 @@ impl Harness {
         }
         let factory = Arc::new(TestFactory {
             inner,
+            moderators: Arc::clone(&moderators),
             fail_creates: AtomicU32::new(0),
             hold_creates: watch::Sender::new(false),
             knobs: Arc::new(DriverKnobs::default()),
@@ -814,6 +916,7 @@ impl Harness {
         let bus = Arc::new(TestBus {
             hub: hub.clone(),
             progress: progress.clone(),
+            moderators,
             state: Mutex::new(BusState::default()),
             members_calls: AtomicUsize::new(0),
             fail_issues: AtomicU32::new(0),
@@ -985,7 +1088,19 @@ impl Harness {
             // Some tests post the same body two times on purpose. The
             // duplicate check (PRD 7.5, #220) has its own tests.
             settings,
-            moderator: None,
+            // M5 (`docs/design-m5.md`, section 13.1): each room has a
+            // moderator. The fake moderator allows each gate item.
+            moderator: Some(ai_chatrooms::model::NewModerator {
+                name: MODERATOR.to_owned(),
+                settings: ai_chatrooms::model::ModeratorSettings {
+                    provider: ProviderId::from(FAKE),
+                    model: None,
+                    effort: None,
+                    prompt: prompt_of(MODERATOR),
+                    context_policy: None,
+                    compact_threshold: None,
+                },
+            }),
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let ids = snapshot
@@ -1194,6 +1309,9 @@ impl ai_chatrooms::hub::SupervisorLink for NoLink {
     fn wake(&self, _member: MemberId) {}
     fn stop_member(&self, _member: MemberId, _end_session: bool) {}
 }
+
+/// M5: the name of the moderator of each room of [`Harness::room`].
+const MODERATOR: &str = "moderator";
 
 fn uuid_like() -> String {
     ai_chatrooms::model::InputId::new_v7().to_string()
@@ -2046,7 +2164,8 @@ async fn a_provider_that_is_not_found_gives_provider_not_found_and_no_driver() {
         h.status(a).await.error.unwrap().kind,
         MemberErrorKind::ProviderNotFound
     );
-    assert!(h.fake.members().is_empty());
+    // The moderator of the fake provider has its driver; `a` has none.
+    assert!(!h.fake.members().contains(a));
     h.finish().await;
 }
 
@@ -2115,7 +2234,8 @@ async fn a_failed_create_gives_other_and_retry_starts() {
     h.wait_state(a, MemberState::Error).await;
     let error = h.status(a).await.error.unwrap();
     assert_eq!(error.kind, MemberErrorKind::Other);
-    assert!(h.fake.members().is_empty(), "no driver");
+    // The moderator has its driver (the fault spares it); `a` has none.
+    assert!(!h.fake.members().contains(a), "no driver");
     // The token of the failed launch is revoked.
     h.eventually("the revoke", async || h.bus.revoked(a) == 1)
         .await;
@@ -3863,7 +3983,8 @@ async fn a_bus_url_that_cannot_be_issued_gives_other_and_no_driver() {
         "{}",
         error.message
     );
-    assert!(h.fake.members().is_empty(), "no driver is made");
+    // The moderator has its driver (the fault spares it); `a` has none.
+    assert!(!h.fake.members().contains(a), "no driver is made");
     h.supervisor.retry(a.clone()).await.unwrap();
     h.wait_state(a, MemberState::Idle).await;
     h.finish().await;

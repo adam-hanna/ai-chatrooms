@@ -83,7 +83,29 @@ impl Link {
     fn take_wakes(&self) -> Vec<MemberId> {
         std::mem::take(&mut *self.wakes.lock().unwrap_or_else(PoisonError::into_inner))
     }
+
+    /// The count of wakes now.
+    fn len(&self) -> usize {
+        self.wakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Forgets the wakes of `member` after the first `from` wakes.
+    fn forget_after(&self, from: usize, member: &MemberId) {
+        let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut index = 0;
+        wakes.retain(|wake| {
+            index += 1;
+            index <= from || wake != member
+        });
+    }
 }
+
+/// The moderator of a room of [`Harness::new`]. M5 (`docs/design-m5.md`,
+/// section 13.1): each room has a moderator.
+const MODERATOR: &str = "lead";
 
 impl SupervisorLink for Link {
     fn member_added(&self, _member: MemberId) {}
@@ -138,11 +160,15 @@ async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
 }
 
 impl Harness {
-    /// A running room with these agents and settings. Each agent is `idle`.
+    /// A running room with these agents, the moderator [`MODERATOR`] and
+    /// these settings. Each agent is `idle`.
     async fn new(agents: &[&str], settings: RoomSettings) -> Self {
         Self::with_moderator(agents, None, settings).await
     }
 
+    /// `moderator` names the agent that moves to `NewRoom::moderator`
+    /// (`NewRoom::upgraded`). With `None` the room gets the moderator
+    /// [`MODERATOR`]. Each agent and the moderator is `idle`.
     async fn with_moderator(
         agents: &[&str],
         moderator: Option<&str>,
@@ -157,13 +183,18 @@ impl Harness {
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
         let (hub, task) = spawn(&store, &clock, &link, &sink, writer);
+        let mut names = agents.to_vec();
+        if moderator.is_none() {
+            names.push(MODERATOR);
+        }
+        let moderator = moderator.or(Some(MODERATOR));
         let spec = NewRoom {
             name: "guardrails".into(),
             brief: String::new(),
             repo_path: dir.path().to_string_lossy().into_owned(),
             base_branch: None,
             settings,
-            agents: agents
+            agents: names
                 .iter()
                 .map(|name| NewAgent {
                     name: (*name).into(),
@@ -180,7 +211,8 @@ impl Harness {
                 })
                 .collect(),
             moderator: None,
-        };
+        }
+        .upgraded();
         let snapshot = hub.create_room(spec).await.unwrap();
         let room = store.room(&snapshot.room.id).await.unwrap().unwrap();
         let h = Self {
@@ -193,7 +225,7 @@ impl Harness {
             task,
             room,
         };
-        for name in agents {
+        for name in names {
             h.status(name, MemberState::Idle).await;
         }
         h.link.take_wakes();
@@ -252,12 +284,57 @@ impl Harness {
             .map(|receipt| receipt.seq)
     }
 
+    /// A post of the agent `from`. M5 (`docs/design-m5.md`, section 4.1): a
+    /// message of an agent to another agent waits at the gate (rule 6). The
+    /// guardrails are the subject here, not the gate: so the moderator
+    /// allows such a message at once ([`Self::pass_the_gate`]). A message to
+    /// nobody stays at the gate.
     async fn agent_post(&self, from: &str, to: &[&str], body: &str) -> Result<Seq, HubError> {
         let origin = PostOrigin::Member(self.id(from).await);
-        self.hub
+        let seq = self
+            .hub
             .post(origin, draft(to, body))
             .await
-            .map(|receipt| receipt.seq)
+            .map(|receipt| receipt.seq)?;
+        if !to.is_empty() && self.message(seq).await.routing_state == RoutingState::NeedsRouting {
+            self.pass_the_gate(seq).await;
+        }
+        Ok(seq)
+    }
+
+    /// The gate decision `allow` of the moderator for `seq`, in a turn of
+    /// the moderator: a claim, the decision and a finish. The wakes of the
+    /// moderator in this flow are forgotten: the gate tests check them
+    /// (`tests/hub_gate.rs`).
+    async fn pass_the_gate(&self, seq: Seq) {
+        let moderator = self.moderator().await;
+        let before = self.link.len();
+        let input = format!("gate-{seq}");
+        let Claim::Batch(batch) = self.claim(&moderator.name, &input).await else {
+            panic!("the moderator gets the gate item {seq}");
+        };
+        assert!(batch.items.iter().any(|item| item.seq == seq));
+        self.hub
+            .decide(
+                PostOrigin::Member(moderator.id.clone()),
+                self.room.id.clone(),
+                seq,
+                DecisionDraft::Allow,
+            )
+            .await
+            .unwrap();
+        self.finish(&moderator.name, &input).await;
+        self.link.forget_after(before, &moderator.id);
+    }
+
+    async fn moderator(&self) -> Member {
+        self.store
+            .members(&self.room.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|member| member.is_moderator && member.removed_at.is_none())
+            .unwrap()
     }
 
     async fn claim(&self, name: &str, input: &str) -> Claim {
@@ -394,7 +471,8 @@ async fn reach_the_depth_cap(h: &Harness) -> Seq {
     };
     let two = h.agent_post("b", &["a"], "two").await.unwrap(); // depth 2
     h.finish("b", "b1").await;
-    assert_eq!(h.message(two).await.routing_state, RoutingState::Addressed);
+    // M5: the gate decision `allow` makes the message `routed`.
+    assert_eq!(h.message(two).await.routing_state, RoutingState::Routed);
     let Claim::Batch(_) = h.claim("a", "a2").await else {
         panic!("a gets two");
     };
@@ -447,7 +525,10 @@ async fn a_message_over_the_depth_cap_is_stored_with_no_delivery_and_continue_de
         .unwrap();
     let message = h.message(seq).await;
     assert_eq!(message.depth, 0);
-    assert_eq!(message.routing_state, RoutingState::Addressed);
+    // M5 (`docs/design-m5.md`, section 16, "Continue"): Continue of a capped
+    // message of an agent for an agent is the gate decision `allow` of the
+    // human, so the message is `routed`.
+    assert_eq!(message.routing_state, RoutingState::Routed);
     let deliveries = h.store.deliveries(&h.room.id, seq).await.unwrap();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].recipient, h.id("b").await);
@@ -914,7 +995,10 @@ async fn the_room_is_quiet_when_each_agent_is_idle_and_nothing_is_pending() {
     assert!(!h.room_row().await.quiet);
     h.status("a", MemberState::Idle).await;
     assert!(h.room_row().await.quiet);
-    assert_eq!(h.quiet_changes(), [true]);
+    // M5 (`docs/design-m5.md`, section 16): the finish of a counted turn
+    // sends `RoomChanged` with the new turn count. Then `a` still runs, so
+    // the room is not quiet.
+    assert_eq!(h.quiet_changes(), [false, true]);
 
     // A turn of the CLI with no delivery.
     h.status("b", MemberState::Running).await;
@@ -980,11 +1064,18 @@ async fn close_room_posts_a_proposal_and_only_the_human_closes_the_room() {
 // The place of the depth cap in the post flow (review of PR #241)
 
 /// Gives `b` and the moderator `m` a turn whose input has depth 1, so that
-/// each message they send in it has depth 2, over the cap of 1.
+/// each message they send in it has depth 2, over the cap of 1. M5: `a`
+/// sends one message to each receiver. A message to an agent passes the
+/// gate in a turn of the moderator, so it comes first; a message to the
+/// moderator only is not gated (rule 5).
 async fn deep_turns(h: &Harness, receivers: &[&str]) {
     h.human_post(&["a"], "start").await.unwrap();
     assert!(h.claim("a", "a1").await.is_batch());
-    h.agent_post("a", receivers, "hop").await.unwrap();
+    for name in receivers {
+        h.agent_post("a", &[name], &format!("hop to {name}"))
+            .await
+            .unwrap();
+    }
     h.finish("a", "a1").await;
     for name in receivers {
         assert!(
@@ -1012,10 +1103,11 @@ async fn the_depth_cap_holds_only_a_message_that_starts_a_turn() {
     let seq = h.agent_post("m", &[], "a note").await.unwrap();
     assert_eq!(h.message(seq).await.depth, 2);
     assert_eq!(h.message(seq).await.routing_state, RoutingState::StoredOnly);
-    // Rule 3 to the human only: no delivery, so not capped (design-m2 5.3).
+    // Rule 5 to the human only: no delivery, so not capped (design-m2 5.3;
+    // design-m5 4.1).
     let seq = h.agent_post("b", &["human"], "a report").await.unwrap();
     assert_eq!(h.message(seq).await.routing_state, RoutingState::Addressed);
-    // Rule 3 to an agent and rule 4: capped.
+    // Rule 6 to an agent and to nobody: capped before the gate.
     let seq = h.agent_post("b", &["a"], "to a").await.unwrap();
     assert_eq!(h.message(seq).await.routing_state, RoutingState::Capped);
     let seq = h.agent_post("b", &[], "who takes this?").await.unwrap();
@@ -1029,23 +1121,13 @@ async fn the_depth_cap_holds_only_a_message_that_starts_a_turn() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_deep_message_of_rule_5_is_not_capped() {
-    let h = Harness::new(&["a", "b"], cap_of(1)).await;
-    deep_turns(&h, &["b"]).await;
-    let seq = h.agent_post("b", &[], "who takes this?").await.unwrap();
-    let message = h.message(seq).await;
-    assert_eq!(message.depth, 2);
-    assert_eq!(message.routing_state, RoutingState::NeedsHuman);
-}
-
 // ---------------------------------------------------------------------------
 // The claim of the moderator and the gate (merge with #219)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moderator_whose_only_delivery_is_decided_gets_nothing_and_the_room_does_not_pause() {
     let h = Harness::with_moderator(&["m", "a"], Some("m"), budget_of(1)).await;
-    // `a` uses the budget in its turn, and asks with an empty `to` (rule 4).
+    // `a` uses the budget in its turn, and asks with an empty `to` (rule 6).
     h.human_post(&["a"], "go").await.unwrap();
     assert!(h.claim("a", "a1").await.is_batch());
     let asked = h.agent_post("a", &[], "who reviews this?").await.unwrap();
@@ -1076,7 +1158,20 @@ async fn a_moderator_whose_only_delivery_is_decided_gets_nothing_and_the_room_do
         .find(|delivery| delivery.recipient == m)
         .unwrap();
     assert_eq!(delivery.state, DeliveryState::Done);
-    assert!(h.room_row().await.quiet, "nothing waits: the room is quiet");
+    // M5 (`docs/design-m5.md`, section 5.4): the refusal has a decision
+    // notice to `a`. It is the only delivery that waits, so the room is not
+    // quiet.
+    let a = h.id("a").await;
+    let pending: Vec<(MemberId, u32)> = h
+        .store
+        .pending_counts(&h.room.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    assert_eq!(pending, vec![(a, 1)]);
+    assert!(!h.room_row().await.quiet, "the decision notice waits");
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,39 +1257,6 @@ async fn a_slot_waiter_gets_no_stale_wake_after_close_and_reopen() {
     // queue of the room: nobody gets a wake from it.
     h.finish("a", "a1").await;
     assert_eq!(h.link.take_wakes(), Vec::<MemberId>::new());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_route_to_the_moderator_in_its_turn_wakes_the_slot_waiters() {
-    let h = Harness::with_moderator(&["m", "a"], Some("m"), one_slot()).await;
-    // `a` asks with an empty `to`; the moderator takes it in a turn.
-    h.human_post(&["a"], "go").await.unwrap();
-    assert!(h.claim("a", "a1").await.is_batch());
-    let asked = h.agent_post("a", &[], "who reviews this?").await.unwrap();
-    h.finish("a", "a1").await;
-    assert!(h.claim("m", "m1").await.is_batch());
-    h.human_post(&["a"], "and this").await.unwrap();
-    assert_eq!(h.claim("a", "a2").await, held(HoldReason::RoomBusy, None));
-    h.link.take_wakes();
-    // The human routes the message to the moderator: its `in_turn` row
-    // becomes `pending`, so its slot is free.
-    h.hub
-        .decide(
-            PostOrigin::Human {
-                room: h.room.id.clone(),
-            },
-            h.room.id.clone(),
-            asked,
-            DecisionDraft::Redirect {
-                to: vec!["m".into()],
-                reason: None,
-            },
-        )
-        .await
-        .unwrap();
-    let a = h.id("a").await;
-    assert!(h.link.take_wakes().contains(&a));
-    assert!(h.claim("a", "a3").await.is_batch());
 }
 
 // ---------------------------------------------------------------------------

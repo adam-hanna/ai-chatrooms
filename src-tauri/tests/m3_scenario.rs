@@ -100,6 +100,11 @@ const P_MAIN: &str = "fake";
 const P_NO_KEEP: &str = "fake-no-keep";
 /// No `compact`.
 const P_NO_COMPACT: &str = "fake-no-compact";
+/// M5 (`docs/design-m5.md`, section 13.1): the provider of the moderator of a
+/// room with no marked agent. It has no script, so it allows each gate item.
+const P_MOD: &str = "fake-mod";
+/// The moderator of a room with no marked agent.
+const MODERATOR: &str = "moderator";
 
 const MAIN: &str = "main";
 const OTHER: &str = "other";
@@ -356,7 +361,7 @@ struct Harness {
     _dir: TempDir,
     data: PathBuf,
     repo: PathBuf,
-    /// In the order of `P_MAIN`, `P_NO_KEEP`, `P_NO_COMPACT`.
+    /// In the order of `P_MAIN`, `P_NO_KEEP`, `P_NO_COMPACT`, `P_MOD`.
     fakes: Vec<(&'static str, Fake)>,
     bus: Arc<HttpFakeBus>,
     /// The sink of the core that runs now.
@@ -373,7 +378,7 @@ impl Harness {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         let bus = Arc::new(HttpFakeBus::default());
-        let fakes = [P_MAIN, P_NO_KEEP, P_NO_COMPACT]
+        let fakes = [P_MAIN, P_NO_KEEP, P_NO_COMPACT, P_MOD]
             .into_iter()
             .map(|id| {
                 let (provider, control) = FakeProvider::new(id);
@@ -629,7 +634,9 @@ async fn create_room(
     repo: &Path,
     agents: Vec<NewAgent>,
 ) -> (RoomId, HashMap<String, MemberId>) {
-    let spec = NewRoom {
+    // M5: the marked agent moves to `moderator`. A room with no marked agent
+    // gets a moderator of `P_MOD`.
+    let mut spec = NewRoom {
         name: name.to_owned(),
         brief: format!("The brief of {name}."),
         repo_path: repo.to_string_lossy().into_owned(),
@@ -637,7 +644,21 @@ async fn create_room(
         base_branch: None,
         settings: RoomSettings::default(),
         moderator: None,
-    };
+    }
+    .upgraded();
+    if spec.moderator.is_none() {
+        spec.moderator = Some(ai_chatrooms::model::NewModerator {
+            name: MODERATOR.to_owned(),
+            settings: ai_chatrooms::model::ModeratorSettings {
+                provider: ProviderId::from(P_MOD),
+                model: None,
+                effort: None,
+                prompt: format!("the moderator of {name}"),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        });
+    }
     let snapshot = create_room_with(core, spec).await.unwrap();
     let ids = snapshot
         .members
@@ -1228,11 +1249,19 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     h.wait_state(&core, &main, F, MemberState::Idle).await;
     // The meter of the old session is gone (section 8.2, "A new session").
     assert_eq!(member(&core, &main, F).await.context, None);
-    let fresh = prompts(h.main(), &f)
-        .into_iter()
-        .find(|text| text.contains(START_FRESH_TEXT))
+    let all = prompts(h.main(), &f);
+    let at = all
+        .iter()
+        .position(|text| text.contains(START_FRESH_TEXT))
         .expect("the Start fresh first turn");
-    assert!(fresh.contains("f: the lost task body"), "{fresh}");
+    // M5 (`docs/design-m5.md`, section 7.4): the catch-up of Start fresh
+    // leaves out a message that is also a `pending` delivery of the reader.
+    // The lost task comes only as the delivery of the next turn.
+    let fresh = &all[at];
+    assert!(!fresh.contains("f: the lost task body"), "{fresh}");
+    let next = all.get(at + 1).expect("the delivery turn after Start fresh");
+    assert!(next.contains("f: the lost task body"), "{next}");
+    assert!(next.contains(&format!("#{lost} from \"human\"")), "{next}");
     assert!(
         has_event(&core, &main, |kind| matches!(
             kind,

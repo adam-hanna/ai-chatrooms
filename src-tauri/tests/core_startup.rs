@@ -192,7 +192,19 @@ async fn room(
             .collect(),
         base_branch: None,
         settings: Default::default(),
-        moderator: None,
+        // M5 (`docs/design-m5.md`, section 13.1): each room has a moderator.
+        // It runs on the provider of the first agent.
+        moderator: Some(ai_chatrooms::model::NewModerator {
+            name: "moderator".to_owned(),
+            settings: ai_chatrooms::model::ModeratorSettings {
+                provider: ProviderId::from(agents[0].1),
+                model: None,
+                effort: None,
+                prompt: prompt_of("moderator"),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        }),
     };
     let snapshot = core.hub().create_room(spec).await.unwrap();
     let ids = snapshot
