@@ -42,10 +42,8 @@
 //! `HubWriter::set_moderator` (issue 3.1), and
 //! `Store::{waiting_count, open_session_replace_count}` (issue 0.1b).
 //!
-//! M5, temporary (`docs/design-m5.md`, sections 8.2 and 9.5): the switch of
-//! the gate. [`HubWriter::set_gate`] and [`Store::with_gate`] hold it, default
-//! false. With the switch off the store is the store of M4, row for row.
-//! Issue 4.1 removes both.
+//! M5 (`docs/design-m5.md`, section 8.2): the store rules of the gate have
+//! no switch. Issue 4.1 removed the switch of the build time (section 9.5).
 //!
 //! # Writes and reads
 //!
@@ -168,15 +166,13 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_READERS: u32 = 4;
 
 /// A handle to the database. Clones share the connection pools, the flag of
-/// the hub writer and the clock, and keep the switch of the gate.
+/// the hub writer and the clock.
 #[derive(Debug, Clone)]
 pub struct Store {
     writer: SqlitePool,
     reader: SqlitePool,
     hub_writer_taken: Arc<AtomicBool>,
     clock: StoreClock,
-    /// M5, temporary: the switch of the gate ([`Self::with_gate`]).
-    gate: bool,
 }
 
 /// The wall clock that stamps the time columns of the hub writer and of the
@@ -280,23 +276,7 @@ impl Store {
             reader,
             hub_writer_taken: Arc::new(AtomicBool::new(false)),
             clock: StoreClock(clock),
-            gate: false,
         })
-    }
-
-    /// M5, temporary (`docs/design-m5.md`, sections 8.2 and 9.5): this handle
-    /// with the switch of the gate. Default false: the reads are those of M4.
-    /// `pending_counts` and `room_snapshot` read it (issue 2.1). A clone
-    /// keeps the value. Issue 4.1 removes it.
-    #[must_use]
-    pub fn with_gate(mut self, gate: bool) -> Store {
-        self.gate = gate;
-        self
-    }
-
-    /// M5, temporary: the value of [`Self::with_gate`]. Issue 4.1 removes it.
-    pub fn gate(&self) -> bool {
-        self.gate
     }
 
     /// Returns the one [`HubWriter`] of this store. Only the hub task holds it.
@@ -1075,26 +1055,6 @@ mod tests {
             let tail = &columns[columns.len() - added.len()..];
             assert_eq!(tail, *added, "the M5 columns of {table}");
         }
-        store.close().await;
-    }
-
-    #[tokio::test]
-    async fn a_clone_of_the_store_keeps_the_switch_of_the_gate() {
-        // `docs/design-m5.md`, section 8.2.
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
-        assert!(!store.gate(), "the default is off");
-        let on = store.clone().with_gate(true);
-        assert!(on.gate());
-        assert!(on.clone().gate(), "a clone keeps the value");
-        assert!(!store.gate(), "the first handle keeps its own value");
-        assert!(!on.clone().with_gate(false).gate());
-        let mut writer = store.take_hub_writer().unwrap();
-        assert!(!writer.gate(), "the default is off");
-        writer.set_gate(true);
-        assert!(writer.gate());
-        writer.set_gate(false);
-        assert!(!writer.gate());
         store.close().await;
     }
 

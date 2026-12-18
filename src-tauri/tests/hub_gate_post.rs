@@ -1,21 +1,22 @@
-//! The gate, part 1, through the real hub with the gate switch on
-//! (`docs/design-m5.md`, sections 4.1, 4.2, 5.1, 9.5 and 16; issue 1.1).
+//! The gate, part 1, through the real hub (`docs/design-m5.md`, sections
+//! 4.1, 4.2, 5.1 and 16; issue 1.1).
 //!
-//! Each test runs the real hub task on a temporary database with
-//! `HubOptions.gate: true`, a manual wall clock that the hub and the store
+//! Each test runs the real hub task on a temporary database with a manual
+//! wall clock that the hub and the store
 //! share, a recording `SupervisorLink` and a recording event sink. The test
 //! plays the supervisor: it claims and finishes inputs through the public
 //! API. No test needs a CLI, and no rule of the gate reads the supervisor or
 //! a driver: the link records only the wakes.
 //!
 //! A room with a moderator gets it from `NewRoom.moderator` (section 13.2).
-//! A room with no moderator (a room of an earlier version, rule 7) is made by
-//! a hub with the switch off, and the core then starts again with the switch
-//! on.
+//! A room with no moderator (a room of an earlier version, rule 7) has the
+//! rows of the M4 hub (`common::earlier`), written before the hub starts.
 //!
 //! The pure rules have their own tests in `src/hub/routing.rs` (the
 //! `rule_N_…` tests of each sender and recipient set, and the routing
 //! property) and in `src/hub/guardrails.rs`.
+
+mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,10 +28,11 @@ use ai_chatrooms::hub::{
     Claim, HubError, HubHandle, HubOptions, PostOrigin, SupervisorLink, spawn_hub_with,
 };
 use ai_chatrooms::model::{
-    Delivery, DeliveryState, Hold, HoldReason, InputId, Member, MemberId, MemberState,
-    MemberStatus, MessageDraft, MessageKind, ModeratorSettings, NewAgent, NewModerator, NewRoom,
-    PermissionPreset, PostReceipt, ProviderId, Room, RoomAction, RoomEventKind, RoomSettings,
-    RoutingState, Seq, SessionId, SessionOrigin, TurnId, TurnTrigger, UnixMillis, WaitReason,
+    DecisionDraft, Delivery, DeliveryState, Hold, HoldReason, InputId, Member, MemberId,
+    MemberState, MemberStatus, MessageDraft, MessageKind, ModeratorSettings, NewAgent,
+    NewModerator, NewRoom, PermissionPreset, PostReceipt, ProviderId, Room, RoomAction,
+    RoomEventKind, RoomSettings, RoutingState, Seq, SessionId, SessionOrigin, TurnId, TurnTrigger,
+    UnixMillis, WaitReason,
 };
 use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, NewTurn, Store};
 use tokio::sync::watch;
@@ -106,7 +108,8 @@ struct Harness {
     link: Arc<Link>,
     sink: Arc<RecordingSink>,
     hub: HubHandle,
-    task: JoinHandle<()>,
+    /// The hub task. The test drops it with the harness.
+    _task: JoinHandle<()>,
     room: Room,
 }
 
@@ -116,7 +119,6 @@ fn spawn(
     link: &Arc<Link>,
     sink: &Arc<RecordingSink>,
     writer: HubWriter,
-    gate: bool,
 ) -> (HubHandle, JoinHandle<()>) {
     spawn_hub_with(
         writer,
@@ -125,12 +127,11 @@ fn spawn(
         Arc::clone(sink) as Arc<dyn EventSink>,
         HubOptions {
             clock: Arc::clone(clock) as Arc<dyn WallClock>,
-            gate,
         },
     )
 }
 
-/// Opens the store in `dir` with the clock of the hub and the switch on.
+/// Opens the store in `dir` with the clock of the hub.
 async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
     Store::open_with_clock(
         &dir.join(DATABASE_FILE),
@@ -138,7 +139,6 @@ async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
     )
     .await
     .unwrap()
-    .with_gate(true)
 }
 
 fn new_agent(name: &str) -> NewAgent {
@@ -174,11 +174,9 @@ impl Harness {
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::new(SystemClock.now());
         let store = open_store(dir.path(), &clock).await;
-        let writer = store.take_hub_writer().unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
-        // A room with no moderator comes from a hub with the switch off.
-        let (hub, task) = spawn(&store, &clock, &link, &sink, writer, moderated);
         let spec = NewRoom {
             name: "gate".into(),
             brief: String::new(),
@@ -198,21 +196,34 @@ impl Harness {
                 },
             }),
         };
-        let snapshot = hub.create_room(spec).await.unwrap();
-        let room = store.room(&snapshot.room.id).await.unwrap().unwrap();
-        let mut h = Self {
+        // A room with no moderator has the rows of an earlier version.
+        let room_id = if moderated {
+            None
+        } else {
+            let now = clock.now();
+            Some(
+                common::earlier::earlier_room(&mut writer, spec.clone(), now)
+                    .await
+                    .id,
+            )
+        };
+        writer.recover().await.unwrap();
+        let (hub, task) = spawn(&store, &clock, &link, &sink, writer);
+        let room_id = match room_id {
+            Some(id) => id,
+            None => hub.create_room(spec).await.unwrap().room.id,
+        };
+        let room = store.room(&room_id).await.unwrap().unwrap();
+        let h = Self {
             dir,
             store,
             clock,
             link,
             sink,
             hub,
-            task,
+            _task: task,
             room,
         };
-        if !moderated {
-            h.restart_with_the_gate_on().await;
-        }
         for member in h.store.members(&h.room.id).await.unwrap() {
             if member.kind == ai_chatrooms::model::MemberKind::Agent {
                 h.hub
@@ -224,27 +235,6 @@ impl Harness {
         h.link.take_wakes();
         h.sink.take();
         h
-    }
-
-    /// A stop and a start of the core with the gate switch on.
-    async fn restart_with_the_gate_on(&mut self) {
-        self.hub.shutdown().await;
-        (&mut self.task).await.unwrap();
-        self.store.close().await;
-        self.store = open_store(self.dir.path(), &self.clock).await;
-        let mut writer = self.store.take_hub_writer().unwrap();
-        writer.set_gate(true);
-        writer.recover().await.unwrap();
-        let (hub, task) = spawn(
-            &self.store,
-            &self.clock,
-            &self.link,
-            &self.sink,
-            writer,
-            true,
-        );
-        self.hub = hub;
-        self.task = task;
     }
 
     async fn member(&self, name: &str) -> Member {
@@ -447,7 +437,7 @@ async fn assert_plain(h: &Harness, seq: Seq, recipients: &[&str]) {
 // The rules of section 4.1
 
 #[tokio::test]
-async fn rule_1_a_closed_room_refuses_each_post_with_the_gate_on() {
+async fn rule_1_a_closed_room_refuses_each_post_at_the_gate() {
     let h = Harness::moderated(&["a", "b"], RoomSettings::default()).await;
     h.hub
         .set_room_state(h.room.id.clone(), RoomAction::Close)
@@ -539,13 +529,31 @@ async fn rule_4_a_message_of_the_human_to_nobody_is_a_plain_delivery_to_the_mode
     assert_eq!(h.link.take_wakes(), vec![h.id(LEAD).await; 2]);
 }
 
+/// The reject writes nothing: no message, no `seq`, no wake and no event
+/// (review of PR #419, P3-6).
 #[tokio::test]
 async fn rule_4_a_message_of_the_human_to_nobody_with_no_moderator_is_rejected() {
     let h = Harness::unmoderated(&["a"], RoomSettings::default()).await;
+    let room = h.store.room(&h.room.id).await.unwrap();
+    let messages = h
+        .store
+        .messages(&h.room.id, None, 1_000, None)
+        .await
+        .unwrap();
     assert!(matches!(
         h.human_post(&[], "where").await,
         Err(HubError::NoRecipient)
     ));
+    assert_eq!(h.store.room(&h.room.id).await.unwrap(), room);
+    assert_eq!(
+        h.store
+            .messages(&h.room.id, None, 1_000, None)
+            .await
+            .unwrap(),
+        messages
+    );
+    assert!(h.link.take_wakes().is_empty());
+    assert!(h.sink.take().is_empty());
 }
 
 #[tokio::test]
@@ -633,6 +641,41 @@ async fn rule_6_mixed_recipients_and_a_message_to_nobody_are_one_gate_item() {
         h.agent_post("a", &["all"], "everyone").await,
         Err(HubError::AllNotAllowed)
     ));
+}
+
+/// Rule 7 at the hub (review of PR #419, P3-6): the depth cap does not hold
+/// a message of rule 7. It starts no turn, so it waits for the human also
+/// over the cap.
+#[tokio::test]
+async fn rule_7_a_message_over_the_depth_cap_is_not_capped() {
+    let settings = RoomSettings {
+        depth_cap: 1,
+        ..RoomSettings::default()
+    };
+    let h = Harness::unmoderated(&["a", "b"], settings).await;
+    h.human_post(&["a"], "start").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    let hop = h.agent_post("a", &["b"], "hop").await.unwrap().seq;
+    h.finish("a", "a1").await;
+    assert_eq!(h.message(hop).await.depth, 1);
+    h.hub
+        .decide(
+            PostOrigin::Human {
+                room: h.room.id.clone(),
+            },
+            h.room.id.clone(),
+            hop,
+            DecisionDraft::Allow,
+        )
+        .await
+        .unwrap();
+    assert!(h.claim("b", "b1").await.is_batch());
+    let deep = h.agent_post("b", &["a"], "who takes this?").await.unwrap();
+    assert_eq!(deep.waiting, Some(WaitReason::NoModerator));
+    let message = h.message(deep.seq).await;
+    assert_eq!(message.depth, 2);
+    assert_eq!(message.routing_state, RoutingState::NeedsHuman);
+    assert!(h.deliveries(deep.seq).await.is_empty());
 }
 
 #[tokio::test]

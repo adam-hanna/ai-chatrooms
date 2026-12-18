@@ -92,7 +92,11 @@ fn agent(name: &str, provider: &str, prompt: &str) -> NewAgent {
     }
 }
 
+/// The core with the real Claude and Codex drivers and the moderator of the
+/// room on a `FakeProvider` (M5, `live_common::moderator`): `impl` sends to
+/// `reviewer`, and the fake moderator allows each such message at the gate.
 async fn start_core(data: &std::path::Path, sink: &Arc<Sink>) -> (Core, ChildGuard) {
+    let (moderator, _control) = live_common::moderator::moderator_factory();
     let config = CoreConfig::new(
         "live",
         "0",
@@ -110,9 +114,10 @@ async fn start_core(data: &std::path::Path, sink: &Arc<Sink>) -> (Core, ChildGua
                 )
                 .unwrap(),
             ),
+            moderator,
         ],
         Arc::clone(sink) as Arc<dyn EventSink>,
-        provider_options(&[]),
+        live_common::moderator::with_moderator(provider_options(&[]), &[]),
     );
     let core = Core::start_with(config).await.unwrap();
     for status in core.providers().statuses() {
@@ -249,6 +254,51 @@ async fn turn_runs(core: &Core, room: &RoomId, seq: i64, member: &MemberId) -> b
             .any(|turn| turn.state == TurnState::Running)
 }
 
+/// Runs with no variable and no real CLI (review of PR #419, P1-2): the
+/// provider of the moderator of a live room passes the CLI check of a live
+/// test (`check_cli: true`) with its stand-in `/usr/bin/true`. It is usable
+/// on the subscription, as `start_core` asserts for each provider.
+#[tokio::test]
+async fn live_room_0_the_moderator_provider_passes_the_cli_check() {
+    let data = tempfile::tempdir().unwrap();
+    let store =
+        ai_chatrooms::store::Store::open(&data.path().join(ai_chatrooms::store::DATABASE_FILE))
+            .await
+            .unwrap();
+    let manager = ProcessManager::without_watchdog(store.process_log());
+    let (moderator, _control) = live_common::moderator::moderator_factory();
+    let env = BTreeMap::from([(
+        std::ffi::OsString::from("PATH"),
+        std::ffi::OsString::from("/usr/bin:/bin"),
+    )]);
+    let options = live_common::moderator::with_moderator(
+        ai_chatrooms::cli_env::ProviderOptions {
+            probe: ai_chatrooms::cli_env::Probe::Given(env),
+            cli_paths: BTreeMap::new(),
+            check_cli: true,
+            catalog: ai_chatrooms::cli_env::test_catalog(&[]),
+        },
+        &[],
+    );
+    let service = ai_chatrooms::cli_env::ProviderService::start_with(
+        vec![moderator],
+        store.clone(),
+        Arc::new(Sink::default()) as Arc<dyn EventSink>,
+        Arc::clone(&manager) as Arc<dyn ai_chatrooms::process::ProcessSpawner>,
+        options,
+    )
+    .await;
+    let statuses = service.statuses();
+    assert_eq!(statuses.len(), 1);
+    let status = &statuses[0];
+    assert_eq!(status.id.as_str(), live_common::moderator::LIVE_MODERATOR);
+    assert!(
+        status.usable && status.credential == ai_chatrooms::drivers::CredentialState::Subscription,
+        "{status:?}"
+    );
+    manager.stop_all(Duration::from_secs(3)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
     if !live("live_room_three_round_trips_with_a_kill_and_a_relaunch") {
@@ -274,7 +324,7 @@ async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
         ],
         base_branch: None,
         settings: Default::default(),
-        moderator: None,
+        moderator: Some(live_common::moderator::moderator()),
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id.clone();

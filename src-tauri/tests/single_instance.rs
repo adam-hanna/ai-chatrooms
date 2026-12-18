@@ -121,7 +121,19 @@ async fn a_second_core_on_the_same_directory_changes_nothing_of_the_first() {
             }],
             base_branch: None,
             settings: Default::default(),
-            moderator: None,
+            // M5 (`docs/design-m5.md`, section 13.1): each room has a
+            // moderator.
+            moderator: Some(ai_chatrooms::model::NewModerator {
+                name: "moderator".into(),
+                settings: ai_chatrooms::model::ModeratorSettings {
+                    provider: ProviderId::from(FAKE),
+                    model: None,
+                    effort: None,
+                    prompt: String::new(),
+                    context_policy: None,
+                    compact_threshold: None,
+                },
+            }),
         })
         .await
         .unwrap();

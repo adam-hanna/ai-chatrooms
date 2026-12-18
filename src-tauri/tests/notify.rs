@@ -199,7 +199,7 @@ impl Harness {
             base_branch: None,
             settings: RoomSettings::default(),
             agents: vec![agent("impl"), agent("review")],
-            moderator: None,
+            moderator: Some(moderator(&agent("impl").provider)),
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         self.store.room(&snapshot.room.id).await.unwrap().unwrap()
@@ -561,9 +561,12 @@ async fn a_repeated_route_changed_gives_one_notice_and_a_restart_gives_none() {
     // stored route is the key, the member is in error and the room is
     // quiet; none of them gives a notice again.
     let other = h.member(&room, "review").await;
+    // M5: the room also has a moderator. It is at rest too.
+    let lead = h.member(&room, "lead").await;
     h.status(&member, MemberState::Error, Some(Route::ApiKey))
         .await;
     h.status(&other, MemberState::Idle, None).await;
+    h.status(&lead, MemberState::Idle, None).await;
     assert!(h.store.room(&room.id).await.unwrap().unwrap().quiet);
     h.notifier.close();
     h.hub.shutdown().await;
@@ -580,9 +583,11 @@ async fn a_repeated_route_changed_gives_one_notice_and_a_restart_gives_none() {
     h.status(&member, MemberState::Starting, Some(Route::ApiKey))
         .await;
     h.status(&other, MemberState::Starting, None).await;
+    h.status(&lead, MemberState::Starting, None).await;
     assert!(!h.store.room(&room.id).await.unwrap().unwrap().quiet);
     h.route(&member, Route::ApiKey).await;
     h.status(&other, MemberState::Idle, None).await;
+    h.status(&lead, MemberState::Idle, None).await;
     h.status(&member, MemberState::Error, Some(Route::ApiKey))
         .await;
     assert!(h.store.room(&room.id).await.unwrap().unwrap().quiet);
@@ -799,7 +804,7 @@ async fn a_real_core_sends_one_approval_notice_and_its_shutdown_ends_in_time() {
         agents: vec![spec_agent],
         base_branch: None,
         settings: RoomSettings::default(),
-        moderator: None,
+        moderator: Some(moderator(&ProviderId::from(PROVIDER))),
     };
     let room = create_room_with(&core, spec).await.unwrap().room.id;
     let state = async || get_room_with(&core, room.clone()).await.unwrap().members[0].state;
@@ -846,4 +851,19 @@ async fn a_real_core_sends_one_approval_notice_and_its_shutdown_ends_in_time() {
     tokio::time::timeout(Duration::from_secs(5), core.abort())
         .await
         .expect("no task of the core is left after the shutdown");
+}
+
+/// M5 (`docs/design-m5.md`, section 13.1): each room has a moderator.
+fn moderator(provider: &ProviderId) -> ai_chatrooms::model::NewModerator {
+    ai_chatrooms::model::NewModerator {
+        name: "lead".into(),
+        settings: ai_chatrooms::model::ModeratorSettings {
+            provider: provider.clone(),
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            context_policy: None,
+            compact_threshold: None,
+        },
+    }
 }

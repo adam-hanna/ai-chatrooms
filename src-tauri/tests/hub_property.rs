@@ -14,19 +14,36 @@
 //! - The test adds SQLite triggers to its temporary database. Three of them
 //!   make a write fail for a marked body, input ID or turn ID. Thus the test
 //!   proves that a failed transaction changes nothing. The M2 test sets a flag
-//!   that makes the second write of a command with two writes fail, and then
-//!   crashes the hub (`SPLIT_TRIGGERS`).
+//!   that makes the second write of the close proposal fail, and then crashes
+//!   the hub (`SPLIT_TRIGGERS`).
 //!
-//! The model in this file is an independent statement of the rules: PRD 7.1
-//! (depth), PRD 7.2 (routing), PRD 7.4 and design 4.1 (the delivery lifecycle,
-//! the attempts, the events and the wakes), and design 3.3 (`recover` and the
-//! size limit of a claim). It does not call the code under test, and it
-//! states the limits itself.
+//! Each room of each test has a moderator (`docs/design-m5.md`, section 13):
+//! the gate is always on. A message of an agent for another agent waits at
+//! the gate, and only a gate decision or Continue of the human delivers it.
 //!
-//! A second model, at the end of the file, covers the operations of M2
-//! (`docs/design-m2.md`, section 12; issue #229): the moderator, the room
-//! lifecycle, the guardrails and the routing timeout on a manual clock. Its
-//! header gives its checks.
+//! The models in this file are an independent statement of the rules. They
+//! do not call the code under test, and they state the limits themselves.
+//! They have three parts:
+//!
+//! - **The gate model** (`GateModel`, section "The gate model"): the one
+//!   model of the gate in this file (`docs/design-m5.md`, section 19.1). It
+//!   holds the messages, the deliveries and the gate decisions of one room.
+//!   It states the routing rules of section 4.1, the gate delivery of
+//!   section 4.3 (the re-flag and the change to `needs_human` in the step of
+//!   the finish, of `recover` and of the time limit), the gate decision of
+//!   section 5.3 with its checks in their order and its decision notice
+//!   (section 5.4), Continue of section 16, and the claim of the moderator
+//!   of section 5.2. `check_gate_rows` checks the invariants of section 19.1
+//!   on the rows of the database. Each other model uses the gate model.
+//! - **The M1 model** (`Model`): PRD 7.1 (depth), PRD 7.4 and design 4.1
+//!   (the delivery lifecycle, the attempts, the events and the wakes), and
+//!   design 3.3 (`recover` and the size limit of a claim). The runner plays
+//!   the moderator: it allows each gate item of a claim of the moderator.
+//! - **The M2 model** (`Model2`, at the end of the file): the operations of
+//!   M2 (`docs/design-m2.md`, section 12; issue #229): the gate decisions of
+//!   the moderator and of the human, the room lifecycle, the guardrails and
+//!   the time limit of the gate on a manual clock. Its header gives its
+//!   checks.
 //!
 //! The M3 test (`docs/design-m3.md`, section 14; issue #286) uses the M2
 //! model and adds the operations of the actor that M3 adds: requests and
@@ -38,6 +55,11 @@
 //! The M4 test (`docs/design-m4.md`, section 15; issue #331) uses the same
 //! model and adds urgent posts, the urgent claims of a steer and each end of
 //! a steer, and Delete room. The header of "M4 (#331)" gives its checks.
+//!
+//! Issue 5.2 of M5 adds the M5 operations of section 19.1 (the turns of the
+//! moderator with each decision, the replace of the moderator, the crashes in
+//! each transaction) to the same gate model. Do not add a second model of
+//! the gate.
 //!
 //! No assertion depends on time, and no test sleeps. Each case is
 //! deterministic for its list of operations: the M2 test gives the hub and
@@ -64,17 +86,17 @@ use std::time::Duration;
 use ai_chatrooms::clock::{ManualClock, SystemClock, WallClock};
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::{
-    Addressee, Claim, Cut, HubError, HubHandle, HubOptions, ItemRouting, PostOrigin,
+    Addressee, Claim, Cut, HubError, HubHandle, HubOptions, ItemRouting, PostOrigin, RosterEntry,
     SupervisorLink, TurnBatch, spawn_hub_with,
 };
 use ai_chatrooms::model::{
     ALL_MEMBERS, AdoptSession, ApprovalId, ApprovalState, CatchUp, CatchUpKind, CompactionCause,
     ContextPolicy, ContextRevs, ContextTrigger, DecisionAction, DecisionDraft, Delivery,
-    DeliveryState, GATE_PREVIEW_BYTES, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, MemberId,
-    MemberKind, Message, MessageDraft, MessageKind, NewAgent, NewApproval, NewMember, NewRoom,
-    PauseReason, PermissionId, PostReceipt, ProviderId, RestartReason, RoomAction, RoomEventKind,
-    RoomId, RoomPatch, RoomSettings, RoomState, Route, RoutingState, Seq, SessionId, SessionOrigin,
-    SessionRowId, TurnId, TurnTrigger, UnixMillis,
+    DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, MemberId, MemberKind, Message,
+    MessageDraft, MessageKind, ModeratorSettings, NewAgent, NewApproval, NewMember, NewModerator,
+    NewRoom, PauseReason, PermissionId, PostReceipt, ProviderId, RestartReason, RoomAction,
+    RoomEventKind, RoomId, RoomPatch, RoomSettings, RoomState, Route, RoutingState, Seq, SessionId,
+    SessionOrigin, SessionRowId, TurnId, TurnTrigger, UnixMillis, WaitReason,
 };
 use ai_chatrooms::store::{
     DATABASE_FILE, InputOutcome, NewTurn, RecoveryReport, Store, StoreError,
@@ -187,22 +209,28 @@ fn read_now<T>(read: impl Future<Output = T>) -> T {
 /// What the hooks saw, in the order of the calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
-    /// `MessageAppended`.
+    /// `MessageAppended`, with the routing state that it shows.
     Appended {
         room: RoomId,
         seq: Seq,
         failed_for: BTreeSet<MemberId>,
+        routing: RoutingState,
     },
+    /// M5: `room://event` of a room event of the gate (`RoutingEscalated`,
+    /// `Continued`). The hook checked that the store holds the row.
+    GateEvent { room: RoomId, event: GateEvent },
     /// `MemberChanged`, with its pending count.
     Pending { member: MemberId, count: u32 },
     /// A wake, with what the store holds at that moment: the `next_seq` of
-    /// the room of the member, the pending count of the member and the count
-    /// of decision rows of the room.
+    /// the room of the member, the pending count of the member, the count
+    /// of decision rows of the room and the count of its messages in
+    /// `needs_human`.
     Wake {
         member: MemberId,
         next_seq: Seq,
         pending: u32,
         decisions: usize,
+        needs_human: u32,
     },
     /// M4 (#331): `SupervisorLink::urgent`. `pending`: at that moment, the
     /// `seq` of each urgent message with a committed `pending` delivery for
@@ -323,7 +351,7 @@ impl SupervisorLink for Recorder {
         // pending delivery. The test also gets the `next_seq` of the room, the
         // pending count and the decisions, so that it can prove that the wake
         // came after the last commit of its command.
-        let (mut next_seq, mut pending, mut decisions) = (0, 0, 0);
+        let (mut next_seq, mut pending, mut decisions, mut needs_human) = (0, 0, 0, 0);
         if let Some(store) = self.store() {
             let room = lock(&self.rooms).get(&member).cloned();
             let read = read_now(async {
@@ -332,6 +360,7 @@ impl SupervisorLink for Recorder {
                 };
                 let counts = store.pending_counts(&room).await?;
                 let decisions = store.decisions(&room, 1, Seq::MAX).await?.len();
+                let human = store.needs_human_count(&room).await?;
                 let room = store.room(&room).await?;
                 Ok(Some((
                     counts
@@ -340,11 +369,12 @@ impl SupervisorLink for Recorder {
                         .map_or(0, |(_, count)| *count),
                     room.map_or(0, |room| room.next_seq),
                     decisions,
+                    human,
                 )))
             });
             match read {
-                Ok(Some((count, seq, decided))) => {
-                    (next_seq, pending, decisions) = (seq, count, decided);
+                Ok(Some((count, seq, decided, human))) => {
+                    (next_seq, pending, decisions, needs_human) = (seq, count, decided, human);
                     if count == 0 && !self.any_wake.load(Ordering::Relaxed) {
                         self.problem(format!(
                             "wake({member}) came, but the store has no pending delivery for the member"
@@ -364,6 +394,7 @@ impl SupervisorLink for Recorder {
             next_seq,
             pending,
             decisions,
+            needs_human,
         });
         self.hold(HoldAt::Wake);
     }
@@ -424,6 +455,10 @@ impl EventSink for Recorder {
                     });
                     match read {
                         Ok((messages, deliveries)) => {
+                            // A later event of the same operation can show a
+                            // newer state (a failed gate delivery, then its
+                            // message in `needs_human`): the runners check
+                            // the last event of each message.
                             let same = messages.first().is_some_and(|message| {
                                 message.seq == view.seq
                                     && message.body == view.body
@@ -460,6 +495,42 @@ impl EventSink for Recorder {
                     room: view.room_id.clone(),
                     seq: view.seq,
                     failed_for: view.failed_for.into_iter().collect(),
+                    routing: view.routing_state,
+                });
+            }
+            UiEvent::RoomEvent(view) => {
+                let seq = match &view.kind {
+                    RoomEventKind::RoutingEscalated { seq } | RoomEventKind::Continued { seq } => {
+                        *seq
+                    }
+                    _ => return,
+                };
+                let event = GateEvent::of(view.kind.type_str(), seq).unwrap();
+                // Commit before the event: the store holds the row of the
+                // event, with its kind.
+                if let Some(store) = self.store() {
+                    let read = read_now(store.room_events(&view.room_id, Some(view.id - 1), 1));
+                    match read {
+                        Ok(rows) => {
+                            if !rows
+                                .first()
+                                .is_some_and(|row| row.id == view.id && row.kind == view.kind)
+                            {
+                                self.problem(format!(
+                                    "room://event {} ({:?}) came, but the store has {rows:?}",
+                                    view.id, view.kind
+                                ));
+                            }
+                        }
+                        Err(error) => self.problem(format!(
+                            "room://event {}: the store read failed: {error}",
+                            view.id
+                        )),
+                    }
+                }
+                lock(&self.seen).push(Seen::GateEvent {
+                    room: view.room_id,
+                    event,
                 });
             }
             UiEvent::MemberChanged(view) => {
@@ -499,25 +570,20 @@ const FAULT_TRIGGERS: [&str; 3] = [
      BEGIN SELECT RAISE(ABORT, 'test fault: delivery update'); END",
 ];
 
-/// The M2 test: triggers that make the second write of a command with two
+/// The M2 test: a trigger that makes the second write of a command with two
 /// writes fail while a flag of `test_split` is set (issue #262). The test then
 /// crashes the hub. The database then holds the first write without the
 /// second, as a crash between the two commits does. It is not an exact copy:
 /// the hub can make its best-effort writes after the failed write (for
-/// example a room event), which a real crash can lose. `close_decided` fails the close of the rows of a decided message
-/// after a decision or a reply (`docs/design-m2.md`, section 5.4).
-/// `escalate` fails the escalation after the remove of the moderator (section
-/// 5.4). `close_proposal` fails the proposal after its message (section 5.8).
-const SPLIT_TRIGGERS: [&str; 4] = [
+/// example a room event), which a real crash can lose. `close_proposal`
+/// fails the proposal after its message (section 5.8).
+///
+/// M5 removed the other two: a gate decision closes the gate deliveries of
+/// its message in its own transaction, and the hub refuses the remove of the
+/// moderator (`docs/design-m5.md`, sections 5.3 and 13.4). Issue 5.2 adds
+/// the crashes in each transaction of the gate.
+const SPLIT_TRIGGERS: [&str; 2] = [
     "CREATE TABLE test_split (name TEXT PRIMARY KEY)",
-    "CREATE TRIGGER test_split_close_decided BEFORE UPDATE OF state ON deliveries \
-     WHEN OLD.state = 'pending' AND NEW.state = 'done' \
-       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'close_decided') \
-     BEGIN SELECT RAISE(ABORT, 'test split: close_decided'); END",
-    "CREATE TRIGGER test_split_escalate BEFORE UPDATE OF routing_state ON messages \
-     WHEN OLD.routing_state = 'needs_routing' AND NEW.routing_state = 'needs_human' \
-       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'escalate') \
-     BEGIN SELECT RAISE(ABORT, 'test split: escalate'); END",
     "CREATE TRIGGER test_split_close_proposal BEFORE UPDATE OF close_proposal_seq ON rooms \
      WHEN NEW.close_proposal_seq IS NOT NULL \
        AND EXISTS (SELECT 1 FROM test_split WHERE name = 'close_proposal') \
@@ -580,13 +646,7 @@ fn launch(
             Some(clock) => clock,
             None => Arc::new(SystemClock),
         };
-        let (hub, task) = spawn_hub_with(
-            writer,
-            store,
-            link,
-            events,
-            HubOptions { clock, gate: false },
-        );
+        let (hub, task) = spawn_hub_with(writer, store, link, events, HubOptions { clock });
         (hub, task, report)
     }
 }
@@ -612,6 +672,16 @@ async fn open_store(path: &Path, clock: Option<&Arc<ManualClock>>) -> Store {
             .unwrap(),
         None => Store::open(path).await.unwrap(),
     }
+}
+
+/// A connection of the test to the database file, for the reads of the
+/// checks.
+async fn raw_connection(path: &Path) -> sqlx::SqliteConnection {
+    use sqlx::Connection;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+    sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap()
 }
 
 impl Harness {
@@ -642,28 +712,30 @@ impl Harness {
         self.store.as_ref().unwrap()
     }
 
-    /// Makes a room with these agents. Returns the room, the human and the
-    /// agents in the order of `agents`.
+    /// Makes a room with these agents and the moderator `MODERATOR_NAME`.
+    /// Returns the room, the human and the agents in the order of `agents`,
+    /// then the moderator.
     async fn room(&self, name: &str, agents: &[String]) -> (RoomId, MemberId, Vec<MemberId>) {
-        // The model of M1 has no limit of concurrent turns and no depth cap
-        // (PRD 7.5): the limits are over what a case can reach, so they
-        // never hold a claim or cap a message. The M2 test models them.
+        // The model of M1 has no limit of concurrent turns, no depth cap and
+        // no waiting limit (PRD 7.5, `docs/design-m5.md`, section 5.1): the
+        // limits are over what a case can reach, so they never hold a claim,
+        // cap a message or refuse a send. The M2 test models them.
         let settings = RoomSettings {
             concurrent_turns: 16,
             depth_cap: 100,
+            waiting_per_agent: 50,
             ..RoomSettings::default()
         };
-        self.room_with(name, agents, None, settings).await
+        self.room_with(name, agents, settings).await
     }
 
-    /// Makes a room with these agents, the agent `moderator` as its
-    /// moderator, and these settings. Returns the room, the human and the
-    /// agents in the order of `agents`.
+    /// Makes a room with these agents, the moderator `MODERATOR_NAME` and
+    /// these settings. Returns the room, the human and the agents in the
+    /// order of `agents`, then the moderator.
     async fn room_with(
         &self,
         name: &str,
         agents: &[String],
-        moderator: Option<usize>,
         settings: RoomSettings,
     ) -> (RoomId, MemberId, Vec<MemberId>) {
         let spec = NewRoom {
@@ -672,15 +744,14 @@ impl Harness {
             repo_path: self.dir.path().to_str().unwrap().to_owned(),
             agents: agents
                 .iter()
-                .enumerate()
-                .map(|(index, agent)| NewAgent {
+                .map(|agent| NewAgent {
                     name: agent.clone(),
                     role: "worker".to_owned(),
                     provider: ProviderId::from("test-provider"),
                     model: None,
                     effort: None,
                     prompt: String::new(),
-                    is_moderator: moderator == Some(index),
+                    is_moderator: false,
                     worktree: false,
                     permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
                     context_policy: None,
@@ -689,7 +760,19 @@ impl Harness {
                 .collect(),
             base_branch: None,
             settings,
-            moderator: None,
+            // M5 (`docs/design-m5.md`, section 13): each room has a
+            // moderator.
+            moderator: Some(NewModerator {
+                name: MODERATOR_NAME.to_owned(),
+                settings: ModeratorSettings {
+                    provider: ProviderId::from("test-provider"),
+                    model: None,
+                    effort: None,
+                    prompt: String::new(),
+                    context_policy: None,
+                    compact_threshold: None,
+                },
+            }),
         };
         let snapshot = self.hub.create_room(spec).await.unwrap();
         let room = snapshot.room.id;
@@ -702,6 +785,7 @@ impl Harness {
             .clone();
         let ids = agents
             .iter()
+            .chain(std::iter::once(&MODERATOR_NAME.to_owned()))
             .map(|agent| {
                 members
                     .iter()
@@ -784,6 +868,8 @@ fn queued<T: Send + 'static>(
 #[derive(Debug, Clone)]
 enum Targets {
     All,
+    /// No name: rule 4 sends the message to the moderator.
+    Nobody,
     /// Agent indexes, each one with or without a leading `@`. A name can
     /// occur two times.
     Named(Vec<(usize, bool)>),
@@ -861,7 +947,6 @@ enum Invalid {
         ahead: u8,
     },
     UnknownSender,
-    HumanEmptyTo,
     ClaimUnknownMember,
     FinishUnknownMember,
     /// A body of `MAX_BODY + 1` bytes.
@@ -891,7 +976,9 @@ enum Fault {
     Finish(usize),
 }
 
-/// One operation. An agent index is taken modulo the count of agents.
+/// One operation. An agent index is taken modulo the count of agents. The
+/// moderator is the last agent: an operation of the moderator is an
+/// operation of its turn, and the runner plays its decisions.
 #[derive(Debug, Clone)]
 enum Op {
     /// `large`: a body of one of `LARGE_BODIES`, so that claims reach
@@ -910,8 +997,12 @@ enum Op {
         reply_to: Option<u8>,
         large: Option<u8>,
     },
+    /// A claim of the moderator decides the gate items of the batch when
+    /// `decide`. Else its turn ends with no decision: the re-flag, and
+    /// later `needs_human` (`docs/design-m5.md`, section 4.3).
     Claim {
         agent: usize,
+        decide: bool,
     },
     /// One finish for several inputs of the agent (a steered turn, a
     /// shutdown, the manager after a panic): `picks` selects open inputs, in
@@ -981,6 +1072,7 @@ fn large() -> impl Strategy<Value = Option<u8>> {
 fn op() -> impl Strategy<Value = Op> {
     let targets = prop_oneof![
         1 => Just(Targets::All),
+        1 => Just(Targets::Nobody),
         4 => vec((agent(), any::<bool>()), 1..=4).prop_map(Targets::Named),
     ];
     let name = prop_oneof![
@@ -1010,7 +1102,6 @@ fn op() -> impl Strategy<Value = Op> {
         agent().prop_map(Invalid::AgentToAll),
         (any::<bool>(), 0..3u8).prop_map(|(human, ahead)| Invalid::UnknownReplyTo { human, ahead }),
         Just(Invalid::UnknownSender),
-        Just(Invalid::HumanEmptyTo),
         Just(Invalid::ClaimUnknownMember),
         Just(Invalid::FinishUnknownMember),
         any::<bool>().prop_map(|human| Invalid::BodyTooLarge { human }),
@@ -1033,7 +1124,8 @@ fn op() -> impl Strategy<Value = Op> {
         4 => (agent(), vec(name, 0..=3), kind, reply_to(), large()).prop_map(
             |(from, to, kind, reply_to, large)| Op::AgentSend { from, to, kind, reply_to, large }
         ),
-        5 => agent().prop_map(|agent| Op::Claim { agent }),
+        5 => (agent(), proptest::bool::weighted(0.7))
+            .prop_map(|(agent, decide)| Op::Claim { agent, decide }),
         5 => (agent(), outcome, picks, proptest::bool::weighted(0.15)).prop_map(
             |(agent, outcome, picks, stale)| Op::Finish { agent, outcome, picks, stale }
         ),
@@ -1050,49 +1142,1483 @@ fn case() -> impl Strategy<Value = Case> {
     (2..=MAX_AGENTS, vec(op(), 1..=60)).prop_map(|(agents, ops)| Case { agents, ops })
 }
 
-// ----- The model: the rules, stated without the code under test -----
+// ===== The gate model (`docs/design-m5.md`, sections 4, 5 and 16) =====
+//
+// The one model of the gate in this file (section 19.1). Each test of the
+// file uses it: the M1 model, the concurrent test and the M2 model with its
+// M3 and M4 operations. It holds the messages, the deliveries, the gate
+// decisions and the room events of the gate of one room, and it states each
+// rule without the code under test:
+//
+// - `route`: the rules 2 to 7 of section 4.1. Rule 1 (a closed room) is a
+//   check of the caller.
+// - `check_gated_post`: the waiting limit and the refused resend of section
+//   5.1, for a message of rule 6 or rule 7.
+// - `claimable`: the claim of section 5.2. A gate delivery counts at most
+//   `GATE_PREVIEW` bytes, and the claim takes the first `MAX_GATE_ITEMS`
+//   gate deliveries.
+// - `finish` and `recover`: the gate delivery of section 4.3. The re-flag,
+//   and the change to `needs_human` with the room event `RoutingEscalated`
+//   at the second `Done`, at the last attempt and in `recover`, each in the
+//   step that changes the delivery.
+// - `escalate`: the change to `needs_human` at the time limit.
+// - `decide`: the gate decision of section 5.3, with its checks in their
+//   order (`decide_checks`), the order rule, and the decision notice of
+//   section 5.4.
+// - `continue_capped`: Continue of section 16. A gated message that names an
+//   active agent gets the decision `allow` of the human.
+// - `remove`: the remove of an agent. The moderator stays
+//   (`ModeratorRequired`).
+//
+// `check_gate_rows` checks the invariants of section 19.1 on the rows that a
+// connection of the test reads. It reads no model, so that a wrong model
+// cannot hide a broken rule.
+//
+// Issue 5.2 extends this model: the turns of the moderator with each
+// decision, the replace of the moderator (`replaced`, and `moderator` set to
+// the new member), and the crashes in each transaction of the gate.
 
+/// Section 5.2: the claim of the moderator shows at most this many bytes of
+/// the body of a gate item, and counts only these bytes in `CLAIM_LIMIT`.
+const GATE_PREVIEW: usize = 4 * 1024;
+/// Section 5.2: one claim of the moderator takes at most this many gate
+/// deliveries.
+const MAX_GATE_ITEMS: usize = 10;
+/// Section 5.1: a message that the gate refused blocks the same body to the
+/// same members for this time, in milliseconds.
+const REFUSED_WINDOW: UnixMillis = 3_600_000;
+/// Section 5.3, check 8: the reason of a decision has at most this many
+/// characters.
+const REASON_LIMIT: usize = 280;
+/// The name of the moderator of each room of the tests.
+const MODERATOR_NAME: &str = "lead";
+
+/// A member of the room of a test: the human, or an agent by its index. The
+/// moderator is an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Who {
     Human,
     Agent(usize),
 }
 
-/// A message as the rules give it.
+/// A name in a `to` or in a redirect. An agent index is taken modulo the
+/// count of agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum To {
+    Agent(usize),
+    Human,
+    All,
+}
+
+/// A gate decision of an operation. `reason`: the decider gives a reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Choice {
+    Allow,
+    Redirect { to: Vec<To>, reason: bool },
+    Refuse { reason: bool },
+}
+
+/// One delivery row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GateDel {
+    state: DeliveryState,
+    attempts: u32,
+    input: Option<String>,
+    turn: Option<String>,
+    /// A gate delivery: the moderator gets the message as a gate item.
+    needs_routing: bool,
+    reflagged: bool,
+    routed_by: Option<Who>,
+    route_note: Option<String>,
+}
+
+impl GateDel {
+    fn new(needs_routing: bool) -> Self {
+        Self {
+            state: DeliveryState::Pending,
+            attempts: 0,
+            input: None,
+            turn: None,
+            needs_routing,
+            reflagged: false,
+            routed_by: None,
+            route_note: None,
+        }
+    }
+}
+
+/// One row of `routing_decisions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GateDecision {
+    by: Who,
+    action: DecisionAction,
+    /// The targets of an allow or a redirect, in order.
+    to: Vec<Who>,
+    note: Option<String>,
+    /// The `seq` of the decision notice of a redirect or a refusal.
+    notice: Option<Seq>,
+    /// `decided_at`: the time of the clock of the store.
+    at: UnixMillis,
+}
+
+/// One message row.
 #[derive(Debug, Clone)]
-struct ModelMessage {
+struct GateMsg {
     from: Who,
-    /// The `to` of the row, in order (design 4.1): the names of the draft in
-    /// the order of their first occurrence, with no sender, and `all`
-    /// expanded to the agents in roster order.
+    /// The `to` of the row, in order: the names of the draft in the order of
+    /// their first occurrence, with no sender, and `all` expanded to the
+    /// active agents in roster order.
     to: Vec<Who>,
     kind: MessageKind,
     body: String,
     reply_to: Option<Seq>,
     depth: u32,
     routing: RoutingState,
-    /// The agents that get a delivery.
-    recipients: BTreeSet<usize>,
+    /// The time of the clock of the store at the commit. The M1 test does
+    /// not read it.
+    created_at: UnixMillis,
+    decision: Option<GateDecision>,
+    /// M4 (#331): `messages.urgent`.
+    urgent: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ModelState {
-    Pending,
-    /// With the input ID.
-    InTurn(String),
-    /// With the turn ID.
-    Done(String),
-    Failed,
-    /// Only for a row of the store that no rule makes, for example a
-    /// `pending` delivery that still has an input ID.
-    Unexpected(String),
+/// A room event of the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GateEvent {
+    Escalated(Seq),
+    Continued(Seq),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ModelDelivery {
-    state: ModelState,
-    attempts: u32,
+impl GateEvent {
+    fn of(kind: &str, seq: Seq) -> Option<Self> {
+        match kind {
+            "routing_escalated" => Some(Self::Escalated(seq)),
+            "continued" => Some(Self::Continued(seq)),
+            _ => None,
+        }
+    }
 }
+
+/// What a finish changed (section 4.3).
+#[derive(Debug, Default)]
+struct Finished {
+    /// The `seq` of each delivery of the inputs, in `seq` order.
+    named: Vec<Seq>,
+    /// The deliveries that became `failed`.
+    failed: Vec<Seq>,
+    /// The messages that went to `needs_human`.
+    escalated: Vec<Seq>,
+    /// A delivery of the inputs is `pending` and re-flagged after the finish.
+    reflagged: bool,
+}
+
+/// What a gate decision changed (section 5.3).
+#[derive(Debug)]
+struct Decided {
+    /// The agents that get the message, in the order of the targets.
+    recipients: Vec<usize>,
+    /// A redirect to the human.
+    to_human: bool,
+    /// The decision notice.
+    notice: Option<Seq>,
+    /// The notice has a delivery to the sender.
+    notice_delivered: bool,
+    /// A delivery of the message was `in_turn` before the decision.
+    in_turn_before: bool,
+}
+
+/// What Continue changed (section 16).
+#[derive(Debug)]
+struct Continued {
+    recipients: Vec<usize>,
+    routing: RoutingState,
+    /// The decision `allow` of the human.
+    allowed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GateModel {
+    /// The count of agents, the moderator included.
+    n: usize,
+    /// The agent with `is_moderator`. Each room of the tests has one, and
+    /// the hub refuses its remove.
+    moderator: Option<usize>,
+    removed: Vec<bool>,
+    /// The session of the agent was replaced (section 10.2). No operation of
+    /// issue 4.1 sets it: issue 5.2 adds the replace of the moderator.
+    replaced: Vec<bool>,
+    /// Index `seq - 1`.
+    messages: Vec<GateMsg>,
+    deliveries: BTreeMap<(Seq, usize), GateDel>,
+    /// The room events of the gate in the store, in the order of the writes.
+    events: Vec<GateEvent>,
+    /// The room events of the gate that the hub sends to the UI and that
+    /// the test did not compare yet. `recover` writes events that the hub
+    /// does not send.
+    sent: Vec<GateEvent>,
+}
+
+impl GateModel {
+    fn new(agents: usize, moderator: Option<usize>) -> Self {
+        Self {
+            n: agents,
+            moderator,
+            removed: vec![false; agents],
+            replaced: vec![false; agents],
+            messages: Vec::new(),
+            deliveries: BTreeMap::new(),
+            events: Vec::new(),
+            sent: Vec::new(),
+        }
+    }
+
+    /// A new agent of the room (an adopt).
+    fn add_agent(&mut self) -> usize {
+        self.n += 1;
+        self.removed.push(false);
+        self.replaced.push(false);
+        self.n - 1
+    }
+
+    fn len(&self) -> Seq {
+        Seq::try_from(self.messages.len()).unwrap()
+    }
+
+    fn next_seq(&self) -> Seq {
+        self.len() + 1
+    }
+
+    fn msg(&self, seq: Seq) -> &GateMsg {
+        &self.messages[usize::try_from(seq - 1).unwrap()]
+    }
+
+    fn msg_mut(&mut self, seq: Seq) -> &mut GateMsg {
+        &mut self.messages[usize::try_from(seq - 1).unwrap()]
+    }
+
+    fn active_moderator(&self) -> Option<usize> {
+        self.moderator.filter(|agent| !self.removed[*agent])
+    }
+
+    fn is_moderator(&self, who: Who) -> bool {
+        matches!(who, Who::Agent(agent) if self.active_moderator() == Some(agent))
+    }
+
+    /// The active agents in roster order (`joined_seq`, then the order of
+    /// the inserts). The index of an agent follows the same order: the
+    /// agents of the new room, its moderator, then each added agent.
+    fn active_agents(&self) -> Vec<usize> {
+        (0..self.n).filter(|agent| !self.removed[*agent]).collect()
+    }
+
+    fn is_active(&self, who: Who) -> bool {
+        match who {
+            Who::Human => true,
+            Who::Agent(agent) => !self.removed[agent],
+        }
+    }
+
+    /// Section 4.2: `needs_routing` or `needs_human`, with no decision.
+    fn is_undecided(&self, seq: Seq) -> bool {
+        let message = self.msg(seq);
+        message.decision.is_none()
+            && matches!(
+                message.routing,
+                RoutingState::NeedsRouting | RoutingState::NeedsHuman
+            )
+    }
+
+    /// The undecided messages of a sender, in `seq` order (`waiting_of`).
+    fn waiting_of(&self, from: Who) -> Vec<Seq> {
+        (1..=self.len())
+            .filter(|seq| self.msg(*seq).from == from && self.is_undecided(*seq))
+            .collect()
+    }
+
+    /// The pending count of an agent: each `pending` delivery, also a
+    /// re-flagged one (section 5.5).
+    fn pending_count(&self, agent: usize) -> u32 {
+        let count = self
+            .deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == agent && del.state == DeliveryState::Pending
+            })
+            .count();
+        u32::try_from(count).unwrap()
+    }
+
+    fn needs_human_count(&self) -> u32 {
+        let count = self
+            .messages
+            .iter()
+            .filter(|message| message.routing == RoutingState::NeedsHuman)
+            .count();
+        u32::try_from(count).unwrap()
+    }
+
+    fn decision_count(&self) -> usize {
+        self.messages
+            .iter()
+            .filter(|message| message.decision.is_some())
+            .count()
+    }
+
+    fn failed_for(&self, seq: Seq) -> BTreeSet<usize> {
+        self.deliveries
+            .range((seq, 0)..(seq + 1, 0))
+            .filter(|(_, del)| del.state == DeliveryState::Failed)
+            .map(|((_, recipient), _)| *recipient)
+            .collect()
+    }
+
+    /// The `in_turn` deliveries of the agent: (`seq`, input ID), in `seq`
+    /// order.
+    fn in_turn(&self, agent: usize) -> Vec<(Seq, String)> {
+        self.deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == agent && del.state == DeliveryState::InTurn
+            })
+            .map(|((seq, _), del)| (*seq, del.input.clone().unwrap_or_default()))
+            .collect()
+    }
+
+    /// The members that `to` names, as the hub resolves the names of a
+    /// draft: the sender left out, each one time at its first place, `all`
+    /// expanded to the active agents. `Err`: the name of the error.
+    fn resolve(&self, from: Who, names: &[To]) -> Result<Vec<Who>, String> {
+        let mut to: Vec<Who> = Vec::new();
+        let mut add = |who: Who| {
+            if who != from && !to.contains(&who) {
+                to.push(who);
+            }
+        };
+        for name in names {
+            match *name {
+                To::All => {
+                    if matches!(from, Who::Agent(_)) && !self.is_moderator(from) {
+                        return Err("AllNotAllowed".to_owned());
+                    }
+                    for agent in self.active_agents() {
+                        add(Who::Agent(agent));
+                    }
+                }
+                To::Human => add(Who::Human),
+                To::Agent(index) => {
+                    let agent = index % self.n;
+                    if self.removed[agent] {
+                        return Err("UnknownMember".to_owned());
+                    }
+                    add(Who::Agent(agent));
+                }
+            }
+        }
+        Ok(to)
+    }
+
+    /// The rules 2 to 7 of section 4.1. `named`: the active members that the
+    /// message names, with no sender. Returns the routing state and the
+    /// recipients. `Err`: the name of the error.
+    fn route(
+        &self,
+        from: Who,
+        named: &[Who],
+        kind: MessageKind,
+    ) -> Result<(RoutingState, Vec<usize>), String> {
+        let moderator = self.active_moderator();
+        let from_moderator = self.is_moderator(from);
+        let agents = || -> Vec<usize> {
+            let mut agents = Vec::new();
+            for who in named {
+                if let Who::Agent(agent) = who
+                    && !agents.contains(agent)
+                {
+                    agents.push(*agent);
+                }
+            }
+            agents
+        };
+        // Rule 2.
+        if kind == MessageKind::Fyi || (from_moderator && named.is_empty()) {
+            return Ok((RoutingState::StoredOnly, Vec::new()));
+        }
+        // Rules 3 and 4.
+        if from == Who::Human || from_moderator {
+            if !named.is_empty() {
+                return Ok((RoutingState::Addressed, agents()));
+            }
+            return match moderator {
+                Some(moderator) => Ok((RoutingState::Addressed, vec![moderator])),
+                None => Err("NoRecipient".to_owned()),
+            };
+        }
+        // Rule 5: the agent names only the moderator and the human.
+        let names_an_agent = named
+            .iter()
+            .any(|who| matches!(who, Who::Agent(agent) if moderator != Some(*agent)));
+        if !named.is_empty() && !names_an_agent {
+            return Ok((RoutingState::Addressed, agents()));
+        }
+        // Rule 6, else rule 7.
+        Ok(match moderator {
+            Some(moderator) => (RoutingState::NeedsRouting, vec![moderator]),
+            None => (RoutingState::NeedsHuman, Vec::new()),
+        })
+    }
+
+    /// Section 5.1: the checks of a message of rule 6 or rule 7, in their
+    /// order. The waiting limit, then the refused resend: the same body to
+    /// the same set of members as a message of the sender that the gate
+    /// refused at most `REFUSED_WINDOW` ago.
+    fn check_gated_post(
+        &self,
+        from: Who,
+        to: &[Who],
+        body: &str,
+        limit: u32,
+        now: UnixMillis,
+    ) -> Result<(), String> {
+        if self.waiting_of(from).len() >= usize::try_from(limit).unwrap() {
+            return Err("WaitingLimit".to_owned());
+        }
+        let wanted: BTreeSet<Who> = to.iter().copied().collect();
+        let refused = (1..=self.len()).rev().find(|seq| {
+            let message = self.msg(*seq);
+            message.from == from
+                && message.routing == RoutingState::Dismissed
+                && message.decision.as_ref().is_some_and(|decision| {
+                    decision.action == DecisionAction::Refuse
+                        && decision.at >= now.saturating_sub(REFUSED_WINDOW)
+                })
+                && message.body == body
+                && message.to.iter().copied().collect::<BTreeSet<Who>>() == wanted
+        });
+        match refused {
+            Some(seq) => Err(format!("RefusedBefore({seq})")),
+            None => Ok(()),
+        }
+    }
+
+    /// The commit of a message with one delivery for each recipient. The
+    /// delivery of a message in `needs_routing` is a gate delivery.
+    fn commit(&mut self, message: GateMsg, recipients: &[usize]) -> Seq {
+        let seq = self.next_seq();
+        let gate = message.routing == RoutingState::NeedsRouting;
+        for recipient in recipients {
+            self.deliveries
+                .insert((seq, *recipient), GateDel::new(gate));
+        }
+        self.messages.push(message);
+        seq
+    }
+
+    /// What a claim of the agent takes (section 5.2, design 3.3): the
+    /// `pending` deliveries in `seq` order. Only the first `MAX_GATE_ITEMS`
+    /// gate deliveries are in the claim, and a gate delivery counts at most
+    /// `GATE_PREVIEW` bytes. The claim takes the first delivery, then each
+    /// next one while the sum of the bytes stays at or below `CLAIM_LIMIT`.
+    fn claimable(&self, agent: usize) -> Vec<Seq> {
+        let mut gate_items = 0;
+        let mut total = 0;
+        let mut seqs = Vec::new();
+        for ((seq, recipient), del) in &self.deliveries {
+            if *recipient != agent || del.state != DeliveryState::Pending {
+                continue;
+            }
+            let mut bytes = self.msg(*seq).body.len();
+            if del.needs_routing {
+                gate_items += 1;
+                if gate_items > MAX_GATE_ITEMS {
+                    continue;
+                }
+                bytes = bytes.min(GATE_PREVIEW);
+            }
+            total += bytes;
+            if !seqs.is_empty() && total > CLAIM_LIMIT {
+                break;
+            }
+            seqs.push(*seq);
+        }
+        seqs
+    }
+
+    fn claim(&mut self, agent: usize, input: &str) -> Vec<Seq> {
+        let seqs = self.claimable(agent);
+        for seq in &seqs {
+            let del = self.deliveries.get_mut(&(*seq, agent)).unwrap();
+            del.state = DeliveryState::InTurn;
+            del.input = Some(input.to_owned());
+        }
+        seqs
+    }
+
+    /// The routing label and the body of one item of a batch of the agent
+    /// (sections 6.4 and 11.3).
+    fn item(&self, agent: usize, seq: Seq, name: &dyn Fn(Who) -> String) -> (ItemRouting, &str) {
+        let del = &self.deliveries[&(seq, agent)];
+        let message = self.msg(seq);
+        let mut body = message.body.as_str();
+        let label = if del.needs_routing {
+            let cut = (body.len() > GATE_PREVIEW).then(|| Cut {
+                shown: body.floor_char_boundary(GATE_PREVIEW),
+                total: body.len(),
+            });
+            if let Some(cut) = cut {
+                body = &body[..cut.shown];
+            }
+            ItemRouting::Waits {
+                again: del.reflagged,
+                to: message
+                    .to
+                    .iter()
+                    .map(|who| Addressee {
+                        name: name(*who),
+                        kind: match who {
+                            Who::Human => MemberKind::Human,
+                            Who::Agent(_) => MemberKind::Agent,
+                        },
+                        you: *who == Who::Agent(agent),
+                        removed: !self.is_active(*who),
+                    })
+                    .collect(),
+                depth: message.depth,
+                cut,
+            }
+        } else if let Some(by) = del.routed_by {
+            ItemRouting::RoutedBy {
+                name: name(by),
+                note: del.route_note.clone(),
+            }
+        } else {
+            ItemRouting::Plain
+        };
+        (label, body)
+    }
+
+    /// A message to `needs_human` with the room event `RoutingEscalated`:
+    /// only a message in `needs_routing` with no decision. `sent`: the hub
+    /// sends the event to the UI.
+    fn escalate(&mut self, seq: Seq, sent: bool) -> bool {
+        let message = self.msg(seq);
+        if message.routing != RoutingState::NeedsRouting || message.decision.is_some() {
+            return false;
+        }
+        self.msg_mut(seq).routing = RoutingState::NeedsHuman;
+        self.events.push(GateEvent::Escalated(seq));
+        if sent {
+            self.sent.push(GateEvent::Escalated(seq));
+        }
+        true
+    }
+
+    /// The end of a turn for these inputs of the agent: the table of section
+    /// 4.3 for a gate delivery, and the M1 and M2 rules for a plain one. The
+    /// change to `needs_human` is in the same step.
+    fn finish(
+        &mut self,
+        agent: usize,
+        inputs: &[String],
+        outcome: Outcome,
+        turn: Option<&str>,
+    ) -> Finished {
+        let removed = self.removed[agent];
+        let replaced = self.replaced[agent] && !removed;
+        let retry = outcome != Outcome::Done;
+        let named: Vec<Seq> = self
+            .in_turn(agent)
+            .into_iter()
+            .filter(|(_, input)| inputs.contains(input))
+            .map(|(seq, _)| seq)
+            .collect();
+        let mut finished = Finished {
+            named: named.clone(),
+            ..Finished::default()
+        };
+        for seq in named {
+            let decided = self.msg(seq).decision.is_some();
+            let waits = matches!(
+                self.msg(seq).routing,
+                RoutingState::NeedsRouting | RoutingState::NeedsHuman
+            );
+            let del = self.deliveries.get_mut(&(seq, agent)).unwrap();
+            let undecided = del.needs_routing && !decided && waits;
+            let mut escalate = false;
+            let done = |del: &mut GateDel| {
+                del.state = DeliveryState::Done;
+                del.turn = turn.map(str::to_owned);
+            };
+            let counted = |del: &mut GateDel| {
+                del.attempts += 1;
+                del.input = None;
+                del.state = if del.attempts >= ATTEMPTS_TO_FAIL {
+                    DeliveryState::Failed
+                } else {
+                    DeliveryState::Pending
+                };
+            };
+            if del.needs_routing && decided {
+                // A gate delivery of a decided message ends with no attempt.
+                if retry {
+                    del.state = DeliveryState::Done;
+                    del.input = None;
+                } else {
+                    done(del);
+                }
+            } else if undecided && replaced {
+                // Section 10.2: the new session gets the item as a new one.
+                *del = GateDel::new(true);
+            } else if undecided {
+                match outcome {
+                    _ if removed && retry => {
+                        del.state = DeliveryState::Failed;
+                        del.input = None;
+                        escalate = true;
+                    }
+                    // The first turn with no decision: the re-flag.
+                    Outcome::Done if !del.reflagged && !removed => {
+                        del.state = DeliveryState::Pending;
+                        del.reflagged = true;
+                        del.input = None;
+                        del.turn = None;
+                    }
+                    // The second turn with no decision: the human decides.
+                    Outcome::Done => {
+                        done(del);
+                        escalate = true;
+                    }
+                    Outcome::CountedRetry => {
+                        counted(del);
+                        escalate = del.state == DeliveryState::Failed;
+                    }
+                    Outcome::UncountedRetry => {
+                        del.state = DeliveryState::Pending;
+                        del.input = None;
+                    }
+                }
+            } else {
+                match outcome {
+                    _ if removed && retry => {
+                        del.state = DeliveryState::Failed;
+                        del.input = None;
+                    }
+                    Outcome::Done => done(del),
+                    Outcome::CountedRetry => counted(del),
+                    Outcome::UncountedRetry => {
+                        del.state = DeliveryState::Pending;
+                        del.input = None;
+                    }
+                }
+            }
+            if del.state == DeliveryState::Failed {
+                finished.failed.push(seq);
+            }
+            if del.state == DeliveryState::Pending && del.reflagged {
+                finished.reflagged = true;
+            }
+            if escalate && self.escalate(seq, true) {
+                finished.escalated.push(seq);
+            }
+        }
+        finished
+    }
+
+    /// `recover` (design 3.3, design-m2 4.2, section 4.3). Returns the report
+    /// and the messages that went to `needs_human`. The hub sends no event
+    /// for them.
+    fn recover(&mut self) -> (RecoveryReport, Vec<Seq>) {
+        let mut report = RecoveryReport::default();
+        let mut escalated = Vec::new();
+        let decided: BTreeSet<Seq> = (1..=self.len())
+            .filter(|seq| self.msg(*seq).decision.is_some())
+            .collect();
+        let waits: BTreeSet<Seq> = (1..=self.len())
+            .filter(|seq| {
+                matches!(
+                    self.msg(*seq).routing,
+                    RoutingState::NeedsRouting | RoutingState::NeedsHuman
+                )
+            })
+            .collect();
+        let mut failed_gate = Vec::new();
+        for ((seq, recipient), del) in &mut self.deliveries {
+            let decided_gate = del.needs_routing && decided.contains(seq);
+            if del.state == DeliveryState::Pending {
+                // A gate delivery of a decided message gets no turn.
+                if decided_gate {
+                    del.state = DeliveryState::Done;
+                }
+                continue;
+            }
+            if del.state != DeliveryState::InTurn {
+                continue;
+            }
+            del.input = None;
+            if del.needs_routing
+                && !decided_gate
+                && waits.contains(seq)
+                && self.replaced[*recipient]
+                && !self.removed[*recipient]
+            {
+                *del = GateDel::new(true);
+                report.reset_to_pending += 1;
+            } else if decided_gate {
+                del.state = DeliveryState::Done;
+            } else if self.removed[*recipient] {
+                del.state = DeliveryState::Failed;
+                report.failed += 1;
+            } else {
+                del.attempts += 1;
+                if del.attempts >= ATTEMPTS_TO_FAIL {
+                    del.state = DeliveryState::Failed;
+                    report.failed += 1;
+                } else {
+                    del.state = DeliveryState::Pending;
+                    report.reset_to_pending += 1;
+                }
+            }
+            if del.state == DeliveryState::Failed && del.needs_routing {
+                failed_gate.push(*seq);
+            }
+        }
+        for seq in failed_gate {
+            if self.escalate(seq, false) {
+                escalated.push(seq);
+            }
+        }
+        (report, escalated)
+    }
+
+    /// The named agents of a message that are active now, without the sender
+    /// and without `skip`, each one time in the order of `to` (section 5.3,
+    /// check 9).
+    fn allow_targets(&self, seq: Seq, skip: Option<usize>) -> Vec<usize> {
+        let message = self.msg(seq);
+        let mut targets = Vec::new();
+        for who in &message.to {
+            if let Who::Agent(agent) = *who
+                && !self.removed[agent]
+                && Who::Agent(agent) != message.from
+                && skip != Some(agent)
+                && !targets.contains(&agent)
+            {
+                targets.push(agent);
+            }
+        }
+        targets
+    }
+
+    /// The checks of a gate decision, in the order of section 5.3. Returns
+    /// the action, the targets and the reason. `reason`: the text of the
+    /// caller. `closed`: the room is closed. `Err`: the name of the error.
+    fn decide_checks(
+        &self,
+        by: Who,
+        seq: Seq,
+        choice: &Choice,
+        reason: Option<&str>,
+        closed: bool,
+    ) -> Result<(DecisionAction, Vec<Who>, Option<String>), String> {
+        // 1. The caller.
+        if matches!(by, Who::Agent(agent) if self.removed[agent]) {
+            return Err("MemberNotFound".to_owned());
+        }
+        // 2. The room.
+        if closed {
+            return Err("InvalidRoomState(closed)".to_owned());
+        }
+        // 3. The moderator or the human.
+        if matches!(by, Who::Agent(_)) && !self.is_moderator(by) {
+            return Err("NotModerator".to_owned());
+        }
+        // 4 to 6. The message, no decision, and it waits.
+        if seq < 1 || seq > self.len() {
+            return Err(format!("UnknownSeq({seq})"));
+        }
+        let message = self.msg(seq);
+        if message.decision.is_some() {
+            return Err(format!("AlreadyDecided({seq})"));
+        }
+        if !self.is_undecided(seq) || message.from == Who::Human {
+            return Err(format!("NotUndecided({seq}, {})", message.routing));
+        }
+        // 7. The order rule.
+        if let Some(earlier) = self
+            .waiting_of(message.from)
+            .into_iter()
+            .find(|earlier| *earlier < seq)
+        {
+            return Err(format!("DecideEarlierFirst({seq}, {earlier})"));
+        }
+        // 8. The reason.
+        let reason = match choice {
+            Choice::Allow => None,
+            Choice::Redirect { .. } | Choice::Refuse { .. } => {
+                reason.filter(|text| !text.trim().is_empty())
+            }
+        };
+        if reason.is_some_and(|text| text.chars().count() > REASON_LIMIT) {
+            return Err("NoteTooLong".to_owned());
+        }
+        if by != Who::Human && reason.is_none() && *choice != Choice::Allow {
+            return Err("ReasonRequired".to_owned());
+        }
+        // 9. The targets.
+        let (action, targets) = match choice {
+            Choice::Allow => {
+                let skip = match by {
+                    Who::Agent(agent) => Some(agent),
+                    Who::Human => None,
+                };
+                let targets = self.allow_targets(seq, skip);
+                if targets.is_empty() {
+                    return Err(format!("NothingToAllow({seq})"));
+                }
+                (
+                    DecisionAction::Allow,
+                    targets.into_iter().map(Who::Agent).collect(),
+                )
+            }
+            Choice::Redirect { to, .. } => {
+                let mut targets: Vec<Who> = Vec::new();
+                let mut add = |who: Who| {
+                    if who != message.from && who != by && !targets.contains(&who) {
+                        targets.push(who);
+                    }
+                };
+                for name in to {
+                    match *name {
+                        To::All => {
+                            for agent in self.active_agents() {
+                                add(Who::Agent(agent));
+                            }
+                        }
+                        To::Human => add(Who::Human),
+                        To::Agent(index) => {
+                            let agent = index % self.n;
+                            if self.removed[agent] {
+                                return Err("UnknownMember".to_owned());
+                            }
+                            add(Who::Agent(agent));
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    return Err("NoRouteTarget".to_owned());
+                }
+                (DecisionAction::Redirect, targets)
+            }
+            Choice::Refuse { .. } => (DecisionAction::Refuse, Vec::new()),
+        };
+        Ok((action, targets, reason.map(str::to_owned)))
+    }
+
+    /// A gate decision (sections 5.3 and 5.4), in one step: the decision
+    /// row, the decision notice of a redirect or a refusal with its delivery
+    /// to the sender when the sender is an active agent, the deliveries of
+    /// the targets (an earlier row of a target, such as the gate delivery of
+    /// the moderator, becomes a new `pending` row), the new state, and each
+    /// `pending` gate delivery of the message to `done`. The body of the
+    /// notice is empty: the caller sets it from the store.
+    fn decide(
+        &mut self,
+        by: Who,
+        seq: Seq,
+        choice: &Choice,
+        reason: Option<&str>,
+        closed: bool,
+        now: UnixMillis,
+    ) -> Result<Decided, String> {
+        let (action, targets, reason) = self.decide_checks(by, seq, choice, reason, closed)?;
+        let message = self.msg(seq).clone();
+        let in_turn_before = self
+            .deliveries
+            .range((seq, 0)..(seq + 1, 0))
+            .any(|(_, del)| del.state == DeliveryState::InTurn);
+        let (notice, notice_delivered) = if action == DecisionAction::Allow {
+            (None, false)
+        } else {
+            let delivered = matches!(message.from, Who::Agent(agent) if !self.removed[agent]);
+            let recipients: Vec<usize> = match message.from {
+                Who::Agent(agent) if delivered => vec![agent],
+                _ => Vec::new(),
+            };
+            let notice = self.commit(
+                GateMsg {
+                    from: by,
+                    to: vec![message.from],
+                    kind: MessageKind::Decision,
+                    body: String::new(),
+                    reply_to: Some(seq),
+                    depth: message.depth + 1,
+                    routing: RoutingState::Addressed,
+                    created_at: now,
+                    decision: None,
+                    urgent: false,
+                },
+                &recipients,
+            );
+            (Some(notice), delivered)
+        };
+        let recipients: Vec<usize> = targets
+            .iter()
+            .filter_map(|who| match who {
+                Who::Agent(agent) => Some(*agent),
+                Who::Human => None,
+            })
+            .collect();
+        for agent in &recipients {
+            let del = if action == DecisionAction::Redirect {
+                GateDel {
+                    routed_by: Some(by),
+                    route_note: reason.clone(),
+                    ..GateDel::new(false)
+                }
+            } else {
+                GateDel::new(false)
+            };
+            self.deliveries.insert((seq, *agent), del);
+        }
+        for ((_, _), del) in self.deliveries.range_mut((seq, 0)..(seq + 1, 0)) {
+            if del.needs_routing && del.state == DeliveryState::Pending {
+                del.state = DeliveryState::Done;
+            }
+        }
+        let decided = self.msg_mut(seq);
+        decided.routing = if action == DecisionAction::Refuse {
+            RoutingState::Dismissed
+        } else {
+            RoutingState::Routed
+        };
+        decided.decision = Some(GateDecision {
+            by,
+            action,
+            to: targets.clone(),
+            note: reason,
+            notice,
+            at: now,
+        });
+        Ok(Decided {
+            recipients,
+            to_human: action == DecisionAction::Redirect && targets.contains(&Who::Human),
+            notice,
+            notice_delivered,
+            in_turn_before,
+        })
+    }
+
+    /// Continue of a `capped` message (section 16): the rules of section 4.1
+    /// with the roster of now, at depth 0, with the room event `Continued`
+    /// in the same step. A gated message that names an active agent gets the
+    /// decision `allow` of the human, after the order rule.
+    fn continue_capped(
+        &mut self,
+        seq: Seq,
+        closed: bool,
+        now: UnixMillis,
+    ) -> Result<Continued, String> {
+        if closed {
+            return Err("InvalidRoomState(closed)".to_owned());
+        }
+        if seq < 1 || seq > self.len() {
+            return Err(format!("UnknownSeq({seq})"));
+        }
+        let message = self.msg(seq).clone();
+        if message.routing != RoutingState::Capped {
+            return Err("InvalidArguments".to_owned());
+        }
+        let named: Vec<Who> = message
+            .to
+            .iter()
+            .copied()
+            .filter(|who| *who != message.from && self.is_active(*who))
+            .collect();
+        let (routing, recipients) = self.route(message.from, &named, message.kind)?;
+        let gated = matches!(
+            routing,
+            RoutingState::NeedsRouting | RoutingState::NeedsHuman
+        );
+        if gated {
+            let targets = self.allow_targets(seq, None);
+            if !targets.is_empty() {
+                if let Some(earlier) = self
+                    .waiting_of(message.from)
+                    .into_iter()
+                    .find(|earlier| *earlier < seq)
+                {
+                    return Err(format!("DecideEarlierFirst({seq}, {earlier})"));
+                }
+                for agent in &targets {
+                    self.deliveries.insert((seq, *agent), GateDel::new(false));
+                }
+                let row = self.msg_mut(seq);
+                row.depth = 0;
+                row.routing = RoutingState::Routed;
+                row.decision = Some(GateDecision {
+                    by: Who::Human,
+                    action: DecisionAction::Allow,
+                    to: targets.iter().map(|agent| Who::Agent(*agent)).collect(),
+                    note: None,
+                    notice: None,
+                    at: now,
+                });
+                self.events.push(GateEvent::Continued(seq));
+                self.sent.push(GateEvent::Continued(seq));
+                return Ok(Continued {
+                    recipients: targets,
+                    routing: RoutingState::Routed,
+                    allowed: true,
+                });
+            }
+        }
+        let gate = routing == RoutingState::NeedsRouting;
+        for agent in &recipients {
+            self.deliveries.insert((seq, *agent), GateDel::new(gate));
+        }
+        let row = self.msg_mut(seq);
+        row.depth = 0;
+        row.routing = routing;
+        self.events.push(GateEvent::Continued(seq));
+        self.sent.push(GateEvent::Continued(seq));
+        Ok(Continued {
+            recipients,
+            routing,
+            allowed: false,
+        })
+    }
+
+    /// The remove of an agent (design-m2 5.7, section 13.4). Each `pending`
+    /// delivery fails, but a gate delivery of a decided message ends `done`.
+    fn remove(&mut self, agent: usize) -> Result<(), String> {
+        if self.removed[agent] {
+            return Err("MemberNotFound".to_owned());
+        }
+        if self.moderator == Some(agent) {
+            return Err("ModeratorRequired".to_owned());
+        }
+        self.removed[agent] = true;
+        let decided: BTreeSet<Seq> = (1..=self.len())
+            .filter(|seq| self.msg(*seq).decision.is_some())
+            .collect();
+        for ((seq, recipient), del) in &mut self.deliveries {
+            if *recipient == agent && del.state == DeliveryState::Pending {
+                del.state = if del.needs_routing && decided.contains(seq) {
+                    DeliveryState::Done
+                } else {
+                    DeliveryState::Failed
+                };
+                del.input = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The answer of a command, by name, for the comparison with the model.
+fn error_name(error: &HubError) -> String {
+    match error {
+        HubError::RoomClosed => "RoomClosed".to_owned(),
+        HubError::UnknownMember { .. } => "UnknownMember".to_owned(),
+        HubError::EmptyBody => "EmptyBody".to_owned(),
+        HubError::BodyTooLarge { .. } => "BodyTooLarge".to_owned(),
+        HubError::AllNotAllowed => "AllNotAllowed".to_owned(),
+        HubError::UnknownReplyTo(_) => "UnknownReplyTo".to_owned(),
+        HubError::KindNotAllowed(_) => "KindNotAllowed".to_owned(),
+        HubError::NoRecipient => "NoRecipient".to_owned(),
+        HubError::MemberNotFound(_) => "MemberNotFound".to_owned(),
+        HubError::InvalidArguments(_) => "InvalidArguments".to_owned(),
+        HubError::DuplicateSend { .. } => "DuplicateSend".to_owned(),
+        HubError::NotModerator => "NotModerator".to_owned(),
+        HubError::NotUndecided { seq, state } => format!("NotUndecided({seq}, {state})"),
+        HubError::AlreadyDecided { seq, .. } => format!("AlreadyDecided({seq})"),
+        HubError::NoRouteTarget => "NoRouteTarget".to_owned(),
+        HubError::UnknownSeq(seq) => format!("UnknownSeq({seq})"),
+        HubError::NoteTooLong { .. } => "NoteTooLong".to_owned(),
+        HubError::CloseProposalOpen(seq) => format!("CloseProposalOpen({seq})"),
+        HubError::InvalidRoomState { state } => format!("InvalidRoomState({state})"),
+        HubError::TurnBudgetReached { budget } => format!("TurnBudgetReached({budget})"),
+        HubError::SessionInUse => "SessionInUse".to_owned(),
+        HubError::ModeratorRequired => "ModeratorRequired".to_owned(),
+        HubError::NothingToAllow { seq } => format!("NothingToAllow({seq})"),
+        HubError::DecideEarlierFirst { seq, earlier } => {
+            format!("DecideEarlierFirst({seq}, {earlier})")
+        }
+        HubError::ReasonRequired => "ReasonRequired".to_owned(),
+        HubError::WaitingLimit { .. } => "WaitingLimit".to_owned(),
+        HubError::RefusedBefore { seq } => format!("RefusedBefore({seq})"),
+        other => format!("another error: {other:?}"),
+    }
+}
+
+/// The draft of a gate decision.
+fn decision_draft(choice: &Choice, names: Vec<String>, reason: Option<String>) -> DecisionDraft {
+    match choice {
+        Choice::Allow => DecisionDraft::Allow,
+        Choice::Redirect { .. } => DecisionDraft::Redirect { to: names, reason },
+        Choice::Refuse { .. } => DecisionDraft::Refuse { reason },
+    }
+}
+
+// ----- The invariants of the gate on the rows (section 19.1) -----
+
+/// One message row: the member IDs, and the state as text.
+#[derive(Debug)]
+struct GateMsgRow {
+    seq: Seq,
+    from: String,
+    to: Vec<String>,
+    kind: String,
+    reply_to: Option<Seq>,
+    state: String,
+    created_at: UnixMillis,
+}
+
+/// One delivery row.
+#[derive(Debug)]
+struct GateDelRow {
+    seq: Seq,
+    recipient: String,
+    state: String,
+    needs_routing: bool,
+}
+
+/// One decision row.
+#[derive(Debug)]
+struct GateDecisionRow {
+    seq: Seq,
+    by: String,
+    action: String,
+    to: Vec<String>,
+    notice: Option<Seq>,
+    at: UnixMillis,
+}
+
+/// The rows of one room that the invariants of the gate read.
+#[derive(Debug)]
+struct GateRows {
+    /// The kind, `is_moderator` and the remove of each member, by ID.
+    members: BTreeMap<String, (String, bool, bool)>,
+    messages: Vec<GateMsgRow>,
+    deliveries: Vec<GateDelRow>,
+    decisions: Vec<GateDecisionRow>,
+    /// The room events of the gate, in the order of their IDs.
+    events: Vec<GateEvent>,
+}
+
+impl GateRows {
+    async fn read(raw: &mut sqlx::SqliteConnection, room: &RoomId) -> Self {
+        let room = room.as_str();
+        let members: Vec<(String, String, bool, bool)> = sqlx::query_as(
+            "SELECT id, kind, is_moderator, removed_at IS NOT NULL FROM members WHERE room_id = ?",
+        )
+        .bind(room)
+        .fetch_all(&mut *raw)
+        .await
+        .unwrap();
+        #[allow(clippy::type_complexity)]
+        let messages: Vec<(Seq, String, String, String, Option<Seq>, String, UnixMillis)> =
+            sqlx::query_as(
+                "SELECT seq, from_member, to_json, kind, reply_to, routing_state, created_at \
+                 FROM messages WHERE room_id = ? ORDER BY seq",
+            )
+            .bind(room)
+            .fetch_all(&mut *raw)
+            .await
+            .unwrap();
+        let deliveries: Vec<(Seq, String, String, bool)> = sqlx::query_as(
+            "SELECT seq, recipient, state, needs_routing FROM deliveries \
+             WHERE room_id = ? ORDER BY seq, rowid",
+        )
+        .bind(room)
+        .fetch_all(&mut *raw)
+        .await
+        .unwrap();
+        #[allow(clippy::type_complexity)]
+        let decisions: Vec<(Seq, String, String, String, Option<Seq>, UnixMillis)> =
+            sqlx::query_as(
+                "SELECT seq, decided_by, action, to_json, notice_seq, decided_at \
+                 FROM routing_decisions WHERE room_id = ? ORDER BY seq",
+            )
+            .bind(room)
+            .fetch_all(&mut *raw)
+            .await
+            .unwrap();
+        let events: Vec<(String, Option<Seq>)> = sqlx::query_as(
+            "SELECT type, json_extract(payload_json, '$.seq') FROM room_events \
+             WHERE room_id = ? AND type IN ('routing_escalated', 'continued') ORDER BY id",
+        )
+        .bind(room)
+        .fetch_all(&mut *raw)
+        .await
+        .unwrap();
+        let ids = |text: &str| serde_json::from_str::<Vec<String>>(text).unwrap();
+        Self {
+            members: members
+                .into_iter()
+                .map(|(id, kind, moderator, removed)| (id, (kind, moderator, removed)))
+                .collect(),
+            messages: messages
+                .into_iter()
+                .map(
+                    |(seq, from, to, kind, reply_to, state, created_at)| GateMsgRow {
+                        seq,
+                        from,
+                        to: ids(&to),
+                        kind,
+                        reply_to,
+                        state,
+                        created_at,
+                    },
+                )
+                .collect(),
+            deliveries: deliveries
+                .into_iter()
+                .map(|(seq, recipient, state, needs_routing)| GateDelRow {
+                    seq,
+                    recipient,
+                    state,
+                    needs_routing,
+                })
+                .collect(),
+            decisions: decisions
+                .into_iter()
+                .map(|(seq, by, action, to, notice, at)| GateDecisionRow {
+                    seq,
+                    by,
+                    action,
+                    to: ids(&to),
+                    notice,
+                    at,
+                })
+                .collect(),
+            events: events
+                .into_iter()
+                .map(|(kind, seq)| {
+                    GateEvent::of(&kind, seq.unwrap())
+                        .unwrap_or_else(|| panic!("a room event of the gate: {kind}"))
+                })
+                .collect(),
+        }
+    }
+
+    fn kind(&self, member: &str) -> &str {
+        self.members
+            .get(member)
+            .map_or("unknown", |row| row.0.as_str())
+    }
+
+    fn is_moderator(&self, member: &str) -> bool {
+        self.members.get(member).is_some_and(|row| row.1)
+    }
+
+    fn is_active_agent(&self, member: &str) -> bool {
+        self.members
+            .get(member)
+            .is_some_and(|row| row.0 == "agent" && !row.2)
+    }
+}
+
+/// The invariants of the gate (section 19.1) on the rows of one room. They
+/// read no model. `end`: after the drain of a case.
+fn check_gate_rows(rows: &GateRows, end: bool, step: &str) {
+    // `seq` has no gap.
+    let seqs: Vec<Seq> = rows.messages.iter().map(|row| row.seq).collect();
+    let no_gap: Vec<Seq> = (1..=Seq::try_from(seqs.len()).unwrap()).collect();
+    assert_eq!(
+        seqs, no_gap,
+        "{step}: the seq values are 1 to n with no gap"
+    );
+    let message = |seq: Seq| &rows.messages[usize::try_from(seq - 1).unwrap()];
+    let decision = |seq: Seq| rows.decisions.iter().find(|row| row.seq == seq);
+    for row in &rows.messages {
+        let seq = row.seq;
+        let count = rows.decisions.iter().filter(|d| d.seq == seq).count();
+        let decided = ["routed", "dismissed"].contains(&row.state.as_str());
+        // Exactly one decision row for `routed` and `dismissed`, and none for
+        // each other state.
+        assert_eq!(
+            count,
+            usize::from(decided),
+            "{step}: message {seq} is {} and has {count} decision rows",
+            row.state
+        );
+        let human = rows.kind(&row.from) == "human";
+        // No message of the human waits at the gate, and no decision takes
+        // one.
+        assert!(
+            !(human && ["needs_routing", "needs_human"].contains(&row.state.as_str())),
+            "{step}: the message {seq} of the human is {}",
+            row.state
+        );
+        assert!(
+            !(human && count > 0),
+            "{step}: the message {seq} of the human has a decision"
+        );
+        // After the drain no message waits for the moderator.
+        assert!(
+            !(end && row.state == "needs_routing"),
+            "{step}: after the drain message {seq} is needs_routing, not decided or needs_human"
+        );
+    }
+    for decision in &rows.decisions {
+        let decided = message(decision.seq);
+        let notice = match decision.action.as_str() {
+            "allow" | "redirect" | "refuse" => decision.notice,
+            other => panic!("{step}: message {} has the decision {other}", decision.seq),
+        };
+        if decision.action == "allow" {
+            assert_eq!(
+                notice, None,
+                "{step}: the allow of message {} has a decision notice",
+                decision.seq
+            );
+            continue;
+        }
+        // Each redirect and each refusal has a decision notice from the
+        // decider to the sender, after the message, at the time of the
+        // decision (one read of the clock).
+        let notice = notice.unwrap_or_else(|| {
+            panic!(
+                "{step}: the {} of message {} has no decision notice",
+                decision.action, decision.seq
+            )
+        });
+        let row = message(notice);
+        assert!(
+            row.kind == "decision"
+                && row.from == decision.by
+                && row.to == vec![decided.from.clone()]
+                && row.reply_to == Some(decision.seq)
+                && notice > decision.seq
+                && row.created_at == decision.at,
+            "{step}: the decision notice {notice} of message {} is {row:?}; the decision is {decision:?}",
+            decision.seq
+        );
+        // No decision notice goes to the human.
+        assert_eq!(
+            rows.kind(&decided.from),
+            "agent",
+            "{step}: the decision notice {notice} goes to a member that is not an agent"
+        );
+        // The notice has a delivery only for the sender, and the sender has
+        // one when it is an active agent.
+        let recipients: Vec<&str> = rows
+            .deliveries
+            .iter()
+            .filter(|del| del.seq == notice)
+            .map(|del| del.recipient.as_str())
+            .collect();
+        assert!(
+            recipients
+                .iter()
+                .all(|recipient| *recipient == decided.from)
+                && (recipients.len() == 1 || !rows.is_active_agent(&decided.from)),
+            "{step}: the decision notice {notice} has the deliveries {recipients:?}"
+        );
+    }
+    for del in &rows.deliveries {
+        let row = message(del.seq);
+        if del.needs_routing {
+            // A gate delivery goes only to the moderator, and a pending one
+            // only for an undecided message.
+            assert!(
+                rows.is_moderator(&del.recipient),
+                "{step}: the gate delivery of message {} goes to {}, not to the moderator",
+                del.seq,
+                del.recipient
+            );
+            assert!(
+                del.state != "pending"
+                    || (decision(del.seq).is_none()
+                        && ["needs_routing", "needs_human"].contains(&row.state.as_str())),
+                "{step}: message {} is {} and has a pending gate delivery",
+                del.seq,
+                row.state
+            );
+            continue;
+        }
+        // No message of an agent goes to another agent past the gate: the
+        // moderator and the human are not gated, and a gate decision `allow`
+        // or `redirect` (also Continue) names the recipient.
+        let gated = rows.kind(&row.from) == "agent"
+            && !rows.is_moderator(&row.from)
+            && rows.kind(&del.recipient) == "agent"
+            && !rows.is_moderator(&del.recipient);
+        if gated {
+            let allowed = decision(del.seq).is_some_and(|decision| {
+                ["allow", "redirect"].contains(&decision.action.as_str())
+                    && decision.to.contains(&del.recipient)
+            });
+            assert!(
+                allowed,
+                "{step}: message {} of the agent {} has a delivery to the agent {} with no gate decision",
+                del.seq, row.from, del.recipient
+            );
+        }
+    }
+    // One `RoutingEscalated` at most for each message, and only for a
+    // message of an agent that went to `needs_human`, or that the human
+    // decided later.
+    let mut escalated = BTreeSet::new();
+    for event in &rows.events {
+        if let GateEvent::Escalated(seq) = event {
+            assert!(
+                escalated.insert(*seq),
+                "{step}: two RoutingEscalated events for message {seq}"
+            );
+            let row = message(*seq);
+            assert!(
+                rows.kind(&row.from) == "agent"
+                    && ["needs_human", "routed", "dismissed"].contains(&row.state.as_str()),
+                "{step}: RoutingEscalated for message {seq}, which is {} from {}",
+                row.state,
+                row.from
+            );
+        }
+    }
+}
+
+/// The room events of the gate in the store are the events of the model. The
+/// order of the events of one `recover` is the order of its update, so the
+/// test compares them as sets.
+fn check_gate_events(rows: &GateRows, model: &GateModel, step: &str) {
+    let mut got = rows.events.clone();
+    got.sort();
+    let mut expected = model.events.clone();
+    expected.sort();
+    assert_eq!(got, expected, "{step}: the room events of the gate");
+}
+
+/// The room events of the gate that the hub sent in an operation are the
+/// events that the model sends: the rows that the store returned. Takes them
+/// from the model.
+fn check_sent_events(seen: &mut Vec<GateEvent>, model: &mut GateModel, step: &str) {
+    seen.sort();
+    let mut expected = std::mem::take(&mut model.sent);
+    expected.sort();
+    assert_eq!(
+        *seen, expected,
+        "{step}: the room events of the gate that the hub sent"
+    );
+}
+
+/// The last `MessageAppended` of each message in an operation shows the state
+/// of the model.
+fn check_appended_states(appended: &[(Seq, RoutingState)], model: &GateModel, step: &str) {
+    let mut last: BTreeMap<Seq, RoutingState> = BTreeMap::new();
+    for (seq, state) in appended {
+        last.insert(*seq, *state);
+    }
+    for (seq, state) in last {
+        assert_eq!(
+            state,
+            model.msg(seq).routing,
+            "{step}: the last MessageAppended of message {seq} shows the state {state}"
+        );
+    }
+}
+
+// ----- The M1 model: the rules, stated without the code under test -----
 
 /// One open input of an agent: its ID and the `seq` values that its claim
 /// answered.
@@ -1102,12 +2628,11 @@ struct OpenInput {
     seqs: BTreeSet<Seq>,
 }
 
+/// The M1 model: the gate model of the room, and the turns of the agents.
+/// The moderator is the last agent.
 #[derive(Debug)]
 struct Model {
-    agents: usize,
-    /// Index `seq - 1`. Each message that the hub committed.
-    messages: Vec<ModelMessage>,
-    deliveries: BTreeMap<(Seq, usize), ModelDelivery>,
+    gate: GateModel,
     /// The open inputs of each agent, the oldest first.
     open: Vec<VecDeque<OpenInput>>,
     /// The last input that each agent finished.
@@ -1123,11 +2648,10 @@ struct Model {
 }
 
 impl Model {
+    /// `agents`: the count of agents, the moderator included.
     fn new(agents: usize) -> Self {
         Self {
-            agents,
-            messages: Vec::new(),
-            deliveries: BTreeMap::new(),
+            gate: GateModel::new(agents, Some(agents - 1)),
             open: vec![VecDeque::new(); agents],
             closed: vec![None; agents],
             last_turn_depth: vec![None; agents],
@@ -1136,12 +2660,16 @@ impl Model {
         }
     }
 
-    fn next_seq(&self) -> Seq {
-        Seq::try_from(self.messages.len()).unwrap() + 1
+    fn moderator(&self) -> usize {
+        self.gate.moderator.unwrap()
     }
 
-    fn message(&self, seq: Seq) -> &ModelMessage {
-        &self.messages[usize::try_from(seq - 1).unwrap()]
+    fn next_seq(&self) -> Seq {
+        self.gate.next_seq()
+    }
+
+    fn message(&self, seq: Seq) -> &GateMsg {
+        self.gate.msg(seq)
     }
 
     fn new_input(&mut self) -> String {
@@ -1149,66 +2677,36 @@ impl Model {
         format!("in-{}", self.inputs)
     }
 
-    /// The `seq` values of the deliveries of the agent in this state.
-    fn seqs_where(&self, agent: usize, test: impl Fn(&ModelState) -> bool) -> Vec<Seq> {
-        self.deliveries
+    fn pending(&self, agent: usize) -> Vec<Seq> {
+        self.gate
+            .deliveries
             .iter()
-            .filter(|((_, recipient), delivery)| *recipient == agent && test(&delivery.state))
+            .filter(|((_, recipient), del)| {
+                *recipient == agent && del.state == DeliveryState::Pending
+            })
             .map(|((seq, _), _)| *seq)
             .collect()
     }
 
-    fn pending(&self, agent: usize) -> Vec<Seq> {
-        self.seqs_where(agent, |state| *state == ModelState::Pending)
-    }
-
     /// What a claim of the agent takes now: nothing while the room is
-    /// paused (PRD 7.2). Else the pending deliveries in `seq` order while the
-    /// sum of their body bytes stays at or below `CLAIM_LIMIT`, and always
-    /// the first one (design 3.3, "Size limit").
+    /// paused (PRD 7.2), else the claim of the gate model.
     fn claimable(&self, agent: usize) -> Vec<Seq> {
         if self.paused {
             return Vec::new();
         }
-        let mut total = 0;
-        let mut seqs = Vec::new();
-        for seq in self.pending(agent) {
-            total += self.message(seq).body.len();
-            if !seqs.is_empty() && total > CLAIM_LIMIT {
-                break;
-            }
-            seqs.push(seq);
-        }
-        seqs
+        self.gate.claimable(agent)
     }
 
     fn pending_count(&self, agent: usize) -> u32 {
-        u32::try_from(self.pending(agent).len()).unwrap()
+        self.gate.pending_count(agent)
     }
 
-    /// The open deliveries of the agent: (`seq`, input ID), in `seq` order.
     fn in_turn(&self, agent: usize) -> Vec<(Seq, String)> {
-        self.deliveries
-            .iter()
-            .filter(|((_, recipient), _)| *recipient == agent)
-            .filter_map(|((seq, _), delivery)| match &delivery.state {
-                ModelState::InTurn(input) => Some((*seq, input.clone())),
-                _ => None,
-            })
-            .collect()
+        self.gate.in_turn(agent)
     }
 
-    fn failed_for(&self, seq: Seq) -> BTreeSet<usize> {
-        self.deliveries
-            .iter()
-            .filter(|((message, _), delivery)| {
-                *message == seq && delivery.state == ModelState::Failed
-            })
-            .map(|((_, recipient), _)| *recipient)
-            .collect()
-    }
-
-    /// The message that a valid send makes (PRD 7.1, 7.2; design 4.1).
+    /// The message that a valid send makes (PRD 7.1; `docs/design-m5.md`,
+    /// section 4.1), and its recipients.
     fn expect_send(
         &self,
         from: Who,
@@ -1216,7 +2714,7 @@ impl Model {
         kind: MessageKind,
         reply_to: Option<Seq>,
         body: String,
-    ) -> ModelMessage {
+    ) -> (GateMsg, Vec<usize>) {
         // The sender's own name is ignored. A name two times is one entry, at
         // its first place.
         let mut ordered: Vec<Who> = Vec::new();
@@ -1225,28 +2723,10 @@ impl Model {
                 ordered.push(*who);
             }
         }
-        let to = ordered;
-        // The human reads the log and gets no delivery (design 4.1). An `fyi`
-        // is stored only (rule 2). Else each named agent gets one (rule 3).
-        let recipients: BTreeSet<usize> = if kind == MessageKind::Fyi {
-            BTreeSet::new()
-        } else {
-            to.iter()
-                .filter_map(|who| match who {
-                    Who::Agent(agent) => Some(*agent),
-                    Who::Human => None,
-                })
-                .collect()
-        };
-        let routing = if kind == MessageKind::Fyi {
-            RoutingState::StoredOnly
-        } else if to.is_empty() {
-            // Rule 5: the room of the test has no moderator, so the
-            // message waits for the human (`docs/design-m2.md`, section 5.3).
-            RoutingState::NeedsHuman
-        } else {
-            RoutingState::Addressed
-        };
+        let (routing, recipients) = self
+            .gate
+            .route(from, &ordered, kind)
+            .unwrap_or_else(|error| panic!("the model refuses a valid send: {error}"));
         // PRD 7.1: 0 for the human. For an agent: 1 plus the highest depth of
         // the messages of its open inputs. With no open input: 1 plus the
         // depth of its last delivery turn, or 1 with none (issue #195).
@@ -1262,115 +2742,56 @@ impl Model {
                     .unwrap_or(0)
             }
         };
-        ModelMessage {
+        let message = GateMsg {
             from,
-            to,
+            to: ordered,
             kind,
             body,
             reply_to,
             depth,
             routing,
-            recipients,
-        }
+            created_at: 0,
+            decision: None,
+            urgent: false,
+        };
+        (message, recipients)
     }
 
-    /// The commit of a message: the next `seq`, and one `pending` delivery for
-    /// each recipient.
-    fn commit(&mut self, message: ModelMessage) -> Seq {
-        let seq = self.next_seq();
-        for recipient in &message.recipients {
-            self.deliveries.insert(
-                (seq, *recipient),
-                ModelDelivery {
-                    state: ModelState::Pending,
-                    attempts: 0,
-                },
-            );
-        }
-        self.messages.push(message);
-        seq
-    }
-
-    /// A claim takes the pending deliveries of the agent (PRD 7.4) up to the
-    /// size limit.
     fn claim(&mut self, agent: usize, input: &str) -> Vec<Seq> {
-        let seqs = self.claimable(agent);
-        for seq in &seqs {
-            self.deliveries.get_mut(&(*seq, agent)).unwrap().state =
-                ModelState::InTurn(input.to_owned());
+        if self.paused {
+            return Vec::new();
         }
-        seqs
+        self.gate.claim(agent, input)
     }
 
     /// The end of a turn for one or more inputs (PRD 7.4; design 4.1 and 10,
-    /// items 4 and 7). Returns the `seq` values whose delivery became
-    /// `failed`.
+    /// items 4 and 7; `docs/design-m5.md`, section 4.3).
     fn finish(
         &mut self,
         agent: usize,
         inputs: &[String],
         outcome: Outcome,
         turn: &str,
-    ) -> Vec<Seq> {
-        let mut failed = Vec::new();
-        if matches!(outcome, Outcome::Done | Outcome::CountedRetry) {
-            let depth = self
-                .deliveries
+    ) -> Finished {
+        let finished = self.gate.finish(agent, inputs, outcome, Some(turn));
+        if matches!(outcome, Outcome::Done | Outcome::CountedRetry)
+            && let Some(depth) = finished
+                .named
                 .iter()
-                .filter(|((_, recipient), delivery)| {
-                    *recipient == agent
-                        && matches!(&delivery.state, ModelState::InTurn(input) if inputs.contains(input))
-                })
-                .map(|((seq, _), _)| self.message(*seq).depth)
-                .max();
-            if depth.is_some() {
-                self.last_turn_depth[agent] = depth;
-            }
-        }
-        for ((seq, recipient), delivery) in &mut self.deliveries {
-            let named = match &delivery.state {
-                ModelState::InTurn(input) => inputs.contains(input),
-                _ => false,
-            };
-            if *recipient != agent || !named {
-                continue;
-            }
-            match outcome {
-                Outcome::Done => delivery.state = ModelState::Done(turn.to_owned()),
-                Outcome::UncountedRetry => delivery.state = ModelState::Pending,
-                Outcome::CountedRetry => {
-                    delivery.attempts += 1;
-                    if delivery.attempts >= ATTEMPTS_TO_FAIL {
-                        delivery.state = ModelState::Failed;
-                        failed.push(*seq);
-                    } else {
-                        delivery.state = ModelState::Pending;
-                    }
-                }
-            }
+                .map(|seq| self.message(*seq).depth)
+                .max()
+        {
+            self.last_turn_depth[agent] = Some(depth);
         }
         self.open[agent].retain(|open| !inputs.contains(&open.id));
         self.closed[agent] = inputs.last().cloned();
-        failed
+        finished
     }
 
-    /// A restart after a crash (PRD 7.4; design 3.3): each `in_turn`
-    /// delivery counts one attempt and goes back to `pending`, or to `failed`
-    /// at the last attempt. The open inputs are gone.
+    /// A restart after a crash: `recover` of the gate model. The open inputs
+    /// are gone.
     fn recover(&mut self) -> RecoveryReport {
-        let mut report = RecoveryReport::default();
-        for delivery in self.deliveries.values_mut() {
-            if let ModelState::InTurn(_) = delivery.state {
-                delivery.attempts += 1;
-                if delivery.attempts >= ATTEMPTS_TO_FAIL {
-                    delivery.state = ModelState::Failed;
-                    report.failed += 1;
-                } else {
-                    delivery.state = ModelState::Pending;
-                    report.reset_to_pending += 1;
-                }
-            }
-        }
+        let (report, _) = self.gate.recover();
         for open in &mut self.open {
             open.clear();
         }
@@ -1389,7 +2810,7 @@ enum Held {
 
 /// What the held command committed, for the model.
 enum Committed {
-    Send(Box<ModelMessage>),
+    Send(Box<(GateMsg, Vec<usize>)>),
     Claim(usize, String),
 }
 
@@ -1407,6 +2828,8 @@ struct Effects {
 
 struct Runner {
     h: Harness,
+    /// A connection of the test, for the invariants of the gate.
+    raw: sqlx::SqliteConnection,
     room: RoomId,
     human: MemberId,
     agents: Vec<MemberId>,
@@ -1418,24 +2841,33 @@ struct Runner {
 }
 
 impl Runner {
+    /// A room with these agents and the moderator, which is the last agent.
     async fn start(agents: usize) -> Self {
         let h = Harness::open().await;
-        let names: Vec<String> = (0..agents).map(|index| format!("a{index}")).collect();
+        let mut names: Vec<String> = (0..agents).map(|index| format!("a{index}")).collect();
         let (room, human, ids) = h.room(ROOM_NAME, &names).await;
+        names.push(MODERATOR_NAME.to_owned());
+        let raw = raw_connection(&h.path).await;
         Self {
             h,
+            raw,
             room,
             human,
             agents: ids,
             names,
-            model: Model::new(agents),
+            model: Model::new(agents + 1),
             bodies: 0,
             step: "start".to_owned(),
         }
     }
 
     fn n(&self) -> usize {
-        self.model.agents
+        self.model.gate.n
+    }
+
+    /// The count of agents that are not the moderator.
+    fn workers(&self) -> usize {
+        self.n() - 1
     }
 
     fn id(&self, who: Who) -> MemberId {
@@ -1480,7 +2912,7 @@ impl Runner {
 
     /// A `reply_to` of an existing message, from a generated number.
     fn reply_to(&self, pick: Option<u8>) -> Option<Seq> {
-        let count = Seq::try_from(self.model.messages.len()).unwrap();
+        let count = self.model.gate.len();
         pick.filter(|_| count > 0)
             .map(|pick| Seq::from(pick) % count + 1)
     }
@@ -1490,8 +2922,14 @@ impl Runner {
         match targets {
             Targets::All => (
                 vec![ALL_MEMBERS.to_owned()],
-                (0..self.n()).map(Who::Agent).collect(),
+                self.model
+                    .gate
+                    .active_agents()
+                    .into_iter()
+                    .map(Who::Agent)
+                    .collect(),
             ),
+            Targets::Nobody => (Vec::new(), Vec::new()),
             Targets::Named(names) => names
                 .iter()
                 .map(|(index, at)| {
@@ -1513,24 +2951,53 @@ impl Runner {
             .unzip()
     }
 
-    fn take_effects(&self) -> Effects {
+    /// The effects of the operation. Call it after the model has the
+    /// operation: it also checks the state of the last `MessageAppended` of
+    /// each message, the room events of the gate that the hub sent, and the
+    /// rows at each wake (the pending count of the member and the count of
+    /// `needs_human`: the re-flag and the change to `needs_human` are in the
+    /// transaction of the finish).
+    fn take_effects(&mut self) -> Effects {
         let mut effects = Effects::default();
+        let mut states = Vec::new();
+        let mut events = Vec::new();
         for seen in self.h.rec.take_seen() {
             match seen {
                 Seen::Appended {
                     room,
                     seq,
                     failed_for,
+                    routing,
                 } => {
                     assert_eq!(room, self.room, "{}: an event of another room", self.step);
                     effects.appended.push((seq, failed_for));
+                    states.push((seq, routing));
+                }
+                Seen::GateEvent { room, event } => {
+                    assert_eq!(room, self.room, "{}: an event of another room", self.step);
+                    events.push(event);
                 }
                 Seen::Pending { member, count } => {
                     effects.last_pending.insert(member, count);
                 }
                 Seen::Wake {
-                    member, next_seq, ..
+                    member,
+                    next_seq,
+                    pending,
+                    needs_human,
+                    ..
                 } => {
+                    let agent = self.agents.iter().position(|id| *id == member).unwrap();
+                    assert_eq!(
+                        (pending, needs_human),
+                        (
+                            self.model.pending_count(agent),
+                            self.model.gate.needs_human_count()
+                        ),
+                        "{}: at the wake of {} the store has (pending count, needs_human count) that the model has only before the operation",
+                        self.step,
+                        self.names[agent]
+                    );
                     effects.wakes.push(member);
                     effects.wake_next_seqs.push(next_seq);
                 }
@@ -1540,6 +3007,8 @@ impl Runner {
             }
         }
         effects.wakes.sort();
+        check_appended_states(&states, &self.model.gate, &self.step);
+        check_sent_events(&mut events, &mut self.model.gate, &self.step);
         effects
     }
 
@@ -1573,7 +3042,7 @@ impl Runner {
     }
 
     /// An operation that the hub refused: no event and no wake.
-    fn check_no_effects(&self) {
+    fn check_no_effects(&mut self) {
         self.check_no_problems();
         let effects = self.take_effects();
         assert!(
@@ -1586,8 +3055,12 @@ impl Runner {
     }
 
     /// The cheap checks after each operation: `next_seq`, the pending counts,
-    /// the open deliveries of `agents`, and each delivery of `seqs`.
-    async fn check_rows(&self, agents: &[usize], seqs: &[Seq]) {
+    /// the open deliveries of `agents`, each delivery of `seqs`, and the
+    /// invariants of the gate.
+    async fn check_rows(&mut self, agents: &[usize], seqs: &[Seq]) {
+        let rows = GateRows::read(&mut self.raw, &self.room).await;
+        check_gate_rows(&rows, false, &self.step);
+        check_gate_events(&rows, &self.model.gate, &self.step);
         let store = self.h.store();
         let room = store.room(&self.room).await.unwrap().unwrap();
         assert_eq!(
@@ -1654,35 +3127,26 @@ impl Runner {
                         self.step, row.recipient
                     )
                 });
-            // A retry and `recover` clear the input ID (design 3.3).
-            let state = match (row.state, row.input_id) {
-                (DeliveryState::Pending, None) => ModelState::Pending,
-                (DeliveryState::Failed, None) => ModelState::Failed,
-                (DeliveryState::InTurn, input) => {
-                    ModelState::InTurn(input.map(|input| input.0).unwrap_or_default())
-                }
-                (DeliveryState::Done, _) => {
-                    ModelState::Done(row.turn_id.map(|turn| turn.0).unwrap_or_default())
-                }
-                (state, Some(input)) => {
-                    ModelState::Unexpected(format!("{state:?} with the input ID {input}"))
-                }
+            let del = GateDel {
+                state: row.state,
+                attempts: row.attempts,
+                input: row.input_id.map(|input| input.0),
+                turn: row.turn_id.map(|turn| turn.0),
+                needs_routing: row.needs_routing,
+                reflagged: row.reflagged,
+                routed_by: row.routed_by.map(|id| self.who_of(&id)),
+                route_note: row.route_note,
             };
-            let old = actual.insert(
-                agent,
-                ModelDelivery {
-                    state,
-                    attempts: row.attempts,
-                },
-            );
+            let old = actual.insert(agent, del);
             assert!(
                 old.is_none(),
                 "{}: message {seq} has two deliveries for one agent",
                 self.step
             );
         }
-        let expected: BTreeMap<usize, ModelDelivery> = self
+        let expected: BTreeMap<usize, GateDel> = self
             .model
+            .gate
             .deliveries
             .range((seq, 0)..(seq + 1, 0))
             .map(|((_, agent), delivery)| (*agent, delivery.clone()))
@@ -1706,6 +3170,19 @@ impl Runner {
         assert_eq!(rows.len(), 1, "{}: message {seq} is in the log", self.step);
         assert_eq!(rows[0].seq, seq, "{}: the seq of the row", self.step);
         self.check_message_row(&rows[0]);
+    }
+
+    /// The member of an ID.
+    fn who_of(&self, id: &MemberId) -> Who {
+        if *id == self.human {
+            return Who::Human;
+        }
+        Who::Agent(
+            self.agents
+                .iter()
+                .position(|agent| agent == id)
+                .unwrap_or_else(|| panic!("{}: {id} is not a member", self.step)),
+        )
     }
 
     /// One row of the log is the message of the model.
@@ -1814,9 +3291,9 @@ impl Runner {
                 let reply_to = self.reply_to(*reply_to);
                 self.send(from, names, &to, *kind, reply_to, *large).await;
             }
-            Op::Claim { agent } => {
+            Op::Claim { agent, decide } => {
                 let agent = agent % self.n();
-                self.claim(agent).await;
+                self.claim_with(agent, *decide).await;
             }
             Op::Finish {
                 agent,
@@ -1877,51 +3354,53 @@ impl Runner {
                 panic!("{}: the hub refused a valid send: {error:?}", self.step)
             });
         self.check_receipt(&receipt, &expected);
-        // The reply decision (`docs/design-m2.md`, section 5.3): a reply of
-        // the human to a message of rule 5 answers it. The room has no
-        // moderator, so no other sender decides.
-        let answered = reply_to.filter(|reply_to| {
-            from == Who::Human && self.model.message(*reply_to).routing == RoutingState::NeedsHuman
-        });
-        let seq = self.model.commit(expected);
-        if let Some(answered) = answered {
-            self.model.messages[usize::try_from(answered - 1).unwrap()].routing =
-                RoutingState::Answered;
-        }
-        self.check_send_effects(seq, answered);
+        // M5 (decision P3): a reply decides nothing.
+        let seq = self.model.gate.commit(expected.0, &expected.1);
+        self.check_send_effects(seq, &expected.1);
         self.check_message(seq).await;
-        if let Some(answered) = answered {
-            self.check_message(answered).await;
-        }
         self.check_rows(&[], &[seq]).await;
     }
 
-    fn check_receipt(&self, receipt: &PostReceipt, expected: &ModelMessage) {
+    /// The receipt of a send (`docs/design-m5.md`, section 5.1): a message
+    /// that waits at the gate names nobody in `delivered_to`, and tells why
+    /// it waits.
+    fn check_receipt(&self, receipt: &PostReceipt, expected: &(GateMsg, Vec<usize>)) {
+        let (message, recipients) = expected;
         assert_eq!(
             receipt.seq,
             self.model.next_seq(),
             "{}: the seq of the receipt is the next seq (check 1)",
             self.step
         );
-        let delivered: BTreeSet<String> = receipt.delivered_to.iter().cloned().collect();
-        let names: BTreeSet<String> = expected
-            .recipients
-            .iter()
-            .map(|agent| self.names[*agent].clone())
-            .collect();
-        assert_eq!(delivered, names, "{}: delivered_to", self.step);
+        let waits = message.routing == RoutingState::NeedsRouting;
+        let delivered: Vec<String> = if waits {
+            Vec::new()
+        } else {
+            recipients
+                .iter()
+                .map(|agent| self.names[*agent].clone())
+                .collect()
+        };
         assert_eq!(
-            receipt.delivered_to.len(),
-            names.len(),
-            "{}: delivered_to names each recipient one time",
+            receipt.delivered_to, delivered,
+            "{}: delivered_to",
             self.step
         );
         assert_eq!(
             receipt.to_human,
-            expected.to.contains(&Who::Human),
+            message.to.contains(&Who::Human),
             "{}: to_human",
             self.step
         );
+        // The moderator of the M1 room never stops, so the message waits for
+        // it.
+        assert_eq!(
+            receipt.waiting,
+            waits.then_some(WaitReason::Moderator),
+            "{}: waiting",
+            self.step
+        );
+        assert_eq!(receipt.notice_seq, None, "{}: notice_seq", self.step);
     }
 
     /// Commit before delivery (PRD 5): at each wake of the send of `seq`, the
@@ -1937,28 +3416,17 @@ impl Runner {
     }
 
     /// A send emits its message, the pending count of each recipient, and
-    /// wakes each recipient one time (design 4.1, step 5).
-    /// `answered`: the message that the send answered, which the hub emits
-    /// again after the new message.
-    fn check_send_effects(&self, seq: Seq, answered: Option<Seq>) {
+    /// wakes each recipient one time (design 4.1, step 5). The recipient of
+    /// a gate delivery is the moderator.
+    fn check_send_effects(&mut self, seq: Seq, recipients: &[usize]) {
         self.check_no_problems();
         let effects = self.take_effects();
-        let mut appended = vec![(seq, BTreeSet::new())];
-        if let Some(answered) = answered {
-            let failed_for = self
-                .model
-                .failed_for(answered)
-                .into_iter()
-                .map(|agent| self.agents[agent].clone())
-                .collect();
-            appended.push((answered, failed_for));
-        }
         assert_eq!(
-            effects.appended, appended,
-            "{}: one MessageAppended for the new message, then the answered one",
+            effects.appended,
+            vec![(seq, BTreeSet::new())],
+            "{}: one MessageAppended for the new message",
             self.step
         );
-        let recipients = &self.model.message(seq).recipients;
         let mut wakes: Vec<MemberId> = recipients
             .iter()
             .map(|agent| self.agents[*agent].clone())
@@ -1981,7 +3449,12 @@ impl Runner {
         self.check_pending_events(&effects);
     }
 
+    /// A claim. The moderator decides the gate items of its batch.
     async fn claim(&mut self, agent: usize) {
+        self.claim_with(agent, true).await;
+    }
+
+    async fn claim_with(&mut self, agent: usize, decide: bool) {
         let input = self.model.new_input();
         let answer = self
             .h
@@ -1994,7 +3467,7 @@ impl Runner {
         if !seqs.is_empty() {
             self.model.open[agent].push_back(OpenInput {
                 id: input,
-                seqs: seqs.into_iter().collect(),
+                seqs: seqs.iter().copied().collect(),
             });
         }
         // A claim emits the new pending count and wakes nobody.
@@ -2012,6 +3485,135 @@ impl Runner {
         );
         self.check_pending_events(&effects);
         self.check_rows(&[agent], &[]).await;
+        if decide && agent == self.model.moderator() {
+            self.moderate(&seqs).await;
+        }
+    }
+
+    /// The runner plays the moderator in its turn: it allows each gate item
+    /// of the batch, in `seq` order (`docs/design-m5.md`, section 19.1).
+    async fn moderate(&mut self, seqs: &[Seq]) {
+        let moderator = self.model.moderator();
+        for seq in seqs {
+            if self.model.gate.deliveries[&(*seq, moderator)].needs_routing
+                && self.model.gate.is_undecided(*seq)
+            {
+                // The order rule: the earlier messages of the sender first.
+                let from = self.model.message(*seq).from;
+                for earlier in self.model.gate.waiting_of(from) {
+                    if earlier <= *seq {
+                        self.decide_one(earlier).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One decision of the moderator: `allow`, and a refusal with a reason
+    /// when the message names no agent to allow.
+    async fn decide_one(&mut self, seq: Seq) {
+        let step = std::mem::take(&mut self.step);
+        self.step = format!("{step}: the moderator decides message {seq}");
+        let moderator = self.model.moderator();
+        let choice = if self
+            .model
+            .gate
+            .allow_targets(seq, Some(moderator))
+            .is_empty()
+        {
+            Choice::Refuse { reason: true }
+        } else {
+            Choice::Allow
+        };
+        let reason = "the message names no agent".to_owned();
+        let draft = decision_draft(&choice, Vec::new(), Some(reason.clone()));
+        let answer = self
+            .h
+            .hub
+            .decide(
+                PostOrigin::Member(self.agents[moderator].clone()),
+                self.room.clone(),
+                seq,
+                draft,
+            )
+            .await;
+        let receipt = answer.unwrap_or_else(|error| {
+            panic!("{}: the hub refused a valid decision: {error:?}", self.step)
+        });
+        let decided = self
+            .model
+            .gate
+            .decide(Who::Agent(moderator), seq, &choice, Some(&reason), false, 0)
+            .unwrap_or_else(|error| panic!("{}: the model refuses: {error}", self.step));
+        let delivered: Vec<String> = decided
+            .recipients
+            .iter()
+            .map(|agent| self.names[*agent].clone())
+            .collect();
+        assert_eq!(
+            (
+                receipt.seq,
+                receipt.delivered_to.clone(),
+                receipt.to_human,
+                receipt.notice_seq,
+                receipt.waiting
+            ),
+            (seq, delivered, decided.to_human, decided.notice, None),
+            "{}: the receipt of the decision",
+            self.step
+        );
+        let mut seqs = vec![seq];
+        if let Some(notice) = decided.notice {
+            self.notice_body(notice, seq, &reason).await;
+            seqs.push(notice);
+        }
+        self.check_no_problems();
+        let effects = self.take_effects();
+        let mut appended: Vec<Seq> = effects.appended.iter().map(|(seq, _)| *seq).collect();
+        appended.sort_unstable();
+        assert_eq!(appended, seqs, "{}: the MessageAppended events", self.step);
+        let mut wakes: BTreeSet<MemberId> = decided
+            .recipients
+            .iter()
+            .map(|agent| self.agents[*agent].clone())
+            .collect();
+        if decided.notice_delivered
+            && let Who::Agent(sender) = self.model.message(seq).from
+        {
+            wakes.insert(self.agents[sender].clone());
+        }
+        assert_eq!(
+            effects.wakes,
+            wakes.into_iter().collect::<Vec<_>>(),
+            "{}: a decision wakes each recipient and the sender of a decision notice",
+            self.step
+        );
+        self.check_woken_after_commit(&effects, *seqs.last().unwrap());
+        self.check_pending_events(&effects);
+        for seq in &seqs {
+            self.check_message(*seq).await;
+        }
+        self.check_rows(&[], &seqs).await;
+        self.step = step;
+    }
+
+    /// The body of a decision notice comes from the template of the store
+    /// (`templates/notice.txt`): it names the decided message and the
+    /// reason. The model takes it from the store.
+    async fn notice_body(&mut self, notice: Seq, seq: Seq, reason: &str) {
+        let rows = self
+            .h
+            .store()
+            .messages(&self.room, Some(notice - 1), 1, None)
+            .await
+            .unwrap();
+        let body = rows[0].body.clone();
+        assert!(
+            body.contains(&format!("#{seq}")) && body.contains(reason),
+            "{}: the decision notice {notice} is {body:?}",
+            self.step
+        );
+        self.model.gate.msg_mut(notice).body = body;
     }
 
     /// The answer of a claim (`docs/design-m2.md`, section 5.5). A paused
@@ -2078,8 +3680,15 @@ impl Runner {
         );
         for item in &batch.items {
             let message = self.model.message(item.seq);
+            let name = |who: Who| self.name(who);
+            let (routing, body) = self.model.gate.item(agent, item.seq, &name);
             assert_eq!(
-                item.body, message.body,
+                item.routing, routing,
+                "{}: the routing label of item {}",
+                self.step, item.seq
+            );
+            assert_eq!(
+                item.body, body,
                 "{}: the body of item {}",
                 self.step, item.seq
             );
@@ -2162,17 +3771,21 @@ impl Runner {
             )
             .await
             .unwrap_or_else(|error| panic!("{}: the finish failed: {error:?}", self.step));
-        let failed = self.model.finish(agent, &inputs, outcome, &turn);
+        let finished = self.model.finish(agent, &inputs, outcome, &turn);
 
         self.check_no_problems();
         let effects = self.take_effects();
         // A failed delivery shows again, with each failed recipient of its
-        // message (design 4.1).
-        let appended: Vec<(Seq, BTreeSet<MemberId>)> = failed
+        // message (design 4.1). A message that went to `needs_human` shows
+        // again after them (`docs/design-m5.md`, section 4.3).
+        let mut appended: Vec<(Seq, BTreeSet<MemberId>)> = finished
+            .failed
             .iter()
+            .chain(&finished.escalated)
             .map(|seq| {
                 let failed_for = self
                     .model
+                    .gate
                     .failed_for(*seq)
                     .into_iter()
                     .map(|agent| self.agents[agent].clone())
@@ -2180,16 +3793,20 @@ impl Runner {
                 (*seq, failed_for)
             })
             .collect();
+        appended.sort();
         let mut actual = effects.appended.clone();
         actual.sort();
         assert_eq!(
             actual, appended,
-            "{}: one MessageAppended with failedFor for each delivery that failed",
+            "{}: one MessageAppended with failedFor for each delivery that failed, and one for each message that went to needs_human",
             self.step
         );
         // After a retry the hub wakes the member when it has a pending
-        // delivery. After `Done` it does not wake (design 4.1).
-        let wakes = if outcome != Outcome::Done && self.model.pending_count(agent) > 0 {
+        // delivery. After `Done` it does not wake (design 4.1), but after a
+        // re-flag it wakes the moderator (`docs/design-m5.md`, section 5.5).
+        let wakes = if (outcome != Outcome::Done && self.model.pending_count(agent) > 0)
+            || finished.reflagged
+        {
             vec![self.agents[agent].clone()]
         } else {
             Vec::new()
@@ -2359,7 +3976,8 @@ impl Runner {
         let mut check = open_before;
         let sent = match commit {
             Committed::Send(expected) => {
-                let seq = self.model.commit(*expected);
+                let (message, recipients) = *expected;
+                let seq = self.model.gate.commit(message, &recipients);
                 check.push(seq);
                 Some(seq)
             }
@@ -2452,7 +4070,8 @@ impl Runner {
             .unwrap()
             .unwrap_or_else(|error| panic!("{}: the held send failed: {error:?}", self.step));
         self.check_receipt(&receipt, &expected);
-        let seq = self.model.commit(expected);
+        let (message, recipients) = expected;
+        let seq = self.model.gate.commit(message, &recipients);
 
         // A refused command after the claim: when it answers, the hub has
         // handled the claim.
@@ -2488,10 +4107,7 @@ impl Runner {
             "{}: appended",
             self.step
         );
-        let mut wakes: Vec<MemberId> = self
-            .model
-            .message(seq)
-            .recipients
+        let mut wakes: Vec<MemberId> = recipients
             .iter()
             .map(|recipient| self.agents[*recipient].clone())
             .collect();
@@ -2554,9 +4170,11 @@ impl Runner {
                 .map(drop),
                 "EmptyBody",
             ),
+            // The moderator can send to `all`: only another agent is
+            // refused.
             Invalid::AgentToAll(agent) => (
                 hub.post(
-                    self.origin(Who::Agent(agent % self.n())),
+                    self.origin(Who::Agent(agent % self.workers())),
                     draft(vec![ALL_MEMBERS.to_owned()], "x", None),
                 )
                 .await
@@ -2583,12 +4201,6 @@ impl Runner {
                 .await
                 .map(drop),
                 "MemberNotFound",
-            ),
-            Invalid::HumanEmptyTo => (
-                hub.post(self.origin(Who::Human), draft(Vec::new(), "x", None))
-                    .await
-                    .map(drop),
-                "NoRecipient",
             ),
             Invalid::ClaimUnknownMember => (
                 hub.claim_deliveries(MemberId::from("nobody"), InputId::from("in-nobody"))
@@ -2721,6 +4333,23 @@ impl Runner {
             Fault::Finish(agent) => {
                 let agent = agent % self.n();
                 let (input, seqs) = self.input_to_finish(agent);
+                // M5 (`docs/design-m5.md`, section 4.3): a finish whose rows
+                // are only gate deliveries of undecided messages that go back
+                // the first time writes no input ID and no turn ID, so the
+                // trigger cannot fire: it is a normal finish (the re-flag).
+                let only_reflags = !seqs.is_empty()
+                    && seqs.iter().all(|seq| {
+                        self.model
+                            .gate
+                            .deliveries
+                            .get(&(*seq, agent))
+                            .is_some_and(|del| del.needs_routing && !del.reflagged)
+                            && self.model.gate.is_undecided(*seq)
+                    });
+                if only_reflags {
+                    self.finish(agent, vec![input], Outcome::Done).await;
+                    return;
+                }
                 let answer = self
                     .h
                     .hub
@@ -2753,12 +4382,25 @@ impl Runner {
     }
 
     /// The drain: each agent finishes its open inputs with `Done`, then
-    /// claims and finishes with `Done` until a claim answers `None`.
+    /// claims and finishes with `Done` until a claim answers `None`. The
+    /// moderator decides each gate item of its claims, and its decisions
+    /// give the other agents new deliveries: the drain runs again until no
+    /// agent has a delivery to claim.
     async fn drain(&mut self) {
         if self.model.paused {
             self.step = "drain: the room runs again".to_owned();
             self.crash(false).await;
         }
+        for round in 0.. {
+            assert!(round < 16, "the drain does not end");
+            self.drain_round().await;
+            if (0..self.n()).all(|agent| self.model.claimable(agent).is_empty()) {
+                break;
+            }
+        }
+    }
+
+    async fn drain_round(&mut self) {
         for agent in 0..self.n() {
             self.step = format!("drain of {}", self.names[agent]);
             // One finish for each open input, as a supervisor at the end of a
@@ -2782,8 +4424,12 @@ impl Runner {
         }
     }
 
-    /// The checks of issue #73 after the drain.
-    async fn check_end(&self) {
+    /// The checks of issue #73 after the drain, and the invariants of the
+    /// gate at the end: no message waits for the moderator.
+    async fn check_end(&mut self) {
+        let gate = GateRows::read(&mut self.raw, &self.room).await;
+        check_gate_rows(&gate, true, &self.step);
+        check_gate_events(&gate, &self.model.gate, &self.step);
         let rows = self.check_log().await;
         for row in &rows {
             self.check_message_row(row);
@@ -2926,7 +4572,10 @@ fn large_send(index: u8) -> Op {
 fn a_claim_takes_bodies_up_to_exactly_the_limit_and_the_rest_later() {
     assert_eq!(2 * LARGE_BODIES[0], CLAIM_LIMIT);
     assert_eq!(4 * LARGE_BODIES[1], CLAIM_LIMIT);
-    let claim = Op::Claim { agent: 0 };
+    let claim = Op::Claim {
+        agent: 0,
+        decide: true,
+    };
     let cases = [
         // Two bodies of 32 KiB: exactly the limit, one claim.
         vec![large_send(0), large_send(0), claim.clone()],
@@ -2949,11 +4598,45 @@ fn a_claim_takes_bodies_up_to_exactly_the_limit_and_the_rest_later() {
     }
 }
 
+/// The minimal case of a failure of CI (seed `cc 4c2d83d5...`, review of PR
+/// #419, P1-1), as a fixed case: an agent sends to nobody (rule 6), the
+/// moderator (agent 3) claims the gate item and decides nothing, then a
+/// faulted finish of that turn. The first finish with no decision only
+/// re-flags the gate delivery (no input ID and no turn ID,
+/// `docs/design-m5.md`, section 4.3), so the fault trigger cannot fire: the
+/// finish commits and wakes the moderator. A second turn with no decision
+/// then gives `needs_human`.
+#[test]
+fn a_faulted_finish_of_a_turn_with_no_decision_is_the_re_flag() {
+    let claim = Op::Claim {
+        agent: 3,
+        decide: false,
+    };
+    let case = Case {
+        agents: 3,
+        ops: vec![
+            Op::AgentSend {
+                from: 1,
+                to: Vec::new(),
+                kind: Kind::Default,
+                reply_to: None,
+                large: None,
+            },
+            claim.clone(),
+            Op::Fault(Fault::Finish(3)),
+            claim,
+            Op::Fault(Fault::Finish(3)),
+        ],
+    };
+    run_with_limit(&case.clone(), run_case(case));
+}
+
 // ----- Sends from 4 tasks at the same time -----
 
 /// One send of the concurrent test: the room, the sender (0 is the human, 1
 /// and 2 are the agents) and the recipient (an agent index, or the human for
-/// an agent when `to_human`).
+/// an agent when `to_human`). A send of an agent to the other agent waits
+/// at the gate: its one delivery is the gate delivery to the moderator.
 #[derive(Debug, Clone)]
 struct ConcurrentSend {
     room: usize,
@@ -2974,7 +4657,8 @@ fn concurrent_send() -> impl Strategy<Value = ConcurrentSend> {
 }
 
 /// What one task saw: the room, the `seq`, the body and the recipient of each
-/// acknowledged send, in the order of the task.
+/// acknowledged send (an index into the agents of the room, the moderator
+/// last), in the order of the task.
 type Acked = Vec<(usize, Seq, String, Option<usize>)>;
 
 async fn run_concurrent(plans: Vec<Vec<ConcurrentSend>>) {
@@ -3006,7 +4690,8 @@ async fn run_concurrent(plans: Vec<Vec<ConcurrentSend>>) {
                         if send.to_human {
                             (origin, HUMAN_MEMBER_NAME.to_owned(), None)
                         } else {
-                            (origin, format!("a{}", 1 - from), Some(1 - from))
+                            // Rule 6: the gate delivery to the moderator.
+                            (origin, format!("a{}", 1 - from), Some(2))
                         }
                     };
                     let body = format!("t{task}-{n}");
@@ -3058,7 +4743,7 @@ async fn run_concurrent(plans: Vec<Vec<ConcurrentSend>>) {
         }
     }
 
-    for (index, (room, _, agents)) in rooms.iter().enumerate() {
+    for (index, (room, human, agents)) in rooms.iter().enumerate() {
         let acked = &by_room[index];
         let count = Seq::try_from(acked.len()).unwrap();
         let expected: Vec<Seq> = (1..=count).collect();
@@ -3099,18 +4784,29 @@ async fn run_concurrent(plans: Vec<Vec<ConcurrentSend>>) {
                 "message {} of room {index} has the body of its receipt",
                 row.seq
             );
-            let actual: Vec<MemberId> = h
+            let actual: Vec<(MemberId, bool)> = h
                 .store()
                 .deliveries(room, row.seq)
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|delivery| delivery.recipient)
+                .map(|delivery| (delivery.recipient, delivery.needs_routing))
                 .collect();
-            let expected: Vec<MemberId> = recipient
+            let gated = row.from != *human && recipient.is_some();
+            let expected: Vec<(MemberId, bool)> = recipient
                 .iter()
-                .map(|agent| agents[*agent].clone())
+                .map(|agent| (agents[*agent].clone(), gated))
                 .collect();
+            let state = if gated {
+                RoutingState::NeedsRouting
+            } else {
+                RoutingState::Addressed
+            };
+            assert_eq!(
+                row.routing_state, state,
+                "the state of message {} of room {index}",
+                row.seq
+            );
             assert_eq!(
                 actual, expected,
                 "the deliveries of message {} of room {index}",
@@ -3147,36 +4843,60 @@ proptest! {
 
 // ===== M2: the moderator, the room lifecycle and the guardrails =====
 //
-// Issue #229 (`docs/design-m2.md`, section 12). A second model plays a room
-// with an optional moderator and random settings against the real hub, with
-// a manual wall clock. The operations: sends of the human and the agents
-// (with the reply decision and duplicates), claims, finishes, route,
-// dismiss, Continue, the close proposal, pause, resume, close, reopen, the
-// remove of a member, new settings, time that passes (the routing timeout
-// and the turn rate) and crashes.
+// Issue #229 (`docs/design-m2.md`, section 12), with the gate of M5 (issue
+// 4.1, `docs/design-m5.md`, section 19.1). A second model plays a room with a
+// moderator and random settings against the real hub, with a manual wall
+// clock. The model of the messages, the deliveries and the decisions is the
+// gate model (`GateModel`). The operations: sends of the human and the agents
+// (with duplicates, the waiting limit and the refused resend), claims,
+// finishes, the turns of the moderator (it allows each gate item, or one
+// item gets a redirect, a refusal or no decision), the gate decisions of the
+// moderator and of the human (allow, redirect, refuse), Continue, the close
+// proposal, pause, resume, close, reopen, the remove of a member, new
+// settings, time that passes (the time limit of the gate and the turn rate)
+// and crashes.
 //
 // After each operation the test reads each row of the room with its own
 // SQLite connection and compares it with the model: the room, the members,
-// each message, each delivery, each decision and each turn row. It also
-// compares the answer, the wakes and the pending count of each
-// `MemberChanged` event. Then it checks liveness: an idle agent whose claim
-// the gate opens has a wake (or a timer of its turn rate hold) that makes
-// the supervisor claim (review of PR #240). At the end a drain plays the
-// supervisor and the human until nothing is pending: `seq` has no gaps and
-// each delivery is `done` or `failed`.
+// each message, each delivery, each decision, each turn row and the room
+// events of the gate. It checks the invariants of the gate on the rows
+// (`check_gate_rows`). It also compares the answer, the wakes, the pending
+// count of each `MemberChanged` event, the state of the last
+// `MessageAppended` of each message and the room events of the gate that
+// the hub sent. Then it checks liveness: an idle agent whose claim the gate
+// opens has a wake (or a timer of its turn rate hold) that makes the
+// supervisor claim (review of PR #240). At the end a drain plays the
+// supervisor and the human until nothing is pending: `seq` has no gaps, each
+// delivery is `done` or `failed`, and no message waits for the moderator.
 //
 // Each wake comes after the last commit of its command (`docs/design-m2.md`,
 // section 5.2): at the wake the store already holds the `next_seq`, the
-// pending count of the member and the decision rows that the model expects
-// after the operation. A crash comes between two commands (`Op2::Crash`), or
-// between the two writes of a command with two writes (`Op2::Split`): the
-// decision or the reply and `close_decided`, the remove of the moderator and
-// the escalation, the close proposal message and the proposal (issue #262).
+// pending count of the member, the decision rows and the count of
+// `needs_human` that the model expects after the operation. So the re-flag
+// and the change to `needs_human` are in the transaction of the finish. A
+// crash comes between two commands (`Op2::Crash`), or between the message
+// and the proposal of a close proposal (`Op2::Split`, issue #262).
 //
 // The store and the hub use the same manual clock (`Store::open_with_clock`,
 // issue #262). So the `created_at` of a message and the `started_at` of a
 // turn row are the manual time, and the duplicate check and the turn rate
 // apply in the whole case, also after a large step of the clock.
+//
+// M5 removed these operations of M2, because their rule no longer exists:
+//
+// - The reply decision (decision P3: a reply decides nothing). The send of
+//   the human with `reply_to` stays an operation, and the model gives it no
+//   decision. `tests/hub_gate.rs`,
+//   `no_decision_takes_a_waiting_message_of_the_human`, and the routing
+//   rules of the gate model cover it.
+// - `Split::Decide` and `Split::Reply` (`close_decided` after a decision): a
+//   gate decision closes the gate deliveries of its message in its own
+//   transaction. `tests/hub_gate.rs`,
+//   `a_fault_at_each_write_of_a_decision_leaves_no_row`, covers it.
+// - The remove of the moderator and `Split::RemoveModerator`: the hub
+//   refuses it (`ModeratorRequired`). `Op2::Remove` of the moderator now
+//   expects that error. `tests/hub_moderator.rs`,
+//   `the_moderator_is_never_removed`, covers it.
 
 /// The count of cases of the M2 test when `HUB_PROPERTY_CASES` is not set.
 const M2_DEFAULT_CASES: u32 = 128;
@@ -3200,20 +4920,11 @@ fn m2_config() -> ProptestConfig {
     }
 }
 
-/// A name in a `to` or a route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum To {
-    Agent(usize),
-    Human,
-    All,
-}
-
 /// Who calls a decision or a close proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Caller {
     Human,
-    /// The agent with `is_moderator` (agent 0 in a room with no moderator),
-    /// also when it is removed.
+    /// The agent with `is_moderator`.
     Moderator,
     Agent(usize),
 }
@@ -3227,6 +4938,8 @@ struct SettingsPick {
     budget: u8,
     duplicate: bool,
     short_timeout: bool,
+    /// M5: an index into the values of `waiting_per_agent`.
+    waiting: u8,
 }
 
 fn settings_of(pick: SettingsPick) -> RoomSettings {
@@ -3242,7 +4955,7 @@ fn settings_of(pick: SettingsPick) -> RoomSettings {
         duplicate_window_secs: if pick.duplicate { 60 } else { 0 },
         routing_timeout_secs: if pick.short_timeout { 30 } else { 300 },
         moderator_turns_per_hour: 120,
-        waiting_per_agent: 5,
+        waiting_per_agent: at(&[1, 2, 5, 50], pick.waiting),
     }
 }
 
@@ -3265,28 +4978,29 @@ enum Op2 {
     /// One whole turn of the agent: a claim, and with a batch a send to
     /// `to` in the turn (`to` empty: no send) and the end of the turn. It
     /// makes chains of messages, so that the depth cap and the re-flag
-    /// come often. `decide`: the moderator decides one `needs_routing`
-    /// item of its batch in the turn (a pick and a route, `None` for a
-    /// dismiss), as it does through the bus.
+    /// come often. A turn of the moderator decides each gate item of its
+    /// batch in `seq` order, as it does through the bus: `allow`, but the
+    /// item that `decide` picks gets its choice (`None`: no decision).
+    /// `agent` at or above `M2_MAX_AGENTS` names the moderator, so that
+    /// its turns come often.
     Turn {
         agent: usize,
         to: Vec<To>,
         outcome: Outcome,
-        decide: Option<(u8, Option<Vec<To>>)>,
+        decide: Option<(u8, Option<Choice>)>,
     },
     Finish {
         agent: usize,
         outcome: Outcome,
         picks: Vec<u8>,
     },
-    /// `route`: `None` for a dismiss. `undecided`: pick an undecided
-    /// message when one exists.
+    /// A gate decision. `undecided`: pick an undecided message when one
+    /// exists.
     Decide {
         by: Caller,
         pick: u8,
         undecided: bool,
-        route: Option<Vec<To>>,
-        note: bool,
+        choice: Choice,
     },
     /// `capped`: pick a capped message when one exists.
     Continue {
@@ -3309,6 +5023,8 @@ enum Op2 {
     /// The second write of a command fails, then the hub crashes: about the
     /// state of a crash between the two commits (issue #262).
     Split(Split),
+    // M5 (issue 4.1). The test plays the moderator in `Turn`, and the human
+    // and the moderator in `Decide`.
     // M3 (#286). The test plays the actor: it makes the supervisor writes
     // of each step, in the order of the machine.
     /// A running turn asks for a permission: a row of the tray
@@ -3434,16 +5150,10 @@ enum Op2 {
     },
 }
 
-/// A command with two writes, for `Op2::Split`.
+/// A command with two writes, for `Op2::Split`. Issue 5.2 adds the crashes
+/// in each transaction of the gate.
 #[derive(Debug, Clone)]
 enum Split {
-    /// The human decides an undecided message (`route`: `None` for a
-    /// dismiss), and `close_decided` fails.
-    Decide { pick: u8, route: Option<Vec<To>> },
-    /// The human replies to an undecided message, and `close_decided` fails.
-    Reply { pick: u8, to: Vec<To> },
-    /// The remove of the moderator, and each escalation fails.
-    RemoveModerator,
     /// The close proposal of the moderator, and the write of the proposal
     /// fails after its message.
     ProposeClose,
@@ -3453,17 +5163,16 @@ impl Split {
     /// The flag of `SPLIT_TRIGGERS` that fails the second write.
     fn flag(&self) -> &'static str {
         match self {
-            Self::Decide { .. } | Self::Reply { .. } => "close_decided",
-            Self::RemoveModerator => "escalate",
             Self::ProposeClose => "close_proposal",
         }
     }
 }
 
+/// A case of the M2, M3 and M4 tests. `agents`: the count of agents that are
+/// not the moderator. The moderator is the last agent.
 #[derive(Debug, Clone)]
 struct Case2 {
     agents: usize,
-    moderator: Option<usize>,
     settings: SettingsPick,
     ops: Vec<Op2>,
 }
@@ -3476,17 +5185,31 @@ fn settings_pick() -> impl Strategy<Value = SettingsPick> {
         any::<u8>(),
         any::<bool>(),
         any::<bool>(),
+        any::<u8>(),
     )
         .prop_map(
-            |(depth_cap, turns, concurrent, budget, duplicate, short_timeout)| SettingsPick {
-                depth_cap,
-                turns,
-                concurrent,
-                budget,
-                duplicate,
-                short_timeout,
+            |(depth_cap, turns, concurrent, budget, duplicate, short_timeout, waiting)| {
+                SettingsPick {
+                    depth_cap,
+                    turns,
+                    concurrent,
+                    budget,
+                    duplicate,
+                    short_timeout,
+                    waiting,
+                }
             },
         )
+}
+
+/// A gate decision with names from `name`.
+fn choice(name: impl Strategy<Value = To> + 'static) -> impl Strategy<Value = Choice> {
+    prop_oneof![
+        3 => Just(Choice::Allow),
+        2 => (vec(name, 1..=2), proptest::bool::weighted(0.85))
+            .prop_map(|(to, reason)| Choice::Redirect { to, reason }),
+        2 => proptest::bool::weighted(0.85).prop_map(|reason| Choice::Refuse { reason }),
+    ]
 }
 
 fn op2() -> impl Strategy<Value = Op2> {
@@ -3531,25 +5254,19 @@ fn op2() -> impl Strategy<Value = Op2> {
         4 => (agent(), proptest::bool::weighted(0.85))
             .prop_map(|(agent, start)| Op2::Claim { agent, start }),
         6 => (
-            agent(),
+            0..M2_MAX_AGENTS + 2,
             vec(name(), 0..=2),
             outcome.clone(),
             proptest::option::weighted(
                 0.6,
-                (any::<u8>(), proptest::option::weighted(0.5, vec(name(), 1..=2))),
+                (any::<u8>(), proptest::option::weighted(0.8, choice(name()))),
             ),
         )
             .prop_map(|(agent, to, outcome, decide)| Op2::Turn { agent, to, outcome, decide }),
         4 => (agent(), outcome, vec(any::<u8>(), 1..=2))
             .prop_map(|(agent, outcome, picks)| Op2::Finish { agent, outcome, picks }),
-        4 => (
-            caller,
-            any::<u8>(),
-            proptest::bool::weighted(0.85),
-            proptest::option::weighted(0.6, vec(name(), 1..=2)),
-            any::<bool>(),
-        )
-            .prop_map(|(by, pick, undecided, route, note)| Op2::Decide { by, pick, undecided, route, note }),
+        4 => (caller, any::<u8>(), proptest::bool::weighted(0.85), choice(name()))
+            .prop_map(|(by, pick, undecided, choice)| Op2::Decide { by, pick, undecided, choice }),
         3 => (any::<u8>(), proptest::bool::weighted(0.95))
             .prop_map(|(pick, capped)| Op2::Continue { pick, capped }),
         2 => proposer.prop_map(|by| Op2::ProposeClose { by }),
@@ -3559,14 +5276,7 @@ fn op2() -> impl Strategy<Value = Op2> {
         1 => settings_pick().prop_map(Op2::Settings),
         2 => any::<u8>().prop_map(Op2::Advance),
         1 => Just(Op2::Crash),
-        1 => prop_oneof![
-            2 => (any::<u8>(), proptest::option::weighted(0.5, vec(name(), 1..=2)))
-                .prop_map(|(pick, route)| Split::Decide { pick, route }),
-            1 => (any::<u8>(), vec(name(), 0..=1)).prop_map(|(pick, to)| Split::Reply { pick, to }),
-            1 => Just(Split::RemoveModerator),
-            1 => Just(Split::ProposeClose),
-        ]
-        .prop_map(Op2::Split),
+        1 => Just(Op2::Split(Split::ProposeClose)),
     ]
 }
 
@@ -3660,13 +5370,11 @@ fn m4_op() -> impl Strategy<Value = Op2> {
 fn case4() -> impl Strategy<Value = Case2> {
     (
         2..=M2_MAX_AGENTS,
-        proptest::option::weighted(0.5, 0..M2_MAX_AGENTS),
         settings_pick(),
         vec(prop_oneof![3 => op2(), 1 => m3_op(), 4 => m4_op()], 1..=40),
     )
-        .prop_map(|(agents, moderator, settings, ops)| Case2 {
+        .prop_map(|(agents, settings, ops)| Case2 {
             agents,
-            moderator: moderator.map(|index| index % agents),
             settings,
             ops,
         })
@@ -3676,78 +5384,27 @@ fn case4() -> impl Strategy<Value = Case2> {
 fn case3() -> impl Strategy<Value = Case2> {
     (
         2..=M2_MAX_AGENTS,
-        proptest::option::weighted(0.5, 0..M2_MAX_AGENTS),
         settings_pick(),
         vec(prop_oneof![3 => op2(), 2 => m3_op()], 1..=40),
     )
-        .prop_map(|(agents, moderator, settings, ops)| Case2 {
+        .prop_map(|(agents, settings, ops)| Case2 {
             agents,
-            moderator: moderator.map(|index| index % agents),
             settings,
             ops,
         })
 }
 
 fn case2() -> impl Strategy<Value = Case2> {
-    (
-        2..=M2_MAX_AGENTS,
-        proptest::option::weighted(0.75, 0..M2_MAX_AGENTS),
-        settings_pick(),
-        vec(op2(), 1..=40),
-    )
-        .prop_map(|(agents, moderator, settings, ops)| Case2 {
+    (2..=M2_MAX_AGENTS, settings_pick(), vec(op2(), 1..=40)).prop_map(|(agents, settings, ops)| {
+        Case2 {
             agents,
-            moderator: moderator.map(|index| index % agents),
             settings,
             ops,
-        })
+        }
+    })
 }
 
 // ----- The M2 model -----
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Del2 {
-    state: DeliveryState,
-    attempts: u32,
-    input: Option<String>,
-    turn: Option<String>,
-    needs_routing: bool,
-    reflagged: bool,
-    routed_by: Option<Who>,
-    route_note: Option<String>,
-}
-
-impl Del2 {
-    fn new(needs_routing: bool) -> Self {
-        Self {
-            state: DeliveryState::Pending,
-            attempts: 0,
-            input: None,
-            turn: None,
-            needs_routing,
-            reflagged: false,
-            routed_by: None,
-            route_note: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Msg2 {
-    from: Who,
-    to: Vec<Who>,
-    kind: MessageKind,
-    body: String,
-    reply_to: Option<Seq>,
-    depth: u32,
-    routing: RoutingState,
-    /// The time of the manual clock at the post: the store stamps the row
-    /// with the clock of the hub.
-    created_at: UnixMillis,
-    decision: Option<(Who, &'static str)>,
-    /// M4 (#331): `messages.urgent`.
-    urgent: bool,
-}
 
 #[derive(Debug, Clone)]
 struct Turn2 {
@@ -3790,8 +5447,7 @@ struct Open2 {
 /// What the claim gate gives (`docs/design-m2.md`, section 5.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gate {
-    /// No pending delivery that starts a turn, a closed room, or a removed
-    /// member.
+    /// No pending delivery, a closed room, or a removed member.
     Nothing,
     Paused,
     /// The turn budget is used: the claim pauses the room.
@@ -3801,42 +5457,15 @@ enum Gate {
     Open,
 }
 
-/// The answer of a command, by name, for the comparison with the hub.
-fn error_name(error: &HubError) -> String {
-    match error {
-        HubError::RoomClosed => "RoomClosed".to_owned(),
-        HubError::UnknownMember { .. } => "UnknownMember".to_owned(),
-        HubError::AllNotAllowed => "AllNotAllowed".to_owned(),
-        HubError::NoRecipient => "NoRecipient".to_owned(),
-        HubError::MemberNotFound(_) => "MemberNotFound".to_owned(),
-        HubError::InvalidArguments(_) => "InvalidArguments".to_owned(),
-        HubError::DuplicateSend { .. } => "DuplicateSend".to_owned(),
-        HubError::NotModerator => "NotModerator".to_owned(),
-        HubError::NotUndecided { seq, state } => format!("NotUndecided({seq}, {state})"),
-        HubError::AlreadyDecided { seq, .. } => format!("AlreadyDecided({seq})"),
-        HubError::NoRouteTarget => "NoRouteTarget".to_owned(),
-        HubError::UnknownSeq(seq) => format!("UnknownSeq({seq})"),
-        HubError::CloseProposalOpen(seq) => format!("CloseProposalOpen({seq})"),
-        HubError::InvalidRoomState { state } => format!("InvalidRoomState({state})"),
-        HubError::TurnBudgetReached { budget } => format!("TurnBudgetReached({budget})"),
-        HubError::SessionInUse => "SessionInUse".to_owned(),
-        other => format!("another error: {other:?}"),
-    }
-}
-
 #[derive(Debug)]
 struct Model2 {
-    n: usize,
-    /// The agent with `is_moderator`, also when it is removed.
-    moderator: Option<usize>,
-    removed: Vec<bool>,
+    /// The messages, the deliveries and the decisions of the room.
+    gate: GateModel,
     settings: RoomSettings,
     state: RoomState,
     pause_reason: Option<PauseReason>,
     turns_used: u32,
     close_proposal: Option<Seq>,
-    messages: Vec<Msg2>,
-    deliveries: BTreeMap<(Seq, usize), Del2>,
     open: Vec<VecDeque<Open2>>,
     last_turn_depth: Vec<Option<u32>>,
     turns: Vec<Turn2>,
@@ -3852,69 +5481,36 @@ struct Model2 {
     /// The supervisor: the time of a turn rate hold, at which the actor
     /// claims again.
     timer: Vec<Option<UnixMillis>>,
+    /// M5 (`docs/design-m5.md`, sections 11.3 and 12.3): `roster_rev` of the
+    /// room, and `roster_at`, the role and the prompt of each agent.
+    roster_rev: u32,
+    roster_at: Vec<u32>,
+    roles: Vec<String>,
+    prompts: Vec<String>,
     now: UnixMillis,
     inputs: u64,
 }
 
 impl Model2 {
-    fn active_moderator(&self) -> Option<usize> {
-        self.moderator.filter(|agent| !self.removed[*agent])
+    fn n(&self) -> usize {
+        self.gate.n
     }
 
-    fn len(&self) -> Seq {
-        Seq::try_from(self.messages.len()).unwrap()
-    }
-
-    fn msg(&self, seq: Seq) -> &Msg2 {
-        &self.messages[usize::try_from(seq - 1).unwrap()]
-    }
-
-    fn msg_mut(&mut self, seq: Seq) -> &mut Msg2 {
-        &mut self.messages[usize::try_from(seq - 1).unwrap()]
-    }
-
-    fn is_undecided(&self, seq: Seq) -> bool {
-        let message = self.msg(seq);
-        message.decision.is_none()
-            && matches!(
-                message.routing,
-                RoutingState::NeedsRouting | RoutingState::NeedsHuman
-            )
+    fn removed(&self, agent: usize) -> bool {
+        self.gate.removed[agent]
     }
 
     fn timeout(&self) -> UnixMillis {
         UnixMillis::from(self.settings.routing_timeout_secs) * SECOND
     }
 
-    /// The pending deliveries of the agent that start a turn: a re-flagged
-    /// one does not (PRD 7.3, #244).
-    fn pending_count(&self, agent: usize) -> u32 {
-        let count = self
-            .deliveries
-            .iter()
-            .filter(|((_, recipient), del)| {
-                *recipient == agent && del.state == DeliveryState::Pending && !del.reflagged
-            })
-            .count();
-        u32::try_from(count).unwrap()
-    }
-
     /// The members with an `in_turn` delivery: the turn slots of the room.
     fn slots(&self) -> BTreeSet<usize> {
-        self.deliveries
+        self.gate
+            .deliveries
             .iter()
             .filter(|(_, del)| del.state == DeliveryState::InTurn)
             .map(|((_, recipient), _)| *recipient)
-            .collect()
-    }
-
-    fn in_turn_depths(&self, agent: usize) -> Vec<u32> {
-        self.deliveries
-            .iter()
-            .filter(|((_, recipient), del)| {
-                *recipient == agent && del.state == DeliveryState::InTurn
-            })
-            .map(|((seq, _), _)| self.msg(*seq).depth)
             .collect()
     }
 
@@ -3925,34 +5521,15 @@ impl Model2 {
             Who::Human => 0,
             Who::Agent(agent) => {
                 1 + self
-                    .in_turn_depths(agent)
-                    .into_iter()
+                    .gate
+                    .in_turn(agent)
+                    .iter()
+                    .map(|(seq, _)| self.gate.msg(*seq).depth)
                     .max()
                     .or(self.last_turn_depth[agent])
                     .unwrap_or(0)
             }
         }
-    }
-
-    /// The `pending` `needs_routing` rows of the moderator whose message has
-    /// a decision: `close_decided` sets them `done` with no turn
-    /// (`docs/design-m2.md`, section 5.4). Returns the count.
-    fn close_decided(&mut self, moderator: usize) -> usize {
-        let decided: Vec<Seq> = self
-            .deliveries
-            .iter()
-            .filter(|((seq, recipient), del)| {
-                *recipient == moderator
-                    && del.state == DeliveryState::Pending
-                    && del.needs_routing
-                    && self.msg(*seq).decision.is_some()
-            })
-            .map(|((seq, _), _)| *seq)
-            .collect();
-        for seq in &decided {
-            self.deliveries.get_mut(&(*seq, moderator)).unwrap().state = DeliveryState::Done;
-        }
-        decided.len()
     }
 
     /// The turn starts of the agent that the turn rate counts now: counted
@@ -3974,25 +5551,13 @@ impl Model2 {
         starts
     }
 
-    /// The gate of a claim of the agent, after `close_decided`
-    /// (`docs/design-m2.md`, section 5.5): the room state, the budget, the
-    /// turn rate, the concurrency.
-    fn gate(&self, agent: usize) -> Gate {
-        if self.removed[agent] {
-            return Gate::Nothing;
-        }
-        let moderator = self.moderator == Some(agent);
-        let pending = self
-            .deliveries
-            .iter()
-            .filter(|((seq, recipient), del)| {
-                *recipient == agent
-                    && del.state == DeliveryState::Pending
-                    && !del.reflagged
-                    && !(moderator && del.needs_routing && self.msg(*seq).decision.is_some())
-            })
-            .count();
-        if pending == 0 {
+    /// The gate of a claim of the agent (`docs/design-m2.md`, section 5.5):
+    /// the room state, the budget, the turn rate, the concurrency. M5
+    /// (`docs/design-m5.md`, section 16): the moderator has its own turn
+    /// rate and no concurrency limit, and the other agents do not count its
+    /// turn slot. The budget counts each slot.
+    fn claim_gate(&self, agent: usize) -> Gate {
+        if self.removed(agent) || self.gate.pending_count(agent) == 0 {
             return Gate::Nothing;
         }
         match self.state {
@@ -4000,6 +5565,7 @@ impl Model2 {
             RoomState::Paused => return Gate::Paused,
             RoomState::Running => {}
         }
+        let moderator = self.gate.moderator == Some(agent);
         let slots = self.slots();
         let running = u32::try_from(slots.len()).unwrap();
         if let Some(budget) = self.settings.turn_budget {
@@ -4011,11 +5577,22 @@ impl Model2 {
             }
         }
         let starts = self.turn_starts(agent);
-        let limit = usize::try_from(self.settings.turns_per_agent_per_hour).unwrap();
+        let limit = if moderator {
+            self.settings.moderator_turns_per_hour
+        } else {
+            self.settings.turns_per_agent_per_hour
+        };
+        let limit = usize::try_from(limit).unwrap();
         if starts.len() >= limit {
             return Gate::TurnLimit(starts[starts.len() - limit] + HOUR);
         }
-        let others = slots.iter().filter(|slot| **slot != agent).count();
+        if moderator {
+            return Gate::Open;
+        }
+        let others = slots
+            .iter()
+            .filter(|slot| **slot != agent && self.gate.moderator != Some(**slot))
+            .count();
         if others >= usize::try_from(self.settings.concurrent_turns).unwrap() {
             return Gate::Busy;
         }
@@ -4033,7 +5610,7 @@ impl Model2 {
             .find(|(_, event)| event.kind == Ev::Continued(seq));
         let (start, after) = match continued {
             Some((index, event)) => (event.at, Some(index)),
-            None => (self.msg(seq).created_at, None),
+            None => (self.gate.msg(seq).created_at, None),
         };
         let mut closed_time = 0;
         let mut closed_at: Option<UnixMillis> = None;
@@ -4059,9 +5636,9 @@ impl Model2 {
     /// The deadlines of the room again: each `needs_routing` message. With
     /// no active moderator each one is due now.
     fn rearm(&mut self) {
-        let has_moderator = self.active_moderator().is_some();
-        let seqs: Vec<Seq> = (1..=self.len())
-            .filter(|seq| self.msg(*seq).routing == RoutingState::NeedsRouting)
+        let has_moderator = self.gate.active_moderator().is_some();
+        let seqs: Vec<Seq> = (1..=self.gate.len())
+            .filter(|seq| self.gate.msg(*seq).routing == RoutingState::NeedsRouting)
             .collect();
         self.deadlines = seqs
             .into_iter()
@@ -4077,7 +5654,9 @@ impl Model2 {
     }
 
     /// The timer of the hub: each due deadline goes, and a message that is
-    /// still `needs_routing` goes to `needs_human` (PRD 7.3).
+    /// still `needs_routing` goes to `needs_human` with the room event
+    /// `RoutingEscalated` (`docs/design-m5.md`, section 5.5). Nothing
+    /// changes in a closed room.
     fn fire_due(&mut self) {
         let due: Vec<Seq> = self
             .deadlines
@@ -4087,10 +5666,8 @@ impl Model2 {
             .collect();
         for seq in due {
             self.deadlines.remove(&seq);
-            if self.state != RoomState::Closed
-                && self.msg(seq).routing == RoutingState::NeedsRouting
-            {
-                self.msg_mut(seq).routing = RoutingState::NeedsHuman;
+            if self.state != RoomState::Closed {
+                self.gate.escalate(seq, true);
             }
         }
     }
@@ -4099,12 +5676,14 @@ impl Model2 {
         self.events.push(RoomEv {
             kind,
             at: self.now,
-            at_seq: self.len(),
+            at_seq: self.gate.len(),
         });
     }
 
     fn active_agents(&self) -> Vec<usize> {
-        (0..self.n).filter(|agent| !self.removed[*agent]).collect()
+        (0..self.n())
+            .filter(|agent| !self.removed(*agent))
+            .collect()
     }
 }
 
@@ -4233,6 +5812,17 @@ type MsgRow = (
     String,
 );
 
+/// One decision row, with names for the members: seq, decided by, action,
+/// to, note, notice seq.
+type DecisionRow = (
+    Seq,
+    String,
+    String,
+    Vec<String>,
+    Option<String>,
+    Option<Seq>,
+);
+
 #[derive(Debug, PartialEq, Eq)]
 struct Rows {
     room: (String, Option<String>, Seq, u32, Option<Seq>),
@@ -4240,8 +5830,8 @@ struct Rows {
     members: Vec<(String, String, bool)>,
     messages: Vec<MsgRow>,
     deliveries: Vec<DelRow>,
-    /// Seq, decided by, action.
-    decisions: Vec<(Seq, String, String)>,
+    /// Seq, decided by, action, to, note, notice seq.
+    decisions: Vec<DecisionRow>,
     /// ID, member, counted.
     turns: Vec<(String, String, bool)>,
 }
@@ -4282,11 +5872,10 @@ impl Runner2 {
         let clock = Arc::new(ManualClock::new(start));
         let h = Harness::open_with(Some(Arc::clone(&clock))).await;
         h.rec.any_wake.store(true, Ordering::Relaxed);
-        let names: Vec<String> = (0..case.agents).map(|index| format!("a{index}")).collect();
+        let mut names: Vec<String> = (0..case.agents).map(|index| format!("a{index}")).collect();
         let settings = settings_of(case.settings);
-        let (room, human, agents) = h
-            .room_with(ROOM_NAME, &names, case.moderator, settings)
-            .await;
+        let (room, human, agents) = h.room_with(ROOM_NAME, &names, settings).await;
+        names.push(MODERATOR_NAME.to_owned());
         let mut sessions = Vec::new();
         for (index, agent) in agents.iter().enumerate() {
             let session = h
@@ -4303,14 +5892,14 @@ impl Runner2 {
                 .unwrap();
             sessions.push(Some(session));
         }
-        let raw = {
-            use sqlx::Connection;
-            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&h.path);
-            sqlx::SqliteConnection::connect_with(&options)
-                .await
-                .unwrap()
-        };
-        let n = case.agents;
+        let mut raw = raw_connection(&h.path).await;
+        // The moderator is the last agent.
+        let n = case.agents + 1;
+        let roster_rev: i64 = sqlx::query_scalar("SELECT roster_rev FROM rooms WHERE id = ?")
+            .bind(room.as_str())
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
         let m3 = Model3 {
             sessions: sessions
                 .iter()
@@ -4329,17 +5918,15 @@ impl Runner2 {
             adopt: vec![None; n],
             ..Model3::default()
         };
+        let mut roles = vec!["worker".to_owned(); n];
+        roles[n - 1] = "moderator".to_owned();
         let model = Model2 {
-            n,
-            moderator: case.moderator,
-            removed: vec![false; n],
+            gate: GateModel::new(n, Some(n - 1)),
             settings,
             state: RoomState::Running,
             pause_reason: None,
             turns_used: 0,
             close_proposal: None,
-            messages: Vec::new(),
-            deliveries: BTreeMap::new(),
             open: vec![VecDeque::new(); n],
             last_turn_depth: vec![None; n],
             turns: Vec::new(),
@@ -4350,6 +5937,11 @@ impl Runner2 {
             // The supervisor starts each actor, and each one claims.
             armed: vec![true; n],
             timer: vec![None; n],
+            // The agents of a new room have `roster_at = 0`.
+            roster_rev: u32::try_from(roster_rev).unwrap(),
+            roster_at: vec![0; n],
+            roles,
+            prompts: vec![String::new(); n],
             now: start,
             inputs: 0,
         };
@@ -4386,7 +5978,7 @@ impl Runner2 {
     }
 
     fn n(&self) -> usize {
-        self.model.n
+        self.model.n()
     }
 
     fn name(&self, who: Who) -> String {
@@ -4498,13 +6090,16 @@ impl Runner2 {
         .fetch_all(&mut self.raw)
         .await
         .unwrap();
-        let decisions: Vec<(Seq, String, String)> = sqlx::query_as(
-            "SELECT seq, decided_by, action FROM routing_decisions WHERE room_id = ? ORDER BY seq",
-        )
-        .bind(&room_id)
-        .fetch_all(&mut self.raw)
-        .await
-        .unwrap();
+        #[allow(clippy::type_complexity)]
+        let decisions: Vec<(Seq, String, String, String, Option<String>, Option<Seq>)> =
+            sqlx::query_as(
+                "SELECT seq, decided_by, action, to_json, note, notice_seq \
+                 FROM routing_decisions WHERE room_id = ? ORDER BY seq",
+            )
+            .bind(&room_id)
+            .fetch_all(&mut self.raw)
+            .await
+            .unwrap();
         let turns: Vec<(String, String, bool)> = sqlx::query_as(
             "SELECT t.id, t.member_id, t.counted FROM turns t \
              JOIN members m ON m.id = t.member_id WHERE m.room_id = ? ORDER BY t.id",
@@ -4566,7 +6161,9 @@ impl Runner2 {
             deliveries,
             decisions: decisions
                 .into_iter()
-                .map(|(seq, by, action)| (seq, self.name_of_id(&by), action))
+                .map(|(seq, by, action, to, note, notice)| {
+                    (seq, self.name_of_id(&by), action, ids(&to), note, notice)
+                })
                 .collect(),
             turns: turns
                 .into_iter()
@@ -4583,13 +6180,14 @@ impl Runner2 {
                 (
                     self.names[agent].clone(),
                     model.agent_state[agent].clone(),
-                    model.removed[agent],
+                    model.gate.removed[agent],
                 )
             })
             .collect();
         members.push((HUMAN_MEMBER_NAME.to_owned(), "idle".to_owned(), false));
         members.sort();
         let mut deliveries: Vec<DelRow> = model
+            .gate
             .deliveries
             .iter()
             .map(|((seq, agent), del)| {
@@ -4624,12 +6222,13 @@ impl Runner2 {
             room: (
                 model.state.as_str().to_owned(),
                 model.pause_reason.map(|reason| reason.as_str().to_owned()),
-                model.len() + 1,
+                model.gate.len() + 1,
                 model.turns_used,
                 model.close_proposal,
             ),
             members,
             messages: model
+                .gate
                 .messages
                 .iter()
                 .enumerate()
@@ -4648,15 +6247,19 @@ impl Runner2 {
                 .collect(),
             deliveries,
             decisions: model
+                .gate
                 .messages
                 .iter()
                 .enumerate()
                 .filter_map(|(index, message)| {
-                    message.decision.map(|(by, action)| {
+                    message.decision.as_ref().map(|decision| {
                         (
                             Seq::try_from(index).unwrap() + 1,
-                            self.name(by),
-                            action.to_owned(),
+                            self.name(decision.by),
+                            decision.action.as_str().to_owned(),
+                            decision.to.iter().map(|who| self.name(*who)).collect(),
+                            decision.note.clone(),
+                            decision.notice,
                         )
                     })
                 })
@@ -4666,7 +6269,7 @@ impl Runner2 {
     }
 
     /// The rows of the store are the rows of the model, and the checks of
-    /// issue #229 hold.
+    /// issue #229 and of the gate hold.
     async fn check_rows(&mut self) {
         let rows = self.read_rows().await;
         let expected = self.expected_rows();
@@ -4715,52 +6318,18 @@ impl Runner2 {
                 row.0
             );
         }
-        // Issue #229: a decided message has exactly one decision row, and a
-        // message with no decision has none.
-        for message in &rows.messages {
-            let decided = [
-                RoutingState::Routed,
-                RoutingState::Dismissed,
-                RoutingState::Answered,
-            ]
-            .iter()
-            .any(|state| state.as_str() == message.7);
-            let count = rows
-                .decisions
-                .iter()
-                .filter(|row| row.0 == message.0)
-                .count();
-            assert_eq!(
-                count,
-                usize::from(decided),
-                "{}: message {} is {} and has {count} decision rows",
-                self.step,
-                message.0,
-                message.7
-            );
-            // Section 5.4 (review of PR #257, P2-1, and of PR #261): a
-            // decided message has no `pending` `needs_routing` delivery.
-            // Each decision closes the `pending` ones, and a retry,
-            // `recover` and a remove close a row that was `in_turn` at the
-            // decision. Such a row would get no turn, and a later remove
-            // would fail it. In `Op2::Split` the close fails, and the crash
-            // that follows makes `recover` close it.
-            if decided && !self.split {
-                let open = rows.deliveries.iter().any(|row| {
-                    row.0 == message.0 && row.2 == DeliveryState::Pending.as_str() && row.6
-                });
-                assert!(
-                    !open,
-                    "{}: the decided message {} has a pending needs_routing delivery",
-                    self.step, message.0
-                );
-            }
-        }
+        // M5: the invariants of the gate (`docs/design-m5.md`, section
+        // 19.1) and its room events.
+        let gate = GateRows::read(&mut self.raw, &self.room).await;
+        check_gate_rows(&gate, false, &self.step);
+        check_gate_events(&gate, &self.model.gate, &self.step);
     }
 
     /// The effects of the operation: the problems of the hooks, the wakes
-    /// and the last pending count of each member.
-    fn check_effects(&mut self, wakes: Vec<usize>) {
+    /// and the last pending count of each member. `needs_human_before`: the
+    /// count of `needs_human` of the model before the timer of the
+    /// operation.
+    fn check_effects(&mut self, wakes: Vec<usize>, needs_human_before: u32) {
         let problems = self.h.rec.take_problems();
         assert!(
             problems.is_empty(),
@@ -4771,12 +6340,9 @@ impl Runner2 {
         let mut seen_urgents: Vec<String> = Vec::new();
         let mut deleted = 0;
         let mut last_pending: BTreeMap<MemberId, u32> = BTreeMap::new();
-        let decided = self
-            .model
-            .messages
-            .iter()
-            .filter(|message| message.decision.is_some())
-            .count();
+        let mut states = Vec::new();
+        let mut events = Vec::new();
+        let decided = self.model.gate.decision_count();
         for seen in self.h.rec.take_seen() {
             match seen {
                 Seen::Urgent { member, pending } => {
@@ -4784,7 +6350,7 @@ impl Runner2 {
                     // the wakes of the same post. Only an urgent post calls
                     // `urgent`, and its message is the last one of the model.
                     let name = self.name_of_id(&member.0);
-                    let seq = self.model.len();
+                    let seq = self.model.gate.len();
                     assert!(
                         pending.contains(&seq),
                         "{}: urgent({name}) came, but the store has no pending delivery of message {seq} for it (pending urgent: {pending:?})",
@@ -4811,6 +6377,7 @@ impl Runner2 {
                     next_seq,
                     pending,
                     decisions,
+                    needs_human,
                 } => {
                     // The wake comes after the last commit of its command
                     // (review of PR #261, P3-4): the store holds the rows of
@@ -4819,15 +6386,16 @@ impl Runner2 {
                     let Who::Agent(agent) = self.who(&member.0) else {
                         panic!("{}: a wake of the human", self.step);
                     };
-                    let at_wake = (next_seq, pending, decisions);
+                    let at_wake = (next_seq, pending, decisions, needs_human);
                     let after = (
-                        self.model.len() + 1,
-                        self.model.pending_count(agent),
+                        self.model.gate.len() + 1,
+                        self.model.gate.pending_count(agent),
                         decided,
+                        needs_human_before,
                     );
                     assert_eq!(
                         at_wake, after,
-                        "{}: at the wake of {name} the store has (next_seq, pending count, decisions) {at_wake:?}, not the values after the commit {after:?}",
+                        "{}: at the wake of {name} the store has (next_seq, pending count, decisions, needs_human count) {at_wake:?}, not the values after the commit {after:?}",
                         self.step
                     );
                     seen_wakes.push(member);
@@ -4835,11 +6403,20 @@ impl Runner2 {
                 Seen::Pending { member, count } => {
                     last_pending.insert(member, count);
                 }
-                Seen::Appended { room, .. } => {
+                Seen::Appended {
+                    room, seq, routing, ..
+                } => {
                     assert_eq!(room, self.room, "{}: an event of another room", self.step);
+                    states.push((seq, routing));
+                }
+                Seen::GateEvent { room, event } => {
+                    assert_eq!(room, self.room, "{}: an event of another room", self.step);
+                    events.push(event);
                 }
             }
         }
+        check_appended_states(&states, &self.model.gate, &self.step);
+        check_sent_events(&mut events, &mut self.model.gate, &self.step);
         let mut expected: Vec<String> = wakes
             .iter()
             .map(|agent| self.names[*agent].clone())
@@ -4874,7 +6451,7 @@ impl Runner2 {
             };
             assert_eq!(
                 count,
-                self.model.pending_count(agent),
+                self.model.gate.pending_count(agent),
                 "{}: the last MemberChanged of {} shows a wrong pending count",
                 self.step,
                 self.names[agent]
@@ -4895,7 +6472,7 @@ impl Runner2 {
             if !self.model.open[agent].is_empty() {
                 continue;
             }
-            let gate = self.model.gate(agent);
+            let gate = self.model.claim_gate(agent);
             let claims = self.model.armed[agent] || self.model.timer[agent].is_some();
             let ok = match gate {
                 Gate::Open | Gate::PauseRoom | Gate::TurnLimit(_) => claims,
@@ -4907,7 +6484,7 @@ impl Runner2 {
                 "{}: {} is idle with {} pending deliveries and the gate {gate:?}, but nothing makes it claim (no wake since its last claim)",
                 self.step,
                 self.names[agent],
-                self.model.pending_count(agent)
+                self.model.gate.pending_count(agent)
             );
         }
     }
@@ -4921,8 +6498,11 @@ impl Runner2 {
             .mark_read(self.room.clone(), 0)
             .await
             .unwrap_or_else(|error| panic!("{}: the barrier failed: {error:?}", self.step));
+        // The wakes of the command come before the timer of the hub sends a
+        // message to `needs_human`.
+        let needs_human = self.model.gate.needs_human_count();
         self.model.fire_due();
-        self.check_effects(wakes.to_vec());
+        self.check_effects(wakes.to_vec(), needs_human);
         // #286: the actors that the hub stopped.
         self.stop_actors().await;
         self.check_rows().await;
@@ -4956,8 +6536,8 @@ impl Runner2 {
         .fetch_all(&mut self.raw)
         .await
         .unwrap();
-        let expected: Vec<Seq> = (1..=self.model.len())
-            .filter(|seq| self.model.msg(*seq).urgent)
+        let expected: Vec<Seq> = (1..=self.model.gate.len())
+            .filter(|seq| self.model.gate.msg(*seq).urgent)
             .collect();
         assert_eq!(urgent, expected, "{}: the urgent messages", self.step);
         for agent in 0..self.n() {
@@ -4965,13 +6545,13 @@ impl Runner2 {
             for open in &self.model.open[agent] {
                 for seq in &open.items {
                     assert!(
-                        !self.model.msg(*seq).urgent || items.insert(*seq),
+                        !self.model.gate.msg(*seq).urgent || items.insert(*seq),
                         "{}: message {seq} is in two open batches of {}",
                         self.step,
                         self.names[agent]
                     );
                     assert!(
-                        !open.urgent || self.model.msg(*seq).urgent,
+                        !open.urgent || self.model.gate.msg(*seq).urgent,
                         "{}: the steer batch {} of {} holds message {seq}, which is not urgent",
                         self.step,
                         open.id,
@@ -5035,31 +6615,17 @@ impl Runner2 {
                 outcome,
                 decide,
             } => {
-                let agent = agent % self.n();
+                let agent = if *agent >= M2_MAX_AGENTS {
+                    self.model.gate.moderator.unwrap()
+                } else {
+                    agent % self.n()
+                };
                 let before = self.model.open[agent].len();
                 self.claim(agent, true).await;
                 if self.model.open[agent].len() > before {
                     let input = self.model.open[agent].back().unwrap().id.clone();
-                    // The moderator decides an item of its batch in the
-                    // turn: its row is `in_turn` at the decision.
-                    let items: Vec<Seq> = self
-                        .model
-                        .deliveries
-                        .iter()
-                        .filter(|((_, recipient), del)| {
-                            *recipient == agent
-                                && del.needs_routing
-                                && del.input.as_deref() == Some(input.as_str())
-                        })
-                        .map(|((seq, _), _)| *seq)
-                        .collect();
-                    if let Some((pick, route)) = decide
-                        && !items.is_empty()
-                    {
-                        let seq = items[usize::from(*pick) % items.len()];
-                        self.step.push_str(": the decision");
-                        self.decide_seq(Caller::Agent(agent), seq, route.as_deref(), false)
-                            .await;
+                    if self.model.gate.moderator == Some(agent) {
+                        self.moderate(agent, &input, decide.as_ref()).await;
                     }
                     if !to.is_empty() {
                         self.step.push_str(": the send");
@@ -5097,12 +6663,10 @@ impl Runner2 {
                 by,
                 pick,
                 undecided,
-                route,
-                note,
+                choice,
             } => {
                 let by = self.caller(*by);
-                self.decide(by, *pick, *undecided, route.as_deref(), *note)
-                    .await;
+                self.decide(by, *pick, *undecided, choice).await;
             }
             Op2::Continue { pick, capped } => self.continue_message(*pick, *capped).await,
             Op2::ProposeClose { by } => match self.caller(*by) {
@@ -5187,33 +6751,14 @@ impl Runner2 {
     /// crashes. The database then holds the first write without the second,
     /// as a crash between the two commits does (issue #262). It is not an
     /// exact copy: the best-effort writes of the hub after the failed write
-    /// stay. The hub logs a failed `close_decided` and a failed escalation,
-    /// and keeps the committed first write; the close proposal answers the
-    /// store error after its message. The flag stays set until the hub task
-    /// stops, so that no retry of the hub makes the second write before the
-    /// crash.
+    /// stay. The close proposal answers the store error after its message.
+    /// The flag stays set until the hub task stops, so that no retry of the
+    /// hub makes the second write before the crash.
     async fn split(&mut self, split: &Split) {
         self.set_split_flag(Some(split.flag())).await;
         self.split = true;
-        let moderator = self.model.moderator.unwrap_or(0);
+        let moderator = self.model.gate.moderator.unwrap();
         match split {
-            Split::Decide { pick, route } => {
-                self.decide(Caller::Human, *pick, true, route.as_deref(), false)
-                    .await;
-            }
-            Split::Reply { pick, to } => {
-                let undecided: Vec<Seq> = (1..=self.model.len())
-                    .filter(|seq| self.model.is_undecided(*seq))
-                    .collect();
-                // `send` names `reply_to = pick % len + 1`.
-                let reply = undecided
-                    .get(usize::from(*pick) % undecided.len().max(1))
-                    .and_then(|seq| u8::try_from(seq - 1).ok());
-                if reply.is_some() {
-                    self.send(Who::Human, to, false, reply, false).await;
-                }
-            }
-            Split::RemoveModerator => self.remove(moderator).await,
             Split::ProposeClose => self.propose_close(moderator).await,
         }
         self.split = false;
@@ -5245,7 +6790,7 @@ impl Runner2 {
     fn caller(&self, by: Caller) -> Caller {
         match by {
             Caller::Human => Caller::Human,
-            Caller::Moderator => Caller::Agent(self.model.moderator.unwrap_or(0)),
+            Caller::Moderator => Caller::Agent(self.model.gate.moderator.unwrap()),
             Caller::Agent(agent) => Caller::Agent(agent % self.n()),
         }
     }
@@ -5254,39 +6799,6 @@ impl Runner2 {
         self.clock.advance(by);
         self.model.now += by;
         self.check(&[]).await;
-    }
-
-    /// The `to` of a valid draft (`resolve_names`), or the error.
-    fn resolve(&self, from: Who, names: &[To]) -> Result<Vec<Who>, String> {
-        let mut to: Vec<Who> = Vec::new();
-        let mut add = |who: Who| {
-            if who != from && !to.contains(&who) {
-                to.push(who);
-            }
-        };
-        for name in names {
-            match *name {
-                To::All => {
-                    if let Who::Agent(agent) = from
-                        && self.model.active_moderator() != Some(agent)
-                    {
-                        return Err("AllNotAllowed".to_owned());
-                    }
-                    for agent in self.model.active_agents() {
-                        add(Who::Agent(agent));
-                    }
-                }
-                To::Human => add(Who::Human),
-                To::Agent(index) => {
-                    let agent = index % self.n();
-                    if self.model.removed[agent] {
-                        return Err("UnknownMember".to_owned());
-                    }
-                    add(Who::Agent(agent));
-                }
-            }
-        }
-        Ok(to)
     }
 
     async fn send(&mut self, from: Who, to: &[To], fyi: bool, reply_to: Option<u8>, repeat: bool) {
@@ -5327,8 +6839,8 @@ impl Runner2 {
             })
             .collect();
         let reply_to = reply_to
-            .filter(|_| self.model.len() > 0)
-            .map(|pick| Seq::from(pick) % self.model.len() + 1);
+            .filter(|_| self.model.gate.len() > 0)
+            .map(|pick| Seq::from(pick) % self.model.gate.len() + 1);
         let kind = if fyi {
             MessageKind::Fyi
         } else {
@@ -5347,7 +6859,7 @@ impl Runner2 {
         let err = |text: &str| Some(text.to_owned());
         let mut error: Option<String> = None;
         if let Who::Agent(agent) = from
-            && self.model.removed[agent]
+            && self.model.gate.removed[agent]
         {
             error = err("MemberNotFound");
         } else if self.model.state == RoomState::Closed {
@@ -5355,7 +6867,7 @@ impl Runner2 {
         }
         let resolved = match &error {
             Some(_) => Vec::new(),
-            None => match self.resolve(from, &entries) {
+            None => match self.model.gate.resolve(from, &entries) {
                 Ok(to) => to,
                 Err(text) => {
                     error = Some(text);
@@ -5388,7 +6900,7 @@ impl Runner2 {
         if error.is_none() && self.model.settings.duplicate_window_secs > 0 {
             let window = UnixMillis::from(self.model.settings.duplicate_window_secs) * SECOND;
             let now = self.model.now;
-            let duplicate = self.model.messages.iter().any(|message| {
+            let duplicate = self.model.gate.messages.iter().any(|message| {
                 message.from == from
                     && message.body == body
                     && message.created_at >= now - window
@@ -5399,28 +6911,36 @@ impl Runner2 {
                 error = err("DuplicateSend");
             }
         }
-        let moderator = self.model.active_moderator();
-        let from_moderator = matches!(from, Who::Agent(agent) if moderator == Some(agent));
-        let (mut routing, mut recipients) =
-            if kind == MessageKind::Fyi || (resolved.is_empty() && from_moderator) {
-                (RoutingState::StoredOnly, Vec::new())
-            } else if !resolved.is_empty() {
-                let agents: Vec<usize> = resolved
-                    .iter()
-                    .filter_map(|who| match who {
-                        Who::Agent(agent) => Some(*agent),
-                        Who::Human => None,
-                    })
-                    .collect();
-                (RoutingState::Addressed, agents)
-            } else if let Some(moderator) = moderator {
-                (RoutingState::NeedsRouting, vec![moderator])
-            } else {
-                if from == Who::Human && error.is_none() {
-                    error = err("NoRecipient");
+        // M5: the rules of `docs/design-m5.md`, section 4.1, then the checks
+        // of a gated message (section 5.1).
+        let (mut routing, mut recipients) = if error.is_none() {
+            match self.model.gate.route(from, &resolved, kind) {
+                Ok(routed) => routed,
+                Err(text) => {
+                    error = Some(text);
+                    (RoutingState::StoredOnly, Vec::new())
                 }
-                (RoutingState::NeedsHuman, Vec::new())
-            };
+            }
+        } else {
+            (RoutingState::StoredOnly, Vec::new())
+        };
+        let gated = matches!(
+            routing,
+            RoutingState::NeedsRouting | RoutingState::NeedsHuman
+        );
+        if error.is_none() && gated {
+            error = self
+                .model
+                .gate
+                .check_gated_post(
+                    from,
+                    &resolved,
+                    &body,
+                    self.model.settings.waiting_per_agent,
+                    self.model.now,
+                )
+                .err();
+        }
         if let Some(expected) = error {
             if let (Some(text), Err(HubError::InvalidArguments(got))) = (urgent_refusal, &answer) {
                 assert_eq!(got, text, "{}: the refusal of the urgent post", self.step);
@@ -5441,57 +6961,58 @@ impl Runner2 {
             routing = RoutingState::Capped;
             recipients.clear();
         }
-        // The reply decision (`docs/design-m2.md`, section 5.3).
-        let decides = from == Who::Human || from_moderator;
-        let answered = reply_to.filter(|seq| decides && self.model.is_undecided(*seq));
-        let seq = self.model.len() + 1;
-        assert_eq!(receipt.seq, seq, "{}: the seq of the receipt", self.step);
-        let delivered: Vec<String> = recipients
-            .iter()
-            .map(|agent| self.names[*agent].clone())
-            .collect();
+        let seq = self.model.gate.next_seq();
+        // The receipt of section 5.1: a message that waits names nobody in
+        // `delivered_to`, and tells why it waits. A capped message does not
+        // wait.
+        let waiting = match routing {
+            RoutingState::NeedsRouting => Some(self.moderator_wait()),
+            RoutingState::NeedsHuman => Some(WaitReason::NoModerator),
+            _ => None,
+        };
+        let delivered: Vec<String> = if waiting.is_some() {
+            Vec::new()
+        } else {
+            recipients
+                .iter()
+                .map(|agent| self.names[*agent].clone())
+                .collect()
+        };
         assert_eq!(
-            receipt.delivered_to, delivered,
-            "{}: delivered_to",
-            self.step
-        );
-        assert_eq!(
-            receipt.to_human,
-            resolved.contains(&Who::Human),
-            "{}: to_human",
+            (
+                receipt.seq,
+                receipt.delivered_to.clone(),
+                receipt.to_human,
+                receipt.waiting,
+                receipt.notice_seq
+            ),
+            (
+                seq,
+                delivered,
+                resolved.contains(&Who::Human),
+                waiting,
+                None
+            ),
+            "{}: the receipt (seq, delivered_to, to_human, waiting, notice_seq)",
             self.step
         );
 
         let created_at = self.created_at(seq).await;
-        self.model.messages.push(Msg2 {
-            from,
-            to: resolved,
-            kind,
-            body: body.clone(),
-            reply_to,
-            depth,
-            routing,
-            created_at,
-            decision: None,
-            urgent,
-        });
-        for agent in &recipients {
-            self.model.deliveries.insert(
-                (seq, *agent),
-                Del2::new(routing == RoutingState::NeedsRouting),
-            );
-        }
-        if let Some(answered) = answered {
-            let message = self.model.msg_mut(answered);
-            message.routing = RoutingState::Answered;
-            message.decision = Some((from, DecisionAction::Reply.as_str()));
-            self.model.deadlines.remove(&answered);
-            if let Some(moderator) = moderator
-                && !self.split
-            {
-                self.model.close_decided(moderator);
-            }
-        }
+        self.model.gate.commit(
+            GateMsg {
+                from,
+                to: resolved,
+                kind,
+                body: body.clone(),
+                reply_to,
+                depth,
+                routing,
+                created_at,
+                decision: None,
+                urgent,
+            },
+            &recipients,
+        );
         if routing == RoutingState::NeedsRouting {
             let at = self.model.now + self.model.timeout();
             self.model.deadlines.insert(seq, at);
@@ -5532,21 +7053,19 @@ impl Runner2 {
             .claim_deliveries(self.agents[agent].clone(), InputId::from(input.as_str()))
             .await;
         let answer = self.accepted(answer);
-        // The model: `close_decided` of the moderator, then the gate.
+        // The model: the gate of the claim. A gate decision closed each
+        // `pending` gate delivery of its message, so no claim closes one.
         let model = &mut self.model;
         model.armed[agent] = false;
         model.timer[agent] = None;
-        if !model.removed[agent] && model.moderator == Some(agent) {
-            model.close_decided(agent);
-        }
-        let gate = model.gate(agent);
+        let gate = model.claim_gate(agent);
         let held = |reason, until| Hold { reason, until };
         let expected = match gate {
             // The gate of the hub opens for a member with nothing pending
             // and in a closed room, so the member leaves `slot_waiters`. A
             // removed member does not reach the gate.
             Gate::Nothing => {
-                if !model.removed[agent] {
+                if !model.gate.removed[agent] {
                     model.waiters.retain(|waiter| *waiter != agent);
                 }
                 None
@@ -5596,15 +7115,8 @@ impl Runner2 {
         start: bool,
         revs: Revs,
     ) {
-        let claimed: Vec<Seq> = self
-            .model
-            .deliveries
-            .iter()
-            .filter(|((_, recipient), del)| {
-                *recipient == agent && del.state == DeliveryState::Pending
-            })
-            .map(|((seq, _), _)| *seq)
-            .collect();
+        // M5 (`docs/design-m5.md`, section 5.2): the claim of the gate model.
+        let claimed: Vec<Seq> = self.model.gate.claimable(agent);
         let seqs: Vec<Seq> = batch.items.iter().map(|item| item.seq).collect();
         assert_eq!(
             seqs, claimed,
@@ -5613,46 +7125,12 @@ impl Runner2 {
         );
         let mut needs_routing = 0;
         for item in &batch.items {
-            let del = &self.model.deliveries[&(item.seq, agent)];
-            let message = self.model.msg(item.seq);
-            // M5 (`docs/design-m5.md`, section 11.3): a gate item names the
-            // members of the message, its depth and the cut of its body.
-            let mut body = message.body.as_str();
-            let label = if del.needs_routing {
+            let message = self.model.gate.msg(item.seq);
+            let name = |who: Who| self.name(who);
+            let (label, body) = self.model.gate.item(agent, item.seq, &name);
+            if matches!(label, ItemRouting::Waits { .. }) {
                 needs_routing += 1;
-                let cut = (body.len() > GATE_PREVIEW_BYTES).then(|| Cut {
-                    shown: body.floor_char_boundary(GATE_PREVIEW_BYTES),
-                    total: body.len(),
-                });
-                if let Some(cut) = cut {
-                    body = &body[..cut.shown];
-                }
-                ItemRouting::Waits {
-                    again: del.reflagged,
-                    to: message
-                        .to
-                        .iter()
-                        .map(|who| Addressee {
-                            name: self.name(*who),
-                            kind: match who {
-                                Who::Human => MemberKind::Human,
-                                Who::Agent(_) => MemberKind::Agent,
-                            },
-                            you: *who == Who::Agent(agent),
-                            removed: matches!(who, Who::Agent(named) if self.model.removed[*named]),
-                        })
-                        .collect(),
-                    depth: message.depth,
-                    cut,
-                }
-            } else if let Some(by) = del.routed_by {
-                ItemRouting::RoutedBy {
-                    name: self.name(by),
-                    note: del.route_note.clone(),
-                }
-            } else {
-                ItemRouting::Plain
-            };
+            }
             assert_eq!(
                 item.routing, label,
                 "{}: the label of item {}",
@@ -5675,6 +7153,17 @@ impl Runner2 {
             "{}: needs_routing of the batch",
             self.step
         );
+        // M5 (`docs/design-m5.md`, sections 11.3 and 12.3): the roster of a
+        // batch has each active member in roster order, and the full prompt
+        // of each other active agent that is new for the reader.
+        assert_eq!(
+            revs.current[0], self.model.roster_rev,
+            "{}: roster_rev of the room",
+            self.step
+        );
+        if let Some(roster) = &batch.roster {
+            self.check_roster(agent, roster, revs.seen[0]);
+        }
         // #286 (design-m2 7.1, design-m3 8.5 and 11.4): a batch carries each
         // part whose revision is newer than `seen`. After a `ResetSeen` the
         // parts come again: a repeat, never a loss.
@@ -5703,11 +7192,7 @@ impl Runner2 {
             );
             has.then_some(current)
         });
-        for seq in &claimed {
-            let del = self.model.deliveries.get_mut(&(*seq, agent)).unwrap();
-            del.state = DeliveryState::InTurn;
-            del.input = Some(input.to_owned());
-        }
+        self.model.gate.claim(agent, input);
         // #286: an adopted agent with no session row yet runs no turn row.
         let turn = if let (true, Some(session)) = (start, self.sessions[agent].clone()) {
             let id = format!("turn-{input}");
@@ -5752,6 +7237,48 @@ impl Runner2 {
         });
     }
 
+    /// The roster of a batch of `agent`, whose `seen.roster` is `seen`
+    /// (`roster_entries` of `docs/design-m5.md`, section 12.3), in roster
+    /// order: the members of the new room (the agents, the moderator, the
+    /// human), then each added agent.
+    fn check_roster(&self, agent: usize, roster: &[RosterEntry], seen: u32) {
+        let model = &self.model;
+        let moderator = model.gate.moderator.unwrap();
+        let entry = |other: usize| RosterEntry {
+            name: self.names[other].clone(),
+            role: model.roles[other].clone(),
+            kind: MemberKind::Agent,
+            is_moderator: model.gate.moderator == Some(other),
+            prompt: (other != agent && model.roster_at[other] > seen)
+                .then(|| model.prompts[other].clone()),
+        };
+        let human = roster
+            .iter()
+            .find(|entry| entry.kind == MemberKind::Human)
+            .unwrap_or_else(|| panic!("{}: the roster has no human", self.step));
+        assert_eq!(human.prompt, None, "{}: a prompt of the human", self.step);
+        let active = model.gate.active_agents();
+        let mut expected: Vec<RosterEntry> = active
+            .iter()
+            .filter(|other| **other <= moderator)
+            .map(|other| entry(*other))
+            .collect();
+        expected.push(human.clone());
+        expected.extend(
+            active
+                .iter()
+                .filter(|other| **other > moderator)
+                .map(|other| entry(*other)),
+        );
+        assert_eq!(
+            roster,
+            expected.as_slice(),
+            "{}: the roster of the batch of {} (seen.roster {seen})",
+            self.step,
+            self.names[agent]
+        );
+    }
+
     async fn finish(&mut self, agent: usize, inputs: Vec<String>, outcome: Outcome) {
         // The turn of the first input, as the supervisor names the turn of
         // a steered input.
@@ -5780,7 +7307,7 @@ impl Runner2 {
         self.accepted(answer);
         // #286: `finish_revs` raises `seen` to each part that a done turn
         // carried (design-m3 8.5).
-        if outcome == Outcome::Done && !self.model.removed[agent] {
+        if outcome == Outcome::Done && !self.model.gate.removed[agent] {
             let seen = self.revs(agent).await.seen;
             for parts in &carried {
                 for (part, rev) in parts.iter().enumerate() {
@@ -5796,64 +7323,13 @@ impl Runner2 {
             }
         }
 
+        // The gate model: the table of `docs/design-m5.md`, section 4.3.
         let model = &mut self.model;
-        let named: Vec<Seq> = model
-            .deliveries
-            .iter()
-            .filter(|((_, recipient), del)| {
-                *recipient == agent
-                    && del.state == DeliveryState::InTurn
-                    && del
-                        .input
-                        .as_ref()
-                        .is_some_and(|input| inputs.contains(input))
-            })
-            .map(|((seq, _), _)| *seq)
-            .collect();
+        let finished = model.gate.finish(agent, &inputs, outcome, turn.as_deref());
+        let named = &finished.named;
         let got = matches!(outcome, Outcome::Done | Outcome::CountedRetry);
-        if got && let Some(depth) = named.iter().map(|seq| model.msg(*seq).depth).max() {
+        if got && let Some(depth) = named.iter().map(|seq| model.gate.msg(*seq).depth).max() {
             model.last_turn_depth[agent] = Some(depth);
-        }
-        let removed = model.removed[agent];
-        let mut reflag = Vec::new();
-        for seq in &named {
-            let decided = model.msg(*seq).decision.is_some();
-            let del = model.deliveries.get_mut(&(*seq, agent)).unwrap();
-            // A retry closes a `needs_routing` row of a decided message: it
-            // goes neither back to `pending` nor to `failed` (section 5.4,
-            // review of PR #261).
-            if outcome != Outcome::Done && del.needs_routing && decided {
-                del.state = DeliveryState::Done;
-                del.input = None;
-                continue;
-            }
-            if removed && outcome != Outcome::Done {
-                del.state = DeliveryState::Failed;
-                del.input = None;
-                continue;
-            }
-            match outcome {
-                Outcome::Done => {
-                    del.state = DeliveryState::Done;
-                    del.turn.clone_from(&turn);
-                    if del.needs_routing && !del.reflagged {
-                        reflag.push(*seq);
-                    }
-                }
-                Outcome::CountedRetry => {
-                    del.attempts += 1;
-                    del.input = None;
-                    del.state = if del.attempts >= ATTEMPTS_TO_FAIL {
-                        DeliveryState::Failed
-                    } else {
-                        DeliveryState::Pending
-                    };
-                }
-                Outcome::UncountedRetry => {
-                    del.state = DeliveryState::Pending;
-                    del.input = None;
-                }
-            }
         }
         if outcome == Outcome::UncountedRetry
             && let Some(turn) = &turn
@@ -5869,25 +7345,10 @@ impl Runner2 {
         if turn.is_some() && got && !named.is_empty() {
             model.turns_used += 1;
         }
-        // The re-flag (PRD 7.3): at `Done` of the moderator, each
-        // `needs_routing` delivery of the inputs whose message is undecided
-        // goes back to `pending` one time.
-        if outcome == Outcome::Done && model.moderator == Some(agent) && !removed {
-            for seq in reflag {
-                if matches!(
-                    model.msg(seq).routing,
-                    RoutingState::NeedsRouting | RoutingState::NeedsHuman
-                ) {
-                    let del = model.deliveries.get_mut(&(seq, agent)).unwrap();
-                    del.state = DeliveryState::Pending;
-                    del.reflagged = true;
-                    del.input = None;
-                    del.turn = None;
-                }
-            }
-        }
+        // After a retry with a pending delivery, and after a re-flag (section
+        // 5.5), the hub wakes the member.
         let mut wakes = Vec::new();
-        if outcome != Outcome::Done && model.pending_count(agent) > 0 {
+        if (outcome != Outcome::Done && model.gate.pending_count(agent) > 0) || finished.reflagged {
             wakes.push(agent);
         }
         if !named.is_empty() {
@@ -5907,13 +7368,18 @@ impl Runner2 {
     }
 
     /// The undecided, capped or other message that an operation names.
-    fn pick_seq(&self, pick: u8, prefer: impl Fn(&Msg2) -> bool, preferred: bool) -> Option<Seq> {
-        let len = self.model.len();
+    fn pick_seq(
+        &self,
+        pick: u8,
+        prefer: impl Fn(&GateMsg) -> bool,
+        preferred: bool,
+    ) -> Option<Seq> {
+        let len = self.model.gate.len();
         if len == 0 {
             return None;
         }
         let matching: Vec<Seq> = (1..=len)
-            .filter(|seq| prefer(self.model.msg(*seq)))
+            .filter(|seq| prefer(self.model.gate.msg(*seq)))
             .collect();
         if preferred && !matching.is_empty() {
             return Some(matching[usize::from(pick) % matching.len()]);
@@ -5922,14 +7388,7 @@ impl Runner2 {
         Some(Seq::from(pick) % (len + 1) + 1)
     }
 
-    async fn decide(
-        &mut self,
-        by: Caller,
-        pick: u8,
-        undecided: bool,
-        route: Option<&[To]>,
-        note: bool,
-    ) {
+    async fn decide(&mut self, by: Caller, pick: u8, undecided: bool, choice: &Choice) {
         let Some(seq) = self.pick_seq(
             pick,
             |message| {
@@ -5943,163 +7402,144 @@ impl Runner2 {
         ) else {
             return;
         };
-        self.decide_seq(by, seq, route, note).await;
+        self.decide_seq(by, seq, choice).await;
     }
 
-    async fn decide_seq(&mut self, by: Caller, seq: Seq, route: Option<&[To]>, note: bool) {
-        let note = note.then(|| self.body("note-"));
-        let decision = match route {
-            Some(names) => DecisionDraft::Redirect {
-                to: names.iter().map(|to| self.to_name(*to)).collect(),
-                reason: note.clone(),
-            },
-            None => DecisionDraft::Refuse {
-                reason: Some("no one needs it".to_owned()),
-            },
+    /// The turn of the moderator decides the gate items of its batch in
+    /// `seq` order, as the moderator does through the bus: `allow`, but the
+    /// item that `decide` picks gets its choice, or no decision. The rows of
+    /// the items are `in_turn` at each decision.
+    async fn moderate(&mut self, agent: usize, input: &str, decide: Option<&(u8, Option<Choice>)>) {
+        let items: Vec<Seq> = self
+            .model
+            .gate
+            .deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == agent && del.needs_routing && del.input.as_deref() == Some(input)
+            })
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        let picked = decide
+            .filter(|_| !items.is_empty())
+            .map(|(pick, choice)| (items[usize::from(*pick) % items.len()], choice.clone()));
+        for seq in items {
+            let choice = match &picked {
+                Some((at, choice)) if *at == seq => choice.clone(),
+                _ => Some(Choice::Allow),
+            };
+            if let Some(choice) = choice {
+                let step = self.step.clone();
+                self.step.push_str(&format!(": the decision of {seq}"));
+                self.decide_seq(Caller::Agent(agent), seq, &choice).await;
+                self.step = step;
+            }
+        }
+    }
+
+    /// A gate decision (`docs/design-m5.md`, sections 5.3 and 5.4): the
+    /// checks in their order, the receipt, then the rows, the wakes and the
+    /// decision notice.
+    async fn decide_seq(&mut self, by: Caller, seq: Seq, choice: &Choice) {
+        let reason = match choice {
+            Choice::Allow => None,
+            Choice::Redirect { reason, .. } | Choice::Refuse { reason } => {
+                reason.then(|| self.body("reason "))
+            }
+        };
+        let names: Vec<String> = match choice {
+            Choice::Redirect { to, .. } => to.iter().map(|to| self.to_name(*to)).collect(),
+            _ => Vec::new(),
         };
         // `Self::caller` resolved `Moderator`.
         let caller = match by {
             Caller::Human | Caller::Moderator => Who::Human,
             Caller::Agent(agent) => Who::Agent(agent),
         };
-        let origin = self.origin(caller);
         let answer = self
             .h
             .hub
-            .decide(origin, self.room.clone(), seq, decision)
+            .decide(
+                self.origin(caller),
+                self.room.clone(),
+                seq,
+                decision_draft(choice, names, reason.clone()),
+            )
             .await;
-
-        // The checks of `decide`, in their order (`docs/design-m2.md`,
-        // section 5.4, "Errors of Decide").
-        let model = &self.model;
-        let error = if matches!(by, Caller::Agent(agent) if model.removed[agent]) {
-            Some("MemberNotFound".to_owned())
-        } else if model.state == RoomState::Closed {
-            Some("InvalidRoomState(closed)".to_owned())
-        } else if matches!(by, Caller::Agent(agent) if model.moderator != Some(agent)) {
-            Some("NotModerator".to_owned())
-        } else if seq > model.len() {
-            Some(format!("UnknownSeq({seq})"))
-        } else if model.msg(seq).decision.is_some() {
-            Some(format!("AlreadyDecided({seq})"))
-        } else if !model.is_undecided(seq) {
-            Some(format!("NotUndecided({seq}, {})", model.msg(seq).routing))
-        } else {
-            None
-        };
-        if let Some(expected) = error {
-            self.refused(answer, &expected).await;
-            return;
-        }
-        let from = self.model.msg(seq).from;
-        let targets: Result<Vec<Who>, &str> = match route {
-            None => Ok(Vec::new()),
-            Some(names) => {
-                let mut targets: Vec<Who> = Vec::new();
-                let mut unknown = false;
-                for name in names {
-                    let mut add = |who: Who| {
-                        if who != from && who != caller && !targets.contains(&who) {
-                            targets.push(who);
-                        }
-                    };
-                    match *name {
-                        To::All => {
-                            for agent in self.model.active_agents() {
-                                add(Who::Agent(agent));
-                            }
-                        }
-                        To::Human => add(Who::Human),
-                        To::Agent(index) => {
-                            let agent = index % self.n();
-                            if self.model.removed[agent] {
-                                unknown = true;
-                                break;
-                            }
-                            add(Who::Agent(agent));
-                        }
-                    }
+        let closed = self.model.state == RoomState::Closed;
+        let now = self.model.now;
+        let decided =
+            match self
+                .model
+                .gate
+                .decide(caller, seq, choice, reason.as_deref(), closed, now)
+            {
+                Ok(decided) => decided,
+                Err(expected) => {
+                    self.refused(answer, &expected).await;
+                    return;
                 }
-                if unknown {
-                    Err("UnknownMember")
-                } else if targets.is_empty() {
-                    Err("NoRouteTarget")
-                } else {
-                    Ok(targets)
-                }
-            }
-        };
-        let targets = match targets {
-            Ok(targets) => targets,
-            Err(expected) => {
-                self.refused(answer, expected).await;
-                return;
-            }
-        };
+            };
         let receipt = self.accepted(answer);
-        let recipients: Vec<usize> = targets
-            .iter()
-            .filter_map(|who| match who {
-                Who::Agent(agent) => Some(*agent),
-                Who::Human => None,
-            })
-            .collect();
-        assert_eq!(receipt.seq, seq, "{}: the seq of the receipt", self.step);
-        let delivered: Vec<String> = recipients
+        let delivered: Vec<String> = decided
+            .recipients
             .iter()
             .map(|agent| self.names[*agent].clone())
             .collect();
         assert_eq!(
-            receipt.delivered_to, delivered,
-            "{}: delivered_to",
+            (
+                receipt.seq,
+                receipt.delivered_to.clone(),
+                receipt.to_human,
+                receipt.notice_seq,
+                receipt.waiting
+            ),
+            (seq, delivered, decided.to_human, decided.notice, None),
+            "{}: the receipt of the decision",
             self.step
         );
-        assert_eq!(
-            receipt.to_human,
-            targets.contains(&Who::Human),
-            "{}: to_human",
-            self.step
-        );
-
-        let model = &mut self.model;
-        let in_turn_before = model
-            .deliveries
-            .range((seq, 0)..(seq + 1, 0))
-            .any(|(_, del)| del.state == DeliveryState::InTurn);
-        let (state, action) = if route.is_some() {
-            (RoutingState::Routed, DecisionAction::Route)
-        } else {
-            (RoutingState::Dismissed, DecisionAction::Dismiss)
-        };
-        let message = model.msg_mut(seq);
-        message.routing = state;
-        message.decision = Some((caller, action.as_str()));
-        for agent in &recipients {
-            model.deliveries.insert(
-                (seq, *agent),
-                Del2 {
-                    routed_by: Some(caller),
-                    route_note: note.clone(),
-                    ..Del2::new(false)
-                },
+        if let Some(notice) = decided.notice {
+            let (body, created_at): (String, UnixMillis) = sqlx::query_as(
+                "SELECT body, created_at FROM messages WHERE room_id = ? AND seq = ?",
+            )
+            .bind(self.room.as_str())
+            .bind(notice)
+            .fetch_one(&mut self.raw)
+            .await
+            .unwrap();
+            // The text of `templates/notice.txt`: it names the decided
+            // message and the reason.
+            assert!(
+                body.contains(&format!("#{seq}"))
+                    && reason
+                        .as_ref()
+                        .is_none_or(|reason| body.contains(reason.as_str())),
+                "{}: the decision notice {notice} is {body:?}",
+                self.step
             );
+            assert_eq!(created_at, now, "{}: created_at of the notice", self.step);
+            self.model.gate.msg_mut(notice).body = body;
         }
+        let model = &mut self.model;
         model.deadlines.remove(&seq);
-        if let Some(moderator) = model.active_moderator()
-            && !self.split
+        // Each recipient and the sender of a delivered notice get one wake.
+        let mut wakes = decided.recipients.clone();
+        if decided.notice_delivered
+            && let Who::Agent(sender) = model.gate.msg(seq).from
+            && !wakes.contains(&sender)
         {
-            model.close_decided(moderator);
+            wakes.push(sender);
         }
-        let mut wakes = recipients.clone();
-        // A route can turn the `in_turn` row of the moderator into a routed
-        // `pending` row, which frees its turn slot. A dismiss changes no
-        // delivery.
-        if !recipients.is_empty() && in_turn_before {
+        // A delivery of the message that was `in_turn` (the gate delivery of
+        // the moderator) can free a turn slot: each slot waiter gets a wake
+        // too, also when it got one above.
+        if decided.in_turn_before {
             wakes.extend(model.waiters.drain(..));
         }
         self.check(&wakes).await;
     }
 
+    /// Continue (`docs/design-m5.md`, section 16).
     async fn continue_message(&mut self, pick: u8, capped: bool) {
         let Some(seq) = self.pick_seq(
             pick,
@@ -6109,81 +7549,59 @@ impl Runner2 {
             return;
         };
         let answer = self.h.hub.continue_message(self.room.clone(), seq).await;
-        let model = &self.model;
-        let error = if model.state == RoomState::Closed {
-            Some("InvalidRoomState(closed)".to_owned())
-        } else if seq > model.len() {
-            Some(format!("UnknownSeq({seq})"))
-        } else if model.msg(seq).routing != RoutingState::Capped {
-            Some("InvalidArguments".to_owned())
-        } else {
-            None
+        let closed = self.model.state == RoomState::Closed;
+        let now = self.model.now;
+        let continued = match self.model.gate.continue_capped(seq, closed, now) {
+            Ok(continued) => continued,
+            Err(expected) => {
+                self.refused(answer, &expected).await;
+                return;
+            }
         };
-        if let Some(expected) = error {
-            self.refused(answer, &expected).await;
-            return;
-        }
         let receipt = self.accepted(answer);
-        // `route_again`: rules 2 to 5 with the roster of now.
-        let message = model.msg(seq).clone();
-        let moderator = model.active_moderator();
-        let addressees: Vec<Who> = message
-            .to
-            .iter()
-            .copied()
-            .filter(|who| {
-                *who != message.from && !matches!(who, Who::Agent(agent) if model.removed[*agent])
-            })
-            .collect();
-        let from_moderator = matches!(message.from, Who::Agent(agent) if moderator == Some(agent));
-        let (mut routing, mut recipients) =
-            if message.kind == MessageKind::Fyi || (addressees.is_empty() && from_moderator) {
-                (RoutingState::StoredOnly, Vec::new())
-            } else if !addressees.is_empty() {
-                let agents: Vec<usize> = addressees
-                    .iter()
-                    .filter_map(|who| match who {
-                        Who::Agent(agent) => Some(*agent),
-                        Who::Human => None,
-                    })
-                    .collect();
-                (RoutingState::Addressed, agents)
-            } else if let Some(moderator) = moderator {
-                (RoutingState::NeedsRouting, vec![moderator])
-            } else {
-                (RoutingState::NeedsHuman, Vec::new())
-            };
-        if routing != RoutingState::Addressed && !message.to.is_empty() {
-            routing = RoutingState::Addressed;
-            recipients.clear();
-        }
-        assert_eq!(receipt.seq, seq, "{}: the seq of the receipt", self.step);
-        let delivered: Vec<String> = recipients
-            .iter()
-            .map(|agent| self.names[*agent].clone())
-            .collect();
+        let waiting = match continued.routing {
+            RoutingState::NeedsRouting => Some(self.moderator_wait()),
+            RoutingState::NeedsHuman => Some(WaitReason::NoModerator),
+            _ => None,
+        };
+        let delivered: Vec<String> = if waiting.is_some() {
+            Vec::new()
+        } else {
+            continued
+                .recipients
+                .iter()
+                .map(|agent| self.names[*agent].clone())
+                .collect()
+        };
         assert_eq!(
-            receipt.delivered_to, delivered,
-            "{}: delivered_to",
-            self.step
+            (
+                receipt.seq,
+                receipt.delivered_to.clone(),
+                receipt.notice_seq
+            ),
+            (seq, delivered, None),
+            "{}: the receipt of Continue (allowed: {})",
+            self.step,
+            continued.allowed
         );
-
         let model = &mut self.model;
-        let row = model.msg_mut(seq);
-        row.depth = 0;
-        row.routing = routing;
-        for agent in &recipients {
-            model.deliveries.insert(
-                (seq, *agent),
-                Del2::new(routing == RoutingState::NeedsRouting),
-            );
-        }
         model.event(Ev::Continued(seq));
-        if routing == RoutingState::NeedsRouting {
+        if continued.routing == RoutingState::NeedsRouting {
             let at = model.now + model.timeout();
             model.deadlines.insert(seq, at);
         }
-        self.check(&recipients).await;
+        self.check(&continued.recipients).await;
+    }
+
+    /// Why a message in `needs_routing` waits (section 5.1): the stored
+    /// state of the moderator.
+    fn moderator_wait(&self) -> WaitReason {
+        let moderator = self.model.gate.active_moderator().unwrap();
+        if ["error", "held", "stopped"].contains(&self.model.agent_state[moderator].as_str()) {
+            WaitReason::ModeratorUnavailable
+        } else {
+            WaitReason::Moderator
+        }
     }
 
     async fn propose_close(&mut self, agent: usize) {
@@ -6194,9 +7612,9 @@ impl Runner2 {
             .propose_close(self.agents[agent].clone(), body.clone())
             .await;
         let model = &self.model;
-        let error = if model.removed[agent] {
+        let error = if model.gate.removed[agent] {
             Some("MemberNotFound".to_owned())
-        } else if model.active_moderator() != Some(agent) {
+        } else if model.gate.active_moderator() != Some(agent) {
             Some("NotModerator".to_owned())
         } else if model.state == RoomState::Closed {
             Some("InvalidRoomState(closed)".to_owned())
@@ -6209,7 +7627,7 @@ impl Runner2 {
             self.refused(answer, &expected).await;
             return;
         }
-        let seq = self.model.len() + 1;
+        let seq = self.model.gate.len() + 1;
         if self.split {
             // The message is committed, the proposal is not, and the hub
             // answers the store error.
@@ -6224,7 +7642,7 @@ impl Runner2 {
         }
         let depth = self.model.depth_of(Who::Agent(agent));
         let created_at = self.created_at(seq).await;
-        self.model.messages.push(Msg2 {
+        self.model.gate.messages.push(GateMsg {
             from: Who::Agent(agent),
             to: vec![Who::Human],
             kind: MessageKind::Result,
@@ -6321,48 +7739,21 @@ impl Runner2 {
 
     async fn remove(&mut self, agent: usize) {
         let answer = self.h.hub.remove_member(self.agents[agent].clone()).await;
-        if self.model.removed[agent] {
-            self.refused(answer, "MemberNotFound").await;
+        // The gate model: `MemberNotFound` for a removed member, and
+        // `ModeratorRequired` for the moderator (`docs/design-m5.md`,
+        // section 13.4).
+        if let Err(expected) = self.model.gate.remove(agent) {
+            self.refused(answer, &expected).await;
             return;
         }
         self.accepted(answer);
-        let split = self.split;
         let model = &mut self.model;
-        model.removed[agent] = true;
-        for ((seq, recipient), del) in &mut model.deliveries {
-            if *recipient == agent && del.state == DeliveryState::Pending {
-                let decided = model.messages[usize::try_from(*seq - 1).unwrap()]
-                    .decision
-                    .is_some();
-                del.state = if del.needs_routing && decided {
-                    DeliveryState::Done
-                } else {
-                    DeliveryState::Failed
-                };
-                del.input = None;
-            }
-        }
         model.last_turn_depth[agent] = None;
         model.waiters.retain(|waiter| *waiter != agent);
         model.armed[agent] = false;
         model.timer[agent] = None;
-        // A removed moderator: each `needs_routing` message goes to the
-        // human at once (`docs/design-m2.md`, section 5.4). In `Op2::Split`
-        // each escalation fails, and the hub gives the message a deadline
-        // that is due now. The timer thus tries again at once. The retry
-        // fails too, because the flag stays set until the crash, and the next
-        // deadline is `ESCALATION_RETRY_MILLIS` later, which the manual clock
-        // does not reach. The restart then escalates at once.
-        if model.moderator == Some(agent) {
-            model.deadlines.clear();
-            if model.state != RoomState::Closed && !split {
-                for message in &mut model.messages {
-                    if message.routing == RoutingState::NeedsRouting {
-                        message.routing = RoutingState::NeedsHuman;
-                    }
-                }
-            }
-        }
+        // The roster changes (section 12.3).
+        model.roster_rev += 1;
         self.check(&[]).await;
     }
 
@@ -6401,44 +7792,7 @@ impl Runner2 {
     /// The model of `recover` and of the start of a new hub, after a crash.
     async fn recovered(&mut self, report: RecoveryReport) {
         let model = &mut self.model;
-        let mut expected = RecoveryReport::default();
-        // A `pending` `needs_routing` row of a decided message: a crash
-        // between a decision and `close_decided` (`Op2::Split`). `recover`
-        // closes it with no attempt, and the report does not count it
-        // (issue #262).
-        for ((seq, _), del) in &mut model.deliveries {
-            let decided = model.messages[usize::try_from(*seq - 1).unwrap()]
-                .decision
-                .is_some();
-            if del.state == DeliveryState::Pending && del.needs_routing && decided {
-                del.state = DeliveryState::Done;
-            }
-        }
-        for ((seq, recipient), del) in &mut model.deliveries {
-            if del.state != DeliveryState::InTurn {
-                continue;
-            }
-            del.input = None;
-            let decided = model.messages[usize::try_from(*seq - 1).unwrap()]
-                .decision
-                .is_some();
-            if del.needs_routing && decided {
-                // Closed, with no attempt; the report does not count it.
-                del.state = DeliveryState::Done;
-            } else if model.removed[*recipient] {
-                del.state = DeliveryState::Failed;
-                expected.failed += 1;
-            } else {
-                del.attempts += 1;
-                if del.attempts >= ATTEMPTS_TO_FAIL {
-                    del.state = DeliveryState::Failed;
-                    expected.failed += 1;
-                } else {
-                    del.state = DeliveryState::Pending;
-                    expected.reset_to_pending += 1;
-                }
-            }
-        }
+        let (expected, _) = model.gate.recover();
         assert_eq!(report, expected, "{}: the report of recover", self.step);
         // Each active agent of a room that is not closed starts again, also
         // in a paused room (review of PR #255); an agent of a closed room is
@@ -6486,8 +7840,8 @@ impl Runner2 {
         self.check(&[]).await;
     }
 
-    /// The drain: the human decides each undecided message and lifts each
-    /// limit, then the supervisor claims and finishes until no agent has a
+    /// The drain: the human lifts each limit and decides each undecided
+    /// message, then the supervisor claims and finishes until no agent has a
     /// reason to claim. Each step goes through the checks.
     async fn drain(&mut self) {
         self.step = "drain: no limits".to_owned();
@@ -6504,14 +7858,19 @@ impl Runner2 {
         if self.model.state == RoomState::Paused {
             self.room_action(RoomAction::Resume).await;
         }
-        let undecided: Vec<Seq> = (1..=self.model.len())
-            .filter(|seq| self.model.is_undecided(*seq))
+        // The human decides each undecided message in `seq` order, so that
+        // the order rule holds: `allow`, else a refusal.
+        let undecided: Vec<Seq> = (1..=self.model.gate.len())
+            .filter(|seq| self.model.gate.is_undecided(*seq))
             .collect();
         for seq in undecided {
-            self.step = format!("drain: dismiss {seq}");
-            // `pick_seq` with `pick = seq - 1` and no preference names `seq`.
-            let pick = u8::try_from(seq - 1).unwrap();
-            self.decide(Caller::Human, pick, false, None, false).await;
+            let choice = if self.model.gate.allow_targets(seq, None).is_empty() {
+                Choice::Refuse { reason: false }
+            } else {
+                Choice::Allow
+            };
+            self.step = format!("drain: {choice:?} of {seq}");
+            self.decide_seq(Caller::Human, seq, &choice).await;
         }
         for round in 0..8 {
             let mut progress = false;
@@ -6541,10 +7900,12 @@ impl Runner2 {
     }
 
     /// The checks of PRD 13 after the drain: each delivery is `done` or
-    /// `failed`, and a failed delivery of an active member has all its
-    /// attempts.
+    /// `failed`, a failed delivery of an active member has all its
+    /// attempts, and no message waits for the moderator.
     async fn check_end(&mut self) {
         self.step = "the end".to_owned();
+        let gate = GateRows::read(&mut self.raw, &self.room).await;
+        check_gate_rows(&gate, true, &self.step);
         let rows = self.read_rows().await;
         for row in &rows.deliveries {
             let at = format!("message {} for {}", row.0, row.1);
@@ -6630,7 +7991,7 @@ impl Runner2 {
     /// The agent has an actor that runs: it is active, and its room is not
     /// closed.
     fn actor_runs(&self, agent: usize) -> bool {
-        !self.model.removed[agent] && self.model.state != RoomState::Closed
+        !self.model.gate.removed[agent] && self.model.state != RoomState::Closed
     }
 
     /// `close_approvals` of the actor: each open request of the agent, or
@@ -6728,7 +8089,7 @@ impl Runner2 {
                     .iter()
                     .any(|open| open.turn.is_some());
                 assert!(
-                    runs && !self.model.removed[row.agent],
+                    runs && !self.model.gate.removed[row.agent],
                     "{}: the open request {} of {} has no running turn",
                     self.step,
                     row.id,
@@ -6792,7 +8153,7 @@ impl Runner2 {
                 .filter(|row| !row.ended)
                 .count();
             assert!(
-                open <= usize::from(!self.model.removed[agent]),
+                open <= usize::from(!self.model.gate.removed[agent]),
                 "{}: {} has {open} open session rows",
                 self.step,
                 self.names[agent]
@@ -7275,7 +8636,7 @@ impl Runner2 {
             .hub
             .edit_member(self.agents[agent].clone(), new.clone())
             .await;
-        if self.model.removed[agent] {
+        if self.model.gate.removed[agent] {
             self.refused(answer, "MemberNotFound").await;
             return;
         }
@@ -7283,10 +8644,23 @@ impl Runner2 {
             self.refused(answer, "InvalidRoomState(closed)").await;
             return;
         }
+        // M5 (`docs/design-m5.md`, section 12.2): the role of the moderator
+        // does not change.
+        if self.model.gate.moderator == Some(agent) && new.role != old.role {
+            self.refused(answer, "InvalidArguments").await;
+            return;
+        }
         self.accepted(answer);
         let after = self.revs(agent).await;
         let role = new.role != old.role;
         let prompt = new.prompt != old.prompt;
+        if role || prompt {
+            let model = &mut self.model;
+            model.roster_rev += 1;
+            model.roster_at[agent] = model.roster_rev;
+            model.roles[agent].clone_from(&new.role);
+            model.prompts[agent].clone_from(&new.prompt);
+        }
         assert_eq!(
             [
                 after.current[0] - before.current[0],
@@ -7518,7 +8892,7 @@ impl Runner2 {
             self.refused(answer, "InvalidRoomState(closed)").await;
             return;
         }
-        if self.m3.knows(&vendor, &self.model.removed) {
+        if self.m3.knows(&vendor, &self.model.gate.removed) {
             self.refused(answer, "SessionInUse").await;
             return;
         }
@@ -7530,13 +8904,16 @@ impl Runner2 {
         self.names.push(name);
         self.sessions.push(None);
         let model = &mut self.model;
-        model.n += 1;
-        model.removed.push(false);
+        model.gate.add_agent();
         model.open.push(VecDeque::new());
         model.last_turn_depth.push(None);
         model.agent_state.push("starting".to_owned());
         model.armed.push(true);
         model.timer.push(None);
+        model.roster_rev += 1;
+        model.roster_at.push(model.roster_rev);
+        model.roles.push("worker".to_owned());
+        model.prompts.push(String::new());
         self.m3.sessions.push(Vec::new());
         self.m3.adopt.push(Some(vendor));
         self.check(&[]).await;
@@ -7623,16 +9000,18 @@ impl Runner2 {
             .await;
         let answer = self.accepted(answer);
         let model = &self.model;
-        let claimable: Vec<Seq> = if model.removed[agent] || model.state != RoomState::Running {
+        let claimable: Vec<Seq> = if model.gate.removed[agent] || model.state != RoomState::Running
+        {
             Vec::new()
         } else {
             model
+                .gate
                 .deliveries
                 .iter()
                 .filter(|((seq, recipient), del)| {
                     *recipient == agent
                         && del.state == DeliveryState::Pending
-                        && model.msg(*seq).urgent
+                        && model.gate.msg(*seq).urgent
                 })
                 .map(|((seq, _), _)| *seq)
                 .collect()
@@ -7653,7 +9032,7 @@ impl Runner2 {
                 );
                 assert_eq!(batch.needs_routing, 0, "{}", self.step);
                 for item in &batch.items {
-                    let message = self.model.msg(item.seq);
+                    let message = self.model.gate.msg(item.seq);
                     assert_eq!(item.body, message.body, "{}", self.step);
                     assert_eq!(item.routing, ItemRouting::Plain, "{}", self.step);
                     // The invariant: an urgent delivery is in at most one
@@ -7668,7 +9047,7 @@ impl Runner2 {
                     );
                 }
                 for seq in &claimable {
-                    let del = self.model.deliveries.get_mut(&(*seq, agent)).unwrap();
+                    let del = self.model.gate.deliveries.get_mut(&(*seq, agent)).unwrap();
                     del.state = DeliveryState::InTurn;
                     del.input = Some(input.clone());
                 }
@@ -8350,7 +9729,6 @@ fn a_fixed_m4_case_runs_each_end_of_a_steer_and_the_delete() {
     ops.push(Op2::Delete { close: true });
     let case = Case2 {
         agents: 2,
-        moderator: None,
         settings: no_limits(),
         ops,
     };
@@ -8366,113 +9744,144 @@ fn no_limits() -> SettingsPick {
         budget: 0,
         duplicate: false,
         short_timeout: false,
+        waiting: 3,
     }
 }
 
-fn human_send_to_nobody() -> Op2 {
+/// The moderator of the fixed cases: the room has 2 other agents.
+const FIXED_MODERATOR: usize = 2;
+
+/// A message of agent 0 to agent 1: it waits at the gate (rule 6).
+fn agent_to_agent() -> Op2 {
     Op2::Send {
-        from: None,
-        to: Vec::new(),
+        from: Some(0),
+        to: vec![To::Agent(1)],
         fyi: false,
         reply_to: None,
         repeat: false,
     }
 }
 
-fn human_dismiss_of_message_1() -> Op2 {
+/// A decision of the human about message 1.
+fn human_decides_message_1(choice: Choice) -> Op2 {
     Op2::Decide {
         by: Caller::Human,
         pick: 0,
         undecided: true,
-        route: None,
-        note: false,
+        choice,
     }
 }
 
-/// A `needs_routing` delivery that is `in_turn` when its message is decided
-/// never goes back to `pending` and never fails: a retry (also a re-flagged
-/// row), a crash and a remove close it (`docs/design-m2.md`, section 5.4;
-/// review of PR #261). The random cases seldom make these sequences.
+/// A turn of the moderator that decides nothing.
+fn moderator_turn(outcome: Outcome) -> Op2 {
+    Op2::Turn {
+        agent: FIXED_MODERATOR,
+        to: Vec::new(),
+        outcome,
+        decide: Some((0, None)),
+    }
+}
+
+/// A gate delivery that is `in_turn` when its message is decided never goes
+/// back to `pending` and never fails: a retry (also of a re-flagged row) and
+/// a crash close it (`docs/design-m5.md`, section 4.3; review of PR #261). A
+/// redirect to the moderator makes its gate delivery a new `pending` row. A
+/// gate delivery with no decision is re-flagged at the first `Done`, and its
+/// message goes to `needs_human` at the second `Done` and at the last
+/// attempt. The random cases seldom make these sequences.
 #[test]
 fn a_decision_during_the_turn_of_the_moderator_closes_its_row() {
-    let retry = |agent| Op2::Finish {
-        agent,
+    let retry = Op2::Finish {
+        agent: FIXED_MODERATOR,
         outcome: Outcome::CountedRetry,
         picks: vec![0],
     };
+    let claim = Op2::Claim {
+        agent: FIXED_MODERATOR,
+        start: true,
+    };
+    let refuse = Choice::Refuse { reason: false };
     let cases = [
         // The sequence of the review: a re-flagged row is `in_turn` at the
         // decision, then the turn ends with a retry.
         vec![
-            human_send_to_nobody(),
-            Op2::Turn {
-                agent: 0,
-                to: Vec::new(),
-                outcome: Outcome::Done,
-                decide: None,
-            },
-            Op2::Send {
-                from: Some(1),
-                to: vec![To::Agent(0)],
-                fyi: false,
-                reply_to: None,
-                repeat: false,
-            },
-            Op2::Claim {
-                agent: 0,
-                start: true,
-            },
-            human_dismiss_of_message_1(),
-            retry(0),
+            agent_to_agent(),
+            moderator_turn(Outcome::Done),
+            claim.clone(),
+            human_decides_message_1(Choice::Allow),
+            retry.clone(),
         ],
-        // A retry, then a remove of the moderator.
+        // A refusal, a retry, then the remove of the moderator, which the hub
+        // refuses.
         vec![
-            human_send_to_nobody(),
-            Op2::Claim {
-                agent: 0,
-                start: true,
+            agent_to_agent(),
+            claim.clone(),
+            human_decides_message_1(refuse.clone()),
+            retry.clone(),
+            Op2::Remove {
+                agent: FIXED_MODERATOR,
             },
-            human_dismiss_of_message_1(),
-            retry(0),
-            Op2::Remove { agent: 0 },
         ],
-        // A remove of the moderator while its row is `in_turn`, then the
-        // retry of the stop.
+        // A redirect of the human to the moderator while its gate delivery
+        // is `in_turn`, then the retry.
         vec![
-            human_send_to_nobody(),
-            Op2::Claim {
-                agent: 0,
-                start: true,
-            },
-            human_dismiss_of_message_1(),
-            Op2::Remove { agent: 0 },
-            retry(0),
+            agent_to_agent(),
+            claim.clone(),
+            human_decides_message_1(Choice::Redirect {
+                to: vec![To::Agent(FIXED_MODERATOR)],
+                reason: true,
+            }),
+            retry.clone(),
         ],
         // A crash after the decision.
         vec![
-            human_send_to_nobody(),
-            Op2::Claim {
-                agent: 0,
-                start: true,
-            },
-            human_dismiss_of_message_1(),
+            agent_to_agent(),
+            claim.clone(),
+            human_decides_message_1(Choice::Allow),
             Op2::Crash,
         ],
         // The moderator decides in its own turn, and the turn fails.
         vec![
-            human_send_to_nobody(),
+            agent_to_agent(),
             Op2::Turn {
-                agent: 0,
+                agent: FIXED_MODERATOR,
                 to: Vec::new(),
                 outcome: Outcome::UncountedRetry,
-                decide: Some((0, Some(vec![To::Agent(1)]))),
+                decide: Some((
+                    0,
+                    Some(Choice::Redirect {
+                        to: vec![To::Agent(1)],
+                        reason: true,
+                    }),
+                )),
             },
+        ],
+        // Two turns with no decision: the re-flag, then `needs_human`.
+        vec![
+            agent_to_agent(),
+            moderator_turn(Outcome::Done),
+            moderator_turn(Outcome::Done),
+        ],
+        // The last attempt: `failed`, and `needs_human`.
+        vec![
+            agent_to_agent(),
+            moderator_turn(Outcome::CountedRetry),
+            moderator_turn(Outcome::CountedRetry),
+            moderator_turn(Outcome::CountedRetry),
+        ],
+        // A crash at the last attempt: `recover` fails the gate delivery and
+        // sends the message to `needs_human`.
+        vec![
+            agent_to_agent(),
+            moderator_turn(Outcome::CountedRetry),
+            moderator_turn(Outcome::CountedRetry),
+            claim,
+            Op2::Crash,
         ],
     ];
     for ops in cases {
         let case = Case2 {
             agents: 2,
-            moderator: Some(0),
             settings: no_limits(),
             ops,
         };
@@ -8481,55 +9890,24 @@ fn a_decision_during_the_turn_of_the_moderator_closes_its_row() {
 }
 
 /// A crash between the two writes of a command (issue #262; review of PR
-/// #261, P3-4). The random cases make each of these, but seldom with the
-/// rows that the second write changes.
+/// #261, P3-4). The random cases make it, but seldom with the rows that the
+/// second write changes.
 #[test]
 fn a_crash_between_the_two_writes_of_a_command_loses_nothing() {
-    let cases = [
-        // The decision commits; `close_decided` of the `pending` row of the
-        // moderator does not. `recover` closes the row.
-        vec![
-            human_send_to_nobody(),
-            Op2::Split(Split::Decide {
-                pick: 0,
-                route: Some(vec![To::Agent(1)]),
-            }),
-        ],
-        // The same for the re-flagged row and a reply of the human.
-        vec![
-            human_send_to_nobody(),
-            Op2::Turn {
-                agent: 0,
-                to: Vec::new(),
-                outcome: Outcome::Done,
-                decide: None,
-            },
-            Op2::Split(Split::Reply {
-                pick: 0,
-                to: vec![To::Agent(1)],
-            }),
-        ],
-        // The remove of the moderator commits; the escalation does not. The
-        // restart escalates at once.
-        vec![human_send_to_nobody(), Op2::Split(Split::RemoveModerator)],
-        // The proposal message commits; the proposal does not. The
-        // moderator proposes again.
-        vec![
-            Op2::Split(Split::ProposeClose),
-            Op2::ProposeClose {
-                by: Caller::Moderator,
-            },
-        ],
+    // The proposal message commits; the proposal does not. The moderator
+    // proposes again.
+    let ops = vec![
+        Op2::Split(Split::ProposeClose),
+        Op2::ProposeClose {
+            by: Caller::Moderator,
+        },
     ];
-    for ops in cases {
-        let case = Case2 {
-            agents: 2,
-            moderator: Some(0),
-            settings: no_limits(),
-            ops,
-        };
-        run_with_limit(&case.clone(), run_case2(case));
-    }
+    let case = Case2 {
+        agents: 2,
+        settings: no_limits(),
+        ops,
+    };
+    run_with_limit(&case.clone(), run_case2(case));
 }
 
 /// The duplicate check and the turn rate apply after large steps of the
@@ -8540,7 +9918,6 @@ fn the_guardrails_apply_after_a_large_step_of_the_clock() {
     async fn rounds() {
         let case = Case2 {
             agents: 2,
-            moderator: None,
             settings: SettingsPick {
                 duplicate: true,
                 // One turn for each agent in one hour.
@@ -8554,11 +9931,11 @@ fn the_guardrails_apply_after_a_large_step_of_the_clock() {
         for round in 0..3 {
             runner.step = format!("round {round}");
             runner.advance(3_700 * SECOND).await;
-            let before = runner.model.len();
+            let before = runner.model.gate.len();
             runner.send(Who::Human, &to, false, None, false).await;
             runner.send(Who::Human, &to, false, None, true).await;
             assert_eq!(
-                runner.model.len(),
+                runner.model.gate.len(),
                 before + 1,
                 "round {round}: the second send is a duplicate"
             );
@@ -8570,7 +9947,7 @@ fn the_guardrails_apply_after_a_large_step_of_the_clock() {
             };
             runner.run(0, &turn).await;
             assert_eq!(
-                runner.model.pending_count(0),
+                runner.model.gate.pending_count(0),
                 0,
                 "round {round}: the turn took the deliveries"
             );

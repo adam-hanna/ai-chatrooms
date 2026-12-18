@@ -6,6 +6,8 @@
 //! needs a CLI or a network, and no test sleeps: the hub emits and signals
 //! before it answers, so a test that has the answer sees the effects.
 
+mod common;
+
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ai_chatrooms::events::{EventSink, RecordingSink, UiEvent};
@@ -71,6 +73,9 @@ struct Harness {
     hub: HubHandle,
 }
 
+/// The moderator of a room of [`Harness::spec`] with no marked agent.
+const MODERATOR: &str = "moderator";
+
 impl Harness {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -93,12 +98,54 @@ impl Harness {
         }
     }
 
+    /// A harness with a running room of an earlier version with these
+    /// agents and no moderator: the rows of the M4 hub
+    /// (`common::earlier`), written before the hub starts.
+    async fn earlier(agents: &[&str]) -> (Self, Room) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
+        let spec = NewRoom {
+            name: "earlier".into(),
+            brief: "the first brief".into(),
+            repo_path: dir.path().to_str().unwrap().to_owned(),
+            base_branch: None,
+            settings: RoomSettings::default(),
+            agents: agents.iter().map(|name| agent(name)).collect(),
+            moderator: None,
+        };
+        let room = common::earlier::earlier_room(&mut writer, spec, 1).await;
+        writer.recover().await.unwrap();
+        let link = Arc::new(RecordingLink::default());
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, _task) = spawn_hub(
+            writer,
+            store.clone(),
+            Arc::clone(&link) as Arc<dyn SupervisorLink>,
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+        );
+        hub.ready().await.unwrap();
+        let h = Self {
+            dir,
+            store,
+            link,
+            sink,
+            hub,
+        };
+        let room = h.room_row(&room.id).await;
+        (h, room)
+    }
+
     fn repo(&self) -> String {
         self.dir.path().to_str().unwrap().to_owned()
     }
 
+    /// A spec with these agents. `moderator` names the agent that moves
+    /// to `moderator` (`NewRoom::upgraded`). M5 (`docs/design-m5.md`,
+    /// section 13.1): each room has a moderator, so with `None` the room
+    /// gets the moderator [`MODERATOR`].
     fn spec(&self, agents: &[&str], moderator: Option<&str>) -> NewRoom {
-        NewRoom {
+        let spec = NewRoom {
             name: "billing".into(),
             brief: "the first brief".into(),
             repo_path: self.repo(),
@@ -112,7 +159,20 @@ impl Harness {
                 })
                 .collect(),
             moderator: None,
+        };
+        let mut spec = spec.upgraded();
+        if spec.moderator.is_none() {
+            spec.moderator = NewRoom {
+                agents: vec![NewAgent {
+                    is_moderator: true,
+                    ..agent(MODERATOR)
+                }],
+                ..spec.clone()
+            }
+            .upgraded()
+            .moderator;
         }
+        spec
     }
 
     /// Makes a room and forgets its events and signals.
@@ -428,10 +488,16 @@ async fn a_paused_room_takes_posts_and_resume_wakes_each_active_agent() {
 
     h.act(&room, RoomAction::Resume).await.unwrap();
     let review = h.id(&room, "review").await;
-    // The removed agent gets no wake.
+    // The removed agent gets no wake. M5: the moderator is an active agent,
+    // and its row comes after the agents of the spec.
+    let moderator = h.id(&room, MODERATOR).await;
     assert_eq!(
         h.link.take(),
-        vec![Signal::Wake(impl_id), Signal::Wake(review)]
+        vec![
+            Signal::Wake(impl_id),
+            Signal::Wake(review),
+            Signal::Wake(moderator)
+        ]
     );
 }
 
@@ -502,11 +568,14 @@ async fn close_then_reopen_keeps_the_sessions_and_the_pending_deliveries() {
     h.link.take();
 
     h.act(&room, RoomAction::Close).await.unwrap();
+    // M5: the close also stops the moderator, the last agent row.
+    let moderator = h.id(&room, MODERATOR).await;
     assert_eq!(
         h.link.take(),
         vec![
             Signal::Stop(impl_id.clone(), false),
-            Signal::Stop(review.clone(), false)
+            Signal::Stop(review.clone(), false),
+            Signal::Stop(moderator.clone(), false)
         ]
     );
     // A closed room refuses each post (rule 1).
@@ -528,7 +597,8 @@ async fn close_then_reopen_keeps_the_sessions_and_the_pending_deliveries() {
         h.link.take(),
         vec![
             Signal::Added(impl_id.clone()),
-            Signal::Added(review.clone())
+            Signal::Added(review.clone()),
+            Signal::Added(moderator.clone())
         ]
     );
     // The session rows stay open, so the actors resume them (PRD F7).
@@ -543,7 +613,8 @@ async fn close_then_reopen_keeps_the_sessions_and_the_pending_deliveries() {
         }
     }
     let changed = member_changes(&h.take_events());
-    assert_eq!(changed.len(), 2);
+    // The two agents and the moderator.
+    assert_eq!(changed.len(), 3);
     assert!(
         changed
             .iter()
@@ -665,15 +736,12 @@ async fn add_refuses_a_closed_room_a_removed_name_a_second_moderator_and_a_summa
     let text = refused(h.hub.add_member(room.id.clone(), second).await);
     assert!(text.contains("at most one moderator"), "{text}");
 
-    // A room with no moderator: no moderator summary.
-    let other = h
-        .room_with(NewRoom {
-            name: "other".into(),
-            ..h.spec(&["impl"], None)
-        })
-        .await;
+    // A room with no moderator (M5: only a room of an earlier version): no
+    // moderator summary.
+    let (earlier, other) = Harness::earlier(&["impl"]).await;
     let text = refused(
-        h.hub
+        earlier
+            .hub
             .add_member(
                 other.id.clone(),
                 joiner("docs", CatchUpKind::ModeratorSummary, 0),
@@ -705,7 +773,10 @@ async fn add_refuses_a_closed_room_a_removed_name_a_second_moderator_and_a_summa
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_13th_agent_is_refused() {
     let h = Harness::new().await;
-    let names: Vec<String> = (1..=12).map(|n| format!("a{n}")).collect();
+    // M5 (`docs/design-m5.md`, section 13.1): the moderator counts as one of
+    // the 12 agents of `AddMember`, so 11 agents and the moderator fill the
+    // room.
+    let names: Vec<String> = (1..=11).map(|n| format!("a{n}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let room = h.room(&refs).await;
     match h
@@ -933,9 +1004,13 @@ async fn remove_in_a_closed_room_fails_the_pending_deliveries_and_reopen_skips_t
     assert_eq!(failed_for, vec![impl_id.clone()]);
     assert_eq!(h.link.take(), vec![Signal::Stop(impl_id.clone(), true)]);
 
-    // Reopen starts only the agent that stays.
+    // Reopen starts only the agents that stay: M5 adds the moderator.
     h.act(&room, RoomAction::Reopen).await.unwrap();
-    assert_eq!(h.link.take(), vec![Signal::Added(review.clone())]);
+    let moderator = h.id(&room, MODERATOR).await;
+    assert_eq!(
+        h.link.take(),
+        vec![Signal::Added(review.clone()), Signal::Added(moderator)]
+    );
     assert_eq!(h.claim(&room, "impl", "late").await, Claim::Nothing);
 }
 
@@ -952,47 +1027,26 @@ async fn the_human_cannot_be_removed() {
     assert!(h.link.take().is_empty());
 }
 
+/// M5 (`docs/design-m5.md`, section 13.1): the moderator is never removed.
+/// The remove is `ModeratorRequired`, stops nobody, and the room keeps its
+/// moderator. The M2 rules of a removed moderator (the room has none, and
+/// each undecided message goes to the human) apply now only to a room of an
+/// earlier version: `tests/hub_gate_post.rs`,
+/// `rule_7_with_no_moderator_a_message_of_an_agent_to_another_agent_needs_the_human`,
+/// and `tests/hub_moderator.rs`, `a_room_of_an_earlier_version_with_no_moderator_runs`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn removing_the_moderator_clears_has_moderator() {
+async fn the_moderator_is_never_removed_and_the_room_keeps_it() {
     let h = Harness::new().await;
     let room = h.room_with(h.spec(&["lead", "impl"], Some("lead"))).await;
     let lead = h.id(&room, "lead").await;
-    h.hub.remove_member(lead.clone()).await.unwrap();
-    let changed = room_changes(&h.take_events());
-    assert!(changed.last().is_some_and(|summary| !summary.has_moderator));
-    assert_eq!(h.link.take(), vec![Signal::Stop(lead, true)]);
-    // A new moderator can join the room now.
-    let mut next = joiner("lead2", CatchUpKind::None, 0);
-    next.agent.is_moderator = true;
-    h.hub.add_member(room.id.clone(), next).await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_removed_moderator_leaves_each_undecided_message_to_the_human() {
-    let h = Harness::new().await;
-    let room = h.room_with(h.spec(&["lead", "impl"], Some("lead"))).await;
-    let impl_id = h.id(&room, "impl").await;
-    // Rule 4: an agent sends with no recipient, so the moderator decides.
-    let seq = h
-        .hub
-        .post(PostOrigin::Member(impl_id), draft(&[], "who takes this?"))
-        .await
-        .unwrap()
-        .seq;
-    assert_eq!(
-        h.message(&room, seq).await.routing_state,
-        RoutingState::NeedsRouting
+    let result = h.hub.remove_member(lead.clone()).await;
+    assert!(
+        matches!(result, Err(HubError::ModeratorRequired)),
+        "{result:?}"
     );
-    let lead = h.id(&room, "lead").await;
-    h.hub.remove_member(lead).await.unwrap();
-    assert_eq!(
-        h.message(&room, seq).await.routing_state,
-        RoutingState::NeedsHuman
-    );
-    assert_eq!(
-        h.delivery_state(&room, seq, "lead").await,
-        DeliveryState::Failed
-    );
+    assert!(h.link.take().is_empty());
+    assert!(h.take_events().is_empty());
+    assert!(h.member(&room, "lead").await.removed_at.is_none());
 }
 
 // ----- Room settings (design-m2 5.5, 5.6) -----

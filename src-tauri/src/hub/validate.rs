@@ -215,33 +215,27 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
 }
 
 /// The checks of `CreateRoom`: [`validate_new_room`], then the checks of
-/// `spec.moderator` ([`check_new_moderator`]). `gate` is the switch of the
-/// gate (`docs/design-m5.md`, section 9.5). With the switch on, the M5
-/// rules of sections 9.1, 12.2 and 13.1 follow: a spec with no moderator is
-/// refused ([`HubError::ModeratorRequired`]), a marked agent is refused
-/// (`check_new_moderator`), the room has 1 to 11 agents with the moderator,
-/// and the prompts of the room have at most [`MAX_ROSTER_PROMPT_BYTES`]
-/// bytes. With the switch off, the M4 rules.
+/// `spec.moderator` ([`check_new_moderator`]), then the M5 rules of
+/// `docs/design-m5.md`, sections 9.1, 12.2 and 13.1: a spec with no
+/// moderator is refused ([`HubError::ModeratorRequired`]), a marked agent is
+/// refused (`check_new_moderator`), the room has 1 to 11 agents with the
+/// moderator, and the prompts of the room have at most
+/// [`MAX_ROSTER_PROMPT_BYTES`] bytes.
 ///
 /// # Errors
 ///
 /// The errors of [`validate_new_room`] and of [`check_new_moderator`];
-/// with the switch on also [`HubError::ModeratorRequired`],
-/// [`HubError::InvalidRoom`] for the agent count and
-/// [`HubError::RosterTooLarge`].
+/// also [`HubError::ModeratorRequired`], [`HubError::InvalidRoom`] for the
+/// agent count and [`HubError::RosterTooLarge`].
 pub fn validate_create_room(
     spec: &NewRoom,
     existing_room_names: &[String],
-    gate: bool,
 ) -> Result<(), HubError> {
     validate_new_room(spec, existing_room_names)?;
-    // M5 (`docs/design-m5.md`, sections 9.1 and 13.1): with the gate switch
-    // on, a new room has exactly one moderator, in `spec.moderator`.
-    let Some(moderator) = spec.moderator.as_ref().filter(|_| gate) else {
-        if gate {
-            return Err(HubError::ModeratorRequired);
-        }
-        return check_new_moderator(spec);
+    // M5 (`docs/design-m5.md`, sections 9.1 and 13.1): a new room has
+    // exactly one moderator, in `spec.moderator`.
+    let Some(moderator) = spec.moderator.as_ref() else {
+        return Err(HubError::ModeratorRequired);
     };
     check_new_moderator(spec)?;
     // `MAX_AGENTS` counts the moderator (section 13.2).
@@ -293,7 +287,7 @@ pub fn check_roster_prompts(old: usize, new: usize) -> Result<(), HubError> {
 }
 
 /// M5 (`docs/design-m5.md`, sections 9.1, 12.2 and 13.1): the checks of
-/// `AddMember` with the gate switch on, after [`validate_new_member`]. No
+/// `AddMember`, after [`validate_new_member`]. No
 /// agent is marked as the moderator: the moderator of a room comes with the
 /// create or with `SetModerator` (so an adopted session is never the
 /// moderator, decision P10). The prompt of the new agent keeps the prompts
@@ -316,7 +310,7 @@ pub fn check_new_member_gate(member: &NewMember, roster: &[Member]) -> Result<()
 }
 
 /// M5 (`docs/design-m5.md`, sections 9.1, 12.2 and 13.7): the checks of an
-/// Edit with the gate switch on, after [`validate_agent_settings`] and
+/// Edit, after [`validate_agent_settings`] and
 /// [`check_edited_texts`]. For the moderator the role and the preset stay
 /// the stored values (the provider changes only with Replace). An Edit
 /// cannot change `is_moderator`, a folder or a worktree: [`AgentSettings`]
@@ -411,9 +405,8 @@ pub fn check_set_moderator<'a>(
     Ok(current)
 }
 
-/// M5 (`docs/design-m5.md`, section 13.2): the checks of `spec.moderator`,
-/// for each value of the switch of the gate. Nothing for a spec with no
-/// moderator. The rules, in this order:
+/// M5 (`docs/design-m5.md`, section 13.2): the checks of `spec.moderator`.
+/// Nothing for a spec with no moderator. The rules, in this order:
 ///
 /// - No agent of `spec.agents` is marked as the moderator: a room has one
 ///   moderator.
@@ -4274,7 +4267,7 @@ mod m4_tests {
 #[cfg(test)]
 mod m5_tests {
     //! The checks of `spec.moderator` at a create (`docs/design-m5.md`,
-    //! section 13.2; issue 0.1b), for each value of the switch of the gate.
+    //! section 13.2; issue 0.1b), and the M5 rules of a create (issue 3.1).
 
     use std::path::Path;
 
@@ -4323,30 +4316,25 @@ mod m5_tests {
         }
     }
 
-    fn refused(spec: &NewRoom, gate: bool) -> String {
-        match validate_create_room(spec, &[], gate) {
+    fn refused(spec: &NewRoom) -> String {
+        match validate_create_room(spec, &[]) {
             Err(HubError::InvalidRoom(text)) => text,
             other => panic!("not InvalidRoom: {other:?}"),
         }
     }
 
-    /// A valid moderator passes with each switch value. A spec with no
-    /// moderator passes only with the switch off: with the switch on it is
+    /// A valid moderator passes. A spec with no moderator is
     /// `ModeratorRequired` (issue 3.1).
     #[test]
-    fn a_valid_moderator_passes_and_no_moderator_passes_only_with_the_switch_off() {
+    fn a_valid_moderator_passes_and_no_moderator_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        for gate in [false, true] {
-            validate_create_room(
-                &spec(dir.path(), &["lead", "dev"], Some(moderator("moderator"))),
-                &[],
-                gate,
-            )
-            .unwrap();
-        }
-        validate_create_room(&spec(dir.path(), &["lead"], None), &[], false).unwrap();
+        validate_create_room(
+            &spec(dir.path(), &["lead", "dev"], Some(moderator("moderator"))),
+            &[],
+        )
+        .unwrap();
         assert!(matches!(
-            validate_create_room(&spec(dir.path(), &["lead"], None), &[], true),
+            validate_create_room(&spec(dir.path(), &["lead"], None), &[]),
             Err(HubError::ModeratorRequired)
         ));
     }
@@ -4362,7 +4350,7 @@ mod m5_tests {
         marked.agents[0].is_moderator = true;
         for spec in [spec(dir.path(), &["lead"], None), marked] {
             assert!(matches!(
-                validate_create_room(&spec, &[], true),
+                validate_create_room(&spec, &[]),
                 Err(HubError::ModeratorRequired)
             ));
         }
@@ -4375,16 +4363,14 @@ mod m5_tests {
         let names: Vec<String> = (0..MAX_AGENTS).map(|n| format!("a{n}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let eleven = spec(dir.path(), &names[..11], Some(moderator("moderator")));
-        validate_create_room(&eleven, &[], true).unwrap();
+        validate_create_room(&eleven, &[]).unwrap();
         let twelve = spec(dir.path(), &names, Some(moderator("moderator")));
         assert_eq!(
-            refused(&twelve, true),
+            refused(&twelve),
             "the room has 12 agents and the moderator; the limit is 11 agents and the moderator"
         );
-        // The M4 rule with the switch off: 12 agents and a moderator row.
-        validate_create_room(&twelve, &[], false).unwrap();
         let none = spec(dir.path(), &[], Some(moderator("moderator")));
-        assert_eq!(refused(&none, true), "add at least one agent");
+        assert_eq!(refused(&none), "add at least one agent");
     }
 
     /// Section 12.2 at `CreateRoom`: at the limit, and one byte over.
@@ -4395,10 +4381,10 @@ mod m5_tests {
         let used = at.moderator.as_ref().unwrap().settings.prompt.len();
         at.agents[0].prompt = "p".repeat(MAX_PROMPT_BYTES);
         at.agents[1].prompt = "p".repeat(MAX_ROSTER_PROMPT_BYTES - MAX_PROMPT_BYTES - used);
-        validate_create_room(&at, &[], true).unwrap();
+        validate_create_room(&at, &[]).unwrap();
         let mut over = at.clone();
         over.agents[1].prompt.push('p');
-        match validate_create_room(&over, &[], true) {
+        match validate_create_room(&over, &[]) {
             Err(HubError::RosterTooLarge { bytes, limit }) => {
                 assert_eq!(
                     (bytes, limit),
@@ -4407,8 +4393,6 @@ mod m5_tests {
             }
             other => panic!("{other:?}"),
         }
-        // The M4 rules with the switch off.
-        validate_create_room(&over, &[], false).unwrap();
     }
 
     #[test]
@@ -4647,83 +4631,70 @@ mod m5_tests {
     #[test]
     fn a_moderator_with_the_name_of_an_agent_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        for gate in [false, true] {
-            let spec = spec(
-                dir.path(),
-                &["lead", "moderator"],
-                Some(moderator("moderator")),
-            );
-            assert_eq!(
-                refused(&spec, gate),
-                "the moderator and an agent have the name \"moderator\"; give the agent a \
-                 different name"
-            );
-        }
+        let spec = spec(
+            dir.path(),
+            &["lead", "moderator"],
+            Some(moderator("moderator")),
+        );
+        assert_eq!(
+            refused(&spec),
+            "the moderator and an agent have the name \"moderator\"; give the agent a \
+             different name"
+        );
     }
 
     #[test]
     fn a_moderator_with_a_reserved_or_invalid_name_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        for gate in [false, true] {
-            for name in [HUMAN_MEMBER_NAME, ALL_MEMBERS] {
-                assert_eq!(
-                    refused(&spec(dir.path(), &["lead"], Some(moderator(name))), gate),
-                    format!("the moderator name \"{name}\" is reserved; use a different name")
-                );
-            }
-            for name in ["Bad Name!", "", &"m".repeat(MAX_NAME_LEN + 1)] {
-                let text = refused(&spec(dir.path(), &["lead"], Some(moderator(name))), gate);
-                assert!(
-                    text.starts_with("the moderator name \"")
-                        && text.ends_with(
-                            "\" is not valid; use 1 to 24 characters: lowercase letters a to z, \
-                             digits 0 to 9 and -"
-                        ),
-                    "{name}: {text}"
-                );
-            }
+        for name in [HUMAN_MEMBER_NAME, ALL_MEMBERS] {
+            assert_eq!(
+                refused(&spec(dir.path(), &["lead"], Some(moderator(name)))),
+                format!("the moderator name \"{name}\" is reserved; use a different name")
+            );
+        }
+        for name in ["Bad Name!", "", &"m".repeat(MAX_NAME_LEN + 1)] {
+            let text = refused(&spec(dir.path(), &["lead"], Some(moderator(name))));
+            assert!(
+                text.starts_with("the moderator name \"")
+                    && text.ends_with(
+                        "\" is not valid; use 1 to 24 characters: lowercase letters a to z, \
+                         digits 0 to 9 and -"
+                    ),
+                "{name}: {text}"
+            );
         }
     }
 
     #[test]
     fn a_marked_agent_and_a_moderator_are_refused() {
         let dir = tempfile::tempdir().unwrap();
-        for gate in [false, true] {
-            let mut spec = spec(dir.path(), &["lead", "dev"], Some(moderator("moderator")));
-            spec.agents[0].is_moderator = true;
-            assert_eq!(
-                refused(&spec, gate),
-                "the room has the moderator \"moderator\", and the agent \"lead\" is marked as \
-                 the moderator; a room has one moderator: remove the mark of the agent"
-            );
-        }
-        // A marked agent with no `moderator` is the spec of M4: it passes
-        // only with the switch off.
-        let mut spec = spec(dir.path(), &["lead", "dev"], None);
+        let mut spec = spec(dir.path(), &["lead", "dev"], Some(moderator("moderator")));
         spec.agents[0].is_moderator = true;
-        validate_create_room(&spec, &[], false).unwrap();
+        assert_eq!(
+            refused(&spec),
+            "the room has the moderator \"moderator\", and the agent \"lead\" is marked as \
+             the moderator; a room has one moderator: remove the mark of the agent"
+        );
     }
 
     #[test]
     fn a_moderator_with_no_provider_or_a_long_prompt_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        for gate in [false, true] {
-            let mut no_provider = moderator("moderator");
-            no_provider.settings.provider = ProviderId::from(" ");
-            assert_eq!(
-                refused(&spec(dir.path(), &["lead"], Some(no_provider)), gate),
-                "the moderator \"moderator\" has no provider; select a provider"
-            );
-            let mut long = moderator("moderator");
-            long.settings.prompt = "p".repeat(MAX_PROMPT_BYTES + 1);
-            assert_eq!(
-                refused(&spec(dir.path(), &["lead"], Some(long)), gate),
-                format!(
-                    "the prompt of \"moderator\" has {} bytes; the limit is {MAX_PROMPT_BYTES} bytes",
-                    MAX_PROMPT_BYTES + 1
-                )
-            );
-        }
+        let mut no_provider = moderator("moderator");
+        no_provider.settings.provider = ProviderId::from(" ");
+        assert_eq!(
+            refused(&spec(dir.path(), &["lead"], Some(no_provider))),
+            "the moderator \"moderator\" has no provider; select a provider"
+        );
+        let mut long = moderator("moderator");
+        long.settings.prompt = "p".repeat(MAX_PROMPT_BYTES + 1);
+        assert_eq!(
+            refused(&spec(dir.path(), &["lead"], Some(long))),
+            format!(
+                "the prompt of \"moderator\" has {} bytes; the limit is {MAX_PROMPT_BYTES} bytes",
+                MAX_PROMPT_BYTES + 1
+            )
+        );
     }
 
     /// The checks of the M4 spec come first: a spec with two errors gives
@@ -4732,6 +4703,6 @@ mod m5_tests {
     fn the_checks_of_the_agents_come_first() {
         let dir = tempfile::tempdir().unwrap();
         let spec = spec(dir.path(), &["lead", "lead"], Some(moderator("human")));
-        assert!(refused(&spec, false).starts_with("two agents have the name \"lead\""));
+        assert!(refused(&spec).starts_with("two agents have the name \"lead\""));
     }
 }

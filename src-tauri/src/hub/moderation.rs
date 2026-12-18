@@ -1,6 +1,7 @@
-//! The moderator flow (PRD 7.3; `docs/design-m2.md`, sections 5.3, 5.4 and
-//! 5.8): route, dismiss, the reply decision, their checks, the re-flag, the
-//! escalation timer, the close proposal and Continue.
+//! The moderator flow (PRD 7.3; `docs/design-m5.md`, sections 4.3 and 5.3
+//! to 5.6; `docs/design-m2.md`, section 5.8): the gate decision with its
+//! decision notice, its checks, the time limit, the close proposal and
+//! Continue.
 //!
 //! Each method is a hook of `actor.rs` or `lifecycle.rs`
 //! (`docs/design-m2.md`, section 5.2). The rules of `actor.rs` apply: each
@@ -10,13 +11,13 @@
 //!
 //! The routing states:
 //!
-//! - Rule 4 gives `needs_routing` and a deadline in `deadlines`. At the
+//! - Rule 6 gives `needs_routing` and a deadline in `deadlines`. At the
 //!   deadline, a message that is still `needs_routing` goes to `needs_human`
 //!   ([`Hub::on_deadline`]).
-//! - A route, a dismiss or a reply decides the message: the first decision
-//!   wins, and the store keeps one decision row for each message.
-//! - A room with no active moderator escalates its undecided messages at
-//!   once: at the remove of the moderator, at a reopen and at startup.
+//! - An `allow`, a `redirect` or a `refuse` decides the message: the first
+//!   decision wins, and the store keeps one decision row for each message.
+//! - A room with no active moderator (a room of an earlier version) holds
+//!   each message of rule 7 for the human.
 //!
 //! Notes and reasons are text of the user or of an agent: they are not
 //! logged.
@@ -30,11 +31,11 @@ use super::{HubError, PostOrigin, Reply};
 use crate::events::UiEvent;
 use crate::model::{
     ALL_MEMBERS, DecisionAction, DecisionDraft, Delivery, DeliveryState, HUMAN_MEMBER_NAME,
-    InputId, MAX_NOTE_CHARS, Member, MemberId, MemberKind, MemberView, Message, MessageDraft,
-    MessageKind, MessageView, PostReceipt, Room, RoomAction, RoomEvent, RoomEventKind,
-    RoomEventView, RoomId, RoomState, RoomSummary, RoutingDecision, RoutingState, Seq, UnixMillis,
+    MAX_NOTE_CHARS, Member, MemberId, MemberKind, MemberView, Message, MessageDraft, MessageKind,
+    MessageView, PostReceipt, Room, RoomAction, RoomEvent, RoomEventKind, RoomEventView, RoomId,
+    RoomState, RoomSummary, RoutingDecision, RoutingState, Seq, UnixMillis,
 };
-use crate::store::{InputOutcome, NewDelivery, NewMessage, StoreError};
+use crate::store::{NewDelivery, NewMessage, StoreError};
 use crate::supervisor::turn_input::quote;
 
 /// The wait before the timer tries an escalation again after a store
@@ -55,238 +56,15 @@ enum Proposal {
     MessageOnly(After, StoreError),
 }
 
-/// A message that a reply of the moderator or the human decides
-/// (`docs/design-m2.md`, section 5.3, "The reply decision").
-pub(super) struct ReplyTarget {
-    /// The undecided message, as it was before the reply.
-    pub(super) message: Message,
-    /// Its recipients whose delivery failed, for `failedFor`.
-    pub(super) failed_for: Vec<MemberId>,
-}
-
 impl Hub {
-    /// `Decide`: a route or a dismiss of a message in `needs_routing` or
-    /// `needs_human`, from the moderator or the human. The first decision
-    /// wins.
+    /// `Continue`: the human delivers a `capped` message at depth 0, with the
+    /// room event `Continued`. A message that is not `capped` (also one that
+    /// continued already) is refused. A capped message never has a decision:
+    /// the depth cap does not apply at a decision (`docs/design-m2.md`,
+    /// section 5.5).
     ///
-    /// The checks, in this order: the caller is an active member of the
-    /// room; the room is not closed; the caller is the moderator or the
-    /// human (`NotModerator`); the message is in the room (`UnknownSeq`); it
-    /// has no decision (`AlreadyDecided`) and is undecided (`NotUndecided`);
-    /// the note or the reason follows the body rule and has at most
-    /// [`MAX_NOTE_CHARS`] characters; for a route, each name is an active
-    /// member or `all`, and at least one member remains without the sender
-    /// of the message and the caller (`NoRouteTarget`).
-    ///
-    /// With the gate switch on: [`Self::decide_gate`].
-    pub(super) async fn decide(
-        &mut self,
-        origin: PostOrigin,
-        room: &RoomId,
-        seq: Seq,
-        decision: DecisionDraft,
-    ) -> Result<(PostReceipt, After), HubError> {
-        // M5 (`docs/design-m5.md`, sections 5.3 to 5.6): the gate decision.
-        if self.gate {
-            return self.decide_gate(origin, room, seq, decision).await;
-        }
-        let room = self.room_row(room).await?;
-        let roster = self.store.members(&room.id).await?;
-        let caller = decider(&origin, &room, &roster)?;
-        if room.state == RoomState::Closed {
-            return Err(HubError::InvalidRoomState { state: room.state });
-        }
-        if caller.kind != MemberKind::Human && !caller.is_moderator {
-            return Err(HubError::NotModerator);
-        }
-        let message = self.message_row(&room.id, seq).await?;
-        self.check_undecided(&message, &roster).await?;
-        let failed_before = self.failed_for(&room.id, seq).await?;
-        let needs_human = self.store.needs_human_count(&room.id).await?;
-        let now = self.clock.now();
-
-        // M5 (`docs/design-m5.md`, section 9.5, switch off): the draft
-        // `Redirect` runs the M2 route with the reason as the note, and
-        // `Refuse` the M2 dismiss. `Allow` is a gate decision: the hub of M4
-        // refuses it.
-        let (decision, recipients, new_state, to_human) = match decision {
-            DecisionDraft::Allow => {
-                return Err(HubError::InvalidArguments(
-                    "allow is a decision of the gate of M5, and the gate is off".into(),
-                ));
-            }
-            DecisionDraft::Redirect { to, reason: note } => {
-                let note = match note {
-                    Some(note) => check_note(&note, &room, caller, &roster)?,
-                    None => None,
-                };
-                let targets = route_targets(&to, &roster, &message.from, &caller.id)?;
-                let recipients: Vec<&Member> = targets
-                    .iter()
-                    .copied()
-                    .filter(|member| member.kind != MemberKind::Human)
-                    .collect();
-                let to_human = targets.len() > recipients.len();
-                let decision = RoutingDecision {
-                    room_id: room.id.clone(),
-                    seq,
-                    decided_by: caller.id.clone(),
-                    action: DecisionAction::Route,
-                    to: targets.iter().map(|member| member.id.clone()).collect(),
-                    note,
-                    decided_at: now,
-                    notice_seq: None,
-                };
-                (decision, recipients, RoutingState::Routed, to_human)
-            }
-            DecisionDraft::Refuse { reason } => {
-                let reason = reason.unwrap_or_default();
-                let reason = check_note(&reason, &room, caller, &roster)?.ok_or_else(|| {
-                    HubError::InvalidArguments(
-                        "the reason is empty; say why the message needs no routing".into(),
-                    )
-                })?;
-                let decision = RoutingDecision {
-                    room_id: room.id.clone(),
-                    seq,
-                    decided_by: caller.id.clone(),
-                    action: DecisionAction::Dismiss,
-                    to: Vec::new(),
-                    note: Some(reason),
-                    decided_at: now,
-                    notice_seq: None,
-                };
-                (decision, Vec::new(), RoutingState::Dismissed, false)
-            }
-        };
-        // A recipient with a delivery of the message (the moderator) gets
-        // that row back as the routed delivery: its pending count grows only
-        // when the row was not `pending` (`docs/design-m2.md`, section 5.4).
-        let (before, mut pending) = if recipients.is_empty() {
-            (Vec::new(), HashMap::new())
-        } else {
-            (
-                self.store.deliveries(&room.id, seq).await?,
-                self.pending_counts(&room.id).await?,
-            )
-        };
-        let recipient_ids: Vec<MemberId> =
-            recipients.iter().map(|member| member.id.clone()).collect();
-
-        let decided = self
-            .writer
-            .decide(&decision, &recipient_ids, new_state)
-            .await?;
-        tracing::debug!(
-            room = %room.id,
-            seq,
-            by = %caller.id,
-            action = %decision.action,
-            deliveries = recipient_ids.len(),
-            "the hub decided a message"
-        );
-
-        // After the commit.
-        self.forget_deadline(&room.id, seq);
-        let failed_for = failed_before
-            .into_iter()
-            .filter(|member| !recipient_ids.contains(member))
-            .collect();
-        let mut after = After::default();
-        after.events.push(UiEvent::MessageAppended(
-            MessageView::from_message(&decided, failed_for).with_decision(Some(&decision)),
-        ));
-        for recipient in &recipients {
-            // A re-flagged row is not in the pending count; the routed row
-            // is (`reflagged = 0`).
-            let had_pending = before.iter().any(|delivery| {
-                delivery.recipient == recipient.id
-                    && delivery.state == DeliveryState::Pending
-                    && !delivery.reflagged
-            });
-            let count = pending.entry(recipient.id.clone()).or_default();
-            if !had_pending {
-                *count = count.saturating_add(1);
-            }
-            after
-                .events
-                .push(UiEvent::MemberChanged(MemberView::from_member(
-                    recipient, *count,
-                )));
-            after.wakes.push(recipient.id.clone());
-        }
-        if message.routing_state == RoutingState::NeedsHuman {
-            after.events.push(UiEvent::RoomChanged(
-                self.summary(&room, &roster, needs_human.saturating_sub(1))
-                    .await,
-            ));
-        }
-        // A decided message needs no `needs_routing` row of the moderator.
-        self.close_decided_rows(&roster, &mut after).await;
-        // A route to the moderator turns its `in_turn` row into a `pending`
-        // row: that can free its turn slot (`docs/design-m2.md`, section 5.5).
-        if before
-            .iter()
-            .any(|delivery| delivery.state == DeliveryState::InTurn)
-        {
-            self.wake_slot_waiters(&room.id, &mut after);
-        }
-        self.refresh_quiet(&room.id, &mut after).await;
-        let receipt = PostReceipt {
-            seq,
-            delivered_to: recipients
-                .iter()
-                .map(|member| member.name.clone())
-                .collect(),
-            to_human,
-            notice_seq: None,
-            waiting: None,
-        };
-        Ok((receipt, after))
-    }
-
-    /// The reply decision of a post (`docs/design-m2.md`, section 5.3): a
-    /// `send` with `reply_to` = an undecided message, from the human or the
-    /// active moderator, decides that message. `None` for each other post.
-    /// The post commits the decision with its message (`append_reply`).
-    pub(super) async fn reply_target(
-        &self,
-        sender: &Member,
-        moderator: Option<&MemberId>,
-        reply_to: Option<Seq>,
-    ) -> Result<Option<ReplyTarget>, HubError> {
-        let Some(seq) = reply_to else {
-            return Ok(None);
-        };
-        let decides = sender.kind == MemberKind::Human || moderator == Some(&sender.id);
-        if !decides {
-            return Ok(None);
-        }
-        let message = self.message_row(&sender.room_id, seq).await?;
-        if !is_undecided(message.routing_state)
-            || !self
-                .store
-                .decisions(&sender.room_id, seq, seq)
-                .await?
-                .is_empty()
-        {
-            return Ok(None);
-        }
-        let failed_for = self.failed_for(&sender.room_id, seq).await?;
-        Ok(Some(ReplyTarget {
-            message,
-            failed_for,
-        }))
-    }
-
-    /// `Continue`: the human delivers a `capped` message at depth 0, by the
-    /// routing rules 2 to 5 with the roster of now, with the room event
-    /// `Continued`. A message that is not `capped` (also one that continued
-    /// already) is refused. A capped message never has a decision: the depth
-    /// cap does not apply at a decision (`docs/design-m2.md`, section 5.5).
-    ///
-    /// M5 (`docs/design-m5.md`, section 16, "Continue"), with the gate switch
-    /// on: the rules of section 4.1 with the roster of now. A gated message
+    /// M5 (`docs/design-m5.md`, section 16, "Continue"): the rules of section
+    /// 4.1 with the roster of now. A gated message
     /// (rule 6 or rule 7) that names an active agent is the gate decision
     /// `allow` of the human ([`Self::continue_allowed`]). A gated message
     /// that names nobody goes to the gate: `needs_routing` with its gate
@@ -315,11 +93,11 @@ impl Hub {
             .ok_or_else(|| HubError::MemberNotFound(message.from.clone()))?;
         let moderator_row = moderator_of(&roster);
         let moderator = moderator_row.map(|member| member.id.clone());
-        // M5 (`docs/design-m5.md`, section 16): with the gate switch on, the
-        // rules of section 4.1, so that a capped message of an agent for
-        // another agent goes to the gate.
-        let routing = route_again(&message, sender, &roster, moderator.as_ref(), self.gate)?;
-        let gated = self.gate && is_undecided(routing.routing_state);
+        // M5 (`docs/design-m5.md`, section 16): the rules of section 4.1, so
+        // that a capped message of an agent for another agent goes to the
+        // gate.
+        let routing = route_again(&message, sender, &roster, moderator.as_ref())?;
+        let gated = is_undecided(routing.routing_state);
         // A gated message that names an active agent: Continue is the gate
         // decision `allow` of the human.
         if gated {
@@ -482,7 +260,7 @@ impl Hub {
         };
         let checked = validate_draft(&draft, &room, &sender, &roster)?;
         // Rule 3 to the human only: no delivery, and so no depth cap.
-        let routing = route(&checked, moderator.as_ref(), self.gate)?;
+        let routing = route(&checked, moderator.as_ref())?;
         let depth = self.sender_depth(&sender).await?;
         let needs_human = self.store.needs_human_count(&room.id).await?;
 
@@ -572,71 +350,22 @@ impl Hub {
         }
     }
 
-    /// After the commit of `FinishInputs`: the re-flag of PRD 7.3. At `Done`
-    /// of the moderator, each `needs_routing` delivery of the inputs whose
-    /// message is still undecided and has `reflagged = 0` goes back to
-    /// `pending` with `reflagged = 1`. It starts no turn by itself (PRD 7.3):
-    /// the pending count leaves it out and nothing wakes the moderator. The
-    /// next delivery turn of the moderator holds it with the label "second
-    /// time"; at the second `Done` it stays
-    /// `done`, and the message waits for its deadline. `open` holds the
-    /// `in_turn` deliveries of the member as they were before the finish.
-    /// Returns the count of deliveries that went back to `pending`. A
-    /// failure is logged.
-    ///
-    /// M5 (`docs/design-m5.md`, sections 4.3, 5.5 and 9.5): with the gate
-    /// switch on, the store does the re-flag and the escalation in the
+    /// After the commit of `FinishInputs` (`docs/design-m5.md`, sections 4.3
+    /// and 5.5): the store did the re-flag and the escalation in the
     /// transaction of the finish, and this hook writes nothing. It gets the
     /// rows that the finish returned (`changed`), and adds to `after` the
     /// events of their messages and one guardrail notification of the room
     /// (issue 2.1). The actor adds the wake of the moderator after a
-    /// re-flag ([`Self::after_gated_finish`]).
+    /// re-flag. `open` holds the `in_turn` deliveries of the member as they
+    /// were before the finish.
     pub(super) async fn after_finish(
         &mut self,
         member: &Member,
-        inputs: &[InputId],
-        outcome: InputOutcome,
         open: &[(Delivery, Message)],
         changed: &[Delivery],
         after: &mut After,
-    ) -> u32 {
-        if self.gate {
-            self.after_gated_finish(member, open, changed, after).await;
-            return 0;
-        }
-        if outcome != InputOutcome::Done || !member.is_moderator || member.removed_at.is_some() {
-            return 0;
-        }
-        let mut count: u32 = 0;
-        for (delivery, _) in open {
-            let of_inputs = delivery
-                .input_id
-                .as_ref()
-                .is_some_and(|input| inputs.contains(input));
-            if !of_inputs || !delivery.needs_routing || delivery.reflagged {
-                continue;
-            }
-            match self
-                .writer
-                .reflag(&delivery.room_id, delivery.seq, &member.id)
-                .await
-            {
-                Ok(true) => count = count.saturating_add(1),
-                // The message is decided, or it is no longer a delivery of
-                // rule 4: it stays `done`.
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    room = %delivery.room_id,
-                    seq = delivery.seq,
-                    %error,
-                    "cannot flag a message that needs routing again"
-                ),
-            }
-        }
-        if count > 0 {
-            tracing::debug!(member = %member.id, count, "the hub flagged messages for the moderator again");
-        }
-        count
+    ) {
+        self.after_gated_finish(member, open, changed, after).await;
     }
 
     /// Arms the deadlines of the room again: at a reopen, and when
@@ -763,40 +492,6 @@ impl Hub {
         }
     }
 
-    /// At the remove of the moderator: each undecided message of the room
-    /// goes to `needs_human` at once, with its events in `after`. It reads
-    /// the messages first, and only then drops the deadlines of the room: a
-    /// failed read keeps them, so the timer still escalates. A failed step
-    /// is logged, and that message gets a deadline that is due now, so the
-    /// timer tries it again.
-    pub(super) async fn moderator_removed(
-        &mut self,
-        room: &Room,
-        member: &MemberId,
-        after: &mut After,
-    ) -> Result<(), HubError> {
-        tracing::info!(room = %room.id, member = %member, "the moderator left; its messages go to the human");
-        let undecided = match self.store.undecided().await {
-            Ok(undecided) => undecided,
-            Err(error) => {
-                tracing::error!(room = %room.id, %error, "cannot read the messages that need routing; their deadlines stay");
-                return Ok(());
-            }
-        };
-        self.deadlines.retain(|(_, room_id, _)| *room_id != room.id);
-        let now = self.clock.now();
-        for (room_id, seq, _) in undecided {
-            if room_id != room.id {
-                continue;
-            }
-            if let Err(error) = self.escalate(&room_id, seq, after).await {
-                tracing::warn!(room = %room_id, seq, %error, "cannot send a message to the human now; the timer tries again");
-                self.deadlines.insert((now, room_id, seq));
-            }
-        }
-        Ok(())
-    }
-
     /// The timer branch of the loop: the first deadline is due. Each due
     /// message that is still `needs_routing` goes to `needs_human`, with the
     /// room event `RoutingEscalated`, `MessageAppended` and `RoomChanged`.
@@ -852,37 +547,18 @@ impl Hub {
         let roster = self.store.members(room).await?;
         let needs_human = self.store.needs_human_count(room).await?;
         let failed_for = self.failed_for(room, seq).await?;
-        // M5 (`docs/design-m5.md`, section 5.5): with the gate switch on, the
-        // new state and the room event are one transaction.
-        if self.gate {
-            let written = self.writer.escalate(room, &[seq]).await?;
-            // Issue 3.1: a message of the human is converted, never
-            // escalated (section 13.8).
-            self.after_converted(after).await;
-            if written.is_empty() {
-                return Ok(());
-            }
-            tracing::info!(room = %room, seq, "a message that needs routing went to the human");
-            // After the commit: the room event of the transaction.
-            push_room_events(&written, after);
-        } else {
-            let changed = self
-                .writer
-                .set_routing_state(
-                    room,
-                    seq,
-                    RoutingState::NeedsRouting,
-                    RoutingState::NeedsHuman,
-                )
-                .await?;
-            if !changed {
-                return Ok(());
-            }
-            tracing::info!(room = %room, seq, "a message that needs routing went to the human");
-            // After the commit.
-            self.moderation_event(room, RoomEventKind::RoutingEscalated { seq }, after)
-                .await;
+        // M5 (`docs/design-m5.md`, section 5.5): the new state and the room
+        // event are one transaction.
+        let written = self.writer.escalate(room, &[seq]).await?;
+        // Issue 3.1: a message of the human is converted, never escalated
+        // (section 13.8).
+        self.after_converted(after).await;
+        if written.is_empty() {
+            return Ok(());
         }
+        tracing::info!(room = %room, seq, "a message that needs routing went to the human");
+        // After the commit: the room event of the transaction.
+        push_room_events(&written, after);
         let escalated = Message {
             routing_state: RoutingState::NeedsHuman,
             ..message
@@ -958,42 +634,6 @@ impl Hub {
         Ok(())
     }
 
-    /// After the commit of a decision (a route, a dismiss, a reply): closes
-    /// each `pending` `needs_routing` row of the active moderator whose
-    /// message is decided (`close_decided`: `done`, no turn), and emits its
-    /// new pending count. A re-flagged row waits for no claim, so without
-    /// this step it stays `pending` until the next delivery of the
-    /// moderator, and a remove of the moderator then fails it (review of PR
-    /// #257, P2-1). A route to the moderator makes a routed row
-    /// (`needs_routing = 0`), which stays. A failure is logged: the next
-    /// claim of the moderator closes the rows.
-    pub(super) async fn close_decided_rows(&mut self, roster: &[Member], after: &mut After) {
-        let Some(moderator) = moderator_of(roster) else {
-            return;
-        };
-        match self.writer.close_decided(&moderator.id).await {
-            Ok(0) => {}
-            Ok(closed) => {
-                tracing::debug!(member = %moderator.id, closed, "the hub closed the rows of decided messages");
-                match self.pending_of(moderator).await {
-                    Ok(count) => {
-                        after
-                            .events
-                            .push(UiEvent::MemberChanged(MemberView::from_member(
-                                moderator, count,
-                            )))
-                    }
-                    Err(error) => {
-                        tracing::warn!(member = %moderator.id, %error, "cannot read the pending count of the moderator")
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(member = %moderator.id, %error, "cannot close the rows of decided messages; the next claim closes them")
-            }
-        }
-    }
-
     /// Removes the deadline of a decided message.
     pub(super) fn forget_deadline(&mut self, room: &RoomId, seq: Seq) {
         self.deadlines
@@ -1016,10 +656,9 @@ impl Hub {
 }
 
 /// M5: the gate (`docs/design-m5.md`, sections 4.3 and 5.3 to 5.6, and the
-/// Continue row of section 16). Only the hub with the gate switch on calls
-/// these methods.
+/// Continue row of section 16).
 impl Hub {
-    /// `Decide` with the gate switch on: a gate decision `allow`, `redirect`
+    /// `Decide`: a gate decision `allow`, `redirect`
     /// or `refuse` of a message that waits, by the moderator or by the human
     /// (section 5.3). The first decision wins.
     ///
@@ -1040,7 +679,7 @@ impl Hub {
     /// pending gate delivery. After the commit: the events of the decided
     /// message and of the decision notice, the counts, and a wake for each
     /// recipient and for the sender.
-    pub(super) async fn decide_gate(
+    pub(super) async fn decide(
         &mut self,
         origin: PostOrigin,
         room: &RoomId,
@@ -1364,8 +1003,8 @@ impl Hub {
         }
     }
 
-    /// After the commit of `FinishInputs` with the gate switch on
-    /// (`docs/design-m5.md`, sections 4.3 and 5.5). The store did the
+    /// After the commit of `FinishInputs` (`docs/design-m5.md`, sections 4.3
+    /// and 5.5). The store did the
     /// re-flag and the escalation in the transaction of the finish. This
     /// hook writes nothing: for each message that the finish sent to
     /// `needs_human` (its gate delivery ended `done` or `failed`, and the

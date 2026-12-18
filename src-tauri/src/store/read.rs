@@ -40,26 +40,18 @@ const MEMBERS_OF_ROOM: &str = concat!(
     " FROM members WHERE room_id = ? ORDER BY joined_seq, rowid"
 );
 
-/// The query of [`Store::pending_counts`]. The hub runs it for each post, so
-/// it must not read the full history of the room. It starts from the members
-/// of the room (the index of `UNIQUE (room_id, name)`) and reads only the
-/// `pending` deliveries of each member (the index `deliveries_by_recipient`).
-/// A member is in one room, so its deliveries are deliveries of that room. A
-/// test checks the query plan.
+/// The query of [`Store::pending_counts`] and [`Store::room_snapshot`]. The
+/// hub runs it for each post, so it must not read the full history of the
+/// room. It starts from the members of the room (the index of
+/// `UNIQUE (room_id, name)`) and reads only the `pending` deliveries of each
+/// member (the index `deliveries_by_recipient`). A member is in one room, so
+/// its deliveries are deliveries of that room. A test checks the query plan.
 ///
-/// A re-flagged delivery (`reflagged = 1`) is not counted: it waits for the
-/// next turn of the moderator and starts no turn by itself (PRD 7.3;
-/// `docs/design-m2.md`, section 5.4).
-const PENDING_COUNTS: &str = "SELECT m.id AS recipient, COUNT(*) AS pending FROM members m \
-     JOIN deliveries d ON d.recipient = m.id AND d.state = ?2 AND d.reflagged = 0 \
-     WHERE m.room_id = ?1 GROUP BY m.id ORDER BY m.id";
-
-/// M5, the gate switch on (`docs/design-m5.md`, sections 8.2 and 9.5): the
-/// query of [`Store::pending_counts`] and [`Store::room_snapshot`] that also
-/// counts a re-flagged delivery. In M5 a re-flagged gate delivery is a
-/// normal `pending` row: the hub wakes the moderator for it, and the claim
-/// takes it (section 5.5). Issue 4.1 removes [`PENDING_COUNTS`] and keeps
-/// this one.
+/// M5 (`docs/design-m5.md`, sections 8.2 and 5.5): a re-flagged delivery
+/// (`reflagged = 1`) counts. A re-flagged gate delivery is a normal
+/// `pending` row: the hub wakes the moderator for it, and the claim takes
+/// it. (The M2 query that left it out went with the switch of the gate,
+/// issue 4.1.)
 const PENDING_COUNTS_GATE: &str = "SELECT m.id AS recipient, COUNT(*) AS pending FROM members m \
      JOIN deliveries d ON d.recipient = m.id AND d.state = ?2 \
      WHERE m.room_id = ?1 GROUP BY m.id ORDER BY m.id";
@@ -192,7 +184,7 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn pending_counts(&self, room: &RoomId) -> StoreResult<Vec<(MemberId, u32)>> {
-        let rows = sqlx::query(self.pending_counts_query())
+        let rows = sqlx::query(PENDING_COUNTS_GATE)
             .bind(room.as_str())
             .bind(DeliveryState::Pending.as_str())
             .fetch_all(&self.reader)
@@ -227,7 +219,7 @@ impl Store {
             .iter()
             .map(rows::member_from_row)
             .collect::<StoreResult<Vec<_>>>()?;
-        let pending = sqlx::query(self.pending_counts_query())
+        let pending = sqlx::query(PENDING_COUNTS_GATE)
             .bind(id.as_str())
             .bind(DeliveryState::Pending.as_str())
             .fetch_all(&mut *tx)
@@ -241,16 +233,6 @@ impl Store {
             members,
             pending,
         }))
-    }
-
-    /// The query of the pending counts for the gate switch of this store:
-    /// [`PENDING_COUNTS`] (M4) or [`PENDING_COUNTS_GATE`] (M5).
-    fn pending_counts_query(&self) -> &'static str {
-        if self.gate {
-            PENDING_COUNTS_GATE
-        } else {
-            PENDING_COUNTS
-        }
     }
 
     /// The deliveries of the member in `in_turn`, with their messages, in
@@ -512,11 +494,9 @@ impl Store {
     ///
     /// `count` counts the messages that the reader gets.
     ///
-    /// The two rules have the switch of the gate (section 9.5): with
-    /// [`Store::gate`] off the read is the M4 read and does not use `reader`.
-    /// The second rule changes what a test of M1 to M4 sees: the first turn of
-    /// Start fresh of M3 repeats a message that waits for the reader as a
-    /// delivery. Issue 4.1 removes the switch.
+    /// The second rule changed what a test of M3 sees: the first turn of
+    /// Start fresh no longer repeats a message that waits for the reader as
+    /// a delivery (issue 4.1 of M5).
     ///
     /// # Errors
     ///
@@ -528,39 +508,21 @@ impl Store {
         before: Seq,
         count: u32,
     ) -> StoreResult<Vec<Message>> {
-        let rows = if self.gate {
-            sqlx::query(MESSAGES_BEFORE)
-                .bind(room.as_str())
-                .bind(before)
-                .bind(reader.as_str())
-                .bind(reader.as_str())
-                .bind(reader.as_str())
-                .bind(reader.as_str())
-                .bind(i64::from(count))
-                .fetch_all(&self.reader)
-                .await?
-        } else {
-            sqlx::query(MESSAGES_BEFORE_M4)
-                .bind(room.as_str())
-                .bind(before)
-                .bind(i64::from(count))
-                .fetch_all(&self.reader)
-                .await?
-        };
+        let rows = sqlx::query(MESSAGES_BEFORE)
+            .bind(room.as_str())
+            .bind(before)
+            .bind(reader.as_str())
+            .bind(reader.as_str())
+            .bind(reader.as_str())
+            .bind(reader.as_str())
+            .bind(i64::from(count))
+            .fetch_all(&self.reader)
+            .await?;
         rows.iter().map(rows::message_from_row).collect()
     }
 }
 
-/// The query of [`Store::messages_before`] with the switch of the gate off:
-/// the M4 read. Issue 4.1 removes it.
-const MESSAGES_BEFORE_M4: &str = concat!(
-    "SELECT * FROM (SELECT ",
-    message_columns!(),
-    " FROM messages m WHERE m.room_id = ? AND m.seq < ? ORDER BY m.seq DESC LIMIT ?) \
-     ORDER BY seq"
-);
-
-/// The query of [`Store::messages_before`] with the switch on: the rules of
+/// The query of [`Store::messages_before`]: the rules of
 /// `docs/design-m5.md`, sections 7.4 and 7.5, for the reader. A message is
 /// left out when the reader has a live delivery of it, or when the reader is
 /// not its sender and not the active moderator, and it is a decision notice
@@ -666,7 +628,7 @@ async fn between_snapshot_reads() {
     }
 }
 
-/// One row of [`PENDING_COUNTS`].
+/// One row of [`PENDING_COUNTS_GATE`].
 fn pending_count_from_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<(MemberId, u32)> {
     Ok((
         MemberId(rows::get_text(row, "recipient")?),
@@ -1733,9 +1695,7 @@ mod tests {
     #[tokio::test]
     async fn pending_counts_uses_the_recipient_index_and_reads_no_room_history() {
         let (_dir, store, _writer) = open().await;
-        for query in [PENDING_COUNTS, PENDING_COUNTS_GATE] {
-            pending_counts_plan_is_good(&store, query).await;
-        }
+        pending_counts_plan_is_good(&store, PENDING_COUNTS_GATE).await;
     }
 
     async fn pending_counts_plan_is_good(store: &Store, query: &str) {
@@ -2353,17 +2313,6 @@ mod tests {
         let human_dismissed = human_message(RoutingState::Dismissed, &[&b]).await;
         let human_waits = human_message(RoutingState::NeedsRouting, &[]).await;
         let human = [human_dismissed, human_waits];
-        // With the switch off the read is the M4 read (section 9.5).
-        assert_eq!(
-            seqs(
-                &store
-                    .messages_before(&alpha.id, &late.id, 99, 50)
-                    .await
-                    .unwrap()
-            ),
-            (1..=12).collect::<Vec<_>>()
-        );
-        let store = store.with_gate(true);
         let read = async |reader: &Member| {
             seqs(
                 &store
@@ -2456,10 +2405,7 @@ mod tests {
     // `NotImplemented` is permanent. No M2 method of the store returns it.
     #[tokio::test]
     async fn no_m2_store_method_returns_not_implemented() {
-        use crate::model::{
-            ContextRevs, DecisionAction, NewRoom, RoomEventKind, RoutingDecision, RoutingState,
-            TemplateId,
-        };
+        use crate::model::{ContextRevs, NewRoom, RoomEventKind, RoutingState, TemplateId};
 
         let (_dir, store, mut writer) = open().await;
         let alpha = room("alpha");
@@ -2469,16 +2415,6 @@ mod tests {
             .await
             .unwrap();
         let id = alpha.id.clone();
-        let decision = RoutingDecision {
-            room_id: id.clone(),
-            seq: 1,
-            decided_by: h.id.clone(),
-            action: DecisionAction::Reply,
-            to: Vec::new(),
-            note: None,
-            decided_at: 0,
-            notice_seq: None,
-        };
         let spec = NewRoom {
             name: "t".to_owned(),
             brief: String::new(),
@@ -2489,13 +2425,8 @@ mod tests {
             moderator: None,
         };
         let template = TemplateId::from("t");
-        let (r, s) = (RoutingState::NeedsRouting, RoutingState::NeedsHuman);
+        let s = RoutingState::NeedsHuman;
         let results = [
-            not_implemented(
-                &writer
-                    .append_reply(&draft(&alpha, &h, &[]), &[], &decision)
-                    .await,
-            ),
             not_implemented(&writer.update_room(&id, None, None).await),
             not_implemented(&writer.set_quiet(&id, true).await),
             not_implemented(&writer.set_read_seq(&id, 0).await),
@@ -2504,10 +2435,7 @@ mod tests {
             not_implemented(&writer.add_member(&agent(&alpha, "late")).await),
             not_implemented(&writer.remove_member(&a.id, 1).await),
             not_implemented(&writer.set_seen(&h.id, &ContextRevs::default()).await),
-            not_implemented(&writer.decide(&decision, &[], s).await),
-            not_implemented(&writer.set_routing_state(&id, 1, r, s).await),
             not_implemented(&writer.release_capped(&id, 1, s, &[], false).await),
-            not_implemented(&writer.reflag(&id, 1, &h.id).await),
             not_implemented(&writer.close_decided(&h.id).await),
             not_implemented(
                 &writer
@@ -2527,7 +2455,7 @@ mod tests {
             not_implemented(&store.save_template("t", &spec, false).await),
             not_implemented(&store.delete_template(&template).await),
         ];
-        assert_eq!(results, [false; 27]);
+        assert_eq!(results, [false; 23]);
     }
 }
 
@@ -3108,8 +3036,9 @@ mod m5_tests {
         writer.append_message(&message, &[]).await.unwrap().seq
     }
 
-    /// A decision of M2 (`dismiss` or `route`) through the store. The store
-    /// writes the M5 actions only with `decide_gate` (issue 2.1), and only
+    /// A decision row of M2 (`dismiss` or `route`), as a database of an
+    /// earlier version holds it (`testing::decide_m2`). The store writes the
+    /// M5 actions only with `decide_gate` (issue 2.1), and only
     /// `store/hub.rs` writes the hub tables (`tests/architecture.rs`): the
     /// tests with rows of the action `refuse` are in `tests/hub_gate_post.rs`.
     async fn decide_m2(
@@ -3135,7 +3064,9 @@ mod m5_tests {
         } else {
             RoutingState::Dismissed
         };
-        writer.decide(&decision, recipients, state).await.unwrap();
+        super::super::hub::testing::decide_m2(writer, &decision, recipients, state)
+            .await
+            .unwrap();
     }
 
     /// `waiting_of` and `undecided_of` give the messages in `needs_routing`

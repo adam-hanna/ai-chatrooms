@@ -58,8 +58,7 @@ pub enum Guardrail {
     TurnBudget,
     /// M5 (`docs/design-m5.md`, sections 5.5 and 15): the count of messages
     /// that wait for the human (`needs_human`) of a room went from 0 to 1 or
-    /// more. One notice for a room, not one for each escalation. Only with
-    /// the gate switch on ([`Rules::set_gate`]).
+    /// more. One notice for a room, not one for each escalation.
     GateWait,
 }
 
@@ -242,10 +241,6 @@ pub struct Rules {
     last_event: HashMap<RoomId, i64>,
     /// M5: the last count of messages of each room that wait for the human.
     needs_human: HashMap<RoomId, u32>,
-    /// M5, temporary: the switch of the gate (`docs/design-m5.md`, section
-    /// 9.5). With the switch off, a count of `needs_human` (an escalation of
-    /// M2 to M4) gives no notice, as in M4. Issue 4.1 removes it.
-    gate: bool,
 }
 
 impl Rules {
@@ -257,12 +252,6 @@ impl Rules {
     /// The stored state of a room at the start of the notifier.
     pub fn seed_room(&mut self, room: &Room) {
         self.seed_quiet(room.id.clone(), room.quiet);
-    }
-
-    /// M5, temporary: the switch of the gate. The notifier sets it from
-    /// [`crate::store::Store::gate`]. Issue 4.1 removes it.
-    pub fn set_gate(&mut self, gate: bool) {
-        self.gate = gate;
     }
 
     /// M5: the stored count of messages of a room that wait for the human,
@@ -442,10 +431,10 @@ pub fn decide(rules: &mut Rules, signal: &Signal) -> Option<NoticeDraft> {
         } => {
             // M5 (`docs/design-m5.md`, section 5.5): one guardrail notice
             // when the count of messages that wait for the human goes from 0
-            // to 1 or more, with the gate switch on. A room that the rules
-            // see for the first time gives no notice.
+            // to 1 or more. A room that the rules see for the first time
+            // gives no notice.
             let waited = rules.needs_human.insert(id.clone(), *needs_human);
-            let gate = (rules.gate && *needs_human > 0 && waited == Some(0)).then(|| NoticeDraft {
+            let gate = (*needs_human > 0 && waited == Some(0)).then(|| NoticeDraft {
                 room: id.clone(),
                 kind: NoticeKind::Guardrail,
                 member: None,
@@ -821,7 +810,6 @@ mod tests {
     #[test]
     fn a_room_gives_one_gate_notice_when_its_count_of_waiting_messages_leaves_0() {
         let mut rules = Rules::new();
-        rules.set_gate(true);
         assert_eq!(decide(&mut rules, &waiting(2)), None, "first seen");
         assert_eq!(decide(&mut rules, &waiting(0)), None);
         let notice = decide(&mut rules, &waiting(1)).unwrap();
@@ -834,26 +822,13 @@ mod tests {
         assert!(decide(&mut rules, &waiting(3)).is_some());
 
         let mut seeded = Rules::new();
-        seeded.set_gate(true);
         seeded.seed_needs_human(&room(), 1);
         assert_eq!(decide(&mut seeded, &waiting(1)), None);
         assert_eq!(decide(&mut seeded, &waiting(4)), None);
         let mut seeded = Rules::new();
-        seeded.set_gate(true);
         seeded.seed_needs_human(&room(), 0);
         assert!(decide(&mut seeded, &waiting(1)).is_some());
         assert_eq!(Guardrail::GateWait.label(), "waits for you");
-    }
-
-    /// M5, temporary (`docs/design-m5.md`, section 9.5): with the gate
-    /// switch off, an escalation of M2 to M4 gives no gate notice, as in M4.
-    #[test]
-    fn with_the_switch_off_a_waiting_message_gives_no_gate_notice() {
-        let mut rules = Rules::new();
-        assert_eq!(decide(&mut rules, &waiting(0)), None);
-        assert_eq!(decide(&mut rules, &waiting(1)), None);
-        assert_eq!(decide(&mut rules, &waiting(0)), None);
-        assert_eq!(decide(&mut rules, &waiting(3)), None);
     }
 
     /// M5 (`docs/design-m5.md`, section 15): the text of the gate notice.

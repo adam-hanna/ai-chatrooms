@@ -20,6 +20,10 @@
 //! - A turn that the CLI starts by itself (issue #195): the recorded lines of
 //!   `turn-control/cli-turn`. The turn reaches the store and the UI, and it
 //!   finishes no delivery.
+//!
+//! M5 (`docs/design-m5.md`, section 13.1): each room has a moderator. The
+//! moderator runs on a `FakeProvider`, so that it starts no process of the
+//! fake CLI, takes no scenario and writes nothing to the record.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -64,6 +68,9 @@ impl EventSink for Sink {
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
+
+/// The provider of the moderator: a `FakeProvider`, not the fake CLI.
+const MODERATOR_PROVIDER: &str = "fake-moderator";
 
 fn fake_cli() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_cli/claude/claude")
@@ -154,24 +161,33 @@ impl Harness {
         set("FAKE_CLAUDE_RECORD", self.path("record.txt").into());
         set("FAKE_CLAUDE_AUTH_JSON", OsString::from(AUTH_SUBSCRIPTION));
         set("FAKE_CLAUDE_AUTH_CODE", OsString::from("0"));
+        let moderator = ProviderId::from(MODERATOR_PROVIDER);
         let options = ProviderOptions {
             probe: Probe::Given(env),
-            cli_paths: BTreeMap::from([(ProviderId::from(PROVIDER_ID), fake_cli())]),
+            cli_paths: BTreeMap::from([
+                (ProviderId::from(PROVIDER_ID), fake_cli()),
+                (moderator.clone(), PathBuf::from("/nonexistent/fake-cli")),
+            ]),
             check_cli: false,
-            catalog: ai_chatrooms::cli_env::test_catalog(&[]),
+            catalog: ai_chatrooms::cli_env::test_catalog(std::slice::from_ref(&moderator)),
         };
+        let (moderator_factory, _moderator) =
+            ai_chatrooms::drivers::fake::FakeProvider::new(MODERATOR_PROVIDER);
         let limits = self.limits.clone();
         let config = CoreConfig::new(
             "test",
             "0",
             self.dir.path(),
-            vec![new_factory_with_limits(
-                ai_chatrooms::catalog::builtin_entry(
-                    ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
-                )
-                .unwrap(),
-                limits,
-            ) as Arc<dyn DriverFactory>],
+            vec![
+                new_factory_with_limits(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                    limits,
+                ) as Arc<dyn DriverFactory>,
+                moderator_factory as Arc<dyn DriverFactory>,
+            ],
             self.sink.clone() as Arc<dyn EventSink>,
             options,
         );
@@ -218,7 +234,17 @@ impl Harness {
             }],
             base_branch: None,
             settings: Default::default(),
-            moderator: None,
+            moderator: Some(ai_chatrooms::model::NewModerator {
+                name: "moderator".to_owned(),
+                settings: ai_chatrooms::model::ModeratorSettings {
+                    provider: ProviderId::from(MODERATOR_PROVIDER),
+                    model: None,
+                    effort: None,
+                    prompt: String::new(),
+                    context_policy: None,
+                    compact_threshold: None,
+                },
+            }),
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let member = snapshot

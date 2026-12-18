@@ -160,7 +160,10 @@ impl Harness {
                 },
             ],
             moderator: None,
-        };
+        }
+        // M5 (`docs/design-m5.md`, section 13.3): the marked agent `lead`
+        // moves to `moderator`. Its row stays after the agents.
+        .upgraded();
         let snapshot = self.hub.create_room(spec).await.unwrap();
         self.sink.take();
         self.link.take();

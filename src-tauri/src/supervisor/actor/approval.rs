@@ -38,8 +38,8 @@ use crate::supervisor::machine::{Effect, Input, driver_error_name};
 /// the moderator ([`super::moderator_launch`]) gets no rule. The stored
 /// rules of a replaced moderator of an earlier version stay in the store
 /// with no effect.
-pub(super) async fn rules(store: &Store, member: &Member, gate: bool) -> Vec<ApprovalRule> {
-    if super::moderator_launch(gate, member) {
+pub(super) async fn rules(store: &Store, member: &Member) -> Vec<ApprovalRule> {
+    if super::moderator_launch(member) {
         return Vec::new();
     }
     let member = &member.id;
@@ -228,7 +228,7 @@ pub(super) async fn answer(
                     // Section 7.2: the new rule goes into the machine now
                     // that its row exists. A failed or refused record gives
                     // no rule (review round 1 of PR #297, P2-1).
-                    let rules = rules(&actor.ctx.store, &actor.member, actor.ctx.gate).await;
+                    let rules = rules(&actor.ctx.store, &actor.member).await;
                     actor.ready.push_back(Input::RulesChanged(rules));
                 }
             }

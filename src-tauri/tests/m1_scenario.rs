@@ -37,6 +37,10 @@ use serde_json::json;
 const PROVIDER_A: &str = "fake-a";
 /// The provider of `reviewer`.
 const PROVIDER_B: &str = "fake-b";
+/// M5 (`docs/design-m5.md`, section 13.1): the provider of the moderator.
+/// It has no script: the fake moderator allows each gate item.
+const PROVIDER_M: &str = "fake-m";
+const MODERATOR: &str = "moderator";
 const ROOM: &str = "billing";
 const IMPL: &str = "impl";
 const REVIEWER: &str = "reviewer";
@@ -111,6 +115,8 @@ struct Harness {
     provider_a: Arc<FakeProvider>,
     b: FakeControl,
     provider_b: Arc<FakeProvider>,
+    m: FakeControl,
+    provider_m: Arc<FakeProvider>,
     bus: Arc<HttpFakeBus>,
 }
 
@@ -118,9 +124,11 @@ impl Harness {
     fn new(dir: &Path) -> Self {
         let (provider_a, a) = FakeProvider::new(PROVIDER_A);
         let (provider_b, b) = FakeProvider::new(PROVIDER_B);
+        let (provider_m, m) = FakeProvider::new(PROVIDER_M);
         let bus = Arc::new(HttpFakeBus::default());
         a.bus(bus.clone() as Arc<dyn FakeBus>);
         b.bus(bus.clone() as Arc<dyn FakeBus>);
+        m.bus(bus.clone() as Arc<dyn FakeBus>);
         Self {
             dir: dir.to_path_buf(),
             sink: Arc::new(Sink::default()),
@@ -128,6 +136,8 @@ impl Harness {
             provider_a,
             b,
             provider_b,
+            m,
+            provider_m,
             bus,
         }
     }
@@ -150,11 +160,16 @@ impl Harness {
             vec![
                 self.provider_a.clone() as Arc<dyn DriverFactory>,
                 self.provider_b.clone() as Arc<dyn DriverFactory>,
+                self.provider_m.clone() as Arc<dyn DriverFactory>,
             ],
             self.sink.clone() as Arc<dyn EventSink>,
             ProviderOptions::for_fake_providers(
                 BTreeMap::new(),
-                &[ProviderId::from(PROVIDER_A), ProviderId::from(PROVIDER_B)],
+                &[
+                    ProviderId::from(PROVIDER_A),
+                    ProviderId::from(PROVIDER_B),
+                    ProviderId::from(PROVIDER_M),
+                ],
             ),
         );
         let bind = BIND_GUARD.read().await;
@@ -163,6 +178,7 @@ impl Harness {
         // `Core::abort` then also waits for the turn tasks of the fakes.
         self.a.hold_core_token(core.weak_token());
         self.b.hold_core_token(core.weak_token());
+        self.m.hold_core_token(core.weak_token());
         core
     }
 
@@ -269,7 +285,17 @@ async fn create_room(core: &Core, repo: &Path) -> (RoomId, HashMap<String, Membe
         agents: vec![agent(IMPL, PROVIDER_A), agent(REVIEWER, PROVIDER_B)],
         base_branch: None,
         settings: Default::default(),
-        moderator: None,
+        moderator: Some(ai_chatrooms::model::NewModerator {
+            name: MODERATOR.to_owned(),
+            settings: ai_chatrooms::model::ModeratorSettings {
+                provider: ProviderId::from(PROVIDER_M),
+                model: None,
+                effort: None,
+                prompt: prompt_of(MODERATOR),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        }),
     };
     let snapshot = create_room_with(core, spec).await.unwrap();
     let ids = snapshot
@@ -591,8 +617,15 @@ async fn three_review_and_fix_round_trips_complete_with_no_further_input() {
 
     // The sink: `message://appended` for each `seq` in order, and
     // `member://changed` with `running` then `idle` for each delivery turn.
+    // M5 (`docs/design-m5.md`, sections 4.1 and 5.3): each message of an
+    // agent to the other agent (#2 to #6) waits at the gate and comes two
+    // times: at the post, and again at the gate decision `allow` of the
+    // moderator.
     let events = h.sink.events();
-    assert_eq!(appended(&events, &room), (1..=7).collect::<Vec<_>>());
+    assert_eq!(
+        appended(&events, &room),
+        [1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7]
+    );
     for id in [&impl_id, &reviewer_id] {
         let states = states_of(&events, id);
         let turns = states
@@ -636,12 +669,24 @@ async fn three_review_and_fix_round_trips_complete_with_no_further_input() {
     let last = messages(&core, &room).await.pop().unwrap();
     assert_eq!((last.seq, &last.from), (8, &reviewer_id));
     // Each `send` of the scenario went over HTTP, with the URL of its agent.
-    let calls = h.bus.calls();
+    // M5: the moderator called `allow` over HTTP, with its own URL, one time
+    // for each message of an agent to the other agent (#2 to #6).
+    let moderator_url = url_of(&h.m, &ids[MODERATOR]);
+    let (allows, calls): (Vec<_>, Vec<_>) = h
+        .bus
+        .calls()
+        .into_iter()
+        .partition(|(url, ..)| *url == moderator_url);
     assert_eq!(calls.len(), 6, "three sends of each agent");
     for (url, tool, outcome) in &calls {
         assert_eq!(tool, "send");
         assert!(outcome.is_ok(), "{outcome:?}");
         assert!(*url == impl_url || *url == reviewer_url);
+    }
+    assert_eq!(allows.len(), 5, "one gate decision for each of #2 to #6");
+    for (_, tool, outcome) in &allows {
+        assert_eq!(tool, "allow");
+        assert!(outcome.is_ok(), "{outcome:?}");
     }
     h.shut_down(&core).await;
 }
@@ -1036,6 +1081,11 @@ async fn a_member_that_needs_a_login_takes_its_message_after_retry() {
         delivery(&core, &room, 1, &impl_id).await,
         (DeliveryState::Done, 0)
     );
+    // M5: the result waits at the gate until the moderator allows it.
+    h.eventually("the gate decision of the moderator", async || {
+        find_delivery(&core, &room, 2, &reviewer_id).await.is_some()
+    })
+    .await;
     assert_eq!(
         delivery(&core, &room, 2, &reviewer_id).await,
         (DeliveryState::Pending, 0)

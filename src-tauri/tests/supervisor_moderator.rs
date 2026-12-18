@@ -1,7 +1,7 @@
 //! The launch of the moderator and the deny of its requests, with the real
-//! core (issue #387; `docs/design-m5.md`, sections 9.5, 10.1 and 10.2):
+//! core (issue #387; `docs/design-m5.md`, sections 10.1 and 10.2):
 //!
-//! - With the switch of the gate on, a member with `is_moderator` starts and
+//! - A member with `is_moderator` starts and
 //!   resumes in `<scratch folder of the member>/moderator`, on the preset
 //!   Ask, with the trust `NoRepository` (not trusted, and no note about the
 //!   files of a repository), and with no worktree step. The rule reads only
@@ -12,7 +12,6 @@
 //!   allow" rule with the key of the request changes nothing.
 //! - The replace at the supervisor, with rows that the test writes (the
 //!   `SetModerator` of the hub is issue 3.1), and the crash table of 10.2.
-//! - With the switch off, a moderator launches as an agent of M4.
 //! - The card of each launch reads the room and the members again (section
 //!   12.3; the P1 of the review of PR #405): after Start fresh and after a
 //!   restart with handoff, the card of the new session has the new prompt of
@@ -143,8 +142,8 @@ impl Harness {
         }
     }
 
-    /// The core with this switch of the gate (section 9.5).
-    async fn start(&self, gate: bool) -> Core {
+    /// The core with the two fake providers.
+    async fn start(&self) -> Core {
         let options = SupervisorOptions {
             workspace: Some(self.workspace.clone() as Arc<dyn Workspace>),
             ..SupervisorOptions::default()
@@ -163,8 +162,7 @@ impl Harness {
                 &[ProviderId::from(PROVIDER_A), ProviderId::from(PROVIDER_B)],
             ),
         )
-        .with_supervisor(options)
-        .with_gate(gate, &[&self.a, &self.b]);
+        .with_supervisor(options);
         let core = Core::start_with(config).await.unwrap();
         self.a.hold_core_token(core.weak_token());
         self.b.hold_core_token(core.weak_token());
@@ -192,19 +190,23 @@ impl Harness {
             settings: RoomSettings::default(),
             moderator: None,
         };
-        // Issue 3.1: with the gate switch on, a create needs `moderator`
-        // and at least one other agent. The marked agent `lead` moves to
-        // `moderator` (`NewRoom::upgraded`), and a room of `lead` only gets
-        // the idle agent `helper`.
-        let spec = if core.store().gate() {
-            let mut spec = spec.upgraded();
-            if spec.agents.is_empty() {
-                spec.agents.push(agent("helper"));
-            }
-            spec
-        } else {
-            spec
-        };
+        // M5 (section 13.1): a create needs `moderator` and at least one
+        // other agent. The marked agent `lead` moves to `moderator`
+        // (`NewRoom::upgraded`); a room with no `lead` gets the moderator
+        // `lead` of provider A, and a room of `lead` only gets the idle agent
+        // `helper`.
+        let mut spec = spec.upgraded();
+        let added_lead = spec.moderator.is_none();
+        if added_lead {
+            let lead = NewRoom {
+                agents: vec![agent("lead")],
+                ..spec.clone()
+            };
+            spec.moderator = lead.upgraded().moderator;
+        }
+        if spec.agents.is_empty() {
+            spec.agents.push(agent("helper"));
+        }
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot
             .members
@@ -214,6 +216,9 @@ impl Harness {
         let room = snapshot.room.id;
         for name in names {
             wait_state(&self.sink, core, &room, name, MemberState::Idle).await;
+        }
+        if added_lead {
+            wait_state(&self.sink, core, &room, "lead", MemberState::Idle).await;
         }
         (room, ids)
     }
@@ -475,7 +480,7 @@ fn ask(id: &str, command: &str) -> FakeStep {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moderator_starts_in_its_empty_folder_and_an_earlier_one_gets_a_new_session() {
     let h = Harness::new();
-    let core = h.start(true).await;
+    let core = h.start().await;
     h.trust_repo(&core).await;
     let (room, ids) = h.room(&core, &["lead", "dev"]).await;
     let (lead, dev) = (ids["lead"].clone(), ids["dev"].clone());
@@ -515,7 +520,7 @@ async fn a_moderator_starts_in_its_empty_folder_and_an_earlier_one_gets_a_new_se
         .unwrap();
         db.close().await.unwrap();
     }
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
     wait_state(&h.sink, &core, &room, "dev", MemberState::Idle).await;
     // Issue 3.1 (section 13.6): the hub replaces a moderator row with a
@@ -546,7 +551,7 @@ async fn a_moderator_starts_in_its_empty_folder_and_an_earlier_one_gets_a_new_se
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_upgrade_shows_an_error_and_never_resumes_the_earlier_session() {
     let h = Harness::new();
-    let core = h.start(true).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["lead", "dev"]).await;
     let (lead, dev) = (ids["lead"].clone(), ids["dev"].clone());
     assert_eq!(starts(&h.a, &lead), 1);
@@ -573,7 +578,7 @@ async fn a_failed_upgrade_shows_an_error_and_never_resumes_the_earlier_session()
         .unwrap();
         db.close().await.unwrap();
     }
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_state(&h.sink, &core, &room, "lead", MemberState::Error).await;
     wait_state(&h.sink, &core, &room, "dev", MemberState::Idle).await;
     let snapshot = get_room_with(&core, room.clone()).await.unwrap();
@@ -641,7 +646,7 @@ async fn a_failed_upgrade_shows_an_error_and_never_resumes_the_earlier_session()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn set_moderator_refuses_an_unknown_provider_and_an_empty_model() {
     let h = Harness::new();
-    let core = h.start(true).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["lead", "dev"]).await;
     let lead = ids["lead"].clone();
     let settings = |provider: &str, model: Option<&str>| NewModerator {
@@ -694,7 +699,7 @@ async fn set_moderator_refuses_an_unknown_provider_and_an_empty_model() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_room_removes_the_folder_of_the_moderator() {
     let h = Harness::new();
-    let core = h.start(true).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["lead"]).await;
     let folder = h.moderator_folder(&ids["lead"]);
     assert!(folder.is_dir());
@@ -707,22 +712,6 @@ async fn delete_room_removes_the_folder_of_the_moderator() {
     h.shut_down(&core).await;
 }
 
-/// Section 9.5: with the switch off, a moderator launches as an agent of
-/// M4: in the repository, on its preset, with the trust of the record.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn with_the_switch_off_a_moderator_launches_as_an_agent_of_m4() {
-    let h = Harness::new();
-    let core = h.start(false).await;
-    h.trust_repo(&core).await;
-    let (_room, ids) = h.room(&core, &["lead"]).await;
-    let cfg = last_launch(&h.a, &ids["lead"]);
-    assert_eq!(cfg.cwd, h.repo);
-    assert_eq!(cfg.permission_preset, PermissionPreset::FullAuto);
-    assert_eq!(cfg.repo_trust, RepoTrust::Trusted);
-    assert!(!h.moderator_folder(&ids["lead"]).exists());
-    h.shut_down(&core).await;
-}
-
 /// Section 10.1: the folder of a moderator is in no git repository. With
 /// the data directory inside the repository of the room (`.dev-data/` of a
 /// debug build), the moderator works in a private folder of the temporary
@@ -732,7 +721,7 @@ async fn with_the_switch_off_a_moderator_launches_as_an_agent_of_m4() {
 async fn with_the_data_directory_in_a_repository_the_moderator_works_outside_it() {
     let h = Harness::with_data(true);
     let root = moderator_temp_root(&h.data.join(SCRATCH_DIR));
-    let core = h.start(true).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["lead"]).await;
     let lead = ids["lead"].clone();
     let cfg = last_launch(&h.a, &lead);
@@ -753,7 +742,7 @@ async fn with_the_data_directory_in_a_repository_the_moderator_works_outside_it(
     // The sweep at the next start removes what an earlier core left.
     let left = root.join("left-by-an-old-core");
     std::fs::create_dir_all(&left).unwrap();
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
     assert!(!left.exists());
     assert_eq!(resumes(&h.a, &lead), 1, "the resume has the same folder");
@@ -775,7 +764,7 @@ async fn with_the_data_directory_in_a_repository_the_moderator_works_outside_it(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edit_of_the_moderator_keeps_ask() {
     let h = Harness::new();
-    let core = h.start(true).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["lead"]).await;
     let lead = ids["lead"].clone();
     h.shut_down(&core).await;
@@ -785,7 +774,7 @@ async fn an_edit_of_the_moderator_keeps_ask() {
         &lead,
     )
     .await;
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
 
     // An Edit with the stored Full auto, and one that sets Full auto.
@@ -818,7 +807,7 @@ async fn an_edit_of_the_moderator_keeps_ask() {
     );
     h.shut_down(&core).await;
 
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
     assert_moderator_launch(&h, &last_launch(&h.a, &lead), &lead);
     h.shut_down(&core).await;
@@ -834,7 +823,7 @@ async fn an_edit_of_the_moderator_keeps_ask() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_request_of_the_moderator_is_denied_at_once_with_no_tray_row() {
     let h = Harness::new();
-    let core = h.start(true).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["lead"]).await;
     let lead = ids["lead"].clone();
     // A stored rule with the key of the request (the rule of a replaced
@@ -860,7 +849,7 @@ async fn each_request_of_the_moderator_is_denied_at_once_with_no_tray_row() {
     assert_eq!(core.store().approval_rules(&lead).await.unwrap().len(), 1);
     // The actor reads its rules at its start: a restart of the app.
     h.shut_down(&core).await;
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
     let events_before = h.sink.events().len();
 
@@ -944,7 +933,7 @@ async fn each_request_of_the_moderator_is_denied_at_once_with_no_tray_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replace_stops_the_old_moderator_and_starts_the_new_one_with_the_catch_up() {
     let h = Harness::new();
-    let core = h.start(true).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["lead"]).await;
     let lead = ids["lead"].clone();
     let seq = post(&core, &room, "lead", "a message before the replace").await;
@@ -1000,7 +989,7 @@ async fn a_replace_stops_the_old_moderator_and_starts_the_new_one_with_the_catch
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_row_of_the_crash_table_gives_the_next_start_of_the_moderator() {
     let h = Harness::new();
-    let core = h.start(true).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["lead"]).await;
     let lead = ids["lead"].clone();
     let seq = post(&core, &room, "lead", "a message before the crash").await;
@@ -1008,7 +997,7 @@ async fn each_row_of_the_crash_table_gives_the_next_start_of_the_moderator() {
     h.shut_down(&core).await;
 
     // Rows 1 and 4: a resume of the session.
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_open_session(&h, &core, &room, "lead", &lead, 0).await;
     assert_eq!(resumes(&h.a, &lead), 1);
     assert_eq!(starts(&h.a, &lead), 1);
@@ -1025,7 +1014,7 @@ async fn each_row_of_the_crash_table_gives_the_next_start_of_the_moderator() {
     )
     .await;
     let calls = h.a.calls(&lead).len();
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_open_session(&h, &core, &room, "lead", &lead, 1).await;
     assert_eq!(sessions(&h.data, &lead).await, [(0, false), (1, true)]);
     assert_eq!(
@@ -1053,7 +1042,7 @@ async fn each_row_of_the_crash_table_gives_the_next_start_of_the_moderator() {
         &lead,
     )
     .await;
-    let core = h.start(true).await;
+    let core = h.start().await;
     wait_open_session(&h, &core, &room, "lead", &lead, 2).await;
     assert_eq!(
         sessions(&h.data, &lead).await,
@@ -1119,7 +1108,7 @@ fn assert_current_card(cfg: &LaunchConfig, new_prompt: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn start_fresh_gives_a_card_with_the_current_roster() {
     let h = Harness::new();
-    let core = h.start(false).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["a", "b"]).await;
     let a = ids["a"].clone();
     let old = last_launch(&h.a, &a).instructions;
@@ -1150,7 +1139,7 @@ async fn start_fresh_gives_a_card_with_the_current_roster() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_with_handoff_gives_a_card_with_the_current_roster() {
     let h = Harness::new();
-    let core = h.start(false).await;
+    let core = h.start().await;
     let (room, ids) = h.room(&core, &["a", "b"]).await;
     let a = ids["a"].clone();
     let new_prompt = change_the_roster(&h, &core, &room, &ids["b"]).await;

@@ -140,11 +140,6 @@ pub struct SupervisorOptions {
     /// The worktree step of the start. `None`: `SupervisorDeps::git`. A
     /// test can give a fake.
     pub workspace: Option<Arc<dyn Workspace>>,
-    /// M5, temporary (`docs/design-m5.md`, section 9.5): the name of the
-    /// launch rule of the moderator (section 10.1, issue 2.2). `false`: a
-    /// moderator starts as an agent of M4. The default and the app use
-    /// `false`. Issue 4.1 removes the field.
-    pub gate: bool,
 }
 
 impl Default for SupervisorOptions {
@@ -162,7 +157,6 @@ impl SupervisorOptions {
             limits,
             wall: Arc::new(SystemClock),
             workspace: None,
-            gate: false,
         }
     }
 
@@ -177,13 +171,6 @@ impl SupervisorOptions {
     #[must_use]
     pub fn with_workspace(mut self, workspace: Arc<dyn Workspace>) -> Self {
         self.workspace = Some(workspace);
-        self
-    }
-
-    /// M5, temporary: the same options with this gate switch (section 9.5).
-    #[must_use]
-    pub fn with_gate(mut self, gate: bool) -> Self {
-        self.gate = gate;
         self
     }
 }
@@ -206,8 +193,7 @@ pub fn spawn_supervisor_with(
 }
 
 /// The manager of [`spawn_supervisor_with`], before its task starts. The
-/// context that each actor gets holds the options, also the gate switch
-/// (M5, `docs/design-m5.md`, section 9.5).
+/// context that each actor gets holds the options.
 fn manager_with(deps: SupervisorDeps, options: SupervisorOptions) -> Manager {
     let ctx = ActorContext {
         store: deps.store,
@@ -222,7 +208,6 @@ fn manager_with(deps: SupervisorDeps, options: SupervisorOptions) -> Manager {
         wall: options.wall,
         workspace: options.workspace.unwrap_or(deps.git as Arc<dyn Workspace>),
         workspace_locks: WorkspaceLocks::default(),
-        gate: options.gate,
     };
     Manager {
         ctx,
@@ -1854,34 +1839,6 @@ mod tests {
             .unwrap();
         drop(handle);
         let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
-    }
-
-    /// Section 9.5: the default of the switch is off, and the manager gives
-    /// the switch of its options to the context of the actors.
-    #[tokio::test]
-    async fn the_switch_of_the_options_reaches_the_context_of_the_actors() {
-        assert!(!SupervisorOptions::default().gate);
-        assert!(!SupervisorOptions::new(Arc::new(TokioClock::new()), Limits::default()).gate);
-        for gate in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let (ctx, _hub_rx, _provider, _fake) = test_context(&dir).await;
-            let deps = SupervisorDeps {
-                store: ctx.store.clone(),
-                hub: ctx.hub.clone(),
-                providers: Arc::clone(&ctx.providers),
-                bus: Arc::clone(&ctx.bus),
-                spawner: Arc::clone(&ctx.spawner),
-                events: Arc::clone(&ctx.events),
-                scratch_root: ctx.scratch_root.clone(),
-                core_token: CoreToken::detached(),
-                git: Arc::new(crate::worktree::Git::new(
-                    ctx.providers.env(),
-                    Arc::clone(&ctx.spawner),
-                )),
-            };
-            let manager = manager_with(deps, SupervisorOptions::default().with_gate(gate));
-            assert_eq!(manager.ctx.gate, gate);
-        }
     }
 
     /// A bus that logs each revoke, with the log of the steps.

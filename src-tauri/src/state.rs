@@ -45,7 +45,7 @@ use crate::notify::{
     Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
 };
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
-use crate::store::{DATABASE_FILE, HubWriter, Store};
+use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
 use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
 use crate::worktree::Git;
@@ -335,11 +335,6 @@ pub struct CoreConfig {
     pub desktop: Option<Arc<dyn Desktop>>,
     /// The limits of the notifier. The default: the limits of section 10.
     pub notifier_options: NotifierOptions,
-    /// M5, temporary (`docs/design-m5.md`, section 9.5): the switch of the
-    /// gate. `start_with` sets `Store::with_gate`, `HubWriter::set_gate`,
-    /// `HubOptions.gate` and `SupervisorOptions.gate` from it. The default
-    /// and the app use `false`. Issue 4.1 removes it.
-    pub gate: bool,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -351,7 +346,6 @@ impl fmt::Debug for CoreConfig {
             .field("factories", &self.factories.len())
             .field("processes", &self.processes)
             .field("notices", &self.desktop.is_some())
-            .field("gate", &self.gate)
             .finish_non_exhaustive()
     }
 }
@@ -379,22 +373,7 @@ impl CoreConfig {
             focus_server: None,
             desktop: None,
             notifier_options: NotifierOptions::default(),
-            gate: false,
         }
-    }
-
-    /// M5, temporary (`docs/design-m5.md`, sections 9.5 and 19.2): the switch
-    /// of the gate for a test that runs the core. It also sets
-    /// `FakeControl::set_gate` of each fake provider of the core in
-    /// `fakes`, so that all the parts have the same value. Issue 4.1 removes
-    /// it.
-    #[must_use]
-    pub fn with_gate(mut self, gate: bool, fakes: &[&crate::drivers::fake::FakeControl]) -> Self {
-        self.gate = gate;
-        for fake in fakes {
-            fake.set_gate(gate);
-        }
-        self
     }
 
     /// M4: the notices of section 10 on `desktop`.
@@ -450,23 +429,6 @@ impl CoreConfig {
     }
 }
 
-/// M5, temporary (`docs/design-m5.md`, section 9.5): the switch of the gate
-/// reaches the writer, the supervisor options and the options of the hub.
-/// `start_with` gives the store the switch when it opens it. Issue 4.1
-/// removes it.
-fn gate_parts(
-    gate: bool,
-    writer: &mut HubWriter,
-    supervisor: &mut SupervisorOptions,
-) -> HubOptions {
-    writer.set_gate(gate);
-    supervisor.gate = gate;
-    HubOptions {
-        gate,
-        ..HubOptions::default()
-    }
-}
-
 impl Core {
     /// Starts the core: the steps 1 to 9 of `docs/design.md`, section 4.4.
     /// The caller sends `core://ready` (step 10) when this returns.
@@ -508,7 +470,6 @@ impl Core {
             focus_server,
             desktop,
             notifier_options,
-            gate,
         } = config;
         // An app that Finder starts runs in `/`: each path is absolute.
         if !data_dir.is_absolute() {
@@ -559,9 +520,7 @@ impl Core {
             // 1. The store.
             let path = data_dir.join(DATABASE_FILE);
             tracing::info!(database = %path.display(), "opening the store");
-            // M5 (section 9.5): the switch of the gate, before the first
-            // clone of the store, so that each clone has it.
-            let store = Store::open(&path).await?.with_gate(gate);
+            let store = Store::open(&path).await?;
             match Self::start_parts(
                 name,
                 version,
@@ -573,7 +532,6 @@ impl Core {
                 processes,
                 supervisor,
                 desktop.map(|desktop| (desktop, notifier_options)),
-                gate,
             )
             .await
             {
@@ -620,9 +578,8 @@ impl Core {
         events: Arc<dyn EventSink>,
         providers: ProviderOptions,
         processes: ProcessMode,
-        mut supervisor: SupervisorOptions,
+        supervisor: SupervisorOptions,
         notifier: Option<(Arc<dyn Desktop>, NotifierOptions)>,
-        gate: bool,
     ) -> Result<Self> {
         // 2. The process manager and the sweep, before any agent starts.
         let manager = match &processes {
@@ -659,10 +616,8 @@ impl Core {
             None => None,
         };
 
-        // 3. Recovery. No actor runs at this time. M5 (section 9.5): the
-        // switch of the gate reaches the writer before `recover`.
+        // 3. Recovery. No actor runs at this time.
         let mut writer = store.take_hub_writer()?;
-        let hub_options = gate_parts(gate, &mut writer, &mut supervisor);
         let recovery = writer.recover().await?;
         let interrupted = store.supervisor().close_open_turns().await?;
         tracing::info!(
@@ -714,7 +669,7 @@ impl Core {
             store.clone(),
             link,
             Arc::clone(&events),
-            hub_options,
+            HubOptions::default(),
         );
         // M5 (`docs/design-m5.md`, section 13.6, "When"): the hub upgrades
         // each room before it answers its first command. The manager starts
@@ -1726,45 +1681,6 @@ mod tests {
         ));
         abort_in_time(&core).await;
         let _again = InstanceLock::acquire(dir.path()).unwrap();
-    }
-
-    /// M5 (`docs/design-m5.md`, section 9.5): the switch of the gate of
-    /// `CoreConfig` is off by default. On, it reaches the four places of the
-    /// core (the store of the core, the writer of the hub, the options of
-    /// the hub and of the supervisor) and the fake providers of the test.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_switch_of_the_gate_reaches_each_part() {
-        use crate::drivers::fake::FakeProvider;
-        let dir = tempfile::tempdir().unwrap();
-        let (provider, control) = FakeProvider::new("fake");
-        let config = CoreConfig::new(
-            "n",
-            "v",
-            dir.path().join("data"),
-            vec![provider as Arc<dyn DriverFactory>],
-            Arc::new(RecordingSink::new()) as Arc<dyn EventSink>,
-            crate::cli_env::ProviderOptions::for_fake_providers(
-                Default::default(),
-                &[ProviderId::from("fake")],
-            ),
-        );
-        assert!(!config.gate, "the switch is off by default");
-        assert!(!control.gate());
-        let config = config.with_gate(true, &[&control]);
-        assert!(control.gate());
-        let core = Core::start_with(config).await.unwrap();
-        assert!(core.store().gate(), "the store of the core");
-        core.shutdown().await;
-
-        // The writer, the options of the hub and of the supervisor.
-        let store = Store::open(&dir.path().join("other.db")).await.unwrap();
-        let mut writer = store.take_hub_writer().unwrap();
-        let mut supervisor = SupervisorOptions::default();
-        let hub = gate_parts(true, &mut writer, &mut supervisor);
-        assert!(writer.gate() && supervisor.gate && hub.gate);
-        let off = gate_parts(false, &mut writer, &mut supervisor);
-        assert!(!writer.gate() && !supervisor.gate && !off.gate);
-        store.close().await;
     }
 
     /// Issue #167: a lock or a focus server of another directory stops the

@@ -511,8 +511,7 @@ struct AllowArgs {
     seq: Value,
 }
 
-/// `allow` (`docs/design-m5.md`, section 7.2). With the gate switch off the
-/// hub refuses it (section 9.5).
+/// `allow` (`docs/design-m5.md`, section 7.2).
 async fn allow(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
     check_moderator(store, member).await?;
     let args: AllowArgs = parse_args(args)?;
@@ -538,8 +537,7 @@ struct RedirectArgs {
     reason: Option<Value>,
 }
 
-/// `redirect` (`docs/design-m5.md`, section 7.2). With the gate switch off
-/// the hub runs the M2 route, with the reason as its note (section 9.5).
+/// `redirect` (`docs/design-m5.md`, section 7.2).
 async fn redirect(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
     check_moderator(store, member).await?;
     let args: RedirectArgs = parse_args(args)?;
@@ -576,8 +574,7 @@ struct RefuseArgs {
     reason: Option<Value>,
 }
 
-/// `refuse` (`docs/design-m5.md`, section 7.2). With the gate switch off the
-/// hub runs the M2 dismiss (section 9.5).
+/// `refuse` (`docs/design-m5.md`, section 7.2).
 async fn refuse(hub: &HubHandle, store: &Store, member: &MemberRef, args: Value) -> ToolOutcome {
     check_moderator(store, member).await?;
     let args: RefuseArgs = parse_args(args)?;
@@ -2621,8 +2618,9 @@ mod tests {
             run(CLOSE_ROOM, json!({"summary": "The fix is merged."})).await,
             json!({"seq": 77})
         );
-        // With the gate switch off the hub writes no decision notice
-        // (`docs/design-m5.md`, section 9.5): the result has no `notice_seq`.
+        // A receipt with no decision notice gives a result with no
+        // `notice_seq`. (The hub gives each redirect and each refusal a
+        // decision notice: this is the form of the result only.)
         assert_eq!(
             run(
                 REDIRECT,

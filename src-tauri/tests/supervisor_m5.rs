@@ -87,11 +87,6 @@ impl Harness {
     }
 
     async fn start(&self) -> Core {
-        self.start_with_gate(false).await
-    }
-
-    /// The core with this switch of the gate (section 9.5).
-    async fn start_with_gate(&self, gate: bool) -> Core {
         let config = CoreConfig::new(
             "test",
             "0",
@@ -105,17 +100,16 @@ impl Harness {
                 BTreeMap::new(),
                 &[ProviderId::from(PROVIDER_A), ProviderId::from(PROVIDER_B)],
             ),
-        )
-        .with_gate(gate, &[&self.a, &self.b]);
+        );
         let core = Core::start_with(config).await.unwrap();
         self.a.hold_core_token(core.weak_token());
         self.b.hold_core_token(core.weak_token());
         core
     }
 
-    /// A running room with these agents of provider A, each one idle. With
-    /// the gate switch on the room also has a moderator of provider A: a
-    /// create needs one (issue 3.1).
+    /// A running room with these agents of provider A, each one idle. The
+    /// room also has a moderator of provider A: a create needs one (issue
+    /// 3.1).
     async fn room(&self, core: &Core, names: &[&str]) -> (RoomId, HashMap<String, MemberId>) {
         let spec = NewRoom {
             name: "m5".to_owned(),
@@ -124,10 +118,7 @@ impl Harness {
             agents: names.iter().map(|name| agent(name)).collect(),
             base_branch: None,
             settings: RoomSettings::default(),
-            moderator: core
-                .store()
-                .gate()
-                .then(|| new_moderator("moderator", PROVIDER_A)),
+            moderator: Some(new_moderator("moderator", PROVIDER_A)),
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot
@@ -888,48 +879,39 @@ async fn a_helper_agent_puts_its_member_in_error_until_retry() {
 }
 
 // ---------------------------------------------------------------------------
-// The switch of the gate (`docs/design-m5.md`, section 9.5)
+// The turn count at the finish (`docs/design-m5.md`, section 16)
 // ---------------------------------------------------------------------------
 
-/// The switch of `CoreConfig` reaches the store of the core, the fakes and
-/// the hub that the core starts. Only the hub with the switch on sends
-/// `RoomChanged` with the new turn count when a counted turn ends (section
-/// 16): the hub of M4 sends the count later, with the quiet flag. The unit
-/// tests `the_switch_of_the_options_reaches_the_hub_its_writer_and_its_store`
-/// (`hub/actor.rs`) and `the_switch_of_the_options_reaches_the_context_of_the_actors`
-/// (`supervisor/manager.rs`) check the other places.
+/// The hub that the core starts sends `RoomChanged` with the new turn count
+/// when a counted turn ends (section 16), with no quiet flag.
 #[tokio::test]
-async fn the_switch_of_the_core_reaches_the_hub_that_it_starts() {
-    for gate in [false, true] {
-        let h = Harness::new();
-        let core = h.start_with_gate(gate).await;
-        assert_eq!(core.store().gate(), gate);
-        assert_eq!((h.a.gate(), h.b.gate()), (gate, gate));
-        let (room, ids) = h.room(&core, &["lead"]).await;
-        let lead = ids["lead"].clone();
-        let seq = post(&core, &room, "lead", "a counted turn").await;
-        eventually(&h.sink, "the message is done", async || {
-            core.store()
-                .deliveries(&room, seq)
-                .await
-                .unwrap()
-                .iter()
-                .any(|delivery| delivery.recipient == lead && delivery.state == DeliveryState::Done)
+async fn the_hub_of_the_core_sends_the_turn_count_at_the_finish() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["lead"]).await;
+    let lead = ids["lead"].clone();
+    let seq = post(&core, &room, "lead", "a counted turn").await;
+    eventually(&h.sink, "the message is done", async || {
+        core.store()
+            .deliveries(&room, seq)
+            .await
+            .unwrap()
+            .iter()
+            .any(|delivery| delivery.recipient == lead && delivery.state == DeliveryState::Done)
+    })
+    .await;
+    h.wait_state(&core, &room, "lead", MemberState::Idle).await;
+    let at_the_finish = h
+        .sink
+        .events()
+        .into_iter()
+        .filter(|event| {
+            matches!(event, UiEvent::RoomChanged(summary)
+                if summary.id == room && summary.turns_used == 1 && !summary.quiet)
         })
-        .await;
-        h.wait_state(&core, &room, "lead", MemberState::Idle).await;
-        let at_the_finish = h
-            .sink
-            .events()
-            .into_iter()
-            .filter(|event| {
-                matches!(event, UiEvent::RoomChanged(summary)
-                    if summary.id == room && summary.turns_used == 1 && !summary.quiet)
-            })
-            .count();
-        assert_eq!(at_the_finish, usize::from(gate), "gate {gate}");
-        h.shut_down(&core).await;
-    }
+        .count();
+    assert_eq!(at_the_finish, 1);
+    h.shut_down(&core).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -951,70 +933,71 @@ fn new_moderator(name: &str, provider: &str) -> NewModerator {
 }
 
 /// `create_room` refuses a spec whose moderator cannot be stored, with
-/// `invalid` and a text that tells what to correct, for each value of the
-/// switch. No room row stays. A valid moderator makes the room with the
+/// `invalid` and a text that tells what to correct. No room row stays. A valid moderator makes the room with the
 /// moderator row.
 #[tokio::test]
-async fn create_room_refuses_a_moderator_that_is_not_valid_with_each_switch_value() {
-    for gate in [false, true] {
-        let h = Harness::new();
-        let core = h.start_with_gate(gate).await;
-        let spec = |agents: &[&str], moderator: NewModerator| NewRoom {
-            name: "m5".to_owned(),
-            brief: String::new(),
-            repo_path: h.repo.to_string_lossy().into_owned(),
-            agents: agents.iter().map(|name| agent(name)).collect(),
-            base_branch: None,
-            settings: RoomSettings::default(),
-            moderator: Some(moderator),
-        };
-        let mut marked = spec(&["lead"], new_moderator("moderator", PROVIDER_A));
-        marked.agents[0].is_moderator = true;
-        let cases = [
-            (
-                spec(
-                    &["lead", "moderator"],
-                    new_moderator("moderator", PROVIDER_A),
-                ),
-                "the moderator and an agent have the name \"moderator\"",
+async fn create_room_refuses_a_moderator_that_is_not_valid() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let spec = |agents: &[&str], moderator: NewModerator| NewRoom {
+        name: "m5".to_owned(),
+        brief: String::new(),
+        repo_path: h.repo.to_string_lossy().into_owned(),
+        agents: agents.iter().map(|name| agent(name)).collect(),
+        base_branch: None,
+        settings: RoomSettings::default(),
+        moderator: Some(moderator),
+    };
+    let mut marked = spec(&["lead"], new_moderator("moderator", PROVIDER_A));
+    marked.agents[0].is_moderator = true;
+    let none = NewRoom {
+        moderator: None,
+        ..spec(&["lead"], new_moderator("moderator", PROVIDER_A))
+    };
+    let cases = [
+        (
+            none,
+            "a room needs a moderator; choose one when you create the room",
+        ),
+        (
+            spec(
+                &["lead", "moderator"],
+                new_moderator("moderator", PROVIDER_A),
             ),
-            (
-                spec(&["lead"], new_moderator("human", PROVIDER_A)),
-                "the moderator name \"human\" is reserved",
-            ),
-            (
-                spec(&["lead"], new_moderator("Bad Name!", PROVIDER_A)),
-                "the moderator name \"Bad Name!\" is not valid",
-            ),
-            (
-                spec(&["lead"], new_moderator("moderator", "no-such-provider")),
-                "the provider of the moderator is not a provider of the app",
-            ),
-            (marked, "a room has one moderator"),
-        ];
-        for (spec, text) in cases {
-            let error = create_room_with(&core, spec).await.unwrap_err();
-            assert_eq!(
-                error.kind,
-                CommandErrorKind::Invalid,
-                "gate {gate}: {error:?}"
-            );
-            assert!(error.message.contains(text), "gate {gate}: {error:?}");
-        }
-        assert!(list_rooms_with(&core).await.unwrap().is_empty());
-
-        let snapshot = create_room_with(
-            &core,
-            spec(&["lead"], new_moderator("moderator", PROVIDER_B)),
-        )
-        .await
-        .unwrap();
-        let moderator = snapshot
-            .members
-            .iter()
-            .find(|member| member.name == "moderator")
-            .expect("the moderator row");
-        assert!(moderator.is_moderator);
-        h.shut_down(&core).await;
+            "the moderator and an agent have the name \"moderator\"",
+        ),
+        (
+            spec(&["lead"], new_moderator("human", PROVIDER_A)),
+            "the moderator name \"human\" is reserved",
+        ),
+        (
+            spec(&["lead"], new_moderator("Bad Name!", PROVIDER_A)),
+            "the moderator name \"Bad Name!\" is not valid",
+        ),
+        (
+            spec(&["lead"], new_moderator("moderator", "no-such-provider")),
+            "the provider of the moderator is not a provider of the app",
+        ),
+        (marked, "a room has one moderator"),
+    ];
+    for (spec, text) in cases {
+        let error = create_room_with(&core, spec).await.unwrap_err();
+        assert_eq!(error.kind, CommandErrorKind::Invalid, "{error:?}");
+        assert!(error.message.contains(text), "{error:?}");
     }
+    assert!(list_rooms_with(&core).await.unwrap().is_empty());
+
+    let snapshot = create_room_with(
+        &core,
+        spec(&["lead"], new_moderator("moderator", PROVIDER_B)),
+    )
+    .await
+    .unwrap();
+    let moderator = snapshot
+        .members
+        .iter()
+        .find(|member| member.name == "moderator")
+        .expect("the moderator row");
+    assert!(moderator.is_moderator);
+    h.shut_down(&core).await;
 }

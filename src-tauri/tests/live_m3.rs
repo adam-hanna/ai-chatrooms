@@ -1081,11 +1081,12 @@ impl Run<'_> {
     }
 
     /// The real turns of the run so far: each turn row and each compaction
-    /// step.
+    /// step. The turns of the moderator are not real: it runs on a
+    /// `FakeProvider` (`live_common::moderator`).
     async fn spent(&self) -> usize {
         let mut turns = 0;
         for member in self.members().await {
-            if member.kind != ai_chatrooms::model::MemberKind::Human {
+            if member.kind != ai_chatrooms::model::MemberKind::Human && !member.is_moderator {
                 turns += self.turns_of(&member.id).await.len();
             }
         }
@@ -3330,7 +3331,9 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
     let record_dir = data.path().join("records");
     let mut out = OutGuard::new(data.path(), record_dir.clone());
 
-    // The core, with each CLI behind the recording wrapper.
+    // The core, with each CLI behind the recording wrapper, and the moderator
+    // of the room on a `FakeProvider` (M5, `live_common::moderator`).
+    let (moderator, _control) = live_common::moderator::moderator_factory();
     let mut factories: Vec<Arc<dyn DriverFactory>> = vec![claude::factory::new_factory(
         ai_chatrooms::catalog::builtin_entry(ai_chatrooms::drivers::claude::factory::PROVIDER_ID)
             .unwrap(),
@@ -3349,6 +3352,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         let wrapper = recording_cli_with_stdin(&record_dir, id.as_str(), &real_cli(factory));
         cli_paths.insert(id, wrapper);
     }
+    factories.push(moderator);
     let core_dir = data.path().join("core");
     std::fs::create_dir(&core_dir).unwrap();
     let sink = Arc::new(Sink::default());
@@ -3364,12 +3368,15 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         &core_dir,
         factories,
         Arc::clone(&sink) as Arc<dyn EventSink>,
-        ProviderOptions {
-            probe: Probe::Given(probe_env(&extra)),
-            cli_paths,
-            check_cli: true,
-            catalog: ai_chatrooms::cli_env::test_catalog(&[]),
-        },
+        live_common::moderator::with_moderator(
+            ProviderOptions {
+                probe: Probe::Given(probe_env(&extra)),
+                cli_paths,
+                check_cli: true,
+                catalog: ai_chatrooms::cli_env::test_catalog(&[]),
+            },
+            &[],
+        ),
     );
     let core = Core::start_with(config).await.must("the start of the core");
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -3391,6 +3398,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
     }
     out.versions = statuses
         .iter()
+        .filter(|status| status.id.as_str() != live_common::moderator::LIVE_MODERATOR)
         .filter_map(|status| match &status.install {
             ProviderInstall::Installed { version, .. } => {
                 Some((status.id.as_str().to_owned(), version_number(version)))
@@ -3463,7 +3471,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
             turn_budget: Some(u32::try_from(delivery_budget_of(&setup.groups)).unwrap()),
             ..RoomSettings::default()
         },
-        moderator: None,
+        moderator: Some(live_common::moderator::moderator()),
     };
     let room = create_room_with(&core, spec)
         .await

@@ -100,6 +100,9 @@ const P_MAIN: &str = "fake";
 const P_NC: &str = "fake-nc";
 /// Its `SessionReady` gives the API-key route.
 const P_KEY: &str = "fake-key";
+/// M5 (`docs/design-m5.md`, section 13.1): the provider of the moderator of
+/// each room. It has no script, so it allows each gate item.
+const P_MOD: &str = "fake-mod";
 
 const MAIN: &str = "main";
 const SECOND: &str = "second";
@@ -139,6 +142,7 @@ fn provider_of(name: &str) -> &'static str {
     match name {
         NC => P_NC,
         KEYED | "solo" => P_KEY,
+        "moderator" => P_MOD,
         _ => P_MAIN,
     }
 }
@@ -426,7 +430,7 @@ struct Harness {
     data: PathBuf,
     repo: PathBuf,
     git_env: BTreeMap<OsString, OsString>,
-    /// In the order of `P_MAIN`, `P_NC`, `P_KEY`.
+    /// In the order of `P_MAIN`, `P_NC`, `P_KEY`, `P_MOD`.
     fakes: Vec<(&'static str, Fake)>,
     desktop: Arc<RecordingDesktop>,
     /// The sink of the core that runs now.
@@ -443,7 +447,7 @@ impl Harness {
         let git_env = git_env(&root);
         let repo = make_repo(&git_env, &root);
         let bus = Arc::new(HttpFakeBus::default());
-        let fakes: Vec<(&'static str, Fake)> = [P_MAIN, P_NC, P_KEY]
+        let fakes: Vec<(&'static str, Fake)> = [P_MAIN, P_NC, P_KEY, P_MOD]
             .into_iter()
             .map(|id| {
                 let (provider, control) = FakeProvider::new(id);
@@ -715,7 +719,22 @@ async fn wizard_room(core: &Core, name: &str, repo: &Path, agents: Vec<NewAgent>
 // Reads
 // ---------------------------------------------------------------------------
 
-async fn create(core: &Core, spec: NewRoom) -> (RoomId, HashMap<String, MemberId>) {
+/// Creates the room. M5: a spec with no moderator gets the moderator
+/// `moderator` of `P_MOD`.
+async fn create(core: &Core, mut spec: NewRoom) -> (RoomId, HashMap<String, MemberId>) {
+    if spec.moderator.is_none() {
+        spec.moderator = Some(ai_chatrooms::model::NewModerator {
+            name: "moderator".to_owned(),
+            settings: ai_chatrooms::model::ModeratorSettings {
+                provider: ProviderId::from(P_MOD),
+                model: None,
+                effort: None,
+                prompt: prompt_of("moderator"),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        });
+    }
     let snapshot = create_room_with(core, spec).await.unwrap();
     let ids = snapshot
         .members
@@ -1447,7 +1466,9 @@ async fn m4_scenario() {
         .iter()
         .map(|entry| entry["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, [IMPL, HOLDER, NC, REVIEWER]);
+    // M5: the moderator is an agent of the room, after the agents of the
+    // spec (`docs/design-m5.md`, section 13.2).
+    assert_eq!(names, [IMPL, HOLDER, NC, REVIEWER, "moderator"]);
     let impl_events: Vec<&Value> = transcripts[0]["turns"]
         .as_array()
         .unwrap()
@@ -1489,7 +1510,7 @@ async fn m4_scenario() {
     }
     assert!(text.starts_with(&format!("# Room \"{MAIN}\"\n")), "{text}");
     assert!(text.contains("## Transcripts"));
-    for name in [IMPL, HOLDER, NC, REVIEWER] {
+    for name in [IMPL, HOLDER, NC, REVIEWER, "moderator"] {
         assert!(text.contains(&format!("### \"{name}\"")), "{name}");
     }
     // The fence rule: one backtick more than the longest run of the text.
@@ -1510,6 +1531,7 @@ async fn m4_scenario() {
         .iter()
         .filter_map(|view| view.worktree_path.as_ref().map(PathBuf::from))
         .collect();
+    // M5 (section 10.1): the moderator has no worktree.
     assert_eq!(worktrees.len(), 4);
     let scratch: Vec<PathBuf> = member_ids
         .iter()

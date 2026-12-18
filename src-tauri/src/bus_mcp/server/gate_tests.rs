@@ -1,9 +1,8 @@
-//! The bus tools with the gate switch on (`docs/design-m5.md`, section 7),
-//! over the real HTTP MCP server and the real hub task, as the moderator
-//! test of `tests` does with the switch off.
+//! The bus tools of the gate (`docs/design-m5.md`, section 7), over the
+//! real HTTP MCP server and the real hub task. The moderator test of
+//! `tests` checks the tool lists and the common errors.
 //!
-//! Each test runs the hub with `HubOptions.gate: true` and a store with the
-//! switch on, on a temporary database. The hub gets a supervisor link that
+//! Each test runs the hub on a temporary database. The hub gets a supervisor link that
 //! does nothing: no agent runs, and the test calls the tools with the token
 //! of each member. Each call must answer in less than `ANSWER_LIMIT`.
 //!
@@ -33,8 +32,7 @@ use crate::store::Store;
 
 type Client = RunningService<RoleClient, ()>;
 
-/// A room with the gate switch on: the hub task, the bus server and its
-/// store. The members of [`Fixture`].
+/// A moderated room: the hub task, the bus server and its store. The members of [`Fixture`].
 struct Gate {
     _dir: tempfile::TempDir,
     store: Store,
@@ -48,8 +46,7 @@ struct Gate {
 }
 
 impl Gate {
-    /// Starts the hub with the gate switch on and the bus on the room of
-    /// `fixture`. Returns the members of the fixture too.
+    /// Starts the hub and the bus on the room of `fixture`. Returns the members of the fixture too.
     async fn start(fixture: Fixture) -> (Self, Members) {
         let Fixture {
             _dir: dir,
@@ -63,7 +60,6 @@ impl Gate {
             moderator,
             tester,
         } = fixture;
-        let store = store.with_gate(true);
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let (hub, task) = spawn_hub_with(
             writer,
@@ -72,7 +68,6 @@ impl Gate {
             Arc::new(crate::events::RecordingSink::new()),
             HubOptions {
                 clock: clock.clone(),
-                gate: true,
             },
         );
         let bus = BusServer::start(hub.clone(), store.clone()).await.unwrap();

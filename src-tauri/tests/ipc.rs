@@ -1030,6 +1030,7 @@ fn valid_args(command: &str) -> Value {
     }
 }
 
+/// M5 (`docs/design-m5.md`, section 13.1): a create needs a moderator.
 fn new_room_spec() -> Value {
     json!({
         "name": "parser",
@@ -1038,7 +1039,14 @@ fn new_room_spec() -> Value {
         "agents": [{
             "name": "impl", "role": "implementer", "provider": FAKE,
             "model": null, "effort": null, "prompt": "You write code."
-        }]
+        }],
+        "moderator": {
+            "name": "moderator",
+            "settings": {
+                "provider": FAKE, "model": null, "effort": null,
+                "prompt": "You keep the order."
+            }
+        }
     })
 }
 

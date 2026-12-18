@@ -102,14 +102,9 @@
 //!   turn has no `DecideEach` step. The fake adds the decision calls before
 //!   the `End` step of the turn (at the end when it has none), and leaves
 //!   out each item that a `Tool` step of the turn decides. A turn input with
-//!   no gate item gets no call.
-//! - [`FakeControl::set_gate`] (M5, temporary: issue 4.1 removes it): with
-//!   the switch on, a member with no `set_decision` allows each gate item
-//!   ([`FakeDecision::Allow`]), so a test of another subject does not script
-//!   the gate. With the switch off (the default) it decides nothing. The
-//!   header text of the gate has no switch (issue 1.3), so an M2 test
-//!   moderator with an undecided item would else get `allow` calls that the
-//!   M4 hub refuses (`docs/design-m5.md`, section 19.2).
+//!   no gate item gets no call. A member with no `set_decision` allows each
+//!   gate item ([`FakeDecision::Allow`]), so a test of another subject does
+//!   not script the gate (`docs/design-m5.md`, section 19.2).
 //!
 //! A break of the contract by the supervisor is a **violation**: `prompt`
 //! while a turn of a prompt runs (it also panics, as design 9 says), a call after a call
@@ -812,25 +807,10 @@ impl FakeControl {
 
     /// M5 (`docs/design-m5.md`, section 19.2): the decision that the member
     /// gives each gate item of a turn with no [`FakeStep::DecideEach`] step,
-    /// from its next prompt on, also with the switch of [`Self::set_gate`]
-    /// off. With no call, the default of [`Self::set_gate`] applies.
+    /// from its next prompt on. With no call, the member allows each gate
+    /// item ([`FakeDecision::Allow`]).
     pub fn set_decision(&self, member: &MemberId, decision: FakeDecision) {
         self.shared.lock().member(member).decision = Some(decision);
-    }
-
-    /// M5, temporary (`docs/design-m5.md`, sections 9.5 and 19.2; issue 4.1
-    /// removes it, and the default is then always [`FakeDecision::Allow`]).
-    /// On: a member with no [`Self::set_decision`] allows each gate item of
-    /// its input. Off (the default): it decides nothing. A test that turns
-    /// the gate of the hub on turns this on as well.
-    pub fn set_gate(&self, on: bool) {
-        self.shared.lock().gate = on;
-    }
-
-    /// M5, temporary: the switch of [`Self::set_gate`], for the test of the
-    /// switch of `CoreConfig` (issue 0.1b). Issue 4.1 removes it.
-    pub fn gate(&self) -> bool {
-        self.shared.lock().gate
     }
 
     /// The result of `credential_state` from now on. The default is
@@ -1226,8 +1206,6 @@ struct SharedState {
     order: Vec<MemberId>,
     violations: Vec<String>,
     capabilities: Capabilities,
-    /// M5, temporary: [`FakeControl::set_gate`].
-    gate: bool,
 }
 
 impl Default for SharedState {
@@ -1245,7 +1223,6 @@ impl Default for SharedState {
             order: Vec::new(),
             violations: Vec::new(),
             capabilities: fake_capabilities(),
-            gate: false,
         }
     }
 }
@@ -1303,7 +1280,7 @@ pub struct FakeCreate {
 struct MemberFake {
     script: Option<ScriptRun>,
     /// M5: the decision of [`FakeControl::set_decision`]. `None`: the
-    /// default of [`FakeControl::set_gate`].
+    /// default, [`FakeDecision::Allow`].
     decision: Option<FakeDecision>,
     calls: Vec<FakeCall>,
     launches: Vec<LaunchConfig>,
@@ -2103,13 +2080,8 @@ impl FakeDriver {
             } else {
                 run.next_turn()
             };
-            let gate = state.gate;
             let decision = state.member(&self.member).decision.clone();
-            let decision = decision.unwrap_or(if gate {
-                FakeDecision::Allow
-            } else {
-                FakeDecision::Nothing
-            });
+            let decision = decision.unwrap_or(FakeDecision::Allow);
             (turn, decision)
         };
         if turn.reject {

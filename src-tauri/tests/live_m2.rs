@@ -17,7 +17,9 @@
 //!    starts it again until the cap stops it again), and a late joiner gets
 //!    its catch-up and answers when the human addresses it. The test also
 //!    records each Codex and Claude turn error text and each rate-limit hold
-//!    (#206).
+//!    (#206). **M5:** step 2 tests the M2 route of an agent moderator, which
+//!    M5 removed (issue 4.1 of M5). The test thus fails at once, before any
+//!    process, and waits for issue 6.1 of M5 (`m2_1_runs_on_m5`).
 //! 2. `m2_2_claude_queued_input_at_an_exit_and_recordings`: one Claude agent
 //!    through the driver. An input that is `queued` and not `started` when the
 //!    process is killed: does `--resume` replay it (#204, P3-2)? Also the
@@ -301,6 +303,7 @@ impl Drop for RecordGuard {
 fn versions_of(statuses: &[ai_chatrooms::model::ProviderStatus]) -> BTreeMap<String, String> {
     statuses
         .iter()
+        .filter(|status| status.id.as_str() != live_common::moderator::LIVE_MODERATOR)
         .filter_map(|status| match &status.install {
             ProviderInstall::Installed { version, .. } => {
                 Some((status.id.as_str().to_owned(), version_number(version)))
@@ -1042,11 +1045,31 @@ fn repo_with_commit() -> tempfile::TempDir {
     repo
 }
 
+/// M5 (issue 4.1 of M5; review of PR #419, P1-2): step 2 of `m2_1` tests the
+/// route of an unaddressed message of the human by an agent moderator (M2,
+/// `docs/design-m2.md`, section 5). M5 removed that rule: a message of the
+/// human with no recipient is refused (`NoRecipient`), and the moderator is
+/// not an agent of the room. `m2_1` thus fails at once, before any process
+/// starts and before any turn. Issue 6.1 of M5 (`live_m5`) decides how a
+/// live room runs a real moderator, and moves this scenario to the gate. The
+/// rooms below already have the moderator of `live_common::moderator`, so
+/// steps 1, 3 and 4 need no other change of the rooms.
+fn m2_1_runs_on_m5() -> Result<(), String> {
+    Err(
+        "step 2 tests the M2 route of an agent moderator, which M5 removed. \
+         This test waits for issue 6.1 of M5 (live_m5); run no turn of it until then."
+            .to_owned(),
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m2_1_two_rooms_with_real_agents() {
     const TEST: &str = "m2_1_two_rooms_with_real_agents";
     if !live(TEST) {
         return;
+    }
+    if let Err(text) = m2_1_runs_on_m5() {
+        panic!("{TEST}: {text}");
     }
     // The models first: with no model variable, no process starts.
     let (claude_model, codex_model) = (model_of(CLAUDE), model_of(CODEX));
@@ -1067,6 +1090,7 @@ async fn m2_1_two_rooms_with_real_agents() {
     records.dirs.push(("rooms".to_owned(), record_dir.clone()));
 
     // The core, with each CLI behind the recording wrapper.
+    let (moderator, _control) = live_common::moderator::moderator_factory();
     let factories: Vec<Arc<dyn DriverFactory>> = vec![
         claude::factory::new_factory(
             ai_chatrooms::catalog::builtin_entry(
@@ -1087,6 +1111,7 @@ async fn m2_1_two_rooms_with_real_agents() {
         let wrapper = recording_cli(&record_dir, id.as_str(), &real_cli(factory));
         cli_paths.insert(id, wrapper);
     }
+    let factories: Vec<Arc<dyn DriverFactory>> = factories.into_iter().chain([moderator]).collect();
     let core_dir = data.path().join("core");
     std::fs::create_dir(&core_dir).unwrap();
     let config = CoreConfig::new(
@@ -1095,12 +1120,15 @@ async fn m2_1_two_rooms_with_real_agents() {
         &core_dir,
         factories,
         Arc::clone(&sink) as Arc<dyn EventSink>,
-        ProviderOptions {
-            probe: Probe::Given(probe_env(&[])),
-            cli_paths,
-            check_cli: true,
-            catalog: ai_chatrooms::cli_env::test_catalog(&[]),
-        },
+        live_common::moderator::with_moderator(
+            ProviderOptions {
+                probe: Probe::Given(probe_env(&[])),
+                cli_paths,
+                check_cli: true,
+                catalog: ai_chatrooms::cli_env::test_catalog(&[]),
+            },
+            &[],
+        ),
     );
     let core = Core::start_with(config).await.unwrap();
     let _guard = CoreGuard {
@@ -1133,7 +1161,9 @@ async fn m2_1_two_rooms_with_real_agents() {
     // their first turns at the same time.
     // -----------------------------------------------------------------
     let a_agents = vec![
-        agent(LEAD, CLAUDE, LEAD_PROMPT, true, true),
+        // M5: `lead` is a plain agent (a create refuses a marked agent);
+        // the moderator of the room is the fake of `live_common::moderator`.
+        agent(LEAD, CLAUDE, LEAD_PROMPT, false, true),
         agent(W1, CLAUDE, WORKER_PROMPT, false, true),
         agent("w2", CODEX, WORKER_PROMPT, false, true),
         agent("w3", CODEX, WORKER_PROMPT, false, true),
@@ -1154,7 +1184,7 @@ async fn m2_1_two_rooms_with_real_agents() {
             agents,
             base_branch: None,
             settings: room_settings(),
-            moderator: None,
+            moderator: Some(live_common::moderator::moderator()),
         };
         room_ids.push(create_room_with(&core, spec).await.unwrap().room.id);
     }

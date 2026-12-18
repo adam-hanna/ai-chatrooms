@@ -37,10 +37,6 @@ pub struct HubWriter {
     writer: SqlitePool,
     /// Stamps `created_at` of a message.
     clock: StoreClock,
-    /// M5, temporary: the switch of the gate (`docs/design-m5.md`, sections
-    /// 8.2 and 9.5). Default false. `claim_deliveries`, `finish_inputs` and
-    /// `recover` read it from issue 2.1. Issue 4.1 removes it.
-    gate: bool,
     /// M5: the room events `RoutingEscalated` of the last committed
     /// `finish_inputs` ([`Self::take_escalations`]).
     escalations: Vec<RoomEvent>,
@@ -133,7 +129,6 @@ impl HubWriter {
         Self {
             writer,
             clock,
-            gate: false,
             escalations: Vec::new(),
             converted: Vec::new(),
         }
@@ -159,19 +154,6 @@ impl HubWriter {
         std::mem::take(&mut self.escalations)
     }
 
-    /// M5, temporary (`docs/design-m5.md`, sections 8.2 and 9.5): the switch
-    /// of the gate. Default false: the store rules are those of M4.
-    /// `claim_deliveries`, `finish_inputs` and `recover` read it (issue 2.1).
-    /// Issue 4.1 removes it.
-    pub fn set_gate(&mut self, gate: bool) {
-        self.gate = gate;
-    }
-
-    /// M5, temporary: the value of [`Self::set_gate`]. Issue 4.1 removes it.
-    pub fn gate(&self) -> bool {
-        self.gate
-    }
-
     /// Startup. Each delivery in `in_turn` goes to `pending` with
     /// `attempts + 1`, or to `failed` at `MAX_DELIVERY_ATTEMPTS`. A delivery
     /// in `in_turn` of a removed member goes to `failed` with no attempt
@@ -185,12 +167,12 @@ impl HubWriter {
     /// status `stopped`, each with no error, no route and no hold, in the same
     /// transaction. A removed member and a human keep their status.
     ///
-    /// M5 (`docs/design-m5.md`, sections 4.3, 5.5 and 10.2): with the gate
-    /// switch on, a gate delivery that `recover` fails sends its undecided
-    /// message to `needs_human` with the room event `RoutingEscalated`, in
-    /// this transaction. With no switch: an `in_turn` gate delivery of an
-    /// undecided message of a member whose session was replaced goes to
-    /// `pending` with `reflagged = 0` and attempts 0, and never to `failed`.
+    /// M5 (`docs/design-m5.md`, sections 4.3, 5.5 and 10.2): a gate delivery
+    /// that `recover` fails sends its undecided message to `needs_human` with
+    /// the room event `RoutingEscalated`, in this transaction. An `in_turn`
+    /// gate delivery of an undecided message of a member whose session was
+    /// replaced goes to `pending` with `reflagged = 0` and attempts 0, and
+    /// never to `failed`.
     ///
     /// # Errors
     ///
@@ -208,8 +190,8 @@ impl HubWriter {
         .bind(DeliveryState::Pending.as_str())
         .execute(&mut *tx)
         .await?;
-        // M5, with no switch (`docs/design-m5.md`, sections 4.3 and 10.2):
-        // an `in_turn` gate delivery of an undecided message of a member
+        // M5 (`docs/design-m5.md`, sections 4.3 and 10.2): an `in_turn` gate
+        // delivery of an undecided message of a member
         // whose session was replaced goes to `pending` as a new row, and
         // never to `failed`.
         let reset = sqlx::query(concat!(
@@ -268,7 +250,7 @@ impl HubWriter {
                 // A message of a sender that is not an agent is converted
                 // (section 13.8), never escalated. The hub reads the room
                 // after its start, so no event goes out here.
-                if self.gate && needs_routing {
+                if needs_routing {
                     escalate_message(&mut tx, &RoomId(room), seq, now, &mut Vec::new()).await?;
                 }
             } else if state == DeliveryState::Pending.as_str() {
@@ -415,15 +397,15 @@ impl HubWriter {
     /// or below the limit, and always the first one, also when its body alone
     /// is larger. The other deliveries stay `pending` for the next claim.
     ///
-    /// M5 (`docs/design-m5.md`, sections 5.2 and 10.2): with the gate switch
-    /// on, the claim of a member with `is_moderator` counts a gate delivery
+    /// M5 (`docs/design-m5.md`, sections 5.2 and 10.2): the claim of a member
+    /// with `is_moderator` counts a gate delivery
     /// with at most `GATE_PREVIEW_BYTES` of its body, and takes at most
     /// `MAX_GATE_ITEMS` gate deliveries, the first ones in `seq` order. It
     /// leaves each later gate delivery `pending` and goes on with the plain
     /// rows after them ([`MODERATOR_CLAIM`]). Before that, in the same
     /// transaction, it does the step of [`Self::convert_human_waiting`] for
-    /// the room (issue 3.1). With no switch: the claim of a session that was
-    /// replaced takes no row.
+    /// the room (issue 3.1). The claim of a session that was replaced takes no
+    /// row.
     ///
     /// # Errors
     ///
@@ -463,14 +445,13 @@ impl HubWriter {
         if room_state != RoomState::Running || removed {
             return Ok(Vec::new());
         }
-        // M5, with no switch (`docs/design-m5.md`, section 10.2): a session
-        // that was replaced claims nothing.
+        // M5 (`docs/design-m5.md`, section 10.2): a session that was replaced
+        // claims nothing.
         if session_replaced(&mut tx, member).await? {
             return Ok(Vec::new());
         }
-        // M5, the gate switch on (section 5.2): the two limits of the claim of
-        // the moderator.
-        if self.gate && is_moderator {
+        // M5 (section 5.2): the two limits of the claim of the moderator.
+        if is_moderator {
             // Issue 3.1 (section 13.8): an undecided message of the human of
             // an earlier version becomes a normal message before the claim,
             // also when the upgrade of the room failed. So the claim never
@@ -546,14 +527,13 @@ impl HubWriter {
     ///   moderator needs it no more (section 5.4). It goes neither back to
     ///   `pending` nor to `failed`.
     ///
-    /// M5 (`docs/design-m5.md`, sections 4.3 and 8.2): with the gate switch
-    /// on, each line of the table of section 4.3 is in this transaction
-    /// ([`finish_rows`]): at `Done` a gate delivery of an undecided message
-    /// goes back to `pending` with `reflagged = 1` the first time, and to
-    /// `done` the second time, with its message to `needs_human` and the room
-    /// event `RoutingEscalated`; a gate delivery that goes to `failed` sends
-    /// its undecided message to `needs_human` in the same way. With no switch:
-    /// for a session that was replaced (its open session row has a lower
+    /// M5 (`docs/design-m5.md`, sections 4.3 and 8.2): each line of the table
+    /// of section 4.3 is in this transaction ([`finish_rows`]): at `Done` a
+    /// gate delivery of an undecided message goes back to `pending` with
+    /// `reflagged = 1` the first time, and to `done` the second time, with its
+    /// message to `needs_human` and the room event `RoutingEscalated`; a gate
+    /// delivery that goes to `failed` sends its undecided message to
+    /// `needs_human` in the same way. For a session that was replaced (its open session row has a lower
     /// `replace_count` than its member row, section 10.2), each outcome
     /// returns a gate delivery of an undecided message to `pending` with
     /// `reflagged = 0` and attempts 0.
@@ -580,99 +560,24 @@ impl HubWriter {
                 .bind(member.as_str())
                 .fetch_optional(&mut *tx)
                 .await?;
-        // M5 (`docs/design-m5.md`, sections 4.3, 8.2 and 10.2): with the gate
-        // switch on, or for a session that was replaced, each row gets its
-        // new state in this transaction, with the re-flag and the change of
-        // its message to `needs_human`.
+        // M5 (`docs/design-m5.md`, sections 4.3, 8.2 and 10.2): each row gets
+        // its new state in this transaction, with the re-flag and the change
+        // of its message to `needs_human`.
         let replaced = session_replaced(&mut tx, member).await?;
-        if self.gate || replaced {
-            let facts = FinishFacts {
-                removed: removed == Some(true),
-                replaced,
-                gate: self.gate,
-                outcome,
-                turn,
-                now: self.clock.now(),
-            };
-            let mut converted = Vec::new();
-            let (mut changed, escalations) =
-                finish_rows(&mut tx, member, &inputs, &facts, &mut converted).await?;
-            count_no_progress(&mut tx, member, turn, outcome).await?;
-            tx.commit().await?;
-            self.escalations = escalations;
-            self.converted = converted;
-            changed.sort_by(|a, b| (&a.room_id, a.seq).cmp(&(&b.room_id, b.seq)));
-            return Ok(changed);
-        }
-        let fail = removed == Some(true) && matches!(outcome, InputOutcome::Retry { .. });
-        // Parameters ?1 to ?3 are the same in each query. ?4 and later are
-        // the new values of the outcome.
-        let query = match outcome {
-            _ if fail => sqlx::query(concat!(
-                "UPDATE deliveries SET state = CASE WHEN ",
-                decided_routing_row!(),
-                " THEN 'done' ELSE ?4 END, input_id = NULL \
-                 WHERE recipient = ?1 AND state = ?2 \
-                   AND input_id IN (SELECT value FROM json_each(?3))",
-                returning_delivery!()
-            )),
-            InputOutcome::Done => sqlx::query(concat!(
-                "UPDATE deliveries SET state = ?4, turn_id = ?5 \
-                 WHERE recipient = ?1 AND state = ?2 \
-                   AND input_id IN (SELECT value FROM json_each(?3))",
-                returning_delivery!()
-            )),
-            InputOutcome::Retry {
-                count_attempt: true,
-            } => sqlx::query(concat!(
-                "UPDATE deliveries SET \
-                   state = CASE WHEN ",
-                decided_routing_row!(),
-                " THEN 'done' WHEN attempts + 1 >= ?4 THEN ?5 ELSE ?6 END, \
-                   attempts = CASE WHEN ",
-                decided_routing_row!(),
-                " THEN attempts ELSE attempts + 1 END, input_id = NULL \
-                 WHERE recipient = ?1 AND state = ?2 \
-                   AND input_id IN (SELECT value FROM json_each(?3))",
-                returning_delivery!()
-            )),
-            InputOutcome::Retry {
-                count_attempt: false,
-            } => sqlx::query(concat!(
-                "UPDATE deliveries SET state = CASE WHEN ",
-                decided_routing_row!(),
-                " THEN 'done' ELSE ?4 END, input_id = NULL \
-                 WHERE recipient = ?1 AND state = ?2 \
-                   AND input_id IN (SELECT value FROM json_each(?3))",
-                returning_delivery!()
-            )),
-        }
-        .bind(member.as_str())
-        .bind(DeliveryState::InTurn.as_str())
-        .bind(inputs);
-        let query = match outcome {
-            _ if fail => query.bind(DeliveryState::Failed.as_str()),
-            InputOutcome::Done => query
-                .bind(DeliveryState::Done.as_str())
-                .bind(turn.map(TurnId::as_str)),
-            InputOutcome::Retry {
-                count_attempt: true,
-            } => query
-                .bind(i64::from(MAX_DELIVERY_ATTEMPTS))
-                .bind(DeliveryState::Failed.as_str())
-                .bind(DeliveryState::Pending.as_str()),
-            InputOutcome::Retry {
-                count_attempt: false,
-            } => query.bind(DeliveryState::Pending.as_str()),
+        let facts = FinishFacts {
+            removed: removed == Some(true),
+            replaced,
+            outcome,
+            turn,
+            now: self.clock.now(),
         };
-        let mut changed = query
-            .fetch_all(&mut *tx)
-            .await?
-            .iter()
-            .map(rows::delivery_from_row)
-            .collect::<StoreResult<Vec<_>>>()?;
+        let mut converted = Vec::new();
+        let (mut changed, escalations) =
+            finish_rows(&mut tx, member, &inputs, &facts, &mut converted).await?;
         count_no_progress(&mut tx, member, turn, outcome).await?;
         tx.commit().await?;
+        self.escalations = escalations;
+        self.converted = converted;
         changed.sort_by(|a, b| (&a.room_id, a.seq).cmp(&(&b.room_id, b.seq)));
         Ok(changed)
     }
@@ -733,43 +638,6 @@ impl HubWriter {
 
 /// The M2 writes (`docs/design-m2.md`, section 4.2).
 impl HubWriter {
-    /// `append_message`, plus the decision `reply` for `decision.seq` and the
-    /// routing state `answered` of that message, in one transaction
-    /// (`docs/design-m2.md`, section 5.3). A failure writes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Conflict`] when that message is decided or is
-    /// not undecided (`needs_routing` or `needs_human`), when the action of
-    /// the decision is not `reply`, or when `reply_to` of the draft is not
-    /// the message of the decision. Returns [`StoreError::NotFound`] when
-    /// that message or the decider does not exist in the room. The errors of
-    /// [`Self::append_message`] also apply.
-    pub async fn append_reply(
-        &mut self,
-        draft: &NewMessage,
-        recipients: &[MemberId],
-        decision: &RoutingDecision,
-    ) -> StoreResult<Message> {
-        if decision.action != DecisionAction::Reply {
-            return Err(StoreError::Conflict(format!(
-                "the decision of a reply has the action {}, not reply",
-                decision.action
-            )));
-        }
-        if decision.room_id != draft.room_id || draft.reply_to != Some(decision.seq) {
-            return Err(StoreError::Conflict(format!(
-                "the reply in room {} answers {:?}, not message {} of room {}",
-                draft.room_id, draft.reply_to, decision.seq, decision.room_id
-            )));
-        }
-        let mut tx = rows::begin_write(&self.writer).await?;
-        write_decision(&mut tx, decision, RoutingState::Answered).await?;
-        let message = insert_message(&mut tx, draft, recipients, self.clock.now()).await?;
-        tx.commit().await?;
-        Ok(message)
-    }
-
     /// Writes a new brief (and `brief_rev + 1`) or new settings. `None`: no
     /// change of that part. Returns the room.
     ///
@@ -1028,100 +896,6 @@ impl HubWriter {
         Ok(())
     }
 
-    /// One transaction: the decision row, the routing state of the message,
-    /// and for a route one `pending` delivery for each recipient with
-    /// `routed_by` and `route_note`. Returns the message. A failure writes
-    /// nothing.
-    ///
-    /// A recipient that has a delivery of the message already (the
-    /// moderator, with its `needs_routing` delivery) gets no second row: its
-    /// delivery becomes the routed delivery (`docs/design-m2.md`, section
-    /// 5.4). In each state (`pending`, `in_turn`, `done`, `failed`) it goes
-    /// to `pending` with `needs_routing = 0`, `reflagged = 0`, no attempt,
-    /// no input, no turn, `routed_by` and `route_note`. A running turn that
-    /// holds it thus does not finish it, and the next claim gives it as
-    /// routed work.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Conflict`] when the message is decided or is
-    /// not undecided (`needs_routing` or `needs_human`), when the new state
-    /// does not fit the action (route: `routed` or `capped`; dismiss:
-    /// `dismissed`; a reply goes through [`Self::append_reply`]), when a
-    /// decision that is not a route has recipients, when a recipient occurs
-    /// two times, or when the decider or a recipient is removed. Returns
-    /// [`StoreError::NotFound`] when the message, the decider or a recipient
-    /// does not exist in the room.
-    pub async fn decide(
-        &mut self,
-        decision: &RoutingDecision,
-        recipients: &[MemberId],
-        new_state: RoutingState,
-    ) -> StoreResult<Message> {
-        let fits = match decision.action {
-            DecisionAction::Route => {
-                matches!(new_state, RoutingState::Routed | RoutingState::Capped)
-            }
-            DecisionAction::Dismiss => new_state == RoutingState::Dismissed,
-            // M5: a gate decision goes through `decide_gate` (issue 2.1).
-            DecisionAction::Reply
-            | DecisionAction::Allow
-            | DecisionAction::Redirect
-            | DecisionAction::Refuse => false,
-        };
-        if !fits {
-            return Err(StoreError::Conflict(format!(
-                "a decision {} cannot set the routing state {new_state}",
-                decision.action
-            )));
-        }
-        if decision.action != DecisionAction::Route && !recipients.is_empty() {
-            return Err(StoreError::Conflict(format!(
-                "a decision {} has no recipients",
-                decision.action
-            )));
-        }
-        ensure_distinct(recipients)?;
-        let (room, seq) = (&decision.room_id, decision.seq);
-        let mut tx = rows::begin_write(&self.writer).await?;
-        write_decision(&mut tx, decision, new_state).await?;
-        for recipient in recipients {
-            ensure_active_member(&mut tx, recipient, room).await?;
-        }
-        route_deliveries(&mut tx, decision, recipients).await?;
-        let message = read_message(&mut tx, room, seq).await?;
-        tx.commit().await?;
-        Ok(message)
-    }
-
-    /// Sets the routing state of a message from `from` to `to`. `false`
-    /// when the message is not in `from`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::NotFound`] when the message does not exist.
-    pub async fn set_routing_state(
-        &mut self,
-        room: &RoomId,
-        seq: Seq,
-        from: RoutingState,
-        to: RoutingState,
-    ) -> StoreResult<bool> {
-        let mut tx = rows::begin_write(&self.writer).await?;
-        let state = message_state(&mut tx, room, seq).await?;
-        if state != from {
-            return Ok(false);
-        }
-        sqlx::query("UPDATE messages SET routing_state = ? WHERE room_id = ? AND seq = ?")
-            .bind(to.as_str())
-            .bind(room.as_str())
-            .bind(seq)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(true)
-    }
-
     /// Continue: depth 0, the routing state and the deliveries of a `capped`
     /// message, and the room event `Continued`, in one transaction. Each
     /// delivery gets `needs_routing`. Returns the message and the room event.
@@ -1129,7 +903,7 @@ impl HubWriter {
     /// # Errors
     ///
     /// Returns [`StoreError::Conflict`] when the message is not `capped`,
-    /// when the new state is not a state of routing rules 2 to 5
+    /// when the new state is not a state of the routing rules of a post
     /// (`stored_only`, `addressed`, `needs_routing`, `needs_human`), when
     /// `needs_routing` does not agree with the state (`true` only for
     /// `needs_routing`), when a recipient occurs two times, or when a
@@ -1192,43 +966,6 @@ impl HubWriter {
         .await?;
         tx.commit().await?;
         Ok((message, event))
-    }
-
-    /// The re-flag: a `done` `needs_routing` delivery of the moderator back
-    /// to `pending` with `reflagged = 1`, and with no input and no turn.
-    /// `false` when no such delivery with `reflagged = 0` exists, when its
-    /// message is not undecided (`needs_routing` or `needs_human`), or when
-    /// the member is removed: no claim takes a delivery of a removed member,
-    /// so it must not go back to `pending`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`StoreError`].
-    pub async fn reflag(
-        &mut self,
-        room: &RoomId,
-        seq: Seq,
-        moderator: &MemberId,
-    ) -> StoreResult<bool> {
-        let result = sqlx::query(
-            "UPDATE deliveries SET state = ?1, reflagged = 1, input_id = NULL, turn_id = NULL \
-             WHERE room_id = ?2 AND seq = ?3 AND recipient = ?4 AND state = ?5 \
-               AND needs_routing = 1 AND reflagged = 0 \
-               AND EXISTS (SELECT 1 FROM messages m WHERE m.room_id = ?2 AND m.seq = ?3 \
-                 AND m.routing_state IN (?6, ?7)) \
-               AND NOT EXISTS (SELECT 1 FROM members mb WHERE mb.id = ?4 \
-                 AND mb.removed_at IS NOT NULL)",
-        )
-        .bind(DeliveryState::Pending.as_str())
-        .bind(room.as_str())
-        .bind(seq)
-        .bind(moderator.as_str())
-        .bind(DeliveryState::Done.as_str())
-        .bind(RoutingState::NeedsRouting.as_str())
-        .bind(RoutingState::NeedsHuman.as_str())
-        .execute(&self.writer)
-        .await?;
-        Ok(result.rows_affected() > 0)
     }
 
     /// Closes each `pending` `needs_routing` delivery of the member whose
@@ -1667,50 +1404,6 @@ async fn insert_deliveries(
     Ok(())
 }
 
-/// The deliveries of a route ([`HubWriter::decide`]): a new `pending` row for
-/// each recipient, or the existing row of the recipient made into the routed
-/// delivery. The caller checks the recipients.
-async fn route_deliveries(
-    tx: &mut Transaction<'static, Sqlite>,
-    decision: &RoutingDecision,
-    recipients: &[MemberId],
-) -> StoreResult<()> {
-    let (room, seq) = (&decision.room_id, decision.seq);
-    for recipient in recipients {
-        // An existing row is a new routed delivery in each state. An
-        // `in_turn` row leaves its input, so the finish of the running turn
-        // does not touch it, and the next claim takes it.
-        sqlx::query(
-            "INSERT INTO deliveries (room_id, seq, recipient, state, needs_routing, routed_by, \
-               route_note) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6) \
-             ON CONFLICT (room_id, seq, recipient) DO UPDATE SET \
-               state = excluded.state, needs_routing = 0, reflagged = 0, attempts = 0, \
-               input_id = NULL, turn_id = NULL, \
-               routed_by = excluded.routed_by, route_note = excluded.route_note",
-        )
-        .bind(room.as_str())
-        .bind(seq)
-        .bind(recipient.as_str())
-        .bind(DeliveryState::Pending.as_str())
-        .bind(decision.decided_by.as_str())
-        .bind(decision.note.as_deref())
-        .execute(&mut **tx)
-        .await
-        .map_err(|error| {
-            rows::write_error(
-                error,
-                || {
-                    format!(
-                        "message {seq} of room {room}: the delivery to {recipient} is not unique"
-                    )
-                },
-                || format!("message {seq} of room {room}: recipient {recipient} does not exist"),
-            )
-        })?;
-    }
-    Ok(())
-}
-
 /// The shape of a call of [`HubWriter::decide_gate`]: see its documentation.
 fn check_gate_decision(
     decision: &RoutingDecision,
@@ -1801,8 +1494,8 @@ async fn is_active_agent(
     Ok(found.is_some())
 }
 
-/// M5 (`docs/design-m5.md`, section 5.2): the claim of the moderator with
-/// the gate switch on. The binds of the M1 claim (?1 to ?6), then
+/// M5 (`docs/design-m5.md`, section 5.2): the claim of the moderator. The
+/// binds of the M1 claim (?1 to ?6), then
 /// `GATE_PREVIEW_BYTES` (?7) and `MAX_GATE_ITEMS` (?8).
 ///
 /// The inner query numbers the gate deliveries (`needs_routing = 1`) of the
@@ -1978,8 +1671,6 @@ struct FinishFacts<'a> {
     removed: bool,
     /// The member runs a session that was replaced (section 10.2).
     replaced: bool,
-    /// The gate switch.
-    gate: bool,
     outcome: InputOutcome,
     turn: Option<&'a TurnId>,
     /// The time of a room event `RoutingEscalated`.
@@ -2011,9 +1702,8 @@ struct NextRow {
     escalate: bool,
 }
 
-/// M5: the body of [`HubWriter::finish_inputs`] with the gate switch on, or
-/// for a session that was replaced (`docs/design-m5.md`, sections 4.3 and
-/// 10.2). It gives each `in_turn` delivery of the member with these inputs
+/// M5: the body of [`HubWriter::finish_inputs`] (`docs/design-m5.md`,
+/// sections 4.3 and 10.2). It gives each `in_turn` delivery of the member with these inputs
 /// its new values ([`next_row`]), and sends each message whose gate
 /// delivery ends with no decision to `needs_human`, in the transaction of
 /// the caller. Returns the changed deliveries and the written room events
@@ -2117,7 +1807,7 @@ fn next_row(row: &OpenRow, facts: &FinishFacts<'_>) -> StoreResult<NextRow> {
             turn_id: None,
             ..keep
         }
-    } else if undecided && facts.gate {
+    } else if undecided {
         match facts.outcome {
             _ if facts.removed && retry => NextRow {
                 state: DeliveryState::Failed,
@@ -2221,18 +1911,6 @@ async fn read_message(
     .await?
     .ok_or_else(|| StoreError::NotFound(format!("message {seq} of room {room}")))?;
     rows::message_from_row(&row)
-}
-
-/// Writes the decision row and the new routing state of its message. The
-/// message must be undecided (`needs_routing` or `needs_human`), and the
-/// decider a member of the room.
-async fn write_decision(
-    tx: &mut Transaction<'static, Sqlite>,
-    decision: &RoutingDecision,
-    new_state: RoutingState,
-) -> StoreResult<()> {
-    ensure_undecided(tx, &decision.room_id, decision.seq).await?;
-    insert_decision(tx, decision, new_state).await
 }
 
 /// [`StoreError::Conflict`] when the message has a decision row, or is not
@@ -2569,7 +2247,8 @@ impl HubWriter {
     /// `refuse` sets `dismissed`, has a decision notice and no delivery. The
     /// decision notice has the kind `decision`, `from` = the decider and
     /// `reply_to` = the decided message. `decision.notice_seq` is not read:
-    /// the store sets it.
+    /// the store sets it. The decision notice has `created_at` =
+    /// `decision.decided_at`: one time for the decision and its notice.
     ///
     /// # Errors
     ///
@@ -2594,7 +2273,7 @@ impl HubWriter {
             .collect();
         ensure_distinct(&recipients)?;
         let (room, seq) = (&decision.room_id, decision.seq);
-        let now = self.clock.now();
+        let now = decision.decided_at;
         let mut tx = rows::begin_write(&self.writer).await?;
         ensure_undecided(&mut tx, room, seq).await?;
         // 1. The decision row, with the `seq` that the decision notice gets.
@@ -2855,7 +2534,7 @@ impl HubWriter {
     ///
     /// Issue 3.1 adds this method to the contract of section 8.2. The hub
     /// calls it in `members::upgrade_room` and before `set_moderator`. The
-    /// claim of the moderator with the gate switch on does the same step in
+    /// claim of the moderator does the same step in
     /// its own transaction first ([`Self::claim_deliveries`]), so that a
     /// failed upgrade never gives the moderator a message of the human as a
     /// gate item.
@@ -3067,6 +2746,37 @@ pub(super) mod testing {
         Effort, LaunchEnv, Member, MemberId, MemberKind, MemberState, MemberStatus, MessageKind,
         PermissionPreset, ProviderId, Room, RoomId, RoomState, RoutingState,
     };
+
+    /// A decision row as an earlier version (M2 to M4) wrote it: the row,
+    /// the new state and, for a route, one delivery for each recipient with
+    /// `routed_by` and the note, in one transaction. No decision notice.
+    /// Such rows stay in a database of an earlier version, and the rules of
+    /// `decided_routing_row!` apply to them. (The M2 method
+    /// `HubWriter::decide` went with issue 4.1 of M5; a gate decision is
+    /// `HubWriter::decide_gate`.)
+    pub(in crate::store) async fn decide_m2(
+        writer: &mut HubWriter,
+        decision: &crate::model::RoutingDecision,
+        recipients: &[MemberId],
+        new_state: RoutingState,
+    ) -> super::StoreResult<crate::model::Message> {
+        let deliveries: Vec<super::NewDelivery> = recipients
+            .iter()
+            .map(|recipient| super::NewDelivery {
+                recipient: recipient.clone(),
+                routed_by: Some(decision.decided_by.clone()),
+                route_note: decision.note.clone(),
+            })
+            .collect();
+        let (room, seq) = (&decision.room_id, decision.seq);
+        let mut tx = super::rows::begin_write(&writer.writer).await?;
+        super::ensure_undecided(&mut tx, room, seq).await?;
+        super::insert_decision(&mut tx, decision, new_state).await?;
+        super::gate_deliveries(&mut tx, room, seq, &deliveries).await?;
+        let message = super::read_message(&mut tx, room, seq).await?;
+        tx.commit().await?;
+        Ok(message)
+    }
 
     /// A store in a temporary directory, with its hub writer. Keep the
     /// directory: the database is deleted with it.
@@ -4955,6 +4665,16 @@ mod tests {
             }
         }
 
+        /// [`testing::decide_m2`].
+        async fn decide(
+            &mut self,
+            decision: &RoutingDecision,
+            recipients: &[MemberId],
+            new_state: RoutingState,
+        ) -> StoreResult<Message> {
+            testing::decide_m2(&mut self.writer, decision, recipients, new_state).await
+        }
+
         async fn message(&self, seq: Seq) -> Message {
             self.store
                 .messages(&self.room.id, Some(seq - 1), 1, None)
@@ -4986,6 +4706,290 @@ mod tests {
         matches!(result, Err(StoreError::NotFound(_)))
     }
 
+    /// M5 (`docs/design-m5.md`, section 8.2; review of PR #419, P2-2): each
+    /// guard of `decide_gate` refuses a bad call, and a refused call writes
+    /// nothing: the shape of each action, the decision notice, a duplicate,
+    /// an unknown or removed recipient or decider, a decision notice to the
+    /// human, and a second decision. The hub checks run first, so no hub
+    /// test reaches these guards.
+    #[tokio::test]
+    async fn decide_gate_refuses_each_bad_call_and_writes_nothing() {
+        let mut r = m2_room().await;
+        let (lead, a, b, h) = (r.lead.clone(), r.a.clone(), r.b.clone(), r.h.clone());
+        let seq = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
+        let plain = |member: &Member| NewDelivery {
+            recipient: member.id.clone(),
+            routed_by: None,
+            route_note: None,
+        };
+        let routed = |member: &Member| NewDelivery {
+            recipient: member.id.clone(),
+            routed_by: Some(lead.id.clone()),
+            route_note: Some("you own it".to_owned()),
+        };
+        let notice = NewMessage {
+            kind: MessageKind::Decision,
+            reply_to: Some(seq),
+            ..draft(&r.room, &lead, &[&a])
+        };
+        let allow = r.decision(seq, &lead, DecisionAction::Allow);
+        let redirect = r.decision(seq, &lead, DecisionAction::Redirect);
+        let refuse = r.decision(seq, &lead, DecisionAction::Refuse);
+        let route = r.decision(seq, &lead, DecisionAction::Route);
+        let with = |change: &dyn Fn(&mut NewMessage)| {
+            let mut draft = notice.clone();
+            change(&mut draft);
+            draft
+        };
+        let wrong_kind = with(&|draft| draft.kind = MessageKind::Message);
+        let wrong_reply = with(&|draft| draft.reply_to = Some(seq + 1));
+        let wrong_from = with(&|draft| draft.from = b.id.clone());
+        let to_human = with(&|draft| draft.to = vec![h.id.clone()]);
+        let unknown = NewDelivery {
+            recipient: MemberId::from("nobody"),
+            routed_by: None,
+            route_note: None,
+        };
+        let stranger = RoutingDecision {
+            decided_by: MemberId::from("nobody"),
+            ..allow.clone()
+        };
+        type Call<'c> = (
+            &'static str,
+            &'c RoutingDecision,
+            Vec<NewDelivery>,
+            Option<&'c NewMessage>,
+            RoutingState,
+            bool,
+        );
+        // (name, decision, deliveries, notice, new state, NotFound)
+        let calls: Vec<Call> = vec![
+            (
+                "allow with a notice",
+                &allow,
+                vec![plain(&b)],
+                Some(&notice),
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "allow with routed_by",
+                &allow,
+                vec![routed(&b)],
+                None,
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "allow to dismissed",
+                &allow,
+                vec![plain(&b)],
+                None,
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "allow to needs_routing",
+                &allow,
+                vec![plain(&b)],
+                None,
+                RoutingState::NeedsRouting,
+                false,
+            ),
+            (
+                "redirect with no notice",
+                &redirect,
+                vec![routed(&b)],
+                None,
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "redirect with a plain row",
+                &redirect,
+                vec![plain(&b)],
+                Some(&notice),
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "refuse with a delivery",
+                &refuse,
+                vec![plain(&b)],
+                Some(&notice),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "refuse to routed",
+                &refuse,
+                Vec::new(),
+                Some(&notice),
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "refuse with no notice",
+                &refuse,
+                Vec::new(),
+                None,
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "the M2 route",
+                &route,
+                vec![routed(&b)],
+                Some(&notice),
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "a notice of the kind message",
+                &refuse,
+                Vec::new(),
+                Some(&wrong_kind),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "a notice for another message",
+                &refuse,
+                Vec::new(),
+                Some(&wrong_reply),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "a notice of another member",
+                &refuse,
+                Vec::new(),
+                Some(&wrong_from),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "a notice to the human",
+                &refuse,
+                Vec::new(),
+                Some(&to_human),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "a duplicate recipient",
+                &allow,
+                vec![plain(&b), plain(&b)],
+                None,
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "an unknown recipient",
+                &allow,
+                vec![unknown],
+                None,
+                RoutingState::Routed,
+                true,
+            ),
+            (
+                "an unknown decider",
+                &stranger,
+                vec![plain(&b)],
+                None,
+                RoutingState::Routed,
+                true,
+            ),
+        ];
+        let before = (r.rows_of(seq).await, r.room_row().await);
+        for (name, decision, deliveries, notice, state, not_found) in calls {
+            let result = r
+                .writer
+                .decide_gate(decision, &deliveries, notice, state)
+                .await;
+            if not_found {
+                assert!(is_not_found(result), "{name}");
+            } else {
+                assert!(
+                    matches!(result, Err(StoreError::Conflict(_))),
+                    "{name}: {result:?}"
+                );
+            }
+            assert_eq!((r.rows_of(seq).await, r.room_row().await), before, "{name}");
+        }
+
+        // A removed recipient and a removed decider.
+        r.writer.remove_member(&b.id, 5).await.unwrap();
+        let before = (r.rows_of(seq).await, r.room_row().await);
+        let by_b = r.decision(seq, &b, DecisionAction::Allow);
+        for (name, decision, deliveries) in [
+            ("a removed recipient", &allow, vec![plain(&b)]),
+            ("a removed decider", &by_b, Vec::new()),
+        ] {
+            let result = r
+                .writer
+                .decide_gate(decision, &deliveries, None, RoutingState::Routed)
+                .await;
+            assert!(
+                matches!(result, Err(StoreError::Conflict(_))),
+                "{name}: {result:?}"
+            );
+            assert_eq!((r.rows_of(seq).await, r.room_row().await), before, "{name}");
+        }
+
+        // The first decision writes; a second one is refused and writes
+        // nothing.
+        let decided = r
+            .writer
+            .decide_gate(&refuse, &[], Some(&notice), RoutingState::Dismissed)
+            .await
+            .unwrap();
+        assert_eq!(decided.message.routing_state, RoutingState::Dismissed);
+        let after = (r.rows_of(seq).await, r.room_row().await);
+        let result = r
+            .writer
+            .decide_gate(&allow, &[], None, RoutingState::Routed)
+            .await;
+        assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+        assert_eq!((r.rows_of(seq).await, r.room_row().await), after);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 4.3; review of PR #419, P3-6): the
+    /// guard "no re-flag for a removed moderator" of `next_row`. Only a room
+    /// of an earlier version reaches it (M5 never removes a moderator): the
+    /// M2 moderator was removed in its turn. The first finish with no
+    /// decision gives the message to the human at once, with no re-flag.
+    #[tokio::test]
+    async fn a_finish_of_a_removed_moderator_gives_no_re_flag() {
+        let mut r = m2_room().await;
+        let (lead, a) = (r.lead.clone(), r.a.clone());
+        let seq = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
+        let input = InputId::from("lead-1");
+        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
+        let before = r.store.deliveries(&r.room.id, seq).await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].state, DeliveryState::InTurn);
+        r.writer.remove_member(&lead.id, 5).await.unwrap();
+        r.writer.take_escalations();
+        let changed = r
+            .writer
+            .finish_inputs(
+                &lead.id,
+                std::slice::from_ref(&input),
+                Some(&TurnId::from("turn-lead-1")),
+                InputOutcome::Done,
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            (changed[0].state, changed[0].reflagged),
+            (DeliveryState::Done, false)
+        );
+        assert_eq!(r.message(seq).await.routing_state, RoutingState::NeedsHuman);
+        assert_eq!(r.writer.take_escalations().len(), 1);
+    }
+
     #[tokio::test]
     async fn append_message_flags_each_delivery_of_a_needs_routing_message() {
         let mut r = m2_room().await;
@@ -5006,167 +5010,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn decide_writes_the_decision_the_state_and_the_routed_deliveries() {
-        let mut r = m2_room().await;
-        let (h, lead, a, b) = (r.h.clone(), r.lead.clone(), r.a.clone(), r.b.clone());
-        let seq = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
-        let mut route = r.decision(seq, &lead, DecisionAction::Route);
-        route.to = vec![a.id.clone(), b.id.clone()];
-        route.note = Some("you own it".to_owned());
-
-        let message = r
-            .writer
-            .decide(&route, &route.to.clone(), RoutingState::Routed)
-            .await
-            .unwrap();
-        assert_eq!(message.routing_state, RoutingState::Routed);
-        assert_eq!(message, r.message(seq).await);
-        assert_eq!(
-            r.store.decisions(&r.room.id, seq, seq).await.unwrap(),
-            vec![route.clone()]
-        );
-        let deliveries = r.store.deliveries(&r.room.id, seq).await.unwrap();
-        let routed: Vec<_> = deliveries
-            .iter()
-            .filter(|d| d.recipient != lead.id)
-            .map(|d| {
-                (
-                    &d.recipient,
-                    d.state,
-                    d.needs_routing,
-                    d.routed_by.as_ref(),
-                    d.route_note.as_deref(),
-                )
-            })
-            .collect();
-        let pending = DeliveryState::Pending;
-        assert_eq!(
-            routed,
-            vec![
-                (&a.id, pending, false, Some(&lead.id), Some("you own it")),
-                (&b.id, pending, false, Some(&lead.id), Some("you own it")),
-            ]
-        );
-
-        // A second decision, also of the human, is a conflict and changes
-        // nothing.
-        let before = r.rows_of(seq).await;
-        let dismiss = r.decision(seq, &h, DecisionAction::Dismiss);
-        assert!(is_conflict(
-            r.writer
-                .decide(&dismiss, &[], RoutingState::Dismissed)
-                .await
-        ));
-        assert_eq!(r.rows_of(seq).await, before);
-    }
-
-    #[tokio::test]
-    async fn decide_refuses_each_bad_call_and_writes_nothing() {
-        let mut r = m2_room().await;
-        let (h, lead, a) = (r.h.clone(), r.lead.clone(), r.a.clone());
-        let undecided = r.post(&h, RoutingState::NeedsHuman, &[]).await;
-        let addressed = r.post(&h, RoutingState::Addressed, &[&a]).await;
-        let dismiss = |seq| r.decision(seq, &lead, DecisionAction::Dismiss);
-        let (on_undecided, on_addressed, on_nothing) =
-            (dismiss(undecided), dismiss(addressed), dismiss(99));
-        let before = (r.rows_of(undecided).await, r.rows_of(addressed).await);
-
-        // A message that is not undecided.
-        assert!(is_conflict(
-            r.writer
-                .decide(&on_addressed, &[], RoutingState::Dismissed)
-                .await
-        ));
-        // A message that does not exist.
-        assert!(is_not_found(
-            r.writer
-                .decide(&on_nothing, &[], RoutingState::Dismissed)
-                .await
-        ));
-        // A dismiss with recipients.
-        assert!(is_conflict(
-            r.writer
-                .decide(
-                    &on_undecided,
-                    std::slice::from_ref(&a.id),
-                    RoutingState::Dismissed
-                )
-                .await
-        ));
-        // A recipient that is not a member of the room, after a valid one.
-        let mut route = r.decision(undecided, &lead, DecisionAction::Route);
-        route.to = vec![a.id.clone(), MemberId::from("stranger")];
-        assert!(is_not_found(
-            r.writer
-                .decide(&route, &route.to.clone(), RoutingState::Routed)
-                .await
-        ));
-        // A recipient two times.
-        route.to = vec![a.id.clone(), a.id.clone()];
-        assert!(is_conflict(
-            r.writer
-                .decide(&route, &route.to.clone(), RoutingState::Routed)
-                .await
-        ));
-        // A decider that is not a member of the room.
-        let mut stranger = on_undecided.clone();
-        stranger.decided_by = MemberId::from("stranger");
-        assert!(is_not_found(
-            r.writer
-                .decide(&stranger, &[], RoutingState::Dismissed)
-                .await
-        ));
-        // A state that does not fit the action, and a reply.
-        for (action, state) in [
-            (DecisionAction::Dismiss, RoutingState::NeedsHuman),
-            (DecisionAction::Dismiss, RoutingState::Routed),
-            (DecisionAction::Route, RoutingState::Dismissed),
-            (DecisionAction::Route, RoutingState::Addressed),
-            (DecisionAction::Reply, RoutingState::Answered),
-        ] {
-            let decision = r.decision(undecided, &lead, action);
-            assert!(
-                is_conflict(r.writer.decide(&decision, &[], state).await),
-                "{action} {state}"
-            );
-        }
-        // A removed recipient, and a removed decider.
-        let b = r.b.clone();
-        r.writer.remove_member(&b.id, 5).await.unwrap();
-        let mut route = r.decision(undecided, &lead, DecisionAction::Route);
-        route.to = vec![a.id.clone(), b.id.clone()];
-        assert!(is_conflict(
-            r.writer
-                .decide(&route, &route.to.clone(), RoutingState::Routed)
-                .await
-        ));
-        let gone = r.decision(undecided, &b, DecisionAction::Dismiss);
-        assert!(is_conflict(
-            r.writer.decide(&gone, &[], RoutingState::Dismissed).await
-        ));
-        assert_eq!(
-            (r.rows_of(undecided).await, r.rows_of(addressed).await),
-            before
-        );
-
-        // The first valid decision wins.
-        r.writer
-            .decide(&on_undecided, &[], RoutingState::Dismissed)
-            .await
-            .unwrap();
-        assert_eq!(
-            r.message(undecided).await.routing_state,
-            RoutingState::Dismissed
-        );
-    }
-
     /// The state of the needs-routing delivery of the moderator when the
     /// human routes the message to the moderator.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ModeratorHas {
         Pending,
-        /// `pending` again after a re-flag (`reflagged = 1`).
+        /// `pending` again after the re-flag of a finish with `Done`
+        /// (`reflagged = 1`).
         Reflagged,
         /// In a turn, after one counted retry (`attempts = 1`).
         InTurn,
@@ -5192,7 +5042,10 @@ mod tests {
         );
         let turns: Vec<InputOutcome> = match has {
             ModeratorHas::Pending => vec![],
-            ModeratorHas::Reflagged | ModeratorHas::Done => vec![done],
+            // M5 (`docs/design-m5.md`, section 4.3): the first `Done` re-flags
+            // the gate delivery, the second one ends it.
+            ModeratorHas::Reflagged => vec![done],
+            ModeratorHas::Done => vec![done, done],
             ModeratorHas::InTurn => vec![retry],
             ModeratorHas::Failed => vec![retry; MAX_DELIVERY_ATTEMPTS as usize],
         };
@@ -5203,9 +5056,6 @@ mod tests {
                 .finish_inputs(&lead.id, &[input], Some(&TurnId::from("t")), outcome)
                 .await
                 .unwrap();
-        }
-        if has == ModeratorHas::Reflagged {
-            assert!(r.writer.reflag(&r.room.id, seq, &lead.id).await.unwrap());
         }
         if has == ModeratorHas::InTurn {
             r.writer
@@ -5220,8 +5070,7 @@ mod tests {
         let mut route = r.decision(seq, &h, DecisionAction::Route);
         route.to = vec![r.b.id.clone(), lead.id.clone()];
         route.note = Some("both of you".to_owned());
-        r.writer
-            .decide(&route, &route.to.clone(), RoutingState::Routed)
+        r.decide(&route, &route.to.clone(), RoutingState::Routed)
             .await
             .unwrap();
         (r, seq, before)
@@ -5320,109 +5169,6 @@ mod tests {
             );
             assert_eq!(r.store.deliveries(&r.room.id, seq).await.unwrap().len(), 2);
         }
-    }
-
-    #[tokio::test]
-    async fn append_reply_writes_the_message_the_decision_and_answered_or_nothing() {
-        let mut r = m2_room().await;
-        let (h, lead, a) = (r.h.clone(), r.lead.clone(), r.a.clone());
-        let question = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
-        let mut reply = draft(&r.room, &lead, &[&a]);
-        reply.reply_to = Some(question);
-        let decision = r.decision(question, &lead, DecisionAction::Reply);
-
-        // A failure of the message part writes no decision either.
-        let error = r
-            .writer
-            .append_reply(&reply, &[MemberId::from("stranger")], &decision)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
-        assert_eq!(r.room_row().await.next_seq, question + 1);
-        assert_eq!(
-            r.message(question).await.routing_state,
-            RoutingState::NeedsRouting
-        );
-        assert_eq!(r.store.decisions(&r.room.id, 1, 9).await.unwrap(), vec![]);
-
-        let message = r
-            .writer
-            .append_reply(&reply, std::slice::from_ref(&a.id), &decision)
-            .await
-            .unwrap();
-        assert_eq!(message.seq, question + 1);
-        assert_eq!(message.reply_to, Some(question));
-        assert_eq!(r.message(message.seq).await, message);
-        assert_eq!(
-            r.message(question).await.routing_state,
-            RoutingState::Answered
-        );
-        assert_eq!(
-            r.store.decisions(&r.room.id, 1, 9).await.unwrap(),
-            vec![decision.clone()]
-        );
-        assert_eq!(
-            r.store
-                .deliveries(&r.room.id, message.seq)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // A second answer of the human: `Conflict`, and no message.
-        let mut again = draft(&r.room, &h, &[&a]);
-        again.reply_to = Some(question);
-        let second = r.decision(question, &h, DecisionAction::Reply);
-        assert!(is_conflict(
-            r.writer
-                .append_reply(&again, std::slice::from_ref(&a.id), &second)
-                .await
-        ));
-        assert_eq!(r.room_row().await.next_seq, message.seq + 1);
-        assert_eq!(
-            r.store.decisions(&r.room.id, 1, 9).await.unwrap(),
-            vec![decision]
-        );
-    }
-
-    #[tokio::test]
-    async fn append_reply_refuses_a_decision_that_does_not_fit_the_draft() {
-        let mut r = m2_room().await;
-        let (lead, a) = (r.lead.clone(), r.a.clone());
-        let question = r.post(&a, RoutingState::NeedsHuman, &[]).await;
-        let mut reply = draft(&r.room, &lead, &[&a]);
-        reply.reply_to = Some(question);
-        let recipients = std::slice::from_ref(&a.id);
-
-        let route = r.decision(question, &lead, DecisionAction::Route);
-        assert!(is_conflict(
-            r.writer.append_reply(&reply, recipients, &route).await
-        ));
-        let mut other = reply.clone();
-        other.reply_to = None;
-        let decision = r.decision(question, &lead, DecisionAction::Reply);
-        assert!(is_conflict(
-            r.writer.append_reply(&other, recipients, &decision).await
-        ));
-        // A reply to a message that does not exist.
-        let mut missing = reply.clone();
-        missing.reply_to = Some(42);
-        let decision = r.decision(42, &lead, DecisionAction::Reply);
-        assert!(is_not_found(
-            r.writer.append_reply(&missing, recipients, &decision).await
-        ));
-        // A reply to a message that is not undecided.
-        let addressed = r.post(&a, RoutingState::Addressed, &[&lead]).await;
-        let mut late = reply.clone();
-        late.reply_to = Some(addressed);
-        let decision = r.decision(addressed, &lead, DecisionAction::Reply);
-        assert!(is_conflict(
-            r.writer.append_reply(&late, recipients, &decision).await
-        ));
-
-        assert_eq!(r.room_row().await.next_seq, addressed + 1);
-        assert_eq!(r.store.decisions(&r.room.id, 1, 9).await.unwrap(), vec![]);
     }
 
     #[tokio::test]
@@ -5564,116 +5310,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reflag_puts_a_done_needs_routing_delivery_back_one_time() {
-        let mut r = m2_room().await;
-        let (h, lead) = (r.h.clone(), r.lead.clone());
-        let seq = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
-        let input = InputId::from("in");
-        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
-        // Not done yet: nothing to re-flag.
-        assert!(!r.writer.reflag(&r.room.id, seq, &lead.id).await.unwrap());
-        r.writer
-            .finish_inputs(
-                &lead.id,
-                std::slice::from_ref(&input),
-                Some(&TurnId::from("t")),
-                InputOutcome::Done,
-            )
-            .await
-            .unwrap();
-
-        assert!(r.writer.reflag(&r.room.id, seq, &lead.id).await.unwrap());
-        let delivery = r.store.deliveries(&r.room.id, seq).await.unwrap().remove(0);
-        assert_eq!(
-            (
-                delivery.state,
-                delivery.reflagged,
-                delivery.input_id,
-                delivery.turn_id
-            ),
-            (DeliveryState::Pending, true, None, None)
-        );
-        // The second turn ends it: no second re-flag.
-        let input = InputId::from("in-2");
-        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
-        r.writer
-            .finish_inputs(&lead.id, &[input], None, InputOutcome::Done)
-            .await
-            .unwrap();
-        assert!(!r.writer.reflag(&r.room.id, seq, &lead.id).await.unwrap());
-        assert_eq!(
-            r.store.deliveries(&r.room.id, seq).await.unwrap()[0].state,
-            DeliveryState::Done
-        );
-    }
-
-    #[tokio::test]
-    async fn reflag_leaves_a_decided_message_and_an_addressed_delivery() {
-        let mut r = m2_room().await;
-        let (h, lead) = (r.h.clone(), r.lead.clone());
-        let decided = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
-        let addressed = r.post(&h, RoutingState::Addressed, &[&lead]).await;
-        let input = InputId::from("in");
-        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
-        r.writer
-            .finish_inputs(&lead.id, &[input], None, InputOutcome::Done)
-            .await
-            .unwrap();
-        let dismiss = r.decision(decided, &h, DecisionAction::Dismiss);
-        r.writer
-            .decide(&dismiss, &[], RoutingState::Dismissed)
-            .await
-            .unwrap();
-        assert!(
-            !r.writer
-                .reflag(&r.room.id, decided, &lead.id)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !r.writer
-                .reflag(&r.room.id, addressed, &lead.id)
-                .await
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn reflag_does_not_bring_back_a_delivery_of_a_removed_moderator() {
-        let mut r = m2_room().await;
-        let (h, lead) = (r.h.clone(), r.lead.clone());
-        let seq = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
-        let input = InputId::from("in");
-        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
-        // The moderator is removed while its turn runs, and the turn ends
-        // with `Done`.
-        r.writer.remove_member(&lead.id, 5).await.unwrap();
-        r.writer
-            .set_routing_state(
-                &r.room.id,
-                seq,
-                RoutingState::NeedsRouting,
-                RoutingState::NeedsHuman,
-            )
-            .await
-            .unwrap();
-        r.writer
-            .finish_inputs(&lead.id, &[input], None, InputOutcome::Done)
-            .await
-            .unwrap();
-        assert!(!r.writer.reflag(&r.room.id, seq, &lead.id).await.unwrap());
-        assert_eq!(delivery_of(&r, seq, &lead).await.state, DeliveryState::Done);
-    }
-
-    #[tokio::test]
     async fn close_decided_keeps_a_routed_delivery_of_a_decided_message() {
         let mut r = m2_room().await;
         let (h, lead, a) = (r.h.clone(), r.lead.clone(), r.a.clone());
         let seq = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
         let mut route = r.decision(seq, &lead, DecisionAction::Route);
         route.to = vec![a.id.clone()];
-        r.writer
-            .decide(&route, &route.to.clone(), RoutingState::Routed)
+        r.decide(&route, &route.to.clone(), RoutingState::Routed)
             .await
             .unwrap();
         // The routed delivery of `a` is work: it stays `pending`.
@@ -5696,8 +5339,7 @@ mod tests {
         let open = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
         let addressed = r.post(&h, RoutingState::Addressed, &[&lead]).await;
         let dismiss = r.decision(decided, &h, DecisionAction::Dismiss);
-        r.writer
-            .decide(&dismiss, &[], RoutingState::Dismissed)
+        r.decide(&dismiss, &[], RoutingState::Dismissed)
             .await
             .unwrap();
 
@@ -5726,9 +5368,11 @@ mod tests {
     #[tokio::test]
     async fn a_retry_closes_the_needs_routing_delivery_of_a_decided_message() {
         let mut r = m2_room().await;
-        let (h, lead) = (r.h.clone(), r.lead.clone());
-        let decided = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
-        let open = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        // M5 (`docs/design-m5.md`, section 13.8): a message of the human
+        // never waits at the gate, so the waiting messages are of `a`.
+        let (h, lead, a) = (r.h.clone(), r.lead.clone(), r.a.clone());
+        let decided = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
+        let open = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
         let counted = InputOutcome::Retry {
             count_attempt: true,
         };
@@ -5744,8 +5388,7 @@ mod tests {
         let input = InputId::from("in-2");
         r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
         let dismiss = r.decision(decided, &h, DecisionAction::Dismiss);
-        r.writer
-            .decide(&dismiss, &[], RoutingState::Dismissed)
+        r.decide(&dismiss, &[], RoutingState::Dismissed)
             .await
             .unwrap();
         let changed = r
@@ -5771,12 +5414,11 @@ mod tests {
         );
 
         // A retry with no attempt closes it too.
-        let second = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let second = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
         let input = InputId::from("in-3");
         r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
         let dismiss = r.decision(second, &h, DecisionAction::Dismiss);
-        r.writer
-            .decide(&dismiss, &[], RoutingState::Dismissed)
+        r.decide(&dismiss, &[], RoutingState::Dismissed)
             .await
             .unwrap();
         r.writer
@@ -5803,26 +5445,26 @@ mod tests {
     #[tokio::test]
     async fn recover_and_remove_close_the_needs_routing_delivery_of_a_decided_message() {
         let mut r = m2_room().await;
-        let (h, lead) = (r.h.clone(), r.lead.clone());
+        // M5 (`docs/design-m5.md`, section 13.8): a message of the human
+        // never waits at the gate, so the waiting messages are of `a`.
+        let (h, lead, a) = (r.h.clone(), r.lead.clone(), r.a.clone());
         let dismiss = |r: &M2Room, seq| r.decision(seq, &h, DecisionAction::Dismiss);
 
         // `in_turn` at a crash.
-        let crashed = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let crashed = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
         r.writer
             .claim_deliveries(&lead.id, &InputId::from("in-1"))
             .await
             .unwrap();
         let decision = dismiss(&r, crashed);
-        r.writer
-            .decide(&decision, &[], RoutingState::Dismissed)
+        r.decide(&decision, &[], RoutingState::Dismissed)
             .await
             .unwrap();
         // `pending` at a crash between the decision and `close_decided`
         // (issue #262).
-        let unclosed = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let unclosed = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
         let decision = dismiss(&r, unclosed);
-        r.writer
-            .decide(&decision, &[], RoutingState::Dismissed)
+        r.decide(&decision, &[], RoutingState::Dismissed)
             .await
             .unwrap();
         assert_eq!(r.writer.recover().await.unwrap(), RecoveryReport::default());
@@ -5838,21 +5480,19 @@ mod tests {
         );
 
         // `in_turn` at the remove: the retry of the stop closes it.
-        let running = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
-        let other = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let running = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
+        let other = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
         let input = InputId::from("in-2");
         r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
         let decision = dismiss(&r, running);
-        r.writer
-            .decide(&decision, &[], RoutingState::Dismissed)
+        r.decide(&decision, &[], RoutingState::Dismissed)
             .await
             .unwrap();
         // `pending` at the remove.
-        let waiting = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
-        let undecided = r.post(&h, RoutingState::NeedsRouting, &[&lead]).await;
+        let waiting = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
+        let undecided = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
         let decision = dismiss(&r, waiting);
-        r.writer
-            .decide(&decision, &[], RoutingState::Dismissed)
+        r.decide(&decision, &[], RoutingState::Dismissed)
             .await
             .unwrap();
 
@@ -6011,31 +5651,6 @@ mod tests {
                 .await
         ));
         assert_eq!(r.rows_of(seq).await, before);
-    }
-
-    #[tokio::test]
-    async fn set_routing_state_changes_only_a_message_in_the_from_state() {
-        let mut r = m2_room().await;
-        let h = r.h.clone();
-        let seq = r.post(&h, RoutingState::NeedsRouting, &[]).await;
-        let (from, to) = (RoutingState::NeedsRouting, RoutingState::NeedsHuman);
-        assert!(
-            r.writer
-                .set_routing_state(&r.room.id, seq, from, to)
-                .await
-                .unwrap()
-        );
-        assert_eq!(r.message(seq).await.routing_state, to);
-        assert!(
-            !r.writer
-                .set_routing_state(&r.room.id, seq, from, to)
-                .await
-                .unwrap()
-        );
-        assert_eq!(r.message(seq).await.routing_state, to);
-        assert!(is_not_found(
-            r.writer.set_routing_state(&r.room.id, 99, from, to).await
-        ));
     }
 
     /// M5 (`docs/design-m5.md`, section 8.2): `add_moderator_turn` adds 1
@@ -6914,11 +6529,13 @@ mod m4_tests {
             .await
             .unwrap();
         send(writer, &row, &h, &[&a, &b]).await;
-        // An undecided message, and the reply of the human that decides it.
+        // An undecided message, and the refusal of the human that decides
+        // it, with its decision notice to `a`.
         let mut asks = draft(&row, &a, &[]);
         asks.routing_state = RoutingState::NeedsHuman;
         let asked = writer.append_message(&asks, &[]).await.unwrap().seq;
-        let reply = NewMessage {
+        let notice = NewMessage {
+            kind: MessageKind::Decision,
             reply_to: Some(asked),
             ..draft(&row, &h, &[&a])
         };
@@ -6926,14 +6543,14 @@ mod m4_tests {
             room_id: row.id.clone(),
             seq: asked,
             decided_by: h.id.clone(),
-            action: DecisionAction::Reply,
+            action: DecisionAction::Refuse,
             to: Vec::new(),
             note: None,
             decided_at: 3,
             notice_seq: None,
         };
         writer
-            .append_reply(&reply, std::slice::from_ref(&a.id), &decision)
+            .decide_gate(&decision, &[], Some(&notice), RoutingState::Dismissed)
             .await
             .unwrap();
         send_urgent(writer, &row, &h, &[&a], "now".into()).await;

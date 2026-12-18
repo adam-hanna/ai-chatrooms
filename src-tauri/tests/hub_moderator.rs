@@ -1,5 +1,4 @@
-//! Exactly one moderator, through the real hub with the gate switch on
-//! (`docs/design-m5.md`, sections 9.1, 10.2, 12.2 and 13; issue 3.1): the
+//! Exactly one moderator, through the real hub (`docs/design-m5.md`, sections 9.1, 10.2, 12.2 and 13; issue 3.1): the
 //! rules of section 13.1, `SetModerator` (an add and a replace), the replace
 //! of a moderator of an earlier version (section 13.6), the undecided
 //! messages of the human of an earlier version (section 13.8), the edit
@@ -8,11 +7,14 @@
 //! Each test runs the real hub task on a temporary database, with a manual
 //! wall clock that the hub and the store share, a recording
 //! `SupervisorLink` and a recording event sink. The test plays the
-//! supervisor. No test needs a CLI. A room of an earlier version comes from a
-//! hub with the switch off (the M4 hub), and the test then starts the hub
-//! again with the switch on. A stored fact that no command writes (a
-//! delivery state, a fault in a write) comes from a second connection to
-//! the database of the test.
+//! supervisor. No test needs a CLI. A room of an earlier version has the rows
+//! of the M4 hub (`common::earlier`): [`Earlier`] writes them with the hub
+//! writer before the first start of the hub, and its messages follow the
+//! routing rules of M2. A stored fact that no command writes (a delivery
+//! state, a fault in a write) comes from a second connection to the database
+//! of the test.
+
+mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -134,7 +136,6 @@ fn spawn(
     link: &Arc<Link>,
     sink: &Arc<RecordingSink>,
     writer: HubWriter,
-    gate: bool,
 ) -> (HubHandle, JoinHandle<()>) {
     spawn_hub_with(
         writer,
@@ -143,19 +144,17 @@ fn spawn(
         Arc::clone(sink) as Arc<dyn EventSink>,
         HubOptions {
             clock: Arc::clone(clock) as Arc<dyn WallClock>,
-            gate,
         },
     )
 }
 
-async fn open_store(dir: &Path, clock: &Arc<ManualClock>, gate: bool) -> Store {
+async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
     Store::open_with_clock(
         &dir.join(DATABASE_FILE),
         Arc::clone(clock) as Arc<dyn WallClock>,
     )
     .await
     .unwrap()
-    .with_gate(gate)
 }
 
 fn new_agent(name: &str) -> NewAgent {
@@ -236,28 +235,16 @@ impl Harness {
     /// A running room of M5 with these agents and the moderator `lead`.
     async fn moderated(agents: &[&str]) -> Self {
         let agents = agents.iter().map(|name| new_agent(name)).collect();
-        Self::start(agents, Some(moderator(LEAD, "fake", "keep order")), true).await
-    }
-
-    /// A running room of an earlier version: made by the hub with the switch
-    /// off, with these agents (one of them can be marked as the M2
-    /// moderator). The hub still runs with the switch off: call
-    /// [`Self::restart_with`].
-    async fn earlier(agents: Vec<NewAgent>) -> Self {
-        Self::start(agents, None, false).await
-    }
-
-    async fn start(agents: Vec<NewAgent>, moderator: Option<NewModerator>, gate: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::new(SystemClock.now());
-        let store = open_store(dir.path(), &clock, gate).await;
-        let mut writer = store.take_hub_writer().unwrap();
-        writer.set_gate(gate);
+        let store = open_store(dir.path(), &clock).await;
+        let writer = store.take_hub_writer().unwrap();
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
-        let (hub, task) = spawn(&store, &clock, &link, &sink, writer, gate);
+        let (hub, task) = spawn(&store, &clock, &link, &sink, writer);
+        let moderator = moderator(LEAD, "fake", "keep order");
         let snapshot = hub
-            .create_room(spec(dir.path(), agents, moderator))
+            .create_room(spec(dir.path(), agents, Some(moderator)))
             .await
             .unwrap();
         let room = store.room(&snapshot.room.id).await.unwrap().unwrap();
@@ -288,53 +275,29 @@ impl Harness {
         self.sink.take();
     }
 
-    /// A stop and a start of the core with this value of the switch:
-    /// `recover`, then a new hub task.
-    async fn restart_with(&mut self, gate: bool) {
-        let mut writer = self.stop(gate).await;
+    /// A stop and a start of the core: `recover`, then a new hub task.
+    async fn restart(&mut self) {
+        let mut writer = self.stop().await;
         writer.recover().await.unwrap();
-        self.spawn_with(writer, gate);
+        self.spawn_with(writer);
         self.hub.ready().await.unwrap();
     }
 
     /// A start of a new hub task on this writer, with no `recover`.
-    fn spawn_with(&mut self, writer: HubWriter, gate: bool) {
-        let (hub, task) = spawn(
-            &self.store,
-            &self.clock,
-            &self.link,
-            &self.sink,
-            writer,
-            gate,
-        );
+    fn spawn_with(&mut self, writer: HubWriter) {
+        let (hub, task) = spawn(&self.store, &self.clock, &self.link, &self.sink, writer);
         self.hub = hub;
         self.task = task;
     }
 
-    /// Stops the hub task and opens the store again with this value of the
-    /// switch. Returns its hub writer.
-    async fn stop(&mut self, gate: bool) -> HubWriter {
+    /// Stops the hub task and opens the store again. Returns its hub
+    /// writer.
+    async fn stop(&mut self) -> HubWriter {
         self.hub.shutdown().await;
         (&mut self.task).await.unwrap();
         self.store.close().await;
-        self.store = open_store(self.dir.path(), &self.clock, gate).await;
-        let mut writer = self.store.take_hub_writer().unwrap();
-        writer.set_gate(gate);
-        writer
-    }
-
-    async fn member(&self, name: &str) -> Member {
-        self.store
-            .members(&self.room.id)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|member| member.name == name)
-            .unwrap()
-    }
-
-    async fn id(&self, name: &str) -> MemberId {
-        self.member(name).await.id
+        self.store = open_store(self.dir.path(), &self.clock).await;
+        self.store.take_hub_writer().unwrap()
     }
 
     async fn moderators(&self) -> Vec<Member> {
@@ -381,67 +344,6 @@ impl Harness {
             .unwrap()
     }
 
-    async fn state(&self, seq: Seq) -> RoutingState {
-        self.store
-            .messages(&self.room.id, Some(seq - 1), 1, None)
-            .await
-            .unwrap()
-            .remove(0)
-            .routing_state
-    }
-
-    async fn deliveries(&self, seq: Seq) -> Vec<Delivery> {
-        self.store.deliveries(&self.room.id, seq).await.unwrap()
-    }
-
-    async fn delivery_to(&self, seq: Seq, name: &str) -> Option<Delivery> {
-        let id = self.id(name).await;
-        self.deliveries(seq)
-            .await
-            .into_iter()
-            .find(|delivery| delivery.recipient == id)
-    }
-
-    async fn room_row(&self) -> Room {
-        self.store.room(&self.room.id).await.unwrap().unwrap()
-    }
-
-    async fn room_events(&self) -> Vec<RoomEventKind> {
-        self.store
-            .room_events(&self.room.id, None, 1_000)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|event| event.kind)
-            .collect()
-    }
-
-    /// Runs SQL on a second connection to the database of the test.
-    async fn sql(&self, statements: &[String]) {
-        use sqlx::sqlite::SqliteConnectOptions;
-        let options = SqliteConnectOptions::new()
-            .filename(self.dir.path().join(DATABASE_FILE))
-            .busy_timeout(Duration::from_secs(5));
-        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
-        for statement in statements {
-            sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        pool.close().await;
-    }
-
-    /// Sets the state of the delivery of `seq` to `name`.
-    async fn set_delivery(&self, seq: Seq, name: &str, set: &str) {
-        let id = self.id(name).await;
-        self.sql(&[format!(
-            "UPDATE deliveries SET {set} WHERE room_id = '{}' AND seq = {seq} AND recipient = '{id}'",
-            self.room.id
-        )])
-        .await;
-    }
-
     /// Waits until a condition holds (the timer of the hub task runs).
     async fn until<F, Fut>(&self, what: &str, check: F)
     where
@@ -471,6 +373,194 @@ impl Harness {
             )
             .await
             .unwrap();
+    }
+}
+
+/// The reads and the SQL of a test on the rows of its room, before and after
+/// the first start of the hub.
+trait Rows {
+    fn store(&self) -> &Store;
+    fn room(&self) -> &Room;
+    fn dir(&self) -> &Path;
+
+    async fn member(&self, name: &str) -> Member {
+        self.store()
+            .members(&self.room().id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|member| member.name == name)
+            .unwrap()
+    }
+
+    async fn id(&self, name: &str) -> MemberId {
+        self.member(name).await.id
+    }
+
+    async fn state(&self, seq: Seq) -> RoutingState {
+        self.store()
+            .messages(&self.room().id, Some(seq - 1), 1, None)
+            .await
+            .unwrap()
+            .remove(0)
+            .routing_state
+    }
+
+    async fn deliveries(&self, seq: Seq) -> Vec<Delivery> {
+        self.store().deliveries(&self.room().id, seq).await.unwrap()
+    }
+
+    async fn delivery_to(&self, seq: Seq, name: &str) -> Option<Delivery> {
+        let id = self.id(name).await;
+        self.deliveries(seq)
+            .await
+            .into_iter()
+            .find(|delivery| delivery.recipient == id)
+    }
+
+    async fn room_row(&self) -> Room {
+        self.store().room(&self.room().id).await.unwrap().unwrap()
+    }
+
+    async fn room_events(&self) -> Vec<RoomEventKind> {
+        self.store()
+            .room_events(&self.room().id, None, 1_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect()
+    }
+
+    /// Runs SQL on a second connection to the database of the test.
+    async fn sql(&self, statements: &[String]) {
+        use sqlx::sqlite::SqliteConnectOptions;
+        let options = SqliteConnectOptions::new()
+            .filename(self.dir().join(DATABASE_FILE))
+            .busy_timeout(Duration::from_secs(5));
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        for statement in statements {
+            sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+    }
+
+    /// Sets the state of the delivery of `seq` to `name`.
+    async fn set_delivery(&self, seq: Seq, name: &str, set: &str) {
+        let id = self.id(name).await;
+        self.sql(&[format!(
+            "UPDATE deliveries SET {set} WHERE room_id = '{}' AND seq = {seq} AND recipient = '{id}'",
+            self.room().id
+        )])
+        .await;
+    }
+
+    async fn fault(&self, name: &str) {
+        self.sql(&[format!("INSERT INTO test_fault (name) VALUES ('{name}')")])
+            .await;
+    }
+
+    async fn no_fault(&self) {
+        self.sql(&["DELETE FROM test_fault".to_owned()]).await;
+    }
+}
+
+impl Rows for Harness {
+    fn store(&self) -> &Store {
+        &self.store
+    }
+    fn room(&self) -> &Room {
+        &self.room
+    }
+    fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// A room of an earlier version before the first start of the hub of M5:
+/// the rows of the M4 hub (`common::earlier`), with these agents (one of
+/// them can be marked as the M2 moderator). Its messages follow the routing
+/// rules of M2. [`Earlier::start`] is the first start of the core on M5.
+struct Earlier {
+    dir: tempfile::TempDir,
+    store: Store,
+    clock: Arc<ManualClock>,
+    writer: HubWriter,
+    room: Room,
+}
+
+impl Rows for Earlier {
+    fn store(&self) -> &Store {
+        &self.store
+    }
+    fn room(&self) -> &Room {
+        &self.room
+    }
+    fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Earlier {
+    async fn new(agents: Vec<NewAgent>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(SystemClock.now());
+        let store = open_store(dir.path(), &clock).await;
+        let mut writer = store.take_hub_writer().unwrap();
+        let room =
+            common::earlier::earlier_room(&mut writer, spec(dir.path(), agents, None), clock.now())
+                .await;
+        Self {
+            dir,
+            store,
+            clock,
+            writer,
+            room,
+        }
+    }
+
+    async fn agent_post(&mut self, from: &str, to: &[&str], body: &str) -> Seq {
+        common::earlier::earlier_post(&mut self.writer, &self.store, &self.room.id, from, to, body)
+            .await
+    }
+
+    async fn human_post(&mut self, to: &[&str], body: &str) -> Seq {
+        self.agent_post("human", to, body).await
+    }
+
+    async fn close(&mut self) {
+        self.writer
+            .set_room_state(&self.room.id, RoomState::Closed, None)
+            .await
+            .unwrap();
+    }
+
+    /// The first start of the core on M5: `recover`, then the hub task.
+    async fn start(mut self) -> Harness {
+        self.writer.recover().await.unwrap();
+        self.start_with_no_recover().await
+    }
+
+    /// The first start of the hub of M5 on the writer, with no `recover`.
+    async fn start_with_no_recover(self) -> Harness {
+        let link = Arc::new(Link::default());
+        let sink = Arc::new(RecordingSink::new());
+        let (hub, task) = spawn(&self.store, &self.clock, &link, &sink, self.writer);
+        hub.ready().await.unwrap();
+        let room = self.store.room(&self.room.id).await.unwrap().unwrap();
+        Harness {
+            dir: self.dir,
+            store: self.store,
+            clock: self.clock,
+            link,
+            sink,
+            hub,
+            task,
+            room,
+        }
     }
 }
 
@@ -592,8 +682,10 @@ async fn no_agent_is_marked_later() {
 /// `SetModerator` it goes to the moderator.
 #[tokio::test]
 async fn a_room_of_an_earlier_version_with_no_moderator_runs() {
-    let mut h = Harness::earlier(vec![new_agent("a"), new_agent("b")]).await;
-    h.restart_with(true).await;
+    let h = Earlier::new(vec![new_agent("a"), new_agent("b")])
+        .await
+        .start()
+        .await;
     h.all_idle().await;
     let seq = h.agent_post("a", &["b"], "please review").await;
     assert_eq!(h.state(seq).await, RoutingState::NeedsHuman);
@@ -615,8 +707,10 @@ async fn a_room_of_an_earlier_version_with_no_moderator_runs() {
 /// event `ModeratorSet`, the roster revision, the events, `member_added`.
 #[tokio::test]
 async fn set_moderator_adds_a_moderator_to_a_room_with_none() {
-    let mut h = Harness::earlier(vec![new_agent("a"), new_agent("b")]).await;
-    h.restart_with(true).await;
+    let h = Earlier::new(vec![new_agent("a"), new_agent("b")])
+        .await
+        .start()
+        .await;
     h.all_idle().await;
     let first = h.agent_post("a", &["b"], "first").await;
     let second = h.agent_post("b", &[], "second").await;
@@ -637,6 +731,15 @@ async fn set_moderator_adds_a_moderator_to_a_room_with_none() {
     assert_eq!((lead.cwd.clone(), lead.worktree_path.clone()), (None, None));
     assert_eq!(lead.joined_seq, next_seq);
     assert_eq!(lead.replace_count, 0);
+    // A decision of the owner (issue 4.1): an added moderator gets the
+    // catch-up of the last messages, as a replaced one does (section 13.4).
+    assert_eq!(
+        lead.catch_up,
+        CatchUp {
+            kind: CatchUpKind::LastMessages,
+            count: ai_chatrooms::model::DEFAULT_CATCH_UP_COUNT,
+        }
+    );
     let room = h.room_row().await;
     assert_eq!(room.roster_rev, roster_rev + 1);
     assert_eq!(lead.roster_at, room.roster_rev);
@@ -692,8 +795,10 @@ async fn set_moderator_adds_a_moderator_to_a_room_with_none() {
 #[tokio::test]
 async fn set_moderator_adds_to_a_room_with_twelve_agents_and_refuses_a_removed_name() {
     let names: Vec<String> = (0..12).map(|n| format!("a{n}")).collect();
-    let mut h = Harness::earlier(names.iter().map(|name| new_agent(name)).collect()).await;
-    h.restart_with(true).await;
+    let h = Earlier::new(names.iter().map(|name| new_agent(name)).collect())
+        .await
+        .start()
+        .await;
     h.all_idle().await;
     // `a0` leaves, and `late` comes: 12 agents again, and a removed name.
     h.hub.remove_member(h.id("a0").await).await.unwrap();
@@ -995,23 +1100,14 @@ fn fault_triggers() -> Vec<String> {
     ]
 }
 
-impl Harness {
-    async fn fault(&self, name: &str) {
-        self.sql(&[format!("INSERT INTO test_fault (name) VALUES ('{name}')")])
-            .await;
-    }
-
-    async fn no_fault(&self) {
-        self.sql(&["DELETE FROM test_fault".to_owned()]).await;
-    }
-}
-
 #[tokio::test]
 async fn a_fault_at_each_write_of_set_moderator_leaves_nothing() {
     // The add: a room with no moderator and a message that waits for the
     // human.
-    let mut h = Harness::earlier(vec![new_agent("a"), new_agent("b")]).await;
-    h.restart_with(true).await;
+    let h = Earlier::new(vec![new_agent("a"), new_agent("b")])
+        .await
+        .start()
+        .await;
     h.all_idle().await;
     h.agent_post("a", &["b"], "waits").await;
     h.sql(&fault_triggers()).await;
@@ -1075,13 +1171,13 @@ async fn a_fault_at_each_write_of_set_moderator_leaves_nothing() {
 
 /// A room of M4 with a marked agent that has a worktree, an "Always allow"
 /// rule, and a message of an agent that waits for it.
-async fn earlier_with_moderator() -> (Harness, Seq, std::path::PathBuf) {
+async fn earlier_with_moderator() -> (Earlier, Seq, std::path::PathBuf) {
     let mut lead = new_agent(LEAD);
     lead.is_moderator = true;
     lead.worktree = true;
     lead.prompt = "route the work".into();
     lead.model = Some("big".into());
-    let h = Harness::earlier(vec![lead, new_agent("a"), new_agent("b")]).await;
+    let mut h = Earlier::new(vec![lead, new_agent("a"), new_agent("b")]).await;
     let row = h.member(LEAD).await;
     assert!(row.cwd.is_some() && row.worktree_path.is_some() && row.branch.is_some());
     // The worktree folder with work in it.
@@ -1115,12 +1211,12 @@ async fn earlier_with_moderator() -> (Harness, Seq, std::path::PathBuf) {
 
 #[tokio::test]
 async fn the_moderator_of_an_earlier_version_is_replaced_at_the_first_start() {
-    let (mut h, seq, worktree) = earlier_with_moderator().await;
+    let (h, seq, worktree) = earlier_with_moderator().await;
     let old = h.member(LEAD).await;
     let rules = h.store.approval_rules(&old.id).await.unwrap();
     assert_eq!(rules.len(), 1);
 
-    h.restart_with(true).await;
+    let mut h = h.start().await;
     let lead = h.member(LEAD).await;
     assert_eq!(lead.id, old.id);
     assert_eq!(
@@ -1170,7 +1266,7 @@ async fn the_moderator_of_an_earlier_version_is_replaced_at_the_first_start() {
 
     // No second replace at the next start.
     let events = h.room_events().await.len();
-    h.restart_with(true).await;
+    h.restart().await;
     assert_eq!(h.member(LEAD).await.replace_count, 1);
     assert_eq!(h.room_events().await.len(), events);
 }
@@ -1178,12 +1274,9 @@ async fn the_moderator_of_an_earlier_version_is_replaced_at_the_first_start() {
 #[tokio::test]
 async fn the_moderator_of_an_earlier_version_is_replaced_at_a_reopen() {
     let (mut h, _seq, _worktree) = earlier_with_moderator().await;
-    h.hub
-        .set_room_state(h.room.id.clone(), RoomAction::Close)
-        .await
-        .unwrap();
+    h.close().await;
     // A closed room is not upgraded at the start.
-    h.restart_with(true).await;
+    let h = h.start().await;
     let old = h.member(LEAD).await;
     assert!(old.cwd.is_some());
     assert_eq!(old.replace_count, 0);
@@ -1223,40 +1316,13 @@ async fn the_moderator_of_an_earlier_version_is_replaced_at_a_reopen() {
     assert_eq!(last_view.permission_preset, Some(PermissionPreset::Ask));
 }
 
-/// With the switch off, the start and the reopen upgrade nothing.
-#[tokio::test]
-async fn nothing_is_upgraded_with_the_switch_off() {
-    let (mut h, seq, _worktree) = earlier_with_moderator().await;
-    let human = h.human_post(&[], "who takes this").await;
-    h.restart_with(false).await;
-    h.hub
-        .set_room_state(h.room.id.clone(), RoomAction::Close)
-        .await
-        .unwrap();
-    h.hub
-        .set_room_state(h.room.id.clone(), RoomAction::Reopen)
-        .await
-        .unwrap();
-    let lead = h.member(LEAD).await;
-    assert!(lead.cwd.is_some());
-    assert_eq!(lead.replace_count, 0);
-    assert_eq!(h.state(seq).await, RoutingState::NeedsRouting);
-    assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
-    assert!(
-        !h.room_events()
-            .await
-            .iter()
-            .any(|kind| matches!(kind, RoomEventKind::EarlierModeratorReplaced { .. }))
-    );
-}
-
 // ---------------------------------------------------------------------------
 // An undecided message of the human of an earlier version (section 13.8)
 
 /// Five messages of the human of M4 with no recipient (the M2 rule 4): the
 /// delivery to the moderator in each of its four states, and one with no
 /// delivery. Returns their seqs in that order.
-async fn human_messages_of_an_earlier_version(h: &Harness) -> [Seq; 5] {
+async fn human_messages_of_an_earlier_version(h: &mut Earlier) -> [Seq; 5] {
     let mut seqs = [0; 5];
     for (n, seq) in seqs.iter_mut().enumerate() {
         *seq = h.human_post(&[], &format!("task {n}")).await;
@@ -1285,21 +1351,19 @@ async fn human_messages_of_an_earlier_version(h: &Harness) -> [Seq; 5] {
 #[tokio::test]
 async fn an_undecided_message_of_the_human_of_an_earlier_version_becomes_a_normal_message() {
     let (mut h, agent_seq, _worktree) = earlier_with_moderator().await;
-    let seqs = human_messages_of_an_earlier_version(&h).await;
+    let seqs = human_messages_of_an_earlier_version(&mut h).await;
     let lead = h.id(LEAD).await;
-    let count_rows = async |h: &Harness| {
+    async fn count_rows(h: &impl Rows, seqs: [Seq; 5]) -> usize {
         let mut count = 0;
         for seq in seqs {
             count += h.deliveries(seq).await.len();
         }
         count
-    };
-    let rows = count_rows(&h).await;
+    }
+    let rows = count_rows(&h, seqs).await;
 
     // A start with no `recover`, so that the `in_turn` row stays.
-    let writer = h.stop(true).await;
-    h.spawn_with(writer, true);
-    h.hub.ready().await.unwrap();
+    let mut h = h.start_with_no_recover().await;
 
     let states = [
         DeliveryState::Pending,
@@ -1319,7 +1383,7 @@ async fn an_undecided_message_of_the_human_of_an_earlier_version_becomes_a_norma
     assert_eq!(h.state(seqs[4]).await, RoutingState::StoredOnly);
     // No new delivery: also the replace of section 13.6 (in the same start)
     // made no gate delivery for them.
-    assert_eq!(count_rows(&h).await, rows);
+    assert_eq!(count_rows(&h, seqs).await, rows);
     assert_eq!(h.member(LEAD).await.replace_count, 1);
     let row = h.delivery_to(agent_seq, LEAD).await.unwrap();
     assert!(row.needs_routing);
@@ -1339,8 +1403,8 @@ async fn an_undecided_message_of_the_human_of_an_earlier_version_becomes_a_norma
     }
     // A second start finds nothing.
     let before = snapshot(&h.store, &h.room).await;
-    let writer = h.stop(true).await;
-    h.spawn_with(writer, true);
+    let writer = h.stop().await;
+    h.spawn_with(writer);
     h.hub.ready().await.unwrap();
     assert_eq!(snapshot(&h.store, &h.room).await, before);
 }
@@ -1362,7 +1426,7 @@ async fn a_failed_upgrade_keeps_the_gate_closed_to_a_message_of_the_human() {
     .await;
     h.sql(&fault_triggers()).await;
     h.fault("delivery_mark").await;
-    h.restart_with(true).await;
+    let mut h = h.start().await;
     // The upgrade failed: no replace, and the messages are as they were.
     assert_eq!(h.member(LEAD).await.replace_count, 0);
     assert_eq!(h.state(waiting).await, RoutingState::NeedsRouting);
@@ -1408,7 +1472,7 @@ async fn a_failed_upgrade_keeps_the_gate_closed_to_a_message_of_the_human() {
         );
     }
     // The next start does the replace of section 13.6.
-    h.restart_with(true).await;
+    h.restart().await;
     assert_eq!(h.member(LEAD).await.replace_count, 1);
 }
 
@@ -1455,25 +1519,6 @@ async fn the_edit_rules_of_the_moderator() {
     assert_eq!(row.agent_settings(), edited);
     assert!(row.is_moderator);
     assert_eq!(row.replace_count, 0);
-}
-
-/// With the switch off, the edit of the moderator follows the M4 rules.
-#[tokio::test]
-async fn the_edit_of_the_moderator_has_the_m4_rules_with_the_switch_off() {
-    let mut lead = new_agent(LEAD);
-    lead.is_moderator = true;
-    let h = Harness::earlier(vec![lead, new_agent("a")]).await;
-    let row = h.member(LEAD).await;
-    let settings = AgentSettings {
-        role: "reviewer".into(),
-        permission_preset: PermissionPreset::Ask,
-        ..row.agent_settings()
-    };
-    h.hub
-        .edit_member(row.id.clone(), settings.clone())
-        .await
-        .unwrap();
-    assert_eq!(h.member(LEAD).await.agent_settings(), settings);
 }
 
 // ---------------------------------------------------------------------------
@@ -1586,25 +1631,32 @@ async fn the_prompt_limit_at_each_command() {
 /// 13.6, leaves each row as it was, and the next start does the step.
 #[tokio::test]
 async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
-    // A start with the switch on and no `recover`, so that only the upgrade
-    // writes rows (the first start writes `seen`).
-    async fn start(h: &mut Harness, gate: bool) {
-        let writer = h.stop(gate).await;
-        h.spawn_with(writer, gate);
+    // A start with no `recover`, so that only the upgrade writes rows.
+    async fn start(h: &mut Harness) {
+        let writer = h.stop().await;
+        h.spawn_with(writer);
         h.hub.ready().await.unwrap();
+    }
+    // The rows that the upgrade can write: each row of [`snapshot`] with no
+    // `seen` of a member. A start also writes `seen` outside the upgrade,
+    // so the baseline comes from the rows before the first start (review of
+    // PR #419, P3-4): a write of the upgrade before its fault point fails
+    // the test.
+    async fn upgrade_rows(store: &Store, room: &Room) -> String {
+        let mut members = store.members(&room.id).await.unwrap();
+        for member in &mut members {
+            member.seen = Default::default();
+        }
+        let rest = snapshot(store, room).await;
+        let rest: Vec<&str> = rest.lines().collect();
+        format!("{}\n{members:?}\n{}", rest[0], rest[2..].join("\n"))
     }
 
     // Section 13.8: messages of the human, and no moderator of an earlier
     // version to replace.
-    let mut h = Harness::earlier(vec![new_agent("a")]).await;
     let mut lead = new_agent(LEAD);
     lead.is_moderator = true;
-    let joiner = NewMember {
-        agent: lead,
-        catch_up: CatchUp::default(),
-        adopt: None,
-    };
-    h.hub.add_member(h.room.id.clone(), joiner).await.unwrap();
+    let mut h = Earlier::new(vec![new_agent("a"), lead]).await;
     let lead_id = h.id(LEAD).await;
     h.sql(&[format!(
         "UPDATE members SET cwd = NULL WHERE id = '{lead_id}'"
@@ -1617,16 +1669,23 @@ async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
         h.room.id
     )])
     .await;
-    start(&mut h, false).await;
     h.sql(&fault_triggers()).await;
-    let before = snapshot(&h.store, &h.room).await;
+    let before = upgrade_rows(&h.store, &h.room).await;
+    h.fault("delivery_mark").await;
+    let mut h = h.start_with_no_recover().await;
+    assert_eq!(
+        upgrade_rows(&h.store, &h.room).await,
+        before,
+        "the first start"
+    );
+    h.no_fault().await;
     for name in ["delivery_mark", "state"] {
         h.fault(name).await;
-        start(&mut h, true).await;
-        assert_eq!(snapshot(&h.store, &h.room).await, before, "{name}");
+        start(&mut h).await;
+        assert_eq!(upgrade_rows(&h.store, &h.room).await, before, "{name}");
         h.no_fault().await;
     }
-    start(&mut h, true).await;
+    start(&mut h).await;
     assert_eq!(h.state(waiting).await, RoutingState::Addressed);
     assert_eq!(h.state(escalated).await, RoutingState::Addressed);
 
@@ -1640,9 +1699,16 @@ async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
     )])
     .await;
     h.set_delivery(escalated, LEAD, "state = 'done'").await;
-    start(&mut h, false).await;
     h.sql(&fault_triggers()).await;
-    let before = snapshot(&h.store, &h.room).await;
+    let before = upgrade_rows(&h.store, &h.room).await;
+    h.fault("roster").await;
+    let mut h = h.start_with_no_recover().await;
+    assert_eq!(
+        upgrade_rows(&h.store, &h.room).await,
+        before,
+        "the first start"
+    );
+    h.no_fault().await;
     for name in [
         "roster",
         "member_update",
@@ -1652,11 +1718,11 @@ async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
         "event",
     ] {
         h.fault(name).await;
-        start(&mut h, true).await;
-        assert_eq!(snapshot(&h.store, &h.room).await, before, "{name}");
+        start(&mut h).await;
+        assert_eq!(upgrade_rows(&h.store, &h.room).await, before, "{name}");
         h.no_fault().await;
     }
-    start(&mut h, true).await;
+    start(&mut h).await;
     assert_eq!(h.member(LEAD).await.replace_count, 1);
     for seq in [seq, escalated] {
         assert_eq!(h.state(seq).await, RoutingState::NeedsRouting);
@@ -1672,11 +1738,11 @@ async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
 
 /// Sets the routing state of these messages by SQL: a row of an earlier
 /// version, or a failed upgrade.
-async fn set_state(h: &Harness, seqs: &[Seq], state: &str) {
+async fn set_state(h: &impl Rows, seqs: &[Seq], state: &str) {
     let list: Vec<String> = seqs.iter().map(ToString::to_string).collect();
     h.sql(&[format!(
         "UPDATE messages SET routing_state = '{state}' WHERE room_id = '{}' AND seq IN ({})",
-        h.room.id,
+        h.room().id,
         list.join(", ")
     )])
     .await;
@@ -1693,7 +1759,7 @@ async fn a_failed_step_of_section_13_8_stops_the_replace() {
     assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
     h.sql(&fault_triggers()).await;
     h.fault("convert").await;
-    h.restart_with(true).await;
+    let h = h.start().await;
     let lead = h.member(LEAD).await;
     assert_eq!((lead.replace_count, lead.cwd.is_some()), (0, true));
     assert!(
@@ -1720,15 +1786,32 @@ async fn a_failed_step_of_section_13_8_stops_the_replace() {
 }
 
 /// P2-5 (M15): the store never gives a message of the human a gate
-/// delivery. With the switch off `SetModerator` runs no step of section
-/// 13.8, so the store is the only guard here.
+/// delivery. `SetModerator` of the hub runs the step of section 13.8 first,
+/// so this test calls `HubWriter::set_moderator` itself: the store is the
+/// only guard here.
 #[tokio::test]
 async fn set_moderator_never_gives_a_message_of_the_human_a_gate_delivery() {
-    let h = Harness::earlier(vec![new_agent("a"), new_agent("b")]).await;
+    let mut h = Earlier::new(vec![new_agent("a"), new_agent("b")]).await;
     let human = h.human_post(&["a"], "a task").await;
     let agent = h.agent_post("a", &["b"], "a question").await;
     set_state(&h, &[human, agent], "needs_routing").await;
-    h.set(moderator(LEAD, "fake", "keep order")).await.unwrap();
+    // The row of an added moderator: the store sets Ask and no folder.
+    let lead = Member {
+        id: MemberId::new_v7(),
+        name: LEAD.into(),
+        role: MODERATOR_ROLE.into(),
+        is_moderator: true,
+        ..h.member("a").await
+    };
+    let event = RoomEventKind::ModeratorSet {
+        member: lead.id.clone(),
+        replaced: false,
+    };
+    let room = h.room.id.clone();
+    h.writer
+        .set_moderator(&room, &lead, false, &event)
+        .await
+        .unwrap();
     assert!(h.delivery_to(human, LEAD).await.is_none());
     assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
     let row = h.delivery_to(agent, LEAD).await.unwrap();
@@ -1752,7 +1835,7 @@ async fn set_moderator_replaces_the_moderator_of_a_paused_room() {
     assert_eq!(h.room_row().await.state, RoomState::Paused);
 }
 
-/// P3-2 (M22): with the switch on, `SetModerator` converts an undecided
+/// P3-2 (M22): `SetModerator` converts an undecided
 /// message of the human first (section 13.8).
 #[tokio::test]
 async fn set_moderator_converts_a_message_of_the_human_first() {
@@ -1781,7 +1864,7 @@ async fn the_store_refuses_set_moderator_in_a_closed_room() {
         .unwrap();
     let lead = h.member(LEAD).await;
     let before = snapshot(&h.store, &h.room).await;
-    let mut writer = h.stop(true).await;
+    let mut writer = h.stop().await;
     let event = RoomEventKind::ModeratorSet {
         member: lead.id.clone(),
         replaced: true,
@@ -1792,7 +1875,7 @@ async fn the_store_refuses_set_moderator_in_a_closed_room() {
         "{result:?}"
     );
     assert_eq!(snapshot(&h.store, &h.room).await, before);
-    h.spawn_with(writer, true);
+    h.spawn_with(writer);
 }
 
 /// P3-2 (M20): the start does not upgrade a closed room. Its message of the
@@ -1801,11 +1884,8 @@ async fn the_store_refuses_set_moderator_in_a_closed_room() {
 async fn the_start_does_not_upgrade_a_closed_room() {
     let (mut h, _agent_seq, _worktree) = earlier_with_moderator().await;
     let human = h.human_post(&[], "a task").await;
-    h.hub
-        .set_room_state(h.room.id.clone(), RoomAction::Close)
-        .await
-        .unwrap();
-    h.restart_with(true).await;
+    h.close().await;
+    let h = h.start().await;
     assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
     assert_eq!(h.member(LEAD).await.replace_count, 0);
     h.hub
@@ -1826,11 +1906,8 @@ async fn a_reopen_reports_the_counts_after_the_upgrade() {
     let (mut h, agent_seq, _worktree) = earlier_with_moderator().await;
     let human = h.human_post(&[], "an old task").await;
     set_state(&h, &[agent_seq, human], "needs_human").await;
-    h.hub
-        .set_room_state(h.room.id.clone(), RoomAction::Close)
-        .await
-        .unwrap();
-    h.restart_with(true).await;
+    h.close().await;
+    let h = h.start().await;
     assert_eq!(h.store.needs_human_count(&h.room.id).await.unwrap(), 2);
     h.sink.take();
 
@@ -1895,7 +1972,7 @@ async fn the_time_limit_never_sends_a_message_of_the_human_to_the_human() {
     let human = h.human_post(&[], "a task").await;
     h.sql(&fault_triggers()).await;
     h.fault("convert").await;
-    h.restart_with(true).await;
+    let h = h.start().await;
     assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
     h.no_fault().await;
     h.sink.take();
@@ -1932,8 +2009,7 @@ async fn the_time_limit_never_sends_a_message_of_the_human_to_the_human() {
     .await;
 }
 
-/// P3-6: `recover` with the switch on never escalates a message of the
-/// human. A gate delivery of such a message at its last attempt fails, and
+/// P3-6: `recover` never escalates a message of the human. A gate delivery of such a message at its last attempt fails, and
 /// the message becomes a normal message in the same transaction.
 #[tokio::test]
 async fn recover_never_escalates_a_message_of_the_human() {
@@ -1945,8 +2021,7 @@ async fn recover_never_escalates_a_message_of_the_human() {
         "state = 'in_turn', input_id = 'old', attempts = 2",
     )
     .await;
-    let mut writer = h.stop(true).await;
-    writer.recover().await.unwrap();
+    h.writer.recover().await.unwrap();
     assert_eq!(h.state(human).await, RoutingState::Addressed);
     let row = h.delivery_to(human, LEAD).await.unwrap();
     assert_eq!(
@@ -1959,7 +2034,6 @@ async fn recover_never_escalates_a_message_of_the_human() {
             .iter()
             .any(|kind| matches!(kind, RoomEventKind::RoutingEscalated { seq } if *seq == human))
     );
-    h.spawn_with(writer, true);
 }
 
 /// P3-5: the conversion in the claim of the moderator sends

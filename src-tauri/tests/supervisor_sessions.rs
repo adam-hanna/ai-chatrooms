@@ -42,6 +42,25 @@ use tempfile::TempDir;
 
 const PROVIDER: &str = "fake";
 
+/// The name of the moderator of each room of this file.
+const MODERATOR: &str = "moderator";
+
+/// M5 (`docs/design-m5.md`, section 13.1): the moderator of each room of
+/// this file. A create needs one. The fake moderator allows each gate item.
+fn moderator() -> ai_chatrooms::model::NewModerator {
+    ai_chatrooms::model::NewModerator {
+        name: MODERATOR.to_owned(),
+        settings: ai_chatrooms::model::ModeratorSettings {
+            provider: ProviderId::from(PROVIDER),
+            model: None,
+            effort: None,
+            prompt: "Keep the agents on the brief.".to_owned(),
+            context_policy: None,
+            compact_threshold: None,
+        },
+    }
+}
+
 /// The first line of the adopted first turn (`templates/adopt_first_turn.txt`).
 const ADOPT_TEXT: &str = "You are now a member of this room.";
 
@@ -124,7 +143,7 @@ impl Harness {
             agents,
             base_branch: None,
             settings: RoomSettings::default(),
-            moderator: None,
+            moderator: Some(moderator()),
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot
@@ -902,11 +921,20 @@ async fn start_fresh_ends_the_session_and_sends_the_start_fresh_first_turn() {
         .count();
     assert_eq!(starts, 2, "{calls:?}");
     let texts = prompts(&h.fake, &member);
-    let fresh = texts
+    let at = texts
         .iter()
-        .find(|text| text.contains(START_FRESH_TEXT))
+        .position(|text| text.contains(START_FRESH_TEXT))
         .unwrap_or_else(|| panic!("no Start fresh first turn in {texts:?}"));
-    assert!(fresh.contains("the lost task body"), "{fresh}");
+    // M5 (`docs/design-m5.md`, section 7.4): the catch-up of the first turn
+    // leaves out a message that is a `pending` delivery of the reader. The
+    // lost task comes once, as the delivery of the next turn.
+    assert!(!texts[at].contains("the lost task body"), "{}", texts[at]);
+    assert!(
+        texts[at + 1..]
+            .iter()
+            .any(|text| text.contains("the lost task body")),
+        "{texts:?}"
+    );
 
     eventually(&h.sink, "the room event Restarted", async || {
         h.sink.events().iter().any(|event| {

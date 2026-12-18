@@ -561,9 +561,15 @@ async fn a_full_save_and_a_one_provider_change_at_once_lose_no_value() {
         .iter()
         .map(|status| (status.id.to_string(), status.api_key_fallback))
         .collect();
+    // The core of `start_two` also has the provider of the moderator (M5),
+    // with the opt-in off.
     assert_eq!(
         on,
-        [(PROVIDER.to_owned(), false), (SECOND.to_owned(), true)]
+        [
+            (PROVIDER.to_owned(), false),
+            (SECOND.to_owned(), true),
+            (MODERATOR_PROVIDER.to_owned(), false)
+        ]
     );
     h.shut_down(&core).await;
 }
@@ -829,6 +835,10 @@ async fn the_shared_codex_process_serves_one_route() {
 const PROVIDER: &str = "fake";
 /// The second provider of [`Harness::start_two`].
 const SECOND: &str = "fake-two";
+/// M5 (`docs/design-m5.md`, section 13.1): the provider of the moderator of
+/// the room. It is not [`PROVIDER`], so that the route of the moderator
+/// changes no count of the provider under test.
+const MODERATOR_PROVIDER: &str = "fake-moderator";
 
 struct Harness {
     _dir: TempDir,
@@ -837,6 +847,8 @@ struct Harness {
     sink: Arc<Sink>,
     fake: FakeControl,
     provider: Arc<FakeProvider>,
+    moderator_fake: FakeControl,
+    moderator_provider: Arc<FakeProvider>,
 }
 
 impl Harness {
@@ -847,6 +859,7 @@ impl Harness {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
         let (provider, fake) = FakeProvider::new(PROVIDER);
+        let (moderator_provider, moderator_fake) = FakeProvider::new(MODERATOR_PROVIDER);
         Self {
             _dir: dir,
             data,
@@ -854,6 +867,8 @@ impl Harness {
             sink: Arc::new(Sink::default()),
             fake,
             provider,
+            moderator_fake,
+            moderator_provider,
         }
     }
 
@@ -862,12 +877,22 @@ impl Harness {
             "test",
             "0",
             &self.data,
-            vec![self.provider.clone() as Arc<dyn DriverFactory>],
+            vec![
+                self.provider.clone() as Arc<dyn DriverFactory>,
+                self.moderator_provider.clone() as Arc<dyn DriverFactory>,
+            ],
             self.sink.clone() as Arc<dyn EventSink>,
-            ProviderOptions::for_fake_providers(BTreeMap::new(), &[ProviderId::from(PROVIDER)]),
+            ProviderOptions::for_fake_providers(
+                BTreeMap::new(),
+                &[
+                    ProviderId::from(PROVIDER),
+                    ProviderId::from(MODERATOR_PROVIDER),
+                ],
+            ),
         );
         let core = Core::start_with(config).await.unwrap();
         self.fake.hold_core_token(core.weak_token());
+        self.moderator_fake.hold_core_token(core.weak_token());
         core
     }
 
@@ -881,15 +906,21 @@ impl Harness {
             vec![
                 self.provider.clone() as Arc<dyn DriverFactory>,
                 second as Arc<dyn DriverFactory>,
+                self.moderator_provider.clone() as Arc<dyn DriverFactory>,
             ],
             self.sink.clone() as Arc<dyn EventSink>,
             ProviderOptions::for_fake_providers(
                 BTreeMap::new(),
-                &[ProviderId::from(PROVIDER), ProviderId::from(SECOND)],
+                &[
+                    ProviderId::from(PROVIDER),
+                    ProviderId::from(SECOND),
+                    ProviderId::from(MODERATOR_PROVIDER),
+                ],
             ),
         );
         let core = Core::start_with(config).await.unwrap();
         self.fake.hold_core_token(core.weak_token());
+        self.moderator_fake.hold_core_token(core.weak_token());
         control.hold_core_token(core.weak_token());
         (core, control)
     }
@@ -914,7 +945,17 @@ impl Harness {
             }],
             base_branch: None,
             settings: RoomSettings::default(),
-            moderator: None,
+            moderator: Some(ai_chatrooms::model::NewModerator {
+                name: "moderator".to_owned(),
+                settings: ai_chatrooms::model::ModeratorSettings {
+                    provider: ProviderId::from(MODERATOR_PROVIDER),
+                    model: None,
+                    effort: None,
+                    prompt: String::new(),
+                    context_policy: None,
+                    compact_threshold: None,
+                },
+            }),
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot
@@ -937,8 +978,10 @@ impl Harness {
         tokio::time::timeout(WAIT, core.abort())
             .await
             .expect("no task of the core is left after the shutdown");
-        assert_eq!(self.fake.live_tasks(), 0);
-        assert_eq!(self.fake.violations(), Vec::<String>::new());
+        for fake in [&self.fake, &self.moderator_fake] {
+            assert_eq!(fake.live_tasks(), 0);
+            assert_eq!(fake.violations(), Vec::<String>::new());
+        }
     }
 }
 
