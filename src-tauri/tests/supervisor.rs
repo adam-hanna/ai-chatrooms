@@ -2961,9 +2961,12 @@ fn kinds(activity: &[ActivityEvent]) -> Vec<ActivityKind> {
 /// tool input or a tool result of a turn reaches no `turn_events` row and
 /// no activity event, also when the text deltas cut it in parts. The
 /// supervisor redacts with `BusEndpoints::redact`: a token path in the
-/// token format, and each live token of the bus also with no path (the
-/// test bus has the token `token1` for the first member). Normal paths with
-/// `/mcp/` do not change. The drawer and the export read these rows.
+/// token format, and each live token of the bus also with no path. Normal
+/// paths with `/mcp/` do not change. The drawer and the export read these
+/// rows. Issue #425: the moderator of the room starts at the same time as
+/// `a`, so the test bus can give either one its first token. The test thus
+/// reads the token of `a` after the start, and only then gives `a` the
+/// script that holds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
     let token = "c0ffee00".repeat(8);
@@ -2971,11 +2974,23 @@ async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
     let (head, tail) = url.split_at(url.find("/mc").unwrap() + 3);
     let (middle, end) = tail.split_at(10);
     let normal = "read src/mcp/server.rs and https://example.com/mcp/docs";
+    let h = Harness::start(Config::default()).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let issued = h.bus.issued(a);
+    assert_eq!(issued.len(), 1, "{issued:?}");
+    let live = issued[0]
+        .expose()
+        .strip_prefix("http://127.0.0.1:1/mcp/")
+        .unwrap()
+        .to_owned();
+    let (live_head, live_tail) = live.split_at(3);
     let steps = vec![
         FakeStep::Text(format!("my url is {head}")),
         FakeStep::Text(middle.to_owned()),
-        FakeStep::Text(format!("{end} ok, live tok")),
-        FakeStep::Text(format!("en1. {normal}")),
+        FakeStep::Text(format!("{end} ok, live {live_head}")),
+        FakeStep::Text(format!("{live_tail}. {normal}")),
         FakeStep::Event(DriverEvent::ToolCall {
             id: "t1".into(),
             name: "Bash".into(),
@@ -2985,18 +3000,11 @@ async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
         FakeStep::Event(DriverEvent::ToolResult {
             id: "t1".into(),
             ok: true,
-            summary: format!("{{\"url\":\"{url}\"}} token1"),
+            summary: format!("{{\"url\":\"{url}\"}} {live}"),
         }),
         FakeStep::End(StopReason::Completed),
     ];
-    let h = Harness::start(config_for("a", script(vec![turn(steps)]))).await;
-    let (room, ids) = h.room(&["a"]).await;
-    let a = &ids["a"];
-    h.wait_state(a, MemberState::Idle).await;
-    assert_eq!(
-        h.bus.issued(a).last().unwrap().expose(),
-        "http://127.0.0.1:1/mcp/token1"
-    );
+    h.fake.script(a, script(vec![turn(steps)]));
     let seq = h.post(&room.id, "a", "x").await;
     h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
     let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
@@ -3008,7 +3016,7 @@ async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!text.contains(&token), "{text}");
-    assert!(!text.contains("token1"), "{text}");
+    assert!(!text.contains(&live), "{text}");
     assert_eq!(
         rows[0].payload["text"],
         format!("my url is http://127.0.0.1:4100/mcp/<token> ok, live <token>. {normal}")
@@ -3023,7 +3031,7 @@ async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
         .collect::<Vec<_>>()
         .join("|");
     assert!(!activity.contains(&token), "{activity}");
-    assert!(!activity.contains("token1"), "{activity}");
+    assert!(!activity.contains(&live), "{activity}");
     assert!(activity.contains(normal), "{activity}");
     h.finish().await;
 }
