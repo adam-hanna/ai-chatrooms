@@ -934,7 +934,9 @@ describe("the moderator step (docs/design-m5.md, sections 13.3 and 14)", () => {
     expect(document.activeElement).toBe(providerSelect);
     expect(within(box).getByText(MODERATOR_MODEL_HINT)).toBeTruthy();
     expect(
-      within(box).getByText("Permissions: none. The moderator cannot edit files or run commands."),
+      within(box).getByText(
+        "Permissions: the most limited. The moderator gets no worktree, and the app denies each permission request.",
+      ),
     ).toBeTruthy();
     expect(within(box).queryByLabelText("Role")).toBeNull();
     expect(within(box).queryByLabelText("Permission preset")).toBeNull();

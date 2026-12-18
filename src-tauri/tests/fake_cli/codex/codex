@@ -66,6 +66,10 @@
 #                        started is not in the list. A request with
 #                        `serverName` gives the status of the thread.
 #   FAKE_CODEX_PROVIDER  `modelProvider` of an opened thread. Default: openai.
+#   FAKE_CODEX_SANDBOX   `sandbox` of an opened thread: a JSON value, or none
+#                        (no field). Default: see `sandbox_field`.
+#   FAKE_CODEX_CONFIG_WARNING  The summary of a `configWarning` before the
+#                        result of each open.
 #   FAKE_CODEX_REVIEWER  `approvalsReviewer` of an opened thread. Default: the
 #                        `approvalsReviewer` of the request, else `auto_review`
 #                        (the default that Codex 0.177.4 can give an account).
@@ -280,6 +284,43 @@ reviewer() {
 	fi
 	asked=$(field "$line" approvalsReviewer)
 	printf '%s' "${asked:-auto_review}"
+}
+
+# `,"sandbox":...` of an opened thread (issue #422). With
+# FAKE_CODEX_SANDBOX: that JSON, or no field for `none`. Else, as Codex
+# 0.177.4 computes the label from the permissions of the thread: a request
+# with the profile of the read limit and no `sandbox` gives `readOnly` with
+# no network; each other request gives `dangerFullAccess` (the recordings).
+sandbox_field() {
+	case "${FAKE_CODEX_SANDBOX:-}" in
+	none) return ;;
+	'') ;;
+	*)
+		printf ',"sandbox":%s' "$FAKE_CODEX_SANDBOX"
+		return
+		;;
+	esac
+	case "$line" in
+	*'"default_permissions":"aichatrooms-no-repository"'*)
+		case "$line" in
+		*'"sandbox":"'*) ;;
+		*)
+			printf ',"sandbox":{"type":"readOnly","networkAccess":false}'
+			return
+			;;
+		esac
+		;;
+	esac
+	printf ',"sandbox":{"type":"dangerFullAccess"}'
+}
+
+# With FAKE_CODEX_CONFIG_WARNING: a `configWarning` with that summary before
+# the result of each open, with no thread ID, as Codex 0.177.4 sends the
+# startup warnings of a thread (issue #422).
+config_warning() {
+	if [ -n "${FAKE_CODEX_CONFIG_WARNING:-}" ]; then
+		send "{\"method\":\"configWarning\",\"params\":{\"summary\":\"$FAKE_CODEX_CONFIG_WARNING\"}}"
+	fi
 }
 
 # The last string value of the key $2 in the line $1.
@@ -560,7 +601,8 @@ thread_open() {
 		if is_loaded "$thread"; then
 			# Codex keeps the old config: no start status.
 			printf '%s\n' "$thread" >>"$dir/loaded-resumes"
-			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalsReviewer\":\"$(reviewer)\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+			config_warning
+			send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalsReviewer\":\"$(reviewer)\",\"approvalPolicy\":\"never\"$(sandbox_field)}}"
 			return
 		fi
 		project_open || return
@@ -603,7 +645,8 @@ thread_open() {
 		;;
 	esac
 	loaded="$loaded $thread"
-	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalsReviewer\":\"$(reviewer)\",\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"dangerFullAccess\"}}}"
+	config_warning
+	send "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\",\"status\":{\"type\":\"idle\"},\"turns\":[]},\"model\":\"fake-model-a\",\"modelProvider\":\"$provider\",\"approvalsReviewer\":\"$(reviewer)\",\"approvalPolicy\":\"never\"$(sandbox_field)}}"
 	if [ "$1" = resume ]; then
 		send "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"none\",\"tokenUsage\":{\"total\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":1200,\"inputTokens\":1000,\"cachedInputTokens\":0,\"outputTokens\":200,\"reasoningOutputTokens\":0},\"modelContextWindow\":258400}},\"emittedAtMs\":1}"
 		send "{\"method\":\"thread/goal/cleared\",\"params\":{\"threadId\":\"$thread\"},\"emittedAtMs\":1}"

@@ -129,10 +129,10 @@ For a redirect and a refusal, the moderator must give a reason. The app then sen
 
 - It starts in an empty folder of the app. It gets no worktree, and the app never trusts that folder, so no settings file of a repository loads for it.
 - It runs on the preset Ask, and the app denies each permission request of the moderator at once, with no request in the approvals tray. No "Always allow" rule of the app applies to it. So it cannot edit a file.
-- A Claude Code moderator works only in its empty folder: a read outside that folder is a permission request, and the app denies it.
-- A Codex moderator can read more. On Ask, the Codex sandbox stops writes, not reads: the moderator can read each file that your user account can read, also the repository, and can run a command that only reads, with no request. It cannot write.
+- A Claude Code moderator starts in its empty folder. Claude Code asks for a read outside that folder and for most read-only commands on such a path, and the app denies each request. The allow rules of your Claude settings can allow a read with no request (below).
+- For a Codex moderator, the app sets a Codex permission profile that can read only its empty folder and the system files that programs need, and can write nothing. It also turns off the shell, the image viewer and the web search of the moderator. When Codex reports a weaker sandbox for the moderator (for example because a managed Codex configuration does not allow the profile, or the Codex CLI is too old), the moderator does not start, and its card shows the reason. Permission profiles are a Beta feature of Codex, and a live test does not prove this limit yet.
 - The allow rules in your own Claude settings (`~/.claude/settings.json`) also apply to a Claude Code moderator. Such a rule lets it act with no request.
-- The moderator reads each message between agents, so a hostile message can make it decide wrongly, and can make a Codex moderator read a file. The moderator is thus not a security boundary. Do not keep secrets where an agent CLI can read them.
+- The moderator reads each message between agents, so a hostile message can make it decide wrongly. The app sets a read limit of the CLI for a moderator on both providers. On Codex this limit is a Beta feature of the CLI, and a live test does not prove it yet. The moderator is thus not a security boundary. Do not keep secrets where an agent CLI can read them.
 
 ### The cost
 

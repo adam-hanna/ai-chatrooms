@@ -154,7 +154,7 @@ export type AgentFormProps = {
 
 /** The line of the moderator dialog in place of the preset (design-m5 15.2). */
 export const MODERATOR_PERMISSIONS_LINE =
-  "Permissions: none. The moderator cannot edit files or run commands.";
+  "Permissions: the most limited. The moderator gets no worktree, and the app denies each permission request.";
 
 /** The hint of the provider of the moderator in its Edit dialog. */
 export const MODERATOR_PROVIDER_NOTE = "To change the provider, replace the moderator.";

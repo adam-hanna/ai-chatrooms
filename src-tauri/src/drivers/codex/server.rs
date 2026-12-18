@@ -99,7 +99,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -2861,6 +2861,13 @@ struct Shared {
     /// "The login comes back"). The factory then starts a new process for
     /// the next driver, which reads the current login at its start.
     login_stale: Arc<AtomicBool>,
+    /// Issue #422: the count of `configWarning` notifications that name the
+    /// read limit ([`protocol::names_read_limit`]). Codex sends the warnings
+    /// of a thread start before its result, on the same connection, and the
+    /// warning has no thread ID. The driver of a thread with the read limit
+    /// reads the count before and after its `thread/start` or
+    /// `thread/resume` ([`AppServer::read_limit_warnings`]).
+    read_limit_warnings: AtomicU64,
 }
 
 impl Shared {
@@ -3217,6 +3224,9 @@ impl Shared {
         if self.lock().app_stop.is_some() {
             return false;
         }
+        if method == protocol::CONFIG_WARNING && protocol::names_read_limit(params) {
+            self.read_limit_warnings.fetch_add(1, Ordering::SeqCst);
+        }
         // The item goes to its member first, so that the transcript has its
         // row (#374), and the stop of the app comes after it.
         self.route_notification(method, params);
@@ -3488,6 +3498,7 @@ impl AppServer {
             tasks: tasks.clone(),
             options,
             login_stale: Arc::new(AtomicBool::new(false)),
+            read_limit_warnings: AtomicU64::new(0),
         });
         let writer_task = tasks.spawn(write_stdin(stdin, lines, backlog));
         let stderr_task = tasks.spawn(drain_stderr(stderr));
@@ -3505,6 +3516,12 @@ impl AppServer {
 
     pub(crate) fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Issue #422: the count of the `configWarning` notifications of this
+    /// process that name the read limit ([`Shared::read_limit_warnings`]).
+    pub(crate) fn read_limit_warnings(&self) -> u64 {
+        self.shared.read_limit_warnings.load(Ordering::SeqCst)
     }
 
     /// `true` after the process reported a login problem
@@ -5307,6 +5324,7 @@ mod tests {
             tasks: TaskCounter::default(),
             options: CodexOptions::default(),
             login_stale: Arc::new(AtomicBool::new(false)),
+            read_limit_warnings: AtomicU64::new(0),
         });
         (shared, lines)
     }
@@ -5527,6 +5545,7 @@ mod tests {
             tasks: TaskCounter::default(),
             options,
             login_stale: Arc::new(AtomicBool::new(false)),
+            read_limit_warnings: AtomicU64::new(0),
         });
         (shared, lines)
     }
