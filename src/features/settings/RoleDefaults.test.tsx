@@ -208,7 +208,7 @@ describe("the moderator (design-m5 15.6)", () => {
       select("Permission preset").getAttribute("aria-describedby") ?? "",
     );
     expect(presetHelp?.textContent).toContain(
-      "The moderator has no preset: it cannot edit files or run commands.",
+      "Permissions: the most limited. The moderator gets no worktree, and the app denies each permission request.",
     );
     const worktree = screen.getByRole("checkbox", { name: "Own git worktree" });
     expect(

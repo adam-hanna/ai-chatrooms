@@ -2741,6 +2741,7 @@ async fn raw_turn(
         preset: PermissionPreset::Ask,
         model: side.model.clone(),
         effort: Some(codex_proto::effort_value(Effort::Low).to_owned()),
+        read_limit: false,
     };
     let params = codex_proto::turn_start_params_with(&SessionId::from(thread), &input, &settings);
     let reply = raw

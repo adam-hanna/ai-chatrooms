@@ -18,8 +18,8 @@ use ai_chatrooms::drivers::{
 };
 use ai_chatrooms::logging::{self, LogCapture};
 use ai_chatrooms::model::{
-    CompactionCause, Effort, InputId, LaunchEnv, MemberId, PermissionPreset, Route, SessionId,
-    TurnId,
+    CompactionCause, Effort, InputId, LaunchEnv, MemberId, PermissionPreset, RepoTrust, Route,
+    SessionId, TurnId,
 };
 use ai_chatrooms::process::{
     ChildSpec, ManagedChild, ProcessError, ProcessManager, ProcessSpawner, platform,
@@ -3296,6 +3296,112 @@ async fn each_preset_goes_on_each_start_resume_and_turn() {
         }
     }
     harness.assert_clean().await;
+}
+
+/// Issue #422 (`docs/design-m5.md`, section 10.1): a folder in no repository
+/// (the launch of a moderator) gets the read limit on the start, the resume
+/// and each turn: the permission profile and the shell tool off in the
+/// thread `config`, no `sandbox`, and no `sandboxPolicy` on `turn/start`.
+#[tokio::test]
+async fn a_folder_in_no_repository_gets_the_read_limit_on_start_resume_and_turn() {
+    let harness = Harness::new(&[]).await;
+    let mut cfg = harness.config();
+    cfg.permission_preset = PermissionPreset::Ask;
+    cfg.repo_trust = RepoTrust::NoRepository;
+    let (mut driver, mut events) = harness.driver().await;
+    let session = driver.start(&cfg).await.unwrap();
+    turn(&mut driver, &mut events, "hello").await;
+    driver.shutdown().await.unwrap();
+    let (mut driver, mut events) = harness.driver().await;
+    driver.resume(&cfg, &session).await.unwrap();
+    turn(&mut driver, &mut events, "hello").await;
+    driver.shutdown().await.unwrap();
+    let opened: Vec<Value> = harness
+        .stdin()
+        .into_iter()
+        .filter(|line| line["method"] == "thread/start" || line["method"] == "thread/resume")
+        .collect();
+    assert_eq!(opened.len(), 2);
+    for line in &opened {
+        let params = &line["params"];
+        assert!(params.get("sandbox").is_none(), "{params}");
+        assert_eq!(params["approvalPolicy"], "on-request");
+        let config = &params["config"];
+        let profile = ai_chatrooms::drivers::codex::protocol::READ_LIMIT_PROFILE;
+        assert_eq!(config["default_permissions"], profile);
+        assert_eq!(
+            config["permissions"][profile]["filesystem"],
+            json!({ ":minimal": "read", ":workspace_roots": { ".": "read" } })
+        );
+        assert_eq!(config["features.shell_tool"], false);
+        assert_eq!(config["features.view_image"], false);
+        assert_eq!(config["web_search"], "disabled");
+        assert_eq!(config["features.apps"], false);
+    }
+    let turns = harness.requests("turn/start");
+    assert_eq!(turns.len(), 2);
+    for line in &turns {
+        assert!(line["params"].get("sandboxPolicy").is_none(), "{line}");
+        assert_eq!(line["params"]["approvalPolicy"], "on-request");
+    }
+    harness.assert_clean().await;
+}
+
+/// Issue #422 (review of PR #424): Codex can apply a weaker policy than the
+/// read limit with no error (a managed allow list of profiles falls back to
+/// `:workspace` with a warning; an older CLI lets a configuration profile
+/// win). The `sandbox` of the result must be `readOnly` with no network, and
+/// no `configWarning` of the open may name the profile: else the start and
+/// the resume of a thread with the read limit fail with no session. A thread
+/// with another trust does not check either.
+#[tokio::test]
+async fn a_thread_with_the_read_limit_fails_when_codex_does_not_apply_it() {
+    let fallback = "Configured value for `permission_profile` is disallowed by requirements; \
+                    falling back from `aichatrooms-no-repository` to required value `:workspace`";
+    let cases: Vec<Vec<(&str, &str)>> = vec![
+        vec![(
+            "FAKE_CODEX_SANDBOX",
+            r#"{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}"#,
+        )],
+        vec![("FAKE_CODEX_SANDBOX", r#"{"type":"dangerFullAccess"}"#)],
+        vec![(
+            "FAKE_CODEX_SANDBOX",
+            r#"{"type":"readOnly","networkAccess":true}"#,
+        )],
+        vec![("FAKE_CODEX_SANDBOX", "none")],
+        vec![("FAKE_CODEX_CONFIG_WARNING", fallback)],
+    ];
+    for vars in cases {
+        let harness = Harness::new(&vars).await;
+        let mut cfg = harness.config();
+        cfg.permission_preset = PermissionPreset::Ask;
+        cfg.repo_trust = RepoTrust::NoRepository;
+        for resume in [None, Some(SessionId::from("thread-earlier"))] {
+            let (mut driver, mut events) = harness.driver().await;
+            let error = match &resume {
+                None => driver.start(&cfg).await.unwrap_err(),
+                Some(session) => driver.resume(&cfg, session).await.unwrap_err(),
+            };
+            assert!(
+                matches!(&error, DriverError::InvalidConfig(text) if text.contains("read limit")),
+                "{vars:?} {resume:?}: {error:?}"
+            );
+            assert!(events.try_recv().is_err(), "{vars:?}");
+            assert!(matches!(
+                driver.prompt(input("hello")).await,
+                Err(DriverError::NoSession)
+            ));
+            driver.shutdown().await.unwrap();
+        }
+        // A thread of a repository keeps the legacy sandbox: no check.
+        for trust in [RepoTrust::NotTrusted, RepoTrust::Trusted] {
+            cfg.repo_trust = trust;
+            let (mut driver, _events) = harness.driver().await;
+            driver.start(&cfg).await.unwrap();
+            driver.shutdown().await.unwrap();
+        }
+        harness.assert_clean().await;
+    }
 }
 
 /// The request of the turn `text`: its events up to `PermissionRequest`.
