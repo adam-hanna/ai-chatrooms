@@ -2275,7 +2275,8 @@ impl HubWriter {
     /// `refuse` sets `dismissed`, has a decision notice and no delivery. The
     /// decision notice has the kind `decision`, `from` = the decider and
     /// `reply_to` = the decided message. `decision.notice_seq` is not read:
-    /// the store sets it.
+    /// the store sets it. The decision notice has `created_at` =
+    /// `decision.decided_at`: one time for the decision and its notice.
     ///
     /// # Errors
     ///
@@ -2300,7 +2301,7 @@ impl HubWriter {
             .collect();
         ensure_distinct(&recipients)?;
         let (room, seq) = (&decision.room_id, decision.seq);
-        let now = self.clock.now();
+        let now = decision.decided_at;
         let mut tx = rows::begin_write(&self.writer).await?;
         ensure_undecided(&mut tx, room, seq).await?;
         // 1. The decision row, with the `seq` that the decision notice gets.

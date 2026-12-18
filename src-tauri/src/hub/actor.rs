@@ -1211,8 +1211,8 @@ impl Hub {
         // holds no other member. The roster is read here one time, and the
         // claim below uses it.
         let roster = self.store.members(&room.id).await?;
-        let moderator = Some(roster.as_slice())
-            .filter(|_| !recipient.is_moderator)
+        let moderator = (!recipient.is_moderator)
+            .then_some(roster.as_slice())
             .and_then(moderator_of)
             .map(|row| row.id.clone());
         let facts = ClaimFacts {
