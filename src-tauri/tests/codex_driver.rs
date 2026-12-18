@@ -49,6 +49,16 @@ fn bus_url() -> String {
     format!("http://127.0.0.1:1/mcp/{TOKEN}")
 }
 
+/// The `tools` table of the bus entry (issue #415): the output limit of
+/// Codex for each large bus answer.
+fn large_result_tools() -> Value {
+    let limit = ai_chatrooms::drivers::codex::protocol::LARGE_RESULT_TOKEN_LIMIT;
+    json!({
+        "members": { "output_token_limit": limit },
+        "read_log": { "output_token_limit": limit },
+    })
+}
+
 fn options() -> CodexOptions {
     CodexOptions {
         request_timeout: LIMIT,
@@ -469,6 +479,7 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
                     "url": bus_url(),
                     "required": true,
                     "default_tools_approval_mode": "approve",
+                    "tools": large_result_tools(),
                 },
                 "mail": { "command": "/dev/null", "enabled": false },
                 "github": { "command": "/dev/null", "enabled": false },
@@ -1269,6 +1280,7 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
                     "url": bus_url(),
                     "required": true,
                     "default_tools_approval_mode": "approve",
+                    "tools": large_result_tools(),
                 },
                 "github": { "command": "/dev/null", "enabled": false },
                 "mail": { "command": "/dev/null", "enabled": false },
@@ -1346,6 +1358,7 @@ async fn an_untrusted_repository_opens_each_thread_with_no_project_layer() {
                     "url": bus_url(),
                     "required": true,
                     "default_tools_approval_mode": "approve",
+                    "tools": large_result_tools(),
                 },
                 "github": { "command": "/dev/null", "enabled": false },
                 "mail": { "command": "/dev/null", "enabled": false },
