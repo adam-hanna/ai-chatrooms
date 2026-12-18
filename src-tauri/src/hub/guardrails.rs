@@ -14,11 +14,12 @@ use crate::model::{
 /// # Errors
 ///
 /// [`HubError::WaitingLimit`] when the sender has `waiting_per_agent`
-/// undecided messages.
-///
-/// Stub until issue 1.1: `Ok`.
+/// undecided messages (or more: a lowered limit).
 pub fn check_waiting(waiting: usize, settings: &RoomSettings) -> Result<(), HubError> {
-    let _ = (waiting, settings);
+    let limit = settings.waiting_per_agent;
+    if waiting >= usize::try_from(limit).unwrap_or(usize::MAX) {
+        return Err(HubError::WaitingLimit { limit });
+    }
     Ok(())
 }
 
@@ -28,17 +29,30 @@ pub fn check_waiting(waiting: usize, settings: &RoomSettings) -> Result<(), HubE
 ///
 /// # Errors
 ///
-/// [`HubError::RefusedBefore`] with the `seq` of the refused message.
+/// [`HubError::RefusedBefore`] with the `seq` of the refused message. When
+/// more than one matches, the newest one.
 ///
-/// Stub until issue 1.1: `Ok`.
+/// The window is on the time of the refusal, and a [`Message`] does not
+/// carry that time. So the caller gives in `refused` only the messages of
+/// the sender that were refused since `now - REFUSED_RESEND_WINDOW`
+/// (`Store::refused_of`), and this function compares only the body and the
+/// recipients. `now` stays in the signature of the contract and is not read.
 pub fn check_refused_resend(
     body: &str,
     to: &[MemberId],
     refused: &[Message],
     now: UnixMillis,
 ) -> Result<(), HubError> {
-    let _ = (body, to, refused, now);
-    Ok(())
+    let _ = now;
+    let wanted = recipient_set(to);
+    match refused
+        .iter()
+        .filter(|message| message.body == body && recipient_set(&message.to) == wanted)
+        .max_by_key(|message| message.seq)
+    {
+        Some(message) => Err(HubError::RefusedBefore { seq: message.seq }),
+        None => Ok(()),
+    }
 }
 
 /// The window of the turn rate: one hour (PRD 7.5, "Turns per agent per
@@ -112,6 +126,12 @@ pub struct ClaimFacts {
     /// own turn limit, and no turn slot (issue 1.1). The actor sets it only
     /// with the gate switch on, so `false` gives the rules of M4.
     pub is_moderator: bool,
+    /// M5 (section 16): the active moderator of the room, with the gate
+    /// switch on. Its slot in `slots_taken` does not count for the
+    /// concurrency of another member: the moderator takes no slot. It still
+    /// counts for the budget, as each turn that runs. `None` with the switch
+    /// off, so that `claim_gate` keeps the rules of M4.
+    pub moderator: Option<MemberId>,
 }
 
 /// What the claim gate decides.
@@ -144,6 +164,15 @@ pub enum ClaimGate {
 ///   oldest start plus one hour.
 /// - The concurrency: the slots of the other members. A member that holds a
 ///   slot already does not wait for itself.
+///
+/// M5, with the gate switch on (`docs/design-m5.md`, section 16): the
+/// moderator (`is_moderator`) has its own turn limit,
+/// `moderator_turns_per_hour`, in place of `turns_per_agent_per_hour`. It
+/// takes no slot and waits for none: the concurrency does not hold it, and
+/// the slot of the moderator (`moderator`) does not hold another member.
+/// The room can thus run one turn more than `concurrent_turns` while the
+/// moderator runs. The room state and the budget hold the moderator as each
+/// member.
 pub fn claim_gate(
     member: &MemberId,
     facts: &ClaimFacts,
@@ -174,7 +203,12 @@ pub fn claim_gate(
         .filter(|start| start.saturating_add(TURN_RATE_WINDOW) > now)
         .collect();
     starts.sort_unstable();
-    let limit = usize::try_from(settings.turns_per_agent_per_hour).unwrap_or(usize::MAX);
+    let per_hour = if facts.is_moderator {
+        settings.moderator_turns_per_hour
+    } else {
+        settings.turns_per_agent_per_hour
+    };
+    let limit = usize::try_from(per_hour).unwrap_or(usize::MAX);
     if starts.len() >= limit {
         // `limit` is at least 1 (`SETTINGS_LIMITS`). A limit of 0 holds
         // until the newest start is one hour old.
@@ -184,10 +218,13 @@ pub fn claim_gate(
             .map_or(now, |start| start.saturating_add(TURN_RATE_WINDOW));
         return ClaimGate::Hold(hold(HoldReason::TurnLimit, Some(until)));
     }
+    if facts.is_moderator {
+        return ClaimGate::Open;
+    }
     let others = facts
         .slots_taken
         .iter()
-        .filter(|taken| *taken != member)
+        .filter(|taken| *taken != member && Some(*taken) != facts.moderator.as_ref())
         .count();
     let concurrent = usize::try_from(settings.concurrent_turns).unwrap_or(usize::MAX);
     if others >= concurrent {
@@ -268,6 +305,7 @@ mod tests {
             slots_taken: Vec::new(),
             pending,
             is_moderator: false,
+            moderator: None,
         }
     }
 
@@ -495,6 +533,174 @@ mod tests {
         // The member holds one of the 3 slots: 2 others.
         f.slots_taken = vec![id("a"), id("impl"), id("c")];
         assert_eq!(gate(&f, &settings), ClaimGate::Open);
+    }
+
+    // ----- M5 (`docs/design-m5.md`, sections 5.1 and 16) -----
+
+    #[test]
+    fn check_waiting_refuses_at_the_limit_and_passes_below_it() {
+        let settings = RoomSettings::default();
+        assert_eq!(settings.waiting_per_agent, 5);
+        for waiting in 0..5 {
+            assert!(check_waiting(waiting, &settings).is_ok(), "{waiting}");
+        }
+        for waiting in [5, 6, 50] {
+            assert!(matches!(
+                check_waiting(waiting, &settings),
+                Err(HubError::WaitingLimit { limit: 5 })
+            ));
+        }
+        let low = RoomSettings {
+            waiting_per_agent: 1,
+            ..RoomSettings::default()
+        };
+        assert!(check_waiting(0, &low).is_ok());
+        assert!(matches!(
+            check_waiting(1, &low),
+            Err(HubError::WaitingLimit { limit: 1 })
+        ));
+    }
+
+    /// `seq` as `sent`, with another `seq`.
+    fn refused(seq: i64, body: &str, to: &[&str]) -> Message {
+        Message {
+            seq,
+            routing_state: RoutingState::Dismissed,
+            ..sent(body, to, NOW - 10 * MINUTE)
+        }
+    }
+
+    #[test]
+    fn check_refused_resend_matches_the_body_and_the_recipients() {
+        let to = [id("reviewer"), id("tester")];
+        let rows = [
+            refused(4, "fix the bug", &["reviewer", "tester"]),
+            refused(7, "other text", &["reviewer", "tester"]),
+        ];
+        // The same body and the same set, in another order and with a
+        // repeat: refused, with the seq of the refused message.
+        let again = [id("tester"), id("reviewer"), id("tester")];
+        assert!(matches!(
+            check_refused_resend("fix the bug", &again, &rows, NOW),
+            Err(HubError::RefusedBefore { seq: 4 })
+        ));
+        assert!(matches!(
+            check_refused_resend("fix the bug", &to, &rows, NOW),
+            Err(HubError::RefusedBefore { seq: 4 })
+        ));
+        // Another body (byte for byte), another set, or no refused row: it
+        // passes.
+        for body in ["fix the bug ", "Fix the bug", "fix  the bug"] {
+            assert!(
+                check_refused_resend(body, &to, &rows, NOW).is_ok(),
+                "{body:?}"
+            );
+        }
+        for set in [
+            &[id("reviewer")][..],
+            &[id("reviewer"), id("tester"), id("human")],
+            &[],
+        ] {
+            assert!(check_refused_resend("fix the bug", set, &rows, NOW).is_ok());
+        }
+        assert!(check_refused_resend("fix the bug", &to, &[], NOW).is_ok());
+        // A message to nobody, refused, and sent again to nobody.
+        let nobody = [refused(9, "where does this go", &[])];
+        assert!(matches!(
+            check_refused_resend("where does this go", &[], &nobody, NOW),
+            Err(HubError::RefusedBefore { seq: 9 })
+        ));
+        // Two matches: the newest one.
+        let twice = [
+            refused(3, "fix the bug", &["reviewer", "tester"]),
+            refused(8, "fix the bug", &["tester", "reviewer"]),
+        ];
+        assert!(matches!(
+            check_refused_resend("fix the bug", &to, &twice, NOW),
+            Err(HubError::RefusedBefore { seq: 8 })
+        ));
+    }
+
+    fn moderator_facts(pending: u32) -> ClaimFacts {
+        ClaimFacts {
+            is_moderator: true,
+            ..facts(pending)
+        }
+    }
+
+    #[test]
+    fn the_moderator_has_its_own_turn_limit_and_not_the_agent_limit() {
+        let settings = RoomSettings::default();
+        let mut f = moderator_facts(1);
+        // 30 starts hold an agent, not the moderator.
+        f.member_turn_starts = (1..=30).map(|minute| NOW - minute * MINUTE / 2).collect();
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+        // 120 starts in the last hour hold it until the oldest is one hour
+        // old.
+        f.member_turn_starts = (0..120).map(|index| NOW - 30 * MINUTE + index).collect();
+        assert_eq!(
+            gate(&f, &settings),
+            held(
+                HoldReason::TurnLimit,
+                Some(NOW - 30 * MINUTE + TURN_RATE_WINDOW)
+            )
+        );
+        f.member_turn_starts.remove(0);
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+        // The same starts with the switch off (`is_moderator: false`): the
+        // agent limit of M4.
+        f.is_moderator = false;
+        assert!(matches!(gate(&f, &settings), ClaimGate::Hold(_)));
+    }
+
+    #[test]
+    fn the_moderator_waits_for_no_slot_and_its_slot_holds_no_other_member() {
+        let settings = RoomSettings {
+            concurrent_turns: 1,
+            ..RoomSettings::default()
+        };
+        // Each slot is taken: the moderator claims.
+        let mut f = moderator_facts(1);
+        f.slots_taken = vec![id("a")];
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+        // The slot of the moderator holds no other member.
+        let mut other = facts(1);
+        other.slots_taken = vec![id("lead")];
+        other.moderator = Some(id("lead"));
+        assert_eq!(gate(&other, &settings), ClaimGate::Open);
+        other.slots_taken.push(id("a"));
+        assert_eq!(gate(&other, &settings), held(HoldReason::RoomBusy, None));
+        // With the switch off (`moderator: None`), the M4 rule.
+        other.slots_taken = vec![id("lead")];
+        other.moderator = None;
+        assert_eq!(gate(&other, &settings), held(HoldReason::RoomBusy, None));
+    }
+
+    #[test]
+    fn the_room_state_and_the_budget_hold_the_moderator_as_each_member() {
+        let budget = RoomSettings {
+            turn_budget: Some(10),
+            ..RoomSettings::default()
+        };
+        let mut f = moderator_facts(1);
+        f.room_state = RoomState::Paused;
+        assert_eq!(gate(&f, &budget), held(HoldReason::RoomPaused, None));
+        f.room_state = RoomState::Running;
+        f.turns_used = 10;
+        assert_eq!(gate(&f, &budget), ClaimGate::PauseRoom);
+        // The turn of the moderator that runs counts for the budget of
+        // another member.
+        let mut other = facts(1);
+        other.turns_used = 9;
+        other.slots_taken = vec![id("lead")];
+        other.moderator = Some(id("lead"));
+        assert_eq!(gate(&other, &budget), held(HoldReason::RoomBusy, None));
+        // Nothing pending: the moderator is never held.
+        let nothing = ClaimFacts {
+            room_state: RoomState::Paused,
+            ..moderator_facts(0)
+        };
+        assert_eq!(gate(&nothing, &budget), ClaimGate::Open);
     }
 
     fn quiet_room() -> (Room, Vec<Member>) {

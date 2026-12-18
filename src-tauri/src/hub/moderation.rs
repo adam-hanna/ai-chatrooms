@@ -294,7 +294,11 @@ impl Hub {
             .find(|member| member.id == message.from)
             .ok_or_else(|| HubError::MemberNotFound(message.from.clone()))?;
         let moderator = moderator_of(&roster).map(|member| member.id.clone());
-        let routing = route_again(&message, sender, &roster, moderator.as_ref())?;
+        // M5 (`docs/design-m5.md`, section 16): with the gate switch on, the
+        // rules of section 4.1, so that a capped message of an agent for
+        // another agent goes to the gate. Issue 2.1 adds the decision of the
+        // human for a message that names an active agent.
+        let routing = route_again(&message, sender, &roster, moderator.as_ref(), self.gate)?;
         let recipients = members_of(&roster, &routing.recipients)?;
         let needs_human = self.store.needs_human_count(&room.id).await?;
         let mut pending = if recipients.is_empty() {
