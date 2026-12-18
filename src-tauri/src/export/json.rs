@@ -2,6 +2,13 @@
 //! with the parts of section 8.1, field names in camelCase as the bindings.
 //! The transcripts are an array of agents, each with an array of turns.
 //!
+//! Version 2 (M5, `docs/design-m5.md`, section 12.1): `members[].prompt`
+//! (`null` for the human), `routingDecisions[].noticeSeq`, and
+//! `room.turnsUsed` and `room.moderatorTurns`. A gate decision has the
+//! action `allow`, `redirect` or `refuse`, its targets in `to` and its
+//! reason in `note` (`null`: the human gave no reason). A decision notice is
+//! a message of the kind `decision`.
+//!
 //! The writer writes the object in parts (the head, one page of turns at a
 //! time, the tail), so a large room never sits in memory as a whole. Each
 //! part is valid JSON text of its place, and the file is one JSON object.
@@ -9,7 +16,7 @@
 use serde::Serialize;
 
 use super::{Cursor, FORMAT_NAME, FORMAT_VERSION, Header, Item, Names, Writer};
-use crate::model::{RoomEventKind, RoomSettings, Seq, UnixMillis};
+use crate::model::{MemberKind, RoomEventKind, RoomSettings, Seq, UnixMillis};
 use crate::store::{RoomExport, TurnExport};
 
 #[derive(Serialize)]
@@ -36,10 +43,15 @@ struct RoomJson<'a> {
     state: &'static str,
     settings: &'a RoomSettings,
     created_at: UnixMillis,
+    /// The delivery turns since the room was made.
+    turns_used: u32,
+    /// M5: the delivery turns of the moderator since moderated rooms. They
+    /// also count in `turns_used`.
+    moderator_turns: u32,
 }
 
 /// No token hash, no session ID, no vendor session ID, no status (section
-/// 8.1).
+/// 8.1). M5: the prompt of each agent (decision P19).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MemberJson<'a> {
@@ -51,6 +63,8 @@ struct MemberJson<'a> {
     provider: Option<&'a str>,
     model: Option<&'a str>,
     effort: Option<&'static str>,
+    /// The prompt of an agent; `None` for the human.
+    prompt: Option<&'a str>,
     permission_preset: Option<&'static str>,
     branch: Option<&'a str>,
     worktree_path: Option<&'a str>,
@@ -80,8 +94,12 @@ struct DecisionJson<'a> {
     decided_by: &'a str,
     action: &'static str,
     to: Vec<&'a str>,
+    /// The note of a route of M2 to M4, or the reason of a dismiss or of a
+    /// gate decision.
     note: Option<&'a str>,
     decided_at: UnixMillis,
+    /// M5: the `seq` of the decision notice of a redirect or a refusal.
+    notice_seq: Option<Seq>,
 }
 
 /// The kind and the payload of `RoomEventView` (the member fields hold
@@ -243,6 +261,8 @@ impl Writer for JsonWriter {
                 state: room.state.as_str(),
                 settings: &room.settings,
                 created_at: room.created_at,
+                turns_used: room.turns_used,
+                moderator_turns: room.moderator_turns,
             },
             members: export
                 .members
@@ -256,6 +276,7 @@ impl Writer for JsonWriter {
                     provider: member.provider.as_ref().map(|provider| provider.as_str()),
                     model: member.model.as_deref(),
                     effort: member.effort.map(|effort| effort.as_str()),
+                    prompt: (member.kind != MemberKind::Human).then_some(member.prompt.as_str()),
                     permission_preset: member.permission_preset.map(|preset| preset.as_str()),
                     branch: member.branch.as_deref(),
                     worktree_path: member.worktree_path.as_deref(),
@@ -289,6 +310,7 @@ impl Writer for JsonWriter {
                     to: decision.to.iter().map(|id| names.name(id)).collect(),
                     note: decision.note.as_deref(),
                     decided_at: decision.decided_at,
+                    notice_seq: decision.notice_seq,
                 })
                 .collect(),
             room_events: export

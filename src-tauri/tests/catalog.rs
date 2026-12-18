@@ -351,3 +351,153 @@ fn version_tested_for_a_tested_an_untested_and_a_missing_version_text() {
         assert_eq!(entry.version_tested(""), None, "{id}");
     }
 }
+
+// ---- M5: the suggestion of the moderator model (`docs/design-m5.md`, section 14) ----
+
+/// A recorded model list: each model ID with its effort levels.
+type ModelList = Vec<(String, Vec<String>)>;
+
+/// The model list of one recorded CLI output: each model ID with its effort
+/// levels. A Claude Code `initialize` answer has `models[].value` and
+/// `supportedEffortLevels`; a Codex `model/list` answer has `data[].id` and
+/// `supportedReasoningEfforts[].reasoningEffort`. An array is a model list
+/// when each item has an ID and one item has effort levels.
+fn model_lists(value: &Value, out: &mut Vec<ModelList>) {
+    match value {
+        Value::Array(items) => {
+            let models: Option<ModelList> = items
+                .iter()
+                .map(|item| {
+                    let id = item.get("id").or_else(|| item.get("value"))?.as_str()?;
+                    let mut levels: Vec<String> = Vec::new();
+                    if let Some(Value::Array(plain)) = item.get("supportedEffortLevels") {
+                        levels.extend(plain.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                    if let Some(Value::Array(objects)) = item.get("supportedReasoningEfforts") {
+                        levels.extend(
+                            objects
+                                .iter()
+                                .filter_map(|level| level["reasoningEffort"].as_str())
+                                .map(str::to_owned),
+                        );
+                    }
+                    Some((id.to_owned(), levels))
+                })
+                .collect();
+            match models {
+                Some(models)
+                    if !models.is_empty()
+                        && models.iter().any(|(_, levels)| !levels.is_empty()) =>
+                {
+                    out.push(models);
+                }
+                _ => items.iter().for_each(|item| model_lists(item, out)),
+            }
+        }
+        Value::Object(fields) => fields.values().for_each(|field| model_lists(field, out)),
+        _ => {}
+    }
+}
+
+/// Each `stdout.jsonl` under `dir`, at any depth.
+fn outputs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            outputs(&path, out);
+        } else if path.file_name().is_some_and(|name| name == "stdout.jsonl") {
+            out.push(path);
+        }
+    }
+}
+
+/// The newest recorded model list of a provider: in the fixture folder
+/// `tests/fixtures/<provider ID>-<version>` of the highest version that has
+/// one, the list of the recording with the latest `recorded` date of its
+/// `meta.json`. Returns the path of the recording and the list.
+fn newest_recorded_list(id: &ProviderId) -> Option<(std::path::PathBuf, ModelList)> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let prefix = format!("{}-", id.as_str());
+    let mut versions: Vec<(Vec<u64>, std::path::PathBuf)> = std::fs::read_dir(&fixtures)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            let name = path.file_name()?.to_str()?.to_owned();
+            let version = name.strip_prefix(&prefix)?;
+            let parts: Option<Vec<u64>> =
+                version.split('.').map(|part| part.parse().ok()).collect();
+            Some((parts?, path))
+        })
+        .collect();
+    versions.sort();
+    for (_, folder) in versions.into_iter().rev() {
+        let mut files = Vec::new();
+        outputs(&folder, &mut files);
+        let mut found: Vec<(String, std::path::PathBuf, ModelList)> = Vec::new();
+        for file in files {
+            let mut lists = Vec::new();
+            for line in std::fs::read_to_string(&file).unwrap().lines() {
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    model_lists(&value, &mut lists);
+                }
+            }
+            let Some(list) = lists.pop() else { continue };
+            let meta = file.with_file_name("meta.json");
+            let recorded = std::fs::read_to_string(&meta)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|meta| meta["recorded"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            found.push((recorded, file, list));
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if let Some((_, file, list)) = found.pop() {
+            return Some((file, list));
+        }
+    }
+    None
+}
+
+/// `docs/design-m5.md`, section 14 (decision P12): each built-in entry
+/// suggests a model for the moderator with the effort `low`. The form uses
+/// the suggestion only when the model list of the provider has that exact
+/// ID, and the effort only when the model has the level. So the model is
+/// in the newest recorded model list of its provider with the level `low`,
+/// and in the fallback list of the entry with `low` when the entry has one.
+/// The test names no model: it reads them from the files.
+#[test]
+fn each_moderator_suggestion_is_in_the_newest_recorded_model_list() {
+    let builtin = catalog::builtin().unwrap();
+    let mut count = 0;
+    for id in builtin.ids() {
+        let entry = builtin.entry(id).unwrap();
+        let suggestion = entry
+            .moderator_default
+            .as_ref()
+            .unwrap_or_else(|| panic!("{id:?} has no moderatorDefault"));
+        assert_eq!(suggestion.effort, Some(Effort::Low), "{id:?}");
+        let (file, list) =
+            newest_recorded_list(id).unwrap_or_else(|| panic!("no recorded model list of {id:?}"));
+        let levels = list
+            .iter()
+            .find(|(model, _)| *model == suggestion.model)
+            .map(|(_, levels)| levels)
+            .unwrap_or_else(|| panic!("{:?} is not in {}", suggestion.model, file.display()));
+        assert!(
+            levels.iter().any(|level| level == "low"),
+            "{:?} has no level low in {}",
+            suggestion.model,
+            file.display()
+        );
+        if !entry.fallback_models.is_empty() {
+            let model: &ModelInfo = entry
+                .fallback_models
+                .iter()
+                .find(|model| model.id == suggestion.model)
+                .unwrap_or_else(|| panic!("{:?} is not in the fallback list", suggestion.model));
+            assert!(model.effort_levels.contains(&Effort::Low), "{:?}", model.id);
+        }
+        count += 1;
+    }
+    assert!(count >= 2, "each built-in entry was checked");
+}
