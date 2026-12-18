@@ -9,8 +9,7 @@ import type { RoomSettings as Settings } from "../../bindings/RoomSettings";
 import { CoreError } from "../../core/errors";
 import { summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { SETTING_FIELDS } from "../wizard/draft";
-import { patchOf, settingError } from "./form";
+import { patchOf, ROOM_SETTING_FIELDS, settingError } from "./form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "./limits";
 import { BRIEF_NOTE, RoomSettings } from "./RoomSettings";
 
@@ -40,14 +39,14 @@ function field(label: string): HTMLInputElement {
 }
 
 const label = (key: keyof Settings): string =>
-  SETTING_FIELDS.find((item) => item.key === key)?.label ?? key;
+  ROOM_SETTING_FIELDS.find((item) => item.key === key)?.label ?? key;
 
 describe("the form", () => {
   test("starts with the brief and the settings of the room, and the brief has the focus", () => {
     renderSettings();
     expect(field("Brief").value).toBe("Fix the parser.");
     expect(document.activeElement).toBe(field("Brief"));
-    for (const item of SETTING_FIELDS) {
+    for (const item of ROOM_SETTING_FIELDS) {
       const value = DEFAULT_ROOM_SETTINGS[item.key];
       expect(field(item.label).value).toBe(value === null ? "" : String(value));
     }
@@ -86,7 +85,7 @@ describe("the form", () => {
   });
 
   test.each(
-    SETTING_FIELDS.flatMap((item) => {
+    ROOM_SETTING_FIELDS.flatMap((item) => {
       const range = SETTINGS_LIMITS[item.key];
       return [
         [item.key, String(range.min - 1)],
@@ -161,4 +160,44 @@ test("patchOf gives null with no change", () => {
   const room = { brief: "a", settings: DEFAULT_ROOM_SETTINGS };
   expect(patchOf(room, "a ", DEFAULT_ROOM_SETTINGS)).toBeNull();
   expect(patchOf(room, "b", DEFAULT_ROOM_SETTINGS)).toEqual({ brief: "b", settings: null });
+});
+
+describe("the limits of M5 (design-m5 6.2, 15.6)", () => {
+  test("the two new fields and the new label of the time limit, with their ranges", () => {
+    renderSettings();
+    expect(field("Moderator turns in one hour").value).toBe("120");
+    expect(field("Waiting messages for each agent").value).toBe("5");
+    expect(field("Time until a waiting message asks for you (seconds)").value).toBe("300");
+    expect(screen.queryByLabelText("Routing timeout (seconds)")).toBeNull();
+    const hint = (label: string) =>
+      document.getElementById(field(label).getAttribute("aria-describedby") ?? "")?.textContent;
+    expect(hint("Moderator turns in one hour")).toMatch(/ 1 to 600\.$/);
+    expect(hint("Waiting messages for each agent")).toMatch(/ 1 to 50\.$/);
+    expect(hint("Time until a waiting message asks for you (seconds)")).toBe(
+      "A message that the moderator does not decide in this time shows for you. The moderator can still decide it. 30 to 86400.",
+    );
+    expect(SETTINGS_LIMITS.moderatorTurnsPerHour).toEqual({ min: 1, max: 600 });
+    expect(SETTINGS_LIMITS.waitingPerAgent).toEqual({ min: 1, max: 50 });
+  });
+
+  test("each key of the settings has one field", () => {
+    expect(ROOM_SETTING_FIELDS.map((item) => item.key).sort()).toEqual(
+      Object.keys(DEFAULT_ROOM_SETTINGS).sort(),
+    );
+  });
+
+  test.each([
+    ["Moderator turns in one hour", "moderatorTurnsPerHour", "1", 1],
+    ["Moderator turns in one hour", "moderatorTurnsPerHour", "600", 600],
+    ["Waiting messages for each agent", "waitingPerAgent", "1", 1],
+    ["Waiting messages for each agent", "waitingPerAgent", "50", 50],
+  ] as const)("%s takes %s at its limit (%s)", async (name, key, text, value) => {
+    const { onSave } = renderSettings();
+    fireEvent.change(field(name), { target: { value: text } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    // A change of only one M5 limit is a change: the patch has it.
+    expect(onSave.mock.calls).toEqual([
+      [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, [key]: value } }],
+    ]);
+  });
 });

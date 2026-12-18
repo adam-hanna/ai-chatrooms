@@ -1,13 +1,15 @@
-// The controls of the human in the timeline (docs/design-m2.md, 11.4):
-// Route and Dismiss on a message that needs routing, Continue on a depth-cap
-// event, and Accept and Keep open on a close proposal. Each control shows the
-// error of its call near itself.
+// The controls of the human in the timeline (docs/design-m2.md, 11.4;
+// docs/design-m5.md, 15.4): Deliver, Redirect and Dismiss on a message that
+// waits at the gate, Continue on a depth-cap event, and Accept and Keep open
+// on a close proposal. Each control shows the error of its call near itself.
 
-import { type FormEvent, type JSX, useId, useState } from "react";
+import { type FormEvent, type JSX, useId, useRef, useState } from "react";
 import type { DecisionDraft } from "../../bindings/DecisionDraft";
+import type { MemberView } from "../../bindings/MemberView";
+import type { MessageView } from "../../bindings/MessageView";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
-import { charCount, NOTE_LIMIT, type Part } from "./describe";
+import { charCount, DELIVER_NONE_TEXT, NOTE_LIMIT, type Part, REASON_HINT } from "./describe";
 
 /** A line of parts. Each member name is isolated in a `bdi`. */
 export function Parts(props: { parts: readonly Part[] }): JSX.Element {
@@ -29,8 +31,26 @@ export function Parts(props: { parts: readonly Part[] }): JSX.Element {
 }
 
 /**
+ * The text of an error of the core under a control. The hub writes its texts
+ * for an agent, in lower case (design-m5 9.4). The timeline shows them as a
+ * sentence: "Decide message #10 first: …" (design-m5 15.4).
+ */
+export function controlErrorText(reason: unknown): string {
+  const text = errorText(toCoreError(reason));
+  const first = text.codePointAt(0);
+  if (first === undefined) {
+    return text;
+  }
+  const head = String.fromCodePoint(first);
+  const sentence = head.toUpperCase() + text.slice(head.length);
+  // A sentence ends with a stop, as the example of 15.4.
+  return /[.?!…]$/.test(sentence) ? sentence : `${sentence}.`;
+}
+
+/**
  * Runs one call of a control: `busy` while it runs, and its error text when
- * it rejects. A second call while one runs does nothing.
+ * it rejects. A second call while one runs does nothing: a ref holds the
+ * busy state, so two clicks before the next render send one command.
  */
 function useCall(): {
   busy: boolean;
@@ -39,11 +59,13 @@ function useCall(): {
   clear: () => void;
 } {
   const [busy, setBusy] = useState(false);
+  const running = useRef(false);
   const [error, setError] = useState<string | null>(null);
   async function run(call: () => Promise<void>): Promise<boolean> {
-    if (busy) {
+    if (running.current) {
       return false;
     }
+    running.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -51,9 +73,10 @@ function useCall(): {
       return true;
     } catch (reason) {
       // Show the text of the core. Decide on nothing in it.
-      setError(errorText(toCoreError(reason)));
+      setError(controlErrorText(reason));
       return false;
     } finally {
+      running.current = false;
       setBusy(false);
     }
   }
@@ -91,83 +114,92 @@ function Counter(props: { id: string; text: string }): JSX.Element {
   );
 }
 
-/**
- * Route and Dismiss of the human on a message that needs routing (PRD 11.2,
- * design-m2 5.4). `targets` holds the names of the members that a route can
- * name: each active agent but the sender. The hub checks each name again and
- * is the authority. A note with no visible character is no note.
- */
-export function RoutingControls(props: {
-  seq: number;
-  targets: readonly string[];
-  onDecide: (seq: number, decision: DecisionDraft) => Promise<void>;
+/** The props of `GateControls` (docs/design-m5.md, section 15.7). */
+export type GateControlsProps = {
+  message: MessageView;
+  /** The members that a redirect can name: each active agent but the sender. */
+  targets: MemberView[];
+  /** The message names an active agent that "Deliver" can deliver to. */
+  canDeliver: boolean;
+  /** The gate decision of the human. Rejects with a `CoreError`. */
+  onDecide(decision: DecisionDraft): Promise<void>;
   /** Called after a decision that the core took: the controls then go away. */
   onDone?: () => void;
-}): JSX.Element {
-  const { seq, targets, onDecide } = props;
+};
+
+/**
+ * "Deliver", "Redirect…" and "Dismiss…" of the human on a message that waits
+ * (PRD 11.2; docs/design-m5.md, sections 5.6 and 15.4). The reason is
+ * optional (decision 12): the hub tells the sender in each case. The hub
+ * checks each name and each rule again and is the authority. A reason with
+ * no visible character is no reason. While a call runs, each control is
+ * disabled, and one click sends one command.
+ */
+export function GateControls(props: GateControlsProps): JSX.Element {
+  const { message, targets, canDeliver, onDecide } = props;
+  const seq = message.seq;
   const id = useId();
-  const [open, setOpen] = useState<"route" | "dismiss" | null>(null);
+  const [open, setOpen] = useState<"redirect" | "dismiss" | null>(null);
   const [picked, setPicked] = useState<readonly string[]>([]);
-  const [note, setNote] = useState("");
   const [reason, setReason] = useState("");
   const call = useCall();
 
+  const names = targets.map((member) => member.name);
   // Only the names that can still be named (a member can leave while the form is open).
-  const chosen = picked.filter((name) => targets.includes(name));
-  const noteOver = charCount(note) > NOTE_LIMIT;
+  const chosen = picked.filter((name) => names.includes(name));
   const reasonOver = charCount(reason) > NOTE_LIMIT;
-  const canRoute = !call.busy && chosen.length > 0 && !noteOver;
-  const canDismiss = !call.busy && reason.trim().length > 0 && !reasonOver;
+  const reasonValue = reason.trim().length === 0 ? null : reason;
+  const canRedirect = !call.busy && chosen.length > 0 && !reasonOver;
+  const canDismiss = !call.busy && !reasonOver;
 
-  function toggle(form: "route" | "dismiss"): void {
+  function toggle(form: "redirect" | "dismiss"): void {
     call.clear();
     setOpen((current) => (current === form ? null : form));
   }
 
-  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    let decision: DecisionDraft;
-    if (open === "route") {
-      if (!canRoute) {
-        return;
-      }
-      // M5 (docs/design-m5.md, section 6.3): the M2 form sends the draft
-      // `redirect`. Issue 3.3 makes the M5 forms.
-      decision = {
-        action: "redirect",
-        to: [...chosen],
-        reason: note.trim().length === 0 ? null : note,
-      };
-    } else if (open === "dismiss") {
-      if (!canDismiss) {
-        return;
-      }
-      decision = { action: "refuse", reason };
-    } else {
-      return;
-    }
-    if (await call.run(() => onDecide(seq, decision))) {
+  async function decide(decision: DecisionDraft): Promise<void> {
+    if (await call.run(() => onDecide(decision))) {
       setOpen(null);
       setPicked([]);
-      setNote("");
       setReason("");
       props.onDone?.();
     }
   }
 
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (open === "redirect" && canRedirect) {
+      await decide({ action: "redirect", to: [...chosen], reason: reasonValue });
+    } else if (open === "dismiss" && canDismiss) {
+      await decide({ action: "refuse", reason: reasonValue });
+    }
+  }
+
   const errorId = `${id}-error`;
+  const reasonDescribed = `${id}-count ${id}-hint${call.error === null ? "" : ` ${errorId}`}`;
   return (
-    <div className="timeline-controls">
-      <div className="timeline-control-buttons">
+    <div className="timeline-controls timeline-gate">
+      <div className="timeline-control-buttons timeline-gate-buttons">
         <button
           type="button"
-          aria-label={`Route message #${seq}`}
-          aria-expanded={open === "route"}
-          aria-controls={open === "route" ? `${id}-form` : undefined}
-          disabled={call.busy}
-          onClick={() => toggle("route")}
+          className="primary"
+          aria-label={`Deliver message #${seq}`}
+          aria-busy={call.busy && open === null}
+          aria-describedby={canDeliver ? undefined : `${id}-deliver`}
+          disabled={call.busy || !canDeliver}
+          onClick={() => void decide({ action: "allow" })}
         >
-          Route…
+          Deliver
+        </button>
+        <button
+          type="button"
+          aria-label={`Redirect message #${seq}`}
+          aria-expanded={open === "redirect"}
+          aria-controls={open === "redirect" ? `${id}-form` : undefined}
+          disabled={call.busy}
+          onClick={() => toggle("redirect")}
+        >
+          Redirect…
         </button>
         <button
           type="button"
@@ -180,77 +212,67 @@ export function RoutingControls(props: {
           Dismiss…
         </button>
       </div>
+      {!canDeliver && (
+        <p id={`${id}-deliver`} className="hint timeline-control-hint">
+          {DELIVER_NONE_TEXT}
+        </p>
+      )}
       {open !== null && (
         <form
           id={`${id}-form`}
           className="timeline-decide"
-          aria-label={open === "route" ? `Route message #${seq}` : `Dismiss message #${seq}`}
+          aria-label={open === "redirect" ? `Redirect message #${seq}` : `Dismiss message #${seq}`}
           onSubmit={(event) => void submit(event)}
         >
-          {open === "route" ? (
-            <>
-              <fieldset className="timeline-targets" disabled={call.busy}>
-                <legend>Recipients</legend>
-                {targets.length === 0 ? (
-                  <p className="hint">No agent can get this message.</p>
-                ) : (
-                  targets.map((name) => (
-                    <label key={name} className="timeline-target">
-                      <input
-                        type="checkbox"
-                        checked={chosen.includes(name)}
-                        onChange={(event) => {
-                          const on = event.target.checked;
-                          setPicked((before) =>
-                            on ? [...before, name] : before.filter((item) => item !== name),
-                          );
-                        }}
-                      />
-                      <bdi>{name}</bdi>
-                    </label>
-                  ))
-                )}
-              </fieldset>
-              <label className="timeline-field" htmlFor={`${id}-note`}>
-                Note (optional)
-              </label>
-              <textarea
-                id={`${id}-note`}
-                rows={2}
-                value={note}
-                readOnly={call.busy}
-                aria-describedby={`${id}-count${call.error === null ? "" : ` ${errorId}`}`}
-                aria-invalid={noteOver}
-                onChange={(event) => setNote(event.target.value)}
-              />
-              <Counter id={`${id}-count`} text={note} />
-            </>
-          ) : (
-            <>
-              <label className="timeline-field" htmlFor={`${id}-reason`}>
-                Reason
-              </label>
-              <textarea
-                id={`${id}-reason`}
-                rows={2}
-                value={reason}
-                readOnly={call.busy}
-                required
-                aria-describedby={`${id}-count${call.error === null ? "" : ` ${errorId}`}`}
-                aria-invalid={reasonOver}
-                onChange={(event) => setReason(event.target.value)}
-              />
-              <Counter id={`${id}-count`} text={reason} />
-            </>
+          {open === "redirect" && (
+            <fieldset className="timeline-targets" disabled={call.busy}>
+              <legend>Recipients</legend>
+              {targets.length === 0 ? (
+                <p className="hint">No agent can get this message.</p>
+              ) : (
+                targets.map((member) => (
+                  <label key={member.id} className="timeline-target">
+                    <input
+                      type="checkbox"
+                      checked={chosen.includes(member.name)}
+                      onChange={(event) => {
+                        const on = event.target.checked;
+                        const name = member.name;
+                        setPicked((before) =>
+                          on ? [...before, name] : before.filter((item) => item !== name),
+                        );
+                      }}
+                    />
+                    <bdi>{member.name}</bdi>
+                  </label>
+                ))
+              )}
+            </fieldset>
           )}
+          <label className="timeline-field" htmlFor={`${id}-reason`}>
+            Reason (optional)
+          </label>
+          <textarea
+            id={`${id}-reason`}
+            rows={2}
+            value={reason}
+            readOnly={call.busy}
+            aria-describedby={reasonDescribed}
+            aria-invalid={reasonOver}
+            onChange={(event) => setReason(event.target.value)}
+          />
+          <Counter id={`${id}-count`} text={reason} />
+          <p id={`${id}-hint`} className="hint timeline-control-hint">
+            {REASON_HINT}
+          </p>
           <div className="timeline-control-buttons">
             <button
               type="submit"
               className="primary"
               aria-busy={call.busy}
-              disabled={open === "route" ? !canRoute : !canDismiss}
+              disabled={open === "redirect" ? !canRedirect : !canDismiss}
             >
-              {open === "route" ? "Route" : "Dismiss"}
+              {open === "redirect" ? "Redirect" : "Dismiss"}
             </button>
             <button type="button" disabled={call.busy} onClick={() => setOpen(null)}>
               Cancel

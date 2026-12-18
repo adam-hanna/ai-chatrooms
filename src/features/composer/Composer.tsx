@@ -87,8 +87,8 @@ export const SEND_TIMEOUT_TEXT =
  * timeline shows outside code (`mentions.ts`). The "To" line below the text
  * box always shows the recipients that a send gives. `@all` names each agent.
  * With a moderator in the room (an active agent with `isModerator`), a
- * message with no recipient goes to the moderator, which routes it (PRD 7.2
- * rule 4, design-m2 11.4). With no moderator, a message needs a recipient
+ * message with no recipient goes to the moderator (PRD 7.2; design-m5
+ * 15.5: the human is never gated). With no moderator, a message needs a recipient
  * (PRD 4 F4, the M1 rule). An `fyi` needs none: the hub stores it and gives
  * it to no agent (PRD 7.2 rule 2). A token that is not a member name
  * never blocks a send. It shows in the "To" line as not a recipient, with a
@@ -623,7 +623,7 @@ export function routeText(mentions: Mentions, stored: boolean, moderator: string
   if (recipients.length === 0) {
     return moderator === null
       ? NO_RECIPIENT_TEXT
-      : `To: the moderator, ${moderator}. With no name, the message goes to the moderator, which routes it.`;
+      : `To: the moderator, ${moderator}. With no name, the message goes to the moderator.`;
   }
   return `To: ${namesText(recipients)}.`;
 }

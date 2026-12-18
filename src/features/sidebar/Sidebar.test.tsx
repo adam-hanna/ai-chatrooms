@@ -50,14 +50,14 @@ describe("the rows", () => {
     [{ state: "paused", quiet: true }, "Paused"],
     [{ state: "closed", quiet: false }, "Closed"],
   ] as const)("the state label of %o is %s", (change, label) => {
-    renderSidebar([summary(change)]);
+    renderSidebar([summary({ ...change, hasModerator: true })]);
     expect(row("Review loop").textContent).toBe(`Review loop, ${label}`);
   });
 
   test("the unread count is lastSeq - readSeq; no count when it is 0", () => {
     renderSidebar([
-      summary({ id: "a", name: "Busy", lastSeq: 12, readSeq: 9 }),
-      summary({ id: "b", name: "Seen", lastSeq: 4, readSeq: 4 }),
+      summary({ id: "a", name: "Busy", lastSeq: 12, readSeq: 9, hasModerator: true }),
+      summary({ id: "b", name: "Seen", lastSeq: 4, readSeq: 4, hasModerator: true }),
     ]);
     expect(within(row("Busy")).getByTestId("unread").textContent).toBe(", 3 unread");
     expect(row("Busy").textContent).toBe("Busy, Running, 3 unread");
@@ -72,13 +72,13 @@ describe("the rows", () => {
     expect(within(row("Review loop")).getByTestId("needs-routing")).toBeTruthy();
   });
 
-  test("the badge shows the count of messages that need routing; no badge when it is 0", () => {
+  test("the badge counts the messages that wait for the human; no badge when it is 0 (design-m5 15.5)", () => {
     renderSidebar([
       summary({ id: "a", name: "Routing", needsRouting: 2 }),
       summary({ id: "b", name: "Calm", needsRouting: 0 }),
     ]);
     const badge = within(row("Routing")).getByTestId("needs-routing");
-    expect(badge.textContent).toBe(", 2 need routing");
+    expect(badge.textContent).toBe(", 2 wait for your decision");
     expect(badge.className).toContain("badge-warning");
     expect(within(row("Calm")).queryByTestId("needs-routing")).toBeNull();
   });
@@ -114,6 +114,35 @@ describe("the rows", () => {
     expect(row("Two").getAttribute("aria-current")).toBeNull();
     fireEvent.click(row("Two"));
     expect(props.onSelect).toHaveBeenCalledWith("b");
+  });
+});
+
+describe("M5 (design-m5 15.3, 15.5)", () => {
+  test("a room with no moderator has the badge No moderator; a room with one has none", () => {
+    renderSidebar([
+      summary({ id: "a", name: "Old" }),
+      summary({ id: "b", name: "Moderated", hasModerator: true, createdAt: 2 }),
+    ]);
+    const badge = within(row("Old")).getByTestId("no-moderator");
+    expect(badge.textContent).toBe(", No moderator");
+    expect(badge.className).toContain("badge-warning");
+    expect(within(row("Moderated")).queryByTestId("no-moderator")).toBeNull();
+  });
+
+  test.each([
+    [{ waiting: 1, needsRouting: 0 }, "Running"],
+    [{ waiting: 0, needsRouting: 2 }, "Running"],
+    [{ waiting: 0, needsRouting: 0 }, "Quiet"],
+  ])("a quiet room with %o shows %s", (change, label) => {
+    renderSidebar([summary({ quiet: true, hasModerator: true, ...change })]);
+    expect(row("Review loop").querySelector(".sidebar-room-state")?.textContent).toBe(`, ${label}`);
+  });
+
+  test("the badge counts only the messages that wait for the human, not those for the moderator", () => {
+    renderSidebar([summary({ hasModerator: true, waiting: 3, needsRouting: 1 })]);
+    expect(within(row("Review loop")).getByTestId("needs-routing").textContent).toBe(
+      ", 1 wait for your decision",
+    );
   });
 });
 

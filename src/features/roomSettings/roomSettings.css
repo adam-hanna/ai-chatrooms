@@ -49,6 +49,22 @@
   gap: var(--space-3);
 }
 
+/* Each field of the grid has four rows: the label, the input, the hint and
+   the error. A subgrid shares the rows of a line of fields, so a label of
+   two lines (the time limit of M5) does not move its input out of line
+   with the other inputs of the line (review of PR #411). */
+.room-settings-grid > .room-settings-field {
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  row-gap: var(--space-1);
+  align-content: start;
+}
+
+.room-settings-grid > .room-settings-field > label {
+  align-self: end;
+}
+
 .room-settings-actions {
   display: flex;
   gap: var(--space-2);
