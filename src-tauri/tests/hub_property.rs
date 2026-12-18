@@ -56,10 +56,16 @@
 //! model and adds urgent posts, the urgent claims of a steer and each end of
 //! a steer, and Delete room. The header of "M4 (#331)" gives its checks.
 //!
-//! Issue 5.2 of M5 adds the M5 operations of section 19.1 (the turns of the
-//! moderator with each decision, the replace of the moderator, the crashes in
-//! each transaction) to the same gate model. Do not add a second model of
-//! the gate.
+//! The M5 test (`docs/design-m5.md`, section 19.1; issue 5.2) uses the same
+//! model and the same runner, and adds the operations of the gate: gated
+//! sends and bursts over the claim cap, the turns of the moderator with each
+//! decision (also decisions of the human in the same turn), two turns with
+//! no decision, Continue under the order rule, the set and the replace of
+//! the moderator with the calls of the session that was replaced, rooms of
+//! an earlier version (no moderator, or a moderator of M2 that the hub
+//! replaces at its first start), and a write that fails inside each
+//! transaction of the gate (`SPLIT_TRIGGERS`). The header of "M5 (issue
+//! 5.2)" gives its checks. Do not add a second model of the gate.
 //!
 //! No assertion depends on time, and no test sleeps. Each case is
 //! deterministic for its list of operations: the M2 test gives the hub and
@@ -69,9 +75,11 @@
 //! with its operations. Set `HUB_PROPERTY_CASES` for a long run, for example
 //! `HUB_PROPERTY_CASES=5000 pnpm --dir <worktree> test:rust --test hub_property`:
 //! the sequential M1 test runs that count, and the concurrent test, the M2
-//! test, the M3 test and the M4 test each run a quarter of it.
+//! test, the M3 test, the M4 test and the M5 test each run a quarter of it.
 //! `PROPTEST_CASES` also works, but proptest applies it after this file, so
 //! each test then runs exactly that count.
+
+mod common;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
@@ -92,14 +100,15 @@ use ai_chatrooms::hub::{
 use ai_chatrooms::model::{
     ALL_MEMBERS, AdoptSession, ApprovalId, ApprovalState, CatchUp, CatchUpKind, CompactionCause,
     ContextPolicy, ContextRevs, ContextTrigger, DecisionAction, DecisionDraft, Delivery,
-    DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, MemberId, MemberKind, Message,
-    MessageDraft, MessageKind, ModeratorSettings, NewAgent, NewApproval, NewMember, NewModerator,
-    NewRoom, PauseReason, PermissionId, PostReceipt, ProviderId, RestartReason, RoomAction,
-    RoomEventKind, RoomId, RoomPatch, RoomSettings, RoomState, Route, RoutingState, Seq, SessionId,
-    SessionOrigin, SessionRowId, TurnId, TurnTrigger, UnixMillis, WaitReason,
+    DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, MemberId, MemberKind, MemberState,
+    MemberStatus, Message, MessageDraft, MessageKind, ModeratorSettings, NewAgent, NewApproval,
+    NewMember, NewModerator, NewRoom, PauseReason, PermissionId, PostReceipt, ProviderId,
+    RestartReason, RoomAction, RoomEventKind, RoomId, RoomPatch, RoomSettings, RoomState, Route,
+    RoutingState, Seq, SessionId, SessionOrigin, SessionRowId, TurnId, TurnTrigger, UnixMillis,
+    WaitReason,
 };
 use ai_chatrooms::store::{
-    DATABASE_FILE, InputOutcome, NewTurn, RecoveryReport, Store, StoreError,
+    DATABASE_FILE, InputOutcome, NewMessage, NewTurn, RecoveryReport, Store, StoreError,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -580,14 +589,45 @@ const FAULT_TRIGGERS: [&str; 3] = [
 ///
 /// M5 removed the other two: a gate decision closes the gate deliveries of
 /// its message in its own transaction, and the hub refuses the remove of the
-/// moderator (`docs/design-m5.md`, sections 5.3 and 13.4). Issue 5.2 adds
-/// the crashes in each transaction of the gate.
-const SPLIT_TRIGGERS: [&str; 2] = [
+/// moderator (`docs/design-m5.md`, sections 5.3 and 13.4).
+///
+/// Issue 5.2 adds a write that fails inside each transaction of the gate
+/// (section 19.1, `CrashIn…`). A failed write rolls back its transaction,
+/// so after the crash the store must hold each row as before the command:
+///
+/// - `decide`: the change of the decided message to `routed` or `dismissed`
+///   (`decide_gate` and Continue), after the decision row, the decision
+///   notice and the deliveries.
+/// - `needs_human`: the change of a message to `needs_human`: in
+///   `finish_inputs` after the change of its gate delivery, and at the time
+///   limit (`escalate`).
+/// - `set_moderator`: the room event of `set_moderator` (`ModeratorSet` or
+///   `EarlierModeratorReplaced`), its last write.
+/// - `convert`: the change of an undecided message of the human to a normal
+///   message (section 13.8).
+const SPLIT_TRIGGERS: [&str; 6] = [
     "CREATE TABLE test_split (name TEXT PRIMARY KEY)",
     "CREATE TRIGGER test_split_close_proposal BEFORE UPDATE OF close_proposal_seq ON rooms \
      WHEN NEW.close_proposal_seq IS NOT NULL \
        AND EXISTS (SELECT 1 FROM test_split WHERE name = 'close_proposal') \
      BEGIN SELECT RAISE(ABORT, 'test split: close_proposal'); END",
+    "CREATE TRIGGER test_split_decide BEFORE UPDATE OF routing_state ON messages \
+     WHEN NEW.routing_state IN ('routed', 'dismissed') \
+       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'decide') \
+     BEGIN SELECT RAISE(ABORT, 'test split: decide'); END",
+    "CREATE TRIGGER test_split_needs_human BEFORE UPDATE OF routing_state ON messages \
+     WHEN NEW.routing_state = 'needs_human' \
+       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'needs_human') \
+     BEGIN SELECT RAISE(ABORT, 'test split: needs_human'); END",
+    "CREATE TRIGGER test_split_set_moderator BEFORE INSERT ON room_events \
+     WHEN NEW.type IN ('moderator_set', 'earlier_moderator_replaced') \
+       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'set_moderator') \
+     BEGIN SELECT RAISE(ABORT, 'test split: set_moderator'); END",
+    "CREATE TRIGGER test_split_convert BEFORE UPDATE OF routing_state ON messages \
+     WHEN NEW.routing_state IN ('addressed', 'stored_only') \
+       AND OLD.routing_state IN ('needs_routing', 'needs_human') \
+       AND EXISTS (SELECT 1 FROM test_split WHERE name = 'convert') \
+     BEGIN SELECT RAISE(ABORT, 'test split: convert'); END",
 ];
 
 async fn install_fault_triggers(path: &Path) {
@@ -797,6 +837,80 @@ impl Harness {
             .collect::<Vec<MemberId>>();
         lock(&self.rec.rooms).extend(ids.iter().map(|id| (id.clone(), room.clone())));
         self.rec.take_seen();
+        (room, human, ids)
+    }
+
+    /// M5 (issue 5.2): writes a room of an earlier version with these
+    /// agents and these settings, with the store API of a second store on
+    /// the same file (`tests/common/earlier.rs`). With `moderator` the room
+    /// has the moderator of M2 `MODERATOR_NAME` as its last agent. The hub
+    /// does not know the room until its next start. Returns the room, the
+    /// human and the agents in the order of `agents`, then the moderator.
+    async fn earlier_room(
+        &self,
+        name: &str,
+        agents: &[String],
+        settings: RoomSettings,
+        moderator: bool,
+    ) -> (RoomId, MemberId, Vec<MemberId>) {
+        let agent = |name: &str, is_moderator: bool| NewAgent {
+            name: name.to_owned(),
+            role: if is_moderator { "moderator" } else { "worker" }.to_owned(),
+            provider: ProviderId::from("test-provider"),
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            is_moderator,
+            worktree: false,
+            permission_preset: ai_chatrooms::model::PermissionPreset::FullAuto,
+            context_policy: None,
+            compact_threshold: None,
+        };
+        let mut spec_agents: Vec<NewAgent> = agents.iter().map(|name| agent(name, false)).collect();
+        if moderator {
+            spec_agents.push(agent(MODERATOR_NAME, true));
+        }
+        let spec = NewRoom {
+            name: name.to_owned(),
+            brief: String::new(),
+            repo_path: self.dir.path().to_str().unwrap().to_owned(),
+            agents: spec_agents,
+            base_branch: None,
+            settings,
+            moderator: None,
+        };
+        let store = open_store(&self.path, self.clock.as_ref()).await;
+        let mut writer = store.take_hub_writer().unwrap();
+        let now = self
+            .clock
+            .as_ref()
+            .map_or_else(|| SystemClock.now(), |clock| clock.now());
+        let room = common::earlier::earlier_room(&mut writer, spec, now)
+            .await
+            .id;
+        drop(writer);
+        store.close().await;
+        let members = self.store().members(&room).await.unwrap();
+        let human = members
+            .iter()
+            .find(|member| member.kind == MemberKind::Human)
+            .unwrap()
+            .id
+            .clone();
+        let ids: Vec<MemberId> = agents
+            .iter()
+            .map(String::as_str)
+            .chain(moderator.then_some(MODERATOR_NAME))
+            .map(|agent| {
+                members
+                    .iter()
+                    .find(|member| member.name == agent)
+                    .unwrap()
+                    .id
+                    .clone()
+            })
+            .collect();
+        lock(&self.rec.rooms).extend(ids.iter().map(|id| (id.clone(), room.clone())));
         (room, human, ids)
     }
 
@@ -1174,9 +1288,12 @@ fn case() -> impl Strategy<Value = Case> {
 // connection of the test reads. It reads no model, so that a wrong model
 // cannot hide a broken rule.
 //
-// Issue 5.2 extends this model: the turns of the moderator with each
-// decision, the replace of the moderator (`replaced`, and `moderator` set to
-// the new member), and the crashes in each transaction of the gate.
+// - `set_moderator`: the gate part of `SetModerator` (sections 10.2 and
+//   13.4): an add or a replace, and the gate delivery of each waiting
+//   message. A replaced session (`replaced`) gets the paths of section 10.2
+//   in `finish`, `recover` and `decide_checks`.
+// - `convert_human`: section 13.8, an undecided message of the human of an
+//   earlier version becomes a normal message.
 
 /// Section 5.2: the claim of the moderator shows at most this many bytes of
 /// the body of a gate item, and counts only these bytes in `CLAIM_LIMIT`.
@@ -1344,8 +1461,10 @@ struct GateModel {
     /// the hub refuses its remove.
     moderator: Option<usize>,
     removed: Vec<bool>,
-    /// The session of the agent was replaced (section 10.2). No operation of
-    /// issue 4.1 sets it: issue 5.2 adds the replace of the moderator.
+    /// The session of the agent was replaced (section 10.2): its open session
+    /// row has a lower `replace_count` than its member row. The M2 runner
+    /// sets it from its own model of the two rows (`Runner2::sync_replaced`)
+    /// after each replace and each change of a session row.
     replaced: Vec<bool>,
     /// Index `seq - 1`.
     messages: Vec<GateMsg>,
@@ -1919,6 +2038,11 @@ impl GateModel {
         reason: Option<&str>,
         closed: bool,
     ) -> Result<(DecisionAction, Vec<Who>, Option<String>), String> {
+        // Section 10.2: a session that was replaced decides nothing. The hub
+        // refuses it before each check of section 5.3.
+        if matches!(by, Who::Agent(agent) if self.replaced[agent]) {
+            return Err("SessionReplaced".to_owned());
+        }
         // 1. The caller.
         if matches!(by, Who::Agent(agent) if self.removed[agent]) {
             return Err("MemberNotFound".to_owned());
@@ -2212,6 +2336,64 @@ impl GateModel {
         }
         Ok(())
     }
+
+    /// The gate part of `SetModerator` (sections 10.2 and 13.4), in one step:
+    /// an add (the room has no active moderator) makes a new agent the
+    /// moderator; a replace keeps the agent. Each undecided message of an
+    /// agent goes to `needs_routing`, and its gate delivery to the moderator
+    /// is new: no row gives a new `pending` row; a `pending`, `done` or
+    /// `failed` row becomes `pending` with no attempt and no re-flag; an
+    /// `in_turn` row does not change (it returns through the finish of the
+    /// old turn). Returns the moderator and the waiting messages, in `seq`
+    /// order.
+    fn set_moderator(&mut self) -> (usize, Vec<Seq>) {
+        let moderator = match self.active_moderator() {
+            Some(moderator) => moderator,
+            None => {
+                let agent = self.add_agent();
+                self.moderator = Some(agent);
+                agent
+            }
+        };
+        let waiting: Vec<Seq> = (1..=self.len())
+            .filter(|seq| matches!(self.msg(*seq).from, Who::Agent(_)) && self.is_undecided(*seq))
+            .collect();
+        for seq in &waiting {
+            self.msg_mut(*seq).routing = RoutingState::NeedsRouting;
+            let del = self
+                .deliveries
+                .entry((*seq, moderator))
+                .or_insert_with(|| GateDel::new(true));
+            if del.state != DeliveryState::InTurn {
+                *del = GateDel::new(true);
+            }
+        }
+        (moderator, waiting)
+    }
+
+    /// Section 13.8: each undecided message of the human of an earlier
+    /// version becomes a normal message. Its deliveries lose the mark of a
+    /// gate delivery and keep their state. The message is `addressed` with a
+    /// delivery, else `stored_only`. Returns the changed messages.
+    fn convert_human(&mut self) -> Vec<Seq> {
+        let human: Vec<Seq> = (1..=self.len())
+            .filter(|seq| self.msg(*seq).from == Who::Human && self.is_undecided(*seq))
+            .collect();
+        for seq in &human {
+            let mut any = false;
+            for (_, del) in self.deliveries.range_mut((*seq, 0)..(*seq + 1, 0)) {
+                del.needs_routing = false;
+                del.reflagged = false;
+                any = true;
+            }
+            self.msg_mut(*seq).routing = if any {
+                RoutingState::Addressed
+            } else {
+                RoutingState::StoredOnly
+            };
+        }
+        human
+    }
 }
 
 /// The answer of a command, by name, for the comparison with the model.
@@ -2246,6 +2428,8 @@ fn error_name(error: &HubError) -> String {
         HubError::ReasonRequired => "ReasonRequired".to_owned(),
         HubError::WaitingLimit { .. } => "WaitingLimit".to_owned(),
         HubError::RefusedBefore { seq } => format!("RefusedBefore({seq})"),
+        HubError::SessionReplaced => "SessionReplaced".to_owned(),
+        HubError::Store(_) => "Store".to_owned(),
         other => format!("another error: {other:?}"),
     }
 }
@@ -2303,6 +2487,11 @@ struct GateRows {
     decisions: Vec<GateDecisionRow>,
     /// The room events of the gate, in the order of their IDs.
     events: Vec<GateEvent>,
+    /// The ID of each `RoutingEscalated`, with its message.
+    escalated_at: Vec<(i64, Seq)>,
+    /// The ID of each set of the moderator (`ModeratorSet`,
+    /// `EarlierModeratorReplaced`).
+    sets: Vec<i64>,
 }
 
 impl GateRows {
@@ -2343,14 +2532,30 @@ impl GateRows {
             .fetch_all(&mut *raw)
             .await
             .unwrap();
-        let events: Vec<(String, Option<Seq>)> = sqlx::query_as(
-            "SELECT type, json_extract(payload_json, '$.seq') FROM room_events \
-             WHERE room_id = ? AND type IN ('routing_escalated', 'continued') ORDER BY id",
+        let all: Vec<(i64, String, Option<Seq>)> = sqlx::query_as(
+            "SELECT id, type, json_extract(payload_json, '$.seq') FROM room_events \
+             WHERE room_id = ? AND type IN ('routing_escalated', 'continued', \
+               'moderator_set', 'earlier_moderator_replaced') ORDER BY id",
         )
         .bind(room)
         .fetch_all(&mut *raw)
         .await
         .unwrap();
+        let sets: Vec<i64> = all
+            .iter()
+            .filter(|(_, kind, _)| kind.ends_with("moderator_set") || kind.ends_with("replaced"))
+            .map(|(id, _, _)| *id)
+            .collect();
+        let escalated_at: Vec<(i64, Seq)> = all
+            .iter()
+            .filter(|(_, kind, _)| kind == "routing_escalated")
+            .map(|(id, _, seq)| (*id, seq.unwrap()))
+            .collect();
+        let events: Vec<(String, Option<Seq>)> = all
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "routing_escalated" || kind == "continued")
+            .map(|(_, kind, seq)| (kind, seq))
+            .collect();
         let ids = |text: &str| serde_json::from_str::<Vec<String>>(text).unwrap();
         Self {
             members: members
@@ -2398,6 +2603,8 @@ impl GateRows {
                         .unwrap_or_else(|| panic!("a room event of the gate: {kind}"))
                 })
                 .collect(),
+            escalated_at,
+            sets,
         }
     }
 
@@ -2409,6 +2616,10 @@ impl GateRows {
 
     fn is_moderator(&self, member: &str) -> bool {
         self.members.get(member).is_some_and(|row| row.1)
+    }
+
+    fn is_active_moderator(&self, member: &str) -> bool {
+        self.members.get(member).is_some_and(|row| row.1 && !row.2)
     }
 
     fn is_active_agent(&self, member: &str) -> bool {
@@ -2454,11 +2665,33 @@ fn check_gate_rows(rows: &GateRows, end: bool, step: &str) {
             !(human && count > 0),
             "{step}: the message {seq} of the human has a decision"
         );
-        // After the drain no message waits for the moderator.
+        // Invariant 5: after the drain no message waits for the moderator.
+        // The M2 runner also lets the human decide each message, and checks
+        // that none stays in `needs_human` (`check_no_waiting`).
         assert!(
             !(end && row.state == "needs_routing"),
             "{step}: after the drain message {seq} is needs_routing, not decided or needs_human"
         );
+        // Invariant 7: the gate delivery follows the state, at each commit.
+        // An undecided message in `needs_routing` has a gate delivery to the
+        // active moderator that is `pending` or `in_turn`. So an undecided
+        // message with a `done` or `failed` gate delivery, or with none, is
+        // `needs_human`.
+        if !decided && row.state == "needs_routing" {
+            let live: Vec<&GateDelRow> = rows
+                .deliveries
+                .iter()
+                .filter(|del| {
+                    del.seq == seq
+                        && del.needs_routing
+                        && ["pending", "in_turn"].contains(&del.state.as_str())
+                })
+                .collect();
+            assert!(
+                live.len() == 1 && rows.is_active_moderator(&live[0].recipient),
+                "{step}: message {seq} is needs_routing with no decision, and its live gate deliveries are {live:?}"
+            );
+        }
     }
     for decision in &rows.decisions {
         let decided = message(decision.seq);
@@ -2556,25 +2789,44 @@ fn check_gate_rows(rows: &GateRows, end: bool, step: &str) {
             );
         }
     }
-    // One `RoutingEscalated` at most for each message, and only for a
-    // message of an agent that went to `needs_human`, or that the human
-    // decided later.
-    let mut escalated = BTreeSet::new();
-    for event in &rows.events {
-        if let GateEvent::Escalated(seq) = event {
+    // A `RoutingEscalated` only for a message of an agent that went to
+    // `needs_human`, or that was decided later. A set of the moderator sends
+    // each waiting message to it again (section 13.4): then a message can be
+    // `needs_routing` after its event, and escalate one more time. With no
+    // set after it, a message has one `RoutingEscalated` at most.
+    let mut escalated: BTreeMap<Seq, i64> = BTreeMap::new();
+    for (id, seq) in &rows.escalated_at {
+        let set_after = |since: i64| rows.sets.iter().any(|set| *set > since);
+        if let Some(earlier) = escalated.insert(*seq, *id) {
             assert!(
-                escalated.insert(*seq),
-                "{step}: two RoutingEscalated events for message {seq}"
-            );
-            let row = message(*seq);
-            assert!(
-                rows.kind(&row.from) == "agent"
-                    && ["needs_human", "routed", "dismissed"].contains(&row.state.as_str()),
-                "{step}: RoutingEscalated for message {seq}, which is {} from {}",
-                row.state,
-                row.from
+                rows.sets.iter().any(|set| *set > earlier && set < id),
+                "{step}: two RoutingEscalated events for message {seq} with no set of the moderator between them"
             );
         }
+        let row = message(*seq);
+        let state_ok = ["needs_human", "routed", "dismissed"].contains(&row.state.as_str())
+            || (row.state == "needs_routing" && set_after(*id));
+        assert!(
+            rows.kind(&row.from) == "agent" && state_ok,
+            "{step}: RoutingEscalated for message {seq}, which is {} from {}",
+            row.state,
+            row.from
+        );
+    }
+}
+
+/// Invariant 5 of section 19.1, the half of the human: after a drain in which
+/// the human decided each waiting message, no message is `needs_routing` or
+/// `needs_human`. A message in `needs_human` that the human cannot decide
+/// stays, and fails here.
+fn check_no_waiting(rows: &GateRows, step: &str) {
+    for row in &rows.messages {
+        assert!(
+            !["needs_routing", "needs_human"].contains(&row.state.as_str()),
+            "{step}: after the drain message {} is {}, not decided",
+            row.seq,
+            row.state
+        );
     }
 }
 
@@ -5148,33 +5400,213 @@ enum Op2 {
     Delete {
         close: bool,
     },
+    // M5 (issue 5.2; `docs/design-m5.md`, section 19.1). The test plays the
+    // moderator, the human and the supervisor of a replace.
+    /// An agent that is not the moderator sends to agents, to nobody, or to
+    /// a mix with the moderator and the human.
+    GatedSend {
+        from: usize,
+        to: Vec<To>,
+        reply_to: Option<u8>,
+    },
+    /// `count` gated sends of the agents that are not the moderator, then
+    /// with `plain` a message of the human to the moderator, then one turn of
+    /// the moderator with `steps` (section 5.2: the claim takes the first
+    /// `MAX_GATE_ITEMS` gate rows and the plain row after them).
+    Burst {
+        count: u8,
+        plain: bool,
+        steps: Vec<Step5>,
+    },
+    /// One turn of the moderator: the claim, with `advance` the clock passes
+    /// the time limit while the turn runs, then each step in its order (a
+    /// decision of the moderator or of the human on an item of the batch,
+    /// or no decision), then the finish with `outcome`. A turn with an
+    /// undecided item and `Done` is also the end of a turn that the human
+    /// stopped (`ModeratorStop`, section 4.3).
+    ModeratorTurn {
+        steps: Vec<Step5>,
+        advance: Option<u8>,
+        outcome: Outcome,
+    },
+    /// Two turns of the moderator in a row that decide nothing: the
+    /// re-flag, then the change to `needs_human` (sections 4.3 and 5.5).
+    UndecidedTurns,
+    /// Continue of a capped message under the order rule (section 16): `b`
+    /// sends a gated message to `a` (it waits), `a` sends to `b` and the
+    /// human allows it, `b` sends to `a` in the turn of that delivery (over
+    /// the depth cap 1), Continue of it (`DecideEarlierFirst`), the human
+    /// allows the first message, and Continue again.
+    OrderedContinue {
+        a: usize,
+        b: usize,
+    },
+    /// `SetModerator` (section 13.4): an add in a room with no moderator,
+    /// else a replace. `during_turn`: a turn of the moderator runs. `twice`:
+    /// a second replace before `NewSession`. `advance`: then the clock
+    /// passes a step (the new deadline of each waiting message).
+    SetModerator {
+        during_turn: bool,
+        twice: bool,
+        advance: Option<u8>,
+    },
+    /// The supervisor starts the session of the moderator after a replace
+    /// (section 10.2, step 4): the old turn ends, the old row ends, a new
+    /// row opens with the `replace_count` of the member, and the actor
+    /// claims.
+    NewSession,
+    /// The stored state of the moderator: 0 `error`, 1 `held`, 2 `idle`.
+    ModeratorDown {
+        state: u8,
+    },
+    /// The session of the moderator claims (also one that was replaced).
+    OldSessionClaim,
+    /// The session of the moderator decides an undecided message.
+    OldSessionDecide {
+        pick: u8,
+        choice: Choice,
+    },
+    /// The session of the moderator sends.
+    OldSessionSend {
+        to: Vec<To>,
+    },
+    /// The session of the moderator finishes the turn that it had.
+    OldSessionFinish {
+        outcome: Outcome,
+    },
+    /// With `send` a gated send first, then a claim of the moderator with no
+    /// finish: the next operations meet an `in_turn` gate delivery (review
+    /// of PR #423, P2-5). `then` picks a command that meets it at once:
+    /// Pause and Resume, Close and Reopen, a remove (two of six), a crash,
+    /// or Pause.
+    ModeratorClaim {
+        send: bool,
+        then: Option<(u8, u8)>,
+    },
+    /// A gated send, a claim of the moderator, `SetModerator`, then the
+    /// finish of the old turn with `outcome`, or with `None` a crash and
+    /// `recover` (invariant 10 with each outcome; review of PR #423,
+    /// P2-2).
+    ReplaceInTurn {
+        outcome: Option<Outcome>,
+    },
+    /// The refused resend of section 5.1: a gated send that the human
+    /// refuses, the same body to the same members after the duplicate
+    /// window (`RefusedBefore`), then after more than one hour (accepted).
+    /// Review of PR #423, P2-3.
+    RefusedResend {
+        reason: bool,
+    },
+    /// A gated send, then three turns of the moderator that end with a
+    /// counted retry: the gate delivery fails and its message goes to
+    /// `needs_human`. With `crash`, two such turns, a claim, then a crash:
+    /// `recover` fails it at its last attempt. Review of PR #423, P2-4.
+    CountedTurns {
+        crash: bool,
+    },
 }
 
-/// A command with two writes, for `Op2::Split`. Issue 5.2 adds the crashes
-/// in each transaction of the gate.
+/// One step of `Op2::ModeratorTurn`: the moderator (or with `human` the
+/// human) decides the item `pick` of the batch with `choice`, or does
+/// nothing.
+#[derive(Debug, Clone)]
+struct Step5 {
+    human: bool,
+    pick: u8,
+    choice: Option<Choice>,
+}
+
+/// A command with two writes, for `Op2::Split`, and (issue 5.2) a write that
+/// fails inside each transaction of the gate. The flag of the command makes
+/// that write fail, then the hub crashes (`SPLIT_TRIGGERS`).
 #[derive(Debug, Clone)]
 enum Split {
     /// The close proposal of the moderator, and the write of the proposal
     /// fails after its message.
     ProposeClose,
+    /// A gate decision (`CrashInDecide`): the change of the state fails
+    /// after the decision row, the decision notice and the deliveries.
+    Decide {
+        by: Caller,
+        pick: u8,
+        choice: Choice,
+    },
+    /// `SetModerator` (`CrashInSetModerator`): its room event fails after
+    /// the member row and the gate deliveries.
+    SetModerator,
+    /// A turn of the moderator with no decision, then a second one whose
+    /// finish (`CrashInFinish`) fails at the change of a message to
+    /// `needs_human`, after the change of its gate delivery.
+    Finish { outcome: Outcome },
+    /// The clock passes the time limit, and the change to `needs_human`
+    /// (`CrashInEscalate`) fails.
+    Escalate,
+    /// The start of the room of an earlier version: the step of section
+    /// 13.8 fails.
+    Convert,
+    /// The start of the room of an earlier version: the replace of section
+    /// 13.6 fails at its room event, after the step of section 13.8.
+    Upgrade,
 }
 
 impl Split {
-    /// The flag of `SPLIT_TRIGGERS` that fails the second write.
+    /// The flag of `SPLIT_TRIGGERS` that fails the write.
     fn flag(&self) -> &'static str {
         match self {
             Self::ProposeClose => "close_proposal",
+            Self::Decide { .. } => "decide",
+            Self::SetModerator | Self::Upgrade => "set_moderator",
+            Self::Finish { .. } | Self::Escalate => "needs_human",
+            Self::Convert => "convert",
         }
     }
 }
 
-/// A case of the M2, M3 and M4 tests. `agents`: the count of agents that are
-/// not the moderator. The moderator is the last agent.
+/// M5 (issue 5.2): the room of a case.
+#[derive(Debug, Clone)]
+enum Start5 {
+    /// A new room of M5: the hub makes it with its moderator.
+    Moderated,
+    /// A room of an earlier version with no moderator (section 13.5), with
+    /// the earlier messages.
+    NoModerator { earlier: Vec<Earlier> },
+    /// A room of an earlier version with a moderator of M2 (section 13.6),
+    /// with the earlier messages, and a write of the upgrade that fails at
+    /// the first start (`Split::Convert` or `Split::Upgrade`).
+    EarlierModerator {
+        earlier: Vec<Earlier>,
+        split: Option<Split>,
+    },
+}
+
+/// A message of an earlier version (`tests/common/earlier.rs`, the routing
+/// of M2). `state` sets its delivery to the moderator (or to the agent): 0
+/// `pending`, 1 `in_turn`, 2 `done`, 3 `failed`.
+#[derive(Debug, Clone, Copy)]
+enum Earlier {
+    /// The human to nobody: `needs_routing` with a delivery to the moderator
+    /// of M2. With no moderator: `needs_human` with no delivery, as in a room
+    /// that lost its moderator. Section 13.8 changes it to `addressed` or
+    /// `stored_only`.
+    HumanToNobody { state: u8 },
+    /// An agent to nobody: `needs_routing` with a gate delivery to the
+    /// moderator of M2, or `needs_human` with no moderator.
+    AgentToNobody { agent: u8, state: u8 },
+    /// The human to an agent: `addressed`.
+    HumanToAgent { agent: u8 },
+}
+
+/// A case of the M2, M3, M4 and M5 tests. `agents`: the count of agents that
+/// are not the moderator. The moderator is the last agent, but in a room
+/// with no moderator (`Start5::NoModerator`).
 #[derive(Debug, Clone)]
 struct Case2 {
     agents: usize,
     settings: SettingsPick,
     ops: Vec<Op2>,
+    /// M5: the room of the case. The M2, M3 and M4 tests use
+    /// `Start5::Moderated`.
+    start: Start5,
 }
 
 fn settings_pick() -> impl Strategy<Value = SettingsPick> {
@@ -5377,6 +5809,7 @@ fn case4() -> impl Strategy<Value = Case2> {
             agents,
             settings,
             ops,
+            start: Start5::Moderated,
         })
 }
 
@@ -5391,6 +5824,7 @@ fn case3() -> impl Strategy<Value = Case2> {
             agents,
             settings,
             ops,
+            start: Start5::Moderated,
         })
 }
 
@@ -5400,8 +5834,158 @@ fn case2() -> impl Strategy<Value = Case2> {
             agents,
             settings,
             ops,
+            start: Start5::Moderated,
         }
     })
+}
+
+/// M5 (issue 5.2): one step of a turn of the moderator.
+fn step5() -> impl Strategy<Value = Step5> {
+    let name = prop_oneof![
+        6 => (0..M2_MAX_AGENTS + 1).prop_map(To::Agent),
+        1 => Just(To::Human),
+        1 => Just(To::All),
+    ];
+    (
+        proptest::bool::weighted(0.25),
+        any::<u8>(),
+        proptest::option::weighted(0.8, choice(name)),
+    )
+        .prop_map(|(human, pick, choice)| Step5 {
+            human,
+            pick,
+            choice,
+        })
+}
+
+/// M5 (issue 5.2): the operations of section 19.1.
+fn m5_op() -> impl Strategy<Value = Op2> {
+    let agent = || 0..M2_MAX_AGENTS + 1;
+    let name = || {
+        prop_oneof![
+            6 => (0..M2_MAX_AGENTS + 1).prop_map(To::Agent),
+            1 => Just(To::Human),
+            1 => Just(To::All),
+        ]
+    };
+    let outcome = || {
+        prop_oneof![
+            4 => Just(Outcome::Done),
+            2 => Just(Outcome::CountedRetry),
+            1 => Just(Outcome::UncountedRetry),
+        ]
+    };
+    let split = prop_oneof![
+        3 => (
+            prop_oneof![1 => Just(Caller::Human), 1 => Just(Caller::Moderator)],
+            any::<u8>(),
+            choice(name()),
+        )
+            .prop_map(|(by, pick, choice)| Split::Decide { by, pick, choice }),
+        2 => Just(Split::SetModerator),
+        // The finish fails only when it sends a message to `needs_human`:
+        // mostly `Done` (review of PR #423, P2-1).
+        4 => prop_oneof![4 => Just(Outcome::Done), 1 => Just(Outcome::CountedRetry)]
+            .prop_map(|outcome| Split::Finish { outcome }),
+        2 => Just(Split::Escalate),
+    ];
+    prop_oneof![
+        8 => (agent(), vec(name(), 0..=3), proptest::option::weighted(0.2, any::<u8>()))
+            .prop_map(|(from, to, reply_to)| Op2::GatedSend { from, to, reply_to }),
+        2 => (8..=15u8, proptest::bool::weighted(0.8), vec(step5(), 0..=12))
+            .prop_map(|(count, plain, steps)| Op2::Burst { count, plain, steps }),
+        6 => (
+            vec(step5(), 0..=5),
+            proptest::option::weighted(0.5, any::<u8>()),
+            outcome(),
+        )
+            .prop_map(|(steps, advance, outcome)| Op2::ModeratorTurn { steps, advance, outcome }),
+        2 => Just(Op2::UndecidedTurns),
+        3 => (agent(), agent()).prop_map(|(a, b)| Op2::OrderedContinue { a, b }),
+        3 => (
+            proptest::bool::weighted(0.4),
+            proptest::bool::weighted(0.25),
+            proptest::option::weighted(0.5, any::<u8>()),
+        )
+            .prop_map(|(during_turn, twice, advance)| Op2::SetModerator { during_turn, twice, advance }),
+        2 => Just(Op2::NewSession),
+        1 => (0..3u8).prop_map(|state| Op2::ModeratorDown { state }),
+        2 => Just(Op2::OldSessionClaim),
+        2 => (any::<u8>(), choice(name()))
+            .prop_map(|(pick, choice)| Op2::OldSessionDecide { pick, choice }),
+        2 => vec(name(), 0..=2).prop_map(|to| Op2::OldSessionSend { to }),
+        2 => outcome().prop_map(|outcome| Op2::OldSessionFinish { outcome }),
+        3 => split.prop_map(Op2::Split),
+        5 => (
+            proptest::bool::weighted(0.6),
+            proptest::option::weighted(0.6, (0..6u8, any::<u8>())),
+        )
+            .prop_map(|(send, then)| Op2::ModeratorClaim { send, then }),
+        5 => prop_oneof![
+            1 => Just(Some(Outcome::Done)),
+            1 => Just(Some(Outcome::CountedRetry)),
+            1 => Just(Some(Outcome::UncountedRetry)),
+            2 => Just(None),
+        ]
+        .prop_map(|outcome| Op2::ReplaceInTurn { outcome }),
+        2 => any::<bool>().prop_map(|reason| Op2::RefusedResend { reason }),
+        3 => any::<bool>().prop_map(|crash| Op2::CountedTurns { crash }),
+    ]
+}
+
+/// M5 (issue 5.2): the earlier messages of a room of an earlier version.
+fn earlier(moderator: bool) -> impl Strategy<Value = Vec<Earlier>> {
+    let one = prop_oneof![
+        2 => (0..4u8).prop_map(|state| Earlier::HumanToNobody { state }),
+        3 => (any::<u8>(), 0..4u8).prop_map(|(agent, state)| Earlier::AgentToNobody { agent, state }),
+        1 => any::<u8>().prop_map(|agent| Earlier::HumanToAgent { agent }),
+    ];
+    // A failed write of section 13.8 needs a message of the human that
+    // waits, so a room of a moderator of M2 always has one.
+    vec(one, 0..=5).prop_map(move |mut rows| {
+        if moderator
+            && !rows
+                .iter()
+                .any(|row| matches!(row, Earlier::HumanToNobody { .. }))
+        {
+            rows.push(Earlier::HumanToNobody { state: 0 });
+        }
+        rows
+    })
+}
+
+/// M5 (issue 5.2): the room of a case. Half of the rooms are rooms of an
+/// earlier version: no moderator (rule 7, then `SetModerator` adds one), or
+/// a moderator of M2 that the hub replaces at its first start.
+fn start5() -> impl Strategy<Value = Start5> {
+    prop_oneof![
+        2 => Just(Start5::Moderated),
+        2 => earlier(false).prop_map(|earlier| Start5::NoModerator { earlier }),
+        2 => (
+            earlier(true),
+            proptest::option::weighted(
+                0.6,
+                prop_oneof![3 => Just(Split::Convert), 2 => Just(Split::Upgrade)],
+            ),
+        )
+            .prop_map(|(earlier, split)| Start5::EarlierModerator { earlier, split }),
+    ]
+}
+
+/// M5 (issue 5.2): the M2 operations and the M5 operations, interleaved.
+fn case5() -> impl Strategy<Value = Case2> {
+    (
+        2..=M2_MAX_AGENTS,
+        settings_pick(),
+        vec(prop_oneof![2 => op2(), 3 => m5_op()], 1..=40),
+        start5(),
+    )
+        .prop_map(|(agents, settings, ops, start)| Case2 {
+            agents,
+            settings,
+            ops,
+            start,
+        })
 }
 
 // ----- The M2 model -----
@@ -5422,6 +6006,9 @@ enum Ev {
     Closed,
     Reopened,
     Continued(Seq),
+    /// M5: `ModeratorSet` or `EarlierModeratorReplaced` (section 5.5: the
+    /// wait of each message starts again at it).
+    ModeratorSet,
 }
 
 #[derive(Debug, Clone)]
@@ -5487,6 +6074,21 @@ struct Model2 {
     roster_at: Vec<u32>,
     roles: Vec<String>,
     prompts: Vec<String>,
+    /// M5 (issue 5.2): `seen.roster` of each agent, as the rules of
+    /// design-m2 7.1, design-m3 8.5 and `docs/design-m5.md`, section 13.4
+    /// give it. The roster delta of a batch reads it.
+    seen_roster: Vec<u32>,
+    /// M5 (issue 5.2): `members.replace_count` of each agent (section
+    /// 10.2).
+    replace_count: Vec<u32>,
+    /// The place of the human in the order of the inserts: the count of
+    /// agents that the room had at its create. Each later agent comes after
+    /// the human.
+    human_at: usize,
+    /// M5 (issue 5.2): `members.joined_seq` of each agent: 0 at the create,
+    /// the next `seq` at an add and at a set of the moderator. The roster
+    /// order is `joined_seq`, then the order of the inserts.
+    joined: Vec<Seq>,
     now: UnixMillis,
     inputs: u64,
 }
@@ -5602,16 +6204,17 @@ impl Model2 {
     /// The deadline of an undecided message after a restart, a reopen or a
     /// new timeout (`docs/design-m2.md`, section 5.4, `wait_deadline`).
     fn wait_deadline(&self, seq: Seq) -> UnixMillis {
-        let continued = self
-            .events
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, event)| event.kind == Ev::Continued(seq));
-        let (start, after) = match continued {
-            Some((index, event)) => (event.at, Some(index)),
-            None => (self.gate.msg(seq).created_at, None),
-        };
+        // The latest start wins: the post, the last Continue of the message,
+        // or the last set of the moderator (section 5.5).
+        let mut start = self.gate.msg(seq).created_at;
+        let mut after = None;
+        for (index, event) in self.events.iter().enumerate() {
+            let starts = matches!(event.kind, Ev::ModeratorSet) || event.kind == Ev::Continued(seq);
+            if starts && event.at >= start {
+                start = event.at;
+                after = Some(index);
+            }
+        }
         let mut closed_time = 0;
         let mut closed_at: Option<UnixMillis> = None;
         for (index, event) in self.events.iter().enumerate() {
@@ -5627,7 +6230,7 @@ impl Model2 {
                         closed_time += event.at - at;
                     }
                 }
-                Ev::Continued(_) => {}
+                Ev::Continued(_) | Ev::ModeratorSet => {}
             }
         }
         start + self.timeout() + closed_time
@@ -5709,6 +6312,8 @@ struct Sess3 {
     ended: bool,
     note: Option<String>,
     ready: bool,
+    /// M5: `sessions.replace_count` (section 10.2).
+    replace_count: u32,
 }
 
 /// What `start_facts` gives: the open row (vendor, origin, ready), the
@@ -5864,6 +6469,10 @@ struct Runner2 {
     /// #331: the room is deleted. Each later operation is a command that
     /// the hub must refuse with no change.
     deleted: bool,
+    /// M5: the count of `SetModerator` calls, for a new prompt in each.
+    moderator_prompts: u32,
+    /// M5: the drain lets the moderator decide first (half of the cases).
+    moderator_first: bool,
 }
 
 impl Runner2 {
@@ -5874,8 +6483,17 @@ impl Runner2 {
         h.rec.any_wake.store(true, Ordering::Relaxed);
         let mut names: Vec<String> = (0..case.agents).map(|index| format!("a{index}")).collect();
         let settings = settings_of(case.settings);
-        let (room, human, agents) = h.room_with(ROOM_NAME, &names, settings).await;
-        names.push(MODERATOR_NAME.to_owned());
+        // M5 (issue 5.2): a room of an earlier version has the rows of the
+        // M4 hub (`tests/common/earlier.rs`), with no moderator or with a
+        // moderator of M2.
+        let moderated = !matches!(case.start, Start5::NoModerator { .. });
+        let (room, human, agents) = match case.start {
+            Start5::Moderated => h.room_with(ROOM_NAME, &names, settings).await,
+            _ => h.earlier_room(ROOM_NAME, &names, settings, moderated).await,
+        };
+        if moderated {
+            names.push(MODERATOR_NAME.to_owned());
+        }
         let mut sessions = Vec::new();
         for (index, agent) in agents.iter().enumerate() {
             let session = h
@@ -5894,7 +6512,7 @@ impl Runner2 {
         }
         let mut raw = raw_connection(&h.path).await;
         // The moderator is the last agent.
-        let n = case.agents + 1;
+        let n = agents.len();
         let roster_rev: i64 = sqlx::query_scalar("SELECT roster_rev FROM rooms WHERE id = ?")
             .bind(room.as_str())
             .fetch_one(&mut raw)
@@ -5912,6 +6530,7 @@ impl Runner2 {
                         ended: false,
                         note: None,
                         ready: false,
+                        replace_count: 0,
                     }]
                 })
                 .collect(),
@@ -5919,9 +6538,12 @@ impl Runner2 {
             ..Model3::default()
         };
         let mut roles = vec!["worker".to_owned(); n];
-        roles[n - 1] = "moderator".to_owned();
+        if moderated {
+            roles[n - 1] = "moderator".to_owned();
+        }
+        let roster_rev = u32::try_from(roster_rev).unwrap();
         let model = Model2 {
-            gate: GateModel::new(n, Some(n - 1)),
+            gate: GateModel::new(n, moderated.then_some(n - 1)),
             settings,
             state: RoomState::Running,
             pause_reason: None,
@@ -5933,15 +6555,20 @@ impl Runner2 {
             events: Vec::new(),
             deadlines: BTreeMap::new(),
             waiters: VecDeque::new(),
-            agent_state: Vec::new(),
+            agent_state: vec![String::new(); n],
             // The supervisor starts each actor, and each one claims.
             armed: vec![true; n],
             timer: vec![None; n],
-            // The agents of a new room have `roster_at = 0`.
-            roster_rev: u32::try_from(roster_rev).unwrap(),
+            // The agents of a new room have `roster_at = 0`, and `seen` of
+            // the revisions of the room.
+            roster_rev,
             roster_at: vec![0; n],
             roles,
             prompts: vec![String::new(); n],
+            seen_roster: vec![roster_rev; n],
+            replace_count: vec![0; n],
+            human_at: n,
+            joined: vec![0; n],
             now: start,
             inputs: 0,
         };
@@ -5963,15 +6590,29 @@ impl Runner2 {
             urgents: Vec::new(),
             deleting: false,
             deleted: false,
+            moderator_prompts: 0,
+            moderator_first: case.ops.len().is_multiple_of(2),
         };
-        // The state of each agent row after the creation of the room.
-        let rows = runner.read_rows().await;
-        runner.model.agent_state = rows
-            .members
-            .iter()
-            .filter(|(name, _, _)| name != HUMAN_MEMBER_NAME)
-            .map(|(_, state, _)| state.clone())
-            .collect();
+        // M5 (issue 5.2): the earlier messages, then the first start of the
+        // hub on M5.
+        match &case.start {
+            Start5::Moderated => {}
+            Start5::NoModerator { earlier } => runner.earlier_start(earlier, None).await,
+            Start5::EarlierModerator { earlier, split } => {
+                runner.earlier_start(earlier, split.as_ref()).await;
+            }
+        }
+        // The state of each agent row after the creation of a new room. The
+        // model of a room of an earlier version has it from its start.
+        if matches!(case.start, Start5::Moderated) {
+            let rows = runner.read_rows().await;
+            runner.model.agent_state = rows
+                .members
+                .iter()
+                .filter(|(name, _, _)| name != HUMAN_MEMBER_NAME)
+                .map(|(_, state, _)| state.clone())
+                .collect();
+        }
         runner.h.rec.take_seen();
         runner.check(&[]).await;
         runner
@@ -6469,7 +7110,9 @@ impl Runner2 {
     /// sees no reason.
     fn check_liveness(&self) {
         for agent in self.model.active_agents() {
-            if !self.model.open[agent].is_empty() {
+            // M5 (invariant 8): a session that was replaced claims nothing;
+            // the new session claims at its start (`Op2::NewSession`).
+            if !self.model.open[agent].is_empty() || self.model.gate.replaced[agent] {
                 continue;
             }
             let gate = self.model.claim_gate(agent);
@@ -6493,6 +7136,7 @@ impl Runner2 {
     /// each due deadline (the timer goes before the next command), then the
     /// checks.
     async fn check(&mut self, wakes: &[usize]) {
+        self.sync_replaced();
         self.h
             .hub
             .mark_read(self.room.clone(), 0)
@@ -6506,6 +7150,7 @@ impl Runner2 {
         // #286: the actors that the hub stopped.
         self.stop_actors().await;
         self.check_rows().await;
+        self.check_seen().await;
         self.check_liveness();
         self.check_m3().await;
         self.check_m4().await;
@@ -6615,10 +7260,9 @@ impl Runner2 {
                 outcome,
                 decide,
             } => {
-                let agent = if *agent >= M2_MAX_AGENTS {
-                    self.model.gate.moderator.unwrap()
-                } else {
-                    agent % self.n()
+                let agent = match self.model.gate.active_moderator() {
+                    Some(moderator) if *agent >= M2_MAX_AGENTS => moderator,
+                    _ => agent % self.n(),
                 };
                 let before = self.model.open[agent].len();
                 self.claim(agent, true).await;
@@ -6671,7 +7315,8 @@ impl Runner2 {
             Op2::Continue { pick, capped } => self.continue_message(*pick, *capped).await,
             Op2::ProposeClose { by } => match self.caller(*by) {
                 Caller::Agent(agent) => self.propose_close(agent).await,
-                Caller::Human | Caller::Moderator => unreachable!("an agent proposes"),
+                // M5: a room with no moderator.
+                Caller::Human | Caller::Moderator => self.check(&[]).await,
             },
             Op2::AnswerClose { accept } => self.answer_close(*accept).await,
             Op2::Room(action) => self.room_action(*action).await,
@@ -6743,6 +7388,87 @@ impl Runner2 {
                     .await;
             }
             Op2::Delete { close } => self.delete(*close).await,
+            Op2::GatedSend { from, to, reply_to } => {
+                let from = self.not_moderator(*from);
+                self.send(Who::Agent(from), to, false, *reply_to, false)
+                    .await;
+            }
+            Op2::Burst {
+                count,
+                plain,
+                steps,
+            } => self.burst(*count, *plain, steps).await,
+            Op2::ModeratorTurn {
+                steps,
+                advance,
+                outcome,
+            } => self.moderator_turn(steps, *advance, *outcome).await,
+            Op2::UndecidedTurns => {
+                for turn in ["the first turn", "the second turn"] {
+                    let step = self.step.clone();
+                    self.step.push_str(&format!(": {turn}"));
+                    self.moderator_turn(&[], None, Outcome::Done).await;
+                    self.step = step;
+                }
+            }
+            Op2::OrderedContinue { a, b } => self.ordered_continue(*a, *b).await,
+            Op2::SetModerator {
+                during_turn,
+                twice,
+                advance,
+            } => {
+                if *during_turn
+                    && let Some(moderator) = self.model.gate.active_moderator()
+                    && self.model.open[moderator].is_empty()
+                {
+                    self.step.push_str(": a turn of the moderator");
+                    self.claim(moderator, true).await;
+                }
+                self.step.push_str(": the set");
+                self.set_moderator().await;
+                if *twice {
+                    self.step.push_str(": the second replace");
+                    self.set_moderator().await;
+                }
+                if let Some(step) = advance {
+                    self.step.push_str(": the clock");
+                    self.advance(STEPS[usize::from(*step) % STEPS.len()]).await;
+                }
+            }
+            Op2::NewSession => self.new_session().await,
+            Op2::ModeratorDown { state } => self.moderator_down(*state).await,
+            Op2::OldSessionClaim => match self.model.gate.active_moderator() {
+                Some(moderator) => self.claim(moderator, true).await,
+                None => self.check(&[]).await,
+            },
+            Op2::OldSessionDecide { pick, choice } => match self.model.gate.active_moderator() {
+                Some(moderator) => {
+                    self.decide(Caller::Agent(moderator), *pick, true, choice)
+                        .await;
+                }
+                None => self.check(&[]).await,
+            },
+            Op2::OldSessionSend { to } => match self.model.gate.active_moderator() {
+                Some(moderator) => {
+                    self.send(Who::Agent(moderator), to, false, None, false)
+                        .await;
+                }
+                None => self.check(&[]).await,
+            },
+            Op2::ModeratorClaim { send, then } => self.moderator_claim(*send, *then).await,
+            Op2::ReplaceInTurn { outcome } => self.replace_in_turn(*outcome).await,
+            Op2::RefusedResend { reason } => self.refused_resend(*reason).await,
+            Op2::CountedTurns { crash } => self.counted_turns(*crash).await,
+            Op2::OldSessionFinish { outcome } => match self.model.gate.active_moderator() {
+                Some(moderator) if !self.model.open[moderator].is_empty() => {
+                    let inputs: Vec<String> = self.model.open[moderator]
+                        .iter()
+                        .map(|open| open.id.clone())
+                        .collect();
+                    self.finish(moderator, inputs, *outcome).await;
+                }
+                _ => self.check(&[]).await,
+            },
         }
     }
 
@@ -6755,13 +7481,43 @@ impl Runner2 {
     /// The flag stays set until the hub task stops, so that no retry of the
     /// hub makes the second write before the crash.
     async fn split(&mut self, split: &Split) {
-        self.set_split_flag(Some(split.flag())).await;
-        self.split = true;
-        let moderator = self.model.gate.moderator.unwrap();
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            // M5: a room with no moderator. A set of the moderator can
+            // fail; each other command of a split needs a moderator.
+            if matches!(split, Split::SetModerator) {
+                self.split_set_moderator().await;
+                self.split_crash().await;
+            } else {
+                self.check(&[]).await;
+            }
+            return;
+        };
         match split {
-            Split::ProposeClose => self.propose_close(moderator).await,
+            Split::ProposeClose => {
+                self.set_split_flag(Some(split.flag())).await;
+                self.split = true;
+                self.propose_close(moderator).await;
+                self.split = false;
+            }
+            Split::Decide { by, pick, choice } => {
+                self.split_decide(*by, *pick, choice).await;
+            }
+            Split::SetModerator => self.split_set_moderator().await,
+            Split::Finish { outcome } => self.split_finish(*outcome).await,
+            Split::Escalate => self.split_escalate().await,
+            // Only the start of a room of an earlier version
+            // (`Self::earlier_start`).
+            Split::Convert | Split::Upgrade => {
+                self.check(&[]).await;
+                return;
+            }
         }
-        self.split = false;
+        self.split_crash().await;
+    }
+
+    /// The end of a split: the hub crashes with the flag set, the flag goes,
+    /// and the store opens again with `recover`.
+    async fn split_crash(&mut self) {
         self.step.push_str(": the crash");
         self.h.abort().await;
         self.set_split_flag(None).await;
@@ -6790,7 +7546,11 @@ impl Runner2 {
     fn caller(&self, by: Caller) -> Caller {
         match by {
             Caller::Human => Caller::Human,
-            Caller::Moderator => Caller::Agent(self.model.gate.moderator.unwrap()),
+            // A room with no moderator: the human decides.
+            Caller::Moderator => match self.model.gate.active_moderator() {
+                Some(moderator) => Caller::Agent(moderator),
+                None => Caller::Human,
+            },
             Caller::Agent(agent) => Caller::Agent(agent % self.n()),
         }
     }
@@ -6858,7 +7618,13 @@ impl Runner2 {
         // The model, in the order of the hub (`post` in `actor.rs`).
         let err = |text: &str| Some(text.to_owned());
         let mut error: Option<String> = None;
+        // M5 (section 10.2): a session that was replaced sends nothing, before
+        // each other check.
         if let Who::Agent(agent) = from
+            && self.model.gate.replaced[agent]
+        {
+            error = err("SessionReplaced");
+        } else if let Who::Agent(agent) = from
             && self.model.gate.removed[agent]
         {
             error = err("MemberNotFound");
@@ -7091,11 +7857,15 @@ impl Runner2 {
                 None
             }
         };
+        // M5 (section 10.2): the claim of a session that was replaced passes
+        // the gate and takes no row.
+        let replaced = self.model.gate.replaced[agent];
         match (&answer, gate) {
-            (Claim::Batch(batch), Gate::Open) => {
+            (Claim::Batch(batch), Gate::Open) if !replaced => {
                 self.take_batch(agent, &input, batch, start, revs).await;
             }
             (Claim::Nothing, Gate::Nothing) => {}
+            (Claim::Nothing, Gate::Open) if replaced => {}
             (Claim::Held(hold), _) if Some(*hold) == expected => {}
             _ => panic!(
                 "{}: the claim of {} answered {answer:?}; the model expects the gate {gate:?}",
@@ -7161,8 +7931,19 @@ impl Runner2 {
             "{}: roster_rev of the room",
             self.step
         );
+        // The roster delta reads `seen.roster` of the model (issue 5.2), not
+        // of the store.
+        let seen_roster = self.model.seen_roster[agent];
+        assert_eq!(
+            batch.roster.is_some(),
+            self.model.roster_rev > seen_roster,
+            "{}: the batch of {} carries a roster (revision {}, seen.roster of the model {seen_roster})",
+            self.step,
+            self.names[agent],
+            self.model.roster_rev
+        );
         if let Some(roster) = &batch.roster {
-            self.check_roster(agent, roster, revs.seen[0]);
+            self.check_roster(agent, roster, seen_roster);
         }
         // #286 (design-m2 7.1, design-m3 8.5 and 11.4): a batch carries each
         // part whose revision is newer than `seen`. After a `ResetSeen` the
@@ -7243,7 +8024,6 @@ impl Runner2 {
     /// human), then each added agent.
     fn check_roster(&self, agent: usize, roster: &[RosterEntry], seen: u32) {
         let model = &self.model;
-        let moderator = model.gate.moderator.unwrap();
         let entry = |other: usize| RosterEntry {
             name: self.names[other].clone(),
             role: model.roles[other].clone(),
@@ -7257,19 +8037,24 @@ impl Runner2 {
             .find(|entry| entry.kind == MemberKind::Human)
             .unwrap_or_else(|| panic!("{}: the roster has no human", self.step));
         assert_eq!(human.prompt, None, "{}: a prompt of the human", self.step);
-        let active = model.gate.active_agents();
-        let mut expected: Vec<RosterEntry> = active
-            .iter()
-            .filter(|other| **other <= moderator)
-            .map(|other| entry(*other))
+        // The roster order: `joined_seq`, then the order of the inserts (the
+        // agents of the create, the human, then each added agent).
+        let mut keyed: Vec<((Seq, usize), RosterEntry)> = model
+            .gate
+            .active_agents()
+            .into_iter()
+            .map(|other| {
+                let insert = if other < model.human_at {
+                    other
+                } else {
+                    other + 1
+                };
+                ((model.joined[other], insert), entry(other))
+            })
             .collect();
-        expected.push(human.clone());
-        expected.extend(
-            active
-                .iter()
-                .filter(|other| **other > moderator)
-                .map(|other| entry(*other)),
-        );
+        keyed.push(((0, model.human_at), human.clone()));
+        keyed.sort_by_key(|(key, _)| *key);
+        let expected: Vec<RosterEntry> = keyed.into_iter().map(|(_, entry)| entry).collect();
         assert_eq!(
             roster,
             expected.as_slice(),
@@ -7325,6 +8110,14 @@ impl Runner2 {
 
         // The gate model: the table of `docs/design-m5.md`, section 4.3.
         let model = &mut self.model;
+        // `finish_revs` (design-m2 7.1, design-m3 8.5): the agent got its
+        // inputs, so `seen.roster` rises to the highest roster revision that
+        // they carried. It never moves back.
+        if matches!(outcome, Outcome::Done | Outcome::CountedRetry)
+            && let Some(rev) = carried.iter().filter_map(|parts| parts[0]).max()
+        {
+            model.seen_roster[agent] = model.seen_roster[agent].max(rev);
+        }
         let finished = model.gate.finish(agent, &inputs, outcome, turn.as_deref());
         let named = &finished.named;
         let got = matches!(outcome, Outcome::Done | Outcome::CountedRetry);
@@ -7507,18 +8300,16 @@ impl Runner2 {
             .fetch_one(&mut self.raw)
             .await
             .unwrap();
-            // The text of `templates/notice.txt`: it names the decided
-            // message and the reason.
-            assert!(
-                body.contains(&format!("#{seq}"))
-                    && reason
-                        .as_ref()
-                        .is_none_or(|reason| body.contains(reason.as_str())),
-                "{}: the decision notice {notice} is {body:?}",
+            // The text of section 5.4, from the model (review of PR #423,
+            // P3-1).
+            let expected = self.notice_text(seq);
+            assert_eq!(
+                body, expected,
+                "{}: the body of the decision notice {notice}",
                 self.step
             );
             assert_eq!(created_at, now, "{}: created_at of the notice", self.step);
-            self.model.gate.msg_mut(notice).body = body;
+            self.model.gate.msg_mut(notice).body = expected;
         }
         let model = &mut self.model;
         model.deadlines.remove(&seq);
@@ -7548,6 +8339,11 @@ impl Runner2 {
         ) else {
             return;
         };
+        self.continue_seq(seq).await;
+    }
+
+    /// Continue of message `seq`.
+    async fn continue_seq(&mut self, seq: Seq) {
         let answer = self.h.hub.continue_message(self.room.clone(), seq).await;
         let closed = self.model.state == RoomState::Closed;
         let now = self.model.now;
@@ -7612,7 +8408,9 @@ impl Runner2 {
             .propose_close(self.agents[agent].clone(), body.clone())
             .await;
         let model = &self.model;
-        let error = if model.gate.removed[agent] {
+        let error = if model.gate.replaced[agent] {
+            Some("SessionReplaced".to_owned())
+        } else if model.gate.removed[agent] {
             Some("MemberNotFound".to_owned())
         } else if model.gate.active_moderator() != Some(agent) {
             Some("NotModerator".to_owned())
@@ -7732,6 +8530,7 @@ impl Runner2 {
                     model.armed[agent] = true;
                 }
                 model.rearm();
+                self.seen_at_start();
             }
         }
         self.check(&wakes).await;
@@ -7812,6 +8611,7 @@ impl Runner2 {
             model.deadlines.clear();
         } else {
             model.rearm();
+            self.seen_at_start();
         }
         // #286 (design-m3 4.2): the startup closes each open request row. No
         // process of the earlier core lives.
@@ -7857,6 +8657,24 @@ impl Runner2 {
         self.update_settings(open).await;
         if self.model.state == RoomState::Paused {
             self.room_action(RoomAction::Resume).await;
+        }
+        // M5: the supervisor starts the session of a moderator that was
+        // replaced, after its old turn ended.
+        if let Some(moderator) = self.model.gate.active_moderator()
+            && self.model.gate.replaced[moderator]
+        {
+            self.step = "drain: the new session of the moderator".to_owned();
+            self.new_session().await;
+        }
+        // In half of the cases the moderator decides first, in two turns
+        // (invariant 5, the half of the moderator; review of PR #423, P3-3).
+        if self.moderator_first
+            && let Some(moderator) = self.model.gate.active_moderator()
+        {
+            for round in 0..2 {
+                self.step = format!("drain: the moderator decides, turn {round}");
+                self.moderator_drain_turn(moderator).await;
+            }
         }
         // The human decides each undecided message in `seq` order, so that
         // the order rule holds: `allow`, else a refusal.
@@ -7906,6 +8724,7 @@ impl Runner2 {
         self.step = "the end".to_owned();
         let gate = GateRows::read(&mut self.raw, &self.room).await;
         check_gate_rows(&gate, true, &self.step);
+        check_no_waiting(&gate, &self.step);
         let rows = self.read_rows().await;
         for row in &rows.deliveries {
             let at = format!("message {} for {}", row.0, row.1);
@@ -8505,7 +9324,7 @@ impl Runner2 {
                 &SessionId::from(vendor.as_str()),
                 origin,
                 Route::Subscription,
-                0,
+                self.model.replace_count[agent],
             )
             .await
             .unwrap();
@@ -8517,7 +9336,9 @@ impl Runner2 {
             ended: false,
             note: None,
             ready: false,
+            replace_count: self.model.replace_count[agent],
         });
+        self.sync_replaced();
         id.as_str().to_owned()
     }
 
@@ -8581,6 +9402,7 @@ impl Runner2 {
         let answer = self.h.hub.reset_seen(member.clone(), card).await;
         self.accepted(answer);
         let after = self.revs(agent).await;
+        self.model.seen_roster[agent] = self.model.seen_roster[agent].min(card.roster);
         let card = [card.roster, card.brief, card.prompt];
         let lower: [u32; 3] = std::array::from_fn(|part| before.seen[part].min(card[part]));
         assert_eq!(
@@ -8912,6 +9734,11 @@ impl Runner2 {
         model.timer.push(None);
         model.roster_rev += 1;
         model.roster_at.push(model.roster_rev);
+        // The store sets `seen` of a late joiner to the revisions of the room
+        // after the add: its first turn holds the whole roster.
+        model.seen_roster.push(model.roster_rev);
+        model.replace_count.push(0);
+        model.joined.push(model.gate.len() + 1);
         model.roles.push("worker".to_owned());
         model.prompts.push(String::new());
         self.m3.sessions.push(Vec::new());
@@ -9507,6 +10334,995 @@ impl Runner2 {
     }
 }
 
+// ----- M5 (issue 5.2): the operations of `docs/design-m5.md`, section 19.1 -----
+//
+// The M5 test plays the moderator, the human and the supervisor of a replace
+// against the real hub, on the one gate model (`GateModel`) and the M2
+// model. Its rooms: a new room of M5, a room of an earlier version with no
+// moderator (rule 7; `SetModerator` adds one), and a room of an earlier
+// version with a moderator of M2 that the hub replaces at its first start
+// (sections 13.6 and 13.8, also with a failed write of each step). Each
+// operation goes through the checks of the M2 runner: each row against the
+// model, `check_gate_rows` (the invariants 1 to 3, 6 and 7 of section 19.1
+// on the rows), the wakes (invariant 8 and liveness), the batches against
+// the claim of the model (invariant 11), `seen.roster` of the model (the
+// roster delta), and the body of each decision notice against the texts of
+// section 5.4. The model refuses what the hub must refuse: a claim, a
+// decision and a send of a session that was replaced (invariant 9), a
+// decision out of order (invariant 4), a refused resend in the hour. The
+// rows of a replace (invariant 10) and the two-turn rule (invariant 12) are
+// rows of the model. The drain lets the moderator decide first in half of
+// the cases, then the human decides each waiting message (invariant 5).
+impl Runner2 {
+    /// `replaced` of the gate model, from the model of the two rows: the
+    /// open session row has a lower `replace_count` than the member row. A
+    /// member with no open session row is not refused (section 10.2).
+    fn sync_replaced(&mut self) {
+        for agent in 0..self.n() {
+            let count = self.model.replace_count[agent];
+            self.model.gate.replaced[agent] = self
+                .m3
+                .open_row(agent)
+                .is_some_and(|row| row.replace_count < count);
+        }
+    }
+
+    /// `seen_at_start` of the hub, at a start and at a Reopen (design-m2
+    /// 7.1): an active agent with no open session row starts a new session
+    /// with the roster of now.
+    fn seen_at_start(&mut self) {
+        for agent in self.model.active_agents() {
+            if self.m3.open_row(agent).is_none() {
+                self.model.seen_roster[agent] =
+                    self.model.seen_roster[agent].max(self.model.roster_rev);
+            }
+        }
+    }
+
+    /// `seen.roster` and `replace_count` of each active agent in the store
+    /// are the values of the model.
+    async fn check_seen(&mut self) {
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT id, COALESCE(json_extract(seen_json, '$.roster'), 0), replace_count \
+             FROM members WHERE room_id = ? AND kind = 'agent' AND removed_at IS NULL",
+        )
+        .bind(self.room.as_str())
+        .fetch_all(&mut self.raw)
+        .await
+        .unwrap();
+        for (id, roster, replaced) in rows {
+            let Who::Agent(agent) = self.who(&id) else {
+                unreachable!("an agent row");
+            };
+            assert_eq!(
+                u32::try_from(replaced).unwrap(),
+                self.model.replace_count[agent],
+                "{}: replace_count of {}",
+                self.step,
+                self.names[agent]
+            );
+            assert_eq!(
+                u32::try_from(roster).unwrap(),
+                self.model.seen_roster[agent],
+                "{}: seen.roster of {}",
+                self.step,
+                self.names[agent]
+            );
+        }
+    }
+
+    /// An agent that is not the moderator, by its index.
+    fn not_moderator(&self, pick: usize) -> usize {
+        let agent = pick % self.n();
+        if self.model.gate.moderator == Some(agent) {
+            (agent + 1) % self.n()
+        } else {
+            agent
+        }
+    }
+
+    /// The earlier messages of a room of an earlier version, written by the
+    /// routing of M2 before the hub knows the room, then the first start of
+    /// the hub on M5: `recover`, then the upgrade of the room (section 13.8,
+    /// then 13.6). With `split` a write of the upgrade fails: the hub logs
+    /// it and runs on, then it crashes, and the next start upgrades the
+    /// room.
+    async fn earlier_start(&mut self, earlier: &[Earlier], split: Option<&Split>) {
+        self.step = "start: the earlier messages".to_owned();
+        let moderator = self.model.gate.moderator;
+        let senders = self.model.human_at - usize::from(moderator.is_some());
+        let store = open_store(&self.h.path, Some(&self.clock)).await;
+        let mut writer = store.take_hub_writer().unwrap();
+        for row in earlier {
+            let body = self.body("e");
+            let agent = |pick: u8| Who::Agent(usize::from(pick) % senders);
+            let (from, to, state) = match *row {
+                Earlier::HumanToNobody { state } => (Who::Human, Vec::new(), state),
+                Earlier::AgentToNobody { agent: pick, state } => (agent(pick), Vec::new(), state),
+                Earlier::HumanToAgent { agent: pick } => (Who::Human, vec![agent(pick)], 0),
+            };
+            let names: Vec<String> = to.iter().map(|who| self.name(*who)).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let seq = if from == Who::Human && to.is_empty() && moderator.is_none() {
+                // A room that lost its moderator: the message waits with no
+                // delivery (`earlier_post` writes no such row).
+                writer
+                    .append_message(
+                        &NewMessage {
+                            room_id: self.room.clone(),
+                            from: self.human.clone(),
+                            to: Vec::new(),
+                            kind: MessageKind::Message,
+                            body: body.clone(),
+                            reply_to: None,
+                            depth: 0,
+                            urgent: false,
+                            routing_state: RoutingState::NeedsHuman,
+                            sent_in_turn: None,
+                        },
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .seq
+            } else {
+                common::earlier::earlier_post(
+                    &mut writer,
+                    &store,
+                    &self.room,
+                    &self.name(from),
+                    &names,
+                    &body,
+                )
+                .await
+            };
+            // The routing of M2: a message to nobody goes to the moderator,
+            // or waits for the human with none.
+            let (routing, recipients) = match (to.first(), moderator) {
+                (Some(Who::Agent(agent)), _) => (RoutingState::Addressed, vec![*agent]),
+                (Some(Who::Human), _) => (RoutingState::Addressed, Vec::new()),
+                (None, Some(moderator)) => (RoutingState::NeedsRouting, vec![moderator]),
+                (None, None) => (RoutingState::NeedsHuman, Vec::new()),
+            };
+            let expected = self.model.gate.commit(
+                GateMsg {
+                    from,
+                    to,
+                    kind: MessageKind::Message,
+                    body,
+                    reply_to: None,
+                    depth: 0,
+                    routing,
+                    created_at: self.model.now,
+                    decision: None,
+                    urgent: false,
+                },
+                &recipients,
+            );
+            assert_eq!(
+                seq, expected,
+                "{}: the seq of an earlier message",
+                self.step
+            );
+            // The state of the delivery to the moderator of M2.
+            if let (Some(moderator), RoutingState::NeedsRouting) = (moderator, routing) {
+                let (state, attempts, input) = match state % 4 {
+                    1 => (DeliveryState::InTurn, 0, Some("earlier-in")),
+                    2 => (DeliveryState::Done, 0, None),
+                    3 => (DeliveryState::Failed, ATTEMPTS_TO_FAIL, None),
+                    _ => (DeliveryState::Pending, 0, None),
+                };
+                sqlx::query(
+                    "UPDATE deliveries SET state = ?, attempts = ?, input_id = ? \
+                     WHERE room_id = ? AND seq = ?",
+                )
+                .bind(state.as_str())
+                .bind(attempts)
+                .bind(input)
+                .bind(self.room.as_str())
+                .bind(seq)
+                .execute(&mut self.raw)
+                .await
+                .unwrap();
+                let del = self
+                    .model
+                    .gate
+                    .deliveries
+                    .get_mut(&(seq, moderator))
+                    .unwrap();
+                del.state = state;
+                del.attempts = attempts;
+                del.input = input.map(str::to_owned);
+            }
+        }
+        drop(writer);
+        store.close().await;
+
+        self.step = "start: the first start on M5".to_owned();
+        if let Some(split) = split {
+            self.set_split_flag(Some(split.flag())).await;
+        }
+        let report = self.h.crash(None).await;
+        let (expected, _) = self.model.gate.recover();
+        assert_eq!(report, expected, "{}: the report of recover", self.step);
+        if split.is_some() {
+            self.step = "start: the start after the failed upgrade".to_owned();
+            self.h.hub.ready().await.unwrap();
+            self.h.abort().await;
+            self.set_split_flag(None).await;
+            let report = self.h.restart(None).await;
+            let (expected, _) = self.model.gate.recover();
+            assert_eq!(report, expected, "{}: the report of recover", self.step);
+        }
+        // The upgrade of the hub start: section 13.8, then the replace of
+        // the moderator of M2 with the settings of its row (section 13.6).
+        self.model.gate.convert_human();
+        if moderator.is_some() {
+            self.set_moderator_model(String::new());
+        }
+        // `recover` sets each agent of a running room to `starting`.
+        for agent in self.model.active_agents() {
+            self.model.armed[agent] = true;
+            self.model.agent_state[agent] = "starting".to_owned();
+        }
+        self.model.rearm();
+        self.sync_replaced();
+    }
+
+    /// The model of a committed `SetModerator` (sections 10.2 and 13.4):
+    /// the gate part, `roster_rev + 1`, the member row (`roster_at`,
+    /// `seen` of the room after the change, `replace_count + 1` at a
+    /// replace), the room event and a new deadline of each waiting message.
+    /// The supervisor starts an actor (an add) or a new one (a replace),
+    /// which claims. Returns the moderator and `true` for a replace. The
+    /// caller adds the member ID of an add.
+    fn set_moderator_model(&mut self, prompt: String) -> (usize, bool) {
+        let replace = self.model.gate.active_moderator().is_some();
+        let model = &mut self.model;
+        model.roster_rev += 1;
+        let (moderator, waiting) = model.gate.set_moderator();
+        if replace {
+            model.replace_count[moderator] += 1;
+            model.prompts[moderator] = prompt;
+        } else {
+            model.open.push(VecDeque::new());
+            model.last_turn_depth.push(None);
+            model.agent_state.push("starting".to_owned());
+            model.armed.push(true);
+            model.timer.push(None);
+            model.roster_at.push(0);
+            model.roles.push("moderator".to_owned());
+            model.prompts.push(prompt);
+            model.seen_roster.push(0);
+            model.replace_count.push(0);
+            model.joined.push(0);
+            self.names.push(MODERATOR_NAME.to_owned());
+            self.sessions.push(None);
+            self.m3.sessions.push(Vec::new());
+            self.m3.adopt.push(None);
+        }
+        let model = &mut self.model;
+        model.joined[moderator] = model.gate.len() + 1;
+        model.roster_at[moderator] = model.roster_rev;
+        model.seen_roster[moderator] = model.roster_rev;
+        model.armed[moderator] = true;
+        model.event(Ev::ModeratorSet);
+        let at = model.now + model.timeout();
+        for seq in waiting {
+            model.deadlines.insert(seq, at);
+        }
+        (moderator, replace)
+    }
+
+    /// The spec of a `SetModerator` with a new prompt: the name of the
+    /// moderator (a replace keeps it), else `MODERATOR_NAME`.
+    fn moderator_spec(&mut self) -> NewModerator {
+        self.moderator_prompts += 1;
+        NewModerator {
+            name: match self.model.gate.active_moderator() {
+                Some(moderator) => self.names[moderator].clone(),
+                None => MODERATOR_NAME.to_owned(),
+            },
+            settings: ModeratorSettings {
+                provider: ProviderId::from("test-provider"),
+                model: None,
+                effort: None,
+                prompt: format!("moderator prompt {}", self.moderator_prompts),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        }
+    }
+
+    /// `SetModerator` (section 13.4): an add, or a replace.
+    async fn set_moderator(&mut self) {
+        let spec = self.moderator_spec();
+        let prompt = spec.settings.prompt.clone();
+        let answer = self.h.hub.set_moderator(self.room.clone(), spec).await;
+        if self.model.state == RoomState::Closed {
+            self.refused(answer, "InvalidRoomState(closed)").await;
+            return;
+        }
+        let view = self.accepted(answer);
+        let (moderator, replace) = self.set_moderator_model(prompt);
+        if replace {
+            assert_eq!(
+                view.id, self.agents[moderator],
+                "{}: a replace keeps the member",
+                self.step
+            );
+        } else {
+            lock(&self.h.rec.rooms).insert(view.id.clone(), self.room.clone());
+            self.agents.push(view.id);
+        }
+        self.sync_replaced();
+        self.check(&[]).await;
+    }
+
+    /// The start of a new actor of the moderator (section 10.2, step 4). The
+    /// old actor stopped first: its turn ends `Done`, with its inputs. The
+    /// start fact ends the open row with a lower `replace_count`, and a new
+    /// row opens with the count of the member. Then the actor claims.
+    async fn new_session(&mut self) {
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        if !self.actor_runs(moderator) {
+            self.check(&[]).await;
+            return;
+        }
+        if !self.model.open[moderator].is_empty() {
+            let inputs: Vec<String> = self.model.open[moderator]
+                .iter()
+                .map(|open| open.id.clone())
+                .collect();
+            self.step.push_str(": the old turn ends");
+            self.finish(moderator, inputs, Outcome::Done).await;
+        }
+        self.model.armed[moderator] = true;
+        let count = self.model.replace_count[moderator];
+        if let Some(row) = self.m3.open_row(moderator).cloned()
+            && row.replace_count < count
+        {
+            self.step.push_str(": the old row ends");
+            self.h
+                .store()
+                .supervisor()
+                .end_session(&SessionRowId::from(row.id.as_str()))
+                .await
+                .unwrap();
+            self.m3.open_row_mut(moderator).unwrap().ended = true;
+            self.sync_replaced();
+            self.check(&[]).await;
+        }
+        if self.m3.open_row(moderator).is_none() {
+            self.step.push_str(": the new row");
+            let vendor = self.m3.next("vendor");
+            self.open_row(moderator, vendor, SessionOrigin::Started)
+                .await;
+        }
+        self.check(&[]).await;
+    }
+
+    /// The stored state of the moderator: `error`, `held` or `idle`.
+    async fn moderator_down(&mut self, state: u8) {
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let state =
+            [MemberState::Error, MemberState::Held, MemberState::Idle][usize::from(state) % 3];
+        let answer = self
+            .h
+            .hub
+            .set_member_status(self.agents[moderator].clone(), MemberStatus::new(state))
+            .await;
+        self.accepted(answer);
+        self.model.agent_state[moderator] = state.as_str().to_owned();
+        self.check(&[]).await;
+    }
+
+    /// One turn of the moderator (`Op2::ModeratorTurn`).
+    async fn moderator_turn(&mut self, steps: &[Step5], advance: Option<u8>, outcome: Outcome) {
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let base = self.step.clone();
+        let before = self.model.open[moderator].len();
+        self.step = format!("{base}: the claim of the moderator");
+        self.claim(moderator, true).await;
+        if self.model.open[moderator].len() == before {
+            self.step = base;
+            return;
+        }
+        let input = self.model.open[moderator].back().unwrap().id.clone();
+        // The gate items of the batch, in `seq` order.
+        let items: Vec<Seq> = self
+            .model
+            .gate
+            .deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == moderator
+                    && del.needs_routing
+                    && del.input.as_deref() == Some(input.as_str())
+            })
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        if let Some(step) = advance {
+            self.step = format!("{base}: the time limit passes in the turn");
+            self.advance(STEPS[usize::from(step) % STEPS.len()]).await;
+        }
+        for (index, step) in steps.iter().enumerate() {
+            let Some(choice) = &step.choice else {
+                continue;
+            };
+            let seq = if items.is_empty() {
+                let undecided = |message: &GateMsg| {
+                    message.decision.is_none()
+                        && matches!(
+                            message.routing,
+                            RoutingState::NeedsRouting | RoutingState::NeedsHuman
+                        )
+                };
+                match self.pick_seq(step.pick, undecided, true) {
+                    Some(seq) => seq,
+                    None => continue,
+                }
+            } else {
+                items[usize::from(step.pick) % items.len()]
+            };
+            let by = if step.human {
+                Caller::Human
+            } else {
+                Caller::Agent(moderator)
+            };
+            self.step = format!("{base}: step {index}, {by:?} decides {seq} ({choice:?})");
+            self.decide_seq(by, seq, choice).await;
+        }
+        self.step = format!("{base}: the finish {outcome:?}");
+        if self.model.open[moderator]
+            .iter()
+            .any(|open| open.id == input)
+        {
+            self.finish(moderator, vec![input], outcome).await;
+        }
+        self.step = base;
+    }
+
+    /// `Op2::Burst`.
+    async fn burst(&mut self, count: u8, plain: bool, steps: &[Step5]) {
+        let base = self.step.clone();
+        // The waiting limit holds no sender of the burst.
+        if self.model.state != RoomState::Closed
+            && self.model.settings.waiting_per_agent < u32::from(count)
+        {
+            self.step = format!("{base}: no waiting limit");
+            let settings = RoomSettings {
+                waiting_per_agent: 50,
+                ..self.model.settings
+            };
+            self.update_settings(settings).await;
+        }
+        let senders: Vec<usize> = self
+            .model
+            .active_agents()
+            .into_iter()
+            .filter(|agent| self.model.gate.moderator != Some(*agent))
+            .collect();
+        if senders.len() >= 2 {
+            for index in 0..usize::from(count) {
+                let from = senders[index % senders.len()];
+                let to = senders[(index + 1) % senders.len()];
+                self.step = format!("{base}: gated send {index}");
+                self.send(Who::Agent(from), &[To::Agent(to)], false, None, false)
+                    .await;
+            }
+        }
+        if plain && let Some(moderator) = self.model.gate.active_moderator() {
+            self.step = format!("{base}: a message of the human to the moderator");
+            self.send(Who::Human, &[To::Agent(moderator)], false, None, false)
+                .await;
+        }
+        self.step = base;
+        self.moderator_turn(steps, None, Outcome::Done).await;
+    }
+
+    /// `Op2::OrderedContinue`.
+    async fn ordered_continue(&mut self, a: usize, b: usize) {
+        let a = self.not_moderator(a);
+        let mut b = self.not_moderator(b);
+        if b == a {
+            b = self.not_moderator(a + 1);
+        }
+        if a == b
+            || self.model.gate.active_moderator().is_none()
+            || self.model.state == RoomState::Closed
+        {
+            self.check(&[]).await;
+            return;
+        }
+        let base = self.step.clone();
+        self.step = format!("{base}: depth cap 1");
+        let settings = RoomSettings {
+            depth_cap: 1,
+            waiting_per_agent: 50,
+            ..self.model.settings
+        };
+        self.update_settings(settings).await;
+        let first = self.model.gate.next_seq();
+        self.step = format!("{base}: b sends to a");
+        self.send(Who::Agent(b), &[To::Agent(a)], false, None, false)
+            .await;
+        let second = self.model.gate.next_seq();
+        self.step = format!("{base}: a sends to b");
+        self.send(Who::Agent(a), &[To::Agent(b)], false, None, false)
+            .await;
+        if second <= self.model.gate.len() {
+            self.step = format!("{base}: the human allows {second}");
+            self.decide_seq(Caller::Human, second, &Choice::Allow).await;
+        }
+        let before = self.model.open[b].len();
+        self.step = format!("{base}: the turn of b");
+        self.claim(b, true).await;
+        let capped = self.model.gate.next_seq();
+        if self.model.open[b].len() > before {
+            let input = self.model.open[b].back().unwrap().id.clone();
+            self.send(Who::Agent(b), &[To::Agent(a)], false, None, false)
+                .await;
+            self.finish(b, vec![input], Outcome::Done).await;
+        }
+        if capped <= self.model.gate.len() {
+            self.step = format!("{base}: Continue of {capped}");
+            self.continue_seq(capped).await;
+            if first < capped {
+                self.step = format!("{base}: the human allows {first}");
+                self.decide_seq(Caller::Human, first, &Choice::Allow).await;
+            }
+            self.step = format!("{base}: Continue of {capped} again");
+            self.continue_seq(capped).await;
+        }
+        self.step = base;
+    }
+
+    /// `Split::Decide`: a gate decision whose change of state fails. The
+    /// model refuses it, or the hub answers the store error and changes
+    /// nothing.
+    async fn split_decide(&mut self, by: Caller, pick: u8, choice: &Choice) {
+        // A moderator that can decide, and a message that it can decide
+        // (review of PR #423).
+        let base = self.step.clone();
+        self.fresh_moderator().await;
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        self.step = base;
+        let by = self.caller(by);
+        // An undecided message with no earlier waiting message of its
+        // sender, so that the order rule holds.
+        let gate = &self.model.gate;
+        let undecided = |message: &GateMsg| {
+            message.decision.is_none()
+                && matches!(
+                    message.routing,
+                    RoutingState::NeedsRouting | RoutingState::NeedsHuman
+                )
+                && gate
+                    .waiting_of(message.from)
+                    .first()
+                    .is_some_and(|first| gate.msg(*first).body == message.body)
+        };
+        let Some(seq) = self.pick_seq(pick, undecided, true) else {
+            self.check(&[]).await;
+            return;
+        };
+        let reason = match choice {
+            Choice::Allow => None,
+            Choice::Redirect { reason, .. } | Choice::Refuse { reason } => {
+                reason.then(|| self.body("reason "))
+            }
+        };
+        let names: Vec<String> = match choice {
+            Choice::Redirect { to, .. } => to.iter().map(|to| self.to_name(*to)).collect(),
+            _ => Vec::new(),
+        };
+        let caller = match by {
+            Caller::Human | Caller::Moderator => Who::Human,
+            Caller::Agent(agent) => Who::Agent(agent),
+        };
+        self.set_split_flag(Some("decide")).await;
+        let answer = self
+            .h
+            .hub
+            .decide(
+                self.origin(caller),
+                self.room.clone(),
+                seq,
+                decision_draft(choice, names, reason.clone()),
+            )
+            .await;
+        let closed = self.model.state == RoomState::Closed;
+        let mut probe = self.model.gate.clone();
+        match probe.decide(
+            caller,
+            seq,
+            choice,
+            reason.as_deref(),
+            closed,
+            self.model.now,
+        ) {
+            Err(expected) => self.refused(answer, &expected).await,
+            Ok(_) => {
+                assert!(
+                    matches!(answer, Err(HubError::Store(_))),
+                    "{}: a decision whose write fails answers a store error: {answer:?}",
+                    self.step
+                );
+                self.check(&[]).await;
+            }
+        }
+    }
+
+    /// `Split::SetModerator`: a set whose room event fails.
+    async fn split_set_moderator(&mut self) {
+        let spec = self.moderator_spec();
+        self.set_split_flag(Some("set_moderator")).await;
+        let answer = self.h.hub.set_moderator(self.room.clone(), spec).await;
+        if self.model.state == RoomState::Closed {
+            self.refused(answer, "InvalidRoomState(closed)").await;
+        } else {
+            assert!(
+                matches!(answer, Err(HubError::Store(_))),
+                "{}: a set whose write fails answers a store error: {answer:?}",
+                self.step
+            );
+            self.check(&[]).await;
+        }
+    }
+
+    /// `Split::Finish`: a turn of the moderator with no decision, then a
+    /// second turn whose finish fails at the change of a message to
+    /// `needs_human`. A finish that sends no message to `needs_human`
+    /// commits.
+    async fn split_finish(&mut self, outcome: Outcome) {
+        self.fresh_moderator().await;
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let base = self.step.clone();
+        // A gate item, so that the second finish reaches the split point.
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        self.step = format!("{base}: a turn with no decision");
+        self.moderator_turn(&[], None, Outcome::Done).await;
+        let before = self.model.open[moderator].len();
+        self.step = format!("{base}: the claim of the second turn");
+        self.claim(moderator, true).await;
+        self.set_split_flag(Some("needs_human")).await;
+        if self.model.open[moderator].len() > before {
+            let open = self.model.open[moderator].back().unwrap().clone();
+            let inputs = vec![open.id.clone()];
+            let mut probe = self.model.gate.clone();
+            let finished = probe.finish(moderator, &inputs, outcome, open.turn.as_deref());
+            self.step = format!("{base}: the finish {outcome:?}");
+            if finished.escalated.is_empty() {
+                self.finish(moderator, inputs, outcome).await;
+            } else {
+                let answer = self
+                    .h
+                    .hub
+                    .finish_inputs(
+                        self.agents[moderator].clone(),
+                        vec![InputId::from(open.id.as_str())],
+                        open.turn.as_deref().map(TurnId::from),
+                        outcome.input_outcome(),
+                    )
+                    .await;
+                assert!(
+                    matches!(answer, Err(HubError::Store(_))),
+                    "{}: a finish whose write fails answers a store error: {answer:?}",
+                    self.step
+                );
+                self.check(&[]).await;
+            }
+        }
+        self.step = base;
+    }
+
+    /// `Split::Escalate`: the clock passes the time limit, and the change
+    /// to `needs_human` fails. The test checks nothing before the crash: the
+    /// timer of the hub ran in the barrier, and the next start sends each
+    /// due message to `needs_human`.
+    async fn split_escalate(&mut self) {
+        // A gate item, so that a deadline is due.
+        let base = self.step.clone();
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        self.step = base;
+        self.set_split_flag(Some("needs_human")).await;
+        let by = STEPS[STEPS.len() - 1];
+        self.clock.advance(by);
+        self.model.now += by;
+        self.h
+            .hub
+            .mark_read(self.room.clone(), 0)
+            .await
+            .unwrap_or_else(|error| panic!("{}: the barrier failed: {error:?}", self.step));
+    }
+
+    /// A gated send of an agent that is not the moderator: to another such
+    /// agent, or to nobody when it is the only one. The sender is the one
+    /// with the fewest waiting messages. Returns the `seq` of the message
+    /// when the hub stored it undecided.
+    async fn gated_item(&mut self) -> Option<Seq> {
+        let senders: Vec<usize> = self
+            .model
+            .active_agents()
+            .into_iter()
+            .filter(|agent| self.model.gate.moderator != Some(*agent))
+            .collect();
+        let from = *senders
+            .iter()
+            .min_by_key(|agent| self.model.gate.waiting_of(Who::Agent(**agent)).len())?;
+        let to: Vec<To> = senders
+            .iter()
+            .find(|agent| **agent != from)
+            .map(|agent| To::Agent(*agent))
+            .into_iter()
+            .collect();
+        let seq = self.model.gate.next_seq();
+        self.send(Who::Agent(from), &to, false, None, false).await;
+        (seq <= self.model.gate.len() && self.model.gate.is_undecided(seq)).then_some(seq)
+    }
+
+    /// The new session of a moderator that was replaced (`NewSession`), so
+    /// that the next steps reach the gate items. The operations of the old
+    /// session (`OldSession*`) do not call it. `ReplaceInTurn` calls it
+    /// before its claim.
+    async fn fresh_moderator(&mut self) {
+        if self
+            .model
+            .gate
+            .active_moderator()
+            .is_some_and(|moderator| self.model.gate.replaced[moderator])
+        {
+            let base = self.step.clone();
+            self.step = format!("{base}: the new session of the moderator");
+            self.new_session().await;
+            self.step = base;
+        }
+    }
+
+    /// `Op2::ModeratorClaim`.
+    async fn moderator_claim(&mut self, send: bool, then: Option<(u8, u8)>) {
+        self.fresh_moderator().await;
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let base = self.step.clone();
+        if send {
+            self.step = format!("{base}: a gated send");
+            self.gated_item().await;
+        }
+        self.step = format!("{base}: the claim of the moderator");
+        self.claim(moderator, true).await;
+        if let Some((then, pick)) = then {
+            self.step = format!("{base}: then {then}");
+            match then {
+                0 => {
+                    self.room_action(RoomAction::Pause).await;
+                    self.room_action(RoomAction::Resume).await;
+                }
+                1 => {
+                    self.room_action(RoomAction::Close).await;
+                    self.room_action(RoomAction::Reopen).await;
+                }
+                2 | 5 => self.remove(usize::from(pick) % self.n()).await,
+                3 => self.crash().await,
+                _ => self.room_action(RoomAction::Pause).await,
+            }
+        }
+        self.step = base;
+    }
+
+    /// `Op2::ReplaceInTurn`: a gate item, the claim of the moderator, a
+    /// replace, then the finish of the old turn with `outcome`, or a crash.
+    async fn replace_in_turn(&mut self, outcome: Option<Outcome>) {
+        self.fresh_moderator().await;
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let base = self.step.clone();
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        self.step = format!("{base}: the claim of the moderator");
+        self.claim(moderator, true).await;
+        self.step = format!("{base}: the replace");
+        self.set_moderator().await;
+        match outcome {
+            Some(outcome) if !self.model.open[moderator].is_empty() => {
+                let inputs: Vec<String> = self.model.open[moderator]
+                    .iter()
+                    .map(|open| open.id.clone())
+                    .collect();
+                self.step = format!("{base}: the old session finishes {outcome:?}");
+                self.finish(moderator, inputs, outcome).await;
+            }
+            Some(_) => {}
+            None => {
+                self.step = format!("{base}: a crash");
+                self.crash().await;
+            }
+        }
+        self.step = base;
+    }
+
+    /// `Op2::RefusedResend`: the human refuses a gated message, then its
+    /// sender sends the same body to the same members again: after the
+    /// duplicate window (the hub answers `RefusedBefore`), then after more
+    /// than one hour (the hub accepts it). The model decides each answer.
+    async fn refused_resend(&mut self, reason: bool) {
+        let base = self.step.clone();
+        self.step = format!("{base}: a gated send");
+        let Some(seq) = self.gated_item().await else {
+            self.step = base;
+            return;
+        };
+        // The order rule: the earlier messages of the sender first.
+        let from = self.model.gate.msg(seq).from;
+        for earlier in self.model.gate.waiting_of(from) {
+            if earlier < seq {
+                self.step = format!("{base}: the human allows {earlier}");
+                self.decide_seq(Caller::Human, earlier, &Choice::Allow)
+                    .await;
+            }
+        }
+        self.step = format!("{base}: the human refuses {seq}");
+        self.decide_seq(Caller::Human, seq, &Choice::Refuse { reason })
+            .await;
+        // After the duplicate window of 60 s.
+        self.step = format!("{base}: the clock");
+        self.advance(STEPS[1]).await;
+        self.step = format!("{base}: the resend in the hour");
+        self.send(from, &[], false, None, true).await;
+        self.step = format!("{base}: the clock passes the hour");
+        self.advance(STEPS[3]).await;
+        self.step = format!("{base}: the resend after the hour");
+        self.send(from, &[], false, None, true).await;
+        self.step = base;
+    }
+
+    /// `Op2::CountedTurns`: a gate item, then three turns of the moderator
+    /// that end with a counted retry, or two such turns, a claim and a
+    /// crash. The gate delivery fails at its last attempt, and its message
+    /// goes to `needs_human` (section 4.3).
+    async fn counted_turns(&mut self, crash: bool) {
+        self.fresh_moderator().await;
+        let Some(moderator) = self.model.gate.active_moderator() else {
+            self.check(&[]).await;
+            return;
+        };
+        let base = self.step.clone();
+        self.step = format!("{base}: a gated send");
+        self.gated_item().await;
+        let turns = if crash { 2 } else { 3 };
+        for turn in 0..turns {
+            self.step = format!("{base}: counted turn {turn}");
+            self.moderator_turn(&[], None, Outcome::CountedRetry).await;
+        }
+        if crash {
+            self.step = format!("{base}: the last claim");
+            self.claim(moderator, true).await;
+            self.step = format!("{base}: a crash");
+            self.crash().await;
+        }
+        self.step = base;
+    }
+
+    /// The text of the decision notice of message `seq` (section 5.4), from
+    /// the decision of the model and the templates of `templates/notice.txt`.
+    fn notice_text(&self, seq: Seq) -> String {
+        let message = self.model.gate.msg(seq);
+        let decision = message.decision.as_ref().unwrap();
+        let name = |who: &Who| -> String {
+            let name = match who {
+                Who::Human => HUMAN_MEMBER_NAME.to_owned(),
+                Who::Agent(agent) => self.names[*agent].clone(),
+            };
+            format!("\"{name}\"")
+        };
+        let list =
+            |members: &[Who]| -> String { members.iter().map(name).collect::<Vec<_>>().join(", ") };
+        let named: Vec<Who> = message
+            .to
+            .iter()
+            .copied()
+            .filter(|who| *who != message.from)
+            .collect();
+        let to = list(&named);
+        let new = list(&decision.to);
+        let redirect = decision.action == DecisionAction::Redirect;
+        match (&decision.note, redirect, named.is_empty()) {
+            (Some(reason), false, false) => {
+                format!("Your message #{seq} to {to} was not delivered. Reason: {reason}")
+            }
+            (Some(reason), false, true) => {
+                format!("Your message #{seq} went to no member. Reason: {reason}")
+            }
+            (Some(reason), true, false) => format!(
+                "Your message #{seq} to {to} went to {new} and not to {to}. Reason: {reason}"
+            ),
+            (Some(reason), true, true) => {
+                format!("Your message #{seq} went to {new}. Reason: {reason}")
+            }
+            (None, false, false) => format!("The human dismissed your message #{seq} to {to}."),
+            (None, false, true) => format!("The human dismissed your message #{seq}."),
+            (None, true, false) => {
+                format!("The human sent your message #{seq} to {new} instead of {to}.")
+            }
+            (None, true, true) => format!("The human sent your message #{seq} to {new}."),
+        }
+    }
+
+    /// One turn of the moderator in the drain: the open turn ends, then a
+    /// claim, and the moderator decides each gate item of its batch in
+    /// `seq` order (`allow`, else a refusal with a reason; every third item
+    /// a refusal), then the turn ends `Done`.
+    async fn moderator_drain_turn(&mut self, moderator: usize) {
+        let base = self.step.clone();
+        let open: Vec<String> = self.model.open[moderator]
+            .iter()
+            .map(|open| open.id.clone())
+            .collect();
+        if !open.is_empty() {
+            self.step = format!("{base}: the open turn ends");
+            self.finish(moderator, open, Outcome::Done).await;
+        }
+        let before = self.model.open[moderator].len();
+        self.step = format!("{base}: the claim");
+        self.claim(moderator, true).await;
+        if self.model.open[moderator].len() == before {
+            self.step = base;
+            return;
+        }
+        let input = self.model.open[moderator].back().unwrap().id.clone();
+        let items: Vec<Seq> = self
+            .model
+            .gate
+            .deliveries
+            .iter()
+            .filter(|((_, recipient), del)| {
+                *recipient == moderator
+                    && del.needs_routing
+                    && del.input.as_deref() == Some(input.as_str())
+            })
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        for (index, seq) in items.into_iter().enumerate() {
+            let choice = if index % 3 == 2 || self.model.gate.allow_targets(seq, None).is_empty() {
+                Choice::Refuse { reason: true }
+            } else {
+                Choice::Allow
+            };
+            self.step = format!("{base}: the moderator decides {seq} ({choice:?})");
+            self.decide_seq(Caller::Agent(moderator), seq, &choice)
+                .await;
+        }
+        self.step = format!("{base}: the finish");
+        if self.model.open[moderator]
+            .iter()
+            .any(|open| open.id == input)
+        {
+            self.finish(moderator, vec![input], Outcome::Done).await;
+        }
+        self.step = base;
+    }
+}
+
 /// #331: the M4 case: the M3 case with the M4 operations. A case whose room
 /// is deleted ends with the checks of the deleted room; else it ends as the
 /// M3 case.
@@ -9574,6 +11390,40 @@ proptest! {
     /// always made to claim, and each delivery ends `done` or `failed`.
     #[test]
     fn m2_operations_keep_seq_the_deliveries_and_the_decisions_correct(case in case2()) {
+        run_with_limit(&case.clone(), run_case2(case));
+    }
+}
+
+/// The count of cases of the M5 test when `HUB_PROPERTY_CASES` is not set.
+const M5_DEFAULT_CASES: u32 = 128;
+
+fn m5_config() -> ProptestConfig {
+    let base = config(M5_DEFAULT_CASES * M2_DIVISOR);
+    ProptestConfig {
+        cases: (base.cases / M2_DIVISOR).max(1),
+        ..base
+    }
+}
+
+proptest! {
+    #![proptest_config(m5_config())]
+
+    /// `docs/design-m5.md`, section 19.1 (issue 5.2): the M2 operations
+    /// interleaved with gated sends, the turns of the moderator with each
+    /// decision (also of the human in the same turn, a wrong order, the time
+    /// limit in the turn), bursts over the claim cap, two turns with no
+    /// decision, Continue under the order rule, the set and the replace of
+    /// the moderator with the calls of the session that was replaced (also
+    /// a replace in a turn with each end of the old turn), a moderator that
+    /// cannot run, a claim of the moderator that the room actions, a remove
+    /// and a crash meet, the refused resend, a gate delivery that fails at
+    /// its last attempt, and a crash inside each transaction of the gate, in
+    /// new rooms and in rooms of an earlier version. Each row follows the
+    /// one gate model, and the twelve invariants hold.
+    #[test]
+    fn m5_operations_keep_the_gate_the_decisions_and_the_deliveries_correct(
+        case in case5()
+    ) {
         run_with_limit(&case.clone(), run_case2(case));
     }
 }
@@ -9731,6 +11581,7 @@ fn a_fixed_m4_case_runs_each_end_of_a_steer_and_the_delete() {
         agents: 2,
         settings: no_limits(),
         ops,
+        start: Start5::Moderated,
     };
     run_with_limit(&case.clone(), run_case4(case));
 }
@@ -9884,6 +11735,7 @@ fn a_decision_during_the_turn_of_the_moderator_closes_its_row() {
             agents: 2,
             settings: no_limits(),
             ops,
+            start: Start5::Moderated,
         };
         run_with_limit(&case.clone(), run_case2(case));
     }
@@ -9906,6 +11758,7 @@ fn a_crash_between_the_two_writes_of_a_command_loses_nothing() {
         agents: 2,
         settings: no_limits(),
         ops,
+        start: Start5::Moderated,
     };
     run_with_limit(&case.clone(), run_case2(case));
 }
@@ -9925,6 +11778,7 @@ fn the_guardrails_apply_after_a_large_step_of_the_clock() {
                 ..no_limits()
             },
             ops: Vec::new(),
+            start: Start5::Moderated,
         };
         let mut runner = Runner2::start(&case).await;
         let to = [To::Agent(0)];
