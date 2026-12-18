@@ -173,7 +173,9 @@ export function RoleDefaultsEditor(props: {
             aria-describedby={moderator ? `${rowId}-hint` : undefined}
           >
             <legend
-              className={moderator ? "settings-role-name settings-role-label" : "settings-role-name"}
+              className={
+                moderator ? "settings-role-name settings-role-label" : "settings-role-name"
+              }
             >
               {moderator ? MODERATOR_ROW_LABEL : role}
             </legend>
