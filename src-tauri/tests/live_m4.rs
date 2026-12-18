@@ -2330,7 +2330,9 @@ impl Run<'_> {
     }
 
     /// The real turns of this test so far: each turn row of each agent of
-    /// each room of the run, and the turns of the deleted rooms.
+    /// each room of the run, and the turns of the deleted rooms. The turns
+    /// of the moderator are not real: it runs on a `FakeProvider`
+    /// (`live_common::moderator`).
     async fn spent(&self) -> usize {
         let mut turns = self.deleted_spent;
         for room in &self.rooms {
@@ -2338,7 +2340,7 @@ impl Run<'_> {
                 continue;
             };
             for member in snapshot.members {
-                if member.kind != MemberKind::Human {
+                if member.kind != MemberKind::Human && !member.is_moderator {
                     turns += self.turns_of(&member.id).await.len();
                 }
             }
@@ -2820,7 +2822,7 @@ impl Run<'_> {
                 turn_budget: Some(u32::try_from(budget).unwrap()),
                 ..RoomSettings::default()
             },
-            moderator: None,
+            moderator: Some(live_common::moderator::moderator()),
         };
         let room = create_room_with(self.core, spec)
             .await
@@ -3392,7 +3394,7 @@ impl Run<'_> {
                 turn_budget: Some(2),
                 ..RoomSettings::default()
             },
-            moderator: None,
+            moderator: Some(live_common::moderator::moderator()),
         };
         let room = create_room_with(self.core, spec)
             .await
@@ -3769,14 +3771,21 @@ async fn run_part(test: &'static str, part: Part) {
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
+    // The moderator of each room runs on a `FakeProvider` (M5,
+    // `live_common::moderator`), also in a live run.
+    let (moderator, _moderator_control) = live_common::moderator::moderator_factory();
     let (factories, options, claude_id, codex_id) = if let Some(dry) = &dry {
         let ids = [ProviderId::from(DRY_CLAUDE), ProviderId::from(DRY_CODEX)];
         (
             vec![
                 Arc::clone(&dry.claude.0) as Arc<dyn DriverFactory>,
                 Arc::clone(&dry.codex.0) as Arc<dyn DriverFactory>,
+                moderator,
             ],
-            ProviderOptions::for_fake_providers(probe_env(&extra), &ids),
+            live_common::moderator::with_moderator(
+                ProviderOptions::for_fake_providers(probe_env(&extra), &ids),
+                &ids,
+            ),
             DRY_CLAUDE,
             DRY_CODEX,
         )
@@ -3798,14 +3807,18 @@ async fn run_part(test: &'static str, part: Part) {
             let wrapper = recording_cli_with_stdin(&record_dir, id.as_str(), &real_cli(factory));
             cli_paths.insert(id, wrapper);
         }
+        factories.push(moderator);
         (
             factories,
-            ProviderOptions {
-                probe: Probe::Given(probe_env(&extra)),
-                cli_paths,
-                check_cli: true,
-                catalog: ai_chatrooms::cli_env::test_catalog(&[]),
-            },
+            live_common::moderator::with_moderator(
+                ProviderOptions {
+                    probe: Probe::Given(probe_env(&extra)),
+                    cli_paths,
+                    check_cli: true,
+                    catalog: ai_chatrooms::cli_env::test_catalog(&[]),
+                },
+                &[],
+            ),
             CLAUDE,
             CODEX,
         )
@@ -3847,6 +3860,7 @@ async fn run_part(test: &'static str, part: Part) {
     }
     out.versions = statuses
         .iter()
+        .filter(|status| status.id.as_str() != live_common::moderator::LIVE_MODERATOR)
         .filter_map(|status| match &status.install {
             ProviderInstall::Installed { version, .. } => {
                 Some((status.id.as_str().to_owned(), version_number(version)))

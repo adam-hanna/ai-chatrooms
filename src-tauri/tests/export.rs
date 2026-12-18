@@ -1012,12 +1012,20 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
     ] {
         env.insert(OsString::from(name), value);
     }
+    // The moderator runs on a `FakeProvider`, not on the fake CLI: it writes
+    // nothing to the record, so the first `MCP` line of the record is the one
+    // of the reviewer (review of PR #419, P2-1).
+    let moderator = ProviderId::from(P_FAKE);
     let options = ProviderOptions {
         probe: Probe::Given(env),
-        cli_paths: BTreeMap::from([(ProviderId::from(PROVIDER_ID), fake_claude())]),
+        cli_paths: BTreeMap::from([
+            (ProviderId::from(PROVIDER_ID), fake_claude()),
+            (moderator.clone(), PathBuf::from("/nonexistent/fake-cli")),
+        ]),
         check_cli: false,
-        catalog: ai_chatrooms::cli_env::test_catalog(&[]),
+        catalog: ai_chatrooms::cli_env::test_catalog(std::slice::from_ref(&moderator)),
     };
+    let (moderator_factory, _moderator) = FakeProvider::new(P_FAKE);
     let factory = new_factory_with_limits(
         ai_chatrooms::catalog::builtin_entry(PROVIDER_ID).unwrap(),
         ai_chatrooms::drivers::claude::driver::Limits::default(),
@@ -1031,7 +1039,10 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
         "test",
         "0",
         root.join("data"),
-        vec![factory as Arc<dyn DriverFactory>],
+        vec![
+            factory as Arc<dyn DriverFactory>,
+            moderator_factory as Arc<dyn DriverFactory>,
+        ],
         order.clone() as Arc<dyn EventSink>,
         options,
     )
@@ -1057,7 +1068,7 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
         }],
         base_branch: None,
         settings: Default::default(),
-        moderator: Some(moderator_of(PROVIDER_ID)),
+        moderator: Some(moderator_of(P_FAKE)),
     };
     let snapshot = create_room_with(&core, spec).await.unwrap();
     let room = snapshot.room.id.clone();
@@ -1135,8 +1146,8 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
     assert!(processes.live_children().is_empty());
 }
 
-/// M5 (`docs/design-m5.md`, section 13.1): each room has a moderator. It
-/// runs on the provider of the agents of the test.
+/// M5 (`docs/design-m5.md`, section 13.1): each room has a moderator, on
+/// `provider`.
 fn moderator_of(provider: &str) -> ai_chatrooms::model::NewModerator {
     ai_chatrooms::model::NewModerator {
         name: "moderator".to_owned(),

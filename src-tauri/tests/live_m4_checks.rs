@@ -3360,7 +3360,24 @@ impl L5 {
                 agents,
                 base_branch: None,
                 settings: Default::default(),
-                moderator: None,
+                // M5 (`docs/design-m5.md`, section 13.1; review of PR #419,
+                // P1-2): a create needs a moderator. The hub of L5 has no
+                // supervisor (`NoLink`), so no member of the room runs as an
+                // actor, and this moderator never starts: L5 drives its
+                // agents through the drivers and sends no message of an
+                // agent to another agent. It is on the Claude provider, as the
+                // moderator of `live_common::Rig`.
+                moderator: Some(ai_chatrooms::model::NewModerator {
+                    name: "l5-moderator".to_owned(),
+                    settings: ai_chatrooms::model::ModeratorSettings {
+                        provider: ProviderId::from(CLAUDE),
+                        model: None,
+                        effort: None,
+                        prompt: String::new(),
+                        context_policy: None,
+                        compact_threshold: None,
+                    },
+                }),
             })
             .await
             .map_err(|error| format!("cannot make the room: {error}"))?;

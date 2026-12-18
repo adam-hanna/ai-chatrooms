@@ -896,34 +896,6 @@ impl HubWriter {
         Ok(())
     }
 
-    /// Sets the routing state of a message from `from` to `to`. `false`
-    /// when the message is not in `from`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::NotFound`] when the message does not exist.
-    pub async fn set_routing_state(
-        &mut self,
-        room: &RoomId,
-        seq: Seq,
-        from: RoutingState,
-        to: RoutingState,
-    ) -> StoreResult<bool> {
-        let mut tx = rows::begin_write(&self.writer).await?;
-        let state = message_state(&mut tx, room, seq).await?;
-        if state != from {
-            return Ok(false);
-        }
-        sqlx::query("UPDATE messages SET routing_state = ? WHERE room_id = ? AND seq = ?")
-            .bind(to.as_str())
-            .bind(room.as_str())
-            .bind(seq)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(true)
-    }
-
     /// Continue: depth 0, the routing state and the deliveries of a `capped`
     /// message, and the room event `Continued`, in one transaction. Each
     /// delivery gets `needs_routing`. Returns the message and the room event.
@@ -931,7 +903,7 @@ impl HubWriter {
     /// # Errors
     ///
     /// Returns [`StoreError::Conflict`] when the message is not `capped`,
-    /// when the new state is not a state of routing rules 2 to 5
+    /// when the new state is not a state of the routing rules of a post
     /// (`stored_only`, `addressed`, `needs_routing`, `needs_human`), when
     /// `needs_routing` does not agree with the state (`true` only for
     /// `needs_routing`), when a recipient occurs two times, or when a
@@ -4734,6 +4706,290 @@ mod tests {
         matches!(result, Err(StoreError::NotFound(_)))
     }
 
+    /// M5 (`docs/design-m5.md`, section 8.2; review of PR #419, P2-2): each
+    /// guard of `decide_gate` refuses a bad call, and a refused call writes
+    /// nothing: the shape of each action, the decision notice, a duplicate,
+    /// an unknown or removed recipient or decider, a decision notice to the
+    /// human, and a second decision. The hub checks run first, so no hub
+    /// test reaches these guards.
+    #[tokio::test]
+    async fn decide_gate_refuses_each_bad_call_and_writes_nothing() {
+        let mut r = m2_room().await;
+        let (lead, a, b, h) = (r.lead.clone(), r.a.clone(), r.b.clone(), r.h.clone());
+        let seq = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
+        let plain = |member: &Member| NewDelivery {
+            recipient: member.id.clone(),
+            routed_by: None,
+            route_note: None,
+        };
+        let routed = |member: &Member| NewDelivery {
+            recipient: member.id.clone(),
+            routed_by: Some(lead.id.clone()),
+            route_note: Some("you own it".to_owned()),
+        };
+        let notice = NewMessage {
+            kind: MessageKind::Decision,
+            reply_to: Some(seq),
+            ..draft(&r.room, &lead, &[&a])
+        };
+        let allow = r.decision(seq, &lead, DecisionAction::Allow);
+        let redirect = r.decision(seq, &lead, DecisionAction::Redirect);
+        let refuse = r.decision(seq, &lead, DecisionAction::Refuse);
+        let route = r.decision(seq, &lead, DecisionAction::Route);
+        let with = |change: &dyn Fn(&mut NewMessage)| {
+            let mut draft = notice.clone();
+            change(&mut draft);
+            draft
+        };
+        let wrong_kind = with(&|draft| draft.kind = MessageKind::Message);
+        let wrong_reply = with(&|draft| draft.reply_to = Some(seq + 1));
+        let wrong_from = with(&|draft| draft.from = b.id.clone());
+        let to_human = with(&|draft| draft.to = vec![h.id.clone()]);
+        let unknown = NewDelivery {
+            recipient: MemberId::from("nobody"),
+            routed_by: None,
+            route_note: None,
+        };
+        let stranger = RoutingDecision {
+            decided_by: MemberId::from("nobody"),
+            ..allow.clone()
+        };
+        type Call<'c> = (
+            &'static str,
+            &'c RoutingDecision,
+            Vec<NewDelivery>,
+            Option<&'c NewMessage>,
+            RoutingState,
+            bool,
+        );
+        // (name, decision, deliveries, notice, new state, NotFound)
+        let calls: Vec<Call> = vec![
+            (
+                "allow with a notice",
+                &allow,
+                vec![plain(&b)],
+                Some(&notice),
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "allow with routed_by",
+                &allow,
+                vec![routed(&b)],
+                None,
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "allow to dismissed",
+                &allow,
+                vec![plain(&b)],
+                None,
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "allow to needs_routing",
+                &allow,
+                vec![plain(&b)],
+                None,
+                RoutingState::NeedsRouting,
+                false,
+            ),
+            (
+                "redirect with no notice",
+                &redirect,
+                vec![routed(&b)],
+                None,
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "redirect with a plain row",
+                &redirect,
+                vec![plain(&b)],
+                Some(&notice),
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "refuse with a delivery",
+                &refuse,
+                vec![plain(&b)],
+                Some(&notice),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "refuse to routed",
+                &refuse,
+                Vec::new(),
+                Some(&notice),
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "refuse with no notice",
+                &refuse,
+                Vec::new(),
+                None,
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "the M2 route",
+                &route,
+                vec![routed(&b)],
+                Some(&notice),
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "a notice of the kind message",
+                &refuse,
+                Vec::new(),
+                Some(&wrong_kind),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "a notice for another message",
+                &refuse,
+                Vec::new(),
+                Some(&wrong_reply),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "a notice of another member",
+                &refuse,
+                Vec::new(),
+                Some(&wrong_from),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "a notice to the human",
+                &refuse,
+                Vec::new(),
+                Some(&to_human),
+                RoutingState::Dismissed,
+                false,
+            ),
+            (
+                "a duplicate recipient",
+                &allow,
+                vec![plain(&b), plain(&b)],
+                None,
+                RoutingState::Routed,
+                false,
+            ),
+            (
+                "an unknown recipient",
+                &allow,
+                vec![unknown],
+                None,
+                RoutingState::Routed,
+                true,
+            ),
+            (
+                "an unknown decider",
+                &stranger,
+                vec![plain(&b)],
+                None,
+                RoutingState::Routed,
+                true,
+            ),
+        ];
+        let before = (r.rows_of(seq).await, r.room_row().await);
+        for (name, decision, deliveries, notice, state, not_found) in calls {
+            let result = r
+                .writer
+                .decide_gate(decision, &deliveries, notice, state)
+                .await;
+            if not_found {
+                assert!(is_not_found(result), "{name}");
+            } else {
+                assert!(
+                    matches!(result, Err(StoreError::Conflict(_))),
+                    "{name}: {result:?}"
+                );
+            }
+            assert_eq!((r.rows_of(seq).await, r.room_row().await), before, "{name}");
+        }
+
+        // A removed recipient and a removed decider.
+        r.writer.remove_member(&b.id, 5).await.unwrap();
+        let before = (r.rows_of(seq).await, r.room_row().await);
+        let by_b = r.decision(seq, &b, DecisionAction::Allow);
+        for (name, decision, deliveries) in [
+            ("a removed recipient", &allow, vec![plain(&b)]),
+            ("a removed decider", &by_b, Vec::new()),
+        ] {
+            let result = r
+                .writer
+                .decide_gate(decision, &deliveries, None, RoutingState::Routed)
+                .await;
+            assert!(
+                matches!(result, Err(StoreError::Conflict(_))),
+                "{name}: {result:?}"
+            );
+            assert_eq!((r.rows_of(seq).await, r.room_row().await), before, "{name}");
+        }
+
+        // The first decision writes; a second one is refused and writes
+        // nothing.
+        let decided = r
+            .writer
+            .decide_gate(&refuse, &[], Some(&notice), RoutingState::Dismissed)
+            .await
+            .unwrap();
+        assert_eq!(decided.message.routing_state, RoutingState::Dismissed);
+        let after = (r.rows_of(seq).await, r.room_row().await);
+        let result = r
+            .writer
+            .decide_gate(&allow, &[], None, RoutingState::Routed)
+            .await;
+        assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+        assert_eq!((r.rows_of(seq).await, r.room_row().await), after);
+    }
+
+    /// M5 (`docs/design-m5.md`, section 4.3; review of PR #419, P3-6): the
+    /// guard "no re-flag for a removed moderator" of `next_row`. Only a room
+    /// of an earlier version reaches it (M5 never removes a moderator): the
+    /// M2 moderator was removed in its turn. The first finish with no
+    /// decision gives the message to the human at once, with no re-flag.
+    #[tokio::test]
+    async fn a_finish_of_a_removed_moderator_gives_no_re_flag() {
+        let mut r = m2_room().await;
+        let (lead, a) = (r.lead.clone(), r.a.clone());
+        let seq = r.post(&a, RoutingState::NeedsRouting, &[&lead]).await;
+        let input = InputId::from("lead-1");
+        r.writer.claim_deliveries(&lead.id, &input).await.unwrap();
+        let before = r.store.deliveries(&r.room.id, seq).await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].state, DeliveryState::InTurn);
+        r.writer.remove_member(&lead.id, 5).await.unwrap();
+        r.writer.take_escalations();
+        let changed = r
+            .writer
+            .finish_inputs(
+                &lead.id,
+                std::slice::from_ref(&input),
+                Some(&TurnId::from("turn-lead-1")),
+                InputOutcome::Done,
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            (changed[0].state, changed[0].reflagged),
+            (DeliveryState::Done, false)
+        );
+        assert_eq!(r.message(seq).await.routing_state, RoutingState::NeedsHuman);
+        assert_eq!(r.writer.take_escalations().len(), 1);
+    }
+
     #[tokio::test]
     async fn append_message_flags_each_delivery_of_a_needs_routing_message() {
         let mut r = m2_room().await;
@@ -5395,31 +5651,6 @@ mod tests {
                 .await
         ));
         assert_eq!(r.rows_of(seq).await, before);
-    }
-
-    #[tokio::test]
-    async fn set_routing_state_changes_only_a_message_in_the_from_state() {
-        let mut r = m2_room().await;
-        let h = r.h.clone();
-        let seq = r.post(&h, RoutingState::NeedsRouting, &[]).await;
-        let (from, to) = (RoutingState::NeedsRouting, RoutingState::NeedsHuman);
-        assert!(
-            r.writer
-                .set_routing_state(&r.room.id, seq, from, to)
-                .await
-                .unwrap()
-        );
-        assert_eq!(r.message(seq).await.routing_state, to);
-        assert!(
-            !r.writer
-                .set_routing_state(&r.room.id, seq, from, to)
-                .await
-                .unwrap()
-        );
-        assert_eq!(r.message(seq).await.routing_state, to);
-        assert!(is_not_found(
-            r.writer.set_routing_state(&r.room.id, 99, from, to).await
-        ));
     }
 
     /// M5 (`docs/design-m5.md`, section 8.2): `add_moderator_turn` adds 1

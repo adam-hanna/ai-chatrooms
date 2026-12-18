@@ -1172,6 +1172,27 @@ async fn a_moderator_whose_only_delivery_is_decided_gets_nothing_and_the_room_do
         .collect();
     assert_eq!(pending, vec![(a, 1)]);
     assert!(!h.room_row().await.quiet, "the decision notice waits");
+    // When `a` takes the decision notice (with one more turn in the budget),
+    // nothing waits: the room is quiet (review of PR #419, P3-7).
+    let settings = RoomSettings {
+        turn_budget: Some(2),
+        ..h.room_row().await.settings
+    };
+    h.hub
+        .update_room(
+            h.room.id.clone(),
+            RoomPatch {
+                brief: None,
+                settings: Some(settings),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(h.claim("a", "a2").await.is_batch());
+    h.finish("a", "a2").await;
+    let room = h.room_row().await;
+    assert_eq!(room.state, RoomState::Running);
+    assert!(room.quiet, "nothing waits: the room is quiet");
 }
 
 // ---------------------------------------------------------------------------

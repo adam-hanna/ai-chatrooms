@@ -139,10 +139,18 @@ pub async fn earlier_room(writer: &mut HubWriter, spec: NewRoom, now: UnixMillis
 
 /// Writes a message of `from` (a member name) to the names of `to` by the
 /// routing rules of M2, as the hub of M4 did. A message that names nobody
-/// goes to the active agent with `is_moderator` as `needs_routing` (M2 rule
-/// 4), or waits for the human with no moderator (M2 rule 5). Each other
-/// message is `addressed`, with a delivery to each named agent (M2 rule 3).
-/// Returns its `seq`.
+/// is `stored_only` from the moderator (M2 rule 2), goes to the active agent
+/// with `is_moderator` as `needs_routing` (M2 rule 4), or waits for the human
+/// with no moderator (M2 rule 5). Each other message is `addressed`, with a
+/// delivery to each named agent (M2 rule 3). Returns its `seq`.
+///
+/// # Panics
+///
+/// For a post that no earlier version wrote: a message of the human that
+/// names nobody in a room with no moderator (M4 refused it with
+/// `NoRecipient`), or a name that is not an active member of the room. So a
+/// test cannot write rows that no earlier version made (review of PR #419,
+/// P3-5).
 pub async fn earlier_post(
     writer: &mut HubWriter,
     store: &Store,
@@ -169,8 +177,15 @@ pub async fn earlier_post(
             member.is_moderator && member.removed_at.is_none() && member.id != sender.id
         });
         match moderator {
+            _ if sender.is_moderator => (RoutingState::StoredOnly, Vec::new()),
             Some(moderator) => (RoutingState::NeedsRouting, vec![moderator.id.clone()]),
-            None => (RoutingState::NeedsHuman, Vec::new()),
+            None => {
+                assert!(
+                    sender.kind != MemberKind::Human,
+                    "M4 refused a message of the human to nobody with no moderator (NoRecipient)"
+                );
+                (RoutingState::NeedsHuman, Vec::new())
+            }
         }
     } else {
         let agents = to

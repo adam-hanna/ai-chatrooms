@@ -491,7 +491,9 @@ pub enum HubError {
     // M5 (`docs/design-m5.md`, section 9.4).
     /// A room has exactly one moderator: a create needs one, and the
     /// moderator is replaced, never removed.
-    #[error("a room has one moderator; replace it, do not remove it")]
+    #[error(
+        "a room needs a moderator; choose one when you create the room, and replace it to change it"
+    )]
     ModeratorRequired,
     /// `allow` of a message whose named agents are gone, or that names
     /// nobody.
@@ -1263,7 +1265,7 @@ mod tests {
         let cases: [(HubError, &str); 11] = [
             (
                 HubError::ModeratorRequired,
-                "a room has one moderator; replace it, do not remove it",
+                "a room needs a moderator; choose one when you create the room, and replace it to change it",
             ),
             (
                 HubError::NothingToAllow { seq: 41 },

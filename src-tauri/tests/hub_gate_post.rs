@@ -28,10 +28,11 @@ use ai_chatrooms::hub::{
     Claim, HubError, HubHandle, HubOptions, PostOrigin, SupervisorLink, spawn_hub_with,
 };
 use ai_chatrooms::model::{
-    Delivery, DeliveryState, Hold, HoldReason, InputId, Member, MemberId, MemberState,
-    MemberStatus, MessageDraft, MessageKind, ModeratorSettings, NewAgent, NewModerator, NewRoom,
-    PermissionPreset, PostReceipt, ProviderId, Room, RoomAction, RoomEventKind, RoomSettings,
-    RoutingState, Seq, SessionId, SessionOrigin, TurnId, TurnTrigger, UnixMillis, WaitReason,
+    DecisionDraft, Delivery, DeliveryState, Hold, HoldReason, InputId, Member, MemberId,
+    MemberState, MemberStatus, MessageDraft, MessageKind, ModeratorSettings, NewAgent,
+    NewModerator, NewRoom, PermissionPreset, PostReceipt, ProviderId, Room, RoomAction,
+    RoomEventKind, RoomSettings, RoutingState, Seq, SessionId, SessionOrigin, TurnId, TurnTrigger,
+    UnixMillis, WaitReason,
 };
 use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, NewTurn, Store};
 use tokio::sync::watch;
@@ -436,7 +437,7 @@ async fn assert_plain(h: &Harness, seq: Seq, recipients: &[&str]) {
 // The rules of section 4.1
 
 #[tokio::test]
-async fn rule_1_a_closed_room_refuses_each_post_with_the_gate_on() {
+async fn rule_1_a_closed_room_refuses_each_post_at_the_gate() {
     let h = Harness::moderated(&["a", "b"], RoomSettings::default()).await;
     h.hub
         .set_room_state(h.room.id.clone(), RoomAction::Close)
@@ -528,13 +529,31 @@ async fn rule_4_a_message_of_the_human_to_nobody_is_a_plain_delivery_to_the_mode
     assert_eq!(h.link.take_wakes(), vec![h.id(LEAD).await; 2]);
 }
 
+/// The reject writes nothing: no message, no `seq`, no wake and no event
+/// (review of PR #419, P3-6).
 #[tokio::test]
 async fn rule_4_a_message_of_the_human_to_nobody_with_no_moderator_is_rejected() {
     let h = Harness::unmoderated(&["a"], RoomSettings::default()).await;
+    let room = h.store.room(&h.room.id).await.unwrap();
+    let messages = h
+        .store
+        .messages(&h.room.id, None, 1_000, None)
+        .await
+        .unwrap();
     assert!(matches!(
         h.human_post(&[], "where").await,
         Err(HubError::NoRecipient)
     ));
+    assert_eq!(h.store.room(&h.room.id).await.unwrap(), room);
+    assert_eq!(
+        h.store
+            .messages(&h.room.id, None, 1_000, None)
+            .await
+            .unwrap(),
+        messages
+    );
+    assert!(h.link.take_wakes().is_empty());
+    assert!(h.sink.take().is_empty());
 }
 
 #[tokio::test]
@@ -622,6 +641,41 @@ async fn rule_6_mixed_recipients_and_a_message_to_nobody_are_one_gate_item() {
         h.agent_post("a", &["all"], "everyone").await,
         Err(HubError::AllNotAllowed)
     ));
+}
+
+/// Rule 7 at the hub (review of PR #419, P3-6): the depth cap does not hold
+/// a message of rule 7. It starts no turn, so it waits for the human also
+/// over the cap.
+#[tokio::test]
+async fn rule_7_a_message_over_the_depth_cap_is_not_capped() {
+    let settings = RoomSettings {
+        depth_cap: 1,
+        ..RoomSettings::default()
+    };
+    let h = Harness::unmoderated(&["a", "b"], settings).await;
+    h.human_post(&["a"], "start").await.unwrap();
+    assert!(h.claim("a", "a1").await.is_batch());
+    let hop = h.agent_post("a", &["b"], "hop").await.unwrap().seq;
+    h.finish("a", "a1").await;
+    assert_eq!(h.message(hop).await.depth, 1);
+    h.hub
+        .decide(
+            PostOrigin::Human {
+                room: h.room.id.clone(),
+            },
+            h.room.id.clone(),
+            hop,
+            DecisionDraft::Allow,
+        )
+        .await
+        .unwrap();
+    assert!(h.claim("b", "b1").await.is_batch());
+    let deep = h.agent_post("b", &["a"], "who takes this?").await.unwrap();
+    assert_eq!(deep.waiting, Some(WaitReason::NoModerator));
+    let message = h.message(deep.seq).await;
+    assert_eq!(message.depth, 2);
+    assert_eq!(message.routing_state, RoutingState::NeedsHuman);
+    assert!(h.deliveries(deep.seq).await.is_empty());
 }
 
 #[tokio::test]

@@ -4598,6 +4598,39 @@ fn a_claim_takes_bodies_up_to_exactly_the_limit_and_the_rest_later() {
     }
 }
 
+/// The minimal case of a failure of CI (seed `cc 4c2d83d5...`, review of PR
+/// #419, P1-1), as a fixed case: an agent sends to nobody (rule 6), the
+/// moderator (agent 3) claims the gate item and decides nothing, then a
+/// faulted finish of that turn. The first finish with no decision only
+/// re-flags the gate delivery (no input ID and no turn ID,
+/// `docs/design-m5.md`, section 4.3), so the fault trigger cannot fire: the
+/// finish commits and wakes the moderator. A second turn with no decision
+/// then gives `needs_human`.
+#[test]
+fn a_faulted_finish_of_a_turn_with_no_decision_is_the_re_flag() {
+    let claim = Op::Claim {
+        agent: 3,
+        decide: false,
+    };
+    let case = Case {
+        agents: 3,
+        ops: vec![
+            Op::AgentSend {
+                from: 1,
+                to: Vec::new(),
+                kind: Kind::Default,
+                reply_to: None,
+                large: None,
+            },
+            claim.clone(),
+            Op::Fault(Fault::Finish(3)),
+            claim,
+            Op::Fault(Fault::Finish(3)),
+        ],
+    };
+    run_with_limit(&case.clone(), run_case(case));
+}
+
 // ----- Sends from 4 tasks at the same time -----
 
 /// One send of the concurrent test: the room, the sender (0 is the human, 1

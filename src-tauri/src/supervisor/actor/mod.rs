@@ -2267,6 +2267,16 @@ impl Actor {
     /// `Limits::finish_flush`, so that the shutdown of the driver still fits
     /// in the limit of the manager. The next startup recovers what is left.
     async fn flush_delayed_finishes(&mut self) {
+        // With no finish to send, no limit starts: the actor of a member with
+        // no delayed finish (each moderator, in each test room of M5) ends at
+        // once and sets no timer of the clock.
+        if !self
+            .delayed
+            .iter()
+            .any(|(_, effect)| matches!(effect, Effect::FinishInputs { .. }))
+        {
+            return;
+        }
         let clock = Arc::clone(&self.ctx.clock);
         let limit = clock.sleep_until(clock.now() + self.ctx.limits.finish_flush);
         tokio::select! {

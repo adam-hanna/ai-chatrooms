@@ -4236,6 +4236,8 @@ The orchestrator reduced the scope of #76 to save usage. These items of the issu
 
 ## The M2 live test (#230)
 
+**M5 (issue 4.1 of M5).** The M2 scenario below cannot run on M5: its step 2 is the M2 route of an unaddressed message of the human by an agent moderator. M5 refuses a message of the human with no recipient, and the moderator is not an agent of the room. `m2_1_two_rooms_with_real_agents` thus fails at once, before any process, and waits for issue 6.1 of M5. Its rooms already have the `FakeProvider` moderator of `src-tauri/tests/live_common/moderator.rs`. The results below are those of M2.
+
 `src-tauri/tests/live_m2.rs` ran one time on 10 December 2026, with the approval of the owner, on the head `e1185ea` of PR #266. CLI versions: Claude Code **2.1.341**, Codex **0.158.0**. Models: `haiku` and `gpt-5.6-luna`, effort `low`. All 4 tests passed. 24 real turns: 20 in the M2 scenario, 4 in the Claude test. No process was left, and the settings files of the CLIs had the same size and modification time. `~/.claude.json` changed: the CLI writes its own state there at each start. The scrub check of the output folder found no personal data and no token. No line of the core log held a bus token. Each Claude process had `--strict-mcp-config` and no `--bare`. No argument of a process held a bus token.
 
 ### The M2 scenario (design-m2 12.1, steps 1 to 4)

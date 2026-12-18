@@ -1,8 +1,8 @@
-//! The routing decision of the hub: rules 2 to 5 of PRD 7.2, and the depth
-//! of PRD 7.1, as pure functions with no store and no channel
-//! (`docs/design.md`, section 4.1, steps 2 and 3). M5: the seven rules of
-//! `docs/design-m5.md`, section 4.1 (the gate), and the `waiting` value of
-//! the receipt (section 5.1, step 6).
+//! The routing decision of the hub: the seven rules of PRD 7.2 and
+//! `docs/design-m5.md`, section 4.1 (the gate), the depth of PRD 7.1, and the
+//! `waiting` value of the receipt (section 5.1, step 6), as pure functions
+//! with no store and no channel (`docs/design.md`, section 4.1, steps 2 and
+//! 3).
 //!
 //! The hub actor is the only caller. It calls
 //! [`super::validate::validate_draft`] first. That function applies rule 1 (a
@@ -919,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_1_a_closed_room_rejects_each_sender_with_the_gate_on() {
+    fn rule_1_a_closed_room_rejects_each_sender_at_the_gate() {
         let roster = moderated_roster();
         let mut closed = room(10);
         closed.state = crate::model::RoomState::Closed;

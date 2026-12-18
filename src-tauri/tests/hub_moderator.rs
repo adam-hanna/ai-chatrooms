@@ -1631,13 +1631,25 @@ async fn the_prompt_limit_at_each_command() {
 /// 13.6, leaves each row as it was, and the next start does the step.
 #[tokio::test]
 async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
-    // A start with no `recover`, so that only the upgrade writes rows. The
-    // first start of each room runs with a fault, so that the rows that it
-    // writes outside the upgrade (`seen`) are in the snapshot.
+    // A start with no `recover`, so that only the upgrade writes rows.
     async fn start(h: &mut Harness) {
         let writer = h.stop().await;
         h.spawn_with(writer);
         h.hub.ready().await.unwrap();
+    }
+    // The rows that the upgrade can write: each row of [`snapshot`] with no
+    // `seen` of a member. A start also writes `seen` outside the upgrade,
+    // so the baseline comes from the rows before the first start (review of
+    // PR #419, P3-4): a write of the upgrade before its fault point fails
+    // the test.
+    async fn upgrade_rows(store: &Store, room: &Room) -> String {
+        let mut members = store.members(&room.id).await.unwrap();
+        for member in &mut members {
+            member.seen = Default::default();
+        }
+        let rest = snapshot(store, room).await;
+        let rest: Vec<&str> = rest.lines().collect();
+        format!("{}\n{members:?}\n{}", rest[0], rest[2..].join("\n"))
     }
 
     // Section 13.8: messages of the human, and no moderator of an earlier
@@ -1658,14 +1670,19 @@ async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
     )])
     .await;
     h.sql(&fault_triggers()).await;
+    let before = upgrade_rows(&h.store, &h.room).await;
     h.fault("delivery_mark").await;
     let mut h = h.start_with_no_recover().await;
-    let before = snapshot(&h.store, &h.room).await;
+    assert_eq!(
+        upgrade_rows(&h.store, &h.room).await,
+        before,
+        "the first start"
+    );
     h.no_fault().await;
     for name in ["delivery_mark", "state"] {
         h.fault(name).await;
         start(&mut h).await;
-        assert_eq!(snapshot(&h.store, &h.room).await, before, "{name}");
+        assert_eq!(upgrade_rows(&h.store, &h.room).await, before, "{name}");
         h.no_fault().await;
     }
     start(&mut h).await;
@@ -1683,9 +1700,14 @@ async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
     .await;
     h.set_delivery(escalated, LEAD, "state = 'done'").await;
     h.sql(&fault_triggers()).await;
+    let before = upgrade_rows(&h.store, &h.room).await;
     h.fault("roster").await;
     let mut h = h.start_with_no_recover().await;
-    let before = snapshot(&h.store, &h.room).await;
+    assert_eq!(
+        upgrade_rows(&h.store, &h.room).await,
+        before,
+        "the first start"
+    );
     h.no_fault().await;
     for name in [
         "roster",
@@ -1697,7 +1719,7 @@ async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
     ] {
         h.fault(name).await;
         start(&mut h).await;
-        assert_eq!(snapshot(&h.store, &h.room).await, before, "{name}");
+        assert_eq!(upgrade_rows(&h.store, &h.room).await, before, "{name}");
         h.no_fault().await;
     }
     start(&mut h).await;

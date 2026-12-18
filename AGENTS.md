@@ -85,6 +85,8 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=<model ID> AICHATROOMS_LI
   pnpm --dir <worktree> test:rust --test live_claude -- --nocapture --test-threads=1
 ```
 
+M5 (issue 4.1 of M5): each room of a live test of M1 to M4 that runs actors (`live_room`, `live_m2`, `live_m3`, `live_m4`) has a moderator on a `FakeProvider` (`src-tauri/tests/live_common/moderator.rs`). It starts no process, makes no real turn, and allows each message of an agent to another agent through the real bus. Its turns are not in the turn count of a test or in the turn budget of a room. The CLI check of its provider runs `/usr/bin/true`. A room of `live_common::Rig` and the room of `live_m4_checks` `l5` have no actors: their moderator never starts, and their tests send only to `human`. The M2 scenario (`m2_1_two_rooms_with_real_agents`) fails at once, before any process: its step 2 tests the M2 route of an agent moderator, which M5 removed. It waits for issue 6.1 of M5. Issue 6.1 decides how a live room runs a real moderator.
+
 Use `--test live_codex` and `--test live_room` for two of the other files, or add a test name to run one test. The M2 live test (`live_m2`, issue #230) needs both model variables, and fails before it starts a process when one is missing:
 
 ```sh

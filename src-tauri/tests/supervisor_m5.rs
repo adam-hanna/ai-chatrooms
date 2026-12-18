@@ -950,7 +950,15 @@ async fn create_room_refuses_a_moderator_that_is_not_valid() {
     };
     let mut marked = spec(&["lead"], new_moderator("moderator", PROVIDER_A));
     marked.agents[0].is_moderator = true;
+    let none = NewRoom {
+        moderator: None,
+        ..spec(&["lead"], new_moderator("moderator", PROVIDER_A))
+    };
     let cases = [
+        (
+            none,
+            "a room needs a moderator; choose one when you create the room",
+        ),
         (
             spec(
                 &["lead", "moderator"],

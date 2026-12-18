@@ -23,6 +23,7 @@
 pub mod filter;
 pub mod groups;
 pub mod guard;
+pub mod moderator;
 pub mod record;
 pub mod stand_in_bus;
 
@@ -753,8 +754,11 @@ impl Rig {
             settings: Default::default(),
             // M5 (`docs/design-m5.md`, section 13.1): a create needs a
             // moderator. The rig starts no actor (`NoLink`), so this row
-            // never runs: a message of an agent to another agent waits at the
-            // gate. A live test that needs such a delivery must decide it.
+            // never runs: a message of an agent to another agent would wait
+            // at the gate. No test of the rig sends one: each rig test sends
+            // only to `human` (rule 5), which the gate does not hold. A room
+            // of a core with actors gets its moderator from
+            // `live_common::moderator` instead.
             moderator: Some(ai_chatrooms::model::NewModerator {
                 name: "rig-moderator".to_owned(),
                 settings: ai_chatrooms::model::ModeratorSettings {

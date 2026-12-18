@@ -2425,7 +2425,7 @@ mod tests {
             moderator: None,
         };
         let template = TemplateId::from("t");
-        let (r, s) = (RoutingState::NeedsRouting, RoutingState::NeedsHuman);
+        let s = RoutingState::NeedsHuman;
         let results = [
             not_implemented(&writer.update_room(&id, None, None).await),
             not_implemented(&writer.set_quiet(&id, true).await),
@@ -2435,7 +2435,6 @@ mod tests {
             not_implemented(&writer.add_member(&agent(&alpha, "late")).await),
             not_implemented(&writer.remove_member(&a.id, 1).await),
             not_implemented(&writer.set_seen(&h.id, &ContextRevs::default()).await),
-            not_implemented(&writer.set_routing_state(&id, 1, r, s).await),
             not_implemented(&writer.release_capped(&id, 1, s, &[], false).await),
             not_implemented(&writer.close_decided(&h.id).await),
             not_implemented(
@@ -2456,7 +2455,7 @@ mod tests {
             not_implemented(&store.save_template("t", &spec, false).await),
             not_implemented(&store.delete_template(&template).await),
         ];
-        assert_eq!(results, [false; 24]);
+        assert_eq!(results, [false; 23]);
     }
 }
 
