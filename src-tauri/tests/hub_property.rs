@@ -4333,6 +4333,23 @@ impl Runner {
             Fault::Finish(agent) => {
                 let agent = agent % self.n();
                 let (input, seqs) = self.input_to_finish(agent);
+                // M5 (`docs/design-m5.md`, section 4.3): a finish whose rows
+                // are only gate deliveries of undecided messages that go back
+                // the first time writes no input ID and no turn ID, so the
+                // trigger cannot fire: it is a normal finish (the re-flag).
+                let only_reflags = !seqs.is_empty()
+                    && seqs.iter().all(|seq| {
+                        self.model
+                            .gate
+                            .deliveries
+                            .get(&(*seq, agent))
+                            .is_some_and(|del| del.needs_routing && !del.reflagged)
+                            && self.model.gate.is_undecided(*seq)
+                    });
+                if only_reflags {
+                    self.finish(agent, vec![input], Outcome::Done).await;
+                    return;
+                }
                 let answer = self
                     .h
                     .hub
