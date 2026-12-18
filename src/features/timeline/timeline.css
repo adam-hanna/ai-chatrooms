@@ -322,3 +322,58 @@
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
 }
+
+/* M5 (docs/design-m5.md, sections 15.3 and 15.4): the count of the head,
+   the allow in the header, the decision notice, the hints of the gate
+   controls and the room events of the gate. */
+
+.timeline-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-4) 0;
+}
+
+.timeline-waiting {
+  max-width: 100%;
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-bg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.timeline-allowed {
+  color: var(--color-muted);
+}
+
+/* A decision notice: a muted compact row (design-m5 15.4). */
+.timeline-notice-row {
+  padding: var(--space-1) var(--space-3);
+  background: transparent;
+  border-style: dashed;
+  font-size: 0.87rem;
+}
+
+.timeline-notice-line {
+  margin: 0 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.timeline-notice-line .timeline-time {
+  margin-inline-start: var(--space-1);
+}
+
+.timeline-notice-row .timeline-reply {
+  margin-bottom: 0;
+}
+
+.timeline-control-hint {
+  margin: var(--space-1) 0 0;
+  font-size: 0.8rem;
+}
+
+.timeline-event-earlier_moderator_replaced,
+.timeline-event-gate_notice {
+  border-inline-start-color: var(--color-warning-border);
+  color: var(--color-text);
+}

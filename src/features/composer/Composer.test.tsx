@@ -364,7 +364,7 @@ describe("the moderator (PRD 7.2 rule 4, design-m2 11.4)", () => {
     const { onSend } = renderComposer({ members: [HUMAN, LEAD, IMPL, REVIEWER] });
     type("who takes this?");
     expect(toLine()).toBe(
-      "To: the moderator, lead. With no name, the message goes to the moderator, which routes it.",
+      "To: the moderator, lead. With no name, the message goes to the moderator.",
     );
     expect(screen.getByText(/^To: /).className).not.toContain("composer-to-none");
     expect(sendButton().disabled).toBe(false);
@@ -418,7 +418,7 @@ describe("the moderator (PRD 7.2 rule 4, design-m2 11.4)", () => {
 });
 
 describe("kind", () => {
-  test("the default is message, and the human cannot select system", () => {
+  test("the default is message, and the human cannot select system or decision (design-m5 15.5)", () => {
     renderComposer();
     const select = screen.getByLabelText("Kind");
     if (!(select instanceof HTMLSelectElement)) {

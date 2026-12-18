@@ -15,6 +15,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
 import type { RoomEventView } from "../../bindings/RoomEventView";
+import type { RoomState } from "../../bindings/RoomState";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { RoutingState } from "../../bindings/RoutingState";
 import { errorText } from "../../core/coreText";
@@ -23,19 +24,23 @@ import { isRemoved } from "../../state/members";
 import { Markdown, PlainBody } from "../markdown/Markdown";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { type PresetWarning, presetWarning } from "../members/presetWarning";
-import { CloseControls, ContinueControl, Parts, RoutingControls } from "./Controls";
+import { CloseControls, ContinueControl, GateControls, Parts } from "./Controls";
 import {
+  activeModerator,
+  allowedParts,
   announcement,
   controlSeq,
   decisionParts,
   eventMatches,
   eventParts,
+  gateWaitText,
   isFiltered,
   isUndecided,
   KIND_LABELS,
   memberName,
   messageMatches,
   NO_FILTER,
+  noticeParts,
   type Part,
   placeEvents,
   recipientNames,
@@ -43,6 +48,8 @@ import {
   replySeqOf,
   type TimelineFilter,
   UNKNOWN_MEMBER,
+  waitingCount,
+  waitingCountText,
 } from "./describe";
 import { Filters } from "./Filters";
 import "./timeline.css";
@@ -66,17 +73,6 @@ const TOP_SLACK = 4;
 
 /** The space above a message that the reply link goes to. */
 const JUMP_MARGIN = 8;
-
-/** The notice on a `needs_routing` message: the moderator has a delivery of it (design-m2 3.1). */
-export const NEEDS_ROUTING_MODERATOR_TEXT = "Needs routing: the moderator has it.";
-
-/**
- * The notice on a `needs_human` message: no moderator decides it (design-m2
- * 3.1). That is the case with no moderator (rule 5), after the timeout, after
- * the removal of the moderator, and for a message of M1 that nobody named
- * (the migration sets it to `needs_human`).
- */
-export const NEEDS_ROUTING_HUMAN_TEXT = "Needs routing: no moderator decides it.";
 
 /** The notice on a `capped` message (design-m2 5.5). */
 export const CAPPED_TEXT =
@@ -151,6 +147,8 @@ class TimelineBoundary extends Component<TimelineProps, { failed: boolean }> {
                   today: new Date().toDateString(),
                   replies: NO_REPLIES,
                   roomOpen: false,
+                  roomState: this.props.room.state,
+                  moderator: null,
                 },
                 false,
               );
@@ -213,13 +211,8 @@ function TimelineView(props: TimelineProps): JSX.Element {
   const { members, room } = props;
   const all = useMemo(() => inSeqOrder(props.messages), [props.messages]);
   const [filter, setFilter] = useState<TimelineFilter>(NO_FILTER);
-  const moderator = useMemo(
-    () =>
-      Object.values(members).find(
-        (member) => member.kind === "agent" && member.isModerator && !isRemoved(member),
-      )?.id ?? null,
-    [members],
-  );
+  const moderatorMember = useMemo(() => activeModerator(members), [members]);
+  const moderator = moderatorMember?.id ?? null;
   const messages = useMemo(
     () =>
       isFiltered(filter)
@@ -232,12 +225,10 @@ function TimelineView(props: TimelineProps): JSX.Element {
     () => new Map(all.map((message) => [message.seq, message.routingState])),
     [all],
   );
-  // The agents that a route can name: each active agent (the sender is left out per row).
+  // The agents that a redirect can name: each active agent, also the
+  // moderator (design-m5 5.3). The sender is left out per row.
   const agents = useMemo(
-    () =>
-      Object.values(members)
-        .filter((member) => member.kind === "agent" && !isRemoved(member))
-        .map((member) => ({ id: member.id, name: member.name })),
+    () => Object.values(members).filter((member) => member.kind === "agent" && !isRemoved(member)),
     [members],
   );
   const scroller = useRef<HTMLElement>(null);
@@ -531,6 +522,41 @@ function TimelineView(props: TimelineProps): JSX.Element {
     }
   }, [onScroll]);
 
+  // M5 (design-m5 15.3): the count of messages that wait for a decision, and
+  // its jump to the oldest one. The count comes from the core. The oldest one
+  // is the oldest that waits in the cache; when the cache has none, the
+  // older pages are read until one comes, or until the room has no more.
+  const waiting = waitingCount(room);
+  // The first cached seq at the last read of an older page of the seek, or
+  // `null` when no seek runs. A read that brings no older message ends it.
+  const seekFrom = useRef<number | null>(null);
+  const firstCached = all[0]?.seq ?? null;
+  const oldestWaiting = all.find(isUndecided)?.seq ?? null;
+  const toWaiting = useCallback(() => {
+    if (oldestWaiting !== null) {
+      seekFrom.current = null;
+      jump(oldestWaiting);
+    } else if (canLoadOlder) {
+      seekFrom.current = firstCached ?? Number.POSITIVE_INFINITY;
+      void loadOlder();
+    }
+  }, [oldestWaiting, canLoadOlder, firstCached, jump, loadOlder]);
+  useEffect(() => {
+    const from = seekFrom.current;
+    if (from === null || loadingOlder) {
+      return;
+    }
+    if (oldestWaiting !== null) {
+      seekFrom.current = null;
+      jump(oldestWaiting);
+    } else if (canLoadOlder && olderError === null && firstCached !== null && firstCached < from) {
+      seekFrom.current = firstCached;
+      void loadOlder();
+    } else {
+      seekFrom.current = null;
+    }
+  }, [oldestWaiting, loadingOlder, canLoadOlder, olderError, firstCached, jump, loadOlder]);
+
   // The calls of the rows through refs, so that a new function object of
   // the parent does not render each row again.
   const calls = useRef(props);
@@ -554,6 +580,8 @@ function TimelineView(props: TimelineProps): JSX.Element {
     today,
     replies,
     roomOpen: room.state !== "closed",
+    roomState: room.state,
+    moderator: moderatorMember,
   };
   // An event before the first shown message shows at the top when it comes
   // after the message before the window (or at the start of the cache).
@@ -604,6 +632,13 @@ function TimelineView(props: TimelineProps): JSX.Element {
 
   return (
     <div className="timeline">
+      {waiting > 0 && (
+        <div className="timeline-head">
+          <button type="button" className="timeline-waiting" onClick={toWaiting}>
+            {waitingCountText(waiting)}
+          </button>
+        </div>
+      )}
       <Filters members={members} filter={filter} onChange={changeFilter} />
       <section
         ref={scroller}
@@ -675,14 +710,22 @@ type Row = {
   body: string;
   routingState: RoutingState;
   failed: readonly string[];
-  /** The decision line, or `null` when the message has no decision. */
+  /** The decision line, or `null` when the message has no decision or an `allow`. */
   decision: DecisionRow | null;
-  /** "Needs routing": who has the message now, or `null` when it is decided or routed. */
+  /** An `allow`: "Allowed by {name}." in the header (design-m5 15.4), else `null`. */
+  allowed: readonly Part[] | null;
+  /** A decision notice (kind `decision`): its line "{from} to {to}: decision on #{seq}". */
+  notice: readonly Part[] | null;
+  /** The message waits at the gate: who decides it now, or `null` when it does not wait. */
   needs: "moderator" | "human" | null;
-  /** The human can route or dismiss it now: it needs routing and the room is not closed. */
-  decidable: boolean;
-  /** The names that a route can name: each active agent but the sender. */
-  targets: readonly string[];
+  /** The line of a message that waits (design-m5 15.4), or `null`. */
+  waitText: string | null;
+  /** The message of a row that the human can decide now (it waits, and the room is not closed), else `null`. */
+  decidable: MessageView | null;
+  /** The members that a redirect can name: each active agent but the sender. */
+  targets: readonly MemberView[];
+  /** The message names an active agent: "Deliver" works. */
+  canDeliver: boolean;
 };
 
 /** The decision line under a message. */
@@ -697,8 +740,8 @@ type DecisionRow = {
 /** The facts of the room that each row reads. */
 type RowContext = {
   members: Record<string, MemberView>;
-  /** Each active agent of the room. */
-  agents: readonly { id: string; name: string }[];
+  /** Each active agent of the room, also the moderator. */
+  agents: readonly MemberView[];
   /** The first and the last seq of the cache (all messages, not only the filtered ones). */
   firstSeq: number;
   lastSeq: number;
@@ -706,10 +749,13 @@ type RowContext = {
   replies: ReadonlyMap<string, number>;
   /** The room is not closed: a closed room refuses each decision. */
   roomOpen: boolean;
+  roomState: RoomState;
+  /** The active moderator, for the line of a message that waits. */
+  moderator: MemberView | null;
 };
 
 const NO_REPLIES: ReadonlyMap<string, number> = new Map();
-const NO_TARGETS: readonly string[] = [];
+const NO_TARGETS: readonly MemberView[] = [];
 
 function rowOf(message: MessageView, context: RowContext, formatted: boolean): Row {
   const { members, firstSeq, lastSeq, today } = context;
@@ -721,6 +767,12 @@ function rowOf(message: MessageView, context: RowContext, formatted: boolean): R
     : null;
   const decidable = needs !== null && context.roomOpen;
   const replySeq = replySeqOf(context.replies, message.seq, message.decision);
+  const allowed = message.decision?.action === "allow";
+  // The agents that a redirect can name, and the recipients that "Deliver"
+  // delivers to: each active agent but the sender (design-m5 5.3 and 5.6).
+  const targets = decidable
+    ? context.agents.filter((agent) => agent.id !== message.from)
+    : NO_TARGETS;
   return {
     seq: message.seq,
     senderName: sender?.name ?? UNKNOWN_MEMBER,
@@ -744,19 +796,26 @@ function rowOf(message: MessageView, context: RowContext, formatted: boolean): R
     routingState: message.routingState,
     failed: message.failedFor.map((id) => memberName(members, id)),
     decision:
-      message.decision === null
+      message.decision === null || allowed
         ? null
         : {
-            parts: decisionParts(message.decision, members, replySeq),
+            parts: decisionParts(message.decision, members, replySeq, message.to),
             note: message.decision.action === "reply" ? null : message.decision.note,
             replySeq:
               replySeq !== null && replySeq >= firstSeq && replySeq <= lastSeq ? replySeq : null,
           },
+    allowed: message.decision !== null && allowed ? allowedParts(message.decision, members) : null,
+    notice: message.kind === "decision" ? noticeParts(message, members) : null,
     needs,
-    decidable,
-    targets: decidable
-      ? context.agents.filter((agent) => agent.id !== message.from).map((agent) => agent.name)
-      : NO_TARGETS,
+    waitText:
+      needs === null
+        ? null
+        : gateWaitText(needs, context.moderator, context.roomState, (millis) =>
+            timeText(millis, today),
+          ),
+    decidable: decidable ? message : null,
+    targets,
+    canDeliver: targets.some((agent) => message.to.includes(agent.id)),
   };
 }
 
@@ -791,9 +850,35 @@ function sameRow(a: RowProps, b: RowProps): boolean {
     x.routingState === y.routingState &&
     sameList(x.failed, y.failed) &&
     sameDecision(x.decision, y.decision) &&
+    sameParts(x.allowed, y.allowed) &&
+    sameParts(x.notice, y.notice) &&
     x.needs === y.needs &&
+    x.waitText === y.waitText &&
     x.decidable === y.decidable &&
-    sameList(x.targets, y.targets)
+    sameMembers(x.targets, y.targets) &&
+    x.canDeliver === y.canDeliver
+  );
+}
+
+function sameParts(a: readonly Part[] | null, b: readonly Part[] | null): boolean {
+  if (a === null || b === null) {
+    return a === b;
+  }
+  return (
+    a.length === b.length &&
+    a.every((part, index) => {
+      const other = b[index];
+      return typeof part === "string" || typeof other === "string"
+        ? part === other
+        : part.name === other?.name;
+    })
+  );
+}
+
+function sameMembers(a: readonly MemberView[], b: readonly MemberView[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((item, index) => item.id === b[index]?.id && item.name === b[index]?.name)
   );
 }
 
@@ -801,17 +886,7 @@ function sameDecision(a: DecisionRow | null, b: DecisionRow | null): boolean {
   if (a === null || b === null) {
     return a === b;
   }
-  return (
-    a.note === b.note &&
-    a.replySeq === b.replySeq &&
-    a.parts.length === b.parts.length &&
-    a.parts.every((part, index) => {
-      const other = b.parts[index];
-      return typeof part === "string" || typeof other === "string"
-        ? part === other
-        : part.name === other?.name;
-    })
-  );
+  return a.note === b.note && a.replySeq === b.replySeq && sameParts(a.parts, b.parts);
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
@@ -829,6 +904,10 @@ const TimelineRow = memo(function TimelineRow(props: RowProps): JSX.Element {
     classes.push("timeline-message-own");
   }
   const replyTo = row.replyTo;
+  if (row.notice !== null) {
+    return <NoticeRow row={row} notice={row.notice} onJump={onJump} />;
+  }
+  const decidable = row.decidable;
   return (
     <li className="timeline-item" data-seq={row.seq}>
       <article
@@ -855,16 +934,15 @@ const TimelineRow = memo(function TimelineRow(props: RowProps): JSX.Element {
         {row.decision !== null && (
           <DecisionLine decision={row.decision} formatted={row.formatted} onJump={onJump} />
         )}
-        {row.needs !== null && (
+        {row.waitText !== null && (
           <div className="timeline-needs">
-            <p className="timeline-notice">
-              {row.needs === "moderator" ? NEEDS_ROUTING_MODERATOR_TEXT : NEEDS_ROUTING_HUMAN_TEXT}
-            </p>
-            {row.decidable && (
-              <RoutingControls
-                seq={row.seq}
-                targets={row.targets}
-                onDecide={onDecide}
+            <p className="timeline-notice">{row.waitText}</p>
+            {decidable !== null && (
+              <GateControls
+                message={decidable}
+                targets={[...row.targets]}
+                canDeliver={row.canDeliver}
+                onDecide={(decision) => onDecide(decidable.seq, decision)}
                 // The controls go away: keep the focus on this message.
                 onDone={() => article.current?.focus()}
               />
@@ -882,6 +960,51 @@ const TimelineRow = memo(function TimelineRow(props: RowProps): JSX.Element {
     </li>
   );
 }, sameRow);
+
+/**
+ * A decision notice (kind `decision`, design-m5 15.4): a muted compact row
+ * with the line "{from} to {to}: decision on #{seq}", the body and "Go to
+ * #{seq}". The body comes from the hub, with the reason of the decider in
+ * it: it has the rules of each body (design 8.5).
+ */
+function NoticeRow(props: {
+  row: Row;
+  notice: readonly Part[];
+  onJump: (seq: number) => void;
+}): JSX.Element {
+  const { row, onJump } = props;
+  const replyTo = row.replyTo;
+  return (
+    <li className="timeline-item" data-seq={row.seq}>
+      <article
+        className="timeline-message timeline-message-decision timeline-notice-row muted"
+        tabIndex={-1}
+        aria-label={`Message #${row.seq} from ${row.senderName}`}
+      >
+        <p className="timeline-notice-line">
+          <span className="timeline-seq">#{row.seq}</span> <Parts parts={props.notice} />{" "}
+          <Time millis={row.createdAt} today={row.today} />
+        </p>
+        <div className="timeline-body">
+          <Markdown body={row.body} formatted={row.formatted} />
+        </div>
+        {replyTo !== null && row.replyLoaded && (
+          <p className="timeline-reply">
+            <button type="button" className="timeline-link" onClick={() => onJump(replyTo)}>
+              Go to #{replyTo}
+            </button>
+          </p>
+        )}
+        {row.failed.map((name, index) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: the names can repeat ("unknown member").
+          <p key={index} className="timeline-failed">
+            not delivered to <bdi>{name}</bdi>
+          </p>
+        ))}
+      </article>
+    </li>
+  );
+}
 
 /**
  * The decision under a message (PRD 11.2): "lead routed this to reviewer",
@@ -987,6 +1110,11 @@ function MessageHeader(props: { row: Row }): JSX.Element {
         {row.routingState === "stored_only" && ` (${STORED_ONLY_TEXT})`}
       </span>
       <Time millis={row.createdAt} today={row.today} />
+      {row.allowed !== null && (
+        <span className="timeline-allowed">
+          <Parts parts={row.allowed} />
+        </span>
+      )}
     </header>
   );
 }

@@ -1,4 +1,4 @@
-import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type JSX, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
@@ -30,6 +30,7 @@ import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { roomWarnings } from "../members/presetWarning";
 import { RoomActions } from "../roomSettings/RoomActions";
 import { RoomSettings } from "../roomSettings/RoomSettings";
+import { activeModerator } from "../timeline/describe";
 import { Timeline } from "../timeline/Timeline";
 import { TranscriptDrawer } from "../transcript/TranscriptDrawer";
 import {
@@ -38,6 +39,7 @@ import {
   RepoTrustPanel,
   TRUST_CHANGED,
 } from "../trust/RepoTrust";
+import { gateBanner, ModeratorBanner, NoModeratorBanner } from "./GateBanners";
 import { RoomControls } from "./RoomControls";
 import { pauseReasonText, roomStateLabel } from "./roomText";
 import "./room.css";
@@ -230,9 +232,13 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   const { summary, room, onSend, calls } = props;
   const heading = useRef<HTMLHeadingElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // M5 (docs/design-m5.md, section 15.7): the Add moderator dialog is open.
-  // Issue 3.3 adds the banner button that opens it.
+  // M5 (docs/design-m5.md, sections 15.3 and 15.7): the Add moderator dialog
+  // is open. The button of the banner opens it, and `MembersPanel` shows it.
   const [addModeratorOpen, setAddModeratorOpen] = useState(false);
+  const addModeratorButton = useRef<HTMLButtonElement>(null);
+  // `MembersPanel` can call it more than one time (also when the dialog
+  // cannot show): each call only sets the state to closed.
+  const onAddModeratorClose = useCallback(() => setAddModeratorOpen(false), []);
   // A closed room has no settings (`update_room` needs `running` or
   // `paused`). Close them, so that Reopen does not bring them back.
   useEffect(() => {
@@ -302,8 +308,11 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   const membersM5: ModeratorDialogProps = {
     onSetModerator: calls.setModerator,
     addModeratorOpen,
-    onAddModeratorClose: () => setAddModeratorOpen(false),
+    onAddModeratorClose,
   };
+  const moderator = useMemo(() => activeModerator(room.members), [room.members]);
+  const banner = gateBanner(summary, moderator);
+  useGateFocus(addModeratorOpen, banner === "no_moderator", addModeratorButton, heading);
   const sessions = useMemo<MembersM3Props["sessions"]>(
     () => ({
       // The sessions of the provider in the folder of this room.
@@ -356,6 +365,11 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           {roomStateLabel(summary)}
         </span>
         {pauseReason !== null && <span className="room-pause-reason">{pauseReason}</span>}
+        {/* M5 (design-m5 15.5): the cost of the gate. */}
+        <span className="room-cost" title={moderatorTurnsTitle(summary.turnsUsed)}>
+          Moderator turns: {summary.moderatorTurns}
+          <span className="room-sr-only">. {moderatorTurnsTitle(summary.turnsUsed)}</span>
+        </span>
         {warnings.map((warning) => (
           <PresetWarningBadge key={warning} warning={warning} />
         ))}
@@ -441,6 +455,20 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             </button>
           </div>
         )}
+        {banner === "no_moderator" && (
+          <NoModeratorBanner
+            buttonRef={addModeratorButton}
+            onAdd={() => setAddModeratorOpen(true)}
+          />
+        )}
+        {banner === "cannot_run" && moderator !== null && (
+          <ModeratorBanner
+            moderator={moderator}
+            waiting={summary.waiting}
+            turnLimit={summary.settings.moderatorTurnsPerHour}
+            onRetry={props.onRetry}
+          />
+        )}
         <div className="room-timeline-slot">
           <Timeline messages={room.messages} members={room.members} {...paging} {...timelineRoom} />
         </div>
@@ -499,6 +527,55 @@ export function RoomView(props: RoomViewProps): JSX.Element {
       )}
     </div>
   );
+}
+
+/** The title of the cost line (design-m5 15.5). */
+export function moderatorTurnsTitle(turnsUsed: number): string {
+  return `Of ${turnsUsed} turns in this room. The count of moderator turns starts with moderated rooms.`;
+}
+
+/**
+ * The focus after the Add moderator dialog (design-m5 15.7). The dialog
+ * gives the focus back to the control that had it at the open. In WebKit a
+ * click does not focus a button, so after the close the focus goes to the
+ * banner button when it still exists. When the banner goes away (the room
+ * got its moderator) while the focus was in it, the focus goes to the room
+ * heading, a target that still exists.
+ */
+function useGateFocus(
+  open: boolean,
+  bannerShown: boolean,
+  button: RefObject<HTMLButtonElement | null>,
+  heading: RefObject<HTMLHeadingElement | null>,
+): void {
+  const wasOpen = useRef(open);
+  useEffect(() => {
+    const closed = wasOpen.current && !open;
+    wasOpen.current = open;
+    if (!closed) {
+      return;
+    }
+    const target = button.current;
+    if (target?.isConnected === true) {
+      target.focus();
+    } else if (focusLost()) {
+      heading.current?.focus();
+    }
+  }, [open, button, heading]);
+  const wasShown = useRef(bannerShown);
+  useEffect(() => {
+    const gone = wasShown.current && !bannerShown;
+    wasShown.current = bannerShown;
+    if (gone && !open && focusLost()) {
+      heading.current?.focus();
+    }
+  }, [bannerShown, open, heading]);
+}
+
+/** No element has the focus: the one that had it left the page. */
+function focusLost(): boolean {
+  const active = document.activeElement;
+  return active === null || active === document.body;
 }
 
 /** One folder whose trust applies to agents of the room (issue #370). */

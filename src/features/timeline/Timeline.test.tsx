@@ -10,7 +10,8 @@ import {
   FULL_AUTO_WARNING,
   UNKNOWN_PRESET_NAME,
 } from "../members/PresetWarningBadge";
-import { NEEDS_ROUTING_HUMAN_TEXT, PAGE_SIZE, Timeline } from "./Timeline";
+import { NO_MODERATOR_TEXT } from "./describe";
+import { PAGE_SIZE, Timeline } from "./Timeline";
 import { type FakeLayout, installFakeLayout } from "./testLayout";
 import { M2_PROPS } from "./testProps";
 
@@ -144,8 +145,8 @@ describe("messages", () => {
       message(1, { from: HUMAN.id, to: [], routingState: "needs_human" }),
       fromImpl(2),
     ]);
-    expect(within(row(1)).getByText(NEEDS_ROUTING_HUMAN_TEXT)).not.toBeNull();
-    expect(within(row(2)).queryByText(NEEDS_ROUTING_HUMAN_TEXT)).toBeNull();
+    expect(within(row(1)).getByText(NO_MODERATOR_TEXT)).not.toBeNull();
+    expect(within(row(2)).queryByText(NO_MODERATOR_TEXT)).toBeNull();
   });
 
   test("each member in failedFor shows not delivered, with its name", () => {

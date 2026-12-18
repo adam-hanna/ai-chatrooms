@@ -9,7 +9,10 @@ import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
 import type { RoomEventKind } from "../../bindings/RoomEventKind";
 import type { RoomEventView } from "../../bindings/RoomEventView";
+import type { RoomState } from "../../bindings/RoomState";
+import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { RoutingDecisionView } from "../../bindings/RoutingDecisionView";
+import { shortenHome } from "../../core/coreText";
 import { isRemoved } from "../../state/members";
 import { tokensText } from "../members/contextText";
 
@@ -164,18 +167,38 @@ function listParts(members: Record<string, MemberView>, ids: readonly string[]):
   return parts;
 }
 
+/** The parts of a list of members joined with ", " (the lists of design-m5 15.4). */
+function commaParts(members: Record<string, MemberView>, ids: readonly string[]): Part[] {
+  const parts: Part[] = [];
+  ids.forEach((id, index) => {
+    if (index > 0) {
+      parts.push(", ");
+    }
+    parts.push(actorPart(members, id, false));
+  });
+  return parts;
+}
+
 /**
  * The line under a decided message (PRD 11.2), with no note: "lead routed
  * this to reviewer", "lead dismissed this", "lead answered this in #44".
  * `replySeq` is the seq of the reply, when the cache has it. The note or the
  * reason shows after the line as Markdown (design 8.5).
+ *
+ * M5 (docs/design-m5.md, section 15.4): "{name} sent this to {a, b} and not
+ * to {c}" for a redirect (`sentTo` is the `to` of the message: the
+ * recipients that the sender named), "You sent this to {a, b}" for a
+ * redirect of the human, "{name} refused this" and "You dismissed this". An
+ * `allow` has no line: it shows in the header (`allowedParts`).
  */
 export function decisionParts(
   decision: RoutingDecisionView,
   members: Record<string, MemberView>,
   replySeq: number | null,
+  sentTo: readonly string[] = [],
 ): Part[] {
   const by = actorPart(members, decision.decidedBy, true);
+  const human = members[decision.decidedBy]?.kind === "human";
   switch (decision.action) {
     case "route":
       return [by, " routed this to ", ...listParts(members, decision.to)];
@@ -183,20 +206,35 @@ export function decisionParts(
       return [by, " dismissed this"];
     case "reply":
       return replySeq === null ? [by, " answered this"] : [by, ` answered this in #${replySeq}`];
-    // M5 (docs/design-m5.md, section 15.4). Issue 3.3 makes the M5 rows.
     case "allow":
-      return members[decision.decidedBy]?.kind === "human"
-        ? ["Delivered by you."]
-        : ["Allowed by ", actorPart(members, decision.decidedBy, false), "."];
-    case "redirect":
-      return [by, " sent this to ", ...listParts(members, decision.to)];
+      return allowedParts(decision, members);
+    case "redirect": {
+      const line: Part[] = [by, " sent this to ", ...commaParts(members, decision.to)];
+      if (human) {
+        return line;
+      }
+      // The recipients that the sender named and the redirect left out.
+      const notTo = sentTo.filter((id) => !decision.to.includes(id));
+      return notTo.length === 0 ? line : [...line, " and not to ", ...commaParts(members, notTo)];
+    }
     case "refuse":
-      return members[decision.decidedBy]?.kind === "human"
-        ? ["You dismissed this"]
-        : [by, " refused this"];
+      return human ? ["You dismissed this"] : [by, " refused this"];
     default:
       return unknownValue(decision.action, [by, " decided this"]);
   }
+}
+
+/**
+ * The text of an `allow` in the meta line of the message (design-m5 15.4):
+ * "Allowed by {name}." or, for the human, "Delivered by you."
+ */
+export function allowedParts(
+  decision: RoutingDecisionView,
+  members: Record<string, MemberView>,
+): Part[] {
+  return members[decision.decidedBy]?.kind === "human"
+    ? ["Delivered by you."]
+    : ["Allowed by ", actorPart(members, decision.decidedBy, false), "."];
 }
 
 /** The seq of the reply that decided message `seq` (`repliesOf`), or `null`. */
@@ -283,7 +321,7 @@ export function eventParts(
         ` used ${kind.limit} turns in an hour. Its deliveries wait until ${time(kind.until)}.`,
       ];
     case "routing_escalated":
-      return [`Nobody routed message #${kind.seq} in time. It needs you now.`];
+      return [`Nobody decided message #${kind.seq} in time. It needs you now.`];
     case "close_proposed":
       return [actorPart(members, kind.by, true), ` proposes to close the room (#${kind.seq}).`];
     case "close_declined":
@@ -353,7 +391,8 @@ export function eventParts(
         ...(kind.worktreePath === null
           ? []
           : [
-              ` Its earlier worktree stays at ${kind.worktreePath}${kind.branch === null ? "" : ` (branch ${kind.branch})`}. The app does not delete it.`,
+              // A path of the core: the home directory shows as `~` (issue #147).
+              ` Its earlier worktree stays at ${shortenHome(kind.worktreePath)}${kind.branch === null ? "" : ` (branch ${kind.branch})`}. The app does not delete it.`,
             ]),
       ];
     default:
@@ -532,6 +571,112 @@ function lastAtOrBelow(seqs: readonly number[], value: number): number | null {
     }
   }
   return low === 0 ? null : (seqs[low - 1] ?? null);
+}
+
+// ---------------------------------------------------------------------------
+// M5: the gate (docs/design-m5.md, sections 4.2, 15.3, 15.4 and 17).
+
+/** The active moderator of the room, or `null` (a room of an earlier version has none). */
+export function activeModerator(members: Record<string, MemberView>): MemberView | null {
+  return (
+    Object.values(members).find(
+      (member) => member.kind === "agent" && member.isModerator && !isRemoved(member),
+    ) ?? null
+  );
+}
+
+/** The line of a message that waits for the moderator (`needs_routing`). */
+export const WAITING_FOR_MODERATOR_TEXT = "Waiting for the moderator.";
+export const MODERATOR_STARTING_TEXT = "Waiting for the moderator: it is starting.";
+export const MODERATOR_ERROR_TEXT = "Waiting for the moderator: it has an error.";
+export const MODERATOR_PAUSED_TEXT = "Waiting for the moderator: the room is paused.";
+/** Not in design-m5 15.4: a hold with no end time (a rate limit with no reset time). */
+export const MODERATOR_HELD_TEXT = "Waiting for the moderator: it is held.";
+/** Not in design-m5 15.4: the moderator is stopped in a room that is not closed. */
+export const MODERATOR_STOPPED_TEXT = "Waiting for the moderator: it is stopped.";
+/** The line of a message that waits for the human (`needs_human`). */
+export const NO_MODERATOR_TEXT = "Waiting for a decision: the room has no moderator.";
+export const NOT_DECIDED_TEXT = "Waiting for a decision: the moderator did not decide it.";
+
+/** "Deliver" is disabled: the message names no active agent. */
+export const DELIVER_NONE_TEXT = "This message names no agent. Redirect it.";
+/** The line under the reason field of "Redirect…" and "Dismiss…" (decision 12). */
+export const REASON_HINT =
+  "The sender is told in each case. With no reason it learns only what you did.";
+
+/**
+ * The line of a message that waits (design-m5 15.4 and 17), from the member
+ * view of the moderator and the state of the room. `time` formats the end
+ * of a hold. The UI decides nothing with it: it only names the state that
+ * the core sent.
+ */
+export function gateWaitText(
+  needs: "moderator" | "human",
+  moderator: MemberView | null,
+  roomState: RoomState,
+  time: (millis: number) => string,
+): string {
+  if (needs === "human") {
+    return moderator === null ? NO_MODERATOR_TEXT : NOT_DECIDED_TEXT;
+  }
+  // A closed room stops each member: the message waits with no reason to tell.
+  if (moderator === null || roomState === "closed") {
+    return WAITING_FOR_MODERATOR_TEXT;
+  }
+  if (roomState === "paused") {
+    return MODERATOR_PAUSED_TEXT;
+  }
+  switch (moderator.state) {
+    case "starting":
+      return MODERATOR_STARTING_TEXT;
+    case "error":
+      return MODERATOR_ERROR_TEXT;
+    case "stopped":
+      return MODERATOR_STOPPED_TEXT;
+    case "held": {
+      const hold = moderator.hold;
+      if (hold?.reason === "room_paused") {
+        return MODERATOR_PAUSED_TEXT;
+      }
+      return hold?.until === null || hold?.until === undefined
+        ? MODERATOR_HELD_TEXT
+        : `Waiting for the moderator: it is held until ${time(hold.until)}.`;
+    }
+    case "idle":
+    case "running":
+    case "needs_approval":
+    case "compacting":
+      return WAITING_FOR_MODERATOR_TEXT;
+    default:
+      return unknownValue(moderator.state, WAITING_FOR_MODERATOR_TEXT);
+  }
+}
+
+/**
+ * The count of messages that wait for a decision (design-m5 15.3): the
+ * messages for the moderator (`waiting`) and for the human (`needsRouting`).
+ */
+export function waitingCount(room: Pick<RoomSummary, "waiting" | "needsRouting">): number {
+  return room.waiting + room.needsRouting;
+}
+
+/** The text of the count button of the timeline head (design-m5 15.3). */
+export function waitingCountText(count: number): string {
+  // The design gives the plural form only; the singular is a text of this issue.
+  return count === 1 ? "1 message waits for a decision" : `${count} messages wait for a decision`;
+}
+
+/**
+ * The line of a decision notice (kind `decision`, design-m5 15.4): "{from}
+ * to {to}: decision on #{seq}". `seq` is the decided message (`replyTo`).
+ */
+export function noticeParts(message: MessageView, members: Record<string, MemberView>): Part[] {
+  return [
+    actorPart(members, message.from, true),
+    " to ",
+    ...commaParts(members, message.to),
+    message.replyTo === null ? ": decision" : `: decision on #${message.replyTo}`,
+  ];
 }
 
 /** A value that a newer core can send and this UI does not know. */

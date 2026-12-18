@@ -1473,7 +1473,8 @@ type AgentDialogProps =
 // nameNote, roomPromptBytes and fillOnOpen. Modal gets the optional className.
 // src/features/timeline/Controls.tsx
 type GateControlsProps = { message: MessageView; targets: MemberView[]; canDeliver: boolean;
-                           onDecide(decision: DecisionDraft): Promise<void> };
+                           onDecide(decision: DecisionDraft): Promise<void>;
+                           onDone?(): void };   // issue 3.3: after a decision that the core took
 // src/features/room/RoomView.tsx. `roomCalls` of src/App.tsx builds the new call from `actions.setModerator`.
 type RoomCalls = { /* M2 to M4 */ setModerator(moderator: NewModerator): Promise<void> };
 // src/features/members/MembersPanel.tsx: three new props. RoomView passes them.

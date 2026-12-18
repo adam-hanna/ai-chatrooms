@@ -1,5 +1,5 @@
 // The M2 parts of the timeline (docs/design-m2.md, 11.4 and 11.5): the
-// decision line, Needs routing with Route and Dismiss, the room events with
+// decision line of M2 to M4, the room events with
 // Continue and the close proposal, and the filters.
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
@@ -14,14 +14,7 @@ import type { RoutingDecisionView } from "../../bindings/RoutingDecisionView";
 import { CoreError } from "../../core/errors";
 import { deferred, HUMAN, member, message, ROOM_ID, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { NOTE_LIMIT } from "./describe";
-import {
-  CAPPED_TEXT,
-  FILTERED_EMPTY_TEXT,
-  NEEDS_ROUTING_HUMAN_TEXT,
-  NEEDS_ROUTING_MODERATOR_TEXT,
-  Timeline,
-} from "./Timeline";
+import { CAPPED_TEXT, FILTERED_EMPTY_TEXT, Timeline } from "./Timeline";
 import { type FakeLayout, installFakeLayout } from "./testLayout";
 
 failOnConsoleErrors();
@@ -254,151 +247,8 @@ describe("the decision under a message (PRD 11.2)", () => {
         }),
       ],
     });
-    expect(within(row(1)).queryByText(/^Needs routing/)).toBeNull();
-    expect(within(row(1)).queryByRole("button", { name: "Route message #1" })).toBeNull();
-  });
-});
-
-describe("Needs routing (PRD 11.2, design-m2 5.4)", () => {
-  const needsRouting = message(1, { from: IMPL.id, to: [], routingState: "needs_routing" });
-  const needsHuman = message(1, { from: IMPL.id, to: [], routingState: "needs_human" });
-
-  test("needs_routing says that the moderator has it, and the human can decide", () => {
-    renderTimeline({ messages: [needsRouting] });
-    expect(within(row(1)).getByText(NEEDS_ROUTING_MODERATOR_TEXT)).not.toBeNull();
-    expect(within(row(1)).getByRole("button", { name: "Route message #1" })).not.toBeNull();
-    expect(within(row(1)).getByRole("button", { name: "Dismiss message #1" })).not.toBeNull();
-  });
-
-  test("needs_human says that no moderator decides it, and the human can decide", () => {
-    renderTimeline({ messages: [needsHuman], room: summary() });
-    expect(within(row(1)).getByText(NEEDS_ROUTING_HUMAN_TEXT)).not.toBeNull();
-    expect(within(row(1)).getByRole("button", { name: "Route message #1" })).not.toBeNull();
-  });
-
-  test("a closed room shows the notice with no controls", () => {
-    renderTimeline({ messages: [needsHuman], room: summary({ state: "closed" }) });
-    expect(within(row(1)).getByText(NEEDS_ROUTING_HUMAN_TEXT)).not.toBeNull();
-    expect(within(row(1)).queryByRole("button", { name: "Route message #1" })).toBeNull();
-  });
-
-  test("Route lists each active agent but the sender, and sends a DecisionDraft", async () => {
-    const { onDecide } = renderTimeline({ messages: [needsHuman] });
-    fireEvent.click(within(row(1)).getByRole("button", { name: "Route message #1" }));
-    const form = within(row(1)).getByRole("form", { name: "Route message #1" });
-    const boxes = within(form).getAllByRole("checkbox");
-    expect(boxes.map((box) => box.closest("label")?.textContent)).toEqual(["lead", "reviewer"]);
-    const submit = within(form).getByRole("button", { name: "Route" });
-    expect(submit).toHaveProperty("disabled", true);
-    fireEvent.click(within(form).getByRole("checkbox", { name: "reviewer" }));
-    fireEvent.change(within(form).getByLabelText("Note (optional)"), {
-      target: { value: "you own correctness" },
-    });
-    await settle(() => fireEvent.click(submit));
-    expect(onDecide).toHaveBeenCalledWith(1, {
-      action: "redirect",
-      to: ["reviewer"],
-      reason: "you own correctness",
-    });
-    expect(within(row(1)).queryByRole("form")).toBeNull();
-    // The focused control went away: the focus is on the message.
-    expect(document.activeElement).toBe(row(1));
-  });
-
-  test("the buttons of each message name its number", () => {
-    renderTimeline({
-      messages: [needsHuman, { ...needsHuman, seq: 2 }],
-    });
-    expect(within(row(2)).getByRole("button", { name: "Route message #2" })).not.toBeNull();
-    expect(within(row(2)).getByRole("button", { name: "Dismiss message #2" })).not.toBeNull();
-    expect(within(row(2)).getByRole("button", { name: "Route message #2" }).textContent).toBe(
-      "Route…",
-    );
-  });
-
-  test("a note of only spaces is no note", async () => {
-    const { onDecide } = renderTimeline({ messages: [needsHuman] });
-    fireEvent.click(within(row(1)).getByRole("button", { name: "Route message #1" }));
-    const form = within(row(1)).getByRole("form");
-    fireEvent.click(within(form).getByRole("checkbox", { name: "lead" }));
-    fireEvent.change(within(form).getByLabelText("Note (optional)"), { target: { value: "  " } });
-    await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Route" })));
-    expect(onDecide).toHaveBeenCalledWith(1, { action: "redirect", to: ["lead"], reason: null });
-  });
-
-  test("a note over the limit blocks Route and says so", () => {
-    renderTimeline({ messages: [needsHuman] });
-    fireEvent.click(within(row(1)).getByRole("button", { name: "Route message #1" }));
-    const form = within(row(1)).getByRole("form");
-    fireEvent.click(within(form).getByRole("checkbox", { name: "lead" }));
-    // Each emoji is one character for the hub (a Unicode scalar value).
-    fireEvent.change(within(form).getByLabelText("Note (optional)"), {
-      target: { value: "😀".repeat(NOTE_LIMIT) },
-    });
-    expect(within(form).getByRole("button", { name: "Route" })).toHaveProperty("disabled", false);
-    fireEvent.change(within(form).getByLabelText("Note (optional)"), {
-      target: { value: "😀".repeat(NOTE_LIMIT + 1) },
-    });
-    expect(within(form).getByRole("button", { name: "Route" })).toHaveProperty("disabled", true);
-    expect(within(form).getByText(/too long/)).not.toBeNull();
-  });
-
-  test("Dismiss needs a reason and sends a DecisionDraft", async () => {
-    const { onDecide } = renderTimeline({ messages: [needsRouting] });
-    fireEvent.click(within(row(1)).getByRole("button", { name: "Dismiss message #1" }));
-    const form = within(row(1)).getByRole("form", { name: "Dismiss message #1" });
-    const submit = within(form).getByRole("button", { name: "Dismiss" });
-    expect(submit).toHaveProperty("disabled", true);
-    fireEvent.change(within(form).getByLabelText("Reason"), { target: { value: "   " } });
-    expect(submit).toHaveProperty("disabled", true);
-    fireEvent.change(within(form).getByLabelText("Reason"), { target: { value: "done already" } });
-    await settle(() => fireEvent.click(submit));
-    expect(onDecide).toHaveBeenCalledWith(1, { action: "refuse", reason: "done already" });
-  });
-
-  test("an error shows near the control, and the form keeps its values", async () => {
-    const { onDecide } = renderTimeline({
-      messages: [needsHuman],
-      onDecide: () => Promise.reject(new CoreError("invalid", "already decided by lead")),
-    });
-    fireEvent.click(within(row(1)).getByRole("button", { name: "Dismiss message #1" }));
-    const form = within(row(1)).getByRole("form");
-    fireEvent.change(within(form).getByLabelText("Reason"), { target: { value: "no need" } });
-    await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Dismiss" })));
-    expect(onDecide).toHaveBeenCalledTimes(1);
-    const alert = within(row(1)).getByRole("alert");
-    expect(alert.textContent).toBe("already decided by lead");
-    expect(within(form).getByLabelText("Reason")).toHaveProperty("value", "no need");
-  });
-
-  test("while the call runs, the controls are disabled", async () => {
-    const answer = deferred<void>();
-    renderTimeline({ messages: [needsHuman], onDecide: () => answer.promise });
-    fireEvent.click(within(row(1)).getByRole("button", { name: "Dismiss message #1" }));
-    const form = within(row(1)).getByRole("form");
-    fireEvent.change(within(form).getByLabelText("Reason"), { target: { value: "no need" } });
-    fireEvent.click(within(form).getByRole("button", { name: "Dismiss" }));
-    expect(within(form).getByRole("button", { name: "Dismiss" })).toHaveProperty("disabled", true);
-    expect(within(row(1)).getByRole("button", { name: "Route message #1" })).toHaveProperty(
-      "disabled",
-      true,
-    );
-    await settle(() => answer.resolve());
-  });
-
-  test("the decision from the core replaces the controls", () => {
-    const { update } = renderTimeline({ messages: [needsHuman] });
-    update({
-      messages: [
-        {
-          ...needsHuman,
-          routingState: "routed",
-          decision: decision({ decidedBy: HUMAN.id, to: [REVIEWER.id] }),
-        },
-      ],
-    });
-    expect(within(row(1)).queryByText(NEEDS_ROUTING_HUMAN_TEXT)).toBeNull();
-    expect(decisionText(1)).toBe("You routed this to reviewer.");
+    expect(within(row(1)).queryByText(/^Waiting for/)).toBeNull();
+    expect(within(row(1)).queryByRole("button", { name: "Deliver message #1" })).toBeNull();
   });
 });
 
@@ -431,7 +281,7 @@ describe("room events (PRD 11.2, design-m2 3.4)", () => {
       { type: "turn_limit_hit", member: IMPL.id, limit: 30, until: 1 },
       "impl used 30 turns in an hour. Its deliveries wait until ",
     ],
-    [{ type: "routing_escalated", seq: 1 }, "Nobody routed message #1 in time. It needs you now."],
+    [{ type: "routing_escalated", seq: 1 }, "Nobody decided message #1 in time. It needs you now."],
     [{ type: "close_proposed", seq: 1, by: LEAD.id }, "lead proposes to close the room (#1)."],
     [{ type: "close_declined", seq: 1 }, "You kept the room open (#1)."],
     [{ type: "settings_changed" }, "The room settings changed."],
@@ -571,7 +421,7 @@ describe("Continue on a depth-cap event (design-m2 5.5)", () => {
     await settle(() =>
       fireEvent.click(within(box).getByRole("button", { name: "Continue message #1" })),
     );
-    expect(within(box).getByRole("alert").textContent).toBe("the message is not capped");
+    expect(within(box).getByRole("alert").textContent).toBe("The message is not capped");
     expect(within(box).getByRole("button", { name: "Continue message #1" })).toHaveProperty(
       "disabled",
       false,
@@ -656,7 +506,7 @@ describe("the close proposal (design-m2 5.8)", () => {
     });
     const box = eventBox(/proposes to close/);
     await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Keep open" })));
-    expect(within(box).getByRole("alert").textContent).toBe("no open proposal");
+    expect(within(box).getByRole("alert").textContent).toBe("No open proposal");
   });
 });
 
@@ -715,7 +565,7 @@ describe("filters (PRD 11.2)", () => {
     // The moderator has the delivery of an undecided message.
     choose("Member", LEAD.id);
     expect(order()).toEqual(["#2", "#3", "event 2"]);
-    expect(screen.getByRole("button", { name: "Route message #2" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Deliver message #2" })).not.toBeNull();
     // The kind filter shows the proposal and its event.
     choose("Member", "");
     choose("Kind", "result");
