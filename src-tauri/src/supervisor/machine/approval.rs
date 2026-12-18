@@ -54,6 +54,11 @@ pub const RECORD_FAILED_TEXT: &str = "The app could not record this request.";
 /// The reason in the row of a request that Stop turn denied (section 10.2).
 pub const STOP_REASON: &str = "stopped by the human";
 
+/// M5 (`docs/design-m5.md`, section 10.1): the deny reason of each
+/// permission request of the moderator.
+pub const MODERATOR_DENY_REASON: &str = "The moderator does not edit files and does not run \
+commands. Decide the messages that wait, and use the bus tools.";
+
 /// One request of the driver in the running turn.
 #[derive(Clone)]
 struct Request {
@@ -264,15 +269,18 @@ impl Machine {
     /// the member state. Returns `None` when it answered the request, else
     /// gives the request back for the next checks.
     ///
-    /// Stub until issue 2.2: it answers nothing.
-    #[allow(
-        clippy::unnecessary_wraps,
-        clippy::unused_self,
-        reason = "a stub until issue 2.2 of M5"
-    )]
+    /// The answer is the deny of the app ([`Machine::deny_by_app`]): the
+    /// transcript row has `by: app`, the request is in the answered list of
+    /// the turn, and the state of the member does not change. No "Always
+    /// allow" rule is read: the actor loads none for a moderator, and this
+    /// check comes first.
     fn on_request_denied(&mut self, entry: Request, out: &mut Vec<Effect>) -> Option<Request> {
-        let _ = (self.approval.deny_requests, out);
-        Some(entry)
+        if !self.approval.deny_requests {
+            return Some(entry);
+        }
+        Self::log(out, "a permission request of the moderator is denied");
+        self.deny_by_app(entry, Some(MODERATOR_DENY_REASON), out);
+        None
     }
 
     /// Answers `Deny` for the app, with no tray row.
@@ -1217,6 +1225,122 @@ mod tests {
                 },
                 log(None, ApprovalState::Denied, PermissionBy::App),
             ]
+        );
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): a running member with
+    /// `deny_requests` and these rules.
+    fn running_moderator(rules: Vec<ApprovalRule>) -> Machine {
+        let mut m = running(rules);
+        m.approval.deny_requests = true;
+        m
+    }
+
+    fn moderator_deny(id: &str) -> Vec<Effect> {
+        vec![
+            Effect::AnswerPermission {
+                id: PermissionId::from(id),
+                decision: Decision::Deny {
+                    reason: Some(MODERATOR_DENY_REASON.to_owned()),
+                },
+                record: None,
+            },
+            log(None, ApprovalState::Denied, PermissionBy::App),
+        ]
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1, check 3): each request of the
+    /// moderator gets `Deny` with the reason at once: no tray row, no status
+    /// and no change of the state. The turn goes on and ends as usual.
+    #[test]
+    fn row_a_request_of_the_moderator_is_denied_at_once_with_no_row() {
+        let mut m = running_moderator(Vec::new());
+        for id in ["p1", "p2"] {
+            let effects = main(step(&mut m, request(id, "touch note.txt")));
+            assert_eq!(effects, moderator_deny(id));
+            assert_eq!(m.state(), MemberState::Running);
+        }
+        // A close of the CLI after the answer changes nothing.
+        assert!(main(step(&mut m, closed("p1"))).is_empty());
+        let effects = main(step(
+            &mut m,
+            driver(DriverEvent::TurnCompleted {
+                turn_id: TurnId::from("t1"),
+                stop: StopReason::Completed,
+                inputs: vec![InputId::from("in-1")],
+            }),
+        ));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::OpenApproval(_))),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Idle);
+        assert!(m.approval.is_empty());
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1, the order): the deny comes
+    /// before the rules, so a rule with the key of the request allows
+    /// nothing, also a rule that `RulesChanged` gives.
+    #[test]
+    fn row_a_rule_does_not_allow_a_request_of_the_moderator() {
+        let mut m = running_moderator(vec![rule("r1", "ls")]);
+        assert_eq!(
+            main(step(&mut m, request("p1", "ls"))),
+            moderator_deny("p1")
+        );
+        step(&mut m, Input::RulesChanged(vec![rule("r2", "pwd")]));
+        assert_eq!(
+            main(step(&mut m, request("p2", "pwd"))),
+            moderator_deny("p2")
+        );
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1, the order): the handoff check
+    /// and the Stop turn check come before the deny of the moderator.
+    #[test]
+    fn row_the_handoff_and_stop_turn_checks_come_before_the_deny_of_the_moderator() {
+        let mut m = running_moderator(Vec::new());
+        step(&mut m, Input::StopTurn);
+        let effects = main(step(&mut m, request("p1", "ls")));
+        assert_eq!(
+            effects,
+            vec![
+                Effect::AnswerPermission {
+                    id: PermissionId::from("p1"),
+                    decision: Decision::DenyAndStop,
+                    record: None,
+                },
+                log(None, ApprovalState::Denied, PermissionBy::App),
+            ]
+        );
+        let mut m = running_moderator(Vec::new());
+        if let Some(turn) = m.turn.as_mut() {
+            turn.handoff = true;
+        }
+        m.state = MemberState::Compacting;
+        let effects = main(step(&mut m, request("p2", "ls")));
+        assert_eq!(
+            effects[0],
+            Effect::AnswerPermission {
+                id: PermissionId::from("p2"),
+                decision: Decision::Deny {
+                    reason: Some(HANDOFF_DENY_TEXT.to_owned())
+                },
+                record: None,
+            }
+        );
+    }
+
+    /// The text of the deny reason is the text of `docs/design-m5.md`,
+    /// section 10.1.
+    #[test]
+    fn the_moderator_deny_reason_is_the_text_of_the_design() {
+        assert_eq!(
+            MODERATOR_DENY_REASON,
+            "The moderator does not edit files and does not run commands. Decide the \
+             messages that wait, and use the bus tools."
         );
     }
 

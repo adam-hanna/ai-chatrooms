@@ -24,7 +24,7 @@ use super::Actor;
 use crate::drivers::{Decision, DriverError};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{
-    Approval, ApprovalId, ApprovalOwner, ApprovalRule, ApprovalState, ApprovalView, MemberId,
+    Approval, ApprovalId, ApprovalOwner, ApprovalRule, ApprovalState, ApprovalView, Member,
     NewApproval, PermissionId, PermissionLog, TurnEventKind, TurnId,
 };
 use crate::store::{Store, StoreError};
@@ -33,7 +33,16 @@ use crate::supervisor::machine::{Effect, Input, driver_error_name};
 
 /// The "Always allow" rules of the member, for the machine. A failed read
 /// gives no rule: each request then goes to the tray.
-pub(super) async fn rules(store: &Store, member: &MemberId) -> Vec<ApprovalRule> {
+///
+/// M5 (`docs/design-m5.md`, section 10.1): a member with the launch rule of
+/// the moderator ([`super::moderator_launch`]) gets no rule. The stored
+/// rules of a replaced moderator of an earlier version stay in the store
+/// with no effect.
+pub(super) async fn rules(store: &Store, member: &Member, gate: bool) -> Vec<ApprovalRule> {
+    if super::moderator_launch(gate, member) {
+        return Vec::new();
+    }
+    let member = &member.id;
     match store.approval_rules(member).await {
         Ok(rows) => rows.iter().map(ApprovalRule::from_approval).collect(),
         Err(error) => {
@@ -219,7 +228,7 @@ pub(super) async fn answer(
                     // Section 7.2: the new rule goes into the machine now
                     // that its row exists. A failed or refused record gives
                     // no rule (review round 1 of PR #297, P2-1).
-                    let rules = rules(&actor.ctx.store, &actor.member.id).await;
+                    let rules = rules(&actor.ctx.store, &actor.member, actor.ctx.gate).await;
                     actor.ready.push_back(Input::RulesChanged(rules));
                 }
             }
