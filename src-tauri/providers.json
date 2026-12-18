@@ -13,6 +13,7 @@
         { "id": "sonnet", "displayName": "Sonnet", "isDefault": false, "effortLevels": ["low", "medium", "high", "max"] },
         { "id": "haiku", "displayName": "Haiku", "isDefault": false, "effortLevels": ["low", "medium", "high", "max"] }
       ],
+      "moderatorDefault": { "model": "haiku", "effort": "low" },
       "texts": {
         "presetHelp": {
           "ask": "Claude Code asks before each edit and each command.",
@@ -30,6 +31,7 @@
       "loginCommand": "codex login",
       "testedVersions": ["0.158.0", "0.177.4"],
       "fallbackModels": [],
+      "moderatorDefault": { "model": "gpt-6-luna", "effort": "low" },
       "texts": {
         "presetHelp": {
           "ask": "Codex asks before each edit. A command that only reads runs with no request. A command that writes is blocked by the sandbox, with no request, unless the agent asks to run it with no sandbox.",
