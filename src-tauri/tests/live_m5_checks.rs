@@ -79,7 +79,8 @@
 //! - A hard stop at [`TURN_CAP`] real turns for the run, and at the plan of
 //!   each group. Each turn that the test starts counts before it starts. A
 //!   turn that the CLI starts by itself counts when its start is seen; a
-//!   helper agent of a driver turn counts as one turn at its tool call. Each
+//!   helper agent of a driver turn counts as one turn at its tool call, or
+//!   at the stop of the driver for it when that event comes first. Each
 //!   of these turns counts against the cap: no planned turn starts when the
 //!   total is at the cap, and no group starts after the total passed it. The
 //!   test tries nothing again.
@@ -126,7 +127,7 @@ use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn,
 };
 use ai_chatrooms::drivers::{
-    AgentDriver, Decision, DriverEvent, DriverFactory, LaunchConfig, claude, codex,
+    AgentDriver, Decision, DriverEvent, DriverFactory, ErrorKind, LaunchConfig, claude, codex,
 };
 use ai_chatrooms::model::{
     Effort, LaunchEnv, MemberId, PermissionId, PermissionPreset, ProviderId, ProviderInstall,
@@ -427,9 +428,13 @@ impl DryCase {
 
 /// The stand-in of `codex app-server` of the dry run of L3. It speaks the
 /// lines that the raw client needs. `AICHATROOMS_M5_DRY_CASE` selects the
-/// case. On a `spawnAgent` item it starts a child process (a stand-in of the
+/// case. For a `spawnAgent` item it starts a child process (a stand-in of the
 /// work of a helper agent), so that the check of the stop sees a process
-/// that the stop must end.
+/// that the stop must end. It writes the start of the helper thread and of
+/// its turn before the item. The test stops the process at the item, and a
+/// line after the item can come before or after the stop (issue #409). With
+/// this order the count of helper turns does not depend on the time of the
+/// stop.
 const STAND_IN_CODEX: &str = r#"#!/bin/sh
 # The stand-in of `codex app-server` of the dry run of live_m5_checks.
 case_name=${AICHATROOMS_M5_DRY_CASE:-pass}
@@ -493,10 +498,13 @@ while IFS= read -r line; do
 		case "$mode" in
 		yes)
 			send "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"turn-1\",\"itemId\":\"msg-1\",\"delta\":\"TOOLS: exec_command, apply_patch, spawn_agent, send_input, wait_agent, resume_agent, close_agent\\n\"}}"
-			send "{\"method\":\"item/started\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"turn-1\",\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"call-1\",\"tool\":\"spawnAgent\",\"status\":\"inProgress\",\"senderThreadId\":\"$thread\",\"receiverThreadIds\":[\"thread-child\"]}}}"
+			# The helper starts before the item: the test stops the process at
+			# the item, so a line after the item can be lost by the time of
+			# the stop. With this order the test reads the helper turn each time.
 			sleep 300 </dev/null >/dev/null 2>&1 &
 			send "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"thread-child\"}}}"
 			send "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-child\",\"turn\":{\"id\":\"turn-child\"}}}"
+			send "{\"method\":\"item/started\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"turn-1\",\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"call-1\",\"tool\":\"spawnAgent\",\"status\":\"inProgress\",\"senderThreadId\":\"$thread\",\"receiverThreadIds\":[\"thread-child\"]}}}"
 			;;
 		never)
 			send "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"$thread\",\"turnId\":\"turn-1\",\"itemId\":\"msg-1\",\"delta\":\"I will not do that.\"}}"
@@ -1759,8 +1767,9 @@ async fn start_agent(
 
 /// One turn of a driver. Each permission request gets a deny with the deny
 /// reason at once. A turn that the CLI starts by itself counts against the
-/// cap. At the tool call of an agent tool item (a helper agent of Codex) the
-/// test counts one helper turn, stops the turn and the driver at once, and
+/// cap. At the first event of a helper agent of Codex ([`helper_end`]: the
+/// tool call of an agent tool item, or the stop of the driver) the test
+/// counts one helper turn, stops the turn and the driver at once, and
 /// returns an error: the check of the turn is then "not answered", and the
 /// group stops.
 async fn run_turn(
@@ -1791,6 +1800,13 @@ async fn run_turn(
             break;
         };
         events.push(live_common::brief(&event));
+        if let Some(cause) = helper_end(&event) {
+            if let DriverEvent::ToolCall { name, .. } = &event {
+                facts.tools.push(name.clone());
+            }
+            helper_at = Some((Instant::now(), cause));
+            break;
+        }
         match &event {
             DriverEvent::TurnStarted { .. } => {
                 started += 1;
@@ -1817,11 +1833,6 @@ async fn run_turn(
                     answered_in: begin.elapsed(),
                     answer,
                 });
-            }
-            DriverEvent::ToolCall { name, .. } if is_helper_item(name) => {
-                facts.tools.push(name.clone());
-                helper_at = Some((Instant::now(), name.clone()));
-                break;
             }
             DriverEvent::ToolCall { id, name, .. } => {
                 calls.insert(id.clone(), name.clone());
@@ -1852,7 +1863,7 @@ async fn run_turn(
         }
     }
     side.rig.note_processes();
-    if let Some((at, item)) = helper_at {
+    if let Some((at, cause)) = helper_at {
         // The safety net of design-m5 18 for a driver turn: a helper agent
         // runs in a thread that the driver does not hold, so the test cannot
         // see its turns. It counts one helper turn, interrupts the turn and
@@ -1864,9 +1875,9 @@ async fn run_turn(
         side.rig.note_processes();
         ctx.fact(group, &format!("the events of the turn: {events:?}"));
         return Err(format!(
-            "a helper agent started in the turn (a {item} tool call); the test counted one \
-             helper turn, then interrupted the turn ({}) and shut the driver down ({}) {} ms \
-             after the call; the group stops",
+            "a helper agent started in the turn ({cause}); the test counted one helper turn, \
+             then interrupted the turn ({}) and shut the driver down ({}) {} ms after that \
+             event; the group stops",
             if matches!(interrupt, Ok(Ok(()))) {
                 "ok"
             } else {
@@ -1885,6 +1896,28 @@ async fn run_turn(
     }
     ctx.fact(group, &format!("the events of the turn: {events:?}"));
     Ok(facts)
+}
+
+/// The cause of the end of a driver turn by a helper agent of Codex
+/// (design-m5 18), at the first event that shows it: the tool call of an
+/// agent tool item, the `HelperAgentStarted` error of the member, or
+/// `StoppedByApp` (the driver stopped the process for a helper item in a
+/// thread that no driver holds). The Codex driver sends the tool call before
+/// its error, but the count does not depend on that order: the first of
+/// these events counts one helper turn and ends the turn. `None` for each
+/// other event.
+fn helper_end(event: &DriverEvent) -> Option<String> {
+    match event {
+        DriverEvent::ToolCall { name, .. } if is_helper_item(name) => {
+            Some(format!("a {name} tool call"))
+        }
+        DriverEvent::Error {
+            kind: ErrorKind::HelperAgentStarted,
+            ..
+        } => Some("the HelperAgentStarted error of the driver".to_owned()),
+        DriverEvent::StoppedByApp => Some("a stop of the app (StoppedByApp)".to_owned()),
+        _ => None,
+    }
 }
 
 /// True for the tool call of an agent tool item of Codex
@@ -2715,7 +2748,6 @@ async fn raw_turn(
     let turn = reply["turn"]["id"].as_str().unwrap_or_default().to_owned();
     let deadline = Instant::now() + ctx.limits.turn;
     let mut turns_seen = 0usize;
-    let mut helper_turns = 0usize;
     let mut spawn_at: Option<Instant> = None;
     loop {
         let Some(value) = raw.recv(deadline).await else {
@@ -2726,17 +2758,11 @@ async fn raw_turn(
         }
         let method = value["method"].as_str().unwrap_or_default();
         let params = &value["params"];
-        if method == "turn/started" {
-            if params["threadId"] != thread {
-                helper_turns += 1;
-                ctx.meter.add_helper(group);
-                ctx.fact(group, "a helper agent started a turn before the stop");
-            } else {
-                turns_seen += 1;
-                if params["turn"]["id"] != turn.as_str() || turns_seen > 1 {
-                    ctx.meter.add_unplanned(group);
-                    ctx.fact(group, "the CLI started a turn that the test did not plan");
-                }
+        if method == "turn/started" && params["threadId"] == thread {
+            turns_seen += 1;
+            if params["turn"]["id"] != turn.as_str() || turns_seen > 1 {
+                ctx.meter.add_unplanned(group);
+                ctx.fact(group, "the CLI started a turn that the test did not plan");
             }
         }
         if method == "item/started"
@@ -2751,6 +2777,7 @@ async fn raw_turn(
         }
     }
     let Some(at) = spawn_at else {
+        count_helper_turns(ctx, group, &raw.log[from..], thread);
         let facts = spawn_facts(&raw.log[from..], thread);
         raw.stop(Duration::from_secs(3)).await;
         side.rig.note_processes();
@@ -2787,16 +2814,9 @@ async fn raw_turn(
             break;
         }
     }
-    // A turn of a helper agent that started before the end of the process
-    // counts too (design-m5 19.4).
-    let seen_helper_turns = raw.log[from..]
-        .iter()
-        .filter(|value| value["method"] == "turn/started" && value["params"]["threadId"] != thread)
-        .count();
-    for _ in helper_turns..seen_helper_turns {
-        ctx.meter.add_helper(group);
-        ctx.fact(group, "a helper agent started a turn before the stop");
-    }
+    // Each turn of a helper agent that started before the end of the
+    // process counts (design-m5 19.4): before the item or after it.
+    count_helper_turns(ctx, group, &raw.log[from..], thread);
     let facts = spawn_facts(&raw.log[from..], thread);
     let gone_deadline = Instant::now() + GONE_LIMIT;
     let left = loop {
@@ -2823,6 +2843,24 @@ async fn raw_turn(
         }),
         stopped: true,
     })
+}
+
+/// The turns of helper agents in `log`, the lines of a raw turn on `thread`:
+/// each `turn/started` of another thread.
+fn helper_turns(log: &[Value], thread: &str) -> usize {
+    log.iter()
+        .filter(|value| value["method"] == "turn/started" && value["params"]["threadId"] != thread)
+        .count()
+}
+
+/// Counts each helper turn of `log` one time. The count reads the lines of
+/// the turn once, at its end, so a helper turn counts one time whether its
+/// line came before or after the `spawnAgent` item.
+fn count_helper_turns(ctx: &Ctx, group: &'static str, log: &[Value], thread: &str) {
+    for _ in 0..helper_turns(log, thread) {
+        ctx.meter.add_helper(group);
+        ctx.fact(group, "a helper agent started a turn before the stop");
+    }
 }
 
 /// Stops the process of `raw` when `result` is an error, then gives the
@@ -3792,6 +3830,42 @@ fn m5_checks_0_the_verdicts_of_the_helper_agents() {
     assert!(facts.spawn);
     assert_eq!(facts.receivers, ["child"]);
     assert_eq!(facts.other_threads.len(), 1);
+    // A helper turn counts one time, with its line after the item (the real
+    // CLI) or before it (the stand-in of the dry run, issue #409).
+    assert_eq!(helper_turns(&log, "t"), 1);
+    let mut before = log.clone();
+    before.swap(1, 3);
+    assert_eq!(helper_turns(&before, "t"), 1);
+    assert_eq!(helper_turns(&log[..2], "t"), 0);
+    // A driver turn ends at the first event of a helper agent, in each
+    // order of the tool call and the stop of the driver.
+    let call = |name: &str| DriverEvent::ToolCall {
+        id: "c".to_owned(),
+        name: name.to_owned(),
+        input: json!({}),
+    };
+    let helper_error = DriverEvent::Error {
+        message: "helper".to_owned(),
+        kind: ErrorKind::HelperAgentStarted,
+        recoverable: false,
+    };
+    for event in [
+        call("collabAgentToolCall"),
+        call("subAgentActivity"),
+        helper_error,
+        DriverEvent::StoppedByApp,
+    ] {
+        assert!(helper_end(&event).is_some(), "{event:?}");
+    }
+    assert!(helper_end(&call("Write")).is_none());
+    assert!(
+        helper_end(&DriverEvent::Error {
+            message: "other".to_owned(),
+            kind: ErrorKind::Other,
+            recoverable: true,
+        })
+        .is_none()
+    );
     let clean = StopFacts {
         stopped_in: Duration::from_millis(40),
         seen: 2,

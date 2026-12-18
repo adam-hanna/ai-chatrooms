@@ -1616,10 +1616,13 @@ pub const PROJECT_FILES: &[ProjectFile] = &[
 ];
 
 /// `developerInstructions`: the instructions of the app, and
-/// [`UNTRUSTED_NOTE`] when the repository is not trusted (issue #370).
+/// [`UNTRUSTED_NOTE`] when the repository is not trusted (issue #370). A
+/// folder in no repository gets no note (M5, `docs/design-m5.md`, section
+/// 10.1): the note made a Codex agent search for `AGENTS.md` in the folders
+/// above its own (`docs/drivers.md`, "M5 live checks (#382)").
 pub fn instructions_text(cfg: &LaunchConfig) -> String {
     match cfg.repo_trust {
-        RepoTrust::Trusted => cfg.instructions.clone(),
+        RepoTrust::Trusted | RepoTrust::NoRepository => cfg.instructions.clone(),
         RepoTrust::NotTrusted => format!("{}\n\n{UNTRUSTED_NOTE}", cfg.instructions),
     }
 }
@@ -1653,7 +1656,9 @@ fn project_trust(cwd: &str, trust: RepoTrust) -> Value {
         RepoTrust::Trusted => {
             projects.insert(cwd.to_owned(), json!({ "trust_level": "trusted" }));
         }
-        RepoTrust::NotTrusted => {
+        // M5: a folder in no repository gets the same entries, so that no
+        // project layer above it loads.
+        RepoTrust::NotTrusted | RepoTrust::NoRepository => {
             for folder in untrusted_folders(Path::new(cwd)) {
                 projects.insert(folder, json!({ "trust_level": "untrusted" }));
             }
@@ -4272,6 +4277,38 @@ mod tests {
                     format!("the protocol card\n\n{UNTRUSTED_NOTE}")
                 );
             }
+        }
+    }
+
+    /// M5 (`docs/design-m5.md`, section 10.1): a folder in no repository
+    /// gets the entries of a repository that is not trusted, and the skills
+    /// catalog off, but no note about the instruction files of a repository.
+    #[test]
+    fn a_folder_in_no_repository_is_untrusted_and_gets_no_note() {
+        let mut cfg = config();
+        cfg.cwd = std::path::PathBuf::from("/work/scratch/m1/moderator");
+        cfg.repo_trust = RepoTrust::NoRepository;
+        cfg.permission_preset = PermissionPreset::Ask;
+        assert_eq!(instructions_text(&cfg), "the protocol card");
+        let thread = SessionId::from("t");
+        let isolation = McpIsolation::default();
+        for params in [
+            thread_start_params(&cfg, &isolation).unwrap(),
+            thread_resume_params(&cfg, &thread, &isolation).unwrap(),
+        ] {
+            assert_eq!(
+                params["config"]["projects"],
+                json!({
+                    "/work/scratch/m1/moderator": { "trust_level": "untrusted" },
+                    "/work/scratch/m1": { "trust_level": "untrusted" },
+                    "/work/scratch": { "trust_level": "untrusted" },
+                    "/work": { "trust_level": "untrusted" },
+                    "/": { "trust_level": "untrusted" },
+                })
+            );
+            assert_eq!(params["config"][SKILLS_CATALOG_KEY], false);
+            assert_eq!(params["developerInstructions"], "the protocol card");
+            assert!(!params.to_string().contains(UNTRUSTED_NOTE), "{params}");
         }
     }
 
