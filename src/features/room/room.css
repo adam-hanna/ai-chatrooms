@@ -90,6 +90,39 @@
   font-size: 0.87rem;
 }
 
+/*
+ * A low window (issue #414). At the minimum window (800 x 500) the composer
+ * took all the height of the timeline column. Now the timeline starts at
+ * 60 % of the column. The composer (at most 40 %) and the banner of the
+ * gate (at most 25 %) become smaller first, down to their minimum height,
+ * and they scroll. The high shrink factors do this. Only after that the
+ * timeline becomes smaller. The composer keeps its text box visible and
+ * scrolls the part below it (composer.css). Its minimum height holds a text
+ * box of three rows (a webview with no `field-sizing`) and one focused
+ * control with its outline. A window of 761 px or more in height shows no
+ * change.
+ */
+@media (max-height: 760px) {
+  .room-timeline-slot {
+    flex: 1 1 60%;
+  }
+
+  .room-composer {
+    display: flex;
+    flex: 0 10 auto;
+    flex-direction: column;
+    min-height: 8.75rem;
+    max-height: 40%;
+    padding-block: var(--space-2);
+  }
+
+  .room-gate-banner {
+    flex: 0 5 auto;
+    min-height: 2.5rem;
+    max-height: 25%;
+  }
+}
+
 .room-gate-banner-text {
   flex: 1 1 20rem;
   min-width: 0;
