@@ -33,7 +33,8 @@ use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
     add_member_with, create_room_with, delete_room_with, edit_member_with,
     get_member_settings_with, get_room_with, list_approvals_with, post_message_with,
-    restart_member_with, set_room_state_with, start_fresh_with, stop_turn_with,
+    restart_member_with, retry_member_with, set_moderator_with, set_room_state_with,
+    start_fresh_with, stop_turn_with,
 };
 use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeResume, FakeScript, FakeStep, FakeTurn,
@@ -44,13 +45,13 @@ use ai_chatrooms::drivers::{
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::SupervisorLink;
 use ai_chatrooms::model::{
-    ApprovalState, CatchUp, DeliveryState, MemberId, MemberState, MessageDraft, NewAgent,
-    NewApproval, NewMember, NewRoom, PermissionId, PermissionPreset, ProviderId, RepoTrust,
-    RoomAction, RoomId, RoomSettings, TurnEventKind,
+    ApprovalState, CatchUp, DeliveryState, MemberId, MemberState, MessageDraft, ModeratorSettings,
+    NewAgent, NewApproval, NewMember, NewModerator, NewRoom, PermissionId, PermissionPreset,
+    ProviderId, RepoTrust, RoomAction, RoomId, RoomSettings, TurnEventKind,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use ai_chatrooms::store::DATABASE_FILE;
-use ai_chatrooms::supervisor::actor::{Workspace, moderator_temp_root};
+use ai_chatrooms::supervisor::actor::{UPGRADE_FAILED, Workspace, moderator_temp_root};
 use ai_chatrooms::supervisor::machine::approval::MODERATOR_DENY_REASON;
 use ai_chatrooms::supervisor::manager::SupervisorOptions;
 use ai_chatrooms::worktree::trust::trust_root;
@@ -190,6 +191,19 @@ impl Harness {
             base_branch: None,
             settings: RoomSettings::default(),
             moderator: None,
+        };
+        // Issue 3.1: with the gate switch on, a create needs `moderator`
+        // and at least one other agent. The marked agent `lead` moves to
+        // `moderator` (`NewRoom::upgraded`), and a room of `lead` only gets
+        // the idle agent `helper`.
+        let spec = if core.store().gate() {
+            let mut spec = spec.upgraded();
+            if spec.agents.is_empty() {
+                spec.agents.push(agent("helper"));
+            }
+            spec
+        } else {
+            spec
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot
@@ -454,11 +468,12 @@ fn ask(id: &str, command: &str) -> FakeStep {
 /// Section 10.1: the moderator starts in its empty folder, on Ask, with no
 /// repository, and with no worktree step. The agent next to it launches as
 /// in M4: in the repository, on its preset, trusted. After a restart of the
-/// app, a resume of the moderator has the same launch, also with a row that
-/// has a `cwd` in the repository, a `worktree_path`, a branch and Full auto
-/// (a moderator of an earlier version): the worktree folder is not touched.
+/// app, a row that has a `cwd` in the repository, a `worktree_path`, a branch
+/// and Full auto (a moderator of an earlier version) gets the same launch:
+/// from issue 3.1 the hub replaces it at the start, so it is a new session.
+/// The worktree folder is not touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_moderator_starts_and_resumes_in_its_empty_folder_on_ask_and_not_trusted() {
+async fn a_moderator_starts_in_its_empty_folder_and_an_earlier_one_gets_a_new_session() {
     let h = Harness::new();
     let core = h.start(true).await;
     h.trust_repo(&core).await;
@@ -503,11 +518,11 @@ async fn a_moderator_starts_and_resumes_in_its_empty_folder_on_ask_and_not_trust
     let core = h.start(true).await;
     wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
     wait_state(&h.sink, &core, &room, "dev", MemberState::Idle).await;
-    assert_eq!(
-        resumes(&h.a, &lead),
-        1,
-        "the session of the moderator resumes"
-    );
+    // Issue 3.1 (section 13.6): the hub replaces a moderator row with a
+    // `cwd` at the start, so the actor ends the old session row and starts
+    // a new session (the crash table of section 10.2), with no resume.
+    assert_eq!(resumes(&h.a, &lead), 0, "the old session is not resumed");
+    assert_eq!(starts(&h.a, &lead), 2, "a new session of the moderator");
     assert_moderator_launch(&h, &last_launch(&h.a, &lead), &lead);
     assert!(h.workspace_calls().is_empty(), "{:?}", h.workspace_calls());
     let names: Vec<_> = std::fs::read_dir(&worktree)
@@ -519,6 +534,158 @@ async fn a_moderator_starts_and_resumes_in_its_empty_folder_on_ask_and_not_trust
         std::fs::read_to_string(worktree.join("work.txt")).unwrap(),
         "the work"
     );
+    h.shut_down(&core).await;
+}
+
+/// Issue 3.1 (section 13.6; review of PR #413, P2-4 and P3-7): a failed
+/// upgrade of a moderator of an earlier version is visible, and its earlier
+/// session never resumes. The moderator is in `error` with the text
+/// [`UPGRADE_FAILED`] and launches nothing. The other agent works. Retry
+/// runs the upgrade again: then the moderator starts a new session, with no
+/// resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_upgrade_shows_an_error_and_never_resumes_the_earlier_session() {
+    let h = Harness::new();
+    let core = h.start(true).await;
+    let (room, ids) = h.room(&core, &["lead", "dev"]).await;
+    let (lead, dev) = (ids["lead"].clone(), ids["dev"].clone());
+    assert_eq!(starts(&h.a, &lead), 1);
+    h.shut_down(&core).await;
+
+    // A moderator row of an earlier version, and a fault at the write of
+    // the replace (the roster revision of the room).
+    sql(
+        &h.data,
+        "UPDATE members SET cwd = '/earlier', worktree_path = '/earlier', \
+         permission_preset = 'full_auto' WHERE id = ?1",
+        &lead,
+    )
+    .await;
+    {
+        use sqlx::Connection;
+        let mut db = db(&h.data).await;
+        sqlx::query(
+            "CREATE TRIGGER test_fault BEFORE UPDATE OF roster_rev ON rooms \
+             BEGIN SELECT RAISE(ABORT, 'test fault'); END",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+    }
+    let core = h.start(true).await;
+    wait_state(&h.sink, &core, &room, "lead", MemberState::Error).await;
+    wait_state(&h.sink, &core, &room, "dev", MemberState::Idle).await;
+    let snapshot = get_room_with(&core, room.clone()).await.unwrap();
+    let row = snapshot
+        .members
+        .iter()
+        .find(|member| member.id == lead)
+        .unwrap();
+    assert_eq!(
+        row.error.as_ref().map(|error| error.message.as_str()),
+        Some(UPGRADE_FAILED)
+    );
+    assert_eq!(resumes(&h.a, &lead), 0, "the earlier session never resumes");
+    assert_eq!(starts(&h.a, &lead), 1, "no launch while the upgrade fails");
+    assert_eq!(starts(&h.a, &dev) + resumes(&h.a, &dev), 2);
+
+    // A second Retry while the fault holds: the same error, no launch.
+    let errors = || {
+        h.sink
+            .events()
+            .iter()
+            .filter(|event| {
+                matches!(event, UiEvent::MemberChanged(view)
+                    if view.id == lead && view.state == MemberState::Error)
+            })
+            .count()
+    };
+    let before = errors();
+    retry_member_with(&core, lead.clone()).await.unwrap();
+    eventually(&h.sink, "the Retry gives the error again", async || {
+        errors() > before
+    })
+    .await;
+    assert_eq!(starts(&h.a, &lead) + resumes(&h.a, &lead), 1);
+
+    // The fault goes. Retry runs the upgrade again: a new session.
+    {
+        use sqlx::Connection;
+        let mut db = db(&h.data).await;
+        sqlx::query("DROP TRIGGER test_fault")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+    }
+    retry_member_with(&core, lead.clone()).await.unwrap();
+    wait_state(&h.sink, &core, &room, "lead", MemberState::Idle).await;
+    assert_eq!(resumes(&h.a, &lead), 0, "the earlier session never resumes");
+    assert_eq!(starts(&h.a, &lead), 2, "a new session after the upgrade");
+    assert_moderator_launch(&h, &last_launch(&h.a, &lead), &lead);
+    let open: Vec<u32> = sessions(&h.data, &lead)
+        .await
+        .into_iter()
+        .filter(|(_, open)| *open)
+        .map(|(count, _)| count)
+        .collect();
+    assert_eq!(open, [1], "one open session, of the replace");
+    h.shut_down(&core).await;
+}
+
+/// Issue 3.1 (review of PR #413, P3-3): `set_moderator` checks the provider
+/// against the catalog, as `create_room` does, and refuses an empty model
+/// at a create and at a set. A refused replace changes nothing: the
+/// working moderator does not stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_moderator_refuses_an_unknown_provider_and_an_empty_model() {
+    let h = Harness::new();
+    let core = h.start(true).await;
+    let (room, ids) = h.room(&core, &["lead", "dev"]).await;
+    let lead = ids["lead"].clone();
+    let settings = |provider: &str, model: Option<&str>| NewModerator {
+        name: "lead".to_owned(),
+        settings: ModeratorSettings {
+            provider: ProviderId::from(provider),
+            model: model.map(str::to_owned),
+            effort: None,
+            prompt: "Route the work.".to_owned(),
+            context_policy: None,
+            compact_threshold: None,
+        },
+    };
+    let error = set_moderator_with(&core, room.clone(), settings("nobody", None))
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("not a provider of the app"),
+        "{}",
+        error.message
+    );
+    for empty in ["", "  "] {
+        let error = set_moderator_with(&core, room.clone(), settings(PROVIDER_A, Some(empty)))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("is empty"), "{}", error.message);
+    }
+    assert_eq!(state_of(&core, &room, "lead").await, MemberState::Idle);
+    assert_eq!(starts(&h.a, &lead), 1, "the moderator did not stop");
+
+    // The same model rule at a create.
+    let mut spec = NewRoom {
+        name: "second".to_owned(),
+        brief: String::new(),
+        repo_path: h.repo.to_string_lossy().into_owned(),
+        agents: vec![agent("dev")],
+        base_branch: None,
+        settings: RoomSettings::default(),
+        moderator: Some(settings(PROVIDER_A, Some(" "))),
+    };
+    let error = create_room_with(&core, spec.clone()).await.unwrap_err();
+    assert!(error.message.contains("is empty"), "{}", error.message);
+    spec.moderator = Some(settings(PROVIDER_A, None));
+    create_room_with(&core, spec).await.unwrap();
     h.shut_down(&core).await;
 }
 

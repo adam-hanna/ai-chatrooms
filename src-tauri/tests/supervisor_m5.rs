@@ -113,7 +113,9 @@ impl Harness {
         core
     }
 
-    /// A running room with these agents of provider A, each one idle.
+    /// A running room with these agents of provider A, each one idle. With
+    /// the gate switch on the room also has a moderator of provider A: a
+    /// create needs one (issue 3.1).
     async fn room(&self, core: &Core, names: &[&str]) -> (RoomId, HashMap<String, MemberId>) {
         let spec = NewRoom {
             name: "m5".to_owned(),
@@ -122,7 +124,10 @@ impl Harness {
             agents: names.iter().map(|name| agent(name)).collect(),
             base_branch: None,
             settings: RoomSettings::default(),
-            moderator: None,
+            moderator: core
+                .store()
+                .gate()
+                .then(|| new_moderator("moderator", PROVIDER_A)),
         };
         let snapshot = create_room_with(core, spec).await.unwrap();
         let ids: HashMap<String, MemberId> = snapshot

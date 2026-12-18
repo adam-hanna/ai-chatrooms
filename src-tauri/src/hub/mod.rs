@@ -181,6 +181,15 @@ pub enum HubCommand {
         moderator: NewModerator,
         reply: Reply<MemberView>,
     },
+    /// Issue 3.1 (section 13.6): the upgrade of the room of a moderator,
+    /// before its actor launches a session. The actor of a moderator sends
+    /// it with the gate switch on, also at each Retry, so that a failed
+    /// upgrade runs again and the session of an earlier version never
+    /// resumes. `Ok` when nothing is to do.
+    UpgradeRoomOf {
+        member: MemberId,
+        reply: Reply<()>,
+    },
     /// M5 (section 13.6, "When"): one round trip. The hub answers it after
     /// the steps of its start (the upgrade of each room, the deadlines), so
     /// `Core::start_with` starts the manager of the supervisor after them.
@@ -883,7 +892,9 @@ impl HubHandle {
     ///
     /// # Errors
     ///
-    /// Returns a [`HubError`]: `NotImplemented` until issue 3.1.
+    /// Returns a [`HubError`]: the checks of `hub::validate`
+    /// (`check_set_moderator`), `InvalidRoomState` for a closed room, or a
+    /// store error.
     pub async fn set_moderator(
         &self,
         room: RoomId,
@@ -895,6 +906,20 @@ impl HubHandle {
             reply,
         })
         .await
+    }
+
+    /// Issue 3.1 (`docs/design-m5.md`, section 13.6): the upgrade of the
+    /// room of `member` (`HubCommand::UpgradeRoomOf`). The actor of a
+    /// moderator calls it before it launches a session, with the gate
+    /// switch on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`]: the store failed, so the room is not
+    /// upgraded. Then the actor shows the error and waits for Retry.
+    pub async fn upgrade_room_of(&self, member: MemberId) -> Result<(), HubError> {
+        self.request(|reply| HubCommand::UpgradeRoomOf { member, reply })
+            .await
     }
 
     /// M5 (`docs/design-m5.md`, section 13.6, "When"): returns when the hub
