@@ -85,6 +85,36 @@ pub const DEFAULT_LOG_LIMIT: u32 = 20;
 /// The largest `limit` of `read_log`.
 pub const MAX_LOG_LIMIT: u32 = 100;
 
+/// The largest answer of a bus tool that each CLI must give to the model
+/// complete, in bytes of the JSON text of the result (issue #415,
+/// `docs/drivers.md`, "Size of a bus tool result"). A character of JSON text
+/// has at least one byte, so this is also a limit in characters. Each driver
+/// sets the output limit of its CLI for [`LARGE_RESULT_TOOLS`] to at least
+/// this value. The largest legal answer of `members(prompts: true)` and of
+/// `read_log` stays below it with a margin: the tests of this file measure
+/// both.
+pub const MAX_RESULT_BYTES: usize = 200_000;
+
+/// The tools whose answer can pass the default output limit of a CLI. Each
+/// other tool gives a short answer.
+pub const LARGE_RESULT_TOOLS: [&str; 2] = [MEMBERS, READ_LOG];
+
+/// The rows of one `read_log` answer have at most this many bytes of JSON
+/// together, but one row is always given. 100 bodies of 32 KiB do not fit in
+/// [`MAX_RESULT_BYTES`], so `read_log` gives fewer rows, `left_out` and a
+/// `note` that tells the agent how to read the rest.
+pub const LOG_ROWS_BUDGET_BYTES: usize = 100_000;
+
+/// The largest JSON text of one `read_log` row: a body of
+/// [`MAX_BODY_BYTES`](crate::model::MAX_BODY_BYTES) with each byte escaped
+/// to two (a quote, a backslash or a line end), and the other fields. The
+/// names are short (`MAX_NAME_LEN`), and `to` has at most one name of each
+/// member.
+const MAX_LOG_ROW_BYTES: usize = 2 * crate::model::MAX_BODY_BYTES + 2 * 1024;
+
+const _: () = assert!(MAX_LOG_ROW_BYTES <= LOG_ROWS_BUDGET_BYTES);
+const _: () = assert!(LOG_ROWS_BUDGET_BYTES + 4 * 1024 <= MAX_RESULT_BYTES);
+
 /// The time that a tool waits for the hub or the store. The CLIs end a silent
 /// tool call after 60 s (PRD 9), so the limit is much shorter.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(10);
@@ -172,7 +202,9 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             description: "Read the messages of the room in seq order. With since_seq, the \
                 messages after it. Without it, the last messages. Unless you sent it, a message \
                 that waits for a decision of the moderator or was refused, and a message of the \
-                kind decision to another member, has an empty body and `withheld`.",
+                kind decision to another member, has an empty body and `withheld`. One answer \
+                holds at most about 100000 bytes of messages: when messages are left out, \
+                `left_out` and `note` tell you how to read them.",
             input_schema: json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
@@ -745,6 +777,11 @@ async fn members(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome 
         Some(_) => return Err(invalid("prompts must be true or false")),
     };
     let roster = active_roster(store, member).await?;
+    Ok(members_result(&roster, prompts))
+}
+
+/// The result of `members` for the active roster.
+fn members_result(roster: &[Member], prompts: bool) -> Value {
     let members: Vec<Value> = roster
         .iter()
         .map(|member| {
@@ -762,7 +799,7 @@ async fn members(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome 
             row
         })
         .collect();
-    Ok(json!({ "members": members }))
+    json!({ "members": members })
 }
 
 /// The arguments of `read_log`.
@@ -837,7 +874,58 @@ async fn read_log(store: &Store, member: &MemberRef, args: Value) -> ToolOutcome
             row
         })
         .collect();
-    Ok(json!({ "messages": messages }))
+    Ok(log_result(messages, since.is_some(), from.is_some()))
+}
+
+/// The result of `read_log` for `rows` in seq order: the rows that fit in
+/// [`LOG_ROWS_BUDGET_BYTES`], and at least one (issue #415). With
+/// `since_seq` (`forward`) the first rows stay, else the last rows stay, as
+/// the read gives the last messages. When a row is left out, the result has
+/// `left_out` (the count) and a `note` with the call that reads the rest.
+/// Its `limit` is `left_out`, so that the call reads no row two times.
+fn log_result(rows: Vec<Value>, forward: bool, with_from: bool) -> Value {
+    let total = rows.len();
+    let sizes: Vec<usize> = rows.iter().map(|row| row.to_string().len() + 1).collect();
+    let mut used = 0;
+    let mut kept = 0;
+    let order: Box<dyn Iterator<Item = &usize>> = if forward {
+        Box::new(sizes.iter())
+    } else {
+        Box::new(sizes.iter().rev())
+    };
+    for size in order {
+        if kept > 0 && used + size > LOG_ROWS_BUDGET_BYTES {
+            break;
+        }
+        used += size;
+        kept += 1;
+    }
+    if kept == total {
+        return json!({ "messages": rows });
+    }
+    let left_out = total - kept;
+    let seq_at = |row: &Value| row["seq"].as_i64().unwrap_or_default();
+    let from = if with_from { " and the same from" } else { "" };
+    let (rows, note) = if forward {
+        let rows: Vec<Value> = rows.into_iter().take(kept).collect();
+        let last = rows.last().map(seq_at).unwrap_or_default();
+        let note = format!(
+            "the answer has the first {kept} of {total} messages: one answer holds at most \
+             about {LOG_ROWS_BUDGET_BYTES} bytes of messages. Call read_log with since_seq: \
+             {last}, limit: {left_out}{from} for the next messages"
+        );
+        (rows, note)
+    } else {
+        let before = rows.first().map(seq_at).unwrap_or_default() - 1;
+        let rows: Vec<Value> = rows.into_iter().skip(left_out).collect();
+        let note = format!(
+            "the answer has the last {kept} of {total} messages: one answer holds at most \
+             about {LOG_ROWS_BUDGET_BYTES} bytes of messages. Call read_log with since_seq: \
+             {before}, limit: {left_out}{from} for the earlier messages"
+        );
+        (rows, note)
+    };
+    json!({ "messages": rows, "left_out": left_out, "note": note })
 }
 
 /// The `withheld` mark of `read_log` of `message` for `reader`, a member that
@@ -1181,7 +1269,7 @@ pub(super) mod testing {
         }
     }
 
-    fn member(room: &Room, name: &str, kind: MemberKind) -> Member {
+    pub fn member(room: &Room, name: &str, kind: MemberKind) -> Member {
         let agent = kind == MemberKind::Agent;
         Member {
             id: MemberId::new_v7(),
@@ -1799,6 +1887,219 @@ mod tests {
                 assert_eq!(error.message, NOT_A_MEMBER_TEXT);
             }
         }
+    }
+
+    /// The three kinds of content of issue #415: text with no character
+    /// that JSON escapes, and text of only line ends or only quotes, whose
+    /// JSON has two bytes for each byte.
+    const CONTENT_KINDS: [(&str, char); 3] = [("ascii", 'x'), ("line ends", '\n'), ("quotes", '"')];
+
+    /// A text of `bytes` bytes of `c`.
+    fn text_of(c: char, bytes: usize) -> String {
+        std::iter::repeat_n(c, bytes).collect()
+    }
+
+    /// Issue #415: the largest legal answer of `members(prompts: true)` fits
+    /// in [`MAX_RESULT_BYTES`] with a margin of at least 25 % (142 284 bytes
+    /// of 200 000: 29 %). The room has
+    /// the human and [`MAX_AGENTS`](crate::hub::validate::MAX_AGENTS) agents
+    /// with the longest names and roles (each role character has 4 bytes),
+    /// and prompts of [`MAX_ROSTER_PROMPT_BYTES`](crate::model::MAX_ROSTER_PROMPT_BYTES)
+    /// together, of each content kind.
+    #[tokio::test]
+    async fn the_largest_members_answer_fits_in_the_result_limit() {
+        use crate::hub::validate::{MAX_AGENTS, MAX_PROMPT_BYTES, MAX_ROLE_CHARS};
+        use crate::model::{MAX_NAME_LEN, MAX_ROSTER_PROMPT_BYTES};
+
+        // The hub refuses each character whose JSON has more than two
+        // bytes for each byte (the C0 controls but tab, line feed, carriage
+        // return and form feed) in a prompt and a role. So the JSON of a
+        // legal prompt has at most two bytes for each byte, as quotes have.
+        let stored = crate::model::AgentSettings::default();
+        for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
+            let json = serde_json::to_string(&c.to_string()).unwrap().len() - 2;
+            if json > 2 * c.len_utf8() {
+                let edited = crate::model::AgentSettings {
+                    prompt: c.to_string(),
+                    role: c.to_string(),
+                    ..stored.clone()
+                };
+                assert!(
+                    crate::hub::validate::check_edited_texts(&stored, &edited).is_err(),
+                    "{c:?}"
+                );
+            }
+        }
+        let fixture = Fixture::with_moderator().await;
+        for (kind, c) in CONTENT_KINDS {
+            let mut roster = vec![fixture.human.clone()];
+            let share = MAX_ROSTER_PROMPT_BYTES / MAX_AGENTS;
+            for n in 0..MAX_AGENTS {
+                let name = format!("{n:0>width$}", width = MAX_NAME_LEN);
+                let mut agent = super::testing::member(&fixture.room, &name, MemberKind::Agent);
+                agent.role = text_of('\u{1F600}', MAX_ROLE_CHARS);
+                let bytes = if n == 0 {
+                    MAX_ROSTER_PROMPT_BYTES - share * (MAX_AGENTS - 1)
+                } else {
+                    share
+                };
+                agent.prompt = text_of(c, bytes);
+                agent.is_moderator = n == 0;
+                roster.push(agent);
+            }
+            let prompts: usize = roster.iter().map(|member| member.prompt.len()).sum();
+            assert_eq!(prompts, MAX_ROSTER_PROMPT_BYTES);
+            assert!(
+                roster
+                    .iter()
+                    .all(|member| member.prompt.len() <= MAX_PROMPT_BYTES)
+            );
+            let size = members_result(&roster, true).to_string().len();
+            println!("members(prompts: true), {kind}: {size} bytes");
+            assert!(size * 5 / 4 <= MAX_RESULT_BYTES, "{kind}: {size}");
+        }
+    }
+
+    /// Issue #415: `read_log` with 100 bodies of 32 KiB gives the rows that
+    /// fit in [`LOG_ROWS_BUDGET_BYTES`], `left_out` and a `note`. The calls of
+    /// the note read the rest. Each answer fits in [`MAX_RESULT_BYTES`].
+    #[tokio::test]
+    async fn a_large_read_log_answer_leaves_out_rows_and_says_how_to_read_them() {
+        use crate::model::MAX_BODY_BYTES;
+
+        for (kind, c) in CONTENT_KINDS {
+            let mut fixture = Fixture::new().await;
+            let (hub, _rx) = hub();
+            let (i, r) = (fixture.implementer.clone(), fixture.reviewer.clone());
+            let body = text_of(c, MAX_BODY_BYTES);
+            for _ in 0..MAX_LOG_LIMIT {
+                fixture
+                    .append(&i, &[&r], MessageKind::Task, &body, None)
+                    .await;
+            }
+            let caller = fixture.member_ref(&r);
+            let read = |args: Value| call(&hub, &fixture.store, &caller, READ_LOG, args);
+            let seqs = |value: &Value| -> Vec<i64> {
+                value["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["seq"].as_i64().unwrap())
+                    .collect()
+            };
+            // Each answer fits in the result limit, and the rows of an
+            // answer with more than one row fit in the budget: the budget
+            // counts the JSON text, not the bytes of the bodies.
+            let fits = |value: &Value| {
+                let size = value.to_string().len();
+                assert!(size <= MAX_RESULT_BYTES, "{kind}: {size}");
+                let rows = value["messages"].as_array().unwrap();
+                let rows_bytes: usize = rows.iter().map(|row| row.to_string().len() + 1).sum();
+                assert!(
+                    rows.len() == 1 || rows_bytes <= LOG_ROWS_BUDGET_BYTES,
+                    "{kind}: {} rows, {rows_bytes} bytes",
+                    rows.len()
+                );
+                size
+            };
+
+            // The last messages: the last rows stay.
+            let last = read(json!({"limit": MAX_LOG_LIMIT})).await.unwrap();
+            let size = fits(&last);
+            println!("read_log(limit: 100), {kind}: {size} bytes");
+            let kept = seqs(&last);
+            let left_out = 100 - kept.len() as i64;
+            assert!(left_out > 0, "{kind}");
+            // A body of only quotes has 65 536 bytes of JSON: two rows pass
+            // the budget, so one row stays.
+            if c == '"' {
+                assert_eq!(kept, [100], "{kind}");
+            }
+            assert_eq!(kept, ((left_out + 1)..=100).collect::<Vec<_>>());
+            assert_eq!(last["left_out"], left_out);
+            assert_eq!(last["messages"][0]["body"], json!(body), "no body is cut");
+            let note = last["note"].as_str().unwrap();
+            assert!(
+                note.contains(&format!("since_seq: 0, limit: {left_out} ")),
+                "{note}"
+            );
+            let earlier = read(json!({"since_seq": 0, "limit": left_out}))
+                .await
+                .unwrap();
+            fits(&earlier);
+            if earlier.get("left_out").is_none() {
+                assert_eq!(seqs(&earlier), (1..=left_out).collect::<Vec<_>>());
+            }
+
+            // With since_seq: the first rows stay, and the note gives the
+            // next since_seq. The reads of the notes give each message once.
+            let mut since = 0;
+            let mut limit = Value::from(MAX_LOG_LIMIT);
+            let mut all = Vec::new();
+            loop {
+                let answer = read(json!({"since_seq": since, "limit": limit}))
+                    .await
+                    .unwrap();
+                fits(&answer);
+                let got = seqs(&answer);
+                assert!(!got.is_empty());
+                all.extend(got.iter().copied());
+                let Some(note) = answer["note"].as_str() else {
+                    break;
+                };
+                since = *got.last().unwrap();
+                limit = answer["left_out"].clone();
+                assert!(
+                    note.contains(&format!("since_seq: {since}, limit: {limit} ")),
+                    "{note}"
+                );
+            }
+            assert_eq!(all, (1..=100).collect::<Vec<_>>(), "{kind}");
+
+            // The read of one body (the moderator reads one waiting body
+            // with `limit: 1`) gives the full row.
+            let one = read(json!({"since_seq": 41, "limit": 1})).await.unwrap();
+            let size = fits(&one);
+            println!("read_log(limit: 1), {kind}: {size} bytes");
+            assert_eq!(seqs(&one), [42]);
+            assert_eq!(one["messages"][0]["body"], json!(body));
+            assert!(one.get("note").is_none());
+        }
+    }
+
+    /// The `from` of a read with rows left out is in the note, and the
+    /// description of `read_log` gives the budget.
+    #[test]
+    fn the_note_names_from_and_the_description_names_the_budget() {
+        let rows: Vec<Value> = (1..=3)
+            .map(|seq| json!({"seq": seq, "body": "x".repeat(LOG_ROWS_BUDGET_BYTES / 2)}))
+            .collect();
+        let forward = log_result(rows.clone(), true, true);
+        assert_eq!(forward["left_out"], 2);
+        assert!(
+            forward["note"]
+                .as_str()
+                .unwrap()
+                .ends_with("since_seq: 1, limit: 2 and the same from for the next messages")
+        );
+        let back = log_result(rows, false, false);
+        assert_eq!(back["messages"][0]["seq"], 3);
+        assert!(
+            back["note"]
+                .as_str()
+                .unwrap()
+                .ends_with("since_seq: 0, limit: 2 for the earlier messages")
+        );
+        let spec = tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == READ_LOG)
+            .unwrap();
+        assert!(
+            spec.description
+                .contains(&format!("at most about {LOG_ROWS_BUDGET_BYTES} bytes")),
+            "{}",
+            spec.description
+        );
     }
 
     #[tokio::test]

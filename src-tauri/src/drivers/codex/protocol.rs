@@ -34,6 +34,7 @@ use serde::de;
 use serde_json::{Map, Value, json};
 
 use crate::bus_mcp::SERVER_NAME;
+use crate::bus_mcp::tools::{LARGE_RESULT_TOOLS, MAX_RESULT_BYTES};
 use crate::drivers::{
     DriverError, DriverResult, LaunchConfig, ModelInfo, SessionSummary, TurnInput,
 };
@@ -1436,6 +1437,31 @@ pub fn model_list_params(cursor: Option<&str>) -> Value {
     }
 }
 
+/// The output limit of Codex for each bus tool of [`LARGE_RESULT_TOOLS`], in
+/// the tokens of Codex (4 bytes each) (issue #415). Codex counts the text
+/// that it gives the model, adds 20 % to the limit, and cuts the middle of a
+/// longer output. So the limit holds [`MAX_RESULT_BYTES`], and the 20 % hold
+/// the `Wall time` line that Codex puts before the output. With no limit,
+/// the limit of the model applies, about 10 000 tokens or bytes
+/// (`docs/drivers.md`, "Size of a bus tool result").
+pub const LARGE_RESULT_TOKEN_LIMIT: usize = MAX_RESULT_BYTES.div_ceil(4);
+
+/// The `tools` table of the bus entry: `output_token_limit` for each tool of
+/// [`LARGE_RESULT_TOOLS`]. It sets no `approval_mode`, so each tool keeps
+/// the `default_tools_approval_mode` of the entry.
+fn large_result_tools() -> Value {
+    let tools: Map<String, Value> = LARGE_RESULT_TOOLS
+        .iter()
+        .map(|tool| {
+            (
+                (*tool).to_owned(),
+                json!({ "output_token_limit": LARGE_RESULT_TOKEN_LIMIT }),
+            )
+        })
+        .collect();
+    Value::Object(tools)
+}
+
 /// The parameters of `thread/start` (design 5.4; `docs/drivers.md`, "Send
 /// again on each start and resume").
 ///
@@ -1486,6 +1512,7 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
             "url": cfg.bus_url.expose(),
             "required": true,
             "default_tools_approval_mode": "approve",
+            "tools": large_result_tools(),
         }),
     );
     let cwd = cwd_text(&cfg.cwd)?;
@@ -3461,6 +3488,12 @@ mod tests {
                             "url": bus_url(),
                             "required": true,
                             "default_tools_approval_mode": "approve",
+                            // Issue #415: the output limit of the large
+                            // bus answers.
+                            "tools": {
+                                "members": { "output_token_limit": 50_000 },
+                                "read_log": { "output_token_limit": 50_000 },
+                            },
                         },
                         "mail": { "command": "/dev/null", "enabled": false },
                         "github": { "url": "http://disabled.invalid/", "enabled": false },

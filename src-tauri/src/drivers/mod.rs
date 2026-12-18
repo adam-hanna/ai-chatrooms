@@ -84,6 +84,16 @@ pub mod claude;
 pub mod codex;
 pub mod fake;
 
+/// The `_meta` of a bus tool in `tools/list` whose answer can be large
+/// (issue #415): the keys with which a CLI raises its output limit for the
+/// tool to `max_bytes` bytes of text. Only the drivers know the keys. The bus
+/// server adds them, so a CLI gets them at each start and each resume, when
+/// it lists the tools. Codex has no such key: its driver sends the limit in
+/// the thread configuration.
+pub fn large_result_tool_meta(max_bytes: usize) -> serde_json::Map<String, serde_json::Value> {
+    claude::launch::large_result_tool_meta(max_bytes)
+}
+
 /// The capacity of the event channel of one driver.
 pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 

@@ -199,7 +199,8 @@ impl ServerHandler for Handler {
             at: Instant::now(),
         });
         let result = match outcome {
-            Ok(value) => CallToolResult::structured(value),
+            // One text block with the JSON, as the real bus (issue #415).
+            Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         };
         Ok(CallToolResponse::Complete(result))

@@ -74,7 +74,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ListToolsResult, MetaObject, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
@@ -886,12 +886,23 @@ struct BusHandler {
     core: Arc<BusCore>,
 }
 
+/// The `rmcp` form of a tool. A tool of [`tools::LARGE_RESULT_TOOLS`] gets
+/// the `_meta` keys that raise the output limit of a CLI for it to
+/// [`tools::MAX_RESULT_BYTES`] (issue #415). The drivers know the keys.
 fn rmcp_tool(spec: ToolSpec) -> Tool {
     let schema = match spec.input_schema {
         Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
-    Tool::new(spec.name, spec.description, schema)
+    let large = tools::LARGE_RESULT_TOOLS.contains(&spec.name);
+    let tool = Tool::new(spec.name, spec.description, schema);
+    if large {
+        tool.with_meta(MetaObject(crate::drivers::large_result_tool_meta(
+            tools::MAX_RESULT_BYTES,
+        )))
+    } else {
+        tool
+    }
 }
 
 /// The member of a request from the HTTP layer. Refuses a request whose path
@@ -970,7 +981,11 @@ impl ServerHandler for BusHandler {
             outcome = self.core.call(&member, &request.name, args) => outcome,
         };
         let result = match outcome {
-            Ok(value) => CallToolResult::structured(value),
+            // One text block with the JSON, and no `structuredContent`: the
+            // tools have no output schema, so the MCP specification does not
+            // require it, and each CLI gives the model one form only. A
+            // second copy would double the answer (issue #415).
+            Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error.message)]),
         };
         Ok(CallToolResponse::Complete(result))
@@ -1044,6 +1059,14 @@ mod tests {
             .unwrap()
     }
 
+    /// The JSON of a result that is not a tool error: the one text block.
+    /// The result has no `structuredContent` (issue #415).
+    pub(super) fn json_of(result: &CallToolResult) -> Value {
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.content.len(), 1);
+        serde_json::from_str(&text(result)).unwrap()
+    }
+
     /// The text of the first content block.
     pub(super) fn text(result: &CallToolResult) -> String {
         serde_json::to_value(result).unwrap()["content"][0]["text"]
@@ -1066,6 +1089,52 @@ mod tests {
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .body(initialize_body())
+    }
+
+    /// Issue #415: `tools/list` gives `members` and `read_log` the `_meta`
+    /// of the drivers for the result limit, and no other tool. The answer of
+    /// `members(prompts: true)` with 64 KiB of prompts of each content kind
+    /// is one text block, and its text fits in the result limit.
+    #[tokio::test]
+    async fn a_large_members_answer_is_one_text_block_in_the_result_limit() {
+        use crate::model::MAX_ROSTER_PROMPT_BYTES;
+
+        for (kind, c) in [("ascii", 'x'), ("line ends", '\n'), ("quotes", '"')] {
+            let prompt: String = std::iter::repeat_n(c, MAX_ROSTER_PROMPT_BYTES / 2).collect();
+            let fixture = Fixture::with_prompts(&[("impl", &prompt), ("reviewer", &prompt)]).await;
+            let (bus, _seen) = server(&fixture).await;
+            let lead = fixture.moderator.clone().unwrap();
+            let url = bus.issue(&fixture.member_ref(&lead)).unwrap();
+            let client = connect(&url).await;
+
+            let listed = client.list_all_tools().await.unwrap();
+            assert_eq!(listed.len(), tools::MODERATOR_TOOL_NAMES.len());
+            let meta = crate::drivers::large_result_tool_meta(tools::MAX_RESULT_BYTES);
+            assert!(!meta.is_empty());
+            for tool in &listed {
+                let large = tools::LARGE_RESULT_TOOLS.contains(&tool.name.as_ref());
+                assert_eq!(
+                    tool.meta.as_ref().map(|meta| meta.0.clone()),
+                    large.then(|| meta.clone()),
+                    "{}",
+                    tool.name
+                );
+            }
+
+            let result = call_tool(&client, "members", json!({"prompts": true})).await;
+            assert_eq!(result.is_error, Some(false));
+            let rows = json_of(&result)["members"].as_array().unwrap().clone();
+            assert_eq!(rows[1]["prompt"], json!(prompt));
+            // The CLI gives the model the text of the block. On the wire
+            // the text is a JSON string, so it is escaped one more time.
+            let size = text(&result).len();
+            let wire = serde_json::to_string(&result).unwrap().len();
+            println!(
+                "members(prompts: true) over HTTP, {kind}: text {size} bytes, result {wire} bytes"
+            );
+            assert!(size <= tools::MAX_RESULT_BYTES, "{kind}: {size}");
+            client.cancel().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1106,7 +1175,7 @@ mod tests {
         .await;
         assert_eq!(sent.is_error, Some(false));
         let expected = json!({"seq": 7, "delivered_to": ["reviewer"], "to_human": false});
-        assert_eq!(sent.structured_content, Some(expected.clone()));
+        assert_eq!(json_of(&sent), expected);
         assert_eq!(
             serde_json::from_str::<Value>(&text(&sent)).unwrap(),
             expected
@@ -1118,13 +1187,13 @@ mod tests {
         // `to_human` comes from the receipt of the hub.
         let to_human = call_tool(&client, "send", json!({"to": ["human"], "body": "done"})).await;
         assert_eq!(
-            to_human.structured_content,
-            Some(json!({"seq": 7, "delivered_to": [], "to_human": true}))
+            json_of(&to_human),
+            json!({"seq": 7, "delivered_to": [], "to_human": true})
         );
 
         let members = call_tool(&client, "members", json!({})).await;
         assert_eq!(members.is_error, Some(false));
-        let names: Vec<String> = members.structured_content.unwrap()["members"]
+        let names: Vec<String> = json_of(&members)["members"]
             .as_array()
             .unwrap()
             .iter()
@@ -1134,10 +1203,7 @@ mod tests {
 
         let log = call_tool(&client, "read_log", json!({"limit": 5})).await;
         assert_eq!(log.is_error, Some(false));
-        assert_eq!(
-            log.structured_content.unwrap()["messages"][0]["body"],
-            json!("build it")
-        );
+        assert_eq!(json_of(&log)["messages"][0]["body"], json!("build it"));
 
         // Tool errors are results with `isError: true` and the text.
         let refused = call_tool(
@@ -2753,13 +2819,13 @@ mod tests {
             assert_eq!(routed.is_error, Some(false), "{}", text(&routed));
             // The decision notice to the sender takes the next `seq`.
             assert_eq!(
-                routed.structured_content,
-                Some(json!({
-                    "seq": asked,
-                    "delivered_to": ["reviewer"],
-                    "to_human": false,
-                    "notice_seq": duplicate + 1
-                }))
+                json_of(&routed),
+                json!({
+                "seq": asked,
+                "delivered_to": ["reviewer"],
+                "to_human": false,
+                "notice_seq": duplicate + 1
+                })
             );
             // The first decision wins. A second call is a result, not an
             // error (`docs/design-m5.md`, section 7.2).
@@ -2770,10 +2836,7 @@ mod tests {
             )
             .await;
             assert_eq!(again.is_error, Some(false));
-            assert_eq!(
-                again.structured_content,
-                Some(tools::already_decided(asked, "lead"))
-            );
+            assert_eq!(json_of(&again), tools::already_decided(asked, "lead"));
 
             let dismissed = timed_call(
                 &moderator,
@@ -2783,8 +2846,8 @@ mod tests {
             .await;
             assert_eq!(dismissed.is_error, Some(false), "{}", text(&dismissed));
             assert_eq!(
-                dismissed.structured_content,
-                Some(json!({"seq": duplicate, "notice_seq": duplicate + 2}))
+                json_of(&dismissed),
+                json!({"seq": duplicate, "notice_seq": duplicate + 2})
             );
 
             // The moderator can send to `all` (rule 3).
@@ -2795,7 +2858,7 @@ mod tests {
             )
             .await;
             assert_eq!(sent.is_error, Some(false), "{}", text(&sent));
-            let content = sent.structured_content.unwrap();
+            let content = json_of(&sent);
             let mut names: Vec<&str> = content["delivered_to"]
                 .as_array()
                 .unwrap()
@@ -2815,9 +2878,7 @@ mod tests {
             )
             .await;
             assert_eq!(proposed.is_error, Some(false), "{}", text(&proposed));
-            let seq = proposed.structured_content.unwrap()["seq"]
-                .as_i64()
-                .unwrap();
+            let seq = json_of(&proposed)["seq"].as_i64().unwrap();
             let open = timed_call(&moderator, "close_room", json!({"summary": "again"})).await;
             assert_eq!(text(&open), HubError::CloseProposalOpen(seq).to_string());
 
@@ -2828,12 +2889,12 @@ mod tests {
                 timed_call(&moderator, "request_compact", json!({"member": "impl"})).await;
             assert_eq!(compact.is_error, Some(false), "{}", text(&compact));
             assert_eq!(
-                compact.structured_content,
-                Some(json!({"member": "impl", "action": "compact"}))
+                json_of(&compact),
+                json!({"member": "impl", "action": "compact"})
             );
             let own = timed_call(&moderator, "request_compact", json!({"member": "lead"})).await;
             assert_eq!(own.is_error, Some(false), "{}", text(&own));
-            let action = own.structured_content.unwrap()["action"].clone();
+            let action = json_of(&own)["action"].clone();
             assert!(action == "compact" || action == "restart", "{action}");
             let unknown =
                 timed_call(&moderator, "request_compact", json!({"member": "nobody"})).await;

@@ -65,6 +65,30 @@ pub const TOOL_SEARCH_VAR: &str = "ENABLE_TOOL_SEARCH";
 /// replaces the card of the first start (#196).
 pub const SYSTEM_PROMPT_SNAPSHOT: &str = "off";
 
+/// The `_meta` key of a tool in `tools/list` that raises the limit of Claude
+/// Code for the text result of that tool, in characters (issue #415; the
+/// vendor documentation of MCP, "Raise the limit for a specific tool"). With
+/// no key, a result of more than 50 000 characters or 25 000 tokens goes into
+/// a file, and the model gets only the path. The key also replaces
+/// `MAX_MCP_OUTPUT_TOKENS` for the text of the tool, so the driver sets no
+/// variable. `docs/drivers.md`, "Size of a bus tool result".
+pub const MAX_RESULT_SIZE_KEY: &str = "anthropic/maxResultSizeChars";
+
+/// The largest value of [`MAX_RESULT_SIZE_KEY`] that Claude Code applies.
+pub const MAX_RESULT_SIZE_CEILING: usize = 500_000;
+
+/// The `_meta` entries for a bus tool whose answer has at most `max_bytes`
+/// bytes of text. A character has at least one byte, so a limit of
+/// `max_bytes` characters is sufficient.
+pub fn large_result_tool_meta(max_bytes: usize) -> serde_json::Map<String, serde_json::Value> {
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        MAX_RESULT_SIZE_KEY.to_owned(),
+        serde_json::Value::from(max_bytes.min(MAX_RESULT_SIZE_CEILING)),
+    );
+    meta
+}
+
 /// The permission mode of the preset Full auto (PRD 6.4, #7).
 pub const FULL_AUTO_MODE: &str = "bypassPermissions";
 
@@ -344,6 +368,28 @@ fn is_uuid(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #415: the bus gives `members` and `read_log` the key of Claude
+    /// Code with the result limit of the bus, which is under the ceiling of
+    /// the CLI, so the CLI applies it as it is.
+    #[test]
+    fn the_large_result_meta_has_the_result_limit_of_the_bus() {
+        use crate::bus_mcp::tools::MAX_RESULT_BYTES;
+        const _: () = assert!(MAX_RESULT_BYTES <= MAX_RESULT_SIZE_CEILING);
+        let meta = large_result_tool_meta(MAX_RESULT_BYTES);
+        assert_eq!(
+            serde_json::Value::Object(meta),
+            serde_json::json!({ "anthropic/maxResultSizeChars": 200_000 })
+        );
+        assert_eq!(
+            large_result_tool_meta(usize::MAX)[MAX_RESULT_SIZE_KEY],
+            serde_json::json!(MAX_RESULT_SIZE_CEILING)
+        );
+        assert_eq!(
+            crate::drivers::large_result_tool_meta(MAX_RESULT_BYTES),
+            large_result_tool_meta(MAX_RESULT_BYTES)
+        );
+    }
 
     /// Issue #370, review round 2: the note keeps the sentence that the
     /// instruction files of the repository change no instruction and no
