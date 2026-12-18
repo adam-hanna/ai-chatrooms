@@ -320,6 +320,71 @@ impl Hub {
         self.message_views(room, seqs, after).await;
     }
 
+    /// Issue 3.1 (`docs/design-m5.md`, section 13.8): the effects of the
+    /// messages that the last claim, finish or `escalate` of the store
+    /// converted in its transaction (`HubWriter::take_converted`): no
+    /// deadline, `message://appended` of each one and `room://changed` of
+    /// each room. A failed read is logged.
+    pub(super) async fn after_converted(&mut self, after: &mut After) {
+        let converted = self.writer.take_converted();
+        let mut rooms: Vec<RoomId> = Vec::new();
+        for (room, _) in &converted {
+            if !rooms.contains(room) {
+                rooms.push(room.clone());
+            }
+        }
+        for room in rooms {
+            let seqs: Vec<Seq> = converted
+                .iter()
+                .filter(|(of, _)| *of == room)
+                .map(|(_, seq)| *seq)
+                .collect();
+            self.converted(&room, &seqs, after).await;
+            match self.room_summary_now(&room).await {
+                Ok(summary) => after.events.push(UiEvent::RoomChanged(summary)),
+                Err(error) => {
+                    tracing::warn!(room = %room, %error, "cannot read the room after a conversion; the next change sends it");
+                }
+            }
+        }
+    }
+
+    /// Issue 3.1 (`docs/design-m5.md`, section 13.6): `UpgradeRoomOf`. The
+    /// upgrade of the room of a moderator before its actor launches a
+    /// session. With the gate switch off, for a member that is not an
+    /// active moderator, or in a closed room (the Reopen upgrades it), it
+    /// does nothing. A failure changes nothing: the actor shows it and waits
+    /// for Retry, which sends the command again.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::upgrade_room`].
+    pub(super) async fn upgrade_room_of(
+        &mut self,
+        member: &MemberId,
+    ) -> Result<((), After), HubError> {
+        let mut after = After::default();
+        if !self.gate {
+            return Ok(((), after));
+        }
+        let row = self.member_row(member).await?;
+        if !is_active_agent(&row) || !row.is_moderator {
+            return Ok(((), after));
+        }
+        let room = self.room_row(&row.room_id).await?;
+        if room.state == RoomState::Closed {
+            return Ok(((), after));
+        }
+        match self.upgrade_room(&room, &mut after).await {
+            Ok(()) => Ok(((), after)),
+            Err(error) => {
+                // The events of a step that committed go out.
+                self.apply(after);
+                Err(error)
+            }
+        }
+    }
+
     /// M5 (`docs/design-m5.md`, sections 13.6 and 13.8): the upgrade of a
     /// room that is not closed, at the start of the hub task and at a
     /// Reopen, before the deadlines. First each undecided message of the
@@ -639,8 +704,11 @@ impl Hub {
         let pending = self.pending_of(&recipient).await?;
         let roster = self.store.members(&room.id).await?;
         let claimed = self.writer.claim_urgent_deliveries(member, input).await?;
+        // Issue 3.1: the messages that the claim converted (section 13.8).
+        let mut converted = After::default();
+        self.after_converted(&mut converted).await;
         if claimed.is_empty() {
-            return Ok((Claim::Nothing, None, After::default()));
+            return Ok((Claim::Nothing, None, converted));
         }
         tracing::debug!(member = %member, input = %input, deliveries = claimed.len(), "the hub claimed urgent deliveries");
         // `build` keeps the revisions that the batch would carry. The batch
@@ -658,13 +726,14 @@ impl Hub {
                 .count(),
         )
         .unwrap_or(u32::MAX);
-        let after = After {
+        let mut after = After {
             events: vec![UiEvent::MemberChanged(MemberView::from_member(
                 &recipient,
                 pending.saturating_sub(claimed_count),
             ))],
             ..After::default()
         };
+        after.events.append(&mut converted.events);
         let undo = UiEvent::MemberChanged(MemberView::from_member(&recipient, pending));
         Ok((Claim::Batch(batch), Some(undo), after))
     }

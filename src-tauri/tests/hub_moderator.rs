@@ -985,6 +985,13 @@ fn fault_triggers() -> Vec<String> {
         trigger("delivery_update", "UPDATE OF state ON deliveries"),
         trigger("delivery_mark", "UPDATE OF needs_routing ON deliveries"),
         trigger("event", "INSERT ON room_events"),
+        // Only the step of section 13.8: a message that becomes a normal
+        // message (review of PR #413, P2-5).
+        "CREATE TRIGGER test_fault_convert BEFORE UPDATE OF routing_state ON messages \
+         WHEN NEW.routing_state IN ('addressed', 'stored_only') \
+           AND EXISTS (SELECT 1 FROM test_fault WHERE name = 'convert') \
+         BEGIN SELECT RAISE(ABORT, 'test fault: convert'); END"
+            .to_owned(),
     ]
 }
 
@@ -1658,4 +1665,331 @@ async fn a_fault_at_each_write_of_the_upgrade_leaves_nothing() {
             DeliveryState::Pending
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The review of PR #413
+
+/// Sets the routing state of these messages by SQL: a row of an earlier
+/// version, or a failed upgrade.
+async fn set_state(h: &Harness, seqs: &[Seq], state: &str) {
+    let list: Vec<String> = seqs.iter().map(ToString::to_string).collect();
+    h.sql(&[format!(
+        "UPDATE messages SET routing_state = '{state}' WHERE room_id = '{}' AND seq IN ({})",
+        h.room.id,
+        list.join(", ")
+    )])
+    .await;
+}
+
+/// P2-5 (M09a): a failed step of section 13.8 stops the replace of section
+/// 13.6, at the start and at `UpgradeRoomOf`. The fault fails only the
+/// conversion. When the fault goes, `UpgradeRoomOf` (the Retry of the actor
+/// of the moderator) does both steps.
+#[tokio::test]
+async fn a_failed_step_of_section_13_8_stops_the_replace() {
+    let (mut h, _agent_seq, _worktree) = earlier_with_moderator().await;
+    let human = h.human_post(&[], "a task").await;
+    assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
+    h.sql(&fault_triggers()).await;
+    h.fault("convert").await;
+    h.restart_with(true).await;
+    let lead = h.member(LEAD).await;
+    assert_eq!((lead.replace_count, lead.cwd.is_some()), (0, true));
+    assert!(
+        !h.room_events()
+            .await
+            .iter()
+            .any(|kind| matches!(kind, RoomEventKind::EarlierModeratorReplaced { .. }))
+    );
+    assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
+
+    let result = h.hub.upgrade_room_of(lead.id.clone()).await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(h.member(LEAD).await.replace_count, 0);
+
+    h.no_fault().await;
+    h.hub.upgrade_room_of(lead.id.clone()).await.unwrap();
+    let lead = h.member(LEAD).await;
+    assert_eq!((lead.replace_count, lead.cwd.is_some()), (1, false));
+    assert_eq!(h.state(human).await, RoutingState::Addressed);
+    // A second call does nothing.
+    let before = snapshot(&h.store, &h.room).await;
+    h.hub.upgrade_room_of(lead.id.clone()).await.unwrap();
+    assert_eq!(snapshot(&h.store, &h.room).await, before);
+}
+
+/// P2-5 (M15): the store never gives a message of the human a gate
+/// delivery. With the switch off `SetModerator` runs no step of section
+/// 13.8, so the store is the only guard here.
+#[tokio::test]
+async fn set_moderator_never_gives_a_message_of_the_human_a_gate_delivery() {
+    let h = Harness::earlier(vec![new_agent("a"), new_agent("b")]).await;
+    let human = h.human_post(&["a"], "a task").await;
+    let agent = h.agent_post("a", &["b"], "a question").await;
+    set_state(&h, &[human, agent], "needs_routing").await;
+    h.set(moderator(LEAD, "fake", "keep order")).await.unwrap();
+    assert!(h.delivery_to(human, LEAD).await.is_none());
+    assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
+    let row = h.delivery_to(agent, LEAD).await.unwrap();
+    assert_eq!(
+        (row.state, row.needs_routing),
+        (DeliveryState::Pending, true)
+    );
+}
+
+/// P3-1 (M21): `SetModerator` works in a paused room (section 13.4).
+#[tokio::test]
+async fn set_moderator_replaces_the_moderator_of_a_paused_room() {
+    let h = Harness::moderated(&["a"]).await;
+    h.hub
+        .set_room_state(h.room.id.clone(), RoomAction::Pause)
+        .await
+        .unwrap();
+    h.set(moderator(LEAD, "fake", "new order")).await.unwrap();
+    let lead = h.member(LEAD).await;
+    assert_eq!((lead.replace_count, lead.prompt.as_str()), (1, "new order"));
+    assert_eq!(h.room_row().await.state, RoomState::Paused);
+}
+
+/// P3-2 (M22): with the switch on, `SetModerator` converts an undecided
+/// message of the human first (section 13.8).
+#[tokio::test]
+async fn set_moderator_converts_a_message_of_the_human_first() {
+    let h = Harness::moderated(&["a"]).await;
+    let human = h.human_post(&["a"], "a task").await;
+    set_state(&h, &[human], "needs_routing").await;
+    h.set(moderator(LEAD, "fake", "new order")).await.unwrap();
+    assert_eq!(h.state(human).await, RoutingState::Addressed);
+    assert!(h.delivery_to(human, LEAD).await.is_none());
+    assert!(
+        h.deliveries(human)
+            .await
+            .iter()
+            .all(|row| !row.needs_routing && !row.reflagged)
+    );
+}
+
+/// P3-2 (M23): the store refuses `set_moderator` in a closed room, and
+/// writes nothing.
+#[tokio::test]
+async fn the_store_refuses_set_moderator_in_a_closed_room() {
+    let mut h = Harness::moderated(&["a"]).await;
+    h.hub
+        .set_room_state(h.room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    let lead = h.member(LEAD).await;
+    let before = snapshot(&h.store, &h.room).await;
+    let mut writer = h.stop(true).await;
+    let event = RoomEventKind::ModeratorSet {
+        member: lead.id.clone(),
+        replaced: true,
+    };
+    let result = writer.set_moderator(&h.room.id, &lead, true, &event).await;
+    assert!(
+        matches!(result, Err(ai_chatrooms::store::StoreError::Conflict(_))),
+        "{result:?}"
+    );
+    assert_eq!(snapshot(&h.store, &h.room).await, before);
+    h.spawn_with(writer, true);
+}
+
+/// P3-2 (M20): the start does not upgrade a closed room. Its message of the
+/// human stays as it is until the Reopen.
+#[tokio::test]
+async fn the_start_does_not_upgrade_a_closed_room() {
+    let (mut h, _agent_seq, _worktree) = earlier_with_moderator().await;
+    let human = h.human_post(&[], "a task").await;
+    h.hub
+        .set_room_state(h.room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.restart_with(true).await;
+    assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
+    assert_eq!(h.member(LEAD).await.replace_count, 0);
+    h.hub
+        .set_room_state(h.room.id.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    assert_eq!(h.state(human).await, RoutingState::Addressed);
+    assert_eq!(h.member(LEAD).await.replace_count, 1);
+}
+
+/// P2-2: a Reopen that upgrades a room reports the counts after the
+/// upgrade. The reply and each `room://changed` of the Reopen show no
+/// count that the store does not hold, so the UI and the notifier see no
+/// false "waits for you". The member events and `seen` carry the rows
+/// after the upgrade.
+#[tokio::test]
+async fn a_reopen_reports_the_counts_after_the_upgrade() {
+    let (mut h, agent_seq, _worktree) = earlier_with_moderator().await;
+    let human = h.human_post(&[], "an old task").await;
+    set_state(&h, &[agent_seq, human], "needs_human").await;
+    h.hub
+        .set_room_state(h.room.id.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    h.restart_with(true).await;
+    assert_eq!(h.store.needs_human_count(&h.room.id).await.unwrap(), 2);
+    h.sink.take();
+
+    let summary = h
+        .hub
+        .set_room_state(h.room.id.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    // The agent message waits for the new moderator; the message of the
+    // human is a normal message.
+    assert_eq!(h.state(agent_seq).await, RoutingState::NeedsRouting);
+    assert_eq!(h.state(human).await, RoutingState::Addressed);
+    let stored = h.store.needs_human_count(&h.room.id).await.unwrap();
+    assert_eq!(stored, 0);
+    assert_eq!(summary.needs_routing, stored);
+    let events = h.sink.take();
+    let counts: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::RoomChanged(room) if room.id == h.room.id => Some(room.needs_routing),
+            _ => None,
+        })
+        .collect();
+    assert!(!counts.is_empty());
+    assert!(counts.iter().all(|count| *count == stored), "{counts:?}");
+    // The last view of the moderator has the pending count of the store.
+    let lead = h.member(LEAD).await;
+    let view = events
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::MemberChanged(view) if view.id == lead.id => Some(view),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    // The gate delivery of the agent message and the plain delivery of the
+    // converted message of the human.
+    let mut pending = 0;
+    for seq in [agent_seq, human] {
+        pending += h
+            .deliveries(seq)
+            .await
+            .iter()
+            .filter(|row| row.recipient == lead.id && row.state == DeliveryState::Pending)
+            .count();
+    }
+    assert_eq!(pending, 2);
+    assert_eq!(view.pending_deliveries, 2);
+    assert_eq!(view.permission_preset, Some(PermissionPreset::Ask));
+    // `seen` has the revisions of the room after the upgrade.
+    assert_eq!(lead.seen.roster, h.room_row().await.roster_rev);
+    assert_eq!(lead.seen.prompt, lead.prompt_rev);
+}
+
+/// P2-4 (c): the time limit never sends a message of a sender that is not
+/// an agent to "waits for you". After a failed upgrade, the message of the
+/// human of an earlier version becomes a normal message at its time limit,
+/// with its event, and no `RoutingEscalated`. The agent message escalates.
+#[tokio::test]
+async fn the_time_limit_never_sends_a_message_of_the_human_to_the_human() {
+    let (mut h, agent_seq, _worktree) = earlier_with_moderator().await;
+    let human = h.human_post(&[], "a task").await;
+    h.sql(&fault_triggers()).await;
+    h.fault("convert").await;
+    h.restart_with(true).await;
+    assert_eq!(h.state(human).await, RoutingState::NeedsRouting);
+    h.no_fault().await;
+    h.sink.take();
+
+    h.clock.advance(2 * TIME_LIMIT);
+    h.until("the time limit ends", || async {
+        h.state(agent_seq).await == RoutingState::NeedsHuman
+            && h.state(human).await != RoutingState::NeedsRouting
+    })
+    .await;
+    assert_eq!(h.state(human).await, RoutingState::Addressed);
+    assert!(
+        h.deliveries(human)
+            .await
+            .iter()
+            .all(|row| !row.needs_routing && !row.reflagged)
+    );
+    let escalated: Vec<Seq> = h
+        .room_events()
+        .await
+        .into_iter()
+        .filter_map(|kind| match kind {
+            RoomEventKind::RoutingEscalated { seq } => Some(seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(escalated, [agent_seq]);
+    h.until("the event of the converted message", || async {
+        h.sink.events().iter().any(|event| {
+            matches!(event, UiEvent::MessageAppended(view)
+                if view.seq == human && view.routing_state == RoutingState::Addressed)
+        })
+    })
+    .await;
+}
+
+/// P3-6: `recover` with the switch on never escalates a message of the
+/// human. A gate delivery of such a message at its last attempt fails, and
+/// the message becomes a normal message in the same transaction.
+#[tokio::test]
+async fn recover_never_escalates_a_message_of_the_human() {
+    let (mut h, _agent_seq, _worktree) = earlier_with_moderator().await;
+    let human = h.human_post(&[], "a task").await;
+    h.set_delivery(
+        human,
+        LEAD,
+        "state = 'in_turn', input_id = 'old', attempts = 2",
+    )
+    .await;
+    let mut writer = h.stop(true).await;
+    writer.recover().await.unwrap();
+    assert_eq!(h.state(human).await, RoutingState::Addressed);
+    let row = h.delivery_to(human, LEAD).await.unwrap();
+    assert_eq!(
+        (row.state, row.needs_routing),
+        (DeliveryState::Failed, false)
+    );
+    assert!(
+        !h.room_events()
+            .await
+            .iter()
+            .any(|kind| matches!(kind, RoomEventKind::RoutingEscalated { seq } if *seq == human))
+    );
+    h.spawn_with(writer, true);
+}
+
+/// P3-5: the conversion in the claim of the moderator sends
+/// `message://appended` of each converted message and `room://changed`.
+#[tokio::test]
+async fn the_conversion_in_the_claim_sends_the_message_event() {
+    let h = Harness::moderated(&["a"]).await;
+    let human = h.human_post(&["a"], "a task").await;
+    // An unconverted message of the human, as after a failed upgrade, and
+    // a gate item, so that the moderator has a turn.
+    set_state(&h, &[human], "needs_routing").await;
+    let agent = h.agent_post("a", &[], "who takes this").await;
+    h.sink.take();
+    let Claim::Batch(batch) = h.claim(LEAD, "in-1").await else {
+        panic!("no batch");
+    };
+    assert!(batch.items.iter().any(|item| item.seq == agent));
+    assert!(!batch.items.iter().any(|item| item.seq == human));
+    assert_eq!(h.state(human).await, RoutingState::Addressed);
+    let events = h.sink.take();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, UiEvent::MessageAppended(view)
+            if view.seq == human && view.routing_state == RoutingState::Addressed)),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, UiEvent::RoomChanged(room) if room.id == h.room.id))
+    );
 }

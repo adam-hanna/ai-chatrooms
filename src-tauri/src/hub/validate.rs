@@ -373,12 +373,7 @@ pub fn check_set_moderator<'a>(
     roster: &'a [Member],
 ) -> Result<Option<&'a Member>, HubError> {
     let settings = &moderator.settings;
-    if settings.provider.as_str().trim().is_empty() {
-        return Err(invalid_room(format!(
-            "the moderator \"{}\" has no provider; select a provider",
-            echo(&moderator.name)
-        )));
-    }
+    check_moderator_settings(moderator)?;
     check_agent_texts(Some(&moderator.name), "", &settings.prompt).map_err(invalid_room)?;
     let current = roster.iter().find(|member| {
         member.kind == MemberKind::Agent && member.removed_at.is_none() && member.is_moderator
@@ -453,13 +448,34 @@ pub fn check_new_moderator(spec: &NewRoom) -> Result<(), HubError> {
             moderator.name
         )));
     }
-    if moderator.settings.provider.as_str().trim().is_empty() {
+    check_moderator_settings(moderator)?;
+    check_agent_texts(Some(&moderator.name), "", &moderator.settings.prompt).map_err(invalid_room)
+}
+
+/// The provider and the model of a moderator, the same rules at a create
+/// and at `SetModerator`: a provider is set, and a model is `None` (the
+/// default of the CLI) or a name with a visible character, as the model of
+/// an agent ([`validate_agent_settings`]). The command checks the provider
+/// against the catalog: the hub has none.
+fn check_moderator_settings(moderator: &NewModerator) -> Result<(), HubError> {
+    let settings = &moderator.settings;
+    if settings.provider.as_str().trim().is_empty() {
         return Err(invalid_room(format!(
             "the moderator \"{}\" has no provider; select a provider",
-            moderator.name
+            echo(&moderator.name)
         )));
     }
-    check_agent_texts(Some(&moderator.name), "", &moderator.settings.prompt).map_err(invalid_room)
+    if settings
+        .model
+        .as_deref()
+        .is_some_and(|model| model.trim().is_empty())
+    {
+        return Err(invalid_room(format!(
+            "the model of the moderator \"{}\" is empty; select a model or the default of the CLI",
+            echo(&moderator.name)
+        )));
+    }
+    Ok(())
 }
 
 /// The name rules of the moderator: the rules of an agent name, with the

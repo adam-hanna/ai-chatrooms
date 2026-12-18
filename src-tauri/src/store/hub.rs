@@ -44,6 +44,9 @@ pub struct HubWriter {
     /// M5: the room events `RoutingEscalated` of the last committed
     /// `finish_inputs` ([`Self::take_escalations`]).
     escalations: Vec<RoomEvent>,
+    /// Issue 3.1: the messages that the last committed claim, finish or
+    /// `escalate` converted by section 13.8 ([`Self::take_converted`]).
+    converted: Vec<(RoomId, Seq)>,
 }
 
 /// What a completed or failed turn does to the deliveries of its inputs
@@ -132,7 +135,18 @@ impl HubWriter {
             clock,
             gate: false,
             escalations: Vec::new(),
+            converted: Vec::new(),
         }
+    }
+
+    /// Issue 3.1 (`docs/design-m5.md`, section 13.8): the messages of a
+    /// sender that is not an agent that the last committed
+    /// `claim_deliveries`, `claim_urgent_deliveries`, `finish_inputs` or
+    /// `escalate` converted to normal messages in its transaction, one time.
+    /// Each of these methods clears them first, and sets them only after its
+    /// commit. The hub sends `message://appended` for each one.
+    pub fn take_converted(&mut self) -> Vec<(RoomId, Seq)> {
+        std::mem::take(&mut self.converted)
     }
 
     /// M5 (`docs/design-m5.md`, sections 4.3 and 8.2): the room events
@@ -251,8 +265,11 @@ impl HubWriter {
                 report.failed += 1;
                 // M5 (section 5.5): a gate delivery that fails sends its
                 // undecided message to `needs_human`, in this transaction.
+                // A message of a sender that is not an agent is converted
+                // (section 13.8), never escalated. The hub reads the room
+                // after its start, so no event goes out here.
                 if self.gate && needs_routing {
-                    escalate_message(&mut tx, &RoomId(room), seq, now).await?;
+                    escalate_message(&mut tx, &RoomId(room), seq, now, &mut Vec::new()).await?;
                 }
             } else if state == DeliveryState::Pending.as_str() {
                 report.reset_to_pending += 1;
@@ -429,6 +446,7 @@ impl HubWriter {
         input: &InputId,
         urgent_only: bool,
     ) -> StoreResult<Vec<(Delivery, Message)>> {
+        self.converted.clear();
         let mut tx = rows::begin_write(&self.writer).await?;
         let facts: Option<(String, bool, bool, String)> = sqlx::query_as(
             "SELECT r.state, m.removed_at IS NOT NULL, m.is_moderator, m.room_id FROM members m \
@@ -457,7 +475,8 @@ impl HubWriter {
             // an earlier version becomes a normal message before the claim,
             // also when the upgrade of the room failed. So the claim never
             // gives such a message as a gate item: no decision can take it.
-            convert_human_rows(&mut tx, &RoomId(room)).await?;
+            let room = RoomId(room);
+            let converted = convert_human_rows(&mut tx, &room).await?;
             let changed: Vec<i64> = sqlx::query_scalar(MODERATOR_CLAIM)
                 .bind(DeliveryState::InTurn.as_str())
                 .bind(input.as_str())
@@ -471,6 +490,10 @@ impl HubWriter {
                 .await?;
             let claimed = claimed_rows(&mut tx, &changed).await?;
             tx.commit().await?;
+            self.converted = converted
+                .into_iter()
+                .map(|seq| (room.clone(), seq))
+                .collect();
             return Ok(claimed);
         }
 
@@ -549,6 +572,7 @@ impl HubWriter {
         // is the same for each count of inputs.
         let inputs = rows::to_json(inputs, "input_id")?;
         self.escalations.clear();
+        self.converted.clear();
         let mut tx = rows::begin_write(&self.writer).await?;
         // An unknown member has no deliveries, so it changes nothing.
         let removed: Option<bool> =
@@ -570,10 +594,13 @@ impl HubWriter {
                 turn,
                 now: self.clock.now(),
             };
-            let (mut changed, escalations) = finish_rows(&mut tx, member, &inputs, &facts).await?;
+            let mut converted = Vec::new();
+            let (mut changed, escalations) =
+                finish_rows(&mut tx, member, &inputs, &facts, &mut converted).await?;
             count_no_progress(&mut tx, member, turn, outcome).await?;
             tx.commit().await?;
             self.escalations = escalations;
+            self.converted = converted;
             changed.sort_by(|a, b| (&a.room_id, a.seq).cmp(&(&b.room_id, b.seq)));
             return Ok(changed);
         }
@@ -1899,12 +1926,33 @@ async fn insert_room_event(
 /// event `RoutingEscalated`, in the transaction of the caller. Returns the
 /// written room event, or `None` when the message is in another state or has
 /// a decision: then nothing changes.
+///
+/// Issue 3.1 (section 13.8): a message of a sender that is not an agent is
+/// never escalated. A message of the human of an earlier version that is
+/// still undecided (its upgrade failed) is converted to a normal message
+/// here, and its seq goes into `converted`. So no path sends a message of
+/// the human to "waits for you".
 async fn escalate_message(
     tx: &mut Transaction<'static, Sqlite>,
     room: &RoomId,
     seq: Seq,
     at: UnixMillis,
+    converted: &mut Vec<(RoomId, Seq)>,
 ) -> StoreResult<Option<RoomEvent>> {
+    let of_agent: Option<bool> = sqlx::query_scalar(
+        "SELECT s.kind = 'agent' FROM messages m JOIN members s ON s.id = m.from_member \
+         WHERE m.room_id = ? AND m.seq = ?",
+    )
+    .bind(room.as_str())
+    .bind(seq)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if of_agent == Some(false) {
+        if convert_message(tx, room, seq).await? {
+            converted.push((room.clone(), seq));
+        }
+        return Ok(None);
+    }
     let result = sqlx::query(
         "UPDATE messages SET routing_state = ?1 \
          WHERE room_id = ?2 AND seq = ?3 AND routing_state = ?4 \
@@ -1975,6 +2023,7 @@ async fn finish_rows(
     member: &MemberId,
     inputs: &str,
     facts: &FinishFacts<'_>,
+    converted: &mut Vec<(RoomId, Seq)>,
 ) -> StoreResult<(Vec<Delivery>, Vec<RoomEvent>)> {
     let open: Vec<OpenRow> = sqlx::query_as(
         "SELECT d.rowid, d.room_id, d.seq, d.needs_routing, d.reflagged, d.attempts, \
@@ -2011,7 +2060,7 @@ async fn finish_rows(
         .await?;
         changed.push(rows::delivery_from_row(&delivery)?);
         if next.escalate
-            && let Some(event) = escalate_message(tx, &room, seq, facts.now).await?
+            && let Some(event) = escalate_message(tx, &room, seq, facts.now, converted).await?
         {
             escalations.push(event);
         }
@@ -2417,6 +2466,32 @@ async fn replace_moderator_row(
     rows::member_from_row(&row)
 }
 
+/// The undecided messages of a sender that is not an agent in one room
+/// (`docs/design-m5.md`, section 13.8; ?1 is the room). The states and the
+/// kind are literals, not parameters: SQLite uses the partial index
+/// `messages_undecided` only when the query text holds its condition, as
+/// `NEEDS_HUMAN_COUNT` of `read.rs`. The claim of each moderator runs it,
+/// so with nothing to convert it reads only the undecided messages of the
+/// room. A test checks the plan.
+const UNDECIDED_OF_HUMAN: &str = "SELECT m.seq FROM messages m \
+     JOIN members s ON s.id = m.from_member \
+     WHERE m.room_id = ?1 AND m.routing_state IN ('needs_routing', 'needs_human') \
+       AND s.kind <> 'agent' \
+       AND NOT EXISTS (SELECT 1 FROM routing_decisions rd \
+         WHERE rd.room_id = m.room_id AND rd.seq = m.seq) \
+     ORDER BY m.seq";
+
+/// The undecided messages of an agent in one room, for the gate deliveries
+/// of [`HubWriter::set_moderator`] (?1 is the room). On the index
+/// `messages_undecided`, as [`UNDECIDED_OF_HUMAN`].
+const UNDECIDED_OF_AGENTS: &str = "SELECT m.seq FROM messages m \
+     JOIN members s ON s.id = m.from_member \
+     WHERE m.room_id = ?1 AND m.routing_state IN ('needs_routing', 'needs_human') \
+       AND s.kind = 'agent' \
+       AND NOT EXISTS (SELECT 1 FROM routing_decisions rd \
+         WHERE rd.room_id = m.room_id AND rd.seq = m.seq) \
+     ORDER BY m.seq";
+
 /// The step of [`HubWriter::convert_human_waiting`] (`docs/design-m5.md`,
 /// section 13.8), in the transaction of the caller. Returns the seq of each
 /// changed message, in order.
@@ -2424,41 +2499,54 @@ async fn convert_human_rows(
     tx: &mut Transaction<'static, Sqlite>,
     room: &RoomId,
 ) -> StoreResult<Vec<Seq>> {
-    let seqs: Vec<Seq> = sqlx::query_scalar(
-        "SELECT m.seq FROM messages m JOIN members s ON s.id = m.from_member \
-         WHERE m.room_id = ?1 AND s.kind = ?2 AND m.routing_state IN (?3, ?4) \
-           AND NOT EXISTS (SELECT 1 FROM routing_decisions rd \
-             WHERE rd.room_id = m.room_id AND rd.seq = m.seq) \
-         ORDER BY m.seq",
-    )
-    .bind(room.as_str())
-    .bind(MemberKind::Human.as_str())
-    .bind(RoutingState::NeedsRouting.as_str())
-    .bind(RoutingState::NeedsHuman.as_str())
-    .fetch_all(&mut **tx)
-    .await?;
+    let seqs: Vec<Seq> = sqlx::query_scalar(UNDECIDED_OF_HUMAN)
+        .bind(room.as_str())
+        .fetch_all(&mut **tx)
+        .await?;
     for seq in &seqs {
-        sqlx::query(
-            "UPDATE deliveries SET needs_routing = 0, reflagged = 0 \
-             WHERE room_id = ? AND seq = ? AND (needs_routing = 1 OR reflagged = 1)",
-        )
-        .bind(room.as_str())
-        .bind(seq)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(
-            "UPDATE messages SET routing_state = CASE WHEN EXISTS (SELECT 1 FROM deliveries d \
-               WHERE d.room_id = messages.room_id AND d.seq = messages.seq) THEN ?1 ELSE ?2 END \
-             WHERE room_id = ?3 AND seq = ?4",
-        )
-        .bind(RoutingState::Addressed.as_str())
-        .bind(RoutingState::StoredOnly.as_str())
-        .bind(room.as_str())
-        .bind(seq)
-        .execute(&mut **tx)
-        .await?;
+        convert_message(tx, room, *seq).await?;
     }
     Ok(seqs)
+}
+
+/// Section 13.8 for one message, in the transaction of the caller: an
+/// undecided message with no decision goes to `addressed` when it has a
+/// delivery, else to `stored_only`, and its deliveries lose the mark of a
+/// gate delivery and keep their state. The caller knows that the sender is
+/// not an agent. Returns false when the message was not undecided: then
+/// nothing changes.
+async fn convert_message(
+    tx: &mut Transaction<'static, Sqlite>,
+    room: &RoomId,
+    seq: Seq,
+) -> StoreResult<bool> {
+    let result = sqlx::query(
+        "UPDATE messages SET routing_state = CASE WHEN EXISTS (SELECT 1 FROM deliveries d \
+           WHERE d.room_id = messages.room_id AND d.seq = messages.seq) THEN ?1 ELSE ?2 END \
+         WHERE room_id = ?3 AND seq = ?4 AND routing_state IN (?5, ?6) \
+           AND NOT EXISTS (SELECT 1 FROM routing_decisions rd \
+             WHERE rd.room_id = ?3 AND rd.seq = ?4)",
+    )
+    .bind(RoutingState::Addressed.as_str())
+    .bind(RoutingState::StoredOnly.as_str())
+    .bind(room.as_str())
+    .bind(seq)
+    .bind(RoutingState::NeedsRouting.as_str())
+    .bind(RoutingState::NeedsHuman.as_str())
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE deliveries SET needs_routing = 0, reflagged = 0 \
+         WHERE room_id = ? AND seq = ? AND (needs_routing = 1 OR reflagged = 1)",
+    )
+    .bind(room.as_str())
+    .bind(seq)
+    .execute(&mut **tx)
+    .await?;
+    Ok(true)
 }
 
 /// The M5 writes (`docs/design-m5.md`, section 8.2). Issue 2.1 wrote
@@ -2716,19 +2804,10 @@ impl HubWriter {
             add_moderator_row(&mut tx, &updated, moderator).await?
         };
         // 3. Each undecided message of an agent goes to the moderator.
-        let seqs: Vec<Seq> = sqlx::query_scalar(
-            "SELECT m.seq FROM messages m JOIN members s ON s.id = m.from_member \
-             WHERE m.room_id = ?1 AND s.kind = ?2 AND m.routing_state IN (?3, ?4) \
-               AND NOT EXISTS (SELECT 1 FROM routing_decisions rd \
-                 WHERE rd.room_id = m.room_id AND rd.seq = m.seq) \
-             ORDER BY m.seq",
-        )
-        .bind(room.as_str())
-        .bind(MemberKind::Agent.as_str())
-        .bind(RoutingState::NeedsRouting.as_str())
-        .bind(RoutingState::NeedsHuman.as_str())
-        .fetch_all(&mut *tx)
-        .await?;
+        let seqs: Vec<Seq> = sqlx::query_scalar(UNDECIDED_OF_AGENTS)
+            .bind(room.as_str())
+            .fetch_all(&mut *tx)
+            .await?;
         for seq in &seqs {
             sqlx::query(
                 "UPDATE messages SET routing_state = ?1 \
@@ -2822,15 +2901,18 @@ impl HubWriter {
     ///
     /// Returns a [`StoreError`].
     pub async fn escalate(&mut self, room: &RoomId, seqs: &[Seq]) -> StoreResult<Vec<RoomEvent>> {
+        self.converted.clear();
         let now = self.clock.now();
         let mut tx = rows::begin_write(&self.writer).await?;
         let mut changed = Vec::new();
+        let mut converted = Vec::new();
         for seq in seqs {
-            if let Some(event) = escalate_message(&mut tx, room, *seq, now).await? {
+            if let Some(event) = escalate_message(&mut tx, room, *seq, now, &mut converted).await? {
                 changed.push(event);
             }
         }
         tx.commit().await?;
+        self.converted = converted;
         Ok(changed)
     }
 }
@@ -6490,6 +6572,33 @@ mod m3_tests {
             "{text}"
         );
         assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{text}");
+    }
+
+    /// Issue 3.1 (review of PR #413, P2-3): the undecided queries of
+    /// section 13.8 and of `set_moderator` read the partial index
+    /// `messages_undecided`, and scan no table. The claim of each moderator
+    /// runs [`UNDECIDED_OF_HUMAN`].
+    #[tokio::test]
+    async fn the_undecided_queries_of_the_moderator_use_their_index() {
+        let (_dir, store, _writer) = open().await;
+        for query in [UNDECIDED_OF_HUMAN, UNDECIDED_OF_AGENTS] {
+            let plan: Vec<String> =
+                sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
+                    .bind("room")
+                    .fetch_all(&store.writer)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| rows::get_text(row, "detail").unwrap())
+                    .collect();
+            let text = plan.join("\n");
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH m USING INDEX messages_undecided")),
+                "{text}"
+            );
+            assert!(!plan.iter().any(|step| step.starts_with("SCAN")), "{text}");
+        }
     }
 
     #[tokio::test]

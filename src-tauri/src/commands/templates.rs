@@ -10,7 +10,7 @@ use tauri::State;
 use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::{CommandError, ErrorKind};
 use crate::hub::HubError;
-use crate::hub::validate::{check_new_moderator, validate_new_room};
+use crate::hub::validate::{check_new_moderator, validate_create_room, validate_new_room};
 use crate::model::{
     Member, NewAgent, NewRoom, PermissionPreset, Room, RoomId, RoomTemplate, TemplateId,
     TemplateSummary,
@@ -138,15 +138,20 @@ pub async fn save_template_with(
     Ok(TemplateSummary::from_template(&template))
 }
 
-/// The check of a template spec: the check of a new room, with
-/// [`TEMPLATE_PLACEHOLDER_ROOM_NAME`] when it has no room name, then the
-/// moderator by the rules of a create (`docs/design-m5.md`, section 13.2),
-/// when the spec has one. A spec with no moderator passes (section 13.3):
-/// the wizard fills the moderator step from the defaults.
+/// The check of a template spec, with [`TEMPLATE_PLACEHOLDER_ROOM_NAME`]
+/// when it has no room name. A spec with a moderator gets each rule of a
+/// create with the gate (`docs/design-m5.md`, sections 12.2 and 13.2): the
+/// moderator, 1 to 11 agents with the moderator, and the prompt limit of
+/// the room. So `CreateRoom` takes each saved template. A spec with no
+/// moderator gets the check of a new room (section 13.3): the wizard fills
+/// the moderator step from the defaults.
 fn check_template(spec: &NewRoom) -> Result<(), HubError> {
     let mut checked = spec.clone();
     if checked.name.trim().is_empty() {
         TEMPLATE_PLACEHOLDER_ROOM_NAME.clone_into(&mut checked.name);
+    }
+    if checked.moderator.is_some() {
+        return validate_create_room(&checked, &[], true);
     }
     validate_new_room(&checked, &[])?;
     check_new_moderator(&checked)
@@ -318,6 +323,55 @@ mod tests {
         assert!(matches!(
             check_template(&spec(vec![agent("lead", true)], Some(moderator))),
             Err(HubError::InvalidRoom(_))
+        ));
+    }
+
+    /// Review of PR #413, P3-4: a template with a moderator gets the agent
+    /// limit and the prompt limit of a create, so `CreateRoom` takes each
+    /// saved template.
+    #[test]
+    fn a_template_with_a_moderator_has_the_limits_of_a_create() {
+        let moderator = |prompt: String| NewModerator {
+            name: "moderator".into(),
+            settings: ModeratorSettings {
+                provider: ProviderId::from("fake"),
+                model: None,
+                effort: None,
+                prompt,
+                context_policy: None,
+                compact_threshold: None,
+            },
+        };
+        let agents = |count: usize| -> Vec<NewAgent> {
+            (0..count)
+                .map(|index| agent(&format!("dev{index}"), false))
+                .collect()
+        };
+        let limit = crate::hub::validate::MAX_AGENTS - 1;
+        check_template(&spec(agents(limit), Some(moderator(String::new())))).unwrap();
+        let error =
+            check_template(&spec(agents(limit + 1), Some(moderator(String::new())))).unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        // The same agent count with no moderator: the check of a new room.
+        check_template(&spec(agents(limit), None)).unwrap();
+
+        // The prompt limit of the room: each agent prompt counts with the
+        // prompt of the moderator. Each prompt stays in its own limit.
+        let each = crate::hub::validate::MAX_PROMPT_BYTES;
+        let room = crate::model::MAX_ROSTER_PROMPT_BYTES;
+        let rest = room - each / 2;
+        let build = |extra: usize| {
+            let mut checked = spec(agents(2), Some(moderator("a".repeat(each / 2))));
+            checked.agents[0].prompt = "b".repeat(rest / 2);
+            checked.agents[1].prompt = "c".repeat(rest - rest / 2 + extra);
+            assert!(checked.agents[1].prompt.len() <= each);
+            checked
+        };
+        let (fits, over) = (build(0), build(1));
+        check_template(&fits).unwrap();
+        assert!(matches!(
+            check_template(&over),
+            Err(HubError::RosterTooLarge { .. })
         ));
     }
 

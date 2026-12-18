@@ -856,6 +856,9 @@ impl Hub {
         // new state and the room event are one transaction.
         if self.gate {
             let written = self.writer.escalate(room, &[seq]).await?;
+            // Issue 3.1: a message of the human is converted, never
+            // escalated (section 13.8).
+            self.after_converted(after).await;
             if written.is_empty() {
                 return Ok(());
             }
@@ -1382,6 +1385,9 @@ impl Hub {
     ) {
         // The room events that the transaction of the finish wrote.
         let written = self.writer.take_escalations();
+        // Issue 3.1: a message of the human is converted, never escalated
+        // (section 13.8).
+        self.after_converted(after).await;
         let mut escalated: Vec<Message> = Vec::new();
         for delivery in changed {
             let ended = matches!(delivery.state, DeliveryState::Done | DeliveryState::Failed);

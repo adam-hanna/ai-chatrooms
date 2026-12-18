@@ -27,7 +27,7 @@ use super::validate::{check_brief, check_new_member_gate, validate_new_member, v
 use crate::events::UiEvent;
 use crate::model::{
     CatchUp, CatchUpKind, ContextRevs, LaunchEnv, Member, MemberId, MemberKind, MemberState,
-    MemberStatus, MemberView, MessageKind, MessageView, NewMember, PauseReason, RoomAction,
+    MemberStatus, MemberView, MessageKind, MessageView, NewMember, PauseReason, Room, RoomAction,
     RoomEventKind, RoomId, RoomPatch, RoomState, RoomSummary, RoutingState, Seq,
 };
 use crate::store::{NewMessage, StoreError};
@@ -179,9 +179,9 @@ impl Hub {
         {
             return Err(HubError::TurnBudgetReached { budget });
         }
-        let members = self.store.members(room).await?;
-        let needs_human = self.store.needs_human_count(room).await?;
-        let pending = match action {
+        let mut members = self.store.members(room).await?;
+        let mut needs_human = self.store.needs_human_count(room).await?;
+        let mut pending = match action {
             RoomAction::Reopen => self.pending_counts(room).await?,
             RoomAction::Pause | RoomAction::Resume | RoomAction::Close => HashMap::new(),
         };
@@ -195,7 +195,7 @@ impl Hub {
         if action == RoomAction::Close && row.close_proposal.is_some() {
             self.writer.set_close_proposal(room, None).await?;
         }
-        let updated = self.writer.set_room_state(room, state, reason).await?;
+        let mut updated = self.writer.set_room_state(room, state, reason).await?;
         tracing::info!(room = %room, %action, "the hub changed the state of a room");
 
         // After the commit: no step that can fail the command.
@@ -223,19 +223,30 @@ impl Hub {
                 // supervisor starts the agents.
                 let mut agents = agents;
                 match self.upgrade_room(&updated, &mut after).await {
-                    // The upgrade can change the moderator row: the events
-                    // below carry the rows after it.
-                    Ok(()) if self.gate => match self.store.members(room).await {
-                        Ok(rows) => {
-                            agents = rows.into_iter().filter(is_active_agent).collect();
+                    // The upgrade can change the room, the moderator row and
+                    // the counts: the events, `seen` and the summary below
+                    // carry the rows after it (review of PR #413, P2-2).
+                    Ok(()) if self.gate => match self.reopen_rows(room).await {
+                        Ok((row, rows, count, counts)) => {
+                            updated = row;
+                            agents = rows
+                                .iter()
+                                .filter(|member| is_active_agent(member))
+                                .cloned()
+                                .collect();
+                            members = rows;
+                            needs_human = count;
+                            pending = counts;
                         }
                         Err(error) => {
-                            tracing::warn!(room = %room, %error, "cannot read the members after the upgrade of a room")
+                            tracing::warn!(room = %room, %error, "cannot read the room after its upgrade")
                         }
                     },
                     Ok(()) => {}
-                    // The next start tries again. The claim of the moderator
-                    // converts a message of the human of an earlier version
+                    // The actor of the moderator runs the upgrade again
+                    // before it launches (`UpgradeRoomOf`), and shows a
+                    // failure. The claim of the moderator and each escalation
+                    // convert a message of the human of an earlier version
                     // first, so the gate stays closed to it.
                     Err(error) => {
                         tracing::error!(room = %room, %error, "cannot upgrade a reopened room");
@@ -280,6 +291,19 @@ impl Hub {
         let summary = self.summary(&updated, &members, needs_human).await;
         let summary = self.changed(summary, &mut after).await;
         Ok((summary, after))
+    }
+
+    /// The rows of a reopened room after its upgrade: the room, the
+    /// members, the count of `needs_human` and the pending counts.
+    async fn reopen_rows(
+        &self,
+        room: &RoomId,
+    ) -> Result<(Room, Vec<Member>, u32, HashMap<MemberId, u32>), HubError> {
+        let row = self.room_row(room).await?;
+        let members = self.store.members(room).await?;
+        let needs_human = self.store.needs_human_count(room).await?;
+        let pending = self.pending_counts(room).await?;
+        Ok((row, members, needs_human, pending))
     }
 
     /// `AddMember`: a late joiner with its catch-up (`docs/design-m2.md`,
