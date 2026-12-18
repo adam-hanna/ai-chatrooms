@@ -20,7 +20,7 @@ import "./settings.css";
 
 /** The note under "Permission preset" (design-m5 15.6). */
 export const MODERATOR_PRESET_NOTE =
-  "The moderator has no preset: it cannot edit files or run commands.";
+  "Permissions: the most limited. The moderator gets no worktree, and the app denies each permission request.";
 
 /** The note under "Own git worktree" (design-m5 15.6). */
 export const MODERATOR_WORKTREE_NOTE = "Not for the moderator.";

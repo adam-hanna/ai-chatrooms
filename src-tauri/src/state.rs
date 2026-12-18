@@ -421,7 +421,9 @@ impl CoreConfig {
         self
     }
 
-    /// The clock and the limits of the supervisor.
+    /// The clock and the limits of the supervisor. Its wall clock
+    /// (`SupervisorOptions::wall`) is also the clock of the hub and of the
+    /// store.
     #[must_use]
     pub fn with_supervisor(mut self, options: SupervisorOptions) -> Self {
         self.supervisor = options;
@@ -520,7 +522,11 @@ impl Core {
             // 1. The store.
             let path = data_dir.join(DATABASE_FILE);
             tracing::info!(database = %path.display(), "opening the store");
-            let store = Store::open(&path).await?;
+            // The store stamps its time columns (`created_at` of a message,
+            // `started_at` of a turn) with the wall clock that the hub reads
+            // (`docs/design-m2.md`, section 5.2; issue #262). The app gives
+            // the system clock.
+            let store = Store::open_with_clock(&path, Arc::clone(&supervisor.wall)).await?;
             match Self::start_parts(
                 name,
                 version,
@@ -664,12 +670,19 @@ impl Core {
         // link before the manager runs.
         let (supervisors, supervisor_rx) = supervisor_channel();
         let link: Arc<dyn SupervisorLink> = Arc::new(supervisors.clone());
+        // The hub and the supervisor read one wall clock: the hub writes the
+        // `until` of a hold, and the supervisor sets its wake timer from it.
+        // The app gives the system clock to both. A test that gives a manual
+        // wall clock thus moves the time limit of the gate (PRD 7.3) and the
+        // windows of PRD 7.5 (issue 5.1 of M5, `tests/m5_scenario.rs`).
         let (hub, hub_task) = spawn_hub_with(
             writer,
             store.clone(),
             link,
             Arc::clone(&events),
-            HubOptions::default(),
+            HubOptions {
+                clock: Arc::clone(&supervisor.wall),
+            },
         );
         // M5 (`docs/design-m5.md`, section 13.6, "When"): the hub upgrades
         // each room before it answers its first command. The manager starts

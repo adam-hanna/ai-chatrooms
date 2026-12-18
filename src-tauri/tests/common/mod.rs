@@ -41,19 +41,31 @@ impl HttpFakeBus {
     }
 }
 
+/// A tool error for a transport error, with the chain of its sources (an
+/// error of the OS is at the end of the chain).
+fn transport(error: &(dyn std::error::Error + 'static)) -> ToolError {
+    let mut text = format!("transport: {error}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    ToolError::new(text)
+}
+
 /// Calls one tool of the bus over HTTP. A transport error is a tool error
 /// whose text starts with `transport:`.
 pub async fn call_over_http(url: &str, tool: &str, args: Value) -> ToolOutcome {
-    let client = ()
-        .serve(StreamableHttpClientTransport::from_uri(url.to_owned()))
-        .await
-        .map_err(|error| ToolError::new(format!("transport: {error}")))?;
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(url.to_owned()))
+            .await
+            .map_err(|error| transport(&error))?;
     let arguments: JsonObject = args.as_object().cloned().unwrap_or_default();
     let result = client
         .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments))
         .await;
     let _ = client.cancel().await;
-    let result = result.map_err(|error| ToolError::new(format!("transport: {error}")))?;
+    let result = result.map_err(|error| transport(&error))?;
     let value = serde_json::to_value(&result).unwrap();
     if value["isError"].as_bool() == Some(true) {
         let text = value["content"][0]["text"].as_str().unwrap_or_default();

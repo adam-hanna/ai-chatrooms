@@ -23,7 +23,9 @@ pub enum RepoTrust {
     /// empty folder of the app, in no repository. The CLI loads no settings
     /// file of a repository, as for [`RepoTrust::NotTrusted`]. The agent gets
     /// no note that tells it to read the instruction files of a repository:
-    /// no repository exists for it.
+    /// no repository exists for it. Issue #422: the agent needs no file
+    /// outside its folder, so a driver that can limit the reads of the CLI
+    /// does it for this value.
     NoRepository,
 }
 

@@ -146,6 +146,11 @@ pub const ACCOUNT_RATE_LIMITS_UPDATED: &str = "account/rateLimits/updated";
 /// starts (#9). Read it with [`mcp_startup`].
 pub const MCP_STARTUP_STATUS_UPDATED: &str = "mcpServer/startupStatus/updated";
 
+/// A warning of the configuration. Codex sends the startup warnings of a
+/// thread start before the result, with no thread ID (codex-cli 0.177.4,
+/// `thread_processor.rs`). Issue #422: see [`names_read_limit`].
+pub const CONFIG_WARNING: &str = "configWarning";
+
 /// One message from the server.
 ///
 /// The derived `Debug` prints the full `params` and `result`. They hold
@@ -582,6 +587,9 @@ const PARAMS: Keep = Keep::Object(
                 &[("primary", RATE_WINDOW), ("secondary", RATE_WINDOW)],
             ),
         ),
+        // `configWarning` (issue #422, `names_read_limit`): the text only.
+        ("summary", TEXT),
+        ("details", TEXT),
     ],
 );
 
@@ -643,6 +651,12 @@ const RESULT: Keep = Keep::Object(
         ("thread", THREAD),
         ("modelProvider", TEXT),
         ("approvalsReviewer", TEXT),
+        // Issue #422: the label of the permissions of an opened thread
+        // (`read_limit_applied`). Only its kind and its network.
+        (
+            "sandbox",
+            Keep::Object(Text::Empty, &[("type", TEXT), ("networkAccess", NUMBER)]),
+        ),
         ("turn", ID_OBJECT),
         ("status", TEXT),
     ],
@@ -1534,10 +1548,25 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     if !cfg.repo_trust.is_trusted() {
         config.insert(SKILLS_CATALOG_KEY.into(), json!(false));
     }
+    // Issue #422: a folder in no repository gets the read limit, and no
+    // `sandbox`: a `sandbox` comes before `default_permissions`.
+    let read_limit = has_read_limit(cfg.repo_trust);
+    if read_limit {
+        config.insert("default_permissions".into(), json!(READ_LIMIT_PROFILE));
+        config.insert(
+            "permissions".into(),
+            json!({ READ_LIMIT_PROFILE: read_limit_profile() }),
+        );
+        config.insert(SHELL_TOOL_KEY.into(), json!(false));
+        config.insert(VIEW_IMAGE_KEY.into(), json!(false));
+        config.insert(WEB_SEARCH_KEY.into(), json!("disabled"));
+    }
     let mut params = Map::new();
     params.insert("cwd".into(), json!(cwd));
     params.insert("approvalPolicy".into(), json!(approval_policy));
-    params.insert("sandbox".into(), json!(sandbox));
+    if !read_limit {
+        params.insert("sandbox".into(), json!(sandbox));
+    }
     params.insert("approvalsReviewer".into(), json!(APPROVALS_REVIEWER));
     params.insert(
         "developerInstructions".into(),
@@ -1574,6 +1603,110 @@ pub const APPROVALS_REVIEWER: &str = "user";
 /// explicit `$<name>` mention in the turn input can still load a skill of
 /// the repository (`collect_explicit_skill_mentions`).
 pub const SKILLS_CATALOG_KEY: &str = "skills.include_instructions";
+
+/// Issue #422: the name of the permission profile of a thread with the read
+/// limit ([`has_read_limit`]). The driver defines the profile in the thread
+/// `config` (`permissions.<name>`) and selects it with
+/// `default_permissions`, on each `thread/start` and each `thread/resume`.
+/// A name of the user cannot start with `:` (codex-cli 0.177.4,
+/// `validate_user_permission_profile_names`).
+pub const READ_LIMIT_PROFILE: &str = "aichatrooms-no-repository";
+
+/// Issue #422: the thread `config` key that removes the shell tool
+/// (`exec_command`, `write_stdin`) of the model. The feature `shell_tool` is
+/// stable and on by default in codex-cli 0.177.4 (`features/src/lib.rs`;
+/// `core/src/tools/spec_plan.rs`, `add_shell_tools`). An unknown feature key
+/// only gives a warning in the log of Codex.
+pub const SHELL_TOOL_KEY: &str = "features.shell_tool";
+
+/// Issue #422 (`docs/design-m5.md`, section 10.1): `true` for a thread whose
+/// reads the driver limits. [`RepoTrust::NoRepository`] is an empty folder
+/// of the app in no repository: the agent needs no file outside it. The
+/// thread then gets, on each preset:
+///
+/// - the permission profile [`READ_LIMIT_PROFILE`] ([`read_limit_profile`])
+///   and no `sandbox` on `thread/start` and `thread/resume`, and no
+///   `sandboxPolicy` on `turn/start`. Each of these comes before the
+///   profile: a `sandbox` or a `sandboxPolicy` gives the legacy sandbox,
+///   and the legacy `read-only` reads each file of the disk
+///   (`config/src/permission_config.rs`, `resolve_permission_config`);
+/// - the shell tool, `view_image` and web search off ([`SHELL_TOOL_KEY`],
+///   [`VIEW_IMAGE_KEY`], [`WEB_SEARCH_KEY`]).
+///
+/// Codex can still apply a weaker policy with no error (an older CLI, a
+/// managed allow list of profiles). So the driver checks the `sandbox` of
+/// each result ([`read_limit_applied`]) and each `configWarning` of the
+/// start ([`names_read_limit`]), and fails the start when one does not
+/// pass.
+///
+/// `docs/drivers.md`, "Limit the reads of a Codex thread (#422)", has the
+/// sources. Not tested live.
+pub fn has_read_limit(trust: RepoTrust) -> bool {
+    trust == RepoTrust::NoRepository
+}
+
+/// Issue #422: the thread `config` key that removes the `view_image` tool
+/// (`features.view_image`, stable and on by default in codex-cli 0.177.4,
+/// `features/src/lib.rs`; the vendor configuration reference). The
+/// profile also limits it ([`read_limit_profile`]); a thread with the read
+/// limit needs no image of a file.
+pub const VIEW_IMAGE_KEY: &str = "features.view_image";
+
+/// Issue #422: the thread `config` key of the web search tool. `"disabled"`
+/// removes the tool (codex-cli 0.177.4: `config/src/config_toml.rs`,
+/// `web_search: Option<WebSearchMode>`; the values `disabled`, `cached`,
+/// `indexed`, `live`; the vendor configuration reference). A permission
+/// profile does not limit web search.
+pub const WEB_SEARCH_KEY: &str = "web_search";
+
+/// Issue #422: the `sandbox` of a `thread/start` or `thread/resume` result
+/// when the thread uses the profile [`READ_LIMIT_PROFILE`]: Codex computes
+/// the label from the permissions that the thread really uses
+/// (`core/src/codex_thread.rs`, `sandbox_policy`). A fallback to `:workspace`
+/// gives `workspaceWrite`, no sandbox gives `dangerFullAccess` or
+/// `externalSandbox`. The label is also the label of the legacy
+/// `read-only`, so a pass proves that the thread is not weaker than the
+/// legacy `read-only`, not that the profile applies.
+pub fn read_limit_applied(sandbox: Option<&Value>) -> bool {
+    sandbox.is_some_and(|sandbox| {
+        sandbox.get("type").and_then(Value::as_str) == Some("readOnly")
+            && sandbox.get("networkAccess") == Some(&Value::Bool(false))
+    })
+}
+
+/// Issue #422: `true` for a `configWarning` that names the profile of the
+/// read limit or one of its special paths. Codex gives such a warning when
+/// a managed allow list of profiles makes it fall back to another profile
+/// ("falling back from `<profile>` ..."), or when it does not know a path
+/// of the profile. The driver then fails the start of a thread with the
+/// read limit. The warning has no thread ID: a warning of another thread
+/// with the read limit that opens at the same time also fails the start
+/// (a safe error).
+pub fn names_read_limit(params: &Value) -> bool {
+    let text = params.to_string();
+    [READ_LIMIT_PROFILE, ":minimal", ":workspace_roots"]
+        .iter()
+        .any(|name| text.contains(name))
+}
+
+/// Issue #422: the permission profile [`READ_LIMIT_PROFILE`]. The commands
+/// and the file tools of the thread (a shell command, `view_image`) can
+/// read the paths of `:minimal` (the system paths that common tools need;
+/// on macOS no folder of the user) and the working directory, and write
+/// nothing. The network of a command is off (the default of a profile). The
+/// limit is on the commands and tools of the model only: Codex itself reads
+/// its home, its configuration and its model catalog with no sandbox, and
+/// calls the MCP servers (the bus) with no sandbox. Each value has the type
+/// of `PermissionProfileToml` at the tested tag (a wrong type fails the
+/// start): a table of path to `"read"`, or a table of subpath to `"read"`.
+fn read_limit_profile() -> Value {
+    json!({
+        "filesystem": {
+            ":minimal": "read",
+            ":workspace_roots": { ".": "read" },
+        },
+    })
+}
 
 /// M5 (`docs/design-m5.md`, section 18; decision 10): the thread `config`
 /// keys that turn off the helper-agent tools of Codex (`spawn_agent`,
@@ -1822,6 +1955,10 @@ pub struct TurnSettings {
     /// level such as `xhigh`, from `defaultReasoningEffort`). `None`: the
     /// thread keeps its effort.
     pub effort: Option<String>,
+    /// Issue #422: the thread has the read limit of [`has_read_limit`]. A
+    /// `turn/start` then has no `sandboxPolicy`, on each preset: the
+    /// profile of `thread/start` or `thread/resume` stays.
+    pub read_limit: bool,
 }
 
 impl TurnSettings {
@@ -1831,6 +1968,7 @@ impl TurnSettings {
             preset: cfg.permission_preset,
             model: cfg.model.clone(),
             effort: cfg.effort.map(|effort| effort_value(effort).to_owned()),
+            read_limit: has_read_limit(cfg.repo_trust),
         }
     }
 }
@@ -1880,7 +2018,9 @@ pub fn turn_start_params(thread: &SessionId, input: &TurnInput) -> Value {
 
 /// [`turn_start_params`] with the settings of the driver: `approvalPolicy`
 /// and `sandboxPolicy` of the preset on each `turn/start`, and `model` and
-/// `effort` when they are known (#10, #12; design-m3 5.3).
+/// `effort` when they are known (#10, #12; design-m3 5.3). A thread with the
+/// read limit gets no `sandboxPolicy` (issue #422): the legacy policy would
+/// replace its permission profile for this turn and each later turn.
 pub fn turn_start_params_with(
     thread: &SessionId,
     input: &TurnInput,
@@ -1890,7 +2030,9 @@ pub fn turn_start_params_with(
     let mut params = turn_start_params(thread, input);
     params["approvalPolicy"] = json!(approval_policy);
     params["approvalsReviewer"] = json!(APPROVALS_REVIEWER);
-    params["sandboxPolicy"] = sandbox_policy(settings.preset);
+    if !settings.read_limit {
+        params["sandboxPolicy"] = sandbox_policy(settings.preset);
+    }
     if let Some(model) = &settings.model {
         params["model"] = json!(model);
     }
@@ -2689,6 +2831,10 @@ pub struct OpenedThread {
     /// `approvalsReviewer`: the reviewer of the approval requests of the
     /// thread. The driver accepts only [`APPROVALS_REVIEWER`].
     pub approvals_reviewer: Option<String>,
+    /// Issue #422: [`read_limit_applied`] of `sandbox`, the legacy label of
+    /// the permissions that the thread really uses. A thread with the read
+    /// limit must have `true`.
+    pub sandbox_read_only: bool,
 }
 
 /// The reason of [`opened_thread`] for a `thread.id` that is not a text or
@@ -2718,6 +2864,7 @@ pub fn opened_thread(result: &Value) -> Result<OpenedThread, ProtocolError> {
             .get("approvalsReviewer")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        sandbox_read_only: read_limit_applied(result.get("sandbox")),
     })
 }
 
@@ -3801,6 +3948,7 @@ mod tests {
             preset: PermissionPreset::Ask,
             model: None,
             effort: None,
+            read_limit: false,
         };
         // The recording sent no `approvalsReviewer`; the driver sends `user`
         // on each `turn/start` (#368 review).
@@ -4345,6 +4493,195 @@ mod tests {
         }
     }
 
+    /// Issue #422: a folder in no repository gets the read limit on each
+    /// start and each resume, on each preset: the permission profile, no
+    /// `sandbox` (it would come before the profile), and the shell tool off.
+    /// Each value has the type of the Codex config at the tested tag, so
+    /// that the start cannot fail on a type. A repository (trusted or not)
+    /// keeps the legacy sandbox and gets none of these keys.
+    #[test]
+    fn a_folder_in_no_repository_gets_the_read_limit_on_each_start_and_resume() {
+        let thread = SessionId::from("t");
+        let isolation = McpIsolation {
+            disabled_servers: vec![OffServer {
+                name: "mail".into(),
+                transport: OffTransport::Command,
+            }],
+        };
+        for preset in [
+            PermissionPreset::Ask,
+            PermissionPreset::EditWorktree,
+            PermissionPreset::FullAuto,
+        ] {
+            for trust in [
+                RepoTrust::NoRepository,
+                RepoTrust::NotTrusted,
+                RepoTrust::Trusted,
+            ] {
+                let mut cfg = config();
+                cfg.cwd = std::path::PathBuf::from("/work/scratch/m1/moderator");
+                cfg.repo_trust = trust;
+                cfg.permission_preset = preset;
+                let (policy, sandbox) = preset_settings(preset);
+                for params in [
+                    thread_start_params(&cfg, &isolation).unwrap(),
+                    thread_resume_params(&cfg, &thread, &isolation).unwrap(),
+                ] {
+                    let config = &params["config"];
+                    assert_eq!(params["approvalPolicy"], policy, "{preset:?} {trust:?}");
+                    // The isolation of each member holds on each path
+                    // (review of PR #424): the disabled server, the apps
+                    // and the helper-agent keys.
+                    assert_eq!(
+                        config["mcp_servers"]["mail"],
+                        json!({ "command": OFF_COMMAND, "enabled": false })
+                    );
+                    assert_eq!(config["mcp_servers"][SERVER_NAME]["required"], true);
+                    assert_eq!(config["features.apps"], false);
+                    for key in HELPER_AGENT_KEYS {
+                        assert_eq!(config[key], false, "{key} {trust:?}");
+                    }
+                    if trust == RepoTrust::NoRepository {
+                        assert!(params.get("sandbox").is_none(), "{params}");
+                        assert_eq!(config["default_permissions"], READ_LIMIT_PROFILE);
+                        assert_eq!(
+                            config["permissions"],
+                            json!({ READ_LIMIT_PROFILE: {
+                                "filesystem": {
+                                    ":minimal": "read",
+                                    ":workspace_roots": { ".": "read" },
+                                },
+                            }})
+                        );
+                        assert_eq!(config[SHELL_TOOL_KEY], false);
+                        assert_eq!(config[VIEW_IMAGE_KEY], false);
+                        assert_eq!(config[WEB_SEARCH_KEY], "disabled");
+                        // The types of `default_permissions` (a string),
+                        // `PermissionProfileToml.filesystem` (a path to an
+                        // access, or a path to a table of subpath to an
+                        // access) and a feature (a bool).
+                        assert!(config["default_permissions"].is_string());
+                        assert!(config[SHELL_TOOL_KEY].is_boolean());
+                        assert!(config[VIEW_IMAGE_KEY].is_boolean());
+                        // `WebSearchMode`: `disabled`, `cached`, `indexed`,
+                        // `live`.
+                        assert!(matches!(
+                            config[WEB_SEARCH_KEY].as_str(),
+                            Some("disabled" | "cached" | "indexed" | "live")
+                        ));
+                        let access = |value: &Value| {
+                            matches!(value.as_str(), Some("read" | "write" | "deny"))
+                        };
+                        let filesystem = config["permissions"][READ_LIMIT_PROFILE]["filesystem"]
+                            .as_object()
+                            .unwrap();
+                        for value in filesystem.values() {
+                            let scoped = value
+                                .as_object()
+                                .is_some_and(|scoped| scoped.values().all(access));
+                            assert!(access(value) || scoped, "{value}");
+                        }
+                        assert!(!READ_LIMIT_PROFILE.starts_with(':'));
+                    } else {
+                        assert_eq!(params["sandbox"], sandbox, "{preset:?} {trust:?}");
+                        let keys = config.as_object().unwrap();
+                        for key in [
+                            "default_permissions",
+                            "permissions",
+                            SHELL_TOOL_KEY,
+                            VIEW_IMAGE_KEY,
+                            WEB_SEARCH_KEY,
+                        ] {
+                            assert!(!keys.contains_key(key), "{key} {trust:?}");
+                        }
+                    }
+                }
+                let settings = TurnSettings::of(&cfg);
+                assert_eq!(settings.read_limit, trust == RepoTrust::NoRepository);
+            }
+        }
+    }
+
+    /// Issue #422 (review of PR #424): the floor check of a thread with the
+    /// read limit. Only `readOnly` with no network passes; each weaker label
+    /// and a missing field fail. A `configWarning` that names the profile or
+    /// one of its paths counts; another warning does not.
+    #[test]
+    fn the_read_limit_check_accepts_only_read_only_with_no_network() {
+        for (sandbox, pass) in [
+            (
+                Some(json!({ "type": "readOnly", "networkAccess": false })),
+                true,
+            ),
+            (
+                Some(json!({ "type": "readOnly", "networkAccess": true })),
+                false,
+            ),
+            (Some(json!({ "type": "readOnly" })), false),
+            (
+                Some(json!({ "type": "workspaceWrite", "writableRoots": [],
+                    "networkAccess": false })),
+                false,
+            ),
+            (Some(json!({ "type": "dangerFullAccess" })), false),
+            (
+                Some(json!({ "type": "externalSandbox", "networkAccess": "restricted" })),
+                false,
+            ),
+            (Some(json!("read-only")), false),
+            (None, false),
+        ] {
+            assert_eq!(read_limit_applied(sandbox.as_ref()), pass, "{sandbox:?}");
+            let mut result = json!({ "thread": { "id": "t" } });
+            if let Some(sandbox) = &sandbox {
+                result["sandbox"] = sandbox.clone();
+            }
+            assert_eq!(opened_thread(&result).unwrap().sandbox_read_only, pass);
+        }
+        let warning = |summary: &str| json!({ "summary": summary, "details": null });
+        assert!(names_read_limit(&warning(
+            "Configured value for `permission_profile` is disallowed by requirements; \
+             falling back from `aichatrooms-no-repository` to required value `:workspace`"
+        )));
+        assert!(names_read_limit(&warning(
+            "unknown special path `:workspace_roots`"
+        )));
+        assert!(names_read_limit(&warning("`:minimal` is not supported")));
+        assert!(!names_read_limit(&warning(
+            "unknown feature key in config: x"
+        )));
+    }
+
+    /// Issue #422: a `turn/start` of a thread with the read limit has no
+    /// `sandboxPolicy` on any preset, so that the profile of the thread
+    /// stays. The approval policy of the preset still goes on each turn.
+    #[test]
+    fn a_turn_with_the_read_limit_sends_no_sandbox_policy() {
+        let input = TurnInput {
+            id: InputId::from("in-1"),
+            text: "hi".into(),
+        };
+        let thread = SessionId::from("t");
+        for preset in [
+            PermissionPreset::Ask,
+            PermissionPreset::EditWorktree,
+            PermissionPreset::FullAuto,
+        ] {
+            let mut settings = TurnSettings::of(&LaunchConfig {
+                permission_preset: preset,
+                repo_trust: RepoTrust::NoRepository,
+                ..config()
+            });
+            let params = turn_start_params_with(&thread, &input, &settings);
+            assert!(params.get("sandboxPolicy").is_none(), "{params}");
+            assert_eq!(params["approvalPolicy"], preset_settings(preset).0);
+            assert_eq!(params["approvalsReviewer"], APPROVALS_REVIEWER);
+            settings.read_limit = false;
+            let params = turn_start_params_with(&thread, &input, &settings);
+            assert_eq!(params["sandboxPolicy"], sandbox_policy(preset));
+        }
+    }
+
     /// Issue #370: no trust level of the thread is `trusted` for an untrusted
     /// repository, and the real spelling of each folder is in the table too
     /// (Codex looks it up first).
@@ -4717,6 +5054,7 @@ mod tests {
                 preset,
                 model: None,
                 effort: None,
+                read_limit: false,
             };
             let params = turn_start_params_with(&thread, &input, &settings);
             assert_eq!(params["approvalsReviewer"], "user", "{preset:?}");
@@ -5796,7 +6134,7 @@ mod tests {
         let resumed = recorded_result("app-server-resume", "thread/resume");
         assert_eq!(
             resumed.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["approvalsReviewer", "modelProvider", "thread"]
+            ["approvalsReviewer", "modelProvider", "sandbox", "thread"]
         );
         // `thread` keeps only `id`, `preview`, `cwd` and `updatedAt` (M3).
         assert!(
@@ -6196,8 +6534,12 @@ mod tests {
         };
         vec![
             json!({ "id": 1, "result": { "thread": { "id": "t" }, "modelProvider": "openai",
-                "approvalsReviewer": "auto_review" } }),
+                "approvalsReviewer": "auto_review",
+                "sandbox": { "type": "readOnly", "networkAccess": false } } }),
             json!({ "id": 2, "result": { "turn": { "id": "v1" } } }),
+            json!({ "method": CONFIG_WARNING, "params": {
+                "summary": "falling back from `aichatrooms-no-repository`",
+                "details": "x" } }),
             json!({ "id": 3, "result": { "status": "notLoaded" } }),
             json!({ "method": "thread/started", "params": { "thread": { "id": "t" } } }),
             json!({ "method": "turn/started",
