@@ -1410,6 +1410,16 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
 async fn prepare_scratch_root(root: &Path) -> Result<()> {
     let shown = shown_path(root);
     remove_moved_aside(root).await;
+    // M5 (`docs/design-m5.md`, section 10.1): the moderator folders of this
+    // data directory in the temporary folder of the OS go too.
+    let temp = root.to_path_buf();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        crate::supervisor::actor::remove_moderator_temp_root(&temp);
+    })
+    .await
+    {
+        tracing::warn!(%error, "the sweep of the moderator folders stopped");
+    }
     match tokio::fs::symlink_metadata(root).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         // `symlink_metadata`: a link is not a directory, so it is never
