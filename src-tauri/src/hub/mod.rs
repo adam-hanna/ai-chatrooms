@@ -495,7 +495,7 @@ pub enum HubError {
     #[error("give the reason in one or two short sentences; the sender gets it")]
     ReasonRequired,
     /// The waiting limit of an agent (section 16).
-    #[error("{limit} of your messages wait for the moderator; send no more until it decides them")]
+    #[error("{limit} of your messages wait for a decision; send no more until they are decided")]
     WaitingLimit { limit: u32 },
     /// The refused resend (section 5.1).
     #[error("this message was refused as #{seq}; do not send it again")]
@@ -1238,7 +1238,7 @@ mod tests {
             ),
             (
                 HubError::WaitingLimit { limit: 5 },
-                "5 of your messages wait for the moderator; send no more until it decides them",
+                "5 of your messages wait for a decision; send no more until they are decided",
             ),
             (
                 HubError::RefusedBefore { seq: 12 },

@@ -1271,12 +1271,18 @@ impl Hub {
             .then(|| UiEvent::MemberChanged(MemberView::from_member(recipient, pending)));
         let now = self.clock.now();
         // M5 (`docs/design-m5.md`, section 16): the slot of the moderator
-        // holds no other member. Read only with the gate switch on.
-        let moderator = if self.gate && !recipient.is_moderator {
-            moderator_of(&self.store.members(&room.id).await?).map(|row| row.id.clone())
+        // holds no other member. With the gate switch on, the roster is read
+        // here one time, and the claim below uses it.
+        let early_roster = if self.gate {
+            Some(self.store.members(&room.id).await?)
         } else {
             None
         };
+        let moderator = early_roster
+            .as_deref()
+            .filter(|_| !recipient.is_moderator)
+            .and_then(moderator_of)
+            .map(|row| row.id.clone());
         let facts = ClaimFacts {
             room_state: room.state,
             turns_used: room.turns_used,
@@ -1327,7 +1333,10 @@ impl Hub {
         if pending == 0 {
             return nothing();
         }
-        let roster = self.store.members(&room.id).await?;
+        let roster = match early_roster {
+            Some(roster) => roster,
+            None => self.store.members(&room.id).await?,
+        };
 
         // The store claims nothing when the room is not `running`.
         let claimed = self.writer.claim_deliveries(member, input).await?;

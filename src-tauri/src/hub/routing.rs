@@ -93,6 +93,16 @@ pub fn route(
 /// A member of the stored `to` that is removed now gets no delivery. The
 /// stored `to` does not change.
 ///
+/// M5 (`docs/design-m5.md`, section 16, "Continue"): with `gate: true` the
+/// function applies the seven rules of section 4.1 ([`apply_gate_rules`])
+/// with the roster of now, as [`route`] does. So a capped message of an
+/// agent for another agent goes to the gate (rule 6: the gate delivery to
+/// the moderator, `needs_routing`; rule 7: `needs_human`), and Continue
+/// never delivers it to an agent directly. A stored `to` whose members are
+/// each removed now names nobody, as in a post. Issue 2.1 makes the Continue
+/// of a rule 6 message that names an active agent the gate decision `allow`
+/// of the human; this function only gives the routing.
+///
 /// # Errors
 ///
 /// [`HubError::NoRecipient`]: as [`route`].
@@ -101,6 +111,7 @@ pub fn route_again(
     sender: &Member,
     roster: &[Member],
     moderator: Option<&MemberId>,
+    gate: bool,
 ) -> Result<Routing, HubError> {
     let addressees = message.to.iter().filter_map(|id| {
         roster
@@ -110,6 +121,9 @@ pub fn route_again(
             })
             .map(|member| (&member.id, member.kind))
     });
+    if gate {
+        return apply_gate_rules(message.kind, &sender.id, sender.kind, addressees, moderator);
+    }
     let routing = apply_rules(message.kind, &sender.id, sender.kind, addressees, moderator)?;
     // The stored `to` named members, but each one is removed now: the
     // message keeps the state of rule 3 with no delivery.
@@ -784,7 +798,7 @@ mod tests {
                 &roster,
                 &roster.iter().find(|m| m.id == message.from).unwrap().name,
             );
-            route_again(message, &sender, &roster, moderator).unwrap()
+            route_again(message, &sender, &roster, moderator, false).unwrap()
         };
         let addressed = stored("impl", &["reviewer", "human"], MessageKind::Message);
         assert_eq!(
@@ -810,6 +824,72 @@ mod tests {
         );
     }
 
+    /// M5 (section 16, "Continue"): with the gate on, the rules of 4.1 with
+    /// the roster of now. A capped message of an agent for another agent
+    /// goes to the gate and is never delivered to the agent directly.
+    #[test]
+    fn route_again_with_the_gate_on_puts_a_message_of_an_agent_for_an_agent_at_the_gate() {
+        let roster = moderated_roster();
+        let lead = id("lead");
+        let again = |message: &Message, roster: &[Member], moderator: Option<&MemberId>| {
+            let sender = roster.iter().find(|m| m.id == message.from).unwrap();
+            route_again(message, sender, roster, moderator, true).unwrap()
+        };
+        let gate_item = Routing {
+            recipients: ids(&["lead"]),
+            routing_state: RoutingState::NeedsRouting,
+        };
+        // Rule 6: to an agent, to an agent and the human, to nobody.
+        for to in [&["reviewer"][..], &["reviewer", "human"], &[]] {
+            let message = stored("impl", to, MessageKind::Task);
+            assert_eq!(again(&message, &roster, Some(&lead)), gate_item, "{to:?}");
+        }
+        // Rule 7: no moderator now.
+        let message = stored("impl", &["reviewer"], MessageKind::Task);
+        assert_eq!(
+            again(&message, &roster, None),
+            Routing {
+                recipients: Vec::new(),
+                routing_state: RoutingState::NeedsHuman
+            }
+        );
+        // Each named agent is removed now: the message names nobody, and it
+        // goes to the gate too.
+        let mut removed = roster.clone();
+        removed
+            .iter_mut()
+            .filter(|m| m.name == "reviewer")
+            .for_each(|m| m.removed_at = Some(3));
+        assert_eq!(again(&message, &removed, Some(&lead)), gate_item);
+        // Rule 5 (to the moderator only) and rule 3 (of the moderator) are
+        // not gated.
+        let to_lead = stored("impl", &["lead"], MessageKind::Task);
+        assert_eq!(
+            again(&to_lead, &roster, Some(&lead)),
+            Routing {
+                recipients: ids(&["lead"]),
+                routing_state: RoutingState::Addressed
+            }
+        );
+        let from_lead = stored("lead", &["impl", "tester"], MessageKind::Task);
+        assert_eq!(
+            again(&from_lead, &roster, Some(&lead)),
+            Routing {
+                recipients: ids(&["impl", "tester"]),
+                routing_state: RoutingState::Addressed
+            }
+        );
+        // The same message with the switch off: the M2 rule 3 delivers it.
+        let sender = named(&roster, "impl");
+        assert_eq!(
+            route_again(&message, &sender, &roster, Some(&lead), false).unwrap(),
+            Routing {
+                recipients: ids(&["reviewer"]),
+                routing_state: RoutingState::Addressed
+            }
+        );
+    }
+
     #[test]
     fn route_again_gives_no_delivery_to_a_member_that_is_removed_now() {
         let mut roster = moderated_roster();
@@ -817,7 +897,7 @@ mod tests {
         let message = stored("impl", &["reviewer"], MessageKind::Task);
         let sender = named(&roster, "impl");
         assert_eq!(
-            route_again(&message, &sender, &roster, Some(&id("lead"))).unwrap(),
+            route_again(&message, &sender, &roster, Some(&id("lead")), false).unwrap(),
             Routing {
                 recipients: Vec::new(),
                 routing_state: RoutingState::Addressed
@@ -825,7 +905,7 @@ mod tests {
         );
         let message = stored("impl", &["reviewer", "tester"], MessageKind::Task);
         assert_eq!(
-            route_again(&message, &sender, &roster, None)
+            route_again(&message, &sender, &roster, None, false)
                 .unwrap()
                 .recipients,
             ids(&["tester"])

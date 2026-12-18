@@ -940,17 +940,32 @@ const UNDECIDED_OF: &str = concat!(
 );
 
 /// The query of [`Store::refused_of`]: the messages of a sender with a
-/// decision `refuse` at or after a time. It reads the decision rows of the
-/// room by their primary key, and each message by its primary key. A test
-/// checks the plan.
+/// decision `refuse` at or after a time. It walks the index
+/// `messages_by_sender` of the sender, newest first, from the time
+/// `created_at >= ?` on, and reads the decision of each message by its
+/// primary key. With `LIMIT` the read is bounded: it never reads the
+/// history of the room or of the sender before the bound. A test checks the
+/// plan.
+///
+/// The binds: the room, the sender, the scan bound
+/// (`since - REFUSED_SCAN_SLACK`), `since`.
 const REFUSED_OF: &str = concat!(
     "SELECT ",
     message_columns!(),
-    " FROM routing_decisions d \
-     JOIN messages m ON m.room_id = d.room_id AND m.seq = d.seq \
-     WHERE d.room_id = ? AND m.from_member = ? AND d.action = 'refuse' AND d.decided_at >= ? \
-     ORDER BY m.seq"
+    " FROM messages m \
+     JOIN routing_decisions d ON d.room_id = m.room_id AND d.seq = m.seq \
+     WHERE m.room_id = ? AND m.from_member = ? AND m.created_at >= ? \
+       AND m.routing_state = 'dismissed' \
+       AND d.action = 'refuse' AND d.decided_at >= ? \
+     ORDER BY m.created_at DESC, m.seq DESC LIMIT 100"
 );
+
+/// How long before the window of the refused resend [`Store::refused_of`]
+/// looks for a message. A message refused in the window, but sent more than
+/// this before the window, is not found: the bound keeps the read of each
+/// gated post small. A partial index on the decisions `refuse` (issue 2.1)
+/// can remove the bound.
+pub const REFUSED_SCAN_SLACK: UnixMillis = 24 * 3_600_000;
 
 /// The M5 reads (`docs/design-m5.md`, section 8.2). Issue 1.1 wrote
 /// `waiting_of`, `undecided_of` and `refused_of`. Issue 0.1b wrote
@@ -1004,7 +1019,10 @@ impl Store {
     /// The refused messages of a sender since a time, with their decisions
     /// (the resend rule): each message of `sender` in `room` with a
     /// decision `refuse` whose `decided_at` is `since` or later, in seq
-    /// order. A `dismiss` of M2 to M4 is not a refusal.
+    /// order. A `dismiss` of M2 to M4 is not a refusal. The read is bounded
+    /// ([`REFUSED_OF`]): a message sent more than [`REFUSED_SCAN_SLACK`]
+    /// before `since` is not read, and at most the 100 newest refused
+    /// messages come.
     ///
     /// # Errors
     ///
@@ -1018,10 +1036,16 @@ impl Store {
         let rows = sqlx::query(REFUSED_OF)
             .bind(room.as_str())
             .bind(sender.as_str())
+            .bind(since.saturating_sub(REFUSED_SCAN_SLACK))
             .bind(since)
             .fetch_all(&self.reader)
             .await?;
-        rows.iter().map(rows::message_from_row).collect()
+        let mut messages = rows
+            .iter()
+            .map(rows::message_from_row)
+            .collect::<StoreResult<Vec<Message>>>()?;
+        messages.sort_by_key(|message| message.seq);
+        Ok(messages)
     }
 
     /// The `replace_count` of the open session row of a member. `None`: no
@@ -3077,7 +3101,7 @@ mod m5_tests {
         for (query, binds, index) in [
             (WAITING_OF, &["x", "y"][..], "messages_undecided"),
             (UNDECIDED_OF, &["x"][..], "messages_undecided"),
-            (REFUSED_OF, &["x", "y", "0"][..], "routing_decisions"),
+            (REFUSED_OF, &["x", "y", "0", "0"][..], "messages_by_sender"),
         ] {
             let text = format!("EXPLAIN QUERY PLAN {query}");
             let mut plan = sqlx::query(sqlx::AssertSqlSafe(text));
