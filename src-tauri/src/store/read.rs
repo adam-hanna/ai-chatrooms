@@ -54,6 +54,16 @@ const PENDING_COUNTS: &str = "SELECT m.id AS recipient, COUNT(*) AS pending FROM
      JOIN deliveries d ON d.recipient = m.id AND d.state = ?2 AND d.reflagged = 0 \
      WHERE m.room_id = ?1 GROUP BY m.id ORDER BY m.id";
 
+/// M5, the gate switch on (`docs/design-m5.md`, sections 8.2 and 9.5): the
+/// query of [`Store::pending_counts`] and [`Store::room_snapshot`] that also
+/// counts a re-flagged delivery. In M5 a re-flagged gate delivery is a
+/// normal `pending` row: the hub wakes the moderator for it, and the claim
+/// takes it (section 5.5). Issue 4.1 removes [`PENDING_COUNTS`] and keeps
+/// this one.
+const PENDING_COUNTS_GATE: &str = "SELECT m.id AS recipient, COUNT(*) AS pending FROM members m \
+     JOIN deliveries d ON d.recipient = m.id AND d.state = ?2 \
+     WHERE m.room_id = ?1 GROUP BY m.id ORDER BY m.id";
+
 impl Store {
     /// Each room, in the order of creation.
     ///
@@ -182,7 +192,7 @@ impl Store {
     ///
     /// Returns a [`super::StoreError`].
     pub async fn pending_counts(&self, room: &RoomId) -> StoreResult<Vec<(MemberId, u32)>> {
-        let rows = sqlx::query(PENDING_COUNTS)
+        let rows = sqlx::query(self.pending_counts_query())
             .bind(room.as_str())
             .bind(DeliveryState::Pending.as_str())
             .fetch_all(&self.reader)
@@ -217,7 +227,7 @@ impl Store {
             .iter()
             .map(rows::member_from_row)
             .collect::<StoreResult<Vec<_>>>()?;
-        let pending = sqlx::query(PENDING_COUNTS)
+        let pending = sqlx::query(self.pending_counts_query())
             .bind(id.as_str())
             .bind(DeliveryState::Pending.as_str())
             .fetch_all(&mut *tx)
@@ -231,6 +241,16 @@ impl Store {
             members,
             pending,
         }))
+    }
+
+    /// The query of the pending counts for the gate switch of this store:
+    /// [`PENDING_COUNTS`] (M4) or [`PENDING_COUNTS_GATE`] (M5).
+    fn pending_counts_query(&self) -> &'static str {
+        if self.gate {
+            PENDING_COUNTS_GATE
+        } else {
+            PENDING_COUNTS
+        }
     }
 
     /// The deliveries of the member in `in_turn`, with their messages, in
@@ -940,32 +960,22 @@ const UNDECIDED_OF: &str = concat!(
 );
 
 /// The query of [`Store::refused_of`]: the messages of a sender with a
-/// decision `refuse` at or after a time. It walks the index
-/// `messages_by_sender` of the sender, newest first, from the time
-/// `created_at >= ?` on, and reads the decision of each message by its
-/// primary key. With `LIMIT` the read is bounded: it never reads the
-/// history of the room or of the sender before the bound. A test checks the
-/// plan.
+/// decision `refuse` at or after a time. It reads the partial index
+/// `routing_decisions_refused` (the decisions `refuse` of a room by
+/// `decided_at`, issue 2.1) from the time on, and reads the message of each
+/// decision by its primary key. So it reads only the refusals of the room in
+/// the window, and needs no other bound. A test checks the plan.
 ///
-/// The binds: the room, the sender, the scan bound
-/// (`since - REFUSED_SCAN_SLACK`), `since`.
+/// The binds: the room, `since`, the sender.
 const REFUSED_OF: &str = concat!(
     "SELECT ",
     message_columns!(),
-    " FROM messages m \
-     JOIN routing_decisions d ON d.room_id = m.room_id AND d.seq = m.seq \
-     WHERE m.room_id = ? AND m.from_member = ? AND m.created_at >= ? \
-       AND m.routing_state = 'dismissed' \
-       AND d.action = 'refuse' AND d.decided_at >= ? \
-     ORDER BY m.created_at DESC, m.seq DESC LIMIT 100"
+    " FROM routing_decisions d \
+     JOIN messages m ON m.room_id = d.room_id AND m.seq = d.seq \
+     WHERE d.room_id = ?1 AND d.action = 'refuse' AND d.decided_at >= ?2 \
+       AND m.from_member = ?3 AND m.routing_state = 'dismissed' \
+     ORDER BY m.seq"
 );
-
-/// How long before the window of the refused resend [`Store::refused_of`]
-/// looks for a message. A message refused in the window, but sent more than
-/// this before the window, is not found: the bound keeps the read of each
-/// gated post small. A partial index on the decisions `refuse` (issue 2.1)
-/// can remove the bound.
-pub const REFUSED_SCAN_SLACK: UnixMillis = 24 * 3_600_000;
 
 /// The M5 reads (`docs/design-m5.md`, section 8.2). Issue 1.1 wrote
 /// `waiting_of`, `undecided_of` and `refused_of`. Issue 0.1b wrote
@@ -1019,10 +1029,9 @@ impl Store {
     /// The refused messages of a sender since a time, with their decisions
     /// (the resend rule): each message of `sender` in `room` with a
     /// decision `refuse` whose `decided_at` is `since` or later, in seq
-    /// order. A `dismiss` of M2 to M4 is not a refusal. The read is bounded
-    /// ([`REFUSED_OF`]): a message sent more than [`REFUSED_SCAN_SLACK`]
-    /// before `since` is not read, and at most the 100 newest refused
-    /// messages come.
+    /// order. A `dismiss` of M2 to M4 is not a refusal. The read uses the
+    /// partial index of the refusals ([`REFUSED_OF`]), so it has no other
+    /// bound.
     ///
     /// # Errors
     ///
@@ -1035,17 +1044,11 @@ impl Store {
     ) -> StoreResult<Vec<Message>> {
         let rows = sqlx::query(REFUSED_OF)
             .bind(room.as_str())
-            .bind(sender.as_str())
-            .bind(since.saturating_sub(REFUSED_SCAN_SLACK))
             .bind(since)
+            .bind(sender.as_str())
             .fetch_all(&self.reader)
             .await?;
-        let mut messages = rows
-            .iter()
-            .map(rows::message_from_row)
-            .collect::<StoreResult<Vec<Message>>>()?;
-        messages.sort_by_key(|message| message.seq);
-        Ok(messages)
+        rows.iter().map(rows::message_from_row).collect()
     }
 
     /// The `replace_count` of the open session row of a member. `None`: no
@@ -1671,17 +1674,22 @@ mod tests {
     #[tokio::test]
     async fn pending_counts_uses_the_recipient_index_and_reads_no_room_history() {
         let (_dir, store, _writer) = open().await;
-        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {PENDING_COUNTS}"
-        )))
-        .bind("room")
-        .bind(DeliveryState::Pending.as_str())
-        .fetch_all(&store.reader)
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| rows::get_text(row, "detail").unwrap())
-        .collect();
+        for query in [PENDING_COUNTS, PENDING_COUNTS_GATE] {
+            pending_counts_plan_is_good(&store, query).await;
+        }
+    }
+
+    async fn pending_counts_plan_is_good(store: &Store, query: &str) {
+        let plan: Vec<String> =
+            sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")))
+                .bind("room")
+                .bind(DeliveryState::Pending.as_str())
+                .fetch_all(&store.reader)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| rows::get_text(row, "detail").unwrap())
+                .collect();
         let text = plan.join("\n");
         assert!(
             plan.iter()
@@ -3101,7 +3109,11 @@ mod m5_tests {
         for (query, binds, index) in [
             (WAITING_OF, &["x", "y"][..], "messages_undecided"),
             (UNDECIDED_OF, &["x"][..], "messages_undecided"),
-            (REFUSED_OF, &["x", "y", "0", "0"][..], "messages_by_sender"),
+            (
+                REFUSED_OF,
+                &["x", "0", "y"][..],
+                "routing_decisions_refused",
+            ),
         ] {
             let text = format!("EXPLAIN QUERY PLAN {query}");
             let mut plan = sqlx::query(sqlx::AssertSqlSafe(text));

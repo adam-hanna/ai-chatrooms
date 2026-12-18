@@ -267,12 +267,15 @@ async fn until_stop(mut stop: watch::Receiver<bool>, work: impl std::future::Fut
     }
 }
 
-/// Reads the quiet flag of each room and the state and route of each
-/// member.
+/// Reads the quiet flag and (M5) the count of messages that wait for the
+/// human of each room, and the state and route of each member.
 async fn seed(store: &Store) -> Result<Rules, crate::store::StoreError> {
     let mut rules = Rules::new();
     for room in store.rooms().await? {
         rules.seed_room(&room);
+        // M5 (`docs/design-m5.md`, section 5.5): the count of messages that
+        // wait for the human.
+        rules.seed_needs_human(&room.id, store.needs_human_count(&room.id).await?);
         for member in store.members(&room.id).await? {
             rules.seed_member(&member);
         }

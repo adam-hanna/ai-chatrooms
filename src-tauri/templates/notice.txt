@@ -1,0 +1,17 @@
+# The decision notice (docs/design-m5.md, section 5.4). The hub writes it to
+# the sender of a message at each redirect and each refusal.
+#
+# One line for each case: the key, a colon and a space, then the text. A line
+# that starts with # is a comment. The hub fills {seq} (the decided message),
+# {to} (the members that the message named), {new} (the members of the
+# redirect) and {reason}. {to} and {new} are lists of quoted names, joined
+# with ", ". The reason follows with no change. The texts with the key prefix
+# human_ are for a decision of the human with no reason.
+refuse: Your message #{seq} to {to} was not delivered. Reason: {reason}
+refuse_to_nobody: Your message #{seq} went to no member. Reason: {reason}
+redirect: Your message #{seq} to {to} went to {new} and not to {to}. Reason: {reason}
+redirect_to_nobody: Your message #{seq} went to {new}. Reason: {reason}
+human_refuse: The human dismissed your message #{seq} to {to}.
+human_refuse_to_nobody: The human dismissed your message #{seq}.
+human_redirect: The human sent your message #{seq} to {new} instead of {to}.
+human_redirect_to_nobody: The human sent your message #{seq} to {new}.
