@@ -788,7 +788,6 @@ impl Harness {
                 Arc::clone(&events),
                 ai_chatrooms::hub::HubOptions {
                     clock: Arc::clone(wall) as Arc<dyn WallClock>,
-                    gate: false,
                 },
             ),
             None => ai_chatrooms::hub::spawn_hub(writer, store.clone(), link, Arc::clone(&events)),

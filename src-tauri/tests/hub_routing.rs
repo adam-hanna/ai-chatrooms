@@ -365,7 +365,6 @@ fn start(
         Arc::clone(sink) as Arc<dyn ai_chatrooms::events::EventSink>,
         HubOptions {
             clock: Arc::clone(clock) as Arc<dyn WallClock>,
-            gate: false,
         },
     )
 }

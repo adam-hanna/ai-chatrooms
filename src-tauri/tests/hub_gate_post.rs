@@ -1,21 +1,22 @@
-//! The gate, part 1, through the real hub with the gate switch on
-//! (`docs/design-m5.md`, sections 4.1, 4.2, 5.1, 9.5 and 16; issue 1.1).
+//! The gate, part 1, through the real hub (`docs/design-m5.md`, sections
+//! 4.1, 4.2, 5.1 and 16; issue 1.1).
 //!
-//! Each test runs the real hub task on a temporary database with
-//! `HubOptions.gate: true`, a manual wall clock that the hub and the store
+//! Each test runs the real hub task on a temporary database with a manual
+//! wall clock that the hub and the store
 //! share, a recording `SupervisorLink` and a recording event sink. The test
 //! plays the supervisor: it claims and finishes inputs through the public
 //! API. No test needs a CLI, and no rule of the gate reads the supervisor or
 //! a driver: the link records only the wakes.
 //!
 //! A room with a moderator gets it from `NewRoom.moderator` (section 13.2).
-//! A room with no moderator (a room of an earlier version, rule 7) is made by
-//! a hub with the switch off, and the core then starts again with the switch
-//! on.
+//! A room with no moderator (a room of an earlier version, rule 7) has the
+//! rows of the M4 hub (`common::earlier`), written before the hub starts.
 //!
 //! The pure rules have their own tests in `src/hub/routing.rs` (the
 //! `rule_N_…` tests of each sender and recipient set, and the routing
 //! property) and in `src/hub/guardrails.rs`.
+
+mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -106,7 +107,8 @@ struct Harness {
     link: Arc<Link>,
     sink: Arc<RecordingSink>,
     hub: HubHandle,
-    task: JoinHandle<()>,
+    /// The hub task. The test drops it with the harness.
+    _task: JoinHandle<()>,
     room: Room,
 }
 
@@ -116,7 +118,6 @@ fn spawn(
     link: &Arc<Link>,
     sink: &Arc<RecordingSink>,
     writer: HubWriter,
-    gate: bool,
 ) -> (HubHandle, JoinHandle<()>) {
     spawn_hub_with(
         writer,
@@ -125,12 +126,11 @@ fn spawn(
         Arc::clone(sink) as Arc<dyn EventSink>,
         HubOptions {
             clock: Arc::clone(clock) as Arc<dyn WallClock>,
-            gate,
         },
     )
 }
 
-/// Opens the store in `dir` with the clock of the hub and the switch on.
+/// Opens the store in `dir` with the clock of the hub.
 async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
     Store::open_with_clock(
         &dir.join(DATABASE_FILE),
@@ -138,7 +138,6 @@ async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
     )
     .await
     .unwrap()
-    .with_gate(true)
 }
 
 fn new_agent(name: &str) -> NewAgent {
@@ -174,11 +173,9 @@ impl Harness {
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::new(SystemClock.now());
         let store = open_store(dir.path(), &clock).await;
-        let writer = store.take_hub_writer().unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
-        // A room with no moderator comes from a hub with the switch off.
-        let (hub, task) = spawn(&store, &clock, &link, &sink, writer, moderated);
         let spec = NewRoom {
             name: "gate".into(),
             brief: String::new(),
@@ -198,21 +195,34 @@ impl Harness {
                 },
             }),
         };
-        let snapshot = hub.create_room(spec).await.unwrap();
-        let room = store.room(&snapshot.room.id).await.unwrap().unwrap();
-        let mut h = Self {
+        // A room with no moderator has the rows of an earlier version.
+        let room_id = if moderated {
+            None
+        } else {
+            let now = clock.now();
+            Some(
+                common::earlier::earlier_room(&mut writer, spec.clone(), now)
+                    .await
+                    .id,
+            )
+        };
+        writer.recover().await.unwrap();
+        let (hub, task) = spawn(&store, &clock, &link, &sink, writer);
+        let room_id = match room_id {
+            Some(id) => id,
+            None => hub.create_room(spec).await.unwrap().room.id,
+        };
+        let room = store.room(&room_id).await.unwrap().unwrap();
+        let h = Self {
             dir,
             store,
             clock,
             link,
             sink,
             hub,
-            task,
+            _task: task,
             room,
         };
-        if !moderated {
-            h.restart_with_the_gate_on().await;
-        }
         for member in h.store.members(&h.room.id).await.unwrap() {
             if member.kind == ai_chatrooms::model::MemberKind::Agent {
                 h.hub
@@ -224,27 +234,6 @@ impl Harness {
         h.link.take_wakes();
         h.sink.take();
         h
-    }
-
-    /// A stop and a start of the core with the gate switch on.
-    async fn restart_with_the_gate_on(&mut self) {
-        self.hub.shutdown().await;
-        (&mut self.task).await.unwrap();
-        self.store.close().await;
-        self.store = open_store(self.dir.path(), &self.clock).await;
-        let mut writer = self.store.take_hub_writer().unwrap();
-        writer.set_gate(true);
-        writer.recover().await.unwrap();
-        let (hub, task) = spawn(
-            &self.store,
-            &self.clock,
-            &self.link,
-            &self.sink,
-            writer,
-            true,
-        );
-        self.hub = hub;
-        self.task = task;
     }
 
     async fn member(&self, name: &str) -> Member {

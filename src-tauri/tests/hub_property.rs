@@ -585,7 +585,7 @@ fn launch(
             store,
             link,
             events,
-            HubOptions { clock, gate: false },
+            HubOptions { clock },
         );
         (hub, task, report)
     }

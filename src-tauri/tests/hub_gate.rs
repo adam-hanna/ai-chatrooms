@@ -1,18 +1,22 @@
-//! The gate, part 2, through the real hub with the gate switch on
-//! (`docs/design-m5.md`, sections 4.3, 5.2 to 5.6, 8.2, 16 and 17; issue
-//! 2.1): the gate decision, the decision notice, the finish, the time limit,
-//! Continue and the claim of the moderator.
+//! The gate, part 2, through the real hub (`docs/design-m5.md`, sections
+//! 4.3, 5.2 to 5.6, 8.2, 16 and 17; issue 2.1): the gate decision, the
+//! decision notice, the finish, the time limit, Continue and the claim of
+//! the moderator.
 //!
-//! Each test runs the real hub task on a temporary database with
-//! `HubOptions.gate: true`, a store with the switch on, a manual wall clock
-//! that the hub and the store share, a recording `SupervisorLink` and a
+//! Each test runs the real hub task on a temporary database with a manual
+//! wall clock that the hub and the store share, a recording `SupervisorLink` and a
 //! recording event sink. The test plays the supervisor: it claims and
 //! finishes inputs through the public API. No test needs a CLI, and no rule
 //! of the gate reads the supervisor or a driver.
 //!
 //! A test that needs a stored fact that no command of this issue writes (the
-//! two `replace_count` values of a replaced session, a fault in a write) sets
-//! it on a second connection to the database of the test.
+//! two `replace_count` values of a replaced session, a fault in a write, a
+//! capped message of a room of an earlier version) sets it on a second
+//! connection to the database of the test. A room with no moderator (a room
+//! of an earlier version, rule 7) has the rows of the M4 hub
+//! (`common::earlier`), written before the hub starts.
+
+mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -116,7 +120,6 @@ fn spawn(
     link: &Arc<Link>,
     sink: &Arc<RecordingSink>,
     writer: HubWriter,
-    gate: bool,
 ) -> (HubHandle, JoinHandle<()>) {
     spawn_hub_with(
         writer,
@@ -125,7 +128,6 @@ fn spawn(
         Arc::clone(sink) as Arc<dyn EventSink>,
         HubOptions {
             clock: Arc::clone(clock) as Arc<dyn WallClock>,
-            gate,
         },
     )
 }
@@ -137,7 +139,6 @@ async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
     )
     .await
     .unwrap()
-    .with_gate(true)
 }
 
 fn new_agent(name: &str) -> NewAgent {
@@ -190,14 +191,14 @@ fn refuse(reason: Option<&str>) -> DecisionDraft {
 }
 
 impl Harness {
-    /// A running room with these agents and the moderator `lead`, the gate
-    /// switch on. Each member is `idle`.
+    /// A running room with these agents and the moderator `lead`. Each
+    /// member is `idle`.
     async fn moderated(agents: &[&str], settings: RoomSettings) -> Self {
         Self::start(agents, true, settings).await
     }
 
     /// A running room with these agents and no moderator (a room of an
-    /// earlier version: rule 7), the gate switch on.
+    /// earlier version: rule 7).
     async fn unmoderated(agents: &[&str], settings: RoomSettings) -> Self {
         Self::start(agents, false, settings).await
     }
@@ -207,11 +208,8 @@ impl Harness {
         let clock = ManualClock::new(SystemClock.now());
         let store = open_store(dir.path(), &clock).await;
         let mut writer = store.take_hub_writer().unwrap();
-        writer.set_gate(moderated);
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
-        // A room with no moderator comes from a hub with the switch off.
-        let (hub, task) = spawn(&store, &clock, &link, &sink, writer, moderated);
         let spec = NewRoom {
             name: "gate".into(),
             brief: String::new(),
@@ -231,9 +229,25 @@ impl Harness {
                 },
             }),
         };
-        let snapshot = hub.create_room(spec).await.unwrap();
-        let room = store.room(&snapshot.room.id).await.unwrap().unwrap();
-        let mut h = Self {
+        // A room with no moderator has the rows of an earlier version.
+        let room_id = if moderated {
+            None
+        } else {
+            let now = clock.now();
+            Some(
+                common::earlier::earlier_room(&mut writer, spec.clone(), now)
+                    .await
+                    .id,
+            )
+        };
+        writer.recover().await.unwrap();
+        let (hub, task) = spawn(&store, &clock, &link, &sink, writer);
+        let room_id = match room_id {
+            Some(id) => id,
+            None => hub.create_room(spec).await.unwrap().room.id,
+        };
+        let room = store.room(&room_id).await.unwrap().unwrap();
+        let h = Self {
             dir,
             store,
             clock,
@@ -243,9 +257,6 @@ impl Harness {
             task,
             room,
         };
-        if !moderated {
-            h.restart().await;
-        }
         for member in h.store.members(&h.room.id).await.unwrap() {
             if member.kind == MemberKind::Agent {
                 h.hub
@@ -259,41 +270,23 @@ impl Harness {
         h
     }
 
-    /// A stop and a start of the core with the gate switch on: `recover`,
-    /// then a new hub task.
+    /// A stop and a start of the core: `recover`, then a new hub task.
     async fn restart(&mut self) {
-        self.restart_with(true).await;
-    }
-
-    /// A stop and a start of the core with this value of the gate switch in
-    /// the store, the hub writer and the hub: `recover`, then a new hub task.
-    async fn restart_with(&mut self, gate: bool) {
-        let mut writer = self.stop(gate).await;
+        let mut writer = self.stop().await;
         writer.recover().await.unwrap();
-        let (hub, task) = spawn(
-            &self.store,
-            &self.clock,
-            &self.link,
-            &self.sink,
-            writer,
-            gate,
-        );
+        let (hub, task) = spawn(&self.store, &self.clock, &self.link, &self.sink, writer);
         self.hub = hub;
         self.task = task;
     }
 
-    /// Stops the hub task and opens the store again with this value of the
-    /// switch. Returns its hub writer, with no `recover` and no hub task.
-    async fn stop(&mut self, gate: bool) -> HubWriter {
+    /// Stops the hub task and opens the store again. Returns its hub
+    /// writer, with no `recover` and no hub task.
+    async fn stop(&mut self) -> HubWriter {
         self.hub.shutdown().await;
         (&mut self.task).await.unwrap();
         self.store.close().await;
-        self.store = open_store(self.dir.path(), &self.clock)
-            .await
-            .with_gate(gate);
-        let mut writer = self.store.take_hub_writer().unwrap();
-        writer.set_gate(gate);
-        writer
+        self.store = open_store(self.dir.path(), &self.clock).await;
+        self.store.take_hub_writer().unwrap()
     }
 
     async fn member(&self, name: &str) -> Member {
@@ -697,7 +690,7 @@ async fn no_decision_takes_a_waiting_message_of_the_human() {
 
     // The store: a decision notice to the human writes nothing.
     let (human, lead) = (h.id("human").await, h.id(LEAD).await);
-    let mut writer = h.stop(true).await;
+    let mut writer = h.stop().await;
     let decision = RoutingDecision {
         room_id: h.room.id.clone(),
         seq,
@@ -1832,29 +1825,29 @@ async fn continue_is_refused_while_an_earlier_message_of_the_sender_waits() {
 /// Continue of a capped message of a room with no moderator that names an
 /// active agent: the gate decision `allow` of the human (rule 7; design 9.1,
 /// "As built (issue 2.1)"). A post of rule 7 has no delivery, so the cap
-/// does not hold it: the message was capped with the switch off (a room of
-/// M4). The order rule applies.
+/// does not hold it: only the M4 hub capped such a message (a room of an
+/// earlier version). The order rule applies.
 #[tokio::test]
 async fn continue_of_a_capped_message_of_rule_7_is_the_allow_of_the_human() {
     let settings = RoomSettings {
         depth_cap: 1,
         ..open_settings()
     };
-    let mut h = Harness::unmoderated(&["a", "b"], settings).await;
-    // M4: `b` sends to `a` at depth 1.
-    h.restart_with(false).await;
-    h.agent_post("b", &["a"], "start").await.unwrap();
-    // M5: an earlier message of `a` waits for the human (rule 7).
-    h.restart().await;
+    let h = Harness::unmoderated(&["a", "b"], settings).await;
+    // An earlier message of `a` waits for the human (rule 7).
     let earlier = h.gated("a", &["b"], "earlier").await;
     assert_eq!(h.state(earlier).await, RoutingState::NeedsHuman);
-    // M4: `a` takes "start" and sends at depth 2, over the cap of 1.
-    h.restart_with(false).await;
-    assert!(!h.claim_seqs("a", "cap").await.is_empty());
-    let seq = h.agent_post("a", &["b"], "over the cap").await.unwrap().seq;
+    // The M4 hub capped the next message of `a` to `b`: a stored row that
+    // no command of M5 writes.
+    let seq = h.gated("a", &["b"], "over the cap").await;
+    h.sql(&[format!(
+        "UPDATE messages SET routing_state = 'capped', depth = 2 \
+         WHERE room_id = '{}' AND seq = {seq}",
+        h.room.id
+    )])
+    .await;
     assert_eq!(h.state(seq).await, RoutingState::Capped);
 
-    h.restart().await;
     match h.hub.continue_message(h.room.id.clone(), seq).await {
         Err(HubError::DecideEarlierFirst {
             seq: of,
@@ -1941,7 +1934,6 @@ async fn one_notification_for_a_room_while_messages_wait_for_the_human() {
     // (rule 7). The first one gives the notice; the second gives none.
     let h = Harness::unmoderated(&["a", "b"], open_settings()).await;
     let mut rules = Rules::new();
-    rules.set_gate(true);
     rules.seed_needs_human(&h.room.id, 0);
     let one = h.agent_post("a", &["b"], "one").await.unwrap();
     assert_eq!(one.waiting, Some(WaitReason::NoModerator));
@@ -1963,7 +1955,6 @@ async fn one_notification_for_a_room_while_messages_wait_for_the_human() {
 async fn an_escalation_of_a_finish_and_of_the_time_limit_give_one_notification() {
     let h = Harness::moderated(&["a", "b"], open_settings()).await;
     let mut rules = Rules::new();
-    rules.set_gate(true);
     rules.seed_needs_human(&h.room.id, 0);
     let one = h.gated("a", &["b"], "one").await;
     for input in ["m1", "m2"] {
@@ -2153,7 +2144,6 @@ async fn a_fault_between_the_writes_of_recover_leaves_no_row() {
         h.store.close().await;
         h.store = open_store(h.dir.path(), &h.clock).await;
         let mut writer = h.store.take_hub_writer().unwrap();
-        writer.set_gate(true);
         if name.is_empty() {
             writer.recover().await.unwrap();
         } else {
@@ -2187,82 +2177,4 @@ async fn a_fault_in_the_write_of_the_time_limit_leaves_no_row() {
     })
     .await;
     assert_eq!(h.escalations().await, vec![seq]);
-}
-
-// ---------------------------------------------------------------------------
-// The four store rules with the switch off and on (section 8.2)
-
-/// With the switch off, the claim of the moderator is the M1 claim: each
-/// whole body counts, and no cap of gate items applies.
-#[tokio::test]
-async fn the_claim_of_the_moderator_has_its_m1_form_with_the_switch_off() {
-    let mut h = Harness::moderated(&["a", "b"], open_settings()).await;
-    let mut gated = Vec::new();
-    for index in 0..11 {
-        let body = format!("{index:02}{}", "x".repeat(20 * 1024));
-        gated.push(h.gated("a", &["b"], &body).await);
-    }
-    h.human_post(&[LEAD], "a question for you").await.unwrap();
-    h.restart_with(false).await;
-    // 3 bodies of 20 KiB fit the limit of 64 KiB; a 4th does not.
-    assert_eq!(h.claim_seqs(LEAD, "m1").await, gated[..3].to_vec());
-}
-
-/// With the switch off, `recover` fails a gate delivery at its last attempt
-/// by the M1 rule, and its message stays `needs_routing` with no room
-/// event: the timer of M2 sends it to the human.
-#[tokio::test]
-async fn recover_has_its_m4_form_with_the_switch_off() {
-    let mut h = Harness::moderated(&["a", "b"], open_settings()).await;
-    let seq = h.gated("a", &["b"], "x").await;
-    for input in ["m1", "m2"] {
-        h.claim_seqs(LEAD, input).await;
-        h.finish(
-            LEAD,
-            input,
-            InputOutcome::Retry {
-                count_attempt: true,
-            },
-        )
-        .await;
-    }
-    h.claim_seqs(LEAD, "m3").await;
-    h.restart_with(false).await;
-    assert_eq!(h.gate_row(seq).await.state, DeliveryState::Failed);
-    assert_eq!(h.state(seq).await, RoutingState::NeedsRouting);
-    assert!(h.escalations().await.is_empty());
-}
-
-#[tokio::test]
-async fn the_pending_counts_have_their_m4_form_with_the_switch_off() {
-    let h = Harness::moderated(&["a", "b"], open_settings()).await;
-    let seq = h.gated("a", &["b"], "x").await;
-    h.claim_seqs(LEAD, "m1").await;
-    h.finish(LEAD, "m1", InputOutcome::Done).await;
-    assert!(h.gate_row(seq).await.reflagged);
-    let lead = h.id(LEAD).await;
-    let count = |store: Store| {
-        let lead = lead.clone();
-        let room = h.room.id.clone();
-        async move {
-            store
-                .pending_counts(&room)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|(id, _)| *id == lead)
-                .map_or(0, |(_, n)| n)
-        }
-    };
-    assert_eq!(count(h.store.clone().with_gate(true)).await, 1);
-    assert_eq!(count(h.store.clone().with_gate(false)).await, 0);
-    let snapshot = h
-        .store
-        .clone()
-        .with_gate(false)
-        .room_snapshot(&h.room.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(snapshot.pending.iter().all(|(id, _)| *id != lead));
 }
