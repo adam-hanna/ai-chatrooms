@@ -1,5 +1,5 @@
-//! Tests of the export writers (`docs/design-m4.md`, section 8.1), with
-//! rows made in memory. `tests/export.rs` tests the reads, the file write and
+//! Tests of the export writers (`docs/design-m4.md`, section 8.1; M5:
+//! `docs/design-m5.md`, section 12.1), with rows made in memory. `tests/export.rs` tests the reads, the file write and
 //! the commands with a real store.
 
 use serde_json::{Value, json};
@@ -20,7 +20,12 @@ const SECRET_VENDOR: &str = "marker-vendor-session-91c2";
 const SECRET_STATUS: &str = "marker-status-text-55d1";
 const SECRET_APPROVAL_ID: &str = "marker-approval-id-2b8e";
 const SECRET_INPUT_ID: &str = "marker-input-id-c04f";
-const SECRET_PROMPT: &str = "marker-agent-prompt-6e19";
+
+/// The prompt of an agent (M5: it is in the export, decision P19). It has a
+/// run of three backticks, for the fence rule.
+fn prompt_of(name: &str) -> String {
+    format!("You are {name}.\n```\nrun the tests\n```")
+}
 
 fn room() -> Room {
     Room {
@@ -61,7 +66,11 @@ fn member(id: &str, name: &str, kind: MemberKind, joined: i64) -> Member {
         provider: agent.then(|| ProviderId::from("fake")),
         model: agent.then(|| "fake-model".to_owned()),
         effort: agent.then_some(Effort::Low),
-        prompt: SECRET_PROMPT.to_owned(),
+        prompt: if agent {
+            prompt_of(name)
+        } else {
+            String::new()
+        },
         permission_preset: agent.then_some(PermissionPreset::FullAuto),
         launch_env: LaunchEnv::Native,
         cwd: None,
@@ -254,7 +263,6 @@ fn assert_no_secret(text: &str) {
         SECRET_STATUS,
         SECRET_APPROVAL_ID,
         SECRET_INPUT_ID,
-        SECRET_PROMPT,
         "call-1",
     ] {
         assert!(!text.contains(marker), "{marker} is in the export");
@@ -310,7 +318,26 @@ fn markdown_has_each_part_of_the_export() {
         "{text}"
     );
     assert!(text.contains(EXPORT_WARNING));
-    assert!(text.contains("Format `aichatrooms.room-export`, version 1."));
+    assert!(text.contains("Format `aichatrooms.room-export`, version 2."));
+    // M5: the prompt of each agent, in a fenced block; none for the human.
+    assert!(text.contains(&format!(
+        "## Prompts\n\n### \"impl\"\n\n````\n{}\n````\n",
+        prompt_of("impl")
+    )));
+    assert!(text.contains(&format!(
+        "### \"old\"\n\n````\n{}\n````\n",
+        prompt_of("old")
+    )));
+    assert!(
+        !text[text.find("## Prompts").unwrap()..text.find("## Timeline").unwrap()]
+            .contains("\"human\"")
+    );
+    // The facts of M5: no active moderator in this room, and the counts.
+    assert!(text.contains(
+        "- Moderator: none. Each message of an agent to another agent waits for the human.\n"
+    ));
+    assert!(text.contains("- Turns: 0, of them 0 turns of the moderator\n"));
+    assert!(text.contains("routing timeout 300 s, 120 turns of the moderator in an hour, 5 waiting messages for each agent\n"));
     assert!(text.contains("1.2.3 at 2026-12-14T09:30:05Z"));
     assert!(text.contains("```\nFix the invoice export.\n```\n"));
     // The member table: a quoted, escaped role; the removed member.
@@ -362,7 +389,9 @@ fn json_has_each_part_of_the_export() {
     let text = render(ExportFormat::Json, &export, &pages);
     let value: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["format"], "aichatrooms.room-export");
-    assert_eq!(value["version"], 1);
+    assert_eq!(value["version"], 2);
+    assert_eq!(value["room"]["turnsUsed"], 0);
+    assert_eq!(value["room"]["moderatorTurns"], 0);
     assert_eq!(value["appVersion"], "1.2.3");
     assert_eq!(value["exportedAt"], 1_797_240_605_000_i64);
     assert_eq!(value["room"]["name"], "Billing \"v2\"\nnext");
@@ -373,9 +402,13 @@ fn json_has_each_part_of_the_export() {
     assert_eq!(impl_member["name"], "impl");
     assert_eq!(impl_member["permissionPreset"], "full_auto");
     let keys: Vec<&String> = impl_member.as_object().unwrap().keys().collect();
-    for forbidden in ["tokenHash", "adoptSession", "status", "prompt", "cwd"] {
+    for forbidden in ["tokenHash", "adoptSession", "status", "cwd"] {
         assert!(!keys.iter().any(|key| *key == forbidden), "{forbidden}");
     }
+    // M5 (decision P19): the prompt of each agent; `null` for the human.
+    assert_eq!(impl_member["prompt"], prompt_of("impl"));
+    assert_eq!(value["members"][0]["prompt"], Value::Null);
+    assert_eq!(value["routingDecisions"][0]["noticeSeq"], Value::Null);
     assert_eq!(value["members"][3]["removedAt"], 951_782_500_000_i64);
     assert_eq!(value["messages"][1]["from"], "impl");
     assert_eq!(value["messages"][1]["to"], json!(["human", "review"]));
@@ -518,4 +551,371 @@ fn a_page_that_does_not_move_is_an_error() {
             Err(ExportError::NoProgress(turn)) if turn.as_str() == after
         ));
     }
+}
+
+/// A message of the M5 test: `kind`, `state`, `reply_to` and `depth`.
+fn gated(
+    seq: i64,
+    from: &str,
+    to: &[&str],
+    kind: MessageKind,
+    state: RoutingState,
+    body: &str,
+) -> Message {
+    let mut message = message(seq, from, to, body);
+    message.kind = kind;
+    message.routing_state = state;
+    message.urgent = false;
+    message
+}
+
+/// A decision of the M5 test.
+fn decided(
+    seq: i64,
+    by: &str,
+    action: DecisionAction,
+    to: &[&str],
+    note: Option<&str>,
+    notice_seq: Option<i64>,
+) -> RoutingDecision {
+    RoutingDecision {
+        room_id: RoomId::from("room-1"),
+        seq,
+        decided_by: MemberId::from(by),
+        action,
+        to: to.iter().map(|id| MemberId::from(*id)).collect(),
+        note: note.map(str::to_owned),
+        decided_at: 951_782_402_000 + seq,
+        notice_seq,
+    }
+}
+
+fn room_event(id: i64, at_seq: i64, kind: RoomEventKind) -> RoomEvent {
+    RoomEvent {
+        id,
+        room_id: RoomId::from("room-1"),
+        at_seq,
+        kind,
+        created_at: 951_782_400_000 + id,
+    }
+}
+
+/// A moderated room (`docs/design-m5.md`, sections 4 and 5): each gate
+/// decision of the moderator and of the human with its decision notice,
+/// a message in each state of the gate, and the room events of M5.
+fn moderated_export() -> RoomExport {
+    use MessageKind::{Decision, Fyi, Task};
+    use RoutingState::{
+        Addressed, Capped, Dismissed, NeedsHuman, NeedsRouting, Routed, StoredOnly,
+    };
+    let mut lead = member("m-lead", "lead", MemberKind::Agent, 0);
+    lead.is_moderator = true;
+    lead.permission_preset = Some(PermissionPreset::Ask);
+    lead.worktree_path = Some("/work/repo/.aichatrooms/worktrees/lead".to_owned());
+    lead.branch = Some("aichatrooms/r/lead".to_owned());
+    let mut room = room();
+    room.turns_used = 9;
+    room.moderator_turns = 4;
+    RoomExport {
+        room,
+        members: vec![
+            member("m-human", "human", MemberKind::Human, 0),
+            lead,
+            member("m-a", "a", MemberKind::Agent, 0),
+            member("m-b", "b", MemberKind::Agent, 0),
+            member("m-c", "c", MemberKind::Agent, 0),
+        ],
+        messages: vec![
+            gated(1, "m-human", &["m-a"], Task, Addressed, "start"),
+            gated(2, "m-a", &["m-b"], Task, Routed, "allowed body"),
+            gated(3, "m-a", &["m-b"], Task, Routed, "redirected body"),
+            gated(4, "m-lead", &["m-a"], Decision, Addressed, "notice of #3"),
+            gated(5, "m-a", &["m-b"], Task, Dismissed, "refused body"),
+            gated(6, "m-lead", &["m-a"], Decision, Addressed, "notice of #5"),
+            gated(7, "m-a", &["m-b"], Task, Routed, "sent on by the human"),
+            gated(8, "m-human", &["m-a"], Decision, Addressed, "notice of #7"),
+            gated(
+                9,
+                "m-a",
+                &["m-b"],
+                Task,
+                Dismissed,
+                "dismissed by the human",
+            ),
+            gated(10, "m-human", &["m-a"], Decision, Addressed, "notice of #9"),
+            gated(11, "m-a", &["m-b"], Task, NeedsHuman, "waits for the human"),
+            gated(12, "m-a", &["m-b"], Task, NeedsRouting, "waits for lead"),
+            gated(13, "m-a", &["m-c"], Task, Capped, "too deep"),
+            gated(14, "m-a", &[], Fyi, StoredOnly, "a note"),
+        ]
+        .into_iter()
+        .map(|mut message| {
+            if message.kind == Decision {
+                message.reply_to = Some(message.seq - 1);
+                message.depth = 1;
+            }
+            message
+        })
+        .collect(),
+        decisions: vec![
+            decided(2, "m-lead", DecisionAction::Allow, &["m-b"], None, None),
+            decided(
+                3,
+                "m-lead",
+                DecisionAction::Redirect,
+                &["m-c"],
+                Some("c owns *billing*"),
+                Some(4),
+            ),
+            decided(
+                5,
+                "m-lead",
+                DecisionAction::Refuse,
+                &[],
+                Some("out of scope"),
+                Some(6),
+            ),
+            decided(
+                7,
+                "m-human",
+                DecisionAction::Redirect,
+                &["m-c"],
+                None,
+                Some(8),
+            ),
+            decided(9, "m-human", DecisionAction::Refuse, &[], None, Some(10)),
+        ],
+        events: vec![
+            room_event(
+                1,
+                0,
+                RoomEventKind::EarlierModeratorReplaced {
+                    member: MemberId::from("m-lead"),
+                    worktree_path: Some("/work/repo/.aichatrooms/worktrees/lead".to_owned()),
+                    branch: Some("aichatrooms/r/lead".to_owned()),
+                },
+            ),
+            room_event(
+                2,
+                0,
+                RoomEventKind::ModeratorSet {
+                    member: MemberId::from("m-lead"),
+                    replaced: true,
+                },
+            ),
+            room_event(3, 11, RoomEventKind::RoutingEscalated { seq: 11 }),
+        ],
+    }
+}
+
+/// The text between the heading of message `seq` and the next heading.
+fn block_of(text: &str, seq: i64) -> &str {
+    let start = text
+        .find(&format!("### #{seq} "))
+        .unwrap_or_else(|| panic!("no message #{seq}"));
+    let rest = &text[start + 4..];
+    let end = rest.find("### ").map_or(text.len(), |end| start + 4 + end);
+    &text[start..end]
+}
+
+/// `docs/design-m5.md`, section 12.1: a reader of the Markdown file follows
+/// each gate decision with no app. The decision line is in the block of its
+/// message, with the decider, the action, the targets, the reason and the
+/// number of the decision notice; each waiting state has its meaning; the
+/// room events of M5 name the members.
+#[test]
+fn markdown_shows_each_gate_decision_next_to_its_message() {
+    let export = moderated_export();
+    let text = render(ExportFormat::Markdown, &export, &[Vec::new()]);
+    assert!(text.contains("- Moderator: \"lead\"\n"), "{text}");
+    assert!(text.contains("- Turns: 9, of them 4 turns of the moderator\n"));
+    assert!(text.contains(super::markdown::LEGEND));
+    assert!(text.contains(
+        "| \"lead\" | \"the \\*implementer\\*\" | agent | yes | \"fake\" | \"fake-model\" | low | ask | \"aichatrooms/r/lead\" | \"/work/repo/.aichatrooms/worktrees/lead\" | #0 | - |"
+    ));
+    assert!(text.contains(&format!(
+        "### \"lead\"\n\n````\n{}\n````\n",
+        prompt_of("lead")
+    )));
+
+    let expect = [
+        (
+            2,
+            "routing routed",
+            "*#2 gate decision by \"lead\": allow to \"b\" (",
+        ),
+        (
+            3,
+            "routing routed",
+            "*#3 gate decision by \"lead\": redirect to \"c\", reason \"c owns \\*billing\\*\", decision notice #4 (",
+        ),
+        (
+            5,
+            "routing dismissed",
+            "*#5 gate decision by \"lead\": refuse, reason \"out of scope\", decision notice #6 (",
+        ),
+        (
+            7,
+            "routing routed",
+            "*#7 gate decision by \"human\": redirect to \"c\", no reason, decision notice #8 (",
+        ),
+        (
+            9,
+            "routing dismissed",
+            "*#9 gate decision by \"human\": refuse, no reason, decision notice #10 (",
+        ),
+    ];
+    for (seq, state, line) in expect {
+        let block = block_of(&text, seq);
+        assert!(block.contains(state), "#{seq}: {block}");
+        assert!(block.contains(line), "#{seq}: {block}");
+    }
+    // The body of a refused message: the export is the view of the human.
+    assert!(block_of(&text, 5).contains("```\nrefused body\n```\n"));
+    // Each decision notice names the message that it is about.
+    for (seq, from, on) in [
+        (4, "lead", 3),
+        (6, "lead", 5),
+        (8, "human", 7),
+        (10, "human", 9),
+    ] {
+        let block = block_of(&text, seq);
+        assert!(
+            block.starts_with(&format!("### #{seq} \"{from}\" to \"a\" (decision)\n")),
+            "{block}"
+        );
+        assert!(
+            block.contains(&format!("decision notice on #{on}, depth 1")),
+            "{block}"
+        );
+    }
+    for (seq, state) in [
+        (
+            11,
+            "routing needs_human (waiting for a decision: the human is asked)",
+        ),
+        (12, "routing needs_routing (waiting for the moderator)"),
+        (13, "routing capped (held by the depth cap)"),
+        (14, "routing stored_only (stored only: no agent got it)"),
+    ] {
+        let block = block_of(&text, seq);
+        assert!(block.contains(state), "#{seq}: {block}");
+        assert!(!block.contains("decision by"), "#{seq}: {block}");
+    }
+    assert!(block_of(&text, 1).contains("routing addressed*\n"));
+    // The room events of M5, with the names of the members.
+    assert!(text.contains("*#0 room event: moderator\\_set, member \"lead\", replaced true ("));
+    let earlier = text
+        .lines()
+        .find(|line| line.contains("earlier\\_moderator\\_replaced"))
+        .unwrap();
+    for part in [
+        "member \"lead\"",
+        "worktreePath \"/work/repo/.aichatrooms/worktrees/lead\"",
+        "branch \"aichatrooms/r/lead\"",
+    ] {
+        assert!(earlier.contains(part), "{earlier}");
+    }
+    assert!(block_of(&text, 11).contains("*#11 room event: routing\\_escalated, seq 11 ("));
+    assert_no_secret(&text);
+}
+
+/// The JSON form of the same room: version 2, the prompts, each decision
+/// with `noticeSeq`, the kind `decision`, and the room events of M5.
+#[test]
+fn json_has_each_gate_decision_and_the_m5_rows() {
+    let export = moderated_export();
+    let value: Value =
+        serde_json::from_str(&render(ExportFormat::Json, &export, &[Vec::new()])).unwrap();
+    assert_eq!(value["version"], 2);
+    assert_eq!(value["room"]["turnsUsed"], 9);
+    assert_eq!(value["room"]["moderatorTurns"], 4);
+    let lead = &value["members"][1];
+    assert_eq!(lead["isModerator"], true);
+    assert_eq!(lead["permissionPreset"], "ask");
+    assert_eq!(lead["prompt"], prompt_of("lead"));
+    assert_eq!(lead["branch"], "aichatrooms/r/lead");
+    let decisions = value["routingDecisions"].as_array().unwrap();
+    let fields = |key: &str| -> Vec<Value> {
+        decisions
+            .iter()
+            .map(|decision| decision[key].clone())
+            .collect()
+    };
+    assert_eq!(
+        fields("seq"),
+        [json!(2), json!(3), json!(5), json!(7), json!(9)]
+    );
+    assert_eq!(
+        fields("action"),
+        [
+            json!("allow"),
+            json!("redirect"),
+            json!("refuse"),
+            json!("redirect"),
+            json!("refuse")
+        ]
+    );
+    assert_eq!(
+        fields("decidedBy"),
+        [
+            json!("lead"),
+            json!("lead"),
+            json!("lead"),
+            json!("human"),
+            json!("human")
+        ]
+    );
+    assert_eq!(
+        fields("to"),
+        [
+            json!(["b"]),
+            json!(["c"]),
+            json!([]),
+            json!(["c"]),
+            json!([])
+        ]
+    );
+    assert_eq!(
+        fields("note"),
+        [
+            Value::Null,
+            json!("c owns *billing*"),
+            json!("out of scope"),
+            Value::Null,
+            Value::Null
+        ]
+    );
+    assert_eq!(
+        fields("noticeSeq"),
+        [Value::Null, json!(4), json!(6), json!(8), json!(10)]
+    );
+    let messages = value["messages"].as_array().unwrap();
+    assert_eq!(messages[3]["kind"], "decision");
+    assert_eq!(messages[3]["replyTo"], 3);
+    assert_eq!(messages[4]["body"], "refused body");
+    let states: Vec<&str> = messages
+        .iter()
+        .map(|message| message["routingState"].as_str().unwrap())
+        .collect();
+    for state in [
+        "needs_human",
+        "needs_routing",
+        "capped",
+        "stored_only",
+        "dismissed",
+        "routed",
+    ] {
+        assert!(states.contains(&state), "{state}");
+    }
+    let events = value["roomEvents"].as_array().unwrap();
+    assert_eq!(events[0]["kind"]["type"], "earlier_moderator_replaced");
+    assert_eq!(
+        events[0]["kind"]["worktreePath"],
+        "/work/repo/.aichatrooms/worktrees/lead"
+    );
+    assert_eq!(
+        events[1]["kind"],
+        json!({ "type": "moderator_set", "member": "m-lead", "replaced": true })
+    );
 }

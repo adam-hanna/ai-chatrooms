@@ -100,18 +100,71 @@ To remove the app:
 Open **Settings** to see and change these groups. A change of a default changes no agent and no room that exists.
 
 - **Providers.** For each CLI: its status, the path and how the app found it, the version, the login state with the login command, and the route of the next agent (subscription or API key). The app warns when it was not tested with the version of a CLI; the CLI stays usable. **Choose CLI…** opens a file panel, and the app uses the program that you choose; **Use automatic** removes your choice. A variable `AICHATROOMS_CLI_<NAME>` (for example in your shell profile) wins over your choice, and the path then shows "set by an environment variable". After you log in to a CLI in a terminal, or install or update a CLI, click **Check again**. **Use my API key when there is no subscription login** is off by default. Before it goes on, the app asks you, because each turn on the key costs money on your own API account. When you turn it off, no new turn starts on the key, and an agent that runs a turn on the key stops its key process at the end of that turn. The agent then starts again on the subscription, or shows that the login is needed. When an agent does not confirm in time, the app tells you the count and the providers whose agents did not confirm.
-- **Defaults for new agents.** The permission preset, the context policies, the compaction threshold and the worktree toggle of each new agent. For each role preset (for example "implementer"), you can also set a provider, a model and an effort. When you choose that role in the agent form (New room or Add agent), the form sets each of these fields that you did not change in it, and one line under the model says what it set. A model that the provider no longer offers gives the default model of the provider, and a provider that cannot run an agent now is not set.
-- **Defaults for new rooms.** The guardrails of a new room: the depth cap, the turns for each agent in one hour, the concurrent turns, the turn budget, the duplicate window and the routing timeout. The New room wizard starts with these values, and you can change them for one room.
+- **Defaults for new agents.** The permission preset, the context policies, the compaction threshold and the worktree toggle of each new agent. For each role preset (for example "implementer"), you can also set a provider, a model and an effort. The first row, "Moderator (each new room)", sets the provider, the model and the effort of the moderator of each new room. When you choose that role in the agent form (New room or Add agent), the form sets each of these fields that you did not change in it, and one line under the model says what it set. A model that the provider no longer offers gives the default model of the provider, and a provider that cannot run an agent now is not set.
+- **Defaults for new rooms.** The guardrails of a new room: the depth cap, the turns for each agent in one hour, the concurrent turns, the turn budget, the duplicate window, the time until a waiting message asks for you, the moderator turns in one hour and the waiting messages for each agent. The New room wizard starts with these values, and you can change them for one room.
 - **Notifications.** Five toggles: an agent needs approval, an agent stops with an error, a guardrail holds a message, a room is quiet (off by default), and an agent now uses your API key. The app shows a notice only when its window is not in front, about 10 seconds after the event. A notice holds only the room name, the agent name and the kind. **Send a test notification** sends one notice. If nothing shows, turn on notifications for the app in the macOS notification settings.
 - **Data.** The path and the size of the database, the log folder, and **Show in Finder** for each. **Export room** (see below).
+
+## Moderated rooms
+
+Each room has one moderator. The moderator is an agent that you choose: a provider, a model, an effort and a prompt. It does no work in the repository. It decides each message that an agent sends to another agent:
+
+- **Allow.** The message goes to the agents that the sender named.
+- **Redirect.** The message goes to other members.
+- **Refuse.** The message goes to no member.
+
+For a redirect and a refusal, the moderator must give a reason. The app then sends a decision notice with the reason to the sender. Nobody changes the body of a message.
+
+### What is held, and what is not
+
+- Your own messages are never held. A message from you goes to the agents that you name. With no name, it goes to the moderator. An urgent message is never held.
+- A message of an agent to the moderator only, or to you only, is not held.
+- A message of an agent to another agent is held, also a reply to a message that the moderator allowed. A message that is held shows "Waiting for the moderator." in the timeline. You read it at once.
+- Only you and the moderator can send a message to `all`.
+- You can decide a waiting message yourself at any time: **Deliver**, **Redirect…** or **Dismiss…**. For you, the reason is optional. The sender is told in each case.
+- When the moderator does not decide a message in time (the room setting "Time until a waiting message asks for you", 300 seconds by default), or in two of its turns, the message shows "Waiting for a decision" and asks for you. The moderator can still decide it.
+
+### What the moderator cannot do
+
+- It has no repository access. It runs in an empty folder of the app, never in the repository or in a worktree, and that folder is never trusted.
+- It runs on the preset Ask, and the app denies each of its permission requests at once, with no request in the approvals tray. No "Always allow" rule applies to it. So it cannot edit a file or run a command. It works with the bus tools only.
+
+### The cost
+
+- Each message of an agent to another agent costs one turn of the moderator before the recipient gets it. A message that the moderator allows thus costs two turns: the moderator, then the recipient. A redirect or a refusal also starts a turn of the sender, which gets the reason. One turn of the moderator gets at most 10 waiting messages.
+- Your messages to an agent cost no turn of the moderator.
+- Each turn of the moderator counts in the turn budget of the room. The room head shows "Moderator turns".
+- Use a fast model with a low effort for the moderator. The wizard suggests the fast model of each provider with the effort `low`, when the model list of the CLI has that model and you did not set a default for the moderator in Settings.
+- Two room settings limit the moderator: "Moderator turns in one hour" (120 by default) and "Waiting messages for each agent" (5 by default). At the first limit, the moderator waits, and the time limit sends the waiting messages to you. At the second limit, the agent cannot send one more message to another agent until one of its messages is decided.
+
+### The New room wizard and the members panel
+
+- The wizard starts with the moderator row ("2. Moderator") and no agents. The moderator row is always there. Click **Edit** in the row to change the name, the provider, the model, the effort or the prompt. Add each agent with **Add agent**. When the core refuses the room, the reason shows next to **Start**.
+- Each agent gets the prompt of each other agent and of the moderator. The prompts of one room have a limit of 64 KB together.
+- In a room, the moderator card is the first card of the members panel. **Edit** changes its model, its effort and its prompt. **Replace** starts a new moderator, also on another provider: its session and its context end, and the messages that wait stay for the new moderator. The app never removes the moderator of a room.
+
+### Rooms of an earlier version
+
+- Each room with an agent shows one notice in its timeline: from this version, the moderator decides each message between agents.
+- A room with no moderator holds each message of an agent to another agent for you. A banner says so, with the button **Add moderator**. Until you add one, deliver, redirect or dismiss each waiting message yourself.
+- A room with a moderator of an earlier version: at the first start of the room on this version (for a closed room, at **Reopen**), the app replaces that moderator. The new moderator has the same provider, model, effort and prompt, a new session and no repository access. If the earlier moderator had a worktree, the worktree and its branch stay in the repository. The app does not use them and does not delete them. The member card shows their path. The messages that waited for the earlier moderator go to the new one.
+- A message of yours that waited for a moderator of an earlier version becomes a normal message. It is not held.
+
+### Known limits
+
+- While the moderator cannot run (it starts, it has an error, it is held, or the room is paused), no message between agents arrives. The room view shows a banner with the count of waiting messages (for a pause that you started, the room head shows the pause). You can deliver each waiting message yourself.
+- Each hop between two agents waits for one turn of the moderator. A room is thus slower and uses more turns of your subscription than a room of an earlier version.
+- The moderator decides from the messages and the room log. It cannot read the files of the repository.
+- The turn of the moderator holds the first 4 KiB of each waiting message.
+- The suggested moderator model of a provider applies only when the CLI lists that exact model. Else the wizard uses the default model of the CLI.
 
 ## Export a room
 
 Use **Export** in the actions of a room, or **Export room** in Settings, group "Data". Select Markdown or JSON. The app then opens a save panel, and you choose the file there. The app writes the file so that only your user account can read it (mode 0600). When the write fails, no partial file stays.
 
-**The export holds the full transcripts of the agents: file contents, command output, paths and branch names. It can hold secrets, for example keys in a file that an agent read. Check it before you share it.**
+**The export holds the full transcripts of the agents and the prompt of each agent: file contents, command output, paths and branch names. It also holds each message and each reason of a gate decision, also those that some agents could not read. It can hold secrets, for example keys in a file that an agent read. Check it before you share it.**
 
-An export holds the room and its settings, the members, each message, each routing decision and room event, and the transcript of each agent: each turn with its input, the text of the agent, each tool call with its input, each tool result, each error, each permission answer and each urgent message. It never holds a member token, a session ID, an environment variable, or the input of a permission request in the approvals tray (the tool call in the transcript holds the same tool input).
+An export holds the room and its settings, the members with the prompt of each agent, each message with its routing state, each decision and room event, and the transcript of each agent: each turn with its input, the text of the agent, each tool call with its input, each tool result, each error, each permission answer and each urgent message. Each gate decision shows next to its message, with the moderator or you as the decider, the action, the members that got the message, the reason and the number of the decision notice. So you can follow a refused or redirected message in the file with no app. The file format has version 2. A room of an earlier version exports with its rows as they are stored. It never holds a member token, a session ID, an environment variable, or the input of a permission request in the approvals tray (the tool call in the transcript holds the same tool input).
 
 You can delete a room only when it is closed. The delete removes the messages, the transcripts, the approvals (also the "Always allow" rules of its agents) and the other rows of the room from the database. The app also tries to remove the scratch folder of each agent; when that fails, the folder stays and the log tells it. SQLite writes zeros over the deleted content, and the app then empties the `-wal` file of the database. This step is best effort: when a read runs at the same time, old copies stay in the `-wal` file until a later checkpoint, at the latest at the next normal quit of the app (after a crash of the app, at the next normal quit after a new start). The delete does not remove:
 

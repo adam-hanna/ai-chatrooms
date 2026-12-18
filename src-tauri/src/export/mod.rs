@@ -1,10 +1,20 @@
 //! Room export as Markdown or JSON (`docs/design-m4.md`, section 8; PRD
-//! 11.8, 12; decision 5).
+//! 11.8, 12; decision 5). M5 (`docs/design-m5.md`, section 12.1, decision
+//! P19): [`FORMAT_VERSION`] 2.
 //!
 //! The export holds the timeline of a room **and the full transcripts** of
 //! its agents. A transcript holds tool inputs and outputs, for example the
 //! content of files and the output of commands, so it can hold secrets
 //! ([`EXPORT_WARNING`]).
+//!
+//! The export is the view of the human. It holds the prompt of each agent,
+//! each message with its routing state, and each gate decision with its
+//! decider, its action, its targets, its reason and the `seq` of its
+//! decision notice. It thus also holds messages and reasons that some agents
+//! could not read: a message that the moderator refused, and a decision
+//! notice that only its addressee, the moderator and the human read. The
+//! rows of an earlier version (M2 to M4 decisions, a room with no moderator)
+//! are written as they are stored.
 //!
 //! What never goes into an export: a member token or its hash, an
 //! environment value, a session ID (the row ID and the vendor ID), the
@@ -41,8 +51,10 @@ use crate::store::{RoomExport, Store, StoreError, TurnEventRow, TurnExport};
 /// The value of the field `format` of an export.
 pub const FORMAT_NAME: &str = "aichatrooms.room-export";
 
-/// The value of the field `version` of an export.
-pub const FORMAT_VERSION: u32 = 1;
+/// The value of the field `version` of an export. Version 2 (M5) adds
+/// `prompt` to each agent row, `noticeSeq` to each decision, and the counts
+/// of turns to the room. The other fields of version 1 stay.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// The turns of one read of the transcripts (section 8.1).
 pub const PAGE_TURNS: u32 = 100;
@@ -51,11 +63,14 @@ pub const PAGE_TURNS: u32 = 100;
 /// (`.aichatrooms-export.<16 hex digits>.part`, in the folder of the target).
 pub const TEMP_PREFIX: &str = ".aichatrooms-export.";
 
-/// The warning of section 8.2. The Export control shows it before the save
-/// panel opens, and the README has the same text.
-pub const EXPORT_WARNING: &str = "The export holds the full transcripts of the agents: file \
-     contents, command output, paths and branch names. It can hold secrets, for example keys \
-     in a file that an agent read. Check it before you share it.";
+/// The warning of section 8.2 (M5: `docs/design-m5.md`, section 12.1). The
+/// Export control shows it before the save panel opens, the Markdown export
+/// has it at the top, and the README has the same text.
+pub const EXPORT_WARNING: &str = "The export holds the full transcripts of the agents and the \
+     prompt of each agent: file contents, command output, paths and branch names. It also holds \
+     each message and each reason of a gate decision, also those that some agents could not \
+     read. It can hold secrets, for example keys in a file that an agent read. Check it before \
+     you share it.";
 
 /// An error of an export.
 #[derive(Debug, thiserror::Error)]

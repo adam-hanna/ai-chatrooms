@@ -2,9 +2,16 @@
 //!
 //! - A heading with the room name, the warning of section 8.2, the room
 //!   facts and the brief, then a member table.
+//! - M5 (`docs/design-m5.md`, section 12.1): `## Prompts`, with the prompt of
+//!   each agent in a fenced block.
 //! - The timeline: each message as `### #41 "impl" to "reviewer" (task)`
-//!   with its body in a fenced block, and each routing decision and room
-//!   event as one italic line at its seq.
+//!   with its routing state and its body in a fenced block, and each routing
+//!   decision and room event as one italic line at its seq. A decision comes
+//!   right after its message. A gate decision of M5 names its decider, its
+//!   action, its targets, its reason and the number of its decision notice,
+//!   so that a reader can follow a refused or redirected message with no
+//!   app. A state in which a message waits or got no delivery has its meaning
+//!   in words (`docs/design-m5.md`, section 4.2).
 //! - `## Transcripts`: one `### "impl"` for each agent, one
 //!   `#### Turn 3 (delivery, completed, <time>)` for each turn, the input in
 //!   a fenced block, a tool call as one line with the tool name and its
@@ -20,7 +27,10 @@
 use std::fmt::Write as _;
 
 use super::{Cursor, EXPORT_WARNING, FORMAT_NAME, FORMAT_VERSION, Header, Item, Names, Writer};
-use crate::model::{Member, MemberId, Message, RoomEvent, RoutingDecision, Seq};
+use crate::model::{
+    DecisionAction, Member, MemberId, MemberKind, Message, MessageKind, RoomEvent, RoutingDecision,
+    RoutingState, Seq,
+};
 use crate::store::{RoomExport, TurnExport};
 use crate::supervisor::turn_input::quote;
 
@@ -80,31 +90,55 @@ impl MarkdownWriter {
         }
         let _ = write!(out, " ({})\n\n", message.kind.as_str());
         let mut facts = vec![super::utc_time(message.created_at)];
-        if let Some(reply_to) = message.reply_to {
-            facts.push(format!("reply to #{reply_to}"));
+        match message.reply_to {
+            Some(reply_to) if message.kind == MessageKind::Decision => {
+                facts.push(format!("decision notice on #{reply_to}"));
+            }
+            Some(reply_to) => facts.push(format!("reply to #{reply_to}")),
+            None => {}
         }
         facts.push(format!("depth {}", message.depth));
         if message.urgent {
             facts.push("urgent".to_owned());
         }
-        facts.push(format!("routing {}", message.routing_state.as_str()));
+        facts.push(routing(message.routing_state));
         let _ = write!(out, "*{}*\n\n", facts.join(", "));
         out.push_str(&fenced(&message.body, ""));
         out.push('\n');
     }
 
+    /// One decision line. A gate decision of M5 (`allow`, `redirect`,
+    /// `refuse`) has its reason and its decision notice; a decision of M2 to
+    /// M4 (`route`, `reply`, `dismiss`) keeps the form of M4, with its note.
     fn decision(&self, out: &mut String, decision: &RoutingDecision) {
+        let gate = matches!(
+            decision.action,
+            DecisionAction::Allow | DecisionAction::Redirect | DecisionAction::Refuse
+        );
         let mut line = format!(
-            "#{} decision by {}: {}",
+            "#{} {} by {}: {}",
             decision.seq,
+            if gate { "gate decision" } else { "decision" },
             self.name(&decision.decided_by),
             decision.action.as_str()
         );
         if !decision.to.is_empty() {
             let _ = write!(line, " to {}", self.names(&decision.to));
         }
-        if let Some(note) = &decision.note {
-            let _ = write!(line, ", note {}", inline(&quote(note)));
+        match (&decision.note, gate) {
+            (Some(note), true) => {
+                let _ = write!(line, ", reason {}", inline(&quote(note)));
+            }
+            (Some(note), false) => {
+                let _ = write!(line, ", note {}", inline(&quote(note)));
+            }
+            (None, true) if decision.action != DecisionAction::Allow => {
+                line.push_str(", no reason");
+            }
+            (None, _) => {}
+        }
+        if let Some(notice) = decision.notice_seq {
+            let _ = write!(line, ", decision notice #{notice}");
         }
         let _ = write!(
             out,
@@ -252,11 +286,29 @@ impl Writer for MarkdownWriter {
                 .map_or_else(|| "HEAD".to_owned(), |branch| inline(&quote(branch)))
         );
         let _ = writeln!(out, "- Created: {}", super::utc_time(room.created_at));
+        let moderator = export.members.iter().find(|member| {
+            member.is_moderator && member.kind == MemberKind::Agent && member.removed_at.is_none()
+        });
+        match moderator {
+            Some(member) => {
+                let _ = writeln!(out, "- Moderator: {}", inline(&quote(&member.name)));
+            }
+            None => out.push_str(
+                "- Moderator: none. Each message of an agent to another agent waits for the \
+                 human.\n",
+            ),
+        }
+        let _ = writeln!(
+            out,
+            "- Turns: {}, of them {} turns of the moderator",
+            room.turns_used, room.moderator_turns
+        );
         let settings = &room.settings;
         let _ = write!(
             out,
             "- Guardrails: depth cap {}, {} turns for each agent in an hour, {} concurrent turns, \
-             turn budget {}, duplicate window {} s, routing timeout {} s\n\n",
+             turn budget {}, duplicate window {} s, routing timeout {} s, {} turns of the \
+             moderator in an hour, {} waiting messages for each agent\n\n",
             settings.depth_cap,
             settings.turns_per_agent_per_hour,
             settings.concurrent_turns,
@@ -264,7 +316,9 @@ impl Writer for MarkdownWriter {
                 .turn_budget
                 .map_or_else(|| "none".to_owned(), |budget| budget.to_string()),
             settings.duplicate_window_secs,
-            settings.routing_timeout_secs
+            settings.routing_timeout_secs,
+            settings.moderator_turns_per_hour,
+            settings.waiting_per_agent
         );
         out.push_str("### Brief\n\n");
         if room.brief.is_empty() {
@@ -283,9 +337,12 @@ impl Writer for MarkdownWriter {
             out.push_str(&member_row(member));
         }
         out.push('\n');
+        prompts(&mut out, &export.members);
         out.push_str("## Timeline\n\n");
         if export.messages.is_empty() && export.events.is_empty() {
             out.push_str("*No messages.*\n\n");
+        } else {
+            out.push_str(LEGEND);
         }
         let mut decisions = export.decisions.iter().peekable();
         let mut events = export.events.iter().peekable();
@@ -329,6 +386,50 @@ impl Writer for MarkdownWriter {
         self.open_agents(&mut out, &rest);
         self.close_agent(&mut out);
         out
+    }
+}
+
+/// The text under `## Timeline` of a room with messages.
+pub(crate) const LEGEND: &str = "Each message shows its routing state. A decision is the italic line right \
+     after its message. A gate decision names the decider (the moderator or the human), the action \
+     (allow, redirect or refuse), the members that got the message, the reason, and the number of \
+     the decision notice: the message of the kind `decision` that told the sender.\n\n";
+
+/// The routing state of a message. A state in which the message waits or
+/// got no delivery has its meaning (`docs/design-m5.md`, section 4.2).
+fn routing(state: RoutingState) -> String {
+    let meaning = match state {
+        RoutingState::StoredOnly => "stored only: no agent got it",
+        RoutingState::NeedsRouting => "waiting for the moderator",
+        RoutingState::NeedsHuman => "waiting for a decision: the human is asked",
+        RoutingState::Capped => "held by the depth cap",
+        RoutingState::Addressed
+        | RoutingState::Routed
+        | RoutingState::Dismissed
+        | RoutingState::Answered => return format!("routing {}", state.as_str()),
+    };
+    format!("routing {} ({meaning})", state.as_str())
+}
+
+/// `## Prompts`: the prompt of each agent, also of a removed one, in a
+/// fenced block (decision P19).
+fn prompts(out: &mut String, members: &[Member]) {
+    out.push_str("## Prompts\n\n");
+    let agents: Vec<&Member> = members
+        .iter()
+        .filter(|member| member.kind != MemberKind::Human)
+        .collect();
+    if agents.is_empty() {
+        out.push_str("*No agents.*\n\n");
+    }
+    for member in agents {
+        let _ = write!(out, "### {}\n\n", inline(&quote(&member.name)));
+        if member.prompt.is_empty() {
+            out.push_str("*No prompt.*\n\n");
+        } else {
+            out.push_str(&fenced(&member.prompt, ""));
+            out.push('\n');
+        }
     }
 }
 
