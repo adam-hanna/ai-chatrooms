@@ -73,7 +73,7 @@ describe("Add agent, Existing session", () => {
     const onAddAgent = vi.fn<(member: NewMember) => Promise<void>>(() => Promise.resolve());
     renderPanel({ onAddAgent });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
-    const form = within(screen.getByRole("region", { name: "Add agent" }));
+    const form = within(screen.getByRole("dialog", { name: "Add agent" }));
     await settle(() => fireEvent.click(form.getByLabelText("Existing session")));
     fireEvent.change(form.getByLabelText("Name"), { target: { value: "old" } });
     fireEvent.click(within(form.getByRole("group", { name: /Sessions/ })).getByRole("radio"));
@@ -93,7 +93,7 @@ describe("Add agent, Existing session", () => {
     const onAddAgent = vi.fn<(member: NewMember) => Promise<void>>(() => Promise.resolve());
     renderPanel({ onAddAgent });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
-    const form = within(screen.getByRole("region", { name: "Add agent" }));
+    const form = within(screen.getByRole("dialog", { name: "Add agent" }));
     fireEvent.change(form.getByLabelText("Name"), { target: { value: "fresh" } });
     await settle(() => fireEvent.click(form.getByRole("button", { name: "Add agent" })));
     expect(onAddAgent.mock.calls[0]?.[0].adopt).toBeNull();
@@ -115,7 +115,7 @@ describe("Add agent, the worktree default (docs/design-m3.md, section 12)", () =
     const onAddAgent = vi.fn<(member: NewMember) => Promise<void>>(() => Promise.resolve());
     renderPanel({ onAddAgent, ...change });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
-    const form = within(screen.getByRole("region", { name: "Add agent" }));
+    const form = within(screen.getByRole("dialog", { name: "Add agent" }));
     const box = form.getByLabelText("Own git worktree") as HTMLInputElement;
     const checked = box.checked;
     fireEvent.change(form.getByLabelText("Name"), { target: { value: "wt" } });
@@ -153,7 +153,7 @@ describe("Add agent, a refused adoption", () => {
     );
     renderPanel({ onAddAgent });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
-    const form = within(screen.getByRole("region", { name: "Add agent" }));
+    const form = within(screen.getByRole("dialog", { name: "Add agent" }));
     await settle(() => fireEvent.click(form.getByLabelText("Existing session")));
     fireEvent.change(form.getByLabelText("Name"), { target: { value: "old" } });
     fireEvent.click(within(form.getByRole("group", { name: /Sessions/ })).getByRole("radio"));
@@ -163,7 +163,7 @@ describe("Add agent, a refused adoption", () => {
       screen.getByText("the app already uses this session; choose another session"),
     ).toBeTruthy();
     // The form stays, with the choice.
-    expect(screen.getByRole("region", { name: "Add agent" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "Add agent" })).toBeTruthy();
   });
 });
 
@@ -171,7 +171,7 @@ describe("the Edit dialog", () => {
   test("name, provider and worktree are read-only; the rules show", async () => {
     renderPanel();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    const form = within(screen.getByRole("region", { name: "Edit impl" }));
+    const form = within(screen.getByRole("dialog", { name: "Edit impl" }));
     expect((form.getByLabelText("Name") as HTMLInputElement).readOnly).toBe(true);
     expect((form.getByLabelText("Provider") as HTMLSelectElement).disabled).toBe(true);
     expect((form.getByLabelText("Own git worktree") as HTMLInputElement).disabled).toBe(true);
@@ -186,7 +186,7 @@ describe("the Edit dialog", () => {
     const onEdit = vi.fn(() => Promise.resolve());
     renderPanel({ onEdit });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    const form = within(screen.getByRole("region", { name: "Edit impl" }));
+    const form = within(screen.getByRole("dialog", { name: "Edit impl" }));
     fireEvent.change(form.getByLabelText("Permission preset"), { target: { value: "ask" } });
     fireEvent.change(form.getByLabelText("When the context is full"), {
       target: { value: "manual" },
@@ -202,14 +202,14 @@ describe("the Edit dialog", () => {
   test("Escape in the Remove question closes only the question", async () => {
     renderPanel();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
-    const dialog = within(screen.getByRole("region", { name: "Edit impl" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Edit impl" }));
     const remove = dialog.getByRole("button", { name: "Remove the rule for Bash" });
     fireEvent.click(remove);
     await settle();
     // The focus is on Cancel of the question.
     fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
     await settle();
-    expect(screen.getByRole("region", { name: "Edit impl" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "Edit impl" })).toBeTruthy();
     expect(dialog.queryByRole("group", { name: "Remove the rule" })).toBeNull();
     expect(document.activeElement).toBe(remove);
   });

@@ -1425,15 +1425,29 @@ The card has no trust mark: the trust of the repository settings stays in the ro
 ### 15.7 Component contracts
 
 ```ts
-// src/features/agentForm/AgentDialog.tsx (new)
+// src/features/agentForm/AgentDialog.tsx (new; issue 2.3 added the optional fields)
+// roomPromptBytes: the bytes of the prompts of the OTHER active agents of the room (or the
+// wizard), with the moderator. The form adds its own prompt for the size line.
+// onSubmit: the caller checks its value first (with an error it shows the errors and
+// resolves with no call); a rejection is an error of the core, shown in the dialog; after
+// a call that succeeded the caller closes the dialog. The moderator kind checks its own value.
+type AgentDialogCommon = {
+  title: string; roomPromptBytes: number; onSubmit(): Promise<void>; onClose(): void;
+  returnFocus: RefObject<HTMLElement | null>[];
+  submitLabel?: string;      // with no value: by the use of 15.2 ("Done" for the wizard list row)
+  failurePrefix?: string;    // for example "The agent was not added:"
+  submitBlocked?: boolean;   // aria-disabled on the submit button
+  children?: ReactNode };    // more parts under the form, above the buttons
 type AgentDialogProps =
-  | { kind: "agent"; mode: "new" | "add" | "edit"; title: string; form: AgentFormProps;
-      roomPromptBytes: number; onSubmit(): Promise<void>; onClose(): void; returnFocus: RefObject<HTMLElement | null>[] }
-  | { kind: "moderator"; mode: "new" | "edit" | "replace" | "add"; title: string;
+  | (AgentDialogCommon & { kind: "agent"; mode: "new" | "add" | "edit"; form: AgentFormProps })
+  | (AgentDialogCommon & { kind: "moderator"; mode: "new" | "edit" | "replace" | "add";
       value: NewModerator; providers: ProviderStatus[]; defaults: AgentDefaults;
       listModels(provider: string, refresh: boolean): Promise<ModelOptions>;
-      roomPromptBytes: number; onChange(next: NewModerator): void;
-      onSubmit(): Promise<void>; onClose(): void; returnFocus: RefObject<HTMLElement | null>[] };
+      onChange(next: NewModerator): void;
+      takenNames?: readonly string[];   // new and add: the names that the moderator cannot have
+      fillOnOpen?: RoleDefault });      // add (and the wizard): the role default of `moderator`
+// AgentFormProps gets the optional fields variant ("agent" | "moderator"), nameLocked,
+// nameNote, roomPromptBytes and fillOnOpen. Modal gets the optional className.
 // src/features/timeline/Controls.tsx
 type GateControlsProps = { message: MessageView; targets: MemberView[]; canDeliver: boolean;
                            onDecide(decision: DecisionDraft): Promise<void> };
@@ -1851,7 +1865,7 @@ The table has one row for each file or folder that an M5 issue edits, and one co
 | `src/features/roomSettings/Modal.tsx` | | | 2.3 | | | | |
 | `src/features/roomSettings/**` but `Modal.tsx` | | | | 3.3 | | | |
 | `src/features/members/**` | 0.1b | | 2.3 | | | | |
-| `src/features/agentForm/**` | 0.1b | | 2.3 | | | | |
+| `src/features/agentForm/**` | 0.1b | | 2.3 | | 4.2 | | |
 | `src/features/wizard/**` | 0.1b | | | | 4.2 | | |
 | `src/features/settings/**`, `src/features/templates/**` | | | | | 4.2 | | |
 | The label edits of a changed enum in `src/features/**` | 0.1a | | | | | | |
@@ -1861,7 +1875,7 @@ The table has one row for each file or folder that an M5 issue edits, and one co
 | `tests/m1_scenario.rs` | 0.1b | shared | shared | shared | 4.1 | | |
 | `docs/design-m5.md` | shared | shared | shared | shared | shared | shared | shared |
 
-How the table was made: the list of files of each issue came first (what its contract must change, read against the code of `develop`), then one row for each file, then a check of each column. The review found three faults of the first table, and the table now has a place for each: the wide dialog rule is in the new file `agentForm/agentDialog.css` and not in `roomSettings.css`; `RoomCalls.setModerator`, `src/App.tsx` and the props of `MembersPanel` are in 0.1b; `add_moderator_turn` is built in 0.1a. Three more rows changed for the same reason: the roster writes of `store/hub.rs` are the only work in that file in wave 1 (issue 1.3), `Store::messages_before` moved to the issue of `read_log` (3.2), and `tests/export.rs` is in two waves. The second review found one more gap: `pending_counts` and `room_snapshot` of `store/read.rs` had no owner. Issue 2.1 owns their M5 form, and issue 4.1 removes their M4 form.
+How the table was made: the list of files of each issue came first (what its contract must change, read against the code of `develop`), then one row for each file, then a check of each column. The review found three faults of the first table, and the table now has a place for each: the wide dialog rule is in the new file `agentForm/agentDialog.css` and not in `roomSettings.css`; `RoomCalls.setModerator`, `src/App.tsx` and the props of `MembersPanel` are in 0.1b; `add_moderator_turn` is built in 0.1a. Three more rows changed for the same reason: the roster writes of `store/hub.rs` are the only work in that file in wave 1 (issue 1.3), `Store::messages_before` moved to the issue of `read_log` (3.2), and `tests/export.rs` is in two waves. The second review found one more gap: `pending_counts` and `room_snapshot` of `store/read.rs` had no owner. Issue 2.1 owns their M5 form, and issue 4.1 removes their M4 form. The review of issue 2.3 found the last gap: the hint under the model of the moderator step and the start values of section 14, steps 2 and 3, need code in `agentForm/**` (the form loads the model list). Issue 4.2 owns `agentForm/**` in wave 4.
 
 The glue of wave 0 (`hub/mod.rs`, `hub/actor.rs`, `supervisor/mod.rs`, `supervisor/manager.rs`, `supervisor/machine/mod.rs`, `drivers/mod.rs`, `events.rs`, `command_list.rs`, `commands.rs`, `state.rs`, `src/core/**`, `src/state/**`, `src/App.tsx`) has two later owners, and the table shows both: issue 4.1 removes the switch (section 9.5 says exactly what goes), and issue 5.3 changes the warning text of `src/core/exportWarning.ts`. A need to change any other part of the glue goes to the orchestrator.
 

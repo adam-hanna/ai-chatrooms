@@ -20,13 +20,19 @@ import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningB
 import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS, policyFor } from "./context";
 import { type AdoptDraft, ExistingSession, NO_ADOPT, type SessionsApi } from "./ExistingSession";
 import {
+  PROMPT_SHARED_NOTE,
+  ROOM_PROMPT_LIMIT_BYTES,
+  roomPromptLine,
+  textBytes,
+} from "./promptSize";
+import {
   presetHelpLines,
   providerReasons,
   providerShortStatus,
   settingsNotes,
 } from "./providerText";
 import { type RulesApi, RulesList } from "./RulesList";
-import { promptForRole, ROLE_PRESETS, rolePreset } from "./rolePresets";
+import { AGENT_ROLE_PRESETS, agentRolePreset, promptForRole } from "./rolePresets";
 import {
   type AgentField,
   agentErrors,
@@ -100,7 +106,35 @@ export type AgentFormProps = {
   rules?: RulesApi | undefined;
   /** Edit only: the member of the dialog. */
   memberId?: string | undefined;
+  // M5 (docs/design-m5.md, section 15.2).
+  /**
+   * `moderator`: the form of the moderator dialog. It has no role, no
+   * worktree, no preset and no rules list, and it shows the line of the
+   * permissions in their place. With no value: `agent`.
+   */
+  variant?: "agent" | "moderator" | undefined;
+  /** The name cannot change (Replace moderator). The mode `edit` always locks it. */
+  nameLocked?: boolean | undefined;
+  /** One more hint under the name (Add moderator). */
+  nameNote?: string | undefined;
+  /**
+   * The bytes of the prompts of the other active agents of the room. With a
+   * value, the form shows the size line of the prompts under the prompt.
+   */
+  roomPromptBytes?: number | undefined;
+  /**
+   * A role default that the form applies when it opens, with the rules of a
+   * role default (docs/design-m4.md, section 9): Add moderator.
+   */
+  fillOnOpen?: RoleDefault | undefined;
 };
+
+/** The line of the moderator dialog in place of the preset (design-m5 15.2). */
+export const MODERATOR_PERMISSIONS_LINE =
+  "Permissions: none. The moderator cannot edit files or run commands.";
+
+/** The hint of the provider of the moderator in its Edit dialog. */
+export const MODERATOR_PROVIDER_NOTE = "To change the provider, replace the moderator.";
 
 /** The state of the model list of the provider of the form. */
 type Models =
@@ -235,6 +269,8 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const { value, providers, repo, catchUp } = props;
   const mode = props.mode ?? (catchUp !== undefined ? "add" : "new");
   const editing = mode === "edit";
+  const moderator = props.variant === "moderator";
+  const nameLocked = editing || props.nameLocked === true;
   const defaults = props.defaults ?? BUILT_IN_DEFAULTS;
   const adopt = mode === "add" && props.sessions !== undefined ? props.adopt : undefined;
   const adopting = adopt?.value.use === true;
@@ -406,6 +442,18 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
     load(value.provider, false);
   }, [value.provider, usable]);
 
+  // A role default for the form as it opens (Add moderator). It runs one
+  // time, after the first read of the models started.
+  const fillOnOpen = useRef(props.fillOnOpen);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: it runs one time, at the open.
+  useEffect(() => {
+    const role = fillOnOpen.current;
+    fillOnOpen.current = undefined;
+    if (role === undefined || editing) return;
+    const patch = startFill(role);
+    if (Object.keys(patch).length > 0) change(patch);
+  }, []);
+
   const errors = editing
     ? editErrors(value)
     : agentErrors(value, providers, repo, props.takenNames);
@@ -448,7 +496,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const modelKnown =
     value.model === null || (list?.some((option) => option.id === value.model) ?? false);
 
-  const nameError = editing ? null : shown("name");
+  const nameError = nameLocked ? null : shown("name");
   const providerFieldError = editing ? null : shown("provider");
   const worktreeFieldError = editing ? null : shown("worktree");
   const thresholdFieldError = shown("threshold");
@@ -467,10 +515,12 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
       <label htmlFor={`${id}-provider`}>Provider</label>
       <select
         id={`${id}-provider`}
+        data-field="provider"
         value={value.provider}
         disabled={editing}
         aria-invalid={providerFieldError !== null}
         aria-describedby={describedBy(
+          editing && `${id}-provider-note`,
           (providerFieldError !== null || reasons !== null) && `${id}-provider-error`,
         )}
         onChange={(event) => {
@@ -494,7 +544,11 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           <option value={value.provider}>{value.provider}</option>
         )}
       </select>
-      {editing && <p className="hint">The provider cannot change.</p>}
+      {editing && (
+        <p className="hint" id={`${id}-provider-note`}>
+          {moderator ? MODERATOR_PROVIDER_NOTE : "The provider cannot change."}
+        </p>
+      )}
       {(providerFieldError !== null || reasons !== null) && (
         <div className="field-error" id={`${id}-provider-error`}>
           {providerFieldError !== null && <p>{providerFieldError}</p>}
@@ -509,7 +563,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   return (
     <div className="agent-form">
       {adopt !== undefined && props.sessions !== undefined && (
-        <fieldset className="agent-form-field agent-form-session-mode">
+        <fieldset className="agent-form-field agent-form-session-mode" data-field="session">
           <legend>Session</legend>
           <div className="agent-form-segments">
             <SegmentOption
@@ -551,24 +605,31 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           <label htmlFor={`${id}-name`}>Name</label>
           <input
             id={`${id}-name`}
+            data-field="name"
             type="text"
             autoComplete="off"
             spellCheck={false}
-            readOnly={editing}
+            readOnly={nameLocked}
             value={value.name}
             aria-invalid={nameError !== null}
             aria-describedby={describedBy(
               `${id}-name-hint`,
+              props.nameNote !== undefined && !nameLocked && `${id}-name-note`,
               nameError !== null && `${id}-name-error`,
             )}
             onChange={(event) => change({ name: event.target.value })}
             onBlur={() => touch("name")}
           />
           <p className="hint" id={`${id}-name-hint`}>
-            {editing
+            {nameLocked
               ? "The name cannot change."
               : `Lowercase letters, digits and hyphens. At most ${MAX_NAME_LEN} characters. You cannot change it later.`}
           </p>
+          {props.nameNote !== undefined && !nameLocked && (
+            <p className="hint" id={`${id}-name-note`}>
+              {props.nameNote}
+            </p>
+          )}
           {nameError !== null && (
             <p className="field-error" id={`${id}-name-error`}>
               {nameError}
@@ -576,45 +637,55 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           )}
         </div>
 
-        <div className="agent-form-field">
-          <label htmlFor={`${id}-role`}>Role</label>
-          <input
-            id={`${id}-role`}
-            type="text"
-            autoComplete="off"
-            list={`${id}-roles`}
-            value={value.role}
-            aria-describedby={`${id}-role-hint`}
-            onChange={(event) => {
-              const role = event.target.value;
-              const patch: Partial<NewAgent> = { role, prompt: promptForRole(role, value.prompt) };
-              // The choice of a role preset fills its default (section 9). Edit
-              // cannot change the provider, so it gets no fill.
-              const preset = rolePreset(role)?.role;
-              const roleDefault =
-                preset === undefined
-                  ? undefined
-                  : Object.hasOwn(defaults.roles, preset)
-                    ? defaults.roles[preset]
-                    : undefined;
-              if (!editing && preset !== undefined && preset !== rolePreset(value.role)?.role) {
-                setFillStatus(null);
-                pendingFill.current = null;
-                if (roleDefault !== undefined) Object.assign(patch, startFill(roleDefault));
-              }
-              change(patch);
-            }}
-          />
-          <datalist id={`${id}-roles`}>
-            {ROLE_PRESETS.map((preset) => (
-              <option key={preset.role} value={preset.role} />
-            ))}
-          </datalist>
-          <p className="hint" id={`${id}-role-hint`}>
-            A preset role fills a default prompt.
-          </p>
-          {nextTurn}
-        </div>
+        {!moderator && (
+          <div className="agent-form-field">
+            <label htmlFor={`${id}-role`}>Role</label>
+            <input
+              id={`${id}-role`}
+              data-field="role"
+              type="text"
+              autoComplete="off"
+              list={`${id}-roles`}
+              value={value.role}
+              aria-describedby={`${id}-role-hint`}
+              onChange={(event) => {
+                const role = event.target.value;
+                const patch: Partial<NewAgent> = {
+                  role,
+                  prompt: promptForRole(role, value.prompt),
+                };
+                // The choice of a role preset fills its default (section 9). Edit
+                // cannot change the provider, so it gets no fill.
+                const preset = agentRolePreset(role)?.role;
+                const roleDefault =
+                  preset === undefined
+                    ? undefined
+                    : Object.hasOwn(defaults.roles, preset)
+                      ? defaults.roles[preset]
+                      : undefined;
+                if (
+                  !editing &&
+                  preset !== undefined &&
+                  preset !== agentRolePreset(value.role)?.role
+                ) {
+                  setFillStatus(null);
+                  pendingFill.current = null;
+                  if (roleDefault !== undefined) Object.assign(patch, startFill(roleDefault));
+                }
+                change(patch);
+              }}
+            />
+            <datalist id={`${id}-roles`}>
+              {AGENT_ROLE_PRESETS.map((preset) => (
+                <option key={preset.role} value={preset.role} />
+              ))}
+            </datalist>
+            <p className="hint" id={`${id}-role-hint`}>
+              A preset role fills a default prompt.
+            </p>
+            {nextTurn}
+          </div>
+        )}
 
         {!adopting && providerField}
 
@@ -632,6 +703,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           </div>
           <select
             id={`${id}-model`}
+            data-field="model"
             value={value.model ?? ""}
             aria-describedby={describedBy(
               models.state === "failed" && `${id}-model-error`,
@@ -715,83 +787,102 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             id={`${id}-prompt`}
             rows={4}
             value={value.prompt}
-            aria-describedby={`${id}-prompt-hint`}
+            aria-describedby={describedBy(
+              `${id}-prompt-hint`,
+              props.roomPromptBytes !== undefined && `${id}-prompt-size`,
+            )}
             onChange={(event) => change({ prompt: event.target.value })}
           />
-          <p className="hint" id={`${id}-prompt-hint`}>
-            The agent gets this text after the protocol card and the brief.
-          </p>
-          {nextTurn}
-        </div>
-
-        <div className="agent-form-field">
-          <label className="agent-form-check">
-            <input
-              type="checkbox"
-              checked={value.worktree}
-              disabled={worktreeLocked}
-              aria-invalid={worktreeFieldError !== null}
-              aria-describedby={describedBy(
-                `${id}-worktree-hint`,
-                worktreeFieldError !== null && `${id}-worktree-error`,
-              )}
-              onChange={(event) => {
-                touch("worktree");
-                change({ worktree: event.target.checked });
-              }}
+          <div className="hint" id={`${id}-prompt-hint`}>
+            <p>The agent gets this text after the protocol card and the brief.</p>
+            {props.roomPromptBytes !== undefined && <p>{PROMPT_SHARED_NOTE}</p>}
+          </div>
+          {props.roomPromptBytes !== undefined && (
+            <PromptSizeLine
+              id={`${id}-prompt-size`}
+              bytes={props.roomPromptBytes + textBytes(value.prompt)}
             />
-            Own git worktree
-          </label>
-          <p className="hint" id={`${id}-worktree-hint`}>
-            {editing
-              ? "The worktree cannot change in Edit."
-              : adopting
-                ? "An existing session works in its own folder, with no worktree."
-                : repo === null
-                  ? "Check the repository path first."
-                  : repo.isGit
-                    ? "The agent works on its own branch in its own folder."
-                    : "The repository path is not a git repository."}
-          </p>
-          {worktreeFieldError !== null && (
-            <p className="field-error" id={`${id}-worktree-error`}>
-              {worktreeFieldError}
-            </p>
           )}
+          {nextTurn}
         </div>
 
-        <div className="agent-form-field agent-form-wide">
-          <label htmlFor={`${id}-preset`}>Permission preset</label>
-          <div className="agent-form-preset">
-            <select
-              id={`${id}-preset`}
-              value={value.permissionPreset}
-              aria-describedby={`${id}-preset-hint`}
-              onChange={(event) => {
-                const preset = PRESETS.find((item) => item === event.target.value);
-                if (preset !== undefined) change({ permissionPreset: preset });
-              }}
-            >
-              {PRESETS.map((preset) => (
-                <option key={preset} value={preset}>
-                  {PRESET_LABELS[preset]}
-                </option>
-              ))}
-            </select>
-            {value.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
-          </div>
-          <div className="hint" id={`${id}-preset-hint`}>
-            {presetHelp.map((line) => (
-              <p key={line}>{line}</p>
-            ))}
-          </div>
-          {nextTurn}
-          {presetRestart && (
-            <p className="hint">
-              A change to or from Full auto can restart the process of the agent. Its context stays.
+        {moderator && (
+          <p className="hint agent-form-field agent-form-wide">{MODERATOR_PERMISSIONS_LINE}</p>
+        )}
+
+        {!moderator && (
+          <div className="agent-form-field">
+            <label className="agent-form-check">
+              <input
+                type="checkbox"
+                checked={value.worktree}
+                disabled={worktreeLocked}
+                aria-invalid={worktreeFieldError !== null}
+                aria-describedby={describedBy(
+                  `${id}-worktree-hint`,
+                  worktreeFieldError !== null && `${id}-worktree-error`,
+                )}
+                onChange={(event) => {
+                  touch("worktree");
+                  change({ worktree: event.target.checked });
+                }}
+              />
+              Own git worktree
+            </label>
+            <p className="hint" id={`${id}-worktree-hint`}>
+              {editing
+                ? "The worktree cannot change in Edit."
+                : adopting
+                  ? "An existing session works in its own folder, with no worktree."
+                  : repo === null
+                    ? "Check the repository path first."
+                    : repo.isGit
+                      ? "The agent works on its own branch in its own folder."
+                      : "The repository path is not a git repository."}
             </p>
-          )}
-        </div>
+            {worktreeFieldError !== null && (
+              <p className="field-error" id={`${id}-worktree-error`}>
+                {worktreeFieldError}
+              </p>
+            )}
+          </div>
+        )}
+
+        {!moderator && (
+          <div className="agent-form-field agent-form-wide">
+            <label htmlFor={`${id}-preset`}>Permission preset</label>
+            <div className="agent-form-preset">
+              <select
+                id={`${id}-preset`}
+                value={value.permissionPreset}
+                aria-describedby={`${id}-preset-hint`}
+                onChange={(event) => {
+                  const preset = PRESETS.find((item) => item === event.target.value);
+                  if (preset !== undefined) change({ permissionPreset: preset });
+                }}
+              >
+                {PRESETS.map((preset) => (
+                  <option key={preset} value={preset}>
+                    {PRESET_LABELS[preset]}
+                  </option>
+                ))}
+              </select>
+              {value.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
+            </div>
+            <div className="hint" id={`${id}-preset-hint`}>
+              {presetHelp.map((line) => (
+                <p key={line}>{line}</p>
+              ))}
+            </div>
+            {nextTurn}
+            {presetRestart && (
+              <p className="hint">
+                A change to or from Full auto can restart the process of the agent. Its context
+                stays.
+              </p>
+            )}
+          </div>
+        )}
 
         <div className="agent-form-field">
           <label htmlFor={`${id}-policy`}>When the context is full</label>
@@ -826,7 +917,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
         />
       </div>
 
-      {editing && props.rules !== undefined && props.memberId !== undefined && (
+      {editing && !moderator && props.rules !== undefined && props.memberId !== undefined && (
         <RulesList memberId={props.memberId} rules={props.rules} />
       )}
 
@@ -885,6 +976,19 @@ function ThresholdField(props: {
         </p>
       )}
     </div>
+  );
+}
+
+/**
+ * The size line of the prompts of the room. Over the limit it is an error:
+ * the hub refuses the save (`RosterTooLarge`).
+ */
+function PromptSizeLine(props: { id: string; bytes: number }): JSX.Element {
+  const over = props.bytes > ROOM_PROMPT_LIMIT_BYTES;
+  return (
+    <p id={props.id} className={over ? "field-error" : "hint"}>
+      {roomPromptLine(props.bytes)}
+    </p>
   );
 }
 

@@ -180,8 +180,14 @@ describe("the card of an agent", () => {
     expect(impl.getByText("Alpha CLI")).toBeTruthy();
     expect(impl.getByText("model-x")).toBeTruthy();
     expect(impl.getByText("High")).toBeTruthy();
-    // No model and no effort: the defaults of the CLI.
-    expect(within(card("rev")).getAllByText("CLI default")).toHaveLength(2);
+    // M5 (design-m5 15.2): no model is "Provider default"; no effort leaves
+    // the effort out of the line.
+    const rev = card("rev");
+    expect(within(rev).getByText("Provider default")).toBeTruthy();
+    expect(rev.querySelector(".member-line-effort")).toBeNull();
+    expect(rev.querySelector(".member-line")?.textContent).toBe(
+      "Role: reviewer · Provider: Alpha CLI · Model: Provider default",
+    );
   });
 
   test.each(rows(STATE_LABELS))("state %s shows the label %s", (state, label) => {
@@ -201,8 +207,14 @@ describe("the card of an agent", () => {
     ["api_key", "API key"],
   ] as const)("route %s shows %s", (route, label) => {
     renderPanel({ members: [member("impl", { route })] });
-    const value = within(card("impl")).getByText(label);
-    expect(value.classList.contains("badge-warning")).toBe(route === "api_key");
+    // The route is a fact of "More". The API key route is also a badge of
+    // the head (design-m5 15.2).
+    const more = card("impl").querySelector("details.member-more");
+    if (!(more instanceof HTMLElement)) throw new Error("no More");
+    expect(within(more).getByText(label).tagName).toBe("DD");
+    const flags = card("impl").querySelector(".member-flags");
+    const badge = flags === null ? null : within(flags as HTMLElement).queryByText(label);
+    expect(badge?.classList.contains("badge-warning") ?? false).toBe(route === "api_key");
   });
 
   test("no route before the session is ready", () => {
@@ -212,12 +224,13 @@ describe("the card of an agent", () => {
     expect(cardText("impl")).not.toContain("API key");
   });
 
-  test("the pending count is hidden at 0 and shown at 2", () => {
+  test("the pending count shows at 0 and at 2 (design-m5 15.2)", () => {
     const view = renderPanel({ members: [member("impl", { pendingDeliveries: 0 })] });
-    expect(within(card("impl")).queryByText("Pending deliveries")).toBeNull();
+    expect(within(card("impl")).getByText("Pending deliveries: 0")).toBeTruthy();
     view.update({ members: [member("impl", { pendingDeliveries: 2 })] });
-    const term = within(card("impl")).getByText("Pending deliveries");
-    expect(term.nextElementSibling?.textContent).toBe("2");
+    expect(within(card("impl")).getByText("Pending deliveries: 2")).toBeTruthy();
+    // Only the moderator card has the count of the gate.
+    expect(cardText("impl")).not.toContain("Waiting for a decision");
   });
 
   test("with no provider status (the read failed) the card shows the provider ID", () => {
@@ -452,7 +465,7 @@ describe("the safety badge", () => {
     const flags = badge.parentElement;
     expect(article.getAttribute("aria-describedby")).toBe(flags?.id);
     // The role and the model are cut.
-    expect(article.querySelector(".member-role")?.textContent?.length).toBe(ROLE_LIMIT);
+    expect(article.querySelector(".member-line-role")?.textContent?.length).toBe(ROLE_LIMIT);
     expect(within(article).getByText(/^m+…$/).textContent?.length).toBe(MODEL_LIMIT);
   });
 });
@@ -765,13 +778,22 @@ describe("the other members", () => {
     expect(screen.getAllByRole("article")).toHaveLength(1);
   });
 
-  test("the members keep the order of the snapshot", () => {
-    renderPanel({ members: [member("b"), HUMAN, member("a")] });
+  test("the order: the moderator, the agents by join, the human, the removed members (design-m5 15.2)", () => {
+    renderPanel({
+      members: [
+        member("gone", { removed: true, joinedSeq: 1 }),
+        member("b", { joinedSeq: 5 }),
+        HUMAN,
+        member("a", { joinedSeq: 3 }),
+        member("c", { joinedSeq: 5 }),
+        member("mod", { isModerator: true, role: "moderator", joinedSeq: 9 }),
+      ],
+    });
     const section = screen.getByRole("region", { name: "Room members" });
     const names = within(section)
       .getAllByRole("listitem")
       .map((item) => item.querySelector(".member-name, .members-row-name")?.textContent);
-    expect(names).toEqual(["b", "human", "a"]);
+    expect(names).toEqual(["mod", "a", "b", "c", "human", "gone"]);
   });
 
   test("a member kind that this version does not know gets a full card", () => {
