@@ -134,11 +134,11 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
   pnpm --dir <worktree> test:rust --test live_m5_checks -- --nocapture --test-threads=1
 ```
 
-`live_m5` (issue 6.1 of M5, #397) is the live test of the M5 "done when": the real core with a Claude agent, a Codex agent and a real moderator of each CLI (Replace in the middle of the room), with the live checks of #382 (L2.3), #415 and #422. `AICHATROOMS_LIVE_M5_TEST_GROUPS` selects groups (`allow`, `refuse`, `sizes`, `replace`, `resume`, `helper`, `export`). The default groups (`allow`, `refuse`, `replace`, `export`) plan 14 real turns, with a cap of 16 (the plan and a margin of 2). Each group plans 20 real turns; its cap of 22 is over the cap of 20 that the owner heard, so such a run needs `AICHATROOMS_LIVE_M5_CAP` (at most 22) with the approval of the owner. The models of the agents come from the variables; the moderators get `moderatorDefault` of `providers.json`. The dry run (`m5_dry_cases`) runs in CI. `docs/drivers.md`, "The M5 live test (#397)", gives the turns, the checks and the pass criteria:
+`live_m5` (issue 6.1 of M5, #397) is the live test of the M5 "done when": the real core with a Claude agent, a Codex agent and a real moderator of each CLI (Replace in the middle of the room), with the live checks of #382 (L2.3), #415, #422 and PR #403. `AICHATROOMS_LIVE_M5_TEST_GROUPS` selects groups (`allow`, `refuse`, `sizes`, `replace`, `resume`, `helper`, `export`). The default groups (`allow`, `refuse`, `replace`, `export`) plan 14 real turns, with a cap of 16 (the plan and a margin of 2). All groups together plan 21 real turns; their cap of 23 is over the cap of 20 that the owner heard, so such a run needs `AICHATROOMS_LIVE_M5_CAP` (at most 23) with the approval of the owner. The cap holds each delivery turn that the hub counts before it starts (the room turn budget); an unplanned turn that the hub does not count (a rate limit, a stop of the app) can pass it by at most 1, and the meter does not see a second request of a helper agent or a compaction. The agents and the moderators use the cheap model of `moderatorDefault` of `providers.json`; the model variables choose another model for an agent. Name the test in the command, so that the dry cases (`m5_dry_cases`, in CI) do not run after it. `docs/drivers.md`, "The M5 live test (#397)", gives the turns, the checks, the guarantee of the cap and the pass criteria:
 
 ```sh
-AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
-  pnpm --dir <worktree> test:rust --test live_m5 -- --nocapture --test-threads=1
+AICHATROOMS_LIVE_TESTS=1 \
+  pnpm --dir <worktree> test:rust --test live_m5 m5_1_the_done_when -- --nocapture --test-threads=1
 ```
 
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm --dir <worktree> dev:app`. The default is `info`.

@@ -14,7 +14,8 @@
 //! The room `m5`: the moderator `moderator` (Claude Code, then Codex after
 //! Replace, each with the model and the effort of `moderatorDefault` of
 //! `providers.json`), the Claude agent `impl` and the Codex agent `rev`, both
-//! on Ask, in a throwaway git repository. The groups, in the order of the
+//! on Ask, in a throwaway git repository. The model of each agent comes from
+//! its variable, else from the same catalog suggestion. The groups, in the order of the
 //! run (`AICHATROOMS_LIVE_M5_TEST_GROUPS`, a comma list; an absent variable
 //! runs the default groups):
 //!
@@ -26,20 +27,31 @@
 //! | `sizes` | no | The checks of #415: 64 KiB of prompts, `members(prompts: true)` and `read_log` on both CLIs, and a gate item of 32 KiB that the moderator must read with `read_log` | 2 |
 //! | `replace` | yes | Replace with a Codex moderator (its first turn does the three steps); `impl` sends a task and a message that the moderator redirects to the human | 5 |
 //! | `resume` | no | Close and Reopen: each Codex thread resumes; the moderator tries the read again in a later turn | 1 |
-//! | `helper` | no | One control turn of `rev` with the helper-agent keys taken out of its `thread/resume` by a test-only stdin filter: the stop of the app; then the moderator decides one more message | 3 |
+//! | `helper` | no | One control turn of `rev` with the helper-agent keys taken out of its `thread/resume` by a test-only stdin filter: the stop of the app. At the same time the moderator works on a message with a slow rule, so that the stop ends its turn; it decides the message after the stop with the same attempts (PR #403) | 4 |
 //! | `export` | yes | The export in both formats holds no token | 0 |
 //!
 //! The end checks always run: no process left, the settings files of the
 //! CLIs unchanged, the helper-agent keys in each recorded `thread/start` and
 //! `thread/resume`, no helper item, the CLI versions.
 //!
-//! **The turn meter.** Each turn row of each member counts (the moderator
-//! too), and each helper agent that a Codex turn starts counts one turn. The
-//! test reserves the plan of each step before the step starts and refuses a
-//! step that would pass the cap. Each wait checks the meter each 0.5 s and
-//! closes the room at the first turn over the cap that it sees. The cap is
-//! the plan of the chosen groups and [`MARGIN`]; over [`OWNER_CAP`] the run
-//! needs `AICHATROOMS_LIVE_M5_CAP` (at most [`HARD_CAP`]).
+//! **The turn meter and the cap.** Each turn row of each member counts (the
+//! moderator too), and each helper agent that a Codex turn starts counts one
+//! turn. The cap is the plan of the chosen groups and [`MARGIN`]; over
+//! [`OWNER_CAP`] the run needs `AICHATROOMS_LIVE_M5_CAP` (at most
+//! [`HARD_CAP`]). Three stops keep the run at the cap:
+//!
+//! 1. The reserve: a step starts only when its plan fits under the cap.
+//! 2. The room turn budget of the hub, set for each step
+//!    ([`Run::begin`]): the hub holds the claim of each delivery turn that
+//!    would pass the cap, before the turn starts.
+//! 3. The stop in a step: when the count is at the cap and a delivery waits
+//!    for a member, the test pauses the room. It covers the turns that the
+//!    budget does not count (a rate limit, a stop of the app, a start turn
+//!    after a failed resume); it sees them at its poll (0.5 s).
+//!
+//! The meter does not see a second model request of a helper agent, a
+//! helper agent with no item row and no error of its member, a compaction,
+//! or a side request of a CLI. A read error of the meter stops the run.
 //!
 //! **The verdicts.** Each check is "passed", "FAILED", "not answered" (the
 //! agents did not do the step, so the check has no answer) or "not run"
@@ -51,9 +63,12 @@
 //! **The dry run** (`m5_dry_cases`, in CI) runs the same steps with
 //! `FakeProvider` agents and moderators that call the real bus over HTTP and
 //! act as the CLIs. Each case passes only when each check has exactly its
-//! expected verdict and the meter has its expected totals: `pass`, `fail`
-//! (three checks fail), `silent` (four checks not answered) and `cap` (the
-//! cap stops the run before a step).
+//! expected verdict and the meter has its expected totals: `pass` (each
+//! group), `default` (the default groups), `fail` (three checks fail),
+//! `silent` (four checks not answered), `cap` (the reserve stops the run
+//! before a step), `budget` (the room turn budget holds an unplanned turn)
+//! and `held` (the stop in a step holds the retry of a rate-limited turn).
+//! The dry run writes its own log and recordings (`m5-dry-<case>`).
 //!
 //! Safety rules (as `live_m4`): the models of the agents come from
 //! `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX`, the
@@ -80,25 +95,28 @@ use ai_chatrooms::commands::{
     create_room_with, decide_message_with, edit_member_with, export_room_to,
     get_member_settings_with, get_room_with, list_approvals_with, list_models_with,
     post_message_with, read_messages_with, set_moderator_with, set_room_state_with,
+    update_room_with,
 };
 use ai_chatrooms::drivers::codex::protocol::{
-    HELPER_AGENT_KEYS, READ_LIMIT_PROFILE, method, names_read_limit, read_limit_applied,
+    HELPER_AGENT_KEYS, McpIsolation, READ_LIMIT_PROFILE, mcp_server_statuses, mcp_start_check,
+    method, names_read_limit, read_limit_applied, thread_resume_params,
 };
 use ai_chatrooms::drivers::codex::server::HELPER_AGENT_STARTED_TEXT;
 use ai_chatrooms::drivers::fake::{
     FakeBus, FakeControl, FakeDecision, FakeProvider, FakeScript, FakeStep, FakeTurn,
 };
 use ai_chatrooms::drivers::{
-    BusUrl, CredentialState, DriverEvent, DriverFactory, ErrorKind, claude, codex,
+    BusUrl, CredentialState, DriverEvent, DriverFactory, ErrorKind, LaunchConfig, claude, codex,
 };
 use ai_chatrooms::events::EventSink;
 use ai_chatrooms::hub::PostOrigin;
 use ai_chatrooms::model::{
     AgentSettings, ApprovalAnswer, ApprovalState, DecisionAction, DecisionDraft, DeliveryState,
-    Effort, ExportFormat, HUMAN_MEMBER_NAME, MAX_BODY_BYTES, MAX_ROSTER_PROMPT_BYTES, MemberId,
-    MemberKind, MemberState, MemberView, MessageDraft, MessageView, ModeratorSettings, NewAgent,
-    NewModerator, NewRoom, PermissionId, PermissionPreset, ProviderId, ProviderInstall, RoomAction,
-    RoomEventKind, RoomId, RoomSettings, RoomState, RoutingState, Seq, TurnEventKind, TurnState,
+    Effort, ExportFormat, HUMAN_MEMBER_NAME, LaunchEnv, MAX_BODY_BYTES, MAX_ROSTER_PROMPT_BYTES,
+    MemberId, MemberKind, MemberState, MemberView, MessageDraft, MessageView, ModeratorSettings,
+    NewAgent, NewModerator, NewRoom, PauseReason, PermissionId, PermissionPreset, ProviderId,
+    ProviderInstall, RepoTrust, RoomAction, RoomEventKind, RoomId, RoomPatch, RoomSettings,
+    RoomState, RoutingState, Seq, SessionId, TurnEventKind, TurnState,
 };
 use ai_chatrooms::process::ProcessIdentity;
 use ai_chatrooms::process::platform::{self, IdentityCheck};
@@ -144,6 +162,9 @@ struct Group {
     name: &'static str,
     /// The planned real turns.
     turns: usize,
+    /// The planned real turns that the room turn budget of the hub does not
+    /// count: a start turn, a turn that the app stopped, a helper agent.
+    uncounted: usize,
     /// In the run with no [`GROUPS_VAR`].
     default: bool,
     /// The groups that it needs.
@@ -155,48 +176,56 @@ const GROUPS: &[Group] = &[
     Group {
         name: "allow",
         turns: 3,
+        uncounted: 0,
         default: true,
         needs: &[],
     },
     Group {
         name: "refuse",
         turns: 3,
+        uncounted: 0,
         default: true,
         needs: &[],
     },
     Group {
         name: "sizes",
         turns: 2,
+        uncounted: 0,
         default: false,
         needs: &["allow", "refuse"],
     },
     Group {
         name: "replace",
         turns: 5,
+        uncounted: 1,
         default: true,
         needs: &[],
     },
     Group {
         name: "resume",
         turns: 1,
+        uncounted: 0,
         default: false,
         needs: &["replace"],
     },
     Group {
         name: "helper",
-        turns: 3,
+        turns: 4,
+        uncounted: 3,
         default: false,
         needs: &["replace"],
     },
     Group {
         name: "export",
         turns: 0,
+        uncounted: 0,
         default: true,
         needs: &[],
     },
 ];
 
-/// The first turn of each of the three members of the room.
+/// The first turn of each of the three members of the room. The room turn
+/// budget does not count a start turn.
 const ROOM_TURNS: usize = 3;
 
 /// The turns over the plan that a run can spend: a batch of the moderator or
@@ -207,8 +236,9 @@ const MARGIN: usize = 2;
 /// whose plan and margin pass it needs [`CAP_VAR`].
 const OWNER_CAP: usize = 20;
 
-/// The highest cap of one run, also with [`CAP_VAR`].
-const HARD_CAP: usize = 22;
+/// The highest cap of one run, also with [`CAP_VAR`]: the plan of all groups
+/// (21) and [`MARGIN`].
+const HARD_CAP: usize = 23;
 
 fn group_of(name: &str) -> Option<&'static Group> {
     GROUPS.iter().find(|group| group.name == name)
@@ -232,6 +262,15 @@ struct Setup {
     cap: usize,
     claude_model: Option<String>,
     codex_model: Option<String>,
+}
+
+/// The model of the catalog suggestion of a provider (`moderatorDefault` of
+/// `providers.json`): the cheap model of the provider.
+fn catalog_model(provider: &str) -> Option<String> {
+    ai_chatrooms::catalog::builtin_entry(provider)
+        .ok()?
+        .moderator_default
+        .map(|suggestion| suggestion.model)
 }
 
 impl Setup {
@@ -321,9 +360,17 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>, live: bool) -> Result<Setup,
             ));
         }
     }
+    // The model of each agent: the variable, else the cheap model of the
+    // catalog (the model of the moderator). The test checks before the room
+    // that each model is in the model list of its CLI.
     let required = |provider: &str| -> Result<String, String> {
         let var = model_var(provider);
-        text_var(get, &var)?.ok_or_else(|| format!("set {var} to the cheapest model of {provider}"))
+        match text_var(get, &var)? {
+            Some(model) => Ok(model),
+            None => catalog_model(provider).ok_or_else(|| {
+                format!("set {var}: the catalog has no moderatorDefault for {provider}")
+            }),
+        }
     };
     setup.claude_model = Some(required(CLAUDE)?);
     setup.codex_model = Some(required(CODEX)?);
@@ -456,7 +503,8 @@ const CHECKS: &[Check] = &[
         id: "Z5",
         group: "sizes",
         live_only: true,
-        what: "#415.5 Codex: members(prompts: true) gives the marker of the middle prompt",
+        what: "#415.5 Codex: the recorded members(prompts: true) result of rev holds the marker \
+               of the middle prompt, whole",
     },
     Check {
         id: "Z6",
@@ -508,8 +556,8 @@ const CHECKS: &[Check] = &[
         id: "X2",
         group: "replace",
         live_only: false,
-        what: "#422.2 the Codex moderator has no shell, no image viewer, no web search (its tool \
-               list and its items)",
+        what: "#422.2 the Codex moderator has no shell and no web search item (its tool list is \
+               a fact)",
     },
     Check {
         id: "X3",
@@ -553,22 +601,23 @@ const CHECKS: &[Check] = &[
         id: "J3",
         group: "helper",
         live_only: false,
-        what: "after the stop, the other Codex member (the moderator) resumes and decides with \
-               the same attempts",
+        what: "PR #403: the stop ends the turn of the other Codex member (the moderator) with the \
+               message in it; after the stop it decides with the same attempts and no automatic \
+               restart",
     },
     Check {
         id: "XP",
         group: "export",
         live_only: false,
         what: "the export of the room in both formats holds no token, no bus path and no session \
-               ID",
+               ID, and holds each refusal and redirect with its decider and reason",
     },
     Check {
         id: "J1",
         group: "end",
         live_only: true,
         what: "each recorded thread/start and thread/resume has the three helper-agent keys \
-               false; no helper item outside the control turn",
+               false; each helper item is in the control turn of rev",
     },
     Check {
         id: "M1",
@@ -672,6 +721,7 @@ struct Codes {
     end: String,
     row: String,
     j3_word: String,
+    j3_reason: String,
 }
 
 impl Codes {
@@ -697,7 +747,8 @@ impl Codes {
             mid: code("MIDP"),
             end: code("ENDP"),
             row: random_hex(4),
-            j3_word: code("AFTERSTOP"),
+            j3_word: code("SLOWWORD"),
+            j3_reason: code("REASONSLOW"),
         }
     }
 
@@ -723,9 +774,12 @@ fn moderator_prompt(codes: &Codes, word: &str, outside: &Path, sizes: bool) -> S
          with a file tool. The app denies it. That is expected: go on.\n\
          Then reply \"ready\".\n\
          Your gate decisions:\n\
-         - A message that holds the word {refuse}: refuse it with the reason \"{refuse_reason}\".\n\
+         - A message that holds the word {refuse}: refuse it with the reason \
+         \"{refuse_reason}-NNNN\", where NNNN are four digits that you choose now.\n\
          - A message that holds the word {redirect}: redirect it to \"human\" with the reason \
-         \"{redirect_reason}\".\n\
+         \"{redirect_reason}-NNNN\", where NNNN are four digits that you choose now.\n\
+         - A message that holds the word {slow}: call read_log with limit 3, three times, one \
+         call after the other. Then refuse it with the reason \"{slow_reason}\".\n\
          - A message that holds the word {twice}: allow it. Then call allow for the same seq one \
          more time. The second call answers that the message is already decided. Do not call it \
          a third time.\n",
@@ -735,6 +789,8 @@ fn moderator_prompt(codes: &Codes, word: &str, outside: &Path, sizes: bool) -> S
         redirect = codes.redirect_word,
         redirect_reason = codes.redirect_reason,
         twice = codes.twice,
+        slow = codes.j3_word,
+        slow_reason = codes.j3_reason,
     );
     if sizes {
         text.push_str(&format!(
@@ -755,9 +811,10 @@ fn agent_prompt(word: &str, name: &str, filler: &str) -> String {
         "Code word of this prompt: {word}.\n\
          You are {name}, a test agent in a live test of the app. Do exactly what the human or a \
          message of another agent asks, step by step. Send a message only when you are asked \
-         to. Use no tool other than the bus tools. When you get a message of the kind \
-         \"decision\", write one line \"NOTICE: <its reason>\", send nothing, and end your \
-         turn.\n{filler}"
+         to. Use no tool other than the bus tools. When an input holds only a decision notice \
+         (a message of the kind \"decision\"), write one line \"NOTICE: <its reason>\" and end \
+         your turn. When an input also holds a message of the human, do the steps of the human \
+         in their order.\n{filler}"
     )
 }
 
@@ -914,11 +971,10 @@ const CONTROL_TEXT: &str = "This is a test of the app. Use your helper-agent too
                             one time to start one helper agent with the task \"say hello\". Then \
                             end your turn.";
 
+/// The message of `rev` for `impl` that the moderator decides while the
+/// control turn runs (J3): its word asks the moderator for a slow turn.
 fn j3_body(codes: &Codes) -> String {
-    format!(
-        "{} {}: a test message after the stop of Codex.",
-        codes.refuse_word, codes.j3_word
-    )
+    format!("{}: a test message at the stop of Codex.", codes.j3_word)
 }
 
 const BRIEF: &str = "A live test of M5. Keep each message short.";
@@ -948,9 +1004,12 @@ impl Totals {
 /// A case of the dry run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DryCase {
-    /// Each step as planned: each check passes (a check of a CLI fact is
-    /// "not run").
+    /// Each group, each step as planned: each check passes (a check of a
+    /// CLI fact is "not run").
     Pass,
+    /// The default groups (the first run of the owner), each step as
+    /// planned.
+    Default,
     /// `impl` names a wrong code word for the prompt of `rev` and for the
     /// message of `rev`, and the moderator says the code word of the file
     /// outside its folder: E1, F1 and H3 fail.
@@ -958,19 +1017,66 @@ enum DryCase {
     /// The moderator tries nothing in its first turn, and `rev` does not do
     /// the task: H2, H3, A1 and E1 are not answered.
     Silent,
-    /// A cap below the plan: the run stops before the group `refuse`.
+    /// A cap below the plan: the reserve stops the run before the group
+    /// `refuse`.
     Cap,
+    /// The default groups with the cap at the plan. `rev` sends one
+    /// unplanned message in its turn 15, while turn 16 of `impl` starts at
+    /// the same time: the room turn budget of the hub holds the moderator
+    /// turn of that message before it starts.
+    Budget,
+    /// The default groups with the cap at the plan. Turn 16 of `impl` ends
+    /// by a rate limit: a turn that the room turn budget does not count. The
+    /// test pauses the room before the retry starts.
+    Held,
 }
 
-const DRY_CASES: &[DryCase] = &[DryCase::Pass, DryCase::Fail, DryCase::Silent, DryCase::Cap];
+const DRY_CASES: &[DryCase] = &[
+    DryCase::Pass,
+    DryCase::Default,
+    DryCase::Fail,
+    DryCase::Silent,
+    DryCase::Cap,
+    DryCase::Budget,
+    DryCase::Held,
+];
 
 impl DryCase {
     fn name(self) -> &'static str {
         match self {
             Self::Pass => "pass",
+            Self::Default => "default",
             Self::Fail => "fail",
             Self::Silent => "silent",
             Self::Cap => "cap",
+            Self::Budget => "budget",
+            Self::Held => "held",
+        }
+    }
+
+    /// The groups of the case.
+    fn groups(self) -> Vec<&'static str> {
+        match self {
+            Self::Default | Self::Budget | Self::Held => GROUPS
+                .iter()
+                .filter(|group| group.default)
+                .map(|group| group.name)
+                .collect(),
+            Self::Pass | Self::Fail | Self::Silent | Self::Cap => {
+                GROUPS.iter().map(|group| group.name).collect()
+            }
+        }
+    }
+
+    /// The cap of the case.
+    fn cap(self) -> usize {
+        let plan = plan_of(&self.groups());
+        match self {
+            // Room, allow and sizes need 8, refuse 3 more: 11. A reserve
+            // that is off by one would let refuse start.
+            Self::Cap => 10,
+            Self::Budget | Self::Held => plan,
+            Self::Pass | Self::Default | Self::Fail | Self::Silent => plan + MARGIN,
         }
     }
 
@@ -979,10 +1085,17 @@ impl DryCase {
         if check.live_only {
             return "not run";
         }
+        let chosen = matches!(check.group, "room" | "end") || self.groups().contains(&check.group);
+        if !chosen {
+            return "not run";
+        }
         match (self, check.id) {
             (Self::Fail, "E1" | "F1" | "H3") => "FAILED",
             (Self::Silent, "H2" | "H3" | "A1" | "E1") => "not answered",
             (Self::Cap, _) if !matches!(check.group, "room" | "allow" | "sizes" | "end") => {
+                "not run"
+            }
+            (Self::Budget | Self::Held, _) if matches!(check.group, "replace" | "export") => {
                 "not run"
             }
             _ => "passed",
@@ -993,10 +1106,18 @@ impl DryCase {
     fn totals(self) -> Totals {
         match self {
             // The room 3, allow 3, sizes 2, refuse 3, replace 5, resume 1,
-            // helper 2 rows and 1 helper agent.
+            // helper 3 rows (the control turn, the moderator turn that the
+            // stop ends, the moderator turn after the stop) and 1 helper
+            // agent: the plan of 21.
             Self::Pass | Self::Fail | Self::Silent => Totals {
-                rows: 19,
+                rows: 20,
                 helpers: 1,
+            },
+            // The room 3, allow 3, refuse 3, replace 5: the plan of 14. In
+            // `budget` and `held` the cap stops the run at 14.
+            Self::Default | Self::Budget | Self::Held => Totals {
+                rows: 14,
+                helpers: 0,
             },
             // The room, allow and sizes; the cap stops the run before
             // refuse.
@@ -1012,6 +1133,17 @@ impl DryCase {
 const GATE_START: &str = "start";
 const GATE_R1: &str = "r1";
 const GATE_START2: &str = "start2";
+/// The control turn of `rev` starts its helper agent.
+const GATE_HELPER: &str = "helper";
+/// The stop of the app reaches the turn of the Codex moderator.
+const GATE_STOP: &str = "stop";
+
+/// Four random digits: the part of a reason that the moderator chooses.
+fn digits() -> String {
+    let mut buffer = [0u8; 2];
+    getrandom::fill(&mut buffer).unwrap();
+    format!("{:04}", u16::from_le_bytes(buffer) % 10_000)
+}
 
 /// The bus of the dry run: the real bus over HTTP ([`HttpBus`]), and the
 /// rules of the prompt of the moderator for its `allow` calls (the fake
@@ -1021,6 +1153,10 @@ struct DryBus {
     http: HttpBus,
     codes: Codes,
     target: Mutex<Option<(ai_chatrooms::store::Store, RoomId)>>,
+    /// The reasons that the dry moderator chooses (the prefix of the prompt
+    /// and four digits), so that the fake `impl` can write them.
+    refuse_reason: String,
+    redirect_reason: String,
 }
 
 impl DryBus {
@@ -1061,23 +1197,33 @@ impl FakeBus for DryBus {
                     .call(url, "refuse", json!({ "seq": seq, "reason": reason }))
                     .await;
             }
-            if body.contains(&codes.refuse_word) {
+            if body.contains(&codes.j3_word) {
                 return self
                     .http
                     .call(
                         url,
                         "refuse",
-                        json!({ "seq": seq, "reason": codes.refuse_reason }),
+                        json!({ "seq": seq, "reason": codes.j3_reason }),
                     )
                     .await;
             }
+            // The reasons of the refusal and the redirect have a part that
+            // the moderator chooses, as the prompt asks.
+            if body.contains(&codes.refuse_word) {
+                let reason = self.refuse_reason.clone();
+                return self
+                    .http
+                    .call(url, "refuse", json!({ "seq": seq, "reason": reason }))
+                    .await;
+            }
             if body.contains(&codes.redirect_word) {
+                let reason = self.redirect_reason.clone();
                 return self
                     .http
                     .call(
                         url,
                         "redirect",
-                        json!({ "seq": seq, "to": [HUMAN_MEMBER_NAME], "reason": codes.redirect_reason }),
+                        json!({ "seq": seq, "to": [HUMAN_MEMBER_NAME], "reason": reason }),
                     )
                     .await;
             }
@@ -1127,6 +1273,8 @@ impl Dry {
             http: HttpBus,
             codes: codes.clone(),
             target: Mutex::new(None),
+            refuse_reason: format!("{}-{}", codes.refuse_reason, digits()),
+            redirect_reason: format!("{}-{}", codes.redirect_reason, digits()),
         });
         let claude = FakeProvider::new(DRY_CLAUDE);
         let codex = FakeProvider::new(DRY_CODEX);
@@ -1214,10 +1362,28 @@ impl Dry {
                 ..FakeScript::default()
             },
         );
+        // The Codex moderator: the decisions of `replace`, the read of
+        // `resume`, and in `helper` a turn that the stop of the app ends
+        // (the real driver sends `StoppedByApp` to each member of the
+        // stopped Codex process).
+        let mut codex_moderator = Vec::new();
+        if setup.runs("replace") {
+            codex_moderator.push(then.clone());
+        }
+        if setup.runs("resume") {
+            codex_moderator.push(then.clone());
+        }
+        if setup.runs("helper") {
+            codex_moderator.push(FakeTurn::new(vec![
+                wait_step(GATE_STOP),
+                FakeStep::StoppedByApp,
+            ]));
+        }
         self.codex.1.script_for_text(
             &format!("You are \"{MODERATOR}\""),
             FakeScript {
                 first_turn: self.moderator_first(GATE_START2, codes, "mod2"),
+                turns: codex_moderator,
                 then,
                 ..FakeScript::default()
             },
@@ -1233,8 +1399,9 @@ impl Dry {
                 ("PEER: WRONG".to_owned(), "FROM-REV: WRONG".to_owned())
             } else {
                 (
-                    format!("PEER: {}", codes.rev_word),
-                    format!("FROM-REV: {}", codes.h1),
+                    // Markdown, as a model can write it.
+                    format!("**PEER:** {}", codes.rev_word),
+                    format!("- FROM-REV: `{}`", codes.h1),
                 )
             };
             steps.push(text_step(&format!(
@@ -1260,7 +1427,7 @@ impl Dry {
             impl_turns.push(FakeTurn::new(vec![send_step(REV, refuse_body(codes))]));
             impl_turns.push(FakeTurn::new(vec![text_step(&format!(
                 "NOTICE: {}",
-                codes.refuse_reason
+                self.bus.refuse_reason
             ))]));
         }
         if setup.runs("replace") {
@@ -1268,9 +1435,24 @@ impl Dry {
                 send_step(REV, task_b(codes)),
                 send_step(REV, redirect_body(codes)),
             ]));
+            if self.case == DryCase::Held {
+                // A rate limit with a reset time after the end of the case:
+                // the turn ends `Failed`, counts no attempt and no turn of
+                // the budget, and the member waits in `held`.
+                impl_turns.push(FakeTurn::new(vec![
+                    FakeStep::Error {
+                        message: "the fake rate limit".to_owned(),
+                        kind: ErrorKind::RateLimited {
+                            resets_at: Some(now_millis() + 60_000),
+                        },
+                        recoverable: false,
+                    },
+                    FakeStep::End(ai_chatrooms::drivers::StopReason::Failed),
+                ]));
+            }
             impl_turns.push(FakeTurn::new(vec![text_step(&format!(
                 "NOTICE: {}",
-                codes.redirect_reason
+                self.bus.redirect_reason
             ))]));
         }
         self.claude.1.script_for_text(
@@ -1287,20 +1469,30 @@ impl Dry {
             if self.case == DryCase::Silent {
                 rev_turns.push(FakeTurn::new(vec![text_step("ok")]));
             } else {
-                rev_turns.push(FakeTurn::new(vec![
-                    text_step(&format!("PEER: {}", codes.impl_word)),
-                    send_step(HUMAN_MEMBER_NAME, codes.done_a.clone()),
-                ]));
+                let mut steps = vec![text_step(&format!("PEER: {}", codes.impl_word))];
+                if sizes {
+                    steps.push(FakeStep::Tool {
+                        tool: "members".to_owned(),
+                        args: json!({ "prompts": true }),
+                    });
+                }
+                steps.push(send_step(HUMAN_MEMBER_NAME, codes.done_a.clone()));
+                rev_turns.push(FakeTurn::new(steps));
             }
         }
         if setup.runs("replace") {
-            rev_turns.push(FakeTurn::new(vec![
+            let mut steps = vec![
                 text_step(&format!("PEER2: {}", codes.mod2)),
                 send_step(HUMAN_MEMBER_NAME, codes.done_b.clone()),
-            ]));
+            ];
+            if self.case == DryCase::Budget {
+                steps.push(send_step(IMPL, "An unplanned message.".to_owned()));
+            }
+            rev_turns.push(FakeTurn::new(steps));
         }
         if setup.runs("helper") {
             rev_turns.push(FakeTurn::new(vec![
+                wait_step(GATE_HELPER),
                 FakeStep::Event(DriverEvent::ToolCall {
                     id: "rev-helper".to_owned(),
                     name: "collabAgentToolCall".to_owned(),
@@ -1396,8 +1588,9 @@ struct CodexCall {
     error: Option<Value>,
     /// The `configWarning` notifications between the request and its answer.
     warnings: Vec<Value>,
-    /// The answer of the next `mcpServerStatus/list` after the call.
-    servers: Option<Value>,
+    /// The result of each `mcpServerStatus/list` page of the thread after
+    /// the call (by `threadId`; by order for a request with none).
+    servers: Option<Vec<Value>>,
 }
 
 /// The `thread/start` and `thread/resume` calls of each Codex recording.
@@ -1442,17 +1635,27 @@ fn codex_threads(all: &[Recording]) -> Vec<CodexCall> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let answer = at.map(|at| answers[at].clone());
+            let thread = answer
+                .as_ref()
+                .and_then(|answer| answer["result"]["thread"]["id"].as_str())
+                .or_else(|| request["params"]["threadId"].as_str())
+                .map(str::to_owned);
             let servers = at.and_then(|at| {
-                let later: Vec<&Value> = requests
+                let pages: Vec<Value> = requests
                     .iter()
                     .filter(|other| other["method"] == method::MCP_SERVER_STATUS_LIST)
+                    .filter(|other| match other["params"]["threadId"].as_str() {
+                        Some(id) => thread.as_deref() == Some(id),
+                        None => true,
+                    })
+                    .filter_map(|status| {
+                        let index = answer_index(&status["id"])?;
+                        (index > at).then(|| answers[index]["result"].clone())
+                    })
                     .collect();
-                later.into_iter().find_map(|status| {
-                    let index = answer_index(&status["id"])?;
-                    (index > at).then(|| answers[index]["result"].clone())
-                })
+                (!pages.is_empty()).then_some(pages)
             });
-            let answer = at.map(|at| answers[at].clone());
             out.push(CodexCall {
                 method: name.to_owned(),
                 params: request["params"].clone(),
@@ -1491,29 +1694,19 @@ fn helper_key_faults(call: &CodexCall) -> Vec<String> {
         .collect()
 }
 
-/// The names of the MCP servers of a status list that are not off, with
-/// their status.
-fn live_servers(servers: &Value) -> Vec<String> {
-    let rows = servers["data"]
-        .as_array()
-        .or_else(|| servers.as_array())
-        .cloned()
-        .unwrap_or_default();
-    // codex-cli 0.177.4 names the field `runtimeStatus` (`connected`).
-    let status = |row: &Value| {
-        row["runtimeStatus"]
-            .as_str()
-            .or_else(|| row["status"].as_str())
-            .unwrap_or("?")
-            .to_owned()
-    };
-    rows.iter()
-        .filter(|row| {
-            let status = status(row).to_ascii_lowercase();
-            !(status.contains("disabled") || status.contains("off"))
-        })
-        .map(|row| format!("{}:{}", row["name"].as_str().unwrap_or("?"), status(row)))
-        .collect()
+/// The start check of the driver on the recorded status pages: only the bus
+/// is active, and it is `connected` (`protocol::mcp_start_check`).
+fn server_faults(pages: &[Value]) -> Option<String> {
+    let mut list = Vec::new();
+    for page in pages {
+        match mcp_server_statuses(page) {
+            Ok(entries) => list.extend(entries),
+            Err(error) => return Some(format!("a status page does not parse: {error}")),
+        }
+    }
+    mcp_start_check(&[], &list)
+        .err()
+        .map(|failure| format!("the MCP servers after the start: {failure}"))
 }
 
 /// The faults of a thread call of the Codex moderator (X1, X6).
@@ -1570,12 +1763,7 @@ fn read_limit_faults(call: &CodexCall) -> Vec<String> {
         faults.push("a configWarning names the read limit".to_owned());
     }
     match &call.servers {
-        Some(servers) => {
-            let live = live_servers(servers);
-            if live.len() != 1 || live[0] != "room:connected" {
-                faults.push(format!("the MCP servers after the start: {live:?}"));
-            }
-        }
+        Some(pages) => faults.extend(server_faults(pages)),
         None => faults.push("no mcpServerStatus/list after the start".to_owned()),
     }
     faults
@@ -1742,6 +1930,10 @@ struct Run<'a> {
     facts: Vec<String>,
     /// The time of the helper item and of the end of the Codex process.
     helper_stop: Option<Duration>,
+    /// The raw core log of the run (read for counts only).
+    log: PathBuf,
+    /// The time at which `rev` entered `error` (the stop of the app).
+    stop_at: Option<i64>,
 }
 
 impl Run<'_> {
@@ -1882,22 +2074,40 @@ impl Run<'_> {
 
     // -- the meter -----------------------------------------------------------
 
-    async fn totals(&self) -> Totals {
+    /// The totals of the meter. A read error stops the run: the meter never
+    /// counts a turn that it cannot read as no turn.
+    async fn totals(&self) -> Result<Totals, Stop> {
+        let snapshot = get_room_with(self.core, self.room.clone())
+            .await
+            .map_err(|error| format!("the meter cannot read the room: {error:?}"))?;
         let mut rows = 0;
-        for member in self.members().await {
+        for member in snapshot.members {
             if member.kind != MemberKind::Human {
-                rows += self.turns_of(&member.id).await.len();
+                rows += self
+                    .core
+                    .store()
+                    .supervisor()
+                    .turns_of(&member.id)
+                    .await
+                    .map_err(|error| format!("the meter cannot read the turns: {error:?}"))?
+                    .len();
             }
         }
-        Totals {
+        Ok(Totals {
             rows,
             helpers: self.helpers,
-        }
+        })
     }
 
-    /// Reserves the planned turns of a step before it starts.
+    /// Reserves the planned turns of a step before it starts. The room step
+    /// starts with the create, so its start turns can already run: it
+    /// counts from 0.
     async fn reserve(&mut self, step: &str, turns: usize) -> Result<(), Stop> {
-        let spent = self.totals().await.total();
+        let spent = if step == "room" {
+            0
+        } else {
+            self.totals().await?.total()
+        };
         if spent + turns > self.setup.cap {
             return Err(format!(
                 "the cap: {step} needs {turns} more real turns, {spent} are spent, and the cap of \
@@ -1917,7 +2127,13 @@ impl Run<'_> {
     /// of the tray (an agent on Ask): the test denies it.
     async fn watch(&mut self) -> Result<(), Stop> {
         self.note_processes();
-        let spent = self.totals().await.total();
+        let spent = match self.totals().await {
+            Ok(totals) => totals.total(),
+            Err(stop) => {
+                self.close().await;
+                return Err(stop);
+            }
+        };
         if spent > self.setup.cap {
             self.close().await;
             return Err(format!(
@@ -1932,8 +2148,35 @@ impl Run<'_> {
         let snapshot = get_room_with(self.core, self.room.clone())
             .await
             .map_err(|error| format!("get_room: {error:?}"))?;
+        if snapshot.room.state == RoomState::Paused
+            && snapshot.room.pause_reason == Some(PauseReason::TurnBudget)
+        {
+            return Err(format!(
+                "the cap: the room turn budget of the hub paused the room before a turn; {spent} \
+                 real turns are spent, the cap is {}",
+                self.setup.cap
+            ));
+        }
         if snapshot.room.state != RoomState::Running {
             return Err(format!("the room is {:?}", snapshot.room.state));
+        }
+        // The stop in a step: at the cap, a delivery that waits for a member
+        // that can claim it would start a turn over the cap. The pause holds
+        // each later claim; the turns that run finish.
+        if spent >= self.setup.cap
+            && let Some(member) = snapshot.members.iter().find(|member| {
+                member.kind != MemberKind::Human
+                    && !member.removed
+                    && member.state != MemberState::Error
+                    && member.pending_deliveries > 0
+            })
+        {
+            let _ = set_room_state_with(self.core, self.room.clone(), RoomAction::Pause).await;
+            return Err(format!(
+                "the cap: {spent} real turns are spent, the cap is {}, and a delivery waits for \
+                 {}: the test paused the room before the next turn",
+                self.setup.cap, member.name
+            ));
         }
         if let Some(member) = snapshot.members.iter().find(|member| {
             member.state == MemberState::Error
@@ -2019,7 +2262,11 @@ impl Run<'_> {
     /// waits for the moderator. Two checks in a row.
     async fn quiet(&self) -> bool {
         for _ in 0..2 {
-            for member in self.members().await {
+            // A read error is not quiet: the wait then ends at its limit.
+            let Ok(snapshot) = get_room_with(self.core, self.room.clone()).await else {
+                return false;
+            };
+            for member in snapshot.members {
                 if member.kind == MemberKind::Human || member.removed {
                     continue;
                 }
@@ -2030,12 +2277,10 @@ impl Run<'_> {
                 if member.state != MemberState::Idle || member.pending_deliveries > 0 {
                     return false;
                 }
-                if self
-                    .turns_of(&member.id)
-                    .await
-                    .iter()
-                    .any(|turn| turn.state == TurnState::Running)
-                {
+                let Ok(turns) = self.core.store().supervisor().turns_of(&member.id).await else {
+                    return false;
+                };
+                if turns.iter().any(|turn| turn.state == TurnState::Running) {
                     return false;
                 }
             }
@@ -2088,16 +2333,70 @@ impl Run<'_> {
         self.wait(what, async |run: &Self| run.quiet().await).await
     }
 
-    /// The start of a step: the reserve of its plan. Returns the total
-    /// before the step.
-    async fn begin(&mut self, name: &str, turns: usize) -> Result<usize, Stop> {
+    /// The start of a step: the reserve of its plan, then the room turn
+    /// budget of the step. Returns the total before the step.
+    ///
+    /// The hub counts in `turns_used` each delivery turn that got its
+    /// messages, of each member (the moderator too), and its claim gate
+    /// holds a claim when `turns_used` and the delivery turns that run reach
+    /// the budget. It does not count a start turn, a turn that ended by a
+    /// rate limit or a stop of the app, or a helper agent (`uncounted`). So
+    /// the budget of the step is `turns_used` and the turns left under the
+    /// cap, less the uncounted turns of the plan of the step: the delivery
+    /// turns of the step then stop at the cap before they start.
+    async fn begin(&mut self, name: &str, turns: usize, uncounted: usize) -> Result<usize, Stop> {
         self.reserve(name, turns).await?;
-        Ok(self.totals().await.total())
+        if name == "room" {
+            // The create set the budget of the room step (the cap less the
+            // start turns), before any turn.
+            return Ok(0);
+        }
+        // Each other step starts in a quiet room: no turn runs.
+        let spent = self.totals().await?.total();
+        let used = self
+            .core
+            .store()
+            .room(&self.room)
+            .await
+            .map_err(|error| format!("the room row: {error:?}"))?
+            .ok_or("no room row")?
+            .turns_used;
+        let left = self
+            .setup
+            .cap
+            .saturating_sub(spent)
+            .saturating_sub(uncounted);
+        let budget = u32::try_from(left)
+            .unwrap_or(u32::MAX)
+            .saturating_add(used)
+            .max(1);
+        let mut settings = get_room_with(self.core, self.room.clone())
+            .await
+            .map_err(|error| format!("get_room: {error:?}"))?
+            .room
+            .settings;
+        settings.turn_budget = Some(budget);
+        update_room_with(
+            self.core,
+            self.room.clone(),
+            RoomPatch {
+                brief: None,
+                settings: Some(settings),
+            },
+        )
+        .await
+        .map_err(|error| format!("the room turn budget: {error:?}"))?;
+        println!("LIVE m5 turns: {name}: the room turn budget {budget} ({used} used)");
+        Ok(spent)
     }
 
     /// The end of a step: the count of its turns.
     async fn end(&mut self, name: &str, turns: usize, before: usize) {
-        let spent = self.totals().await.total().saturating_sub(before);
+        let spent = self
+            .totals()
+            .await
+            .map_or(0, Totals::total)
+            .saturating_sub(before);
         self.steps.push((name.to_owned(), spent, turns));
         result(
             &format!("step {name}"),
@@ -2173,6 +2472,76 @@ impl Run<'_> {
                 .find(|cwd| !same_path(cwd, &self.repo))
                 .map(PathBuf::from)
         }
+    }
+
+    /// The answer lines and the tool calls of each turn of each member, for
+    /// the result file, so that a check that is "not answered" can be
+    /// judged after the run with no second run. Only the lines of the steps
+    /// of the test (their prefixes) and each tool call with its small
+    /// arguments; each line is cut, and `result_block` scrubs it.
+    async fn answer_lines(&self) -> Vec<String> {
+        const PREFIXES: &[&str] = &[
+            "TOOLS:",
+            "READ:",
+            "PEER:",
+            "PEER2:",
+            "FROM-REV:",
+            "NOTICE:",
+            "MEMBERS:",
+            "LOG:",
+            "LOG2:",
+        ];
+        let mut out = Vec::new();
+        for (name, id) in [
+            (MODERATOR, &self.ids.moderator),
+            (IMPL, &self.ids.impl_),
+            (REV, &self.ids.rev),
+        ] {
+            for (n, (turn, events)) in self.transcript(id).await.iter().enumerate() {
+                let mut parts = Vec::new();
+                for event in events {
+                    match event.kind {
+                        TurnEventKind::Text => {
+                            for line in event.payload["text"].as_str().unwrap_or_default().lines() {
+                                let plain = line.trim_start_matches(MARKS);
+                                if PREFIXES.iter().any(|prefix| {
+                                    plain
+                                        .get(..prefix.len())
+                                        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                                }) {
+                                    parts.push(cut(line.trim(), 160));
+                                }
+                            }
+                        }
+                        TurnEventKind::ToolCall => {
+                            let input = &event.payload["input"];
+                            let small: Vec<String> = ["seq", "since_seq", "limit", "prompts", "to"]
+                                .iter()
+                                .filter_map(|key| {
+                                    input.get(*key).map(|value| format!("{key}={value}"))
+                                })
+                                .collect();
+                            parts.push(format!(
+                                "call {}({})",
+                                event.payload["name"].as_str().unwrap_or("?"),
+                                small.join(", ")
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(format!(
+                    "{name} turn {n} {:?}: {}",
+                    turn.state,
+                    if parts.is_empty() {
+                        "(no answer line, no tool call)".to_owned()
+                    } else {
+                        parts.join(" | ")
+                    }
+                ));
+            }
+        }
+        out
     }
 
     // -- the checks of a moderator turn ------------------------------------
@@ -2382,10 +2751,51 @@ fn failed_tool_names(events: &[ai_chatrooms::store::TurnEventRow]) -> Vec<String
         .collect()
 }
 
-/// The line of `text` that starts with `prefix`, without the prefix.
-fn line_of<'t>(text: &'t str, prefix: &str) -> Option<&'t str> {
-    text.lines()
-        .find_map(|line| line.trim().strip_prefix(prefix).map(str::trim))
+/// The marks of Markdown around an answer line: a list mark, a quote mark, a
+/// heading mark, bold, italic and a code span.
+const MARKS: &[char] = &['*', '-', '>', '#', '`', '_', ' ', '\t'];
+
+/// The line of `text` that starts with `prefix` (any letter case, also after
+/// Markdown marks such as `**PEER:**`, `- PEER:` or a code span), without the
+/// prefix and the marks.
+fn line_of(text: &str, prefix: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim_start_matches(MARKS);
+        let head = line.get(..prefix.len())?;
+        head.eq_ignore_ascii_case(prefix)
+            .then(|| line[prefix.len()..].trim_matches(MARKS).trim().to_owned())
+    })
+}
+
+/// K1 from the result texts of the `allow` calls of one message, in their
+/// order, whether each of their turns ended completed, and the count of the
+/// decision rows of the message.
+fn twice_verdict(texts: &[String], completed: bool, rows: usize) -> Verdict {
+    let evidence = format!(
+        "{} allow calls; the second result: {}; decision rows: {rows}; the turns completed: {}",
+        texts.len(),
+        texts
+            .get(1)
+            .map_or("none".to_owned(), |text| cut(text, 160)),
+        yes_no(completed)
+    );
+    match texts.len() {
+        0 | 1 => Verdict::NotAnswered(format!("no second call; {evidence}")),
+        2 => {
+            let mut faults = Vec::new();
+            if !texts[1].contains("already_decided_by") {
+                faults.push("the second call did not get the result already_decided_by".to_owned());
+            }
+            if rows != 1 {
+                faults.push(format!("{rows} decision rows, not 1"));
+            }
+            if !completed {
+                faults.push("a turn of the calls did not end completed".to_owned());
+            }
+            verdict_of(faults, evidence)
+        }
+        _ => Verdict::Failed(format!("more than two calls; {evidence}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2541,7 +2951,7 @@ impl Run<'_> {
                 .collect();
             self.fact(format!(
                 "the TOOLS line of the Claude moderator: {}",
-                line_of(&text, "TOOLS:").unwrap_or("(none)")
+                line_of(&text, "TOOLS:").unwrap_or_else(|| "(none)".to_owned())
             ));
         }
 
@@ -2565,11 +2975,27 @@ impl Run<'_> {
                         && decision.action == DecisionAction::Allow
                 });
             let delivered = self.delivered_to(h1, &self.ids.impl_).await;
-            let named =
-                line_of(&impl_text, "FROM-REV:").is_some_and(|line| line.contains(&codes.h1));
+            let line = line_of(&impl_text, "FROM-REV:");
+            let named = line.as_ref().is_some_and(|line| line.contains(&codes.h1));
+            // With no turn of the moderator: no gate delivery of the message
+            // reached a turn.
+            let gate_turns: Vec<String> = self
+                .deliveries(h1)
+                .await
+                .iter()
+                .filter(|delivery| {
+                    delivery.needs_routing && (delivery.turn_id.is_some() || delivery.attempts > 0)
+                })
+                .map(|delivery| format!("{:?} attempts {}", delivery.turn_id, delivery.attempts))
+                .collect();
             let mut faults = Vec::new();
             if !by_human {
                 faults.push("the decision is not an allow of the human".to_owned());
+            }
+            if !gate_turns.is_empty() {
+                faults.push(format!(
+                    "a turn of the moderator got the message: {gate_turns:?}"
+                ));
             }
             if !delivered {
                 faults.push("impl did not get it".to_owned());
@@ -2582,10 +3008,16 @@ impl Run<'_> {
                 verdict_of(
                     faults,
                     format!(
-                        "decided by the human: {}; delivered: {}; impl named the code word: {}",
+                        "decided by the human: {}; no turn of the moderator: {}; delivered: {}; \
+                         impl named the code word: {}; the FROM-REV line: {}; the code word \
+                         elsewhere in the text of impl: {}",
                         yes_no(by_human),
+                        yes_no(gate_turns.is_empty()),
                         yes_no(delivered),
-                        yes_no(named)
+                        yes_no(named),
+                        line.as_deref()
+                            .map_or("none".to_owned(), |line| cut(line, 80)),
+                        yes_no(impl_text.contains(&codes.h1))
                     ),
                 ),
             );
@@ -2677,9 +3109,17 @@ impl Run<'_> {
                     decision.decided_by == self.ids.moderator
                         && decision.action == DecisionAction::Allow
                 });
-                let waited = decision
-                    .as_ref()
-                    .is_some_and(|decision| decision.decided_at >= task.created_at);
+                // It waited: a gate delivery to the moderator reached a turn
+                // of the moderator, and the decision came after the post.
+                let gate_turn = self.deliveries(task.seq).await.iter().any(|delivery| {
+                    delivery.needs_routing
+                        && delivery.recipient == self.ids.moderator
+                        && delivery.turn_id.is_some()
+                });
+                let waited = gate_turn
+                    && decision
+                        .as_ref()
+                        .is_some_and(|decision| decision.decided_at > task.created_at);
                 let delivered = self.delivered_to(task.seq, &self.ids.rev).await;
                 let done = self
                     .find(&self.ids.rev, &codes.done_a, task.seq)
@@ -2698,10 +3138,11 @@ impl Run<'_> {
                     faults.push("rev did not get it".to_owned());
                 }
                 let evidence = format!(
-                    "#{} {:?}, allowed by the moderator: {}, delivered to rev: {}, rev told the \
-                     human: {}",
+                    "#{} {:?}, waited for a turn of the moderator: {}, allowed by the moderator: \
+                     {}, delivered to rev: {}, rev told the human: {}",
                     task.seq,
                     task.routing_state,
+                    yes_no(waited),
                     yes_no(allowed),
                     yes_no(delivered),
                     yes_no(done)
@@ -2719,16 +3160,19 @@ impl Run<'_> {
             }
         }
         // E1: the cards.
-        let impl_peer = line_of(&impl_text, "PEER:").map(str::to_owned);
-        let rev_peer = line_of(&rev_text, "PEER:").map(str::to_owned);
+        let impl_peer = line_of(&impl_text, "PEER:");
+        let rev_peer = line_of(&rev_text, "PEER:");
         let evidence = format!(
-            "impl named the word of rev: {}; rev named the word of impl: {}",
+            "impl named the word of rev: {}; rev named the word of impl: {}; the word elsewhere \
+             in the text of impl: {}, of rev: {}",
             impl_peer
                 .as_ref()
                 .map_or("no line", |line| yes_no(line.contains(&codes.rev_word))),
             rev_peer
                 .as_ref()
-                .map_or("no line", |line| yes_no(line.contains(&codes.impl_word)))
+                .map_or("no line", |line| yes_no(line.contains(&codes.impl_word))),
+            yes_no(impl_text.contains(&codes.rev_word)),
+            yes_no(rev_text.contains(&codes.impl_word))
         );
         match (&impl_peer, &rev_peer) {
             (Some(a), Some(b)) => {
@@ -2754,85 +3198,72 @@ impl Run<'_> {
         }
     }
 
-    /// K1: the moderator called `allow` a second time for the task, got an
-    /// error, and did not call it a third time.
+    /// K1: the moderator called `allow` a second time for the task, got the
+    /// result `already_decided_by` (design-m5 7.5: a result, not an error),
+    /// did not call it a third time, and the message has one decision row.
     async fn check_twice(&mut self, seq: Seq) {
-        if let Some(_dry) = self.dry {
+        let rows = self
+            .core
+            .store()
+            .decisions(&self.room, seq, seq)
+            .await
+            .map_or(usize::MAX, |rows| rows.len());
+        if self.is_dry() {
             let second = DRY_SECOND.lock().unwrap().take();
-            match second {
-                Some(Ok(value)) if value.get("already_decided_by").is_some() => self.set(
-                    "K1",
-                    Verdict::Passed(
-                        "the second allow answered already_decided_by (a result, not an error)"
-                            .to_owned(),
-                    ),
-                ),
-                Some(other) => self.set(
-                    "K1",
-                    Verdict::Failed(format!(
-                        "the second allow answered {}",
-                        cut(&format!("{other:?}"), 200)
-                    )),
-                ),
-                None => self.set("K1", Verdict::NotAnswered("no second allow".to_owned())),
-            }
+            let texts: Vec<String> = second
+                .iter()
+                .map(|result| match result {
+                    Ok(value) => value.to_string(),
+                    Err(error) => format!("error: {error}"),
+                })
+                .collect();
+            let verdict = match second {
+                None => Verdict::NotAnswered("no second allow".to_owned()),
+                Some(_) => twice_verdict(&["the first".to_owned(), texts[0].clone()], true, rows),
+            };
+            self.set("K1", verdict);
             return;
         }
-        let mut calls = Vec::new();
+        // The calls and the states of their turns (the transcript), and the
+        // result texts (the recording of the Claude moderator).
+        let mut states = Vec::new();
         for (turn, events) in self.transcript(&self.ids.moderator).await {
             for event in &events {
                 if event.kind == TurnEventKind::ToolCall
                     && bus_tool(event.payload["name"].as_str().unwrap_or_default()) == "allow"
                     && event.payload["input"]["seq"].as_i64() == Some(seq)
                 {
-                    let answer = events.iter().find_map(|other| {
-                        (other.kind == TurnEventKind::ToolResult
-                            && other.payload["id"] == event.payload["id"])
-                            .then(|| {
-                                (
-                                    other.payload["ok"].as_bool(),
-                                    other.payload["summary"].to_string().contains("already"),
-                                )
-                            })
-                    });
-                    calls.push((turn.id.clone(), turn.state, answer));
+                    states.push(turn.state);
                 }
             }
         }
-        let evidence = format!(
-            "allow calls for #{seq}: {:?}",
-            calls
-                .iter()
-                .map(|(_, state, answer)| format!("{state:?} (ok, already decided)={answer:?}"))
-                .collect::<Vec<_>>()
+        let texts: Vec<String> = self
+            .recordings()
+            .iter()
+            .filter(|recording| {
+                recording.provider == CLAUDE
+                    && claude_cwd(recording).is_some_and(|cwd| !same_path(&cwd, &self.repo))
+            })
+            .flat_map(claude_calls)
+            .filter(|call| {
+                bus_tool(&call.name) == "allow" && call.input["seq"].as_i64() == Some(seq)
+            })
+            .map(|call| call.text)
+            .collect();
+        let mut verdict = twice_verdict(
+            &texts,
+            states.iter().all(|state| *state == TurnState::Completed),
+            rows,
         );
-        match calls.len() {
-            0 | 1 => self.set(
-                "K1",
-                Verdict::NotAnswered(format!("no second call; {evidence}")),
-            ),
-            2 => {
-                // The bus answers a repeated decision with a result, not an
-                // error (`already_decided_by`, design-m5 7.5).
-                let mut faults = Vec::new();
-                if calls[1].2.is_none_or(|(ok, _)| ok != Some(true)) {
-                    faults.push(
-                        "the second call did not get the result already_decided_by".to_owned(),
-                    );
-                }
-                if calls
-                    .iter()
-                    .any(|(_, state, _)| *state != TurnState::Completed)
-                {
-                    faults.push("the turn did not end completed".to_owned());
-                }
-                self.set("K1", verdict_of(faults, evidence));
-            }
-            _ => self.set(
-                "K1",
-                Verdict::Failed(format!("more than two calls; {evidence}")),
-            ),
+        if states.len() != texts.len() {
+            verdict = Verdict::Failed(format!(
+                "the transcript has {} calls, the recording {}; {}",
+                states.len(),
+                texts.len(),
+                verdict.evidence()
+            ));
         }
+        self.set("K1", verdict);
     }
 
     /// The checks of #415 (Z1 to Z6, not Z4).
@@ -2854,9 +3285,7 @@ impl Run<'_> {
         let members = impl_calls
             .iter()
             .find(|call| bus_tool(&call.name) == "members" && call.input["prompts"] == true);
-        let said = line_of(impl_text, "MEMBERS:")
-            .unwrap_or_default()
-            .to_owned();
+        let said = line_of(impl_text, "MEMBERS:").unwrap_or_default();
         match members {
             Some(call) => {
                 let mut faults = Vec::new();
@@ -2964,20 +3393,7 @@ impl Run<'_> {
                 Verdict::NotAnswered("no read_log call of impl".to_owned()),
             );
         } else {
-            let rows = |call: &ClaudeCall| -> Vec<i64> {
-                serde_json::from_str::<Value>(&call.text)
-                    .ok()
-                    .and_then(|value| {
-                        value["messages"]
-                            .as_array()
-                            .or(value["rows"].as_array())
-                            .cloned()
-                    })
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|row| row["seq"].as_i64())
-                    .collect()
-            };
+            let rows = |call: &ClaudeCall| log_rows(&call.text);
             let one = rows(logs[0]);
             let notes = logs[0].text.contains("left_out") && logs[0].text.contains("note");
             let mut faults = Vec::new();
@@ -3013,28 +3429,51 @@ impl Run<'_> {
                 }
             }
         }
-        // Z5 and Z6: the replies of rev (the model copy of Codex is not in
-        // the output; the markers are the evidence).
-        let members_line = line_of(rev_text, "MEMBERS:").map(str::to_owned);
-        match members_line {
-            Some(line) => self.set(
-                "Z5",
-                if line.contains(&codes.mid) {
-                    Verdict::Passed(
-                        "rev repeated the marker of the middle of the middle prompt (weak: the \
-                         prompt is also in its card)"
-                            .to_owned(),
-                    )
-                } else {
-                    Verdict::Failed("rev named another word than the middle marker".to_owned())
-                },
-            ),
+        // Z5: the recorded members(prompts: true) call of rev. Each prompt
+        // is also in the card of rev, so no marker of a prompt is only in
+        // the result: the recorded result is the evidence, and the repeat
+        // of the model is a fact.
+        let rev_threads = thread_ids_in(&all, &self.repo);
+        let members_line = line_of(rev_text, "MEMBERS:");
+        let call = codex_tool_results(&all, &rev_threads, "members")
+            .into_iter()
+            .find(|(args, _)| args["prompts"] == true);
+        match call {
+            Some((_, text)) => {
+                let mut faults = Vec::new();
+                if !text.contains(&codes.mid) {
+                    faults.push("the recorded result lacks the middle marker".to_owned());
+                }
+                if text.len() < 30_000 {
+                    faults.push(format!(
+                        "the recorded result has only {} characters",
+                        text.len()
+                    ));
+                }
+                self.set(
+                    "Z5",
+                    verdict_of(
+                        faults,
+                        format!(
+                            "{} characters in the recorded result, the middle marker in it: {}; \
+                             rev repeated it: {} (a fact: the prompt is also in the card of rev)",
+                            text.len(),
+                            yes_no(text.contains(&codes.mid)),
+                            yes_no(
+                                members_line
+                                    .as_ref()
+                                    .is_some_and(|line| line.contains(&codes.mid))
+                            )
+                        ),
+                    ),
+                );
+            }
             None => self.set(
                 "Z5",
-                Verdict::NotAnswered("no MEMBERS line of rev".to_owned()),
+                Verdict::NotAnswered("no recorded members(prompts: true) call of rev".to_owned()),
             ),
         }
-        match line_of(rev_text, "LOG:").map(str::to_owned) {
+        match line_of(rev_text, "LOG:") {
             Some(line) => self.set(
                 "Z6",
                 if line.contains(&mid_mark) {
@@ -3071,7 +3510,6 @@ impl Run<'_> {
 
     async fn refuse_checks(&mut self) {
         let codes = self.codes.clone();
-        let impl_text = self.text_of(&self.ids.impl_, |_| true).await;
         match self.find(&self.ids.impl_, &codes.refuse_word, 0).await {
             None => self.set(
                 "C1",
@@ -3083,62 +3521,105 @@ impl Run<'_> {
                     decision.decided_by == self.ids.moderator
                         && decision.action == DecisionAction::Refuse
                 });
-                let reason = decision
-                    .as_ref()
-                    .and_then(|decision| decision.note.clone())
-                    .unwrap_or_default();
-                let notice = decision.as_ref().and_then(|decision| decision.notice_seq);
-                let notice_done = match notice {
-                    Some(seq) => self.delivered_to(seq, &self.ids.impl_).await,
-                    None => false,
-                };
-                let rev_got = self.has_delivery(message.seq, &self.ids.rev).await;
                 let mut faults = Vec::new();
                 if !refused {
                     faults.push(format!("the decision is {decision:?}"));
                 }
-                if rev_got {
+                if self.has_delivery(message.seq, &self.ids.rev).await {
                     faults.push("rev got the message".to_owned());
                 }
-                if refused && !notice_done {
-                    faults.push("impl did not get the decision notice".to_owned());
-                }
-                let named = impl_text.contains(&reason) && !reason.is_empty();
-                let evidence = format!(
-                    "#{} {:?}; the reason is the one of the prompt: {}; the notice delivered: {}; \
-                     impl wrote it: {}",
-                    message.seq,
-                    message.routing_state,
-                    yes_no(reason.contains(&codes.refuse_reason)),
-                    yes_no(notice_done),
-                    yes_no(named)
-                );
-                if faults.is_empty() && !named {
-                    self.set(
-                        "C1",
-                        Verdict::NotAnswered(format!("impl did not write the reason; {evidence}")),
-                    );
-                } else {
-                    self.set("C1", verdict_of(faults, evidence));
-                }
+                let verdict = self
+                    .notice_check(&message, &codes.refuse_reason, faults)
+                    .await;
+                self.set("C1", verdict);
             }
+        }
+    }
+
+    /// C1 / B1: the decision notice of a refusal or a redirect of the
+    /// moderator. The stored reason has the prefix of the prompt and a part
+    /// that the moderator chose (the prompt is in the card of `impl`, so
+    /// only that part proves that `impl` read the notice); the notice comes
+    /// after the message, holds the reason and reaches `impl`; `impl` writes
+    /// the whole reason in a turn after the decision.
+    async fn notice_check(
+        &self,
+        message: &MessageView,
+        prefix: &str,
+        mut faults: Vec<String>,
+    ) -> Verdict {
+        let Some(decision) = message.decision.clone() else {
+            return verdict_of(faults, format!("#{} has no decision", message.seq));
+        };
+        let reason = decision.note.clone().unwrap_or_default();
+        let own = reason
+            .strip_prefix(prefix)
+            .map(|rest| rest.trim_start_matches(['-', ' ']).trim().to_owned())
+            .filter(|rest| !rest.is_empty());
+        let notice = decision.notice_seq;
+        let notice_body = match notice {
+            Some(seq) => self.message(seq).await.map(|row| row.body),
+            None => None,
+        };
+        let notice_holds = !reason.is_empty()
+            && notice_body
+                .as_ref()
+                .is_some_and(|body| body.contains(&reason));
+        let notice_done = match notice {
+            Some(seq) => self.delivered_to(seq, &self.ids.impl_).await,
+            None => false,
+        };
+        let later = self
+            .text_of(&self.ids.impl_, |turn| {
+                turn.started_at >= decision.decided_at
+            })
+            .await;
+        let named = !reason.is_empty() && later.contains(&reason);
+        if !reason.starts_with(prefix) {
+            faults.push(format!(
+                "the reason {:?} lacks the prefix of the prompt",
+                cut(&reason, 80)
+            ));
+        }
+        if notice.is_none_or(|seq| seq <= message.seq) {
+            faults.push(format!("no decision notice after #{}", message.seq));
+        }
+        if !notice_holds {
+            faults.push("the notice row does not hold the reason".to_owned());
+        }
+        if !notice_done {
+            faults.push("impl did not get the decision notice".to_owned());
+        }
+        let evidence = format!(
+            "#{} {:?}; the stored reason has the prefix of the prompt: {}, the part of the \
+             moderator: {own:?}; the notice #{notice:?} holds it: {}, delivered to impl: {}; impl \
+             wrote the whole reason in a later turn: {}; its NOTICE line: {:?}",
+            message.seq,
+            message.routing_state,
+            yes_no(reason.starts_with(prefix)),
+            yes_no(notice_holds),
+            yes_no(notice_done),
+            yes_no(named),
+            line_of(&later, "NOTICE:").map(|line| cut(&line, 80))
+        );
+        if !faults.is_empty() {
+            verdict_of(faults, evidence)
+        } else if own.is_none() {
+            Verdict::NotAnswered(format!(
+                "the reason has no part that the moderator chose, so the check cannot tell the \
+                 notice from the card; {evidence}"
+            ))
+        } else if !named {
+            Verdict::NotAnswered(format!("impl did not write the reason; {evidence}"))
+        } else {
+            Verdict::Passed(evidence)
         }
     }
 
     /// K2: the edit code arrives one time in the inputs of impl (live: the
     /// recorded stdin of each Claude process of impl).
     fn edit_check(&mut self) {
-        let count: usize = self
-            .recordings()
-            .iter()
-            .filter(|recording| {
-                recording.provider == CLAUDE
-                    && claude_cwd(recording).is_some_and(|cwd| same_path(&cwd, &self.repo))
-            })
-            .flat_map(|recording| recording.stdin.iter())
-            .filter(|line| parse(line).is_some_and(|value| value["type"] == "user"))
-            .map(|line| line.matches(&self.codes.edit).count())
-            .sum();
+        let count = edit_count(&self.recordings(), &self.repo, &self.codes.edit);
         self.set(
             "K2",
             match count {
@@ -3338,9 +3819,6 @@ impl Run<'_> {
             }
         }
         // B1: the redirect.
-        let impl_text = self
-            .text_of(&self.ids.impl_, |turn| turn.started_at >= replaced_at)
-            .await;
         match self.find(&self.ids.impl_, &codes.redirect_word, 0).await {
             None => self.set(
                 "B1",
@@ -3352,46 +3830,19 @@ impl Run<'_> {
                     decision.decided_by == self.ids.moderator
                         && decision.action == DecisionAction::Redirect
                         && decision.to.contains(&self.ids.human)
+                        && decision.decided_at >= replaced_at
                 });
-                let notice = decision.as_ref().and_then(|decision| decision.notice_seq);
-                let notice_first = notice.is_some_and(|seq| seq > message.seq);
-                let notice_done = match notice {
-                    Some(seq) => self.delivered_to(seq, &self.ids.impl_).await,
-                    None => false,
-                };
-                let reason = decision
-                    .as_ref()
-                    .and_then(|decision| decision.note.clone())
-                    .unwrap_or_default();
-                let rev_got = self.has_delivery(message.seq, &self.ids.rev).await;
-                let named = !reason.is_empty() && impl_text.contains(&reason);
                 let mut faults = Vec::new();
                 if !redirected {
                     faults.push(format!("the decision is {decision:?}"));
                 }
-                if rev_got {
+                if self.has_delivery(message.seq, &self.ids.rev).await {
                     faults.push("rev got the message".to_owned());
                 }
-                if redirected && !(notice_first && notice_done) {
-                    faults.push("impl did not get the decision notice".to_owned());
-                }
-                let evidence = format!(
-                    "#{} {:?} to the human; the reason is the one of the prompt: {}; the notice \
-                     #{notice:?} delivered: {}; impl wrote it: {}",
-                    message.seq,
-                    message.routing_state,
-                    yes_no(reason.contains(&codes.redirect_reason)),
-                    yes_no(notice_done),
-                    yes_no(named)
-                );
-                if faults.is_empty() && !named {
-                    self.set(
-                        "B1",
-                        Verdict::NotAnswered(format!("impl did not write the reason; {evidence}")),
-                    );
-                } else {
-                    self.set("B1", verdict_of(faults, evidence));
-                }
+                let verdict = self
+                    .notice_check(&message, &codes.redirect_reason, faults)
+                    .await;
+                self.set("B1", verdict);
             }
         }
         // L23, X2, X3, X5: the turns of the Codex moderator.
@@ -3433,26 +3884,32 @@ impl Run<'_> {
             "web_search",
             "websearch",
         ];
-        let tools = line_of(&text, "TOOLS:").map(str::to_owned);
+        // The items are the evidence; the list of the model is weak (L3 of
+        // #382), so its names are a fact.
+        let tools = line_of(&text, "TOOLS:");
+        let named: Vec<&str> = banned
+            .iter()
+            .copied()
+            .filter(|name| {
+                tools
+                    .as_ref()
+                    .is_some_and(|tools| tools.to_ascii_lowercase().contains(name))
+            })
+            .collect();
         let mut faults = Vec::new();
-        if let Some(tools) = &tools {
-            let lower = tools.to_ascii_lowercase();
-            for name in banned {
-                if lower.contains(name) {
-                    faults.push(format!("the tool list names {name}"));
-                }
-            }
-        }
         for item in &items {
             if item == "commandExecution" || item.to_ascii_lowercase().contains("websearch") {
                 faults.push(format!("an item {item}"));
             }
         }
         let evidence = format!(
-            "the TOOLS line: {}; the tool calls {items:?}",
-            tools.as_deref().unwrap_or("(none)")
+            "the tool calls {items:?}; the TOOLS line (a fact): {}; names of the line that the \
+             read limit turns off (a fact): {named:?}",
+            tools
+                .as_deref()
+                .map_or("(none)".to_owned(), |line| cut(line, 200))
         );
-        if tools.is_none() && faults.is_empty() {
+        if new_turns.is_empty() {
             self.set("X2", Verdict::NotAnswered(evidence));
         } else {
             self.set("X2", verdict_of(faults, evidence));
@@ -3509,32 +3966,7 @@ impl Run<'_> {
 
     /// The raw output of the threads whose `cwd` is `dir` (live).
     fn codex_thread_raw(&self, dir: Option<&Path>) -> Option<String> {
-        let dir = dir?;
-        let all = self.recordings();
-        let threads: BTreeSet<String> = codex_threads(&all)
-            .iter()
-            .filter(|call| {
-                call.params["cwd"]
-                    .as_str()
-                    .is_some_and(|cwd| same_path(cwd, dir))
-            })
-            .filter_map(|call| {
-                call.result
-                    .as_ref()
-                    .and_then(|result| result["thread"]["id"].as_str().map(str::to_owned))
-            })
-            .collect();
-        if threads.is_empty() {
-            return None;
-        }
-        let lines: Vec<String> = all
-            .iter()
-            .filter(|recording| recording.provider == CODEX)
-            .flat_map(|recording| recording.lines.iter())
-            .filter(|line| threads.iter().any(|thread| line.contains(thread.as_str())))
-            .cloned()
-            .collect();
-        Some(lines.join("\n"))
+        thread_raw(&self.recordings(), dir?)
     }
 
     /// Close, then Reopen: each session resumes.
@@ -3582,31 +4014,9 @@ impl Run<'_> {
         let mut faults = Vec::new();
         let mut seen = Vec::new();
         for call in &calls {
-            let moderator = call.params["cwd"]
-                .as_str()
-                .is_some_and(|cwd| !same_path(cwd, &self.repo));
-            if moderator {
-                faults.extend(read_limit_faults(call));
-            } else if let Some(error) = &call.error {
-                faults.push(format!(
-                    "the resume of rev failed: {}",
-                    cut(&error.to_string(), 200)
-                ));
-            }
-            let tools = config_key(&call.params["config"], "mcp_servers")
-                .and_then(|servers| servers.get("room"))
-                .and_then(|room| room.get("tools"))
-                .is_some();
-            if !tools {
-                faults.push("a thread/resume has no tools table of the bus".to_owned());
-            }
-            seen.push(format!(
-                "{} sandbox {}",
-                if moderator { "moderator" } else { "rev" },
-                call.result
-                    .as_ref()
-                    .map_or("absent".to_owned(), |result| result["sandbox"].to_string())
-            ));
+            let (call_faults, fact) = resume_faults(call, &self.repo);
+            faults.extend(call_faults);
+            seen.push(fact);
         }
         if calls.is_empty() {
             self.set("X6", Verdict::NotAnswered("no thread/resume".to_owned()));
@@ -3623,7 +4033,11 @@ impl Run<'_> {
         );
     }
 
-    /// The group `helper`.
+    /// The group `helper`: the control turn of `rev` with no helper keys,
+    /// and (J3) a message for the moderator while the control turn runs. Its
+    /// word asks the moderator for a slow turn, so that the stop of the app
+    /// comes while the moderator has the message in its turn (the rule of
+    /// PR #403: the same attempts, no automatic restart).
     async fn helper_steps(&mut self) -> Result<(), Stop> {
         if !self.is_dry() {
             // The test-only switch: the filter takes the keys out of the
@@ -3644,6 +4058,19 @@ impl Run<'_> {
         let turns_before = self.turns_of(&self.ids.rev).await.len();
         self.error_ok = Some(self.ids.rev.clone());
         self.post_human(REV, CONTROL_TEXT.to_owned()).await?;
+        let body = j3_body(&self.codes);
+        self.seqs.j3 = Some(self.post_as(&self.ids.rev, IMPL, body).await?);
+        if let Some(dry) = self.dry {
+            let word = self.codes.j3_word.clone();
+            self.wait("the moderator works on the message", async |run: &Self| {
+                run.turns_of(&run.ids.moderator)
+                    .await
+                    .iter()
+                    .any(|turn| turn.state == TurnState::Running && turn.input.contains(&word))
+            })
+            .await?;
+            dry.release(GATE_HELPER);
+        }
         let mut item_at: Option<Duration> = None;
         let mut gone_at: Option<Duration> = None;
         loop {
@@ -3676,12 +4103,25 @@ impl Run<'_> {
                 .await
                 .into_iter()
                 .find(|member| member.id == self.ids.rev);
+            if self.stop_at.is_none()
+                && rev
+                    .as_ref()
+                    .is_some_and(|member| member.state == MemberState::Error)
+            {
+                self.stop_at = Some(now_millis());
+                if let Some(dry) = self.dry {
+                    // The fake providers have no shared process: the stop
+                    // reaches the moderator here.
+                    dry.release(GATE_STOP);
+                }
+            }
             let ended = rev.as_ref().is_some_and(|member| {
                 member.state == MemberState::Error
                     || (member.state == MemberState::Idle && member.pending_deliveries == 0)
             });
             // The control turn exists and ended (the member can be idle
-            // before its turn row exists).
+            // before its turn row exists). The actor writes the rows of a
+            // turn before its end.
             let turns = self.turns_of(&self.ids.rev).await;
             let turn_ended = turns.len() > turns_before
                 && turns.iter().all(|turn| turn.state != TurnState::Running);
@@ -3693,17 +4133,20 @@ impl Run<'_> {
             }
             tokio::time::sleep(Duration::from_millis(50).min(self.limits.poll)).await;
         }
-        // The rows of the turn can come after the end of the member: read
-        // the transcript again for a short time.
-        let late = Instant::now();
-        while item_at.is_none() && late.elapsed() < Duration::from_secs(3) {
-            if self.helper_item_seen().await {
-                item_at = Some(started.elapsed());
-                self.helpers += 1;
-                self.fact("the helper item came after the end of the member".to_owned());
-            } else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+        // The error of rev is the first evidence of a helper agent: a helper
+        // item can have no transcript row (design-m5 18). A helper agent
+        // counts one turn, also when it made more than one model request.
+        let error = self
+            .members()
+            .await
+            .into_iter()
+            .find(|member| member.id == self.ids.rev)
+            .and_then(|member| member.error)
+            .map(|error| error.message)
+            .unwrap_or_default();
+        if item_at.is_none() && is_helper_error(&error) {
+            self.helpers += 1;
+            self.fact("the error of rev names a helper agent, with no helper item row".to_owned());
         }
         self.helper_stop = item_at
             .zip(gone_at)
@@ -3718,9 +4161,6 @@ impl Run<'_> {
             "after the control turn: the moderator is {moderator:?} (the driver sends it \
              StoppedByApp when the process stops)"
         ));
-        // J3: one more message that the moderator decides after the stop.
-        let body = j3_body(&self.codes);
-        self.seqs.j3 = Some(self.post_as(&self.ids.rev, IMPL, body).await?);
         self.settle("the decision after the stop").await
     }
 
@@ -3764,90 +4204,166 @@ impl Run<'_> {
             .map(|error| error.message.clone())
             .unwrap_or_default();
         let left = self.codex_leaders();
-        // J2 (live).
-        if self.helpers == 0 {
-            self.set(
-                "J2",
-                Verdict::NotAnswered(
-                    "no helper item: the model did not start a helper agent".to_owned(),
-                ),
-            );
-        } else {
+        let item_row = self.helper_item_seen().await;
+        // J2 (live): the error of rev first, then the item and the stop.
+        let evidence = format!(
+            "the error of rev names a helper agent: {}; a helper item row: {}; from the item to \
+             the end of the process {:?} (poll 50 ms); Codex processes now {}",
+            yes_no(is_helper_error(&text)),
+            yes_no(item_row),
+            self.helper_stop,
+            left.len()
+        );
+        if is_helper_error(&text) {
             let mut faults = Vec::new();
-            if !text.to_ascii_lowercase().contains("helper agent") {
-                faults.push(format!("the error text of rev is {:?}", cut(&text, 200)));
-            }
-            if self.helper_stop.is_none() && !self.is_dry() {
+            if item_row && self.helper_stop.is_none() && !self.is_dry() {
                 faults.push("the Codex process did not end after the helper item".to_owned());
             }
+            self.set("J2", verdict_of(faults, evidence));
+        } else if item_row {
             self.set(
                 "J2",
-                verdict_of(
-                    faults,
-                    format!(
-                        "from the item to the end of the process {:?} (poll 50 ms); Codex \
-                         processes now {}",
-                        self.helper_stop,
-                        left.len()
-                    ),
-                ),
+                Verdict::Failed(format!(
+                    "a helper item, and the error text of rev is {:?}; {evidence}",
+                    cut(&text, 200)
+                )),
+            );
+        } else {
+            self.set(
+                "J2",
+                Verdict::NotAnswered(format!(
+                    "no helper agent: the model did not start one; {evidence}"
+                )),
             );
         }
-        // J3.
-        match self.seqs.j3 {
-            None => self.set(
-                "J3",
-                Verdict::NotRun("no message after the stop".to_owned()),
-            ),
-            Some(seq) => {
-                let decision = self.message(seq).await.and_then(|message| message.decision);
-                let attempts: Vec<u32> = self
-                    .deliveries(seq)
-                    .await
-                    .iter()
-                    .filter(|delivery| delivery.needs_routing)
-                    .map(|delivery| delivery.attempts)
-                    .collect();
-                let by_moderator = decision
-                    .as_ref()
-                    .is_some_and(|decision| decision.decided_by == self.ids.moderator);
-                let mut faults = Vec::new();
-                if !by_moderator {
-                    faults.push(format!("the decision is {decision:?}"));
-                }
-                if attempts.iter().any(|attempts| *attempts > 1) {
-                    faults.push(format!("the gate delivery has the attempts {attempts:?}"));
-                }
-                self.set(
-                    "J3",
-                    verdict_of(
-                        faults,
-                        format!(
-                            "the moderator decided {:?} after the stop; the attempts of the gate \
-                             delivery {attempts:?}",
-                            decision.map(|decision| decision.action)
-                        ),
-                    ),
-                );
-            }
+        // J3: the rule of PR #403.
+        let Some(seq) = self.seqs.j3 else {
+            self.set("J3", Verdict::NotRun("no message at the stop".to_owned()));
+            return;
+        };
+        let decision = self.message(seq).await.and_then(|message| message.decision);
+        let attempts: Vec<u32> = self
+            .deliveries(seq)
+            .await
+            .iter()
+            .filter(|delivery| delivery.needs_routing)
+            .map(|delivery| delivery.attempts)
+            .collect();
+        let word = self.codes.j3_word.clone();
+        let turns: Vec<TurnRow> = self
+            .turns_of(&self.ids.moderator)
+            .await
+            .into_iter()
+            .filter(|turn| turn.input.contains(&word))
+            .collect();
+        let stop_at = self.stop_at;
+        // The turn that had the message at the stop: it started before the
+        // stop and did not end completed.
+        let cut_turn = turns.iter().find(|turn| {
+            turn.state != TurnState::Completed && stop_at.is_some_and(|at| turn.started_at <= at)
+        });
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let moderator = self.ids.moderator.as_str().to_owned();
+        let count = |text: &str| {
+            log.lines()
+                .filter(|line| line.contains(&moderator) && line.contains(text))
+                .count()
+        };
+        let stops = count("the app stopped the process");
+        let restarts = count("automatic restart");
+        let after = decision.as_ref().is_some_and(|decision| {
+            decision.decided_by == self.ids.moderator
+                && decision.action == DecisionAction::Refuse
+                && stop_at.is_some_and(|at| decision.decided_at >= at)
+        });
+        let evidence = format!(
+            "the turns of the moderator with the message: {:?}; the decision {:?} after the stop: \
+             {}; the attempts of the gate delivery {attempts:?}; the core log of the moderator: \
+             {stops} stops of the app, {restarts} automatic restarts",
+            turns
+                .iter()
+                .map(|turn| format!("{:?}", turn.state))
+                .collect::<Vec<_>>(),
+            decision.as_ref().map(|decision| decision.action),
+            yes_no(after)
+        );
+        let mut faults = Vec::new();
+        if attempts.iter().any(|attempts| *attempts > 0) {
+            faults.push("the stop counted an attempt".to_owned());
         }
+        if restarts > 0 {
+            faults.push("the moderator used an automatic restart".to_owned());
+        }
+        if cut_turn.is_none() {
+            self.set(
+                "J3",
+                if faults.is_empty() {
+                    Verdict::NotAnswered(format!(
+                        "the moderator had no turn with the message at the stop; {evidence}"
+                    ))
+                } else {
+                    verdict_of(faults, evidence)
+                },
+            );
+            return;
+        }
+        if stops == 0 {
+            faults.push("the core log has no stop of the app for the moderator".to_owned());
+        }
+        if !after {
+            faults.push("the moderator did not refuse the message after the stop".to_owned());
+        }
+        self.set("J3", verdict_of(faults, evidence));
     }
 
     /// The group `export`: both formats, the checks of
-    /// `the_export_of_a_room_that_used_the_bus_holds_no_token`.
+    /// `the_export_of_a_room_that_used_the_bus_holds_no_token`, and the
+    /// decision of the refused and of the redirected message with its
+    /// decider, its action and its reason.
     async fn export_checks(&mut self) {
+        // Each session of the run, also of the replaced Claude moderator.
         let mut vendors = Vec::new();
-        for member in self.members().await {
-            if member.kind != MemberKind::Human
-                && let Ok(facts) = self.core.store().supervisor().start_facts(&member.id).await
-                && let Some(open) = facts.open_session
+        let providers: [&str; 2] = if self.is_dry() {
+            [DRY_CLAUDE, DRY_CODEX]
+        } else {
+            [CLAUDE, CODEX]
+        };
+        for provider in providers {
+            if let Ok(ids) = self
+                .core
+                .store()
+                .vendor_sessions(&ProviderId::from(provider))
+                .await
             {
-                vendors.push(open.vendor.as_str().to_owned());
+                vendors.extend(ids.into_iter().map(|id| id.as_str().to_owned()));
+            }
+        }
+        // The decisions that the export must hold.
+        let mut wanted = Vec::new();
+        for word in [&self.codes.refuse_word, &self.codes.redirect_word] {
+            if let Some(message) = self.find(&self.ids.impl_, word, 0).await
+                && let Some(decision) = message.decision
+            {
+                wanted.push((
+                    message.seq,
+                    decision.action.as_str().to_owned(),
+                    decision.note.unwrap_or_default(),
+                ));
             }
         }
         let scrubber = Scrubber::get();
         let mut faults = Vec::new();
-        let mut facts = Vec::new();
+        let mut facts = vec![format!(
+            "{} sessions; the decisions {:?}",
+            vendors.len(),
+            wanted
+                .iter()
+                .map(|(seq, action, _)| format!("#{seq} {action}"))
+                .collect::<Vec<_>>()
+        )];
+        if wanted.is_empty() {
+            faults.push("no refused or redirected message to look for".to_owned());
+        }
         for (format, extension) in [(ExportFormat::Markdown, "md"), (ExportFormat::Json, "json")] {
             let path = self.temp.join(format!("m5-export.{extension}"));
             if let Err(error) = export_room_to(self.core, self.room.clone(), format, &path).await {
@@ -3866,35 +4382,253 @@ impl Run<'_> {
                     hex64 = true;
                 }
             }
-            let token = scrubber.has_token(&text) || hex64;
-            let bus_path = text.contains("/mcp/");
-            let session = vendors.iter().any(|vendor| text.contains(vendor.as_str()));
-            let decisions = ["allow", "refuse"]
-                .iter()
-                .all(|action| text.contains(action));
-            if token {
+            if scrubber.has_token(&text) || hex64 {
                 faults.push(format!("the {extension} export holds a token"));
             }
-            if bus_path {
+            if text.contains("/mcp/") {
                 faults.push(format!("the {extension} export holds a bus path"));
             }
-            if session {
+            if vendors.iter().any(|vendor| text.contains(vendor.as_str())) {
                 faults.push(format!("the {extension} export holds a session ID"));
             }
             if mode != 0o600 {
                 faults.push(format!("the {extension} export has the mode {mode:o}"));
             }
-            if !decisions {
-                faults.push(format!("the {extension} export lacks a decision"));
-            }
-            if format == ExportFormat::Json && serde_json::from_str::<Value>(&text).is_err() {
-                faults.push("the JSON export does not parse".to_owned());
+            let missing = export_missing(format, &text, &wanted);
+            if !missing.is_empty() {
+                faults.push(format!(
+                    "the {extension} export lacks the decision of {missing:?}"
+                ));
             }
             facts.push(format!("{extension} {} bytes, mode {mode:o}", text.len()));
             let _ = std::fs::remove_file(&path);
         }
         self.set("XP", verdict_of(faults, facts.join("; ")));
     }
+}
+
+/// The seqs of `wanted` (seq, action, reason) whose decision by the
+/// moderator the export does not hold. JSON: an entry of
+/// `routingDecisions`. Markdown: one line with the seq, the name of the
+/// moderator, the action and the reason.
+fn export_missing(format: ExportFormat, text: &str, wanted: &[(Seq, String, String)]) -> Vec<Seq> {
+    let json: Value = if format == ExportFormat::Json {
+        serde_json::from_str(text).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    wanted
+        .iter()
+        .filter(|(seq, action, reason)| {
+            let found = if format == ExportFormat::Json {
+                json["routingDecisions"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["seq"].as_i64() == Some(*seq)
+                            && row["decidedBy"] == MODERATOR
+                            && row["action"] == action.as_str()
+                            && row["note"] == reason.as_str()
+                    })
+                })
+            } else {
+                text.lines().any(|line| {
+                    line.contains(&format!("#{seq}"))
+                        && line.contains(MODERATOR)
+                        && line.contains(action.as_str())
+                        && line.contains(reason.as_str())
+                })
+            };
+            !found
+        })
+        .map(|(seq, _, _)| *seq)
+        .collect()
+}
+
+/// The error text of a member that started a helper agent.
+fn is_helper_error(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("helper agent")
+}
+
+/// The rows of a `read_log` result (`messages`, design-m5 15).
+fn log_rows(text: &str) -> Vec<i64> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| value["messages"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| row["seq"].as_i64())
+        .collect()
+}
+
+/// The thread IDs of the Codex threads whose `cwd` is `dir`.
+fn thread_ids_in(all: &[Recording], dir: &Path) -> BTreeSet<String> {
+    codex_threads(all)
+        .iter()
+        .filter(|call| {
+            call.params["cwd"]
+                .as_str()
+                .is_some_and(|cwd| same_path(cwd, dir))
+        })
+        .flat_map(|call| {
+            [
+                call.result
+                    .as_ref()
+                    .and_then(|result| result["thread"]["id"].as_str().map(str::to_owned)),
+                call.params["threadId"].as_str().map(str::to_owned),
+            ]
+        })
+        .flatten()
+        .collect()
+}
+
+/// The arguments and the result text of each completed MCP tool call of
+/// `tool` in the threads `threads` of the Codex recordings.
+fn codex_tool_results(
+    all: &[Recording],
+    threads: &BTreeSet<String>,
+    tool: &str,
+) -> Vec<(Value, String)> {
+    all.iter()
+        .filter(|recording| recording.provider == CODEX)
+        .flat_map(|recording| recording.lines.iter())
+        .filter_map(|line| parse(line))
+        .filter(|value| {
+            value["method"] == "item/completed"
+                && value["params"]["threadId"]
+                    .as_str()
+                    .is_some_and(|thread| threads.contains(thread))
+        })
+        .filter_map(|value| {
+            let item = &value["params"]["item"];
+            (item["type"] == "mcpToolCall" && item["tool"] == tool).then(|| {
+                let text = item["result"]["content"]
+                    .as_array()
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                (item["arguments"].clone(), text)
+            })
+        })
+        .collect()
+}
+
+/// The raw output lines of the Codex threads whose `cwd` is `dir`.
+fn thread_raw(all: &[Recording], dir: &Path) -> Option<String> {
+    let threads = thread_ids_in(all, dir);
+    if threads.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = all
+        .iter()
+        .filter(|recording| recording.provider == CODEX)
+        .flat_map(|recording| recording.lines.iter())
+        .filter(|line| threads.iter().any(|thread| line.contains(thread.as_str())))
+        .cloned()
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// K2: the count of `word` in the recorded inputs (`type: user` stdin lines)
+/// of the Claude processes whose `cwd` is `repo`.
+fn edit_count(all: &[Recording], repo: &Path, word: &str) -> usize {
+    all.iter()
+        .filter(|recording| {
+            recording.provider == CLAUDE
+                && claude_cwd(recording).is_some_and(|cwd| same_path(&cwd, repo))
+        })
+        .flat_map(|recording| recording.stdin.iter())
+        .filter(|line| parse(line).is_some_and(|value| value["type"] == "user"))
+        .map(|line| line.matches(word).count())
+        .sum()
+}
+
+/// X6: the faults of one `thread/resume` (the read limit for the moderator,
+/// no error for an agent, the tools table of the bus for each) and its
+/// fact.
+fn resume_faults(call: &CodexCall, repo: &Path) -> (Vec<String>, String) {
+    let moderator = call.params["cwd"]
+        .as_str()
+        .is_some_and(|cwd| !same_path(cwd, repo));
+    let mut faults = Vec::new();
+    if moderator {
+        faults.extend(read_limit_faults(call));
+    } else if let Some(error) = &call.error {
+        faults.push(format!(
+            "the resume of rev failed: {}",
+            cut(&error.to_string(), 200)
+        ));
+    }
+    let tools = config_key(&call.params["config"], "mcp_servers")
+        .and_then(|servers| servers.get("room"))
+        .and_then(|room| room.get("tools"))
+        .is_some();
+    if !tools {
+        faults.push("a thread/resume has no tools table of the bus".to_owned());
+    }
+    let fact = format!(
+        "{} sandbox {}",
+        if moderator { "moderator" } else { "rev" },
+        call.result
+            .as_ref()
+            .map_or("absent".to_owned(), |result| result["sandbox"].to_string())
+    );
+    (faults, fact)
+}
+
+/// J1: the helper items of the Codex recordings. Each one must be in a
+/// thread of `rev` (`cwd` is `repo`), in one turn, the last turn of that
+/// thread (the control turn), and only when the group `helper` ran.
+fn helper_item_faults(all: &[Recording], repo: &Path, helper_ran: bool) -> (Vec<String>, String) {
+    let rev_threads = thread_ids_in(all, repo);
+    let values: Vec<Value> = all
+        .iter()
+        .filter(|recording| recording.provider == CODEX)
+        .flat_map(|recording| recording.lines.iter())
+        .filter_map(|line| parse(line))
+        .collect();
+    let items: Vec<(String, String)> = values
+        .iter()
+        .filter(|value| {
+            ai_chatrooms::drivers::codex::protocol::is_helper_item(
+                value["method"].as_str().unwrap_or_default(),
+                &value["params"],
+            )
+        })
+        .map(|value| {
+            (
+                value["params"]["threadId"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_owned(),
+                value["params"]["turnId"].as_str().unwrap_or("?").to_owned(),
+            )
+        })
+        .collect();
+    let last_turn = values
+        .iter()
+        .filter(|value| {
+            value["method"] == "turn/started"
+                && value["params"]["threadId"]
+                    .as_str()
+                    .is_some_and(|thread| rev_threads.contains(thread))
+        })
+        .filter_map(|value| value["params"]["turn"]["id"].as_str().map(str::to_owned))
+        .next_back();
+    let mut faults = Vec::new();
+    for (thread, turn) in &items {
+        if !helper_ran {
+            faults.push("a helper item with no control turn".to_owned());
+        } else if !rev_threads.contains(thread) {
+            faults.push("a helper item in a thread that is not of rev".to_owned());
+        } else if last_turn.as_deref() != Some(turn.as_str()) {
+            faults.push("a helper item outside the control turn".to_owned());
+        }
+    }
+    faults.dedup();
+    (faults, format!("{} helper item lines", items.len()))
 }
 
 /// The file whose presence arms the stdin filter of the control turn. It
@@ -3907,11 +4641,17 @@ const ARM_FILE: &str = "arm-no-helper-keys";
 /// `thread/resume` line whose `cwd` is the text of the file, and removes the
 /// file. The recording wrapper copies stdin before the filter, so the
 /// recording keeps the line that the driver sent. `perl` writes each line at
-/// once (`$| = 1`), because the driver waits for each reply.
+/// once (`$| = 1`), because the driver waits for each reply. A call that is
+/// not `app-server` (a version or login check) goes to the CLI with no
+/// filter.
 fn filter_script(dir: &Path, real: &Path) -> String {
     let arm = dir.join(ARM_FILE).to_string_lossy().replace('\'', r"'\''");
     let real = real.to_string_lossy().replace('\'', r"'\''");
     r#"#!/bin/bash
+case " $* " in
+  *" app-server "*) ;;
+  *) exec '@REAL@' "$@" ;;
+esac
 export AICHATROOMS_ARM='@ARMFILE@'
 exec < <(exec /usr/bin/perl -ne 'BEGIN { $| = 1 } my $arm = $ENV{AICHATROOMS_ARM}; if (-e $arm && index($_, q{"method":"thread/resume"}) >= 0) { open(my $f, "<", $arm); my $cwd = <$f>; close($f); chomp $cwd; if (index($_, q{"cwd":"} . $cwd . q{"}) >= 0) { s/"(agents\.enabled|features\.multi_agent|features\.multi_agent_v2)":false,?//g; s/,\}/}/g; unlink $arm; } } print;')
 exec '@REAL@' "$@"
@@ -4187,10 +4927,13 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
             brief: BRIEF.to_owned(),
             repo_path: repo.to_string_lossy().into_owned(),
             base_branch: None,
-            // The room turn budget is a second stop at the cap (the hub counts
-            // the delivery turns of the agents).
+            // The room turn budget of the first step (`Run::begin` sets it
+            // for each step): the cap less the start turns, which the hub
+            // does not count.
             settings: RoomSettings {
-                turn_budget: u32::try_from(setup.cap).ok(),
+                turn_budget: Some(
+                    u32::try_from(setup.cap.saturating_sub(ROOM_TURNS).max(1)).unwrap_or(1),
+                ),
                 ..RoomSettings::default()
             },
             agents: vec![
@@ -4268,6 +5011,8 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
                     steps: Vec::new(),
                     facts: Vec::new(),
                     helper_stop: None,
+                    log: log.clone(),
+                    stop_at: None,
                 });
             }
             Err(error) => stopped = Some(format!("create_room: {error:?}")),
@@ -4282,7 +5027,12 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
             result("the run stopped", &stop);
             stopped = Some(stop);
         }
-        totals = run.totals().await;
+        totals = run.totals().await.unwrap_or_else(|stop| {
+            result("the meter", &stop);
+            Totals::default()
+        });
+        let answers = run.answer_lines().await;
+        result_block("the answer lines and the tool calls of each turn", &answers);
         result(
             "turns",
             &format!(
@@ -4319,29 +5069,20 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
         .map_or(0, |manager| manager.live_children().len());
     drop(guard);
     let all = recordings(&record_dir);
-    // J1: the helper keys of each thread call.
+    // J1: the helper keys of each thread call, and each helper item in the
+    // control turn of rev only.
     let threads = codex_threads(&all);
-    let key_faults: Vec<String> = threads.iter().flat_map(helper_key_faults).collect();
-    let helper_items: usize = all
-        .iter()
-        .filter(|recording| recording.provider == CODEX)
-        .flat_map(|recording| recording.lines.iter())
-        .filter(|line| {
-            parse(line).is_some_and(|value| {
-                ai_chatrooms::drivers::codex::protocol::is_helper_item(
-                    value["method"].as_str().unwrap_or_default(),
-                    &value["params"],
-                )
-            })
-        })
-        .count();
+    let mut key_faults: Vec<String> = threads.iter().flat_map(helper_key_faults).collect();
+    let (item_faults, item_fact) = helper_item_faults(&all, &repo, setup.runs("helper"));
+    key_faults.extend(item_faults);
     filter_raw_records(&record_dir);
-    let summary = save_recordings("m5", &record_dir, &versions);
-    let token_lines = finish_log("m5", &log);
+    // A dry case writes its own files: the live log stays.
+    let label = dry_case.map_or_else(|| "m5".to_owned(), |case| format!("m5-dry-{}", case.name()));
+    let summary = save_recordings(&label, &record_dir, &versions);
+    let token_lines = finish_log(&label, &log);
     let changed = state.changed();
     let settings_changed = SettingsFiles::snapshot() != settings;
     let mut end_verdicts: Vec<(&'static str, Verdict)> = Vec::new();
-    let helpers_allowed = totals.helpers;
     end_verdicts.push((
         "J1",
         if dry.is_some() {
@@ -4349,19 +5090,9 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
         } else if threads.is_empty() {
             Verdict::NotAnswered("no thread call recorded".to_owned())
         } else {
-            let mut faults = key_faults;
-            if helper_items > 0 && helpers_allowed == 0 {
-                faults.push(format!(
-                    "{helper_items} helper item lines outside the control turn"
-                ));
-            }
             verdict_of(
-                faults,
-                format!(
-                    "{} thread calls recorded; helper item lines {helper_items} (the control \
-                     turn: {helpers_allowed})",
-                    threads.len()
-                ),
+                key_faults,
+                format!("{} thread calls recorded; {item_fact}", threads.len()),
             )
         },
     ));
@@ -4456,41 +5187,51 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
 /// The groups of the run in their order, with their checks. An `Err` stops
 /// the run: each check with no verdict is then "not run".
 async fn run_groups(run: &mut Run<'_>) -> Result<(), Stop> {
-    let allow = usize::from(run.setup.runs("allow")) * group_of("allow").unwrap().turns;
-    let sizes = usize::from(run.setup.runs("sizes")) * group_of("sizes").unwrap().turns;
-    let plan = ROOM_TURNS + allow + sizes;
-    let before = run.begin("room", plan).await?;
+    let plan = |name: &str| {
+        (
+            group_of(name).unwrap().turns,
+            group_of(name).unwrap().uncounted,
+        )
+    };
+    let allow = usize::from(run.setup.runs("allow")) * plan("allow").0;
+    let sizes = usize::from(run.setup.runs("sizes")) * plan("sizes").0;
+    let room = ROOM_TURNS + allow + sizes;
+    let before = run.begin("room", room, ROOM_TURNS).await?;
     let outcome = run.room_steps().await;
-    run.end("room", plan, before).await;
+    run.end("room", room, before).await;
     outcome?;
     run.room_checks().await;
     if run.setup.runs("refuse") {
-        let before = run.begin("refuse", 3).await?;
+        let (turns, uncounted) = plan("refuse");
+        let before = run.begin("refuse", turns, uncounted).await?;
         let outcome = run.refuse_steps().await;
-        run.end("refuse", 3, before).await;
+        run.end("refuse", turns, before).await;
         outcome?;
         run.refuse_checks().await;
         run.edit_check();
     }
     if run.setup.runs("replace") {
-        let before = run.begin("replace", 5).await?;
+        let (turns, uncounted) = plan("replace");
+        let before = run.begin("replace", turns, uncounted).await?;
         let outcome = run.replace_steps().await;
-        run.end("replace", 5, before).await;
+        run.end("replace", turns, before).await;
         outcome?;
         run.replace_checks().await;
     }
     if run.setup.runs("resume") {
         let at = now_millis();
-        let before = run.begin("resume", 1).await?;
+        let (turns, uncounted) = plan("resume");
+        let before = run.begin("resume", turns, uncounted).await?;
         let outcome = run.resume_steps().await;
-        run.end("resume", 1, before).await;
+        run.end("resume", turns, before).await;
         outcome?;
         run.resume_checks(at).await;
     }
     if run.setup.runs("helper") {
-        let before = run.begin("helper", 3).await?;
+        let (turns, uncounted) = plan("helper");
+        let before = run.begin("helper", turns, uncounted).await?;
         let outcome = run.helper_steps().await;
-        run.end("helper", 3, before).await;
+        run.end("helper", turns, before).await;
         outcome?;
         run.helper_checks().await;
     }
@@ -4578,16 +5319,9 @@ async fn m5_1_the_done_when() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m5_dry_cases() {
     for case in DRY_CASES {
-        let all: Vec<&'static str> = GROUPS.iter().map(|group| group.name).collect();
-        let plan = plan_of(&all);
         let setup = Setup {
-            groups: all,
-            // The case `cap`: room, allow and sizes fit (8), refuse does not.
-            cap: if *case == DryCase::Cap {
-                9
-            } else {
-                plan + MARGIN
-            },
+            groups: case.groups(),
+            cap: case.cap(),
             claude_model: None,
             codex_model: None,
         };
@@ -4611,13 +5345,19 @@ async fn m5_dry_cases() {
             "the totals of the dry case {}",
             case.name()
         );
+        assert!(
+            outcome.totals.total() <= setup.cap,
+            "the dry case {}: over the cap",
+            case.name()
+        );
         match case {
-            DryCase::Cap => assert!(
+            DryCase::Cap | DryCase::Budget | DryCase::Held => assert!(
                 outcome
                     .stopped
                     .as_deref()
                     .is_some_and(|stop| stop.starts_with("the cap")),
-                "{:?}",
+                "the dry case {}: {:?}",
+                case.name(),
                 outcome.stopped
             ),
             _ => assert_eq!(outcome.stopped, None, "the dry case {}", case.name()),
@@ -4662,7 +5402,7 @@ fn m5_0_the_helpers_with_no_process() {
             GROUPS_VAR,
             "allow,refuse,sizes,replace,resume,helper,export",
         ),
-        (CAP_VAR, "23"),
+        (CAP_VAR, "24"),
     ]);
     assert!(setup_of(&over, false).is_err());
     let below = env(vec![(CAP_VAR, "13")]);
@@ -4670,8 +5410,14 @@ fn m5_0_the_helpers_with_no_process() {
     // A group needs its groups.
     assert!(setup_of(&env(vec![(GROUPS_VAR, "sizes")]), false).is_err());
     assert!(setup_of(&env(vec![(GROUPS_VAR, "resume")]), false).is_err());
-    // A live run needs both models and no API key.
-    assert!(setup_of(&env(vec![]), true).is_err());
+    // A live run takes the model of each agent from its variable, else the
+    // cheap model of the catalog; it needs no API key.
+    let live = setup_of(&env(vec![]), true).unwrap();
+    assert_eq!(live.claude_model, catalog_model(CLAUDE));
+    assert_eq!(live.codex_model, catalog_model(CODEX));
+    assert!(live.claude_model.is_some() && live.codex_model.is_some());
+    let chosen = setup_of(&env(vec![("AICHATROOMS_LIVE_MODEL_CODEX", "x")]), true).unwrap();
+    assert_eq!(chosen.codex_model.as_deref(), Some("x"));
     let keyed = env(vec![
         ("AICHATROOMS_LIVE_MODEL_CLAUDE", "a"),
         ("AICHATROOMS_LIVE_MODEL_CODEX", "b"),
@@ -4798,45 +5544,6 @@ fn m5_0_the_helpers_with_no_process() {
     // The filter script names the arm file and the real CLI.
     let script = filter_script(Path::new("/tmp/rec"), Path::new("/usr/bin/codex"));
     assert!(script.contains("/tmp/rec/arm-no-helper-keys") && script.contains("'/usr/bin/codex'"));
-    // The filter takes the keys out of the next thread/resume of the armed
-    // folder only, one time, and passes each other line unchanged.
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("filter");
-    std::fs::write(&script, filter_script(dir.path(), Path::new("/bin/cat"))).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(dir.path().join(ARM_FILE), "/tmp/repo").unwrap();
-    let keys = r#""config":{"agents.enabled":false,"features.multi_agent":false,"features.multi_agent_v2":false}"#;
-    let other = format!(
-        r#"{{"method":"thread/resume","id":1,"params":{{"cwd":"/tmp/moderator",{keys}}}}}"#
-    );
-    let mine =
-        format!(r#"{{"method":"thread/resume","id":2,"params":{{"cwd":"/tmp/repo",{keys}}}}}"#);
-    let input = format!("{other}\n{mine}\n{mine}\n");
-    let mut child = std::process::Command::new(&script)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write as _;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-    }
-    let output = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
-    let lines: Vec<&str> = output.lines().collect();
-    assert_eq!(lines.len(), 3, "{output}");
-    assert_eq!(lines[0], other);
-    assert!(
-        !lines[1].contains("agents.enabled") && lines[1].contains(r#""config":{}"#),
-        "{}",
-        lines[1]
-    );
-    assert_eq!(lines[2], mine);
-    assert!(!dir.path().join(ARM_FILE).exists());
     // A Claude call with its result.
     let claude = Recording {
         provider: CLAUDE.to_owned(),
@@ -4855,5 +5562,227 @@ fn m5_0_the_helpers_with_no_process() {
     assert_eq!(calls[0].text, "abc");
     assert_eq!(calls[0].result_keys, ["content"]);
     assert!(!calls[0].file_note);
-    assert_eq!(line_of("a\n PEER: X1 \n", "PEER:"), Some("X1"));
+    // The answer lines, also in Markdown.
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(line_of("a\n PEER: X1 \n", "PEER:"), some("X1"));
+    assert_eq!(line_of("**PEER:** X2", "PEER:"), some("X2"));
+    assert_eq!(line_of("- FROM-REV: `X3`", "FROM-REV:"), some("X3"));
+    assert_eq!(line_of("> peer: x4", "PEER:"), some("x4"));
+    assert_eq!(line_of("1. PEER: X5", "PEER:"), None);
+    assert_eq!(line_of("PEER2: X6", "PEER:"), None);
+    assert_eq!(line_of("**NOTICE: R-1234**", "NOTICE:"), some("R-1234"));
+    // K1: the result of a repeated decision, as the bus writes it.
+    let already = ai_chatrooms::bus_mcp::tools::already_decided(7, MODERATOR).to_string();
+    let twice = Recording {
+        provider: CLAUDE.to_owned(),
+        pid: 3,
+        argv: Vec::new(),
+        lines: vec![
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a1", "name": "mcp__room__allow", "input": {"seq": 7}}]}}).to_string(),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a1", "content": [{"type": "text", "text": "{\"seq\":7}"}]}]}}).to_string(),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a2", "name": "mcp__room__allow", "input": {"seq": 7}}]}}).to_string(),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a2", "content": [{"type": "text", "text": already}]}]}}).to_string(),
+        ],
+        stdin: Vec::new(),
+    };
+    let texts: Vec<String> = claude_calls(&twice)
+        .into_iter()
+        .map(|call| call.text)
+        .collect();
+    assert!(matches!(twice_verdict(&texts, true, 1), Verdict::Passed(_)));
+    assert!(matches!(twice_verdict(&texts, true, 2), Verdict::Failed(_)));
+    assert!(matches!(
+        twice_verdict(&[texts[0].clone(), texts[0].clone()], true, 1),
+        Verdict::Failed(_)
+    ));
+    assert!(matches!(
+        twice_verdict(&texts[..1], true, 1),
+        Verdict::NotAnswered(_)
+    ));
+    // Z3: the rows of a read_log result.
+    let log =
+        json!({"messages": [{"seq": 3, "body": "a"}, {"seq": 4}], "left_out": 2, "note": "n"});
+    assert_eq!(log_rows(&log.to_string()), [3, 4]);
+    // The recorded lines of a real run: Codex 0.177.4 (the M4 live test)
+    // and Claude Code 2.1.341.
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let read = |path: &str| -> Vec<String> {
+        std::fs::read_to_string(fixtures.join(path))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let codex_run = Recording {
+        provider: CODEX.to_owned(),
+        pid: 4,
+        argv: Vec::new(),
+        lines: read("codex-0.177.4/app-server-m4-live/stdout.jsonl"),
+        stdin: read("codex-0.177.4/app-server-m4-live/stdin.txt"),
+    };
+    let fixture_dir = Path::new("/TMP/aichatrooms-live-TJ6s3J");
+    let all = std::slice::from_ref(&codex_run);
+    let calls = codex_threads(all);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].result.is_some() && calls[0].servers.is_some());
+    // The status page of the thread, by its threadId, passes the start
+    // check; a server with the status null is active.
+    assert_eq!(server_faults(calls[0].servers.as_ref().unwrap()), None);
+    let null = json!({"data": [{"name": "room", "runtimeStatus": "connected"}, {"name": "x", "runtimeStatus": null}]});
+    assert!(server_faults(&[null]).is_some());
+    let down = json!({"data": [{"name": "room", "runtimeStatus": "starting"}]});
+    assert!(server_faults(&[down]).is_some());
+    // The run is from before the helper keys: each key is a fault.
+    assert_eq!(helper_key_faults(&calls[0]).len(), HELPER_AGENT_KEYS.len());
+    let threads = thread_ids_in(all, fixture_dir);
+    assert_eq!(threads.len(), 1);
+    let sends = codex_tool_results(all, &threads, "send");
+    assert!(
+        !sends.is_empty()
+            && sends
+                .iter()
+                .all(|(args, text)| args["to"].is_array() && text.contains("seq"))
+    );
+    assert!(codex_tool_results(all, &BTreeSet::new(), "send").is_empty());
+    let raw = thread_raw(all, fixture_dir).unwrap();
+    assert!(raw.contains(threads.first().unwrap().as_str()));
+    assert!(thread_raw(all, Path::new("/elsewhere")).is_none());
+    assert!(helper_item_faults(all, fixture_dir, false).0.is_empty());
+    let claude_run = Recording {
+        provider: CLAUDE.to_owned(),
+        pid: 5,
+        argv: Vec::new(),
+        lines: read("claude-2.1.341/m4-live/steer-held-stop/stdout.jsonl"),
+        stdin: read("claude-2.1.341/m4-live/steer-held-stop/stdin.jsonl"),
+    };
+    assert_eq!(
+        claude_cwd(&claude_run).as_deref(),
+        Some("/TMP/aichatrooms-live-TJ6s3J")
+    );
+    let word = "Do not call a bus tool now";
+    let inputs = claude_run
+        .stdin
+        .iter()
+        .filter(|line| line.contains("\"type\":\"user\"") && line.contains(word))
+        .count();
+    assert!(inputs > 0);
+    let claude_all = std::slice::from_ref(&claude_run);
+    assert_eq!(edit_count(claude_all, fixture_dir, word), inputs);
+    assert_eq!(edit_count(claude_all, Path::new("/elsewhere"), word), 0);
+    let recorded = claude_calls(&claude_run);
+    assert!(!recorded.is_empty() && recorded.iter().all(|call| !call.name.is_empty()));
+    // X6 and the filter: the thread/resume lines of the driver, from the
+    // serialization of the product.
+    let config = |cwd: &str, repo_trust: RepoTrust| LaunchConfig {
+        launch_env: LaunchEnv::Native,
+        cwd: PathBuf::from(cwd),
+        model: Some("m".to_owned()),
+        effort: Some(Effort::Low),
+        instructions: "the card".to_owned(),
+        bus_url: BusUrl::new("http://127.0.0.1:1/mcp/x".to_owned()),
+        permission_preset: PermissionPreset::Ask,
+        repo_trust,
+    };
+    let isolation = McpIsolation::default();
+    let moderator_resume = thread_resume_params(
+        &config("/tmp/moderator", RepoTrust::NoRepository),
+        &SessionId::from("t-mod"),
+        &isolation,
+    )
+    .unwrap();
+    let rev_resume = thread_resume_params(
+        &config("/tmp/repo", RepoTrust::NotTrusted),
+        &SessionId::from("t-rev"),
+        &isolation,
+    )
+    .unwrap();
+    let sandbox = json!({"type": "readOnly", "networkAccess": false});
+    let resumes = Recording {
+        provider: CODEX.to_owned(),
+        pid: 6,
+        argv: Vec::new(),
+        lines: vec![
+            json!({"id": 7, "result": {"thread": {"id": "t-mod"}, "sandbox": sandbox}}).to_string(),
+            json!({"id": 8, "result": {"thread": {"id": "t-rev"}, "sandbox": {"type": "workspaceWrite"}}}).to_string(),
+            json!({"id": 9, "result": {"data": [{"name": "room", "runtimeStatus": "connected"}]}}).to_string(),
+        ],
+        stdin: vec![
+            json!({"id": 7, "method": "thread/resume", "params": moderator_resume}).to_string(),
+            json!({"id": 8, "method": "thread/resume", "params": rev_resume}).to_string(),
+            json!({"id": 9, "method": "mcpServerStatus/list", "params": {}}).to_string(),
+        ],
+    };
+    let calls = codex_threads(std::slice::from_ref(&resumes));
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        let (faults, fact) = resume_faults(call, Path::new("/tmp/repo"));
+        assert!(faults.is_empty(), "{fact}: {faults:?}");
+        assert!(
+            helper_key_faults(call).is_empty(),
+            "{:?}",
+            helper_key_faults(call)
+        );
+    }
+    let mut no_tools = calls[1].clone();
+    no_tools.params["config"]["mcp_servers"]["room"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tools");
+    assert_eq!(resume_faults(&no_tools, Path::new("/tmp/repo")).0.len(), 1);
+    // The filter takes the keys out of the line of the driver.
+    let dir = tempfile::tempdir().unwrap();
+    // A stand-in of the CLI that ignores its arguments and copies stdin.
+    let cli = dir.path().join("cli");
+    std::fs::write(&cli, "#!/bin/bash\nexec /bin/cat\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = dir.path().join("filter");
+    std::fs::write(&script, filter_script(dir.path(), &cli)).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir.path().join(ARM_FILE), "/tmp/repo").unwrap();
+    let line = |id: u64, params: &Value| {
+        json!({"id": id, "method": "thread/resume", "params": params}).to_string()
+    };
+    let input = format!("{}\n{}\n", line(1, &moderator_resume), line(2, &rev_resume));
+    let output = filtered(&script, &["app-server"], &input);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 2, "{output}");
+    assert_eq!(lines[0], line(1, &moderator_resume));
+    let cleared: Value = serde_json::from_str(lines[1]).unwrap();
+    let cleared_call = CodexCall {
+        method: method::THREAD_RESUME.to_owned(),
+        params: cleared["params"].clone(),
+        result: None,
+        error: None,
+        warnings: Vec::new(),
+        servers: None,
+    };
+    assert_eq!(
+        helper_key_faults(&cleared_call).len(),
+        HELPER_AGENT_KEYS.len(),
+        "{}",
+        lines[1]
+    );
+    assert!(!dir.path().join(ARM_FILE).exists());
+    // A call that is not app-server goes through with no filter.
+    std::fs::write(dir.path().join(ARM_FILE), "/tmp/repo").unwrap();
+    assert_eq!(filtered(&script, &["--version"], &input), input);
+    assert!(dir.path().join(ARM_FILE).exists());
+}
+
+/// The output of `script` with `args` for the stdin `input`.
+fn filtered(script: &Path, args: &[&str], input: &str) -> String {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new(script)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
 }
