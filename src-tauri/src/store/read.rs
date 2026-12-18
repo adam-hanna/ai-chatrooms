@@ -501,10 +501,11 @@ impl Store {
     /// M5 (`docs/design-m5.md`, sections 7.4 and 8.2): `reader` is the
     /// member that gets the catch-up. The read leaves out, for it:
     ///
-    /// - a message that waits for a gate decision or was refused
-    ///   (`needs_routing`, `needs_human`, `dismissed`), when the reader is not
-    ///   its sender and not the active moderator. So the catch-up never shows
-    ///   a body that `read_log` withholds;
+    /// - a message of an agent that waits for a gate decision or was refused
+    ///   (`needs_routing`, `needs_human`, `dismissed`), and a decision notice
+    ///   that is not addressed to the reader, when the reader is not its
+    ///   sender and not the active moderator (section 7.5). So the catch-up
+    ///   never shows a body that `read_log` withholds;
     /// - a message with a `pending` or `in_turn` delivery for the reader: it
     ///   comes to the reader as a delivery, so a new session of the moderator
     ///   does not read a waiting message two times.
@@ -534,6 +535,7 @@ impl Store {
                 .bind(reader.as_str())
                 .bind(reader.as_str())
                 .bind(reader.as_str())
+                .bind(reader.as_str())
                 .bind(i64::from(count))
                 .fetch_all(&self.reader)
                 .await?
@@ -558,19 +560,28 @@ const MESSAGES_BEFORE_M4: &str = concat!(
      ORDER BY seq"
 );
 
-/// The query of [`Store::messages_before`] with the switch on: the two rules of
-/// `docs/design-m5.md`, section 7.4, for the reader. The parameters: the room,
-/// `before`, the reader three times, the count.
+/// The query of [`Store::messages_before`] with the switch on: the rules of
+/// `docs/design-m5.md`, sections 7.4 and 7.5, for the reader. A message is
+/// left out when the reader has a live delivery of it, or when the reader is
+/// not its sender and not the active moderator, and it is a decision notice
+/// that is not addressed to the reader, or a message of an agent that waits
+/// or was refused. A message of the human is never withheld (PRD 7.2). The
+/// parameters: the room, `before`, the reader four times, the count.
 const MESSAGES_BEFORE: &str = concat!(
     "SELECT * FROM (SELECT ",
     message_columns!(),
     " FROM messages m WHERE m.room_id = ? AND m.seq < ? \
        AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.room_id = m.room_id \
          AND d.seq = m.seq AND d.recipient = ? AND d.state IN ('pending', 'in_turn')) \
-       AND (m.routing_state NOT IN ('needs_routing', 'needs_human', 'dismissed') \
-         OR m.from_member = ? \
+       AND (m.from_member = ? \
          OR EXISTS (SELECT 1 FROM members r WHERE r.id = ? AND r.room_id = m.room_id \
-           AND r.is_moderator = 1 AND r.removed_at IS NULL)) \
+           AND r.is_moderator = 1 AND r.removed_at IS NULL) \
+         OR (m.kind = 'decision' \
+           AND EXISTS (SELECT 1 FROM json_each(m.to_json) t WHERE t.value = ?)) \
+         OR (m.kind <> 'decision' \
+           AND (m.routing_state NOT IN ('needs_routing', 'needs_human', 'dismissed') \
+             OR NOT EXISTS (SELECT 1 FROM members s WHERE s.id = m.from_member \
+               AND s.kind = 'agent')))) \
      ORDER BY m.seq DESC LIMIT ?) ORDER BY seq"
 );
 
@@ -2259,9 +2270,11 @@ mod tests {
         assert_eq!(before(6, 0).await, Vec::<Seq>::new());
     }
 
-    /// The two rules of `docs/design-m5.md`, section 7.4, for the catch-up:
-    /// a message that waits or was refused only for its sender and the
-    /// moderator, and no message with a live delivery for the reader.
+    /// The rules of `docs/design-m5.md`, sections 7.4 and 7.5, for the
+    /// catch-up: a message of an agent that waits or was refused, and a
+    /// decision notice, only for its sender, its addressee (a decision
+    /// notice) and the moderator; a message of the human for each reader; and
+    /// no message with a live delivery for the reader.
     #[tokio::test]
     async fn messages_before_leaves_out_the_withheld_messages_and_the_live_deliveries() {
         let (_dir, store, mut writer) = open().await;
@@ -2325,6 +2338,21 @@ mod tests {
             .claim_deliveries(&b.id, &InputId::from("in-b"))
             .await
             .unwrap();
+        // 10: a decision notice of the moderator to `a`.
+        let mut message = draft(&alpha, &lead, &[&a]);
+        message.kind = MessageKind::Decision;
+        message.reply_to = Some(refused);
+        let notice = writer.append_message(&message, &[]).await.unwrap().seq;
+        // 11 and 12: messages of the human in the states that withhold a
+        // message of an agent (M2 forms). The human is never gated.
+        let mut human_message = async |state: RoutingState, to: &[&Member]| {
+            let mut message = draft(&alpha, &h, to);
+            message.routing_state = state;
+            writer.append_message(&message, &[]).await.unwrap().seq
+        };
+        let human_dismissed = human_message(RoutingState::Dismissed, &[&b]).await;
+        let human_waits = human_message(RoutingState::NeedsRouting, &[]).await;
+        let human = [human_dismissed, human_waits];
         // With the switch off the read is the M4 read (section 9.5).
         assert_eq!(
             seqs(
@@ -2333,7 +2361,7 @@ mod tests {
                     .await
                     .unwrap()
             ),
-            (1..=9).collect::<Vec<_>>()
+            (1..=12).collect::<Vec<_>>()
         );
         let store = store.with_gate(true);
         let read = async |reader: &Member| {
@@ -2345,25 +2373,42 @@ mod tests {
             )
         };
         let open = [fyi, to_human, allowed, capped];
-        // Another agent: no withheld message. `late` has the live delivery
-        // of 9 only as a delivery of its own: it reads 8 and not 9.
-        assert_eq!(read(&late).await, [open.as_slice(), &[pending]].concat());
+        // Another agent: no withheld message, and no decision notice to
+        // another member. `late` has the live delivery of 9 only as a
+        // delivery of its own: it reads 8 and not 9.
+        assert_eq!(
+            read(&late).await,
+            [open.as_slice(), &[pending], &human].concat()
+        );
         // `b` has both live deliveries.
-        assert_eq!(read(&b).await, open);
-        // The sender reads each of its messages.
+        assert_eq!(read(&b).await, [open.as_slice(), &human].concat());
+        // The sender reads each of its messages, and the decision notice to
+        // it.
         assert_eq!(
             read(&a).await,
-            [&[waits, asks, refused][..], &open, &[pending, in_turn]].concat()
+            [
+                &[waits, asks, refused][..],
+                &open,
+                &[pending, in_turn, notice],
+                &human
+            ]
+            .concat()
         );
         // The moderator reads each message but its gate delivery.
         assert_eq!(
             read(&lead).await,
-            [&[asks, refused][..], &open, &[pending, in_turn]].concat()
+            [
+                &[asks, refused][..],
+                &open,
+                &[pending, in_turn, notice],
+                &human
+            ]
+            .concat()
         );
         // A removed moderator is not the moderator.
         assert_eq!(
             read(&gone).await,
-            [open.as_slice(), &[pending, in_turn]].concat()
+            [open.as_slice(), &[pending, in_turn], &human].concat()
         );
         // `count` counts the messages that the reader gets.
         assert_eq!(
@@ -2373,7 +2418,7 @@ mod tests {
                     .await
                     .unwrap()
             ),
-            [capped, pending]
+            human
         );
     }
 

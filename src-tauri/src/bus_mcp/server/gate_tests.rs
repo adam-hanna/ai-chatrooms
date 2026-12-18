@@ -441,15 +441,64 @@ async fn the_gate_tools_work_over_http_with_the_real_hub() {
     assert_eq!(row(&rows, 7)["body"], "who owns the flaky test?");
     assert_eq!(row(&rows, 6)["body"], "");
     assert_eq!(row(&rows, 6)["withheld"], "refused");
-    // The decision notices are normal messages of the kind `decision`.
+    // A decision notice is readable only by its addressee, the moderator
+    // and the human (section 7.5): another agent gets the row with its `seq`
+    // and the mark `decision`.
     for (seq, to, reply_to) in [(8, "impl", 2), (9, "reviewer", 6), (10, "reviewer", 7)] {
-        let notice = row(&rows, seq);
-        assert_eq!(notice["kind"], "decision", "{seq}");
-        assert_eq!(notice["from"], "lead");
-        assert_eq!(notice["to"], json!([to]));
-        assert_eq!(notice["reply_to"], reply_to);
-        assert!(notice.get("withheld").is_none());
+        assert_eq!(
+            row(&rows, seq),
+            &json!({"seq": seq, "from": "lead", "to": [to], "kind": "decision",
+                    "reply_to": reply_to, "body": "", "withheld": "decision"}),
+            "{seq}"
+        );
     }
+    // Its addressee (the sender of the decided message) reads it, with the
+    // reason; another agent does not.
+    let rows = log(&implementer, json!({})).await;
+    assert!(
+        row(&rows, 8)["body"]
+            .as_str()
+            .unwrap()
+            .ends_with("Reason: tester owns the lexer")
+    );
+    assert_eq!(row(&rows, 9)["withheld"], "decision");
+    assert_eq!(row(&rows, 10)["withheld"], "decision");
+    let rows = log(&reviewer, json!({})).await;
+    assert_eq!(row(&rows, 8)["withheld"], "decision");
+    assert!(
+        row(&rows, 9)["body"]
+            .as_str()
+            .unwrap()
+            .ends_with("Reason: the test is fine")
+    );
+    assert!(
+        row(&rows, 10)["body"]
+            .as_str()
+            .unwrap()
+            .contains("the human owns the CI")
+    );
+    // The catch-up read (`Store::messages_before`, the reader of a new
+    // session or a late joiner) leaves out each decision notice to another
+    // member and the refused message. A message with a live delivery for the
+    // reader comes as a delivery: `tester` has #2, `impl` has #8, the
+    // moderator has #5 (the test has no supervisor, so they stay `pending`).
+    // `store/read.rs` tests the decision notice of the addressee with no
+    // delivery.
+    let catch_up = async |reader: &MemberId| -> Vec<i64> {
+        gate.store
+            .messages_before(&gate.room, reader, 11, 50)
+            .await
+            .unwrap()
+            .iter()
+            .map(|message| message.seq)
+            .collect()
+    };
+    assert_eq!(
+        catch_up(ids.tester.as_ref().unwrap()).await,
+        [1, 3, 4, 5, 7]
+    );
+    assert_eq!(catch_up(&ids.implementer).await, [1, 2, 3, 4, 5, 7]);
+    assert_eq!(catch_up(&lead_id).await, [1, 2, 3, 4, 6, 7, 8, 9, 10]);
     // The member that a redirect left out reads the redirected message.
     let rows = log(&reviewer, json!({})).await;
     assert_eq!(row(&rows, 2)["body"], "review B: the lexer");
@@ -458,9 +507,15 @@ async fn the_gate_tools_work_over_http_with_the_real_hub() {
     let rows = log(&implementer, json!({})).await;
     assert_eq!(row(&rows, 6)["withheld"], "refused");
     assert_eq!(row(&rows, 6)["body"], "");
-    // The moderator reads each body.
+    // The moderator reads each body, also of each decision notice.
     let rows = log(&moderator, json!({})).await;
     assert_eq!(row(&rows, 6)["body"], "r1: fix the test");
+    assert!(
+        row(&rows, 9)["body"]
+            .as_str()
+            .unwrap()
+            .ends_with("Reason: the test is fine")
+    );
     assert!(rows.iter().all(|row| row.get("withheld").is_none()));
     // The view of the human (`read_messages` reads `Store::messages`) has
     // each body.
@@ -561,9 +616,19 @@ async fn the_gate_tools_work_over_http_with_the_real_hub() {
         ("refuse", json!({"seq": 13, "reason": "x"})),
         ("send", json!({"to": ["impl"], "body": "still here"})),
         ("close_room", json!({"summary": "done"})),
+        // The bus refuses the tools that only read too, and
+        // `request_compact` (section 7.5).
+        ("read_log", json!({"since_seq": 0})),
+        ("members", json!({"prompts": true})),
+        ("request_compact", json!({"member": "impl"})),
     ] {
         assert_eq!(refused(&moderator, tool, args).await, replaced, "{tool}");
     }
+    // Another member is not refused.
+    assert_eq!(
+        seqs(&log(&tester, json!({"since_seq": 12})).await),
+        [13, 14, 15, 16, 17]
+    );
     assert_eq!(gate.state(13).await, RoutingState::NeedsRouting);
 
     for client in [moderator, implementer, reviewer, tester] {
@@ -592,5 +657,41 @@ async fn send_in_a_room_with_no_moderator_waits_for_the_human() {
     );
     implementer.cancel().await.unwrap();
     reviewer.cancel().await.unwrap();
+    gate.stop().await;
+}
+
+/// The moderator reads the whole body of a waiting message that the turn
+/// input cuts (`GATE_PREVIEW_BYTES`), with exactly the call that its card
+/// names: `read_log(since_seq: seq - 1, limit: 1)` (review of PR #405 and of
+/// PR #412). Another agent gets the row with `withheld`.
+#[tokio::test]
+async fn the_moderator_reads_a_long_waiting_body_whole() {
+    let (gate, ids) = Gate::start(Fixture::with_tester().await).await;
+    let moderator = gate.client(ids.moderator.as_ref().unwrap()).await;
+    let implementer = gate.client(&ids.implementer).await;
+    let tester = gate.client(ids.tester.as_ref().unwrap()).await;
+    // Two messages first, so that `seq - 1` is not 0.
+    send(&implementer, &["human"], "a note").await;
+    send(&implementer, &["lead"], "a question").await;
+    let body: String = (0..crate::model::GATE_PREVIEW_BYTES + 1000)
+        .map(|index| char::from(b'a' + u8::try_from(index % 26).unwrap()))
+        .collect::<String>()
+        + "\nthe end";
+    assert!(body.len() > crate::model::GATE_PREVIEW_BYTES + 1000);
+    let seq = send(&implementer, &["reviewer"], &body).await["seq"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(seq, 3);
+    let rows = log(&moderator, json!({"since_seq": seq - 1, "limit": 1})).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["seq"], seq);
+    assert_eq!(rows[0]["body"].as_str().unwrap(), body);
+    assert!(rows[0].get("withheld").is_none());
+    let rows = log(&tester, json!({"since_seq": seq - 1, "limit": 1})).await;
+    assert_eq!(rows[0]["body"], "");
+    assert_eq!(rows[0]["withheld"], "waiting");
+    for client in [moderator, implementer, tester] {
+        client.cancel().await.unwrap();
+    }
     gate.stop().await;
 }
