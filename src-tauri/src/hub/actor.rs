@@ -1023,7 +1023,9 @@ impl Hub {
                 - i64::from(answered.as_ref().is_some_and(|target| {
                     target.message.routing_state == RoutingState::NeedsHuman
                 }));
-        let needs_human = if human_delta == 0 {
+        // M5 (issue 2.1): a new message in `needs_routing` sends the counts
+        // of the room too, so it needs the count of `needs_human`.
+        let needs_human = if human_delta == 0 && !waiting_changed {
             0
         } else {
             self.store.needs_human_count(&room.id).await?
@@ -1109,10 +1111,10 @@ impl Hub {
         if human_delta != 0 || waiting_changed {
             let mut row = room.clone();
             row.next_seq = message.seq.saturating_add(1);
-            let count = if human_delta > 0 {
-                needs_human.saturating_add(1)
-            } else {
-                needs_human.saturating_sub(1)
+            let count = match human_delta.cmp(&0) {
+                std::cmp::Ordering::Greater => needs_human.saturating_add(1),
+                std::cmp::Ordering::Less => needs_human.saturating_sub(1),
+                std::cmp::Ordering::Equal => needs_human,
             };
             after.events.push(UiEvent::RoomChanged(
                 self.summary(&row, &roster, count).await,
@@ -1576,9 +1578,6 @@ impl Hub {
         // the transaction of the finish, and `after_finish` writes nothing:
         // it adds the events of the rows that the finish returned.
         let mut after = After::default();
-        let reflagged = self
-            .after_finish(&row, inputs, outcome, &open, &changed, &mut after)
-            .await;
         for delivery in &changed {
             match delivery.state {
                 // A re-flagged row is not in the pending count. M5: with the
@@ -1615,6 +1614,12 @@ impl Hub {
                 DeliveryState::Pending | DeliveryState::InTurn | DeliveryState::Done => {}
             }
         }
+        // After the events of the failed rows: with the gate on, a failed
+        // gate delivery sent its message to `needs_human`, and the event of
+        // the new state must come last (issue 2.1).
+        let reflagged = self
+            .after_finish(&row, inputs, outcome, &open, &changed, &mut after)
+            .await;
         if !changed.is_empty() || reflagged > 0 {
             after
                 .events

@@ -743,36 +743,6 @@ async fn a_message_over_the_cap_gets_no_gate_delivery() {
     assert!(matches!(h.claim(LEAD, "m1").await, Claim::Nothing));
 }
 
-/// Continue with the switch on (section 16): the rules of 4.1 with the
-/// roster of now. A capped message of an agent for another agent is not
-/// delivered to the agent: it goes to the gate. Issue 2.1 makes it the
-/// decision `allow` of the human when it names an active agent.
-#[tokio::test]
-async fn continue_of_a_capped_message_of_an_agent_does_not_deliver_it_to_the_agent() {
-    let settings = RoomSettings {
-        depth_cap: 1,
-        ..RoomSettings::default()
-    };
-    let h = Harness::moderated(&["a", "b"], settings).await;
-    h.agent_post(LEAD, &["a"], "start").await.unwrap();
-    let Claim::Batch(_) = h.claim("a", "a1").await else {
-        panic!("a gets the message of the moderator");
-    };
-    let capped = h.agent_post("a", &["b"], "over the cap").await.unwrap();
-    assert_eq!(
-        h.message(capped.seq).await.routing_state,
-        RoutingState::Capped
-    );
-    h.link.take_wakes();
-    h.hub
-        .continue_message(h.room.id.clone(), capped.seq)
-        .await
-        .unwrap();
-    assert_gate_item(&h, capped.seq).await;
-    assert_eq!(h.link.take_wakes(), vec![h.id(LEAD).await]);
-    assert!(matches!(h.claim("b", "b1").await, Claim::Nothing));
-}
-
 #[tokio::test]
 async fn the_agent_turn_limit_does_not_hold_the_moderator() {
     let h = Harness::moderated(&["a", "b"], RoomSettings::default()).await;
@@ -1114,17 +1084,13 @@ async fn refused_of_gives_the_refusals_of_a_sender_since_a_time() {
     );
     // A refused message does not wait.
     assert!(h.store.waiting_of(&h.room.id, &a).await.unwrap().is_empty());
-    // The read is bounded: a message sent more than one day before the
-    // window is not read, also when its refusal is in the window.
+    // Issue 2.1: the read uses the index of the refusals and has no other
+    // bound. A message sent long before the window is read when its refusal
+    // is in the window.
     let old = h.agent_post("a", &["b"], "an old one").await.unwrap();
     h.clock.advance(26 * HOUR);
     write_refusal(&h, old.seq, &human, h.clock.now()).await;
     let since = h.clock.now() - HOUR;
-    assert!(
-        h.store
-            .refused_of(&h.room.id, &a, since)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let rows = h.store.refused_of(&h.room.id, &a, since).await.unwrap();
+    assert_eq!(rows.iter().map(|m| m.seq).collect::<Vec<_>>(), [old.seq]);
 }

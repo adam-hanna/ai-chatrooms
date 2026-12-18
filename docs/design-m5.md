@@ -209,7 +209,7 @@ Names in the table: S is the sender. M is the active moderator of the room, the 
 | `addressed` | Delivered with no gate (rules 3 to 5) | Nothing |
 | `stored_only` | Rule 2 | "stored only: no agent got it" |
 | `needs_routing` | At the gate. It waits for the decision of the moderator | "Waiting for the moderator" |
-| `needs_human` | At the gate, and the human is asked: no moderator, the time limit passed, the moderator did not decide in two turns, or the gate delivery failed. The moderator and the human can decide it. The moderator gets it in no further turn, except after a set or a replace of the moderator | "Waiting for a decision" with the reason |
+| `needs_human` | At the gate, and the human is asked: no moderator, the time limit passed, the moderator did not decide in two turns, or the gate delivery failed. The moderator and the human can decide it. The change to `needs_human` does not change the gate delivery (section 5.5). So the moderator gets the message in a further turn only while its gate delivery is `pending` or `in_turn` (the time limit; the re-flag of section 4.3 still applies), or after a set or a replace of the moderator (section 13.4). A gate delivery that is `done` or `failed` (two turns with no decision, a failed delivery) gives no further turn | "Waiting for a decision" with the reason |
 | `routed` | Decided with `allow` or `redirect` (and `route` of M2 to M4). It has a delivery for each agent target. A redirect to the human only has no delivery | The decision line |
 | `dismissed` | Decided with `refuse` (and `dismiss` of M2 to M4): no delivery | The decision line |
 | `answered` | Only in rows of M2 to M4: the moderator or the human replied to it. M5 writes it for no new message | The decision line |
@@ -296,7 +296,7 @@ The checks, in this order. Each one reads stored rows.
 3. The caller is the moderator or the human (`NotModerator`).
 4. The message is in the room (`UnknownSeq`).
 5. It has no decision (`AlreadyDecided { seq, by }`). The first decision wins.
-6. It waits (`NotUndecided { seq, state }`).
+6. It waits (`NotUndecided { seq, state }`). A message of a member that is not an agent never waits: a message of the human is never a gate item, and no decision notice goes to the human (PRD 7.2). So an undecided message of the human, which only a row of an earlier version can hold (section 13.8), also answers `NotUndecided`, for the moderator and for the human. The store also refuses (`Conflict`) a decision notice to a member that is not an agent (as built, issue 2.1).
 7. **The order rule** (decision P5): no earlier message of the same sender waits (`DecideEarlierFirst { seq, earlier }`).
 8. The reason: at most `MAX_NOTE_CHARS` (280) characters, and the body rule of `docs/design.md`, section 5.3. The moderator must give a reason for `redirect` and `refuse` (`ReasonRequired`). The human can leave the text out (decision 12): the decision notice is written all the same.
 9. The targets:
@@ -365,7 +365,7 @@ The body comes from `templates/notice.txt` (new). `{to}` and `{new}` are lists o
 - The wait of the time limit starts at the post, at the last Continue of the message, or at the last set of the moderator, whichever is latest. The rules of `docs/design-m2.md`, section 5.4 ("The deadline after a restart, a reopen and a new timeout") stay, with this third start.
 - A message in `needs_human` stays there until a decision or until a moderator is set or replaced (section 13.4).
 - An escalation writes no message and starts no turn of an agent. The human gets the badge of the room, the count in the room view, and the guardrail notification of M4.
-- **One notification for a room.** The hub asks for the guardrail notification when the count of `needs_human` messages of a room goes from 0 to 1 or more. More escalations while the count is above 0 give no new notification. So a moderator that is in `error` for a long time gives one notification, not one for each waiting message. Each escalation still has its room event.
+- **One notification for a room.** The hub asks for the guardrail notification ("waits for you", section 15.5) when the count of `needs_human` messages of a room goes from 0 to 1 or more. More escalations while the count is above 0 give no new notification. So a moderator that is in `error` for a long time gives one notification, not one for each waiting message. Each escalation still has its room event.
 - A message that waits blocks each later gated message of its sender (the order rule), also while it is in `needs_human`. The waiting limit (section 16) then stops that sender, and the UI shows the count. This is on purpose: the messages of one sender keep their order, and a stuck message is visible.
 
 ### 5.6 The human (decisions 5 and 12)
@@ -671,10 +671,22 @@ impl HubWriter {
                                event: &RoomEventKind) -> StoreResult<(Member, Room, Vec<Seq>)>;
     /// `moderator_turns + 1`; returns the new count.
     pub async fn add_moderator_turn(&mut self, room: &RoomId) -> StoreResult<u32>;
+    /// Issue 2.1: Continue of a `capped` message as the gate decision `allow`
+    /// of the human (section 16). One transaction: depth 0, the state
+    /// `routed`, the decision row and one plain `pending` delivery for each
+    /// target, and the room event `Continued` (at `decided_at`). `Conflict`
+    /// when the message is not `capped` or has a decision.
+    pub async fn continue_allowed(&mut self, decision: &RoutingDecision,
+                                  deliveries: &[NewDelivery]) -> StoreResult<(Message, RoomEvent)>;
     /// One transaction: each given message that is `needs_routing` and has no
     /// decision goes to `needs_human`, with one `RoutingEscalated` room event.
-    /// Returns the seq of each message that it changed (the time limit).
-    pub async fn escalate(&mut self, room: &RoomId, seqs: &[Seq]) -> StoreResult<Vec<Seq>>;
+    /// Returns the written room events, one for each message that it changed
+    /// (the time limit).
+    pub async fn escalate(&mut self, room: &RoomId, seqs: &[Seq]) -> StoreResult<Vec<RoomEvent>>;
+    /// Issue 2.1: the room events `RoutingEscalated` that the last
+    /// `finish_inputs` wrote in its transaction, one time (set after its
+    /// commit, cleared at its start).
+    pub fn take_escalations(&mut self) -> Vec<RoomEvent>;
 }
 impl Store {
     /// The undecided messages of one sender, in seq order (the order rule and the waiting limit).
@@ -727,6 +739,15 @@ Changed:
 - `append_reply` and `decide` (M2) have a caller only with the switch off. Issue 4.1 removes them.
 - `messages_before` (the catch-up) gets the reader, and leaves out the messages of section 7.4.
 - `delete_room` needs no change: M5 adds no table.
+
+**As built (issue 2.1).**
+
+- `decide_gate` sets `notice_seq` itself: it reads `next_seq` of the room, writes the decision row with that value, then writes the decision notice, which gets that `seq`. The caller leaves `decision.notice_seq` empty. The decision notice gets one `pending` delivery for each member of its `to` that is an active agent: none for a removed sender. The store checks the shape of the call (`allow`: `routed`, no decision notice, plain deliveries; `redirect`: `routed`, a decision notice, each delivery with `routed_by` = the decider; `refuse`: `dismissed`, a decision notice, no delivery) and answers `Conflict` for another shape.
+- `decide_gate` answers `Conflict` when the decision notice names a member that is not an agent (the human), in its transaction (section 5.3, check 6).
+- The gate forms of `finish_inputs` and `recover`, and the rules of a replaced session, give each row its new value in the transaction of the method, and write the change to `needs_human` and its room event `RoutingEscalated` in the same transaction. `escalate` writes one room event for each message that it changes. The hub emits `room://event` from the rows that the transaction wrote, never from a read of the last room events: `escalate` returns them, and `take_escalations` gives those of the last `finish_inputs` (so `finish_inputs` keeps its signature). The rule of a replaced session reads the same facts in `claim_deliveries`, `finish_inputs` and `recover`: an open session row with a lower `replace_count` than the member row, of a member that is not removed.
+- **Continue is one transaction with its room event.** `release_capped` (M2, also with the switch off) and `continue_allowed` write the room event `Continued` in the transaction of the release and return it: `release_capped` returns `(Message, RoomEvent)`. The deadline of a message at the gate starts at that event (section 5.5), so a crash after the commit cannot lose it.
+- `Store::refused_of` reads the partial index `routing_decisions_refused` (`routing_decisions(room_id, decided_at) WHERE action = 'refuse'`, migration `m5_refused_index`) and has no other bound.
+- **One notification for a room** (section 5.5): each change of the count of `needs_human` of a room has its `room://changed`. The notifier (`notify/rules.rs`) gives one guardrail notice of the kind "waits for you" (the text of section 15.5) when that count of a room goes from 0 to 1 or more. It seeds the count of each room at its start. The rule has the switch of the gate: `Rules::set_gate`, which `Notifier::start` sets from `Store::gate` of the store that it gets (the store of the core has the switch, so no glue file changes). With the switch off, an escalation of M2 to M4 gives no new notice, as in M4. So a post of rule 7, an escalation of a finish, of `recover` and of the time limit all ask for the notification by the one route, and `hub/actor.rs` needs no call. An escalation of `recover` at the start of the app gives the notice at the next `room://changed` of the room.
 
 `tests/architecture.rs` keeps its rule: only `store/hub.rs` writes the hub tables.
 
@@ -826,8 +847,8 @@ impl SupervisorOptions { pub fn with_gate(self, gate: bool) -> Self; }
 
 - The hub task fills `ClaimFacts.is_moderator` with `gate && recipient.is_moderator`. So `claim_gate` needs no switch: `false` gives the rules of M4.
 - Issue 1.1: the hub task fills `ClaimFacts.moderator` with the active moderator of the room when the switch is on and the recipient is not the moderator, else `None`. `Store::turn_slots` still gives the slot of the moderator: the quiet rule and the budget count it (a turn of the moderator that runs reserves the budget as each turn). Only the concurrency of another member leaves it out. `claim_gate` keeps the room state and the budget for the moderator, and `TurnLimitHit` gives `moderator_turns_per_hour` as its `limit` for the moderator.
-- Issue 1.1: `check_refused_resend` compares only the body and the set of recipients. A `Message` has no time of its decision, so `Store::refused_of` applies the window on `routing_decisions.decided_at` (`decided_at >= now - REFUSED_RESEND_WINDOW`), and the function does not read `now`. `refused_of` reads only the action `refuse`, not the M2 `dismiss`. The read is bounded with the indexes of now: it walks `messages_by_sender` from `since - REFUSED_SCAN_SLACK` (one day) and gives at most the 100 newest refused messages. A message sent more than one day before the window is thus not checked. Issue 2.1 adds, with its own migration, the partial index `routing_decisions(room_id, decided_at) WHERE action = 'refuse'`, reads by it, and removes the bound. With the switch on, the receipt of a message that waits has an empty `delivered_to` (section 7.1).
-- Issue 1.1: `routing::route_again(message, sender, roster, moderator, gate)` gets the switch. With `gate: true` it applies the seven rules of section 4.1 with the roster of now, and `moderation::continue_capped` passes `self.gate`. So, with the switch on, Continue of a capped message of an agent for another agent writes the gate delivery (`needs_routing`, or `needs_human` with no moderator) and never delivers it to the agent directly. Issue 2.1 still adds the rest of the Continue row of section 16: a rule 6 message that names an active agent becomes the gate decision `allow` of the human (the checks of 5.3 from check 7, the release, the decision and the deliveries in one transaction, `DecideEarlierFirst` while an earlier message of the sender waits), and the receipt and the deadline of a Continue to the gate.
+- Issue 1.1: `check_refused_resend` compares only the body and the set of recipients. A `Message` has no time of its decision, so `Store::refused_of` applies the window on `routing_decisions.decided_at` (`decided_at >= now - REFUSED_RESEND_WINDOW`), and the function does not read `now`. `refused_of` reads only the action `refuse`, not the M2 `dismiss`. Issue 2.1 added, with its own migration, the partial index `routing_decisions(room_id, decided_at) WHERE action = 'refuse'`; `refused_of` reads by it and has no other bound (issue 1.1 had a bound of one day and 100 messages). With the switch on, the receipt of a message that waits has an empty `delivered_to` (section 7.1).
+- Issue 1.1: `routing::route_again(message, sender, roster, moderator, gate)` gets the switch. With `gate: true` it applies the seven rules of section 4.1 with the roster of now, and `moderation::continue_capped` passes `self.gate`. So, with the switch on, Continue of a capped message of an agent for another agent writes the gate delivery (`needs_routing`, or `needs_human` with no moderator) and never delivers it to the agent directly. Issue 2.1 still adds the rest of the Continue row of section 16: a rule 6 message that names an active agent becomes the gate decision `allow` of the human (the checks of 5.3 from check 7, the release, the decision and the deliveries in one transaction, `DecideEarlierFirst` while an earlier message of the sender waits), and the receipt and the deadline of a Continue to the gate. As built (issue 2.1): the same applies to a message of rule 7 (no moderator) that names an active agent, because the human decides each such message; a message of rule 7 that names nobody goes to `needs_human`. The targets are the named active agents without the sender, also the moderator. With the switch off, `Decide` with `Allow` answers `InvalidArguments`.
 - The hook of check 3 of section 10.1 is in `machine/approval.rs`, next to the other checks of `on_request`, not in `machine/mod.rs`.
 - With the gate on, the post flow of `hub/actor.rs` also does not run the reply decision of M2 (decision P3), and sends `RoomChanged` for a new message in `needs_routing` (the count `waiting`). The finish flow sends `RoomChanged` for a counted turn (`turnsUsed`, `moderatorTurns`).
 - `hub/batch.rs` gives `ItemRouting::Waits` with the `depth` of the message, and `to` empty and `cut` `None` until issue 1.3. `RosterEntry.prompt` is `None` until issue 1.3.
@@ -881,6 +902,7 @@ One contract: **with the switch off, the hub, the store and the supervisor are t
 | `moderation::{decide, after_finish, on_deadline, continue_capped}` | M2: `route` and `dismiss` with an optional note and no decision notice (the drafts `Redirect` and `Refuse` run the M2 code, and `Allow` is refused), the reply decision, the re-flag as a write after the commit with no wake, no order rule, the two writes of the time limit | Sections 5.3 to 5.6 and 16 | 2.1 |
 | The claim flow and the finish flow of `hub/actor.rs` | M2: a re-flagged row is not in the pending count, and a claim with no other `pending` row gives nothing | A re-flagged row counts, and the hub wakes the moderator after a re-flag | 0.1b |
 | The four store rules of section 8.2 | M4 | Sections 4.3 and 5.2 | 2.1 |
+| The notice "waits for you" of `notify/rules.rs` (from `Store::gate`) | No notice: the notices of M4 | Section 5.5, "One notification for a room" | 2.1 |
 | The checks of `CreateRoom`, `AddMember`, `RemoveMember`, `EditMember` | M4: a room with no moderator, an agent with `is_moderator`, the removal of the moderator | Sections 9.1 and 13.1 | 3.1 |
 | `members::upgrade_room` | Nothing | Sections 13.6 and 13.8 | 3.1 |
 | The launch of a member with `is_moderator` | As each agent (M4) | Section 10.1. The supervisor still does not know the gate: the switch is only the name of the M5 launch rule | 2.2 |
@@ -1413,7 +1435,8 @@ The card has no trust mark: the trust of the repository settings stays in the ro
 
 ### 15.5 Sidebar, composer and cost
 
-- **Sidebar.** The badge of a room counts `needsRouting` (messages in `needs_human`): "{n}" with the hidden text " wait for your decision". A room with no moderator has the badge "No moderator". A room with a count above 0 does not show the mark "Quiet" (section 15.3).
+- **Sidebar.** The badge of a room counts `needsRouting` (messages in `needs_human`): "{n}" with the hidden text " wait for your decision".
+- **Desktop notification** (section 5.5, "One notification for a room"). The guardrail kind of the notice is "waits for you". The text of one notice: `"<room>": a message waits for your decision`; of more than one in the merge window: `"<room>": {n} messages wait for your decision`. Merged with another guardrail, the kind shows in the list of kinds of M4: `"<room>": guardrails held {n} messages (depth cap, waits for you)`. These texts are a decision of the orchestrator (review of PR #408): they wait for the owner. A room with no moderator has the badge "No moderator". A room with a count above 0 does not show the mark "Quiet" (section 15.3).
 - **Composer.** With no named member: "To: the moderator, {name}. With no name, the message goes to the moderator." In a room with no moderator the M1 text stays. The kind select does not offer `decision`.
 - **Cost.** The room head shows "Moderator turns: {moderatorTurns}" with the title "Of {turnsUsed} turns in this room. The count of moderator turns starts with moderated rooms." 
 

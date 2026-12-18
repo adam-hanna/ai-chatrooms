@@ -1252,7 +1252,7 @@ const STUBS_M5_1_3: &[&str] = &[];
 
 /// Issue 2.1: `decide_gate` and `escalate`, and the decision `allow` of the
 /// hub.
-const STUBS_M5_2_1: &[&str] = &["store/hub.rs", "hub/moderation.rs"];
+const STUBS_M5_2_1: &[&str] = &[];
 
 /// Issue 2.2: `approval::on_request_denied` and the launch rule of the
 /// moderator. The hook answers nothing and returns no `NotImplemented`.
