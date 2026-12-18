@@ -3641,6 +3641,7 @@ impl Run<'_> {
         // turn is in the set.
         let mut codex_now: Vec<ProcessIdentity> = self.codex_leaders();
         let started = Instant::now();
+        let turns_before = self.turns_of(&self.ids.rev).await.len();
         self.error_ok = Some(self.ids.rev.clone());
         self.post_human(REV, CONTROL_TEXT.to_owned()).await?;
         let mut item_at: Option<Duration> = None;
@@ -3679,11 +3680,11 @@ impl Run<'_> {
                 member.state == MemberState::Error
                     || (member.state == MemberState::Idle && member.pending_deliveries == 0)
             });
-            let turn_ended = self
-                .turns_of(&self.ids.rev)
-                .await
-                .iter()
-                .all(|turn| turn.state != TurnState::Running);
+            // The control turn exists and ended (the member can be idle
+            // before its turn row exists).
+            let turns = self.turns_of(&self.ids.rev).await;
+            let turn_ended = turns.len() > turns_before
+                && turns.iter().all(|turn| turn.state != TurnState::Running);
             if ended && turn_ended && (item_at.is_none() || gone_at.is_some() || self.is_dry()) {
                 break;
             }
@@ -3691,6 +3692,18 @@ impl Run<'_> {
                 return Err("the control turn did not end".to_owned());
             }
             tokio::time::sleep(Duration::from_millis(50).min(self.limits.poll)).await;
+        }
+        // The rows of the turn can come after the end of the member: read
+        // the transcript again for a short time.
+        let late = Instant::now();
+        while item_at.is_none() && late.elapsed() < Duration::from_secs(3) {
+            if self.helper_item_seen().await {
+                item_at = Some(started.elapsed());
+                self.helpers += 1;
+                self.fact("the helper item came after the end of the member".to_owned());
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         self.helper_stop = item_at
             .zip(gone_at)
