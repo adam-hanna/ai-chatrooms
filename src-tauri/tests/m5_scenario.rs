@@ -19,44 +19,52 @@
 //!
 //! The first test walks the steps 1 to 9 of section 19.3 in their order,
 //! with the limits of section 16 (the waiting limit, the refused resend,
-//! the turn limit of the moderator, the time limit and the one notice of a
-//! room), the withheld rows of `read_log` (section 7.4) and the read of a
-//! body over 4 KiB by the moderator. The second test is step 10: a database
-//! of the M4 schema (the migrations before `m5_moderated`, rows by SQL),
-//! then `Core::start_with`, which runs the M5 migration and the upgrade of
-//! each room (sections 13.5, 13.6 and 13.8), and the template rule of
-//! section 13.3 on a template of M4.
+//! the turn limit of the moderator, the time limit and the notice of the
+//! gate), the withheld rows of `read_log` (section 7.4), the read of a body
+//! over 4 KiB by the moderator, and the rule of a replaced session (section
+//! 10.2). Its crash has one gate item in the turn and one pending, and
+//! checks that no member gets a message two times. The second test is step
+//! 10: a database of the M4 schema (the migrations before `m5_moderated`,
+//! rows by SQL), then `Core::start_with`, which runs the M5 migration and
+//! the upgrade of each open room (sections 13.5, 13.6 and 13.8), the Reopen
+//! of a closed room, and the template rule of section 13.3 on a template of
+//! M4.
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ai_chatrooms::bus_mcp::ToolOutcome;
+use ai_chatrooms::bus_mcp::tools::already_decided;
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::clock::{ManualClock, SystemClock, WallClock};
 use ai_chatrooms::commands::{
     add_member_with, create_room_with, decide_message_with, edit_member_with,
     get_member_settings_with, get_room_with, get_template_with, list_approvals_with,
     list_rooms_with, post_message_with, read_messages_with, read_room_events_with,
-    retry_member_with, set_moderator_with, set_notification_settings_with, update_room_with,
+    retry_member_with, set_moderator_with, set_notification_settings_with, set_room_state_with,
+    update_room_with,
 };
 use ai_chatrooms::drivers::fake::{
     FAKE_MODEL, FakeBus, FakeCall, FakeControl, FakeDecision, FakeProvider, FakeScript, FakeStep,
     FakeTurn,
 };
 use ai_chatrooms::drivers::{Capabilities, Decision, DriverFactory, LaunchConfig};
+use ai_chatrooms::error::CommandError;
 use ai_chatrooms::events::{EventSink, UiEvent};
-use ai_chatrooms::hub::HubError;
+use ai_chatrooms::hub::{HubError, PostOrigin};
 use ai_chatrooms::model::{
     CatchUp, CredentialState, DecisionAction, DecisionDraft, Delivery, DeliveryState, Effort,
-    HoldReason, MemberId, MemberKind, MemberState, MemberView, MessageDraft, MessageKind,
-    MessageView, ModeratorSettings, NewAgent, NewMember, NewModerator, NewRoom,
+    GATE_PREVIEW_BYTES, HoldReason, MemberId, MemberKind, MemberState, MemberView, MessageDraft,
+    MessageKind, MessageView, ModeratorSettings, NewAgent, NewMember, NewModerator, NewRoom,
     NotificationSettings, PermissionId, PermissionPreset, PostReceipt, ProviderId, RepoTrust,
-    RoomEventKind, RoomId, RoomPatch, RoomSettings, RoomSummary, RoutingState, Seq, TemplateId,
+    RoomAction, RoomEventKind, RoomId, RoomPatch, RoomSettings, RoomSummary, RoutingState, Seq,
+    TemplateId,
 };
+use ai_chatrooms::notify::rules::Guardrail;
 use ai_chatrooms::notify::{Desktop, NotifierOptions, Permission};
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use ai_chatrooms::store::{DATABASE_FILE, MIGRATOR};
@@ -80,10 +88,12 @@ const TESTER: &str = "tester";
 /// The merge window of the notifier in the test.
 const WINDOW: Duration = Duration::from_millis(150);
 
-/// The text of each notice of the gate (`notify::rules::Guardrail::GateWait`):
-/// alone ("... waits for your decision") or merged with another guardrail
+/// The text of each notice of the gate (`Guardrail::GateWait`): alone
+/// ("... waits for your decision") or merged with another guardrail
 /// ("(turn limit, waits for you)").
-const GATE_NOTICE: &str = "waits for you";
+fn gate_notice() -> &'static str {
+    Guardrail::GateWait.label()
+}
 
 fn prompt_of(name: &str) -> String {
     format!("agent-prompt-of-{name}.")
@@ -559,9 +569,32 @@ fn url_of(fake: &FakeControl, member: &MemberId) -> String {
     last_launch(fake, member).bus_url.expose().to_owned()
 }
 
+/// One call of a bus tool over HTTP with the token of the URL, in the time
+/// limit of a wait: a bus that does not answer fails the step with a text.
+async fn bus_call(url: &str, tool: &str, args: Value) -> ToolOutcome {
+    tokio::time::timeout(WAIT, call_over_http(url, tool, args))
+        .await
+        .unwrap_or_else(|_| panic!("the bus answers {tool} in {WAIT:?}"))
+}
+
 /// The member calls the bus tool `send` over HTTP with its own token.
 async fn send_as(url: &str, to: &[&str], body: &str) -> ToolOutcome {
-    call_over_http(url, "send", json!({ "to": to, "body": body })).await
+    bus_call(url, "send", json!({ "to": to, "body": body })).await
+}
+
+/// The `seq` of each message header in a turn input (`<<<... #N from ...`).
+fn seqs_in(input: &str) -> BTreeSet<Seq> {
+    input
+        .lines()
+        .filter(|line| line.starts_with("<<<"))
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(" #")?;
+            let (number, rest) = rest.split_once(' ')?;
+            rest.starts_with("from ")
+                .then(|| number.parse::<Seq>().ok())
+                .flatten()
+        })
+        .collect()
 }
 
 /// The `seq` of a `send` that waits, after a check of its result: no
@@ -587,7 +620,7 @@ fn waiting_seq(outcome: &ToolOutcome, reason: &str) -> Seq {
 
 /// The rows of `read_log` of the member with this bus URL.
 async fn read_log(url: &str, args: Value) -> Vec<Value> {
-    let result = call_over_http(url, "read_log", args)
+    let result = bus_call(url, "read_log", args)
         .await
         .expect("read_log answers");
     result["messages"].as_array().unwrap().clone()
@@ -807,11 +840,24 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         moderator: None,
         ..spec.clone()
     };
-    assert!(create_room_with(&core, no_moderator).await.is_err());
+    assert_eq!(
+        create_room_with(&core, no_moderator).await.unwrap_err(),
+        CommandError::from(HubError::ModeratorRequired)
+    );
     let mut marked = spec.clone();
     marked.name = "marked".to_owned();
     marked.agents[1].is_moderator = true;
-    assert!(create_room_with(&core, marked).await.is_err());
+    let error = create_room_with(&core, marked).await.unwrap_err();
+    assert_eq!(
+        error.kind,
+        CommandError::from(HubError::InvalidRoom(String::new())).kind
+    );
+    assert!(
+        error
+            .message
+            .contains(&format!("the agent \"{REV}\" is marked as the moderator")),
+        "{error:?}"
+    );
     assert!(list_rooms_with(&core).await.unwrap().is_empty());
 
     let snapshot = create_room_with(&core, spec).await.unwrap();
@@ -891,6 +937,9 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     let gate = delivery_of(&core, &room, seq_a, &mod_id).await.unwrap();
     assert!(gate.needs_routing);
     assert_eq!(summary(&core, &room).await.waiting, 1);
+    // The fake records a tool result after the HTTP call closes, and the hub
+    // commits before it answers: wait for the record before each read.
+    wait_fake_calls(&h, &core, &room, Some(&impl_url), "send", 1).await;
     let send_a = fake_calls(&h, Some(&impl_url), "send")[0].clone();
     assert_eq!(waiting_seq(&send_a, "moderator"), seq_a);
     assert!(
@@ -931,11 +980,22 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
             if view.seq == seq_a
                 && view.decision.as_ref().map(|d| d.action) == Some(DecisionAction::Allow)
     )));
+    wait_fake_calls(&h, &core, &room, None, "allow", 1).await;
     let allow_result = fake_calls(&h, None, "allow");
     assert_eq!(
         allow_result[0].as_ref().unwrap(),
         &json!({"seq": seq_a, "delivered_to": [REV], "to_human": false})
     );
+    // A second decision for the same message is a successful answer that
+    // names the decider (sections 7.2 and 7.5), and changes nothing.
+    let mod_url = url_of(&h.a, &mod_id);
+    let again = bus_call(&mod_url, "allow", json!({ "seq": seq_a }))
+        .await
+        .expect("a second decision is not a tool error");
+    assert_eq!(again["seq"], json!(seq_a), "{again}");
+    assert_eq!(again["already_decided_by"], json!(MOD), "{again}");
+    assert_eq!(again, already_decided(seq_a, MOD));
+    assert_eq!(message(&core, &room, seq_a).await.decision, a.decision);
     h.until(&core, &room, "one moderator turn is counted", async || {
         summary(&core, &room).await.moderator_turns == 1
     })
@@ -963,12 +1023,9 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         format!("Your message #{seq_b} to \"rev\" was not delivered. Reason: {REASON_REFUSE}")
     );
     assert!(delivery_of(&core, &room, seq_b, &rev_id).await.is_none());
+    wait_fake_calls(&h, &core, &room, None, "refuse", 1).await;
     assert_eq!(
-        fake_calls(&h, None, "refuse")
-            .last()
-            .unwrap()
-            .as_ref()
-            .unwrap(),
+        fake_calls(&h, None, "refuse")[0].as_ref().unwrap(),
         &json!({"seq": seq_b, "notice_seq": notice_b})
     );
     // impl reads the decision notice in its next turn input.
@@ -986,13 +1043,11 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     // The same body again, after the duplicate window and inside the hour
     // of the refused resend: `RefusedBefore`, no message, no moderator turn.
     let last = messages(&core, &room).await.len();
-    h.clock.advance(61_000);
+    let duplicate_window = i64::from(RoomSettings::default().duplicate_window_secs) * 1000;
+    h.clock.advance(duplicate_window + 1_000);
     h.a.release("resend");
     let refused_text = HubError::RefusedBefore { seq: seq_b }.to_string();
-    h.until(&core, &room, "the resend is refused", async || {
-        fake_calls(&h, Some(&impl_url), "send").len() == 3
-    })
-    .await;
+    wait_fake_calls(&h, &core, &room, Some(&impl_url), "send", 3).await;
     // The sends of impl: A, B, then B again.
     let resend = fake_calls(&h, Some(&impl_url), "send")[2].clone();
     assert_eq!(resend.unwrap_err().to_string(), refused_text);
@@ -1033,6 +1088,17 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         )
     );
     assert!(delivery_of(&core, &room, seq_c, &rev_id).await.is_none());
+    assert!(
+        delivery_of(&core, &room, notice_c, &impl_id)
+            .await
+            .is_some(),
+        "the sender gets the decision notice"
+    );
+    wait_fake_calls(&h, &core, &room, None, "redirect", 1).await;
+    assert_eq!(
+        fake_calls(&h, None, "redirect")[0].as_ref().unwrap(),
+        &json!({"seq": seq_c, "delivered_to": [TESTER], "to_human": false, "notice_seq": notice_c})
+    );
     let routed = delivery_of(&core, &room, seq_c, &tester_id).await.unwrap();
     assert_eq!(routed.routed_by, Some(mod_id.clone()));
     assert_eq!(routed.route_note.as_deref(), Some(REASON_REDIRECT));
@@ -1152,6 +1218,12 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         format!("Your message #{seq_f} to \"rev\" was not delivered. Reason: No jokes.")
     );
     assert!(delivery_of(&core, &room, seq_f, &rev_id).await.is_none());
+    assert!(
+        delivery_of(&core, &room, notice_f, &impl_id)
+            .await
+            .is_some(),
+        "the sender gets the decision notice"
+    );
     assert_eq!(summary(&core, &room).await.waiting, 0);
     // The time limit: a message waits for the human.
     let timeout = i64::from(RoomSettings::default().routing_timeout_secs) * 1000;
@@ -1172,7 +1244,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     );
     let counts = summary(&core, &room).await;
     assert_eq!((counts.waiting, counts.needs_routing), (0, 1));
-    h.wait_notices(&core, &room, GATE_NOTICE, 1).await;
+    h.wait_notices(&core, &room, gate_notice(), 1).await;
     let seq_h = waiting_seq(
         &send_as(&impl_url, &[REV], "H: and the export.").await,
         "moderator_unavailable",
@@ -1229,11 +1301,33 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         .unwrap();
     assert_eq!(replaced.id, mod_id, "a replace keeps the row");
     assert_eq!(replaced.provider, Some(ProviderId::from(P_B)));
-    // The old session decides nothing: its tool call is refused, and G
-    // stays undecided.
-    let late = call_over_http(&old_url, "allow", json!({ "seq": seq_g })).await;
-    assert!(late.is_err(), "{late:?}");
+    // The old session decides, sends and reads nothing: each tool call is
+    // refused, and G stays undecided. The supervisor revokes the token of
+    // the old session in the replace (section 10.2), before this call, so
+    // the bus usually refuses the URL itself (HTTP 404, a transport error
+    // here). The `SessionReplaced` refusal of the bus and of the hub is for
+    // a call between the commit of the replace and the revoke, which the
+    // scenario cannot hold. Both answers are right; any other answer fails
+    // the step. The check after step 6 calls each rule with a token that
+    // still lives.
+    let replaced_text = HubError::SessionReplaced.to_string();
+    let last = messages(&core, &room).await.len();
+    for (tool, args) in [
+        ("allow", json!({ "seq": seq_g })),
+        ("send", json!({ "to": [IMPL], "body": "A late message." })),
+        ("read_log", json!({})),
+    ] {
+        let late = bus_call(&old_url, tool, args)
+            .await
+            .expect_err("a replaced session is refused");
+        let text = late.to_string();
+        assert!(
+            text == replaced_text || (text.starts_with("transport:") && text.contains("404")),
+            "{tool}: {text}"
+        );
+    }
     assert!(message(&core, &room, seq_g).await.decision.is_none());
+    assert_eq!(messages(&core, &room).await.len(), last);
     // The new session: the catch-up holds no waiting message; its first
     // delivery turn holds each waiting message once, with no "second time"
     // mark; it allows them.
@@ -1265,11 +1359,10 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         assert!(line.ends_with(", waits for your decision>>>"), "{line}");
     }
     assert!(!first.contains("second time"), "{first}");
-    assert!(
-        header(first, seq_g)
-            .unwrap()
-            .contains(&format!("first 4096 of {} bytes", long_body.len()))
-    );
+    assert!(header(first, seq_g).unwrap().contains(&format!(
+        "first {GATE_PREVIEW_BYTES} of {} bytes",
+        long_body.len()
+    )));
     assert!(!first.contains(&long_body));
     for text in &new_prompts {
         if !std::ptr::eq(text, first) {
@@ -1317,6 +1410,64 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     assert_eq!(summary(&core, &room).await.needs_routing, 0);
     h.wait_state(&core, &room, MOD, MemberState::Idle).await;
     assert_gate_rows(&core, &room).await;
+    // The rule of a replaced session on the stored rows (section 10.2),
+    // with a token that still lives: the seam of the unit tests
+    // (`tests/supervisor_m5.rs`) sets the count of the member row one higher
+    // than the count of its open session row. The bus refuses each tool,
+    // and the hub refuses a decision and a message by its own check. Then
+    // the count goes back, and nothing changed.
+    let counted = |delta: i64| {
+        format!(
+            "UPDATE members SET replace_count = replace_count + {delta} WHERE id = '{}'",
+            mod_id.as_str()
+        )
+    };
+    let last = messages(&core, &room).await.len();
+    sql_write(&h.data, &counted(1)).await;
+    for (tool, args) in [
+        ("allow", json!({ "seq": seq_g })),
+        (
+            "send",
+            json!({ "to": [IMPL], "body": "From a replaced session." }),
+        ),
+        ("read_log", json!({})),
+    ] {
+        let refused = bus_call(&new_url, tool, args)
+            .await
+            .expect_err("the bus refuses a replaced session");
+        assert_eq!(refused.to_string(), replaced_text, "{tool}");
+    }
+    let hub = core.hub();
+    let decided = hub
+        .decide(
+            PostOrigin::Member(mod_id.clone()),
+            room.clone(),
+            seq_g,
+            DecisionDraft::Allow,
+        )
+        .await;
+    assert!(
+        matches!(decided, Err(HubError::SessionReplaced)),
+        "{decided:?}"
+    );
+    let posted = hub
+        .post(
+            PostOrigin::Member(mod_id.clone()),
+            MessageDraft {
+                to: vec![IMPL.to_owned()],
+                body: "From a replaced session.".to_owned(),
+                kind: None,
+                reply_to: None,
+                urgent: false,
+            },
+        )
+        .await;
+    assert!(
+        matches!(posted, Err(HubError::SessionReplaced)),
+        "{posted:?}"
+    );
+    sql_write(&h.data, &counted(-1)).await;
+    assert_eq!(messages(&core, &room).await.len(), last);
     // The replace is a new roster entry of the moderator (section 12.3):
     // the next input of impl has its block.
     let impl_from = prompts(&h.a, &impl_id).len();
@@ -1438,7 +1589,13 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     h.wait_state(&core, &room, MOD, MemberState::Idle).await;
     assert_gate_rows(&core, &room).await;
 
-    // -- Step 9: a crash with a waiting message and the moderator in a turn.
+    // -- Step 9: a crash with two waiting messages and the moderator in a
+    // turn. Each earlier delivery ends first, so that each input before the
+    // crash is a finished turn.
+    wait_settled(&h, &core, &room).await;
+    for name in [IMPL, REV, TESTER] {
+        h.wait_state(&core, &room, name, MemberState::Idle).await;
+    }
     h.b.script(
         &mod_id,
         FakeScript {
@@ -1470,31 +1627,74 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         },
     )
     .await;
+    // A second message while the moderator holds its turn: its gate
+    // delivery is `pending`, and no turn claimed it.
+    let crash_body_2 = "Step 9: the second message of the crash.";
+    let seq_9b = waiting_seq(
+        &send_as(&impl_url, &[TESTER], crash_body_2).await,
+        "moderator",
+    );
+    assert_eq!(summary(&core, &room).await.waiting, 2);
+    // What each member got before the crash: the count of its inputs and
+    // the seq of each message in them.
+    let members = [
+        (&h.a, impl_id.clone()),
+        (&h.b, rev_id.clone()),
+        (&h.b, tester_id.clone()),
+        (&h.b, mod_id.clone()),
+    ];
+    let before_crash: Vec<(usize, BTreeSet<Seq>)> = members
+        .iter()
+        .map(|(fake, id)| {
+            let inputs = prompts(fake, id);
+            let seqs = inputs.iter().flat_map(|text| seqs_in(text)).collect();
+            (inputs.len(), seqs)
+        })
+        .collect();
+    for ((_, id), (_, seen)) in members.iter().zip(&before_crash) {
+        assert!(!seen.is_empty(), "{id}: {seen:?}");
+    }
+    assert!(before_crash[1].1.contains(&seq_a), "rev got A");
+    assert!(before_crash[3].1.contains(&seq_9));
+    assert!(!before_crash[3].1.contains(&seq_9b));
     let mod_before_crash = prompts(&h.b, &mod_id).len();
     h.crash(core).await;
     assert_eq!(
         gate_row_state(&h.data, &room, seq_9, &mod_id).await,
         "in_turn"
     );
+    assert_eq!(
+        gate_row_state(&h.data, &room, seq_9b, &mod_id).await,
+        "pending"
+    );
     let core = h.start().await;
     // The new core has a new bus: each agent launches with a new URL.
     h.wait_state(&core, &room, IMPL, MemberState::Idle).await;
     let impl_url = url_of(&h.a, &impl_id);
-    h.until(
-        &core,
-        &room,
-        "the moderator decides after the restart",
-        async || message(&core, &room, seq_9).await.routing_state == RoutingState::Routed,
-    )
-    .await;
-    // The gate delivery ends with the turn that decided it. The turn that
-    // the crash stopped counts one attempt (`recover`).
-    h.until(&core, &room, "the gate delivery ends", async || {
-        delivery_of(&core, &room, seq_9, &mod_id)
-            .await
-            .is_some_and(|row| row.state == DeliveryState::Done)
-    })
-    .await;
+    for seq in [seq_9, seq_9b] {
+        h.until(
+            &core,
+            &room,
+            &format!("the moderator decides #{seq} after the restart"),
+            async || message(&core, &room, seq).await.routing_state == RoutingState::Routed,
+        )
+        .await;
+        // The gate delivery ends with the turn that decided it.
+        h.until(&core, &room, "the gate delivery ends", async || {
+            delivery_of(&core, &room, seq, &mod_id)
+                .await
+                .is_some_and(|row| row.state == DeliveryState::Done)
+        })
+        .await;
+        // The restart does not start the time limit again from an old
+        // time: the message never waited for the human.
+        assert!(
+            !events(&core, &room)
+                .await
+                .contains(&RoomEventKind::RoutingEscalated { seq })
+        );
+    }
+    // The turn that the crash stopped counts one attempt (`recover`).
     assert_eq!(
         delivery_of(&core, &room, seq_9, &mod_id)
             .await
@@ -1502,41 +1702,43 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
             .attempts,
         1
     );
-    // The restart does not start the time limit again from an old time: the
-    // message never waited for the human.
-    assert!(
-        !events(&core, &room)
-            .await
-            .contains(&RoomEventKind::RoutingEscalated { seq: seq_9 })
-    );
+    // After the restart, the moderator gets the item of the stopped turn
+    // again and the pending item, each one time.
     let after_crash: Vec<String> = prompts(&h.b, &mod_id)[mod_before_crash..].to_vec();
-    assert_eq!(
-        after_crash
-            .iter()
-            .filter(|text| header(text, seq_9).is_some())
-            .count(),
-        1,
-        "{after_crash:#?}"
-    );
-    h.until(
-        &core,
-        &room,
-        "rev gets the message of the crash",
-        async || {
-            delivery_of(&core, &room, seq_9, &rev_id)
-                .await
-                .is_some_and(|row| row.state == DeliveryState::Done)
-        },
-    )
-    .await;
-    assert_eq!(
-        prompts(&h.b, &rev_id)
-            .iter()
-            .filter(|text| text.contains(crash_body))
-            .count(),
-        1,
-        "rev gets the message one time"
-    );
+    for seq in [seq_9, seq_9b] {
+        assert_eq!(
+            after_crash
+                .iter()
+                .filter(|text| header(text, seq).is_some())
+                .count(),
+            1,
+            "#{seq}: {after_crash:#?}"
+        );
+    }
+    for (seq, to, body) in [
+        (seq_9, &rev_id, crash_body),
+        (seq_9b, &tester_id, crash_body_2),
+    ] {
+        h.until(
+            &core,
+            &room,
+            "the recipient gets the message of the crash",
+            async || {
+                delivery_of(&core, &room, seq, to)
+                    .await
+                    .is_some_and(|row| row.state == DeliveryState::Done)
+            },
+        )
+        .await;
+        assert_eq!(
+            prompts(&h.b, to)
+                .iter()
+                .filter(|text| text.contains(body))
+                .count(),
+            1,
+            "#{seq} reaches its recipient one time"
+        );
+    }
     h.wait_state(&core, &room, MOD, MemberState::Idle).await;
 
     // -- The turn limit of the moderator: the claim is held, the time
@@ -1589,7 +1791,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         async || message(&core, &room, seq_10).await.routing_state == RoutingState::NeedsHuman,
     )
     .await;
-    h.wait_notices(&core, &room, GATE_NOTICE, 2).await;
+    h.wait_notices(&core, &room, gate_notice(), 2).await;
     decide(&core, &room, seq_10, DecisionDraft::Allow).await;
     assert_eq!(
         delivery_of(&core, &room, seq_10, &mod_id)
@@ -1604,8 +1806,25 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     wait_settled(&h, &core, &room).await;
     assert_gate_rows(&core, &room).await;
     assert_eq!(summary(&core, &room).await.needs_routing, 0);
-    assert_eq!(h.desktop.count(GATE_NOTICE), 2, "{:?}", h.desktop.shown());
+    assert_eq!(h.desktop.count(gate_notice()), 2, "{:?}", h.desktop.shown());
     assert!(h.workspace_calls().is_empty());
+    // Nothing twice for the room (step 9): no input of a member after the
+    // restart holds a message that the member got before the crash. The one
+    // exception is the gate item of the turn that the crash stopped, which
+    // the moderator gets again one time (asserted above).
+    for ((fake, id), (from, seen)) in members.iter().zip(&before_crash) {
+        for text in &prompts(fake, id)[*from..] {
+            let again: Vec<Seq> = seqs_in(text)
+                .intersection(seen)
+                .copied()
+                .filter(|seq| !(*id == mod_id && *seq == seq_9))
+                .collect();
+            assert!(
+                again.is_empty(),
+                "{id} got {again:?} again after the restart: {text}"
+            );
+        }
+    }
     h.shut_down(&core).await;
 }
 
@@ -1645,15 +1864,67 @@ fn fake_calls(h: &Harness, url: Option<&str>, tool: &str) -> Vec<ToolOutcome> {
         .collect()
 }
 
-/// The state of a delivery row in the database file, read with no core.
-async fn gate_row_state(data: &Path, room: &RoomId, seq: Seq, member: &MemberId) -> String {
-    use sqlx::{ConnectOptions, Connection};
-    let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+/// Waits until the fakes have at least `count` results of `tool` (see
+/// [`fake_calls`]). The fake records a result after the HTTP call closes,
+/// and the hub commits a row before it answers: a row can come first.
+async fn wait_fake_calls(
+    h: &Harness,
+    core: &Core,
+    room: &RoomId,
+    url: Option<&str>,
+    tool: &str,
+    count: usize,
+) {
+    h.until(
+        core,
+        room,
+        &format!("the fakes have {count} results of {tool}"),
+        async || fake_calls(h, url, tool).len() >= count,
+    )
+    .await;
+}
+
+/// A connection to the database file, beside the core or with no core.
+async fn raw_db(data: &Path) -> sqlx::SqliteConnection {
+    use sqlx::ConnectOptions;
+    sqlx::sqlite::SqliteConnectOptions::new()
         .filename(data.join(DATABASE_FILE))
         .busy_timeout(WAIT)
         .connect()
         .await
+        .unwrap()
+}
+
+/// Writes one statement to the database file (the seam of the unit tests).
+async fn sql_write(data: &Path, statement: &str) {
+    use sqlx::Connection;
+    let mut db = raw_db(data).await;
+    let done = sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+        .execute(&mut db)
+        .await
         .unwrap();
+    assert_eq!(done.rows_affected(), 1, "{statement}");
+    db.close().await.unwrap();
+}
+
+/// `true` when the session row with this vendor session ID has ended.
+async fn session_ended(data: &Path, vendor_session: &str) -> bool {
+    use sqlx::Connection;
+    let mut db = raw_db(data).await;
+    let ended: bool =
+        sqlx::query_scalar("SELECT ended_at IS NOT NULL FROM sessions WHERE vendor_session_id = ?")
+            .bind(vendor_session)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    db.close().await.unwrap();
+    ended
+}
+
+/// The state of a delivery row in the database file, read with no core.
+async fn gate_row_state(data: &Path, room: &RoomId, seq: Seq, member: &MemberId) -> String {
+    use sqlx::Connection;
+    let mut db = raw_db(data).await;
     let state: String = sqlx::query_scalar(
         "SELECT state FROM deliveries WHERE room_id = ? AND seq = ? AND recipient = ?",
     )
@@ -1757,6 +2028,14 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
     let (r2, h2, l2, d2, q2) = (
         RoomId::new_v7(),
         MemberId::new_v7(),
+        MemberId::new_v7(),
+        MemberId::new_v7(),
+        MemberId::new_v7(),
+    );
+    // Room 3: closed, with a marked agent and an open session. The start
+    // does not upgrade a closed room; its Reopen does (section 13.6).
+    let (r3, h3, c3, e3) = (
+        RoomId::new_v7(),
         MemberId::new_v7(),
         MemberId::new_v7(),
         MemberId::new_v7(),
@@ -1869,6 +2148,35 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
             r2.as_str(),
             l2.as_str()
         ),
+        format!(
+            "INSERT INTO rooms (id, name, brief, repo_path, state, settings_json, next_seq, \
+             created_at) VALUES ('{}', 'earlier closed', 'The brief of M4.', '{repo}', \
+             'closed', '{{}}', 1, {t0})",
+            r3.as_str()
+        ),
+        format!(
+            "INSERT INTO members (id, room_id, name, kind, role, state, status_json, joined_seq) \
+             VALUES ('{}', '{}', 'human', 'human', '', 'idle', '{{}}', 0)",
+            h3.as_str(),
+            r3.as_str()
+        ),
+        format!(
+            "INSERT INTO members (id, room_id, name, kind, role, is_moderator, provider, prompt, \
+             permission_preset, cwd, state, status_json, joined_seq) \
+             VALUES ('{}', '{}', 'chief', 'agent', 'moderator', 1, '{P_A}', '{}', 'full_auto', \
+             '{repo}', 'idle', '{{}}', 0)",
+            c3.as_str(),
+            r3.as_str(),
+            prompt_of("chief")
+        ),
+        agent_row(&e3, &r3, "dev", P_B, ""),
+        format!(
+            "INSERT INTO sessions (id, member_id, vendor_session_id, origin, route, started_at, \
+             ready_at) VALUES ('{}', '{}', 'closed-vendor-session', 'started', 'subscription', \
+             {t0}, {t0})",
+            MemberId::new_v7().as_str(),
+            c3.as_str()
+        ),
         // Two templates of M4: one with a marked agent, one with none.
         format!(
             "INSERT INTO templates (id, name, spec_json, created_at, updated_at) \
@@ -1967,6 +2275,9 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
     );
     h.assert_moderator_launch(&last_launch(&h.a, &l2), &l2);
     assert!(h.workspace_calls().is_empty(), "{:?}", h.workspace_calls());
+    // The start of the new session ended the session row of M4 (section
+    // 10.2), so nothing resumes it.
+    assert!(session_ended(&h.data, "earlier-vendor-session").await);
     let lead_prompts = prompts(&h.a, &l2);
     let gate_input = lead_prompts
         .iter()
@@ -2037,7 +2348,13 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
     // The human decides the message of M4: the order rule refuses the later
     // one first, then a redirect delivers the earlier one.
     let order = decide_message_with(&core, r1.clone(), seq_3, DecisionDraft::Allow).await;
-    assert!(order.is_err(), "{order:?}");
+    assert_eq!(
+        order.unwrap_err(),
+        CommandError::from(HubError::DecideEarlierFirst {
+            seq: seq_3,
+            earlier: 2
+        })
+    );
     let receipt = decide(
         &core,
         &r1,
@@ -2051,11 +2368,15 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
     let notice = message(&core, &r1, receipt.notice_seq.unwrap()).await;
     assert_eq!(notice.body, "The human sent your message #2 to \"rev\".");
     assert!(delivery_of(&core, &r1, 2, &v1).await.is_some());
-    // Add a moderator: the waiting message goes to it, and it decides.
-    let added = set_moderator_with(&core, r1.clone(), moderator(MOD, P_A))
+    // Add a moderator: the waiting message goes to it, and it decides. It
+    // has no model, as the UI sends it (the default model of the CLI).
+    let mut no_model = moderator(MOD, P_A);
+    no_model.settings.model = None;
+    let added = set_moderator_with(&core, r1.clone(), no_model)
         .await
         .unwrap();
     assert!(added.is_moderator);
+    assert_eq!(added.model, None);
     assert!(
         events(&core, &r1)
             .await
@@ -2089,7 +2410,9 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
             .unwrap()
             .ends_with(", waits for your decision>>>")
     );
-    h.assert_moderator_launch(&last_launch(&h.a, &added.id), &added.id);
+    let added_launch = last_launch(&h.a, &added.id);
+    h.assert_moderator_launch(&added_launch, &added.id);
+    assert_eq!(added_launch.model, None);
     // The next message goes to the moderator.
     let next = waiting_seq(
         &send_as(&impl_url, &[REV], "R1: one more review.").await,
@@ -2103,6 +2426,46 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
     )
     .await;
     assert_eq!(summary(&core, &r1).await.needs_routing, 0);
+
+    // -- Room 3: closed at the start, so not upgraded; the Reopen replaces
+    // its moderator, as the start does for an open room.
+    let chief = core.store().member(&c3).await.unwrap().unwrap();
+    assert_eq!(
+        (chief.cwd.as_deref(), chief.replace_count),
+        (Some(repo.as_str()), 0)
+    );
+    assert_eq!(replaced(&events(&core, &r3).await), 0);
+    assert!(!session_ended(&h.data, "closed-vendor-session").await);
+    set_room_state_with(&core, r3.clone(), RoomAction::Reopen)
+        .await
+        .unwrap();
+    let chief = core.store().member(&c3).await.unwrap().unwrap();
+    assert!(chief.is_moderator);
+    assert_eq!(chief.cwd, None);
+    assert_eq!(chief.permission_preset, Some(PermissionPreset::Ask));
+    assert_eq!(chief.replace_count, 1);
+    assert_eq!(chief.prompt, prompt_of("chief"));
+    assert!(
+        events(&core, &r3)
+            .await
+            .contains(&RoomEventKind::EarlierModeratorReplaced {
+                member: c3.clone(),
+                worktree_path: None,
+                branch: None,
+            })
+    );
+    h.wait_state(&core, &r3, "chief", MemberState::Idle).await;
+    assert_eq!(
+        count_calls(&h.a, &c3, |call| matches!(call, FakeCall::Start)),
+        1
+    );
+    assert_eq!(
+        count_calls(&h.a, &c3, |call| matches!(call, FakeCall::Resume(_))),
+        0
+    );
+    h.assert_moderator_launch(&last_launch(&h.a, &c3), &c3);
+    assert!(session_ended(&h.data, "closed-vendor-session").await);
+    h.wait_state(&core, &r3, "dev", MemberState::Idle).await;
 
     // -- The template rule (section 13.3): a marked agent of a template of
     // M4 becomes its moderator, so the room gets no second moderator.
@@ -2139,7 +2502,7 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
     assert_eq!(moderators, ["lead"]);
     assert_eq!(from_template.members.len(), 3, "lead, dev and the human");
 
-    for room in [&r1, &r2] {
+    for room in [&r1, &r2, &r3] {
         wait_settled(&h, &core, room).await;
         assert_gate_rows(&core, room).await;
     }
