@@ -64,16 +64,16 @@ use std::time::Duration;
 use ai_chatrooms::clock::{ManualClock, SystemClock, WallClock};
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::{
-    Claim, HubError, HubHandle, HubOptions, ItemRouting, PostOrigin, SupervisorLink, TurnBatch,
-    spawn_hub_with,
+    Addressee, Claim, Cut, HubError, HubHandle, HubOptions, ItemRouting, PostOrigin,
+    SupervisorLink, TurnBatch, spawn_hub_with,
 };
 use ai_chatrooms::model::{
     ALL_MEMBERS, AdoptSession, ApprovalId, ApprovalState, CatchUp, CatchUpKind, CompactionCause,
     ContextPolicy, ContextRevs, ContextTrigger, DecisionAction, DecisionDraft, Delivery,
-    DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, MemberId, MemberKind, Message,
-    MessageDraft, MessageKind, NewAgent, NewApproval, NewMember, NewRoom, PauseReason,
-    PermissionId, PostReceipt, ProviderId, RestartReason, RoomAction, RoomEventKind, RoomId,
-    RoomPatch, RoomSettings, RoomState, Route, RoutingState, Seq, SessionId, SessionOrigin,
+    DeliveryState, GATE_PREVIEW_BYTES, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, MemberId,
+    MemberKind, Message, MessageDraft, MessageKind, NewAgent, NewApproval, NewMember, NewRoom,
+    PauseReason, PermissionId, PostReceipt, ProviderId, RestartReason, RoomAction, RoomEventKind,
+    RoomId, RoomPatch, RoomSettings, RoomState, Route, RoutingState, Seq, SessionId, SessionOrigin,
     SessionRowId, TurnId, TurnTrigger, UnixMillis,
 };
 use ai_chatrooms::store::{
@@ -5615,13 +5615,35 @@ impl Runner2 {
         for item in &batch.items {
             let del = &self.model.deliveries[&(item.seq, agent)];
             let message = self.model.msg(item.seq);
+            // M5 (`docs/design-m5.md`, section 11.3): a gate item names the
+            // members of the message, its depth and the cut of its body.
+            let mut body = message.body.as_str();
             let label = if del.needs_routing {
                 needs_routing += 1;
+                let cut = (body.len() > GATE_PREVIEW_BYTES).then(|| Cut {
+                    shown: body.floor_char_boundary(GATE_PREVIEW_BYTES),
+                    total: body.len(),
+                });
+                if let Some(cut) = cut {
+                    body = &body[..cut.shown];
+                }
                 ItemRouting::Waits {
                     again: del.reflagged,
-                    to: Vec::new(),
+                    to: message
+                        .to
+                        .iter()
+                        .map(|who| Addressee {
+                            name: self.name(*who),
+                            kind: match who {
+                                Who::Human => MemberKind::Human,
+                                Who::Agent(_) => MemberKind::Agent,
+                            },
+                            you: *who == Who::Agent(agent),
+                            removed: matches!(who, Who::Agent(named) if self.model.removed[*named]),
+                        })
+                        .collect(),
                     depth: message.depth,
-                    cut: None,
+                    cut,
                 }
             } else if let Some(by) = del.routed_by {
                 ItemRouting::RoutedBy {
@@ -5637,7 +5659,7 @@ impl Runner2 {
                 self.step, item.seq
             );
             assert_eq!(
-                item.body, message.body,
+                item.body, body,
                 "{}: the body of item {}",
                 self.step, item.seq
             );
@@ -7223,8 +7245,8 @@ impl Runner2 {
         self.check(&[]).await;
     }
 
-    /// An Edit (section 10.1): a new role adds `roster_rev + 1` and
-    /// `prompt_rev + 1`, a new prompt adds `prompt_rev + 1`.
+    /// An Edit (section 10.1): a new role or a new prompt adds
+    /// `roster_rev + 1` (M5) and `prompt_rev + 1`.
     async fn edit(&mut self, agent: usize, change: u8) {
         let members = self.h.store().members(&self.room).await.unwrap();
         let old = members
@@ -7270,7 +7292,9 @@ impl Runner2 {
                 after.current[0] - before.current[0],
                 after.current[2] - before.current[2]
             ],
-            [u32::from(role), u32::from(role || prompt)],
+            // M5 (`docs/design-m5.md`, section 12.3): a new prompt also adds
+            // 1 to `roster_rev`.
+            [u32::from(role || prompt), u32::from(role || prompt)],
             "{}: the roster and prompt revisions after the Edit",
             self.step
         );

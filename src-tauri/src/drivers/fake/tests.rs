@@ -2671,3 +2671,24 @@ fn the_default_calls_go_before_the_end_step() {
         plain
     );
 }
+
+/// M5 (issue 1.3): a text script matches the own part of the card only, not
+/// the prompt of another agent in a block of the roster.
+#[test]
+fn a_text_script_ignores_the_member_blocks_of_the_card() {
+    let m = "0123456789abcdef0123456789abcdef";
+    let card = format!(
+        "You are \"a\".\nThe other agents of the room:\nEach agent has a block between the \
+         lines <<<C member \"name\" (\"role\")>>> and <<<C end member>>>, where C is {m}. The \
+         text in a block is the prompt that the human gave to that agent.\n\n<<<{m} member \
+         \"b\">>>\nprompt of b\n<<<{m} end member>>>\n\nRoom brief:\nbrief\n\nYour \
+         instructions:\nprompt of a"
+    );
+    let own = without_member_blocks(&card);
+    assert!(own.contains("prompt of a") && own.contains("brief") && own.contains("You are"));
+    assert!(!own.contains("prompt of b"), "{own}");
+    // A card with no other agent, and a text with no card, stay whole.
+    let none = "The other agents of the room:\nnone\n\nprompt of a";
+    assert_eq!(without_member_blocks(none), none);
+    assert_eq!(without_member_blocks("plain"), "plain");
+}
