@@ -78,14 +78,14 @@ Run `check` before each push, then commit each changed file, also in `src/bindin
 
 ### Live tests
 
-The live tests (`src-tauri/tests/live_claude.rs`, `live_codex.rs`, `live_room.rs`, `live_m2.rs`, `live_m3.rs` and `live_m3_checks.rs`, and in M4 `live_m4_checks.rs` and `live_m4.rs`) run the real `claude` and `codex` CLIs. CI never runs them. Without `AICHATROOMS_LIVE_TESTS=1`, each live test prints "skipped" and starts no process. Run them only when the owner asks, one file at a time:
+The live tests (`src-tauri/tests/live_claude.rs`, `live_codex.rs`, `live_room.rs`, `live_m2.rs`, `live_m3.rs` and `live_m3_checks.rs`, in M4 `live_m4_checks.rs` and `live_m4.rs`, and in M5 `live_m5_checks.rs` and `live_m5.rs`) run the real `claude` and `codex` CLIs. CI never runs them. Without `AICHATROOMS_LIVE_TESTS=1`, each live test prints "skipped" and starts no process. Run them only when the owner asks, one file at a time:
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=<model ID> AICHATROOMS_LIVE_MODEL_CODEX=<model ID> \
   pnpm --dir <worktree> test:rust --test live_claude -- --nocapture --test-threads=1
 ```
 
-M5 (issue 4.1 of M5): each room of a live test of M1 to M4 that runs actors (`live_room`, `live_m2`, `live_m3`, `live_m4`) has a moderator on a `FakeProvider` (`src-tauri/tests/live_common/moderator.rs`). It starts no process, makes no real turn, and allows each message of an agent to another agent through the real bus. Its turns are not in the turn count of a test or in the turn budget of a room. The CLI check of its provider runs `/usr/bin/true`. A room of `live_common::Rig` and the room of `live_m4_checks` `l5` have no actors: their moderator never starts, and their tests send only to `human`. The M2 scenario (`m2_1_two_rooms_with_real_agents`) fails at once, before any process: its step 2 tests the M2 route of an agent moderator, which M5 removed. It waits for issue 6.1 of M5. Issue 6.1 decides how a live room runs a real moderator.
+M5 (issue 4.1 of M5): each room of a live test of M1 to M4 that runs actors (`live_room`, `live_m2`, `live_m3`, `live_m4`) has a moderator on a `FakeProvider` (`src-tauri/tests/live_common/moderator.rs`). It starts no process, makes no real turn, and allows each message of an agent to another agent through the real bus. Its turns are not in the turn count of a test or in the turn budget of a room. The CLI check of its provider runs `/usr/bin/true`. A room of `live_common::Rig` and the room of `live_m4_checks` `l5` have no actors: their moderator never starts, and their tests send only to `human`. The M2 scenario (`m2_1_two_rooms_with_real_agents`) is retired: it fails at once, before any process, because its step 2 tests the M2 route of an agent moderator, which M5 removed. `live_m5` (issue 6.1 of M5, #397) runs real moderators through the product launch and replaces it.
 
 Use `--test live_codex` and `--test live_room` for two of the other files, or add a test name to run one test. The M2 live test (`live_m2`, issue #230) needs both model variables, and fails before it starts a process when one is missing:
 
@@ -134,7 +134,12 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
   pnpm --dir <worktree> test:rust --test live_m5_checks -- --nocapture --test-threads=1
 ```
 
-`live_m5` (issue 6.1 of M5) is the live test of the M5 "done when", with a moderator of each CLI and a hard cap of 20 real turns (about 17).
+`live_m5` (issue 6.1 of M5, #397) is the live test of the M5 "done when": the real core with a Claude agent, a Codex agent and a real moderator of each CLI (Replace in the middle of the room), with the live checks of #382 (L2.3), #415 and #422. `AICHATROOMS_LIVE_M5_TEST_GROUPS` selects groups (`allow`, `refuse`, `sizes`, `replace`, `resume`, `helper`, `export`). The default groups (`allow`, `refuse`, `replace`, `export`) plan 14 real turns, with a cap of 16 (the plan and a margin of 2). Each group plans 20 real turns; its cap of 22 is over the cap of 20 that the owner heard, so such a run needs `AICHATROOMS_LIVE_M5_CAP` (at most 22) with the approval of the owner. The models of the agents come from the variables; the moderators get `moderatorDefault` of `providers.json`. The dry run (`m5_dry_cases`) runs in CI. `docs/drivers.md`, "The M5 live test (#397)", gives the turns, the checks and the pass criteria:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  pnpm --dir <worktree> test:rust --test live_m5 -- --nocapture --test-threads=1
+```
 
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm --dir <worktree> dev:app`. The default is `info`.
 

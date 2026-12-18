@@ -17,9 +17,10 @@
 //!    starts it again until the cap stops it again), and a late joiner gets
 //!    its catch-up and answers when the human addresses it. The test also
 //!    records each Codex and Claude turn error text and each rate-limit hold
-//!    (#206). **M5:** step 2 tests the M2 route of an agent moderator, which
-//!    M5 removed (issue 4.1 of M5). The test thus fails at once, before any
-//!    process, and waits for issue 6.1 of M5 (`m2_1_runs_on_m5`).
+//!    (#206). **M5:** retired. Step 2 tests the M2 route of an agent
+//!    moderator, which M5 removed (issue 4.1 of M5). The test thus fails at
+//!    once, before any process (`m2_1_runs_on_m5`). The live test of the gate
+//!    with real moderators is `live_m5` (issue 6.1 of M5, #397).
 //! 2. `m2_2_claude_queued_input_at_an_exit_and_recordings`: one Claude agent
 //!    through the driver. An input that is `queued` and not `started` when the
 //!    process is killed: does `--resume` replay it (#204, P3-2)? Also the
@@ -1049,15 +1050,14 @@ fn repo_with_commit() -> tempfile::TempDir {
 /// route of an unaddressed message of the human by an agent moderator (M2,
 /// `docs/design-m2.md`, section 5). M5 removed that rule: a message of the
 /// human with no recipient is refused (`NoRecipient`), and the moderator is
-/// not an agent of the room. `m2_1` thus fails at once, before any process
-/// starts and before any turn. Issue 6.1 of M5 (`live_m5`) decides how a
-/// live room runs a real moderator, and moves this scenario to the gate. The
-/// rooms below already have the moderator of `live_common::moderator`, so
-/// steps 1, 3 and 4 need no other change of the rooms.
+/// not an agent of the room. `m2_1` is thus retired: it fails at once,
+/// before any process starts and before any turn. `live_m5` (issue 6.1 of
+/// M5, #397) runs a real moderator of each CLI through the product launch,
+/// with the gate; it replaces this scenario.
 fn m2_1_runs_on_m5() -> Result<(), String> {
     Err(
-        "step 2 tests the M2 route of an agent moderator, which M5 removed. \
-         This test waits for issue 6.1 of M5 (live_m5); run no turn of it until then."
+        "retired: step 2 tests the M2 route of an agent moderator, which M5 removed. \
+         Run live_m5 (issue 6.1 of M5, #397) for the gate with real moderators."
             .to_owned(),
     )
 }

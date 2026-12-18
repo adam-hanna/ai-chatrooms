@@ -14,7 +14,8 @@
 //!   (`/usr/bin/true`), never a real CLI. The fake has no required flag, so
 //!   the check passes with no output.
 //!
-//! Issue 6.1 decides how a live room runs a real moderator.
+//! The live test of M5 (`live_m5`, issue 6.1) runs real moderators through
+//! the product launch; it does not use this file but [`HttpBus`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -80,8 +81,9 @@ pub fn with_moderator(mut options: ProviderOptions, fakes: &[ProviderId]) -> Pro
 
 /// The bus of the fake moderator: an MCP client over HTTP. Each call opens a
 /// connection to the bus URL (the URL holds the member token), calls the tool
-/// and closes the connection, as a CLI does. It logs nothing.
-struct HttpBus;
+/// and closes the connection, as a CLI does. It logs nothing. The dry run of
+/// `live_m5` uses it for its fake agents too.
+pub struct HttpBus;
 
 #[async_trait]
 impl FakeBus for HttpBus {
