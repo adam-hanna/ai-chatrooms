@@ -11,8 +11,18 @@ import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { ROLE_PRESETS } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
-import { AgentDefaultsGroup } from "./AgentDefaultsGroup";
-import { effortLevels, normalRoles, withModel } from "./RoleDefaultsEditor";
+import {
+  AgentDefaultsGroup,
+  MODERATOR_PRESET_NOTE,
+  MODERATOR_WORKTREE_NOTE,
+} from "./AgentDefaultsGroup";
+import {
+  effortLevels,
+  MODERATOR_ROW_HINT,
+  MODERATOR_ROW_LABEL,
+  normalRoles,
+  withModel,
+} from "./RoleDefaultsEditor";
 
 failOnConsoleErrors();
 
@@ -176,6 +186,51 @@ describe("the role defaults", () => {
   });
 });
 
+describe("the moderator (design-m5 15.6)", () => {
+  test("its row is first, with its label and hint; the preset and the worktree say it has none", async () => {
+    renderGroup();
+    await settle();
+    const legends = [...document.querySelectorAll(".settings-role-name")].map(
+      (legend) => legend.textContent,
+    );
+    expect(legends[0]).toBe(MODERATOR_ROW_LABEL);
+    expect(MODERATOR_ROW_LABEL).toBe("Moderator (each new room)");
+    expect(legends.slice(1)).toEqual(
+      ROLE_PRESETS.filter((preset) => preset.role !== "moderator").map((preset) => preset.role),
+    );
+    const row = screen.getByRole("group", { name: MODERATOR_ROW_LABEL });
+    expect(row.getAttribute("aria-describedby")).not.toBeNull();
+    expect(document.getElementById(row.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
+      "The moderator decides each message between agents. A fast model keeps the wait short and costs less.",
+    );
+    expect(MODERATOR_ROW_HINT).toContain("A fast model");
+    const presetHelp = document.getElementById(
+      select("Permission preset").getAttribute("aria-describedby") ?? "",
+    );
+    expect(presetHelp?.textContent).toContain(
+      "The moderator has no preset: it cannot edit files or run commands.",
+    );
+    const worktree = screen.getByRole("checkbox", { name: "Own git worktree" });
+    expect(
+      document.getElementById(worktree.getAttribute("aria-describedby") ?? "")?.textContent,
+    ).toContain(MODERATOR_WORKTREE_NOTE);
+    expect(MODERATOR_WORKTREE_NOTE).toBe("Not for the moderator.");
+  });
+
+  test("Save sends the role default of the moderator that the wizard then uses", async () => {
+    const { save } = renderGroup();
+    await settle();
+    fireEvent.change(select("Provider for moderator"), { target: { value: "b" } });
+    await settle();
+    fireEvent.change(select("Model for moderator"), { target: { value: "m-small" } });
+    fireEvent.change(select("Effort for moderator"), { target: { value: "low" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(save.mock.calls.at(-1)?.[0].roles).toEqual({
+      moderator: { provider: "b", model: "m-small", effort: "low" },
+    });
+  });
+});
+
 describe("the preset help", () => {
   function texts(help: { [preset: string]: string }, note: string | null = null) {
     return { presetHelp: help, settingsNote: note, adoptNote: null, approvalNote: null };
@@ -220,9 +275,14 @@ describe("the preset help", () => {
       "Alpha asks before commands.",
       "Beta: Edits run with no request.",
       "Allow rules in your settings also apply.",
+      MODERATOR_PRESET_NOTE,
     ]);
     // The same line of each provider shows one time, with no name.
     fireEvent.change(select("Permission preset"), { target: { value: "ask" } });
-    expect(helpLines()).toEqual(["Each edit asks.", "Allow rules in your settings also apply."]);
+    expect(helpLines()).toEqual([
+      "Each edit asks.",
+      "Allow rules in your settings also apply.",
+      MODERATOR_PRESET_NOTE,
+    ]);
   });
 });

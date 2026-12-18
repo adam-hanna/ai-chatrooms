@@ -10,7 +10,7 @@ import { App } from "../../App";
 import type { MemberView } from "../../bindings/MemberView";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { CoreError } from "../../core/errors";
-import { type CommandName, FakeCore, INFO } from "../../state/fakeCore";
+import { AGENT_DEFAULTS, type CommandName, FakeCore, INFO } from "../../state/fakeCore";
 import {
   flushPromises,
   HUMAN,
@@ -104,8 +104,9 @@ describe("the banner of a room with no moderator (design-m5 15.3)", () => {
             model: null,
             effort: null,
             prompt: MODERATOR_PROMPT,
-            contextPolicy: null,
-            compactThreshold: null,
+            // The defaults for new agents, sent explicitly (review of PR #418).
+            contextPolicy: AGENT_DEFAULTS.moderatorPolicy,
+            compactThreshold: AGENT_DEFAULTS.compactThreshold,
           },
         },
       ],

@@ -20,6 +20,12 @@ import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningB
 import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS, policyFor } from "./context";
 import { type AdoptDraft, ExistingSession, NO_ADOPT, type SessionsApi } from "./ExistingSession";
 import {
+  effortLevelsOf,
+  moderatorStartEffort,
+  moderatorStartModel,
+  moderatorStartProvider,
+} from "./moderatorStart";
+import {
   PROMPT_SHARED_NOTE,
   ROOM_PROMPT_LIMIT_BYTES,
   roomPromptLine,
@@ -45,6 +51,7 @@ import "./agentForm.css";
 
 export type { AdoptDraft, SessionsApi } from "./ExistingSession";
 export { adoptError, adoptOf, NO_ADOPT } from "./ExistingSession";
+export { effortLevelsOf } from "./moderatorStart";
 export type { RulesApi } from "./RulesList";
 
 /** The range of the count of `last_messages` (`CatchUp.count`). */
@@ -123,10 +130,26 @@ export type AgentFormProps = {
    */
   roomPromptBytes?: number | undefined;
   /**
-   * A role default that the form applies when it opens, with the rules of a
-   * role default (docs/design-m4.md, section 9): Add moderator.
+   * The role default of the form. With no `startValues`: the form applies it
+   * when it opens, with the rules of a role default (docs/design-m4.md,
+   * section 9). With `startValues`: it is step 1 of the start values of a
+   * moderator (design-m5 14), one rule with the row of the wizard.
    */
   fillOnOpen?: RoleDefault | undefined;
+  // M5, issue 4.2 (docs/design-m5.md, section 14).
+  /**
+   * The start values of a new moderator (`moderatorStart.ts`: the role
+   * default of `fillOnOpen`, the suggestion of the catalog, else the default
+   * model of the CLI with the effort `low`), for each of the provider, the
+   * model and the effort that the user did not set. They apply when the
+   * model list of the provider comes. `open`: at the open (also the provider
+   * of the role default) and after each change of the provider by the user.
+   * `change`: only after a change of the provider by the user. With no
+   * value: never.
+   */
+  startValues?: "open" | "change" | undefined;
+  /** One more hint under the Model field (the moderator dialog). */
+  modelHint?: string | undefined;
 };
 
 /** The line of the moderator dialog in place of the preset (design-m5 15.2). */
@@ -246,25 +269,6 @@ export function catchUpError(catchUp: CatchUp, moderatorPresent: boolean): strin
   return null;
 }
 
-/**
- * The effort levels of the chosen model. `null`: the form does not know them
- * (no model list, or a model that is not in the list), so it shows each level.
- * "Default of the CLI" uses the levels of the default model of the list.
- */
-export function effortLevelsOf(
-  models: ModelOption[] | null,
-  model: string | null,
-): Effort[] | null {
-  if (models === null) {
-    return null;
-  }
-  const chosen =
-    model === null
-      ? models.find((option) => option.isDefault)
-      : models.find((option) => option.id === model);
-  return chosen === undefined ? null : chosen.effortLevels;
-}
-
 export function AgentForm(props: AgentFormProps): JSX.Element {
   const { value, providers, repo, catchUp } = props;
   const mode = props.mode ?? (catchUp !== undefined ? "add" : "new");
@@ -282,6 +286,11 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   // What the last role default set, or `null`.
   const [fillStatus, setFillStatus] = useState<FillStatus | null>(null);
   const pendingFill = useRef<PendingFill | null>(null);
+  // A moderator form: the provider whose model list gives the start values
+  // (`startValues`), or `null`.
+  const startFor = useRef<string | null>(null);
+  // The role default of the start values (step 1 of design-m5 14).
+  const startRole = useRef(props.fillOnOpen);
   // The fields that the user changed in this form. A role default never
   // sets them (docs/design-m4.md, section 9).
   const userSet = useRef(new Set<FillField>());
@@ -303,7 +312,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
         if (request.current !== mine) return;
         const list = answer.models;
         setModels({ state: "loaded", provider, models: list, fromFallback: answer.fromFallback });
-        if (applyPending(provider, list)) return;
+        if (applyFills(provider, list)) return;
         // An effort that the model does not have goes back to the default.
         // Edit keeps the stored effort: only a user action changes it.
         if (latest.current.mode === "edit") return;
@@ -316,7 +325,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
       (reason: unknown) => {
         if (request.current !== mine) return;
         setModels({ state: "failed", provider, error: toCoreError(reason) });
-        applyPending(provider, null);
+        applyFills(provider, null);
       },
     );
   }
@@ -343,23 +352,49 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   }
 
   /**
-   * Applies the role default that waits for the model list of `provider`.
-   * Returns `true` when one waited. A field that the user changed while the
-   * list loaded stays as the user set it.
+   * Applies the role default and the start values of a moderator that wait
+   * for the model list of `provider`. Returns `true` when one waited. A field
+   * that the user changed while the list loaded stays as the user set it.
    */
-  function applyPending(provider: string, list: ModelOption[] | null): boolean {
+  function applyFills(provider: string, list: ModelOption[] | null): boolean {
     const pending = pendingFill.current;
-    if (pending === null || pending.provider !== provider) return false;
-    pendingFill.current = null;
+    const role = pending !== null && pending.provider === provider ? pending : null;
+    const start = startFor.current === provider;
+    if (role === null && !start) return false;
+    if (role !== null) pendingFill.current = null;
+    if (start) startFor.current = null;
     const now = latest.current.value;
     if (now.provider !== provider) return true;
-    const result = roleFill(list, openFill(pending.model, pending.effort), now);
-    setFillStatus({
-      set: [...pending.set, ...setNames(result.set, list, result)],
-      note: result.note,
-    });
-    if (result.model !== now.model || result.effort !== now.effort) {
-      latest.current.onChange({ ...now, model: result.model, effort: result.effort });
+    let next = now;
+    // The fields that the role default set: the start values keep them.
+    const roleSet = new Set<FillField>();
+    if (role !== null) {
+      const result = roleFill(list, openFill(role.model, role.effort), now);
+      setFillStatus({
+        set: [...role.set, ...setNames(result.set, list, result)],
+        note: result.note,
+      });
+      for (const field of result.set) roleSet.add(field);
+      next = { ...next, model: result.model, effort: result.effort };
+    }
+    if (start) {
+      const suggestion =
+        latest.current.providers.find((status) => status.id === provider)?.moderatorDefault ?? null;
+      const keep = (field: FillField) => userSet.current.has(field) || roleSet.has(field);
+      // The role default applies only to its own provider (or to each, with no provider).
+      const own = startRole.current;
+      const fromRole =
+        own !== undefined && (own.provider === null || own.provider === provider) ? own : null;
+      const model = keep("model")
+        ? next.model
+        : moderatorStartModel(list, suggestion, fromRole?.model ?? null);
+      const effort = keep("effort")
+        ? next.effort
+        : moderatorStartEffort(list, model, suggestion, fromRole?.effort ?? null);
+      next = { ...next, model, effort };
+    }
+    if (next.model !== now.model || next.effort !== now.effort) {
+      latest.current.onChange(next);
     }
     return true;
   }
@@ -449,8 +484,18 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   useEffect(() => {
     const role = fillOnOpen.current;
     fillOnOpen.current = undefined;
-    if (role === undefined || editing) return;
-    const patch = startFill(role);
+    if (editing) return;
+    if (props.startValues !== undefined) {
+      // A moderator: the role default is step 1 of the start values, not the
+      // fill of design-m4 9, so the dialog and the row of the wizard give the
+      // same answer.
+      if (props.startValues !== "open") return;
+      const provider = moderatorStartProvider(providers, role) || value.provider;
+      startFor.current = provider;
+      if (provider !== value.provider) change({ provider, model: null, effort: null });
+      return;
+    }
+    const patch = role === undefined ? {} : startFill(role);
     if (Object.keys(patch).length > 0) change(patch);
   }, []);
 
@@ -528,6 +573,13 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           userSet.current.add("provider");
           pendingFill.current = null;
           setFillStatus(null);
+          // A moderator form: the start values of the new provider replace
+          // the model and the effort of the old one.
+          if (props.startValues !== undefined) {
+            userSet.current.delete("model");
+            userSet.current.delete("effort");
+            startFor.current = event.target.value;
+          }
           change({ provider: event.target.value, model: null, effort: null });
           resetAdoptSession();
         }}
@@ -706,6 +758,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
             data-field="model"
             value={value.model ?? ""}
             aria-describedby={describedBy(
+              props.modelHint !== undefined && `${id}-model-hint`,
               models.state === "failed" && `${id}-model-error`,
               fromFallback && `${id}-model-fallback`,
               fillLine !== null && `${id}-model-fill`,
@@ -733,6 +786,11 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               <option value={value.model}>{value.model} (not in the list)</option>
             )}
           </select>
+          {props.modelHint !== undefined && (
+            <p className="hint" id={`${id}-model-hint`}>
+              {props.modelHint}
+            </p>
+          )}
           {models.state === "failed" && (
             <p className="field-error" id={`${id}-model-error`} role="alert">
               The models could not be read: {errorText(models.error)}

@@ -39,11 +39,6 @@
   cursor: pointer;
 }
 
-.wizard-inline {
-  display: inline;
-  margin: 0;
-}
-
 .wizard-field {
   min-width: 0;
   margin-bottom: var(--space-3);
@@ -71,37 +66,88 @@
   gap: 0 var(--space-4);
 }
 
-.wizard-agents {
+/* Each field of the guardrails has four rows: the label, the input, the hint
+   and the error. A subgrid shares the rows of a line of fields, so a label of
+   two lines (the time limit of M5) does not move its input out of line with
+   the other inputs of the line (the rule of roomSettings.css). */
+.wizard-grid > .wizard-field {
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  row-gap: 0;
+  align-content: start;
+}
+
+.wizard-grid > .wizard-field > label {
+  align-self: end;
+}
+
+/*
+ * M5 (docs/design-m5.md, section 15.1): the summary rows of the moderator
+ * and of the agents. The facts wrap; the buttons stay on one line at the
+ * right, or under the facts in a narrow window.
+ */
+.wizard-rows {
   margin: 0 0 var(--space-3);
   padding: 0;
   list-style: none;
 }
 
-.wizard-agent {
+.wizard-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
   padding: var(--space-3) 0;
   border-top: 1px solid var(--color-border);
 }
 
-.wizard-agent:first-child {
+.wizard-summary-row:first-child {
   border-top: 0;
 }
 
-.wizard-agent-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin-bottom: var(--space-2);
+.wizard-rows:last-child {
+  margin-bottom: 0;
 }
 
-.wizard-agent-title {
-  margin: 0;
-  font-size: 1rem;
+.wizard-summary-main {
+  flex: 1 1 16rem;
   min-width: 0;
 }
 
-.wizard-agent-actions,
+.wizard-summary-main p {
+  margin: 0;
+}
+
+.wizard-summary-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+}
+
+.wizard-summary-name {
+  font-weight: 600;
+}
+
+.wizard-summary-facts {
+  overflow-wrap: anywhere;
+}
+
+.wizard-summary-mark {
+  font-size: 0.85em;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+.wizard-summary-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: var(--space-2);
+}
+
 .wizard-buttons {
   display: flex;
   gap: var(--space-2);

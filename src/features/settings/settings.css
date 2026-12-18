@@ -187,6 +187,11 @@
   text-transform: capitalize;
 }
 
+/* The label of the row of the moderator is a sentence (design-m5 15.6). */
+.settings-role-name.settings-role-label {
+  text-transform: none;
+}
+
 .settings-role-fields {
   display: flex;
   flex-wrap: wrap;
@@ -199,4 +204,18 @@
   flex-direction: column;
   gap: var(--space-1);
   font-size: 0.87rem;
+}
+
+/* The rule of the guardrails of the wizard: a subgrid keeps each input of a
+   line of fields in line, also under a label of two lines (M5). */
+.settings-grid > .settings-field {
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  row-gap: 0;
+  align-content: start;
+}
+
+.settings-grid > .settings-field > label {
+  align-self: end;
 }

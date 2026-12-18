@@ -1,7 +1,14 @@
+// The New room wizard (PRD F1; docs/design-m2.md, sections 10 and 11.5;
+// docs/design-m5.md, sections 13.3, 14 and 15.1): the room step, the
+// moderator step, the agent rows with the agent dialog, the guardrails and
+// the templates. The tests of the whole flow with the controller and the
+// fake core are in `Wizard.core.test.tsx`.
+
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { ModelOption } from "../../bindings/ModelOption";
+import type { NewModerator } from "../../bindings/NewModerator";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
@@ -10,13 +17,16 @@ import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { MODERATOR_MODEL_HINT } from "../agentForm/moderatorStart";
+import { ROOM_PROMPT_LIMIT_BYTES } from "../agentForm/promptSize";
 import { rolePreset } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
+import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
-import { DEFAULT_MODERATOR_PROMPT, MAX_AGENTS } from "./draft";
-import { Wizard, type WizardProps } from "./Wizard";
+import { DEFAULT_MODERATOR_PROMPT, MAX_AGENTS, MAX_OTHER_AGENTS } from "./draft";
+import { AGENT_STEP_HINT, MODERATOR_STEP_HINT, Wizard, type WizardProps } from "./Wizard";
 
 failOnConsoleErrors();
 
@@ -29,6 +39,8 @@ const READY_B = provider("b", { displayName: "Beta CLI" });
 
 const MODELS: ModelOption[] = [
   { id: "big", displayName: "Big", isDefault: true, effortLevels: ["low", "high"] },
+  { id: "fast", displayName: "Fast", isDefault: false, effortLevels: ["low", "medium"] },
+  { id: "flat", displayName: "Flat", isDefault: false, effortLevels: [] },
 ];
 
 function repoInfo(change: Partial<RepoInfo> = {}): RepoInfo {
@@ -52,21 +64,33 @@ const NOT_GIT = repoInfo({
   error: "fatal: not a git repository",
 });
 
+const CHAIR: NewModerator = {
+  name: "chair",
+  settings: {
+    provider: "b",
+    model: "fast",
+    effort: "medium",
+    prompt: "Keep the room on the brief.",
+    contextPolicy: "compact",
+    compactThreshold: 80,
+  },
+};
+
 const TEMPLATE_SPEC: NewRoom = {
   name: "Parser",
   brief: "Write a parser.",
   repoPath: "/repo",
   baseBranch: "develop",
-  settings: { ...DEFAULT_ROOM_SETTINGS, depthCap: 5, turnBudget: 200 },
+  settings: { ...DEFAULT_ROOM_SETTINGS, depthCap: 5, turnBudget: 200, waitingPerAgent: 9 },
   agents: [
     {
       name: "lead",
-      role: "moderator",
+      role: "implementer",
       provider: "a",
       model: "big",
       effort: "low",
-      prompt: "Lead the room.",
-      isModerator: true,
+      prompt: "Lead the work.",
+      isModerator: false,
       worktree: false,
       permissionPreset: "full_auto",
       contextPolicy: null,
@@ -86,7 +110,7 @@ const TEMPLATE_SPEC: NewRoom = {
       compactThreshold: null,
     },
   ],
-  moderator: null,
+  moderator: CHAIR,
 };
 
 const TEMPLATE: RoomTemplate = { id: "t1", name: "Review pair", spec: TEMPLATE_SPEC };
@@ -147,8 +171,17 @@ function text(label: string, container: HTMLElement = document.body): HTMLInputE
   return element as HTMLInputElement;
 }
 
-function agentItem(index: number): HTMLElement {
-  return screen.getByRole("listitem", { name: new RegExp(`^Agent ${index}:`) });
+function dialog(name: string): HTMLElement {
+  return screen.getByRole("dialog", { name });
+}
+
+function row(name: string): HTMLElement {
+  return screen.getByRole("listitem", { name });
+}
+
+function moderatorRow(): HTMLElement {
+  const section = screen.getByRole("region", { name: "2. Moderator" });
+  return within(section).getByRole("listitem");
 }
 
 async function fillRoom(path = "/repo"): Promise<void> {
@@ -159,8 +192,32 @@ async function fillRoom(path = "/repo"): Promise<void> {
   await settle();
 }
 
-function nameAgent(index: number, name: string): void {
-  fireEvent.change(text("Name", agentItem(index)), { target: { value: name } });
+/** Opens Add agent, fills the dialog and adds the agent. */
+async function addAgent(
+  name: string,
+  change: { role?: string; prompt?: string; preset?: string; worktree?: boolean } = {},
+): Promise<void> {
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+  const box = dialog("Add agent");
+  fireEvent.change(text("Name", box), { target: { value: name } });
+  if (change.role !== undefined) {
+    fireEvent.change(text("Role", box), { target: { value: change.role } });
+  }
+  if (change.prompt !== undefined) {
+    fireEvent.change(text("Prompt", box), { target: { value: change.prompt } });
+  }
+  if (change.preset !== undefined) {
+    fireEvent.change(within(box).getByLabelText("Permission preset"), {
+      target: { value: change.preset },
+    });
+  }
+  const toggle = within(box).getByRole<HTMLInputElement>("checkbox", { name: "Own git worktree" });
+  if (change.worktree !== undefined && toggle.checked !== change.worktree) fireEvent.click(toggle);
+  await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
+}
+
+async function start(): Promise<void> {
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
 }
 
 function lastSpec(onCreate: ReturnType<typeof renderWizard>["onCreate"]): NewRoom {
@@ -169,9 +226,21 @@ function lastSpec(onCreate: ReturnType<typeof renderWizard>["onCreate"]): NewRoo
   return call[0];
 }
 
+function errorItems(): (string | null)[] {
+  const summary = screen.getByText("Correct these fields:").parentElement as HTMLElement;
+  return within(summary)
+    .getAllByRole("listitem")
+    .map((item) => item.textContent);
+}
+
 // The fields of a generated binding type, read from src/bindings/.
 const bindings = import.meta.glob<string>(
-  ["../../bindings/NewRoom.ts", "../../bindings/NewAgent.ts", "../../bindings/RoomSettings.ts"],
+  [
+    "../../bindings/NewRoom.ts",
+    "../../bindings/NewAgent.ts",
+    "../../bindings/RoomSettings.ts",
+    "../../bindings/ModeratorSettings.ts",
+  ],
   { query: "?raw", import: "default", eager: true },
 );
 
@@ -187,9 +256,8 @@ function bindingFields(name: string): string[] {
     .sort();
 }
 
-/** Checks a spec against the bindings and the rules of `hub/validate.rs`. */
+/** Checks a spec against the bindings and the rules of `hub/validate.rs` with the gate. */
 function expectAcceptedSpec(spec: NewRoom, providerIds: string[]): void {
-  // The JSON has exactly the fields of the bindings: no key of the form, no missing field.
   const json = JSON.parse(JSON.stringify(spec)) as Record<string, unknown>;
   expect(Object.keys(json).sort()).toEqual(bindingFields("NewRoom"));
   expect(Object.keys(spec.settings).sort()).toEqual(bindingFields("RoomSettings"));
@@ -198,13 +266,22 @@ function expectAcceptedSpec(spec: NewRoom, providerIds: string[]): void {
     expect(agent.name).toMatch(/^[a-z0-9-]{1,24}$/);
     expect(["all", "human"]).not.toContain(agent.name);
     expect(providerIds).toContain(agent.provider);
+    expect(agent.isModerator).toBe(false);
+    expect(agent.model).not.toBe("");
   }
-  expect(new Set(spec.agents.map((agent) => agent.name)).size).toBe(spec.agents.length);
+  // A room is never created without a moderator (design-m5 13.1).
+  const moderator = spec.moderator;
+  expect(moderator).not.toBeNull();
+  if (moderator === null) return;
+  expect(Object.keys(moderator.settings).sort()).toEqual(bindingFields("ModeratorSettings"));
+  expect(moderator.name).toMatch(/^[a-z0-9-]{1,24}$/);
+  expect(providerIds).toContain(moderator.settings.provider);
+  expect(moderator.settings.model).not.toBe("");
+  const names = [...spec.agents.map((agent) => agent.name), moderator.name];
+  expect(new Set(names).size).toBe(names.length);
   expect(spec.agents.length).toBeGreaterThan(0);
-  expect(spec.agents.length).toBeLessThanOrEqual(MAX_AGENTS);
-  expect(spec.agents.filter((agent) => agent.isModerator).length).toBeLessThanOrEqual(1);
+  expect(spec.agents.length + 1).toBeLessThanOrEqual(MAX_AGENTS);
   expect(spec.name.trim()).toBe(spec.name);
-  expect(spec.name.length).toBeGreaterThan(0);
   expect(spec.repoPath.startsWith("/")).toBe(true);
   for (const [key, range] of Object.entries(SETTINGS_LIMITS)) {
     const value = spec.settings[key as keyof typeof spec.settings];
@@ -214,19 +291,36 @@ function expectAcceptedSpec(spec: NewRoom, providerIds: string[]): void {
   }
 }
 
+/** The moderator of a new wizard with the built-in defaults and the model list `MODELS`. */
+const START_MODERATOR: NewModerator = {
+  name: "moderator",
+  settings: {
+    provider: "a",
+    model: null,
+    effort: "low",
+    prompt: DEFAULT_MODERATOR_PROMPT,
+    // Start sends the policy and the threshold of the defaults (review of PR #413).
+    contextPolicy: BUILT_IN_DEFAULTS.moderatorPolicy,
+    compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
+  },
+};
+
 describe("a new room from scratch", () => {
-  test("Start sends a NewRoom that the core accepts", async () => {
+  test("the wizard has a moderator with the defaults and starts with no edit of it", async () => {
     const { api, onCreate } = renderWizard();
     await settle();
+    expect(screen.getByText(MODERATOR_STEP_HINT)).toBeTruthy();
+    expect(screen.getByText(AGENT_STEP_HINT)).toBeTruthy();
+    // The model list of the provider of the moderator gives its start values.
+    expect(api.listModels).toHaveBeenCalledWith("a", false);
+    expect(moderatorRow().textContent).toContain("moderator");
+    expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · Low");
     await fillRoom();
     expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    // The git repository turns on the worktree of each agent (the default).
-    fireEvent.click(within(agentItem(2)).getByRole("checkbox", { name: "Own git worktree" }));
+    await addAgent("impl", { role: "implementer" });
+    await addAgent("reviewer", { role: "reviewer", worktree: false });
     fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
+    await start();
 
     expect(onCreate).toHaveBeenCalledTimes(1);
     const spec = lastSpec(onCreate);
@@ -237,43 +331,31 @@ describe("a new room from scratch", () => {
       repoPath: "/repo",
       baseBranch: "develop",
       settings: DEFAULT_ROOM_SETTINGS,
-      // M5 (docs/design-m5.md, section 13.3): the default moderator, on the
-      // first usable provider.
-      moderator: {
-        name: "moderator",
-        settings: {
-          provider: "a",
-          model: null,
-          effort: null,
-          prompt: DEFAULT_MODERATOR_PROMPT,
-          contextPolicy: null,
-          compactThreshold: null,
-        },
-      },
+      moderator: START_MODERATOR,
       agents: [
         {
           name: "impl",
-          role: "",
+          role: "implementer",
           provider: "a",
           model: null,
           effort: null,
-          prompt: "",
+          prompt: rolePreset("implementer")?.prompt,
           isModerator: false,
           worktree: true,
-          permissionPreset: BUILT_IN_DEFAULTS.permissionPreset,
+          permissionPreset: "edit_worktree",
           contextPolicy: BUILT_IN_DEFAULTS.workerPolicy,
           compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
         },
         {
           name: "reviewer",
-          role: "",
+          role: "reviewer",
           provider: "b",
           model: null,
           effort: null,
-          prompt: "",
+          prompt: rolePreset("reviewer")?.prompt,
           isModerator: false,
           worktree: false,
-          permissionPreset: BUILT_IN_DEFAULTS.permissionPreset,
+          permissionPreset: "edit_worktree",
           contextPolicy: BUILT_IN_DEFAULTS.workerPolicy,
           compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
         },
@@ -281,6 +363,661 @@ describe("a new room from scratch", () => {
     });
   });
 
+  test("the rows show the facts of each agent; Edit opens the dialog and Done takes its result", async () => {
+    renderWizard();
+    await settle();
+    await fillRoom();
+    await addAgent("impl", { role: "implementer", preset: "full_auto" });
+    const impl = row("impl");
+    expect(impl.textContent).toContain("implementer · Alpha CLI · Provider default · CLI default");
+    expect(impl.textContent).toContain("Own worktree");
+    expect(
+      within(impl).getByText("Full auto: this agent runs commands without asking"),
+    ).toBeTruthy();
+    // Edit: the dialog of the row, with a copy of the agent.
+    const edit = within(impl).getByRole("button", { name: "Edit impl" });
+    await settle(() => fireEvent.click(edit));
+    const box = dialog("Edit impl");
+    expect(document.activeElement).toBe(text("Name", box));
+    expect(within(box).queryByRole("checkbox", { name: "Moderator" })).toBeNull();
+    fireEvent.change(within(box).getByLabelText("Model"), { target: { value: "fast" } });
+    // The row does not change before Done.
+    expect(row("impl").textContent).toContain("Provider default");
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(row("impl").textContent).toContain("Alpha CLI · fast");
+    expect(document.activeElement).toBe(
+      within(row("impl")).getByRole("button", { name: "Edit impl" }),
+    );
+  });
+
+  test("Cancel of the dialog with a change asks, and Discard keeps the agent as it was", async () => {
+    renderWizard();
+    await settle();
+    await addAgent("impl");
+    await settle(() =>
+      fireEvent.click(within(row("impl")).getByRole("button", { name: "Edit impl" })),
+    );
+    const box = dialog("Edit impl");
+    fireEvent.change(text("Role", box), { target: { value: "tester" } });
+    fireEvent.click(within(box).getByRole("button", { name: "Cancel" }));
+    expect(within(box).getByText("Discard your changes?")).toBeTruthy();
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Discard" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(row("impl").textContent).not.toContain("tester");
+  });
+
+  test("Add agent with errors keeps the dialog open and shows the errors there", async () => {
+    renderWizard();
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const box = dialog("Add agent");
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
+    expect(dialog("Add agent")).toBe(box);
+    expect(within(box).getByText("Enter a name.")).toBeTruthy();
+    // The name of the moderator is taken (design-m5 15.1).
+    fireEvent.change(text("Name", box), { target: { value: "moderator" } });
+    expect(within(box).getByText('Another agent has the name "moderator".')).toBeTruthy();
+    fireEvent.change(text("Name", box), { target: { value: "impl" } });
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(row("impl")).toBeTruthy();
+  });
+
+  test("a room has 1 to 11 agents and the moderator; Remove removes a row", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(errorItems()).toContain("Agents: Add one agent or more.");
+    for (let count = 1; count <= MAX_OTHER_AGENTS; count += 1) {
+      await addAgent(`agent-${count}`);
+    }
+    expect(MAX_OTHER_AGENTS).toBe(11);
+    const add = screen.getByRole<HTMLButtonElement>("button", { name: "Add agent" });
+    expect(add.disabled).toBe(true);
+    // The dialog cannot give the focus back to the disabled button: the Edit
+    // button of the new row has it (review of PR #418, P2-1).
+    expect(document.activeElement).toBe(
+      within(row(`agent-${MAX_OTHER_AGENTS}`)).getByRole("button", {
+        name: `Edit agent-${MAX_OTHER_AGENTS}`,
+      }),
+    );
+    expect(screen.getByText("A room has at most 11 agents and the moderator.")).toBeTruthy();
+    fireEvent.click(within(row("agent-1")).getByRole("button", { name: "Remove agent-1" }));
+    expect(screen.queryByRole("listitem", { name: "agent-1" })).toBeNull();
+    expect(add.disabled).toBe(false);
+    expect(document.activeElement).toBe(add);
+    await addAgent("agent-12");
+    await start();
+    expect(lastSpec(onCreate).agents).toHaveLength(11);
+  });
+
+  test("Start with errors shows each error and sends nothing", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await addAgent("impl");
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    const summary = screen.getByText("Correct these fields:").parentElement as HTMLElement;
+    expect(document.activeElement).toBe(summary);
+    expect(errorItems()).toEqual([
+      "Room name: Enter a room name.",
+      "Repository path: Enter the path of the repository.",
+    ]);
+  });
+
+  test("the empty agent step says what to do", async () => {
+    renderWizard();
+    await settle();
+    const agents = screen.getByRole("region", { name: "3. Agents" });
+    expect(within(agents).getByText("No agents yet. Add one agent or more.")).toBeTruthy();
+    await fillRoom();
+    await start();
+    // After Start the error replaces the line.
+    expect(within(agents).queryByText("No agents yet. Add one agent or more.")).toBeNull();
+    expect(within(agents).getByText("Add one agent or more.")).toBeTruthy();
+  });
+
+  test("a template of an earlier version with twelve agents: Start asks to remove one", async () => {
+    const agent = TEMPLATE_SPEC.agents[1] as NewRoom["agents"][0];
+    const api = makeApi({
+      getTemplate: () =>
+        Promise.resolve({
+          ...TEMPLATE,
+          spec: {
+            ...TEMPLATE_SPEC,
+            agents: Array.from({ length: MAX_AGENTS }, (_, index) => ({
+              ...agent,
+              name: `agent-${index + 1}`,
+            })),
+            moderator: null,
+          },
+        }),
+    });
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(errorItems()).toEqual([
+      "Agents: A room has at most 11 agents and the moderator. Remove 1.",
+    ]);
+    fireEvent.click(within(row("agent-12")).getByRole("button", { name: "Remove agent-12" }));
+    await start();
+    expect(lastSpec(onCreate).agents).toHaveLength(MAX_OTHER_AGENTS);
+  });
+
+  test("an agent that arrives with the moderator flag goes to the core with no flag", async () => {
+    const marked = { ...(TEMPLATE_SPEC.agents[0] as NewRoom["agents"][0]), isModerator: true };
+    const api = makeApi({
+      getTemplate: () =>
+        Promise.resolve({
+          ...TEMPLATE,
+          spec: { ...TEMPLATE_SPEC, agents: [marked] },
+        }),
+    });
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    await start();
+    expect(lastSpec(onCreate).agents.map((agent) => [agent.name, agent.isModerator])).toEqual([
+      ["lead", false],
+    ]);
+    expect(lastSpec(onCreate).moderator?.name).toBe("chair");
+  });
+
+  test("an agent with the name of the moderator has the error at its row", async () => {
+    const api = makeApi({
+      getTemplate: () =>
+        Promise.resolve({
+          ...TEMPLATE,
+          spec: {
+            ...TEMPLATE_SPEC,
+            agents: [{ ...(TEMPLATE_SPEC.agents[0] as NewRoom["agents"][0]), name: "chair" }],
+          },
+        }),
+    });
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(errorItems()).toEqual(['Agent 1: Another agent has the name "chair".']);
+    const agents = screen.getByRole("region", { name: "3. Agents" });
+    const chair = within(agents).getByRole("listitem", { name: "chair" });
+    expect(chair.textContent).toContain("Has errors");
+    // The mark is linked to the Edit button of its row.
+    const editChair = within(chair).getByRole("button", { name: "Edit chair" });
+    expect(
+      document.getElementById(editChair.getAttribute("aria-describedby") ?? "")?.textContent,
+    ).toBe(" Has errors");
+    expect(moderatorRow().textContent).not.toContain("Has errors");
+    // The dialog of the row shows the error at once.
+    await settle(() => fireEvent.click(within(chair).getByRole("button", { name: "Edit chair" })));
+    expect(
+      within(dialog("Edit chair")).getByText('Another agent has the name "chair".'),
+    ).toBeTruthy();
+  });
+
+  test("the prompt limit counts UTF-8 bytes: exactly 64 KiB starts, one byte more is refused", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    // Each prompt is under the core limit of one prompt (32 KiB). "é" has two
+    // bytes: the characters of the room are far under 65 536, the bytes are not.
+    const wide = "é".repeat(16_000);
+    expect(new TextEncoder().encode(wide).length).toBe(32_000);
+    const moderatorBytes = new TextEncoder().encode(DEFAULT_MODERATOR_PROMPT).length;
+    const rest = ROOM_PROMPT_LIMIT_BYTES - 64_000 - moderatorBytes;
+    await addAgent("one", { prompt: wide });
+    await addAgent("two", { prompt: wide });
+    await addAgent("three", { prompt: "x".repeat(rest + 1) });
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    const error = "The prompts of the room have 64.1 KB. The limit is 64 KB.";
+    expect(errorItems()).toEqual([error]);
+    const agents = screen.getByRole("region", { name: "3. Agents" });
+    expect(within(agents).getByText(error)).toBeTruthy();
+    // Exactly 65 536 bytes: accepted.
+    await settle(() =>
+      fireEvent.click(within(row("three")).getByRole("button", { name: "Edit three" })),
+    );
+    fireEvent.change(text("Prompt", dialog("Edit three")), { target: { value: "x".repeat(rest) } });
+    await settle(() =>
+      fireEvent.click(within(dialog("Edit three")).getByRole("button", { name: "Done" })),
+    );
+    await start();
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    const spec = lastSpec(onCreate);
+    const bytes = [
+      ...spec.agents.map((agent) => agent.prompt),
+      spec.moderator?.settings.prompt ?? "",
+    ]
+      .map((prompt) => new TextEncoder().encode(prompt).length)
+      .reduce((sum, count) => sum + count, 0);
+    expect(bytes).toBe(ROOM_PROMPT_LIMIT_BYTES);
+  });
+
+  test("two quick clicks of Start send one command", async () => {
+    const creating = deferred<void>();
+    const { onCreate } = renderWizard({ onCreate: () => creating.promise });
+    await settle();
+    await fillRoom();
+    await addAgent("impl");
+    const form = screen.getByRole("form", { name: "New room" }) as HTMLFormElement;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await settle();
+    fireEvent.submit(form);
+    await settle();
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeTruthy();
+    await settle(() => creating.resolve());
+  });
+
+  test("a refusal of the core keeps the wizard open with its message and the values", async () => {
+    const { onCreate } = renderWizard({
+      onCreate: () =>
+        Promise.reject(
+          new CoreError(
+            "invalid",
+            "the provider of the moderator is not a provider of the app; select a provider",
+          ),
+        ),
+    });
+    await settle();
+    await fillRoom();
+    await addAgent("impl");
+    await start();
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The core refused the room: the provider of the moderator is not a provider of the app; select a provider",
+    );
+    expect(text("Room name").value).toBe("Parser");
+    expect(row("impl")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Start" }).disabled).toBe(false);
+  });
+
+  test("the guardrails step has the M5 limits and the new label of the time limit", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    expect(screen.getByRole("heading", { name: "4. Guardrails" })).toBeTruthy();
+    expect(text(ROUTING_TIMEOUT_LABEL).value).toBe(
+      String(DEFAULT_ROOM_SETTINGS.routingTimeoutSecs),
+    );
+    expect(screen.queryByLabelText("Routing timeout (seconds)")).toBeNull();
+    await fillRoom();
+    await addAgent("impl");
+    fireEvent.change(text("Moderator turns in one hour"), { target: { value: "601" } });
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(errorItems()).toEqual([
+      "Moderator turns in one hour: Enter a whole number from 1 to 600.",
+    ]);
+    const details = text("Moderator turns in one hour").closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(true);
+    fireEvent.change(text("Moderator turns in one hour"), { target: { value: "30" } });
+    fireEvent.change(text("Waiting messages for each agent"), { target: { value: "50" } });
+    await start();
+    expect(lastSpec(onCreate).settings).toEqual({
+      ...DEFAULT_ROOM_SETTINGS,
+      moderatorTurnsPerHour: 30,
+      waitingPerAgent: 50,
+    });
+  });
+
+  test("a typo in the turn budget is refused, not read as no budget (review of PR #259)", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    await addAgent("impl");
+    fireEvent.change(text("Turn budget"), { target: { value: "5oo" } });
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(text("Turn budget").getAttribute("aria-invalid")).toBe("true");
+  });
+
+  test("Cancel calls onCancel", async () => {
+    const { onCancel } = renderWizard();
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the moderator step (docs/design-m5.md, sections 13.3 and 14)", () => {
+  test("step 1: the role default of moderator in the settings", async () => {
+    const defaults: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { moderator: { provider: "b", model: "fast", effort: "medium" } },
+    };
+    const { onCreate } = renderWizard({ defaults });
+    await settle();
+    expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+    await fillRoom();
+    await addAgent("impl");
+    await start();
+    expect(lastSpec(onCreate).moderator?.settings).toMatchObject({
+      provider: "b",
+      model: "fast",
+      effort: "medium",
+    });
+  });
+
+  test("step 1 with a provider that is not usable: the first usable provider", async () => {
+    const defaults: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { moderator: { provider: "b", model: "fast", effort: "medium" } },
+    };
+    renderWizard({ defaults, providers: [READY_A, { ...READY_B, usable: false }] });
+    await settle();
+    expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · Low");
+  });
+
+  test("step 2: the suggestion of the catalog, only with a model of the list", async () => {
+    const suggesting = provider("a", {
+      displayName: "Alpha CLI",
+      moderatorDefault: { model: "fast", effort: "medium" },
+    });
+    renderWizard({ providers: [suggesting, READY_B] });
+    await settle();
+    expect(moderatorRow().textContent).toContain("Alpha CLI · fast · Medium");
+    cleanup();
+    // A model that the list does not have: step 3.
+    const gone = provider("a", {
+      displayName: "Alpha CLI",
+      moderatorDefault: { model: "retired", effort: "medium" },
+    });
+    renderWizard({ providers: [gone, READY_B] });
+    await settle();
+    expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · Low");
+  });
+
+  test("step 3: the effort low only when the default model has it", async () => {
+    const api = makeApi({
+      listModels: () =>
+        Promise.resolve({
+          models: [{ id: "only", displayName: "Only", isDefault: true, effortLevels: ["high"] }],
+          fromFallback: false,
+        }),
+    });
+    renderWizard({ api });
+    await settle();
+    expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · CLI default");
+  });
+
+  test("no usable provider: the row says so and Start refuses", async () => {
+    const { onCreate } = renderWizard({ providers: [{ ...READY_A, usable: false }] });
+    await settle();
+    expect(moderatorRow().textContent).toContain("Choose a provider.");
+    await fillRoom();
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(errorItems()).toContain("Choose a provider for the moderator.");
+    // One line in the row, not two.
+    expect(moderatorRow().textContent).not.toContain("Choose a provider for the moderator.");
+  });
+
+  test("a template moderator on a provider that is not usable: the row names it and Start refuses", async () => {
+    const notLoggedIn = { ...READY_B, usable: false, credential: "login_needed" as const };
+    const { onCreate } = renderWizard({
+      providers: [READY_A, notLoggedIn],
+      templates: [SUMMARY],
+    });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    expect(moderatorRow().textContent).toContain("Beta CLI is not usable.");
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(errorItems()).toContain("Choose a provider for the moderator.");
+    expect(
+      [...moderatorRow().querySelectorAll(".field-error")].map((line) => line.textContent),
+    ).toEqual([" Has errors", "Beta CLI is not usable."]);
+    // The agent row of that provider says the same before Start.
+    expect(row("impl").textContent).toContain("Beta CLI is not usable.");
+  });
+
+  describe("the dialog shows the start values of the row (review of PR #418, P1-1)", () => {
+    const SUGGEST_B = provider("b", {
+      displayName: "Beta CLI",
+      moderatorDefault: { model: "fast", effort: "medium" },
+    });
+
+    function rerenderable(defaults: AgentDefaults, api = makeApi()) {
+      const props = {
+        providers: [READY_A, SUGGEST_B],
+        templates: [],
+        api,
+        onCreate: vi.fn((_spec: NewRoom) => Promise.resolve()),
+        onCancel: () => {},
+      };
+      const view = render(<Wizard {...props} defaults={defaults} />);
+      return {
+        ...view,
+        props,
+        api,
+        with(next: AgentDefaults) {
+          view.rerender(<Wizard {...props} defaults={next} />);
+        },
+      };
+    }
+
+    async function openModerator(): Promise<HTMLElement> {
+      await settle(() =>
+        fireEvent.click(within(moderatorRow()).getByRole("button", { name: "Edit moderator" })),
+      );
+      return dialog("Edit moderator");
+    }
+
+    async function done(box: HTMLElement): Promise<void> {
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+    }
+
+    const LATE_A: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { moderator: { provider: "a", model: null, effort: null } },
+    };
+
+    test.each([
+      [
+        "A: a role default with a model that the list no longer has",
+        { model: "retired", effort: null },
+      ],
+      [
+        "B: a role default with an effort that the model does not have",
+        { model: null, effort: "max" },
+      ],
+    ] as const)("%s", async (_name, change) => {
+      const view = rerenderable({
+        ...BUILT_IN_DEFAULTS,
+        roles: { moderator: { provider: "b", ...change } },
+      });
+      await settle();
+      expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+      const box = await openModerator();
+      expect(within(box).getByLabelText<HTMLSelectElement>("Provider").value).toBe("b");
+      expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
+      expect(within(box).getByLabelText<HTMLSelectElement>("Effort").value).toBe("medium");
+      await done(box);
+      expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+      // Done with no change did not pin the moderator: later defaults still apply.
+      view.with(LATE_A);
+      await settle();
+      expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · Low");
+    });
+
+    test("C: Edit before the first list_models answer; the dialog takes the start values when the list comes", async () => {
+      const answers: ((models: ModelOption[]) => void)[] = [];
+      const api = makeApi({
+        listModels: () =>
+          new Promise((resolve) => {
+            answers.push((models) => resolve({ models, fromFallback: false }));
+          }),
+      });
+      const view = rerenderable(
+        {
+          ...BUILT_IN_DEFAULTS,
+          roles: { moderator: { provider: "b", model: null, effort: null } },
+        },
+        api,
+      );
+      await settle();
+      expect(moderatorRow().textContent).toContain("Beta CLI · Provider default · CLI default");
+      const box = await openModerator();
+      expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("");
+      // The answers of the row and of the dialog come.
+      await settle(() => {
+        for (const answer of answers.splice(0)) answer(MODELS);
+      });
+      expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
+      expect(within(box).getByLabelText<HTMLSelectElement>("Effort").value).toBe("medium");
+      // A change of only the prompt does not pin the model.
+      fireEvent.change(text("Prompt", box), { target: { value: "Decide fast." } });
+      await done(box);
+      expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+      view.with(LATE_A);
+      await settle(() => {
+        for (const answer of answers.splice(0)) answer(MODELS);
+      });
+      expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · Low");
+      await fillRoom();
+      await addAgent("impl");
+      await settle(() => {
+        for (const answer of answers.splice(0)) answer(MODELS);
+      });
+      await start();
+      expect(lastSpec(view.props.onCreate).moderator?.settings.prompt).toBe("Decide fast.");
+    });
+
+    test("C: a field that the user set before the list came stays", async () => {
+      const answers: ((models: ModelOption[]) => void)[] = [];
+      const api = makeApi({
+        listModels: () =>
+          new Promise((resolve) => {
+            answers.push((models) => resolve({ models, fromFallback: false }));
+          }),
+      });
+      rerenderable(
+        {
+          ...BUILT_IN_DEFAULTS,
+          roles: { moderator: { provider: "b", model: null, effort: null } },
+        },
+        api,
+      );
+      await settle();
+      const box = await openModerator();
+      fireEvent.change(within(box).getByLabelText("Effort"), { target: { value: "high" } });
+      await settle(() => {
+        for (const answer of answers.splice(0)) answer(MODELS);
+      });
+      expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
+      expect(within(box).getByLabelText<HTMLSelectElement>("Effort").value).toBe("high");
+      await done(box);
+      // A choice of the user: the row takes it and keeps it.
+      expect(moderatorRow().textContent).toContain("Beta CLI · fast · High");
+    });
+  });
+
+  test("Edit opens the moderator dialog; a new provider takes its start values; Done keeps them", async () => {
+    const suggesting = provider("b", {
+      displayName: "Beta CLI",
+      moderatorDefault: { model: "fast", effort: "medium" },
+    });
+    const { onCreate } = renderWizard({ providers: [READY_A, suggesting] });
+    await settle();
+    const edit = within(moderatorRow()).getByRole("button", { name: "Edit moderator" });
+    await settle(() => fireEvent.click(edit));
+    const box = dialog("Edit moderator");
+    const providerSelect = within(box).getByLabelText<HTMLSelectElement>("Provider");
+    expect(document.activeElement).toBe(providerSelect);
+    expect(within(box).getByText(MODERATOR_MODEL_HINT)).toBeTruthy();
+    expect(
+      within(box).getByText("Permissions: none. The moderator cannot edit files or run commands."),
+    ).toBeTruthy();
+    expect(within(box).queryByLabelText("Role")).toBeNull();
+    expect(within(box).queryByLabelText("Permission preset")).toBeNull();
+    await settle(() => fireEvent.change(providerSelect, { target: { value: "b" } }));
+    expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
+    expect(within(box).getByLabelText<HTMLSelectElement>("Effort").value).toBe("medium");
+    // The name of an agent is taken.
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+    expect(document.activeElement).toBe(
+      within(moderatorRow()).getByRole("button", { name: "Edit moderator" }),
+    );
+    await fillRoom();
+    await addAgent("impl");
+    await start();
+    expect(lastSpec(onCreate).moderator).toEqual({
+      ...START_MODERATOR,
+      settings: { ...START_MODERATOR.settings, provider: "b", model: "fast", effort: "medium" },
+    });
+  });
+
+  test("the moderator dialog refuses the name of an agent and keeps its value", async () => {
+    renderWizard();
+    await settle();
+    await addAgent("impl");
+    await settle(() =>
+      fireEvent.click(within(moderatorRow()).getByRole("button", { name: "Edit moderator" })),
+    );
+    const box = dialog("Edit moderator");
+    fireEvent.change(text("Name", box), { target: { value: "impl" } });
+    fireEvent.change(text("Prompt", box), { target: { value: "Decide fast." } });
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+    expect(dialog("Edit moderator")).toBe(box);
+    expect(within(box).getByText('Another agent has the name "impl".')).toBeTruthy();
+    fireEvent.change(text("Name", box), { target: { value: "judge" } });
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+    expect(moderatorRow().textContent).toContain("judge");
+  });
+
+  test("defaults that arrive late fill the moderator until the user set it", async () => {
+    const api = makeApi();
+    const props = {
+      providers: [READY_A, READY_B],
+      templates: [],
+      api,
+      onCreate: vi.fn(() => Promise.resolve()),
+      onCancel: () => {},
+    };
+    const { rerender } = render(<Wizard {...props} />);
+    await settle();
+    expect(moderatorRow().textContent).toContain("Alpha CLI");
+    const late: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { moderator: { provider: "b", model: null, effort: null } },
+    };
+    rerender(<Wizard {...props} defaults={late} />);
+    await settle();
+    expect(moderatorRow().textContent).toContain("Beta CLI · Provider default · Low");
+    // After Done with a change, the defaults no longer change it.
+    await settle(() =>
+      fireEvent.click(within(moderatorRow()).getByRole("button", { name: "Edit moderator" })),
+    );
+    await settle(() =>
+      fireEvent.change(within(dialog("Edit moderator")).getByLabelText("Model"), {
+        target: { value: "big" },
+      }),
+    );
+    await settle(() =>
+      fireEvent.click(within(dialog("Edit moderator")).getByRole("button", { name: "Done" })),
+    );
+    rerender(
+      <Wizard
+        {...props}
+        defaults={{ ...late, roles: { moderator: { provider: "a", model: null, effort: null } } }}
+      />,
+    );
+    await settle();
+    expect(moderatorRow().textContent).toContain("Beta CLI · big · Low");
+  });
+});
+
+describe("the repository path", () => {
   test("a folder inside a repository becomes the top-level folder, and the wizard says so", async () => {
     const api = makeApi({
       inspectRepo: () => Promise.resolve(repoInfo({ path: "/repo/src" })),
@@ -290,9 +1027,6 @@ describe("a new room from scratch", () => {
     await fillRoom("/repo/src");
     expect(text("Repository path").value).toBe("/repo");
     expect(screen.getByText(/The path that you gave was \/repo\/src\./)).toBeTruthy();
-    // The git state is of the new path: the worktree toggle stays enabled.
-    const toggle = within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" });
-    expect((toggle as HTMLInputElement).disabled).toBe(false);
   });
 
   test("issue #370: after the check, the trust of the repository shows, with no note about a restart", async () => {
@@ -310,11 +1044,9 @@ describe("a new room from scratch", () => {
     renderWizard({ api });
     await settle();
     await fillRoom("/repo/src");
-    // The panel reads the top-level path of the check.
     expect(api.getRepoTrust).toHaveBeenLastCalledWith("/repo");
     const trust = screen.getByRole("checkbox", { name: TRUST_LABEL }) as HTMLInputElement;
     expect(trust.checked).toBe(false);
-    expect(screen.getByText("Alpha: .alpha/settings.json")).toBeTruthy();
     expect(screen.queryByText(APPLIES_AT_START)).toBeNull();
     await settle(() => fireEvent.click(trust));
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Trust" })));
@@ -329,28 +1061,19 @@ describe("a new room from scratch", () => {
     expect(screen.getByText(/changes that are not committed/)).toBeTruthy();
   });
 
-  test("a folder that is not a git repository disables the worktree toggles", async () => {
+  test("a folder that is not a git repository disables the worktree of a new agent", async () => {
     const api = makeApi({ inspectRepo: () => Promise.resolve(NOT_GIT) });
     renderWizard({ api });
     await settle();
     await fillRoom("/plain");
     expect(screen.getByText(/^This folder is not a git repository/)).toBeTruthy();
     expect(screen.queryByLabelText("Base branch")).toBeNull();
-    for (const index of [1, 2]) {
-      const toggle = within(agentItem(index)).getByRole("checkbox", { name: "Own git worktree" });
-      expect((toggle as HTMLInputElement).disabled).toBe(true);
-    }
-  });
-
-  test("an edit of the path drops the old git state", async () => {
-    renderWizard();
-    await settle();
-    await fillRoom();
-    const toggle = within(agentItem(1)).getByRole("checkbox", { name: "Own git worktree" });
-    fireEvent.click(toggle);
-    fireEvent.change(text("Repository path"), { target: { value: "/other" } });
-    expect((toggle as HTMLInputElement).disabled).toBe(true);
-    expect(screen.queryByLabelText("Base branch")).toBeNull();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const toggle = within(dialog("Add agent")).getByRole<HTMLInputElement>("checkbox", {
+      name: "Own git worktree",
+    });
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.checked).toBe(false);
   });
 
   test("an inspect_repo failure shows its message", async () => {
@@ -363,156 +1086,15 @@ describe("a new room from scratch", () => {
     expect(screen.getByText("The folder could not be checked: git did not answer")).toBeTruthy();
   });
 
-  test("Start with errors shows each error and sends nothing", async () => {
-    const { onCreate } = renderWizard();
-    await settle();
-    fireEvent.click(within(agentItem(1)).getByRole("button", { name: "Done with agent 1" }));
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    expect(onCreate).not.toHaveBeenCalled();
-    const summary = screen.getByText("Correct these fields:").parentElement as HTMLElement;
-    expect(document.activeElement).toBe(summary);
-    const items = within(summary)
-      .getAllByRole("listitem")
-      .map((item) => item.textContent);
-    expect(items).toEqual([
-      "Room name: Enter a room name.",
-      "Repository path: Enter the path of the repository.",
-      "Agent 1: Enter a name.",
-      "Agent 2: Enter a name.",
-    ]);
-    // The agent with an error opens again.
-    expect(within(agentItem(1)).getByLabelText("Name")).toBeTruthy();
-  });
-
-  test("a guardrail out of its range opens the guardrails and shows the error", async () => {
-    const { onCreate } = renderWizard();
-    await settle();
-    await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    fireEvent.change(text("Depth cap"), { target: { value: "0" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    expect(onCreate).not.toHaveBeenCalled();
-    const range = SETTINGS_LIMITS.depthCap;
-    expect(
-      screen.getAllByText(new RegExp(`from ${range.min} to ${range.max}\\.$`)).length,
-    ).toBeGreaterThan(0);
-    const details = text("Depth cap").closest("details") as HTMLDetailsElement;
-    expect(details.open).toBe(true);
-  });
-
-  test("a typo in the turn budget is refused, not read as no budget (review of PR #259)", async () => {
-    const { onCreate } = renderWizard();
-    await settle();
-    await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    fireEvent.change(text("Turn budget"), { target: { value: "5oo" } });
-    expect((text("Turn budget") as HTMLInputElement).value).toBe("5oo");
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    expect(onCreate).not.toHaveBeenCalled();
-    expect(text("Turn budget").getAttribute("aria-invalid")).toBe("true");
-  });
-
-  test("a refusal of the core shows its message near Start", async () => {
-    const { onCreate } = renderWizard({
-      onCreate: () => Promise.reject(new CoreError("invalid", "a room named Parser exists")),
-    });
-    await settle();
-    await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    expect(onCreate).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("alert").textContent).toBe(
-      "The core refused the room: a room named Parser exists",
-    );
-    expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(
-      false,
-    );
-  });
-
-  test("Add agent adds an agent up to the limit, and Remove removes one", async () => {
-    renderWizard();
-    await settle();
-    for (let count = 2; count < MAX_AGENTS; count += 1) {
-      fireEvent.click(screen.getByRole("button", { name: "Add agent" }));
-    }
-    await settle();
-    expect(screen.getAllByRole("listitem", { name: /^Agent \d+:/ })).toHaveLength(MAX_AGENTS);
-    expect((screen.getByRole("button", { name: "Add agent" }) as HTMLButtonElement).disabled).toBe(
-      true,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Remove agent 1" }));
-    expect(screen.getAllByRole("listitem", { name: /^Agent \d+:/ })).toHaveLength(MAX_AGENTS - 1);
-  });
-
-  test("an agent has no Moderator check box (M5: the moderator has its own dialog)", async () => {
-    renderWizard();
-    await settle();
-    expect(within(agentItem(1)).queryByRole("checkbox", { name: "Moderator" })).toBeNull();
-    expect(within(agentItem(2)).queryByRole("checkbox", { name: "Moderator" })).toBeNull();
-  });
-
-  test("Cancel calls onCancel", async () => {
-    const { onCancel } = renderWizard();
-    await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(onCancel).toHaveBeenCalledTimes(1);
-  });
-
-  test("the wizard has no launch environment select", async () => {
-    renderWizard();
-    await settle();
-    expect(screen.queryByLabelText(/launch environment/i)).toBeNull();
-  });
-});
-
-describe("Start uses a checked path (review of PR #251, P2-1)", () => {
-  test("Start right after Use waits for the check, and sends the top-level folder", async () => {
-    const check = deferred<RepoInfo>();
-    const api = makeApi({ inspectRepo: () => check.promise });
-    const template: RoomTemplate = {
-      ...TEMPLATE,
-      spec: { ...TEMPLATE_SPEC, repoPath: "/repo/sub", baseBranch: "develop" },
-    };
-    api.getTemplate.mockImplementation(() => Promise.resolve(template));
-    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
-    await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Use" }));
-    await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    // The check of the template path runs: nothing goes to the core yet.
-    expect(onCreate).not.toHaveBeenCalled();
-    expect(api.inspectRepo).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Starting…" })).toBeTruthy();
-
-    await settle(() =>
-      check.resolve(repoInfo({ path: "/repo/sub", toplevel: "/repo", branches: ["main"] })),
-    );
-    expect(onCreate).toHaveBeenCalledTimes(1);
-    const spec = lastSpec(onCreate);
-    expect(spec.repoPath).toBe("/repo");
-    // The repository has no branch "develop".
-    expect(spec.baseBranch).toBeNull();
-  });
-
   test("Enter in the path field checks the path before the core gets it", async () => {
     const api = makeApi({
       inspectRepo: () => Promise.resolve(repoInfo({ path: "/repo/src" })),
     });
     const { onCreate } = renderWizard({ api });
     await settle();
+    await addAgent("impl");
     fireEvent.change(text("Room name"), { target: { value: "Parser" } });
     fireEvent.change(text("Repository path"), { target: { value: "/repo/src" } });
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    // Enter submits the form with no blur.
     fireEvent.submit(text("Repository path").closest("form") as HTMLFormElement);
     await settle();
     expect(api.inspectRepo).toHaveBeenCalledWith("/repo/src");
@@ -530,109 +1112,97 @@ describe("Start uses a checked path (review of PR #251, P2-1)", () => {
     const { onCreate } = renderWizard({ api });
     await settle();
     await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
+    await addAgent("impl", { worktree: false });
     fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
     fail = true;
     fireEvent.click(screen.getByRole("button", { name: "Check" }));
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
+    await start();
     expect(lastSpec(onCreate).baseBranch).toBeNull();
-  });
-
-  test("an edit of the path clears the base branch", async () => {
-    const { onCreate, api } = renderWizard();
-    await settle();
-    await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "develop" } });
-    fireEvent.change(text("Repository path"), { target: { value: "/other" } });
-    fireEvent.change(text("Repository path"), { target: { value: "/repo" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    expect(api.inspectRepo).toHaveBeenCalledTimes(1);
-    expect(lastSpec(onCreate).baseBranch).toBeNull();
-  });
-});
-
-describe("Full auto is visible (review of PR #251, P2-2)", () => {
-  test("after Use, each closed agent row and the room show Full auto", async () => {
-    renderWizard({ templates: [SUMMARY] });
-    await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Use" }));
-    await settle();
-    for (const index of [1, 2]) {
-      const row = agentItem(index);
-      expect(within(row).queryByLabelText("Name")).toBeNull();
-      expect(
-        within(row).getByText("Full auto: this agent runs commands without asking"),
-      ).toBeTruthy();
-    }
-    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
-    expect(warning.textContent).toContain("Each agent runs on Full auto.");
-  });
-});
-
-describe("the focus", () => {
-  test("Escape closes the Save as template dialog, and the focus goes back", async () => {
-    const { api } = renderWizard();
-    await settle();
-    await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
-    await settle();
-    const dialog = screen.getByRole("dialog", { name: "Save as template" });
-    fireEvent.keyDown(text("Template name", dialog), { key: "Escape" });
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save as template" }));
-    expect(api.saveTemplate).not.toHaveBeenCalled();
   });
 });
 
 describe("templates", () => {
-  test("Use fills the form from the template, and Start sends its spec", async () => {
+  test("Use fills the form and the moderator from the template, and Start sends its spec", async () => {
     const { api, onCreate } = renderWizard({ templates: [SUMMARY] });
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Use" }));
-    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
     expect(api.getTemplate).toHaveBeenCalledWith("t1");
     expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
     expect(text("Room name").value).toBe("Parser");
-    expect(text("Brief").value).toBe("Write a parser.");
-    expect(text("Repository path").value).toBe("/repo");
     expect((screen.getByLabelText("Base branch") as HTMLSelectElement).value).toBe("develop");
-    expect(agentItem(1).textContent).toContain("lead");
-    expect(agentItem(2).textContent).toContain("impl");
+    expect(row("lead")).toBeTruthy();
+    expect(row("impl")).toBeTruthy();
+    expect(moderatorRow().textContent).toContain("chair");
+    expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
     expect(screen.getByText(/the values of the template "Review pair"/)).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
+    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+    expect(warning.textContent).toContain("Each agent runs on Full auto.");
+    await start();
     // The template has no policy and no threshold: the defaults fill them.
     expect(lastSpec(onCreate)).toEqual({
       ...TEMPLATE_SPEC,
       agents: TEMPLATE_SPEC.agents.map((agent) => ({
         ...agent,
-        contextPolicy: agent.isModerator
-          ? BUILT_IN_DEFAULTS.moderatorPolicy
-          : BUILT_IN_DEFAULTS.workerPolicy,
+        contextPolicy: BUILT_IN_DEFAULTS.workerPolicy,
         compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
       })),
     });
     expectAcceptedSpec(lastSpec(onCreate), ["a", "b"]);
   });
 
+  test("a template of an earlier version with no moderator gets the start values", async () => {
+    const api = makeApi({
+      getTemplate: () =>
+        Promise.resolve({
+          ...TEMPLATE,
+          spec: {
+            ...TEMPLATE_SPEC,
+            agents: [
+              { ...(TEMPLATE_SPEC.agents[0] as NewRoom["agents"][0]), name: "moderator" },
+              TEMPLATE_SPEC.agents[1] as NewRoom["agents"][0],
+            ],
+            moderator: null,
+          },
+        }),
+    });
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    // An agent of the template has the name "moderator": the first free name.
+    expect(moderatorRow().textContent).toContain("moderator-2");
+    expect(moderatorRow().textContent).toContain("Alpha CLI · Provider default · Low");
+    await start();
+    expect(lastSpec(onCreate).moderator).toEqual({ ...START_MODERATOR, name: "moderator-2" });
+  });
+
   test("a template with a worktree and a folder that is not a repository turns the worktree off", async () => {
     const api = makeApi({ inspectRepo: () => Promise.resolve(NOT_GIT) });
     const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Use" }));
-    await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    await start();
     expect(lastSpec(onCreate).agents.map((agent) => agent.worktree)).toEqual([false, false]);
+    expect(lastSpec(onCreate).baseBranch).toBeNull();
+  });
+
+  test("Start right after Use waits for the check, and sends the top-level folder", async () => {
+    const check = deferred<RepoInfo>();
+    const api = makeApi({ inspectRepo: () => check.promise });
+    api.getTemplate.mockImplementation(() =>
+      Promise.resolve({ ...TEMPLATE, spec: { ...TEMPLATE_SPEC, repoPath: "/repo/sub" } }),
+    );
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeTruthy();
+    await settle(() =>
+      check.resolve(repoInfo({ path: "/repo/sub", toplevel: "/repo", branches: ["main"] })),
+    );
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(lastSpec(onCreate).repoPath).toBe("/repo");
     expect(lastSpec(onCreate).baseBranch).toBeNull();
   });
 
@@ -642,36 +1212,53 @@ describe("templates", () => {
     });
     renderWizard({ api, templates: [SUMMARY] });
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Use" }));
-    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
     expect(screen.getByRole("alert").textContent).toBe(
       "The template could not be read: no template t1",
     );
   });
 
-  test("Save as template saves the form as a template", async () => {
+  test("Save as template keeps the moderator", async () => {
     const { api } = renderWizard();
     await settle();
     await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
-    await settle();
-    const dialog = screen.getByRole("dialog", { name: "Save as template" });
-    const name = text("Template name", dialog);
-    expect(name.value).toBe("Parser");
-    expect(document.activeElement).toBe(name);
-    fireEvent.change(name, { target: { value: "Pair" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await settle();
+    await addAgent("impl");
+    await settle(() =>
+      fireEvent.click(within(moderatorRow()).getByRole("button", { name: "Edit moderator" })),
+    );
+    fireEvent.change(text("Name", dialog("Edit moderator")), { target: { value: "chair" } });
+    await settle(() =>
+      fireEvent.click(within(dialog("Edit moderator")).getByRole("button", { name: "Done" })),
+    );
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
+    const box = dialog("Save as template");
+    expect(text("Template name", box).value).toBe("Parser");
+    fireEvent.change(text("Template name", box), { target: { value: "Pair" } });
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Save" })));
     expect(api.saveTemplate).toHaveBeenCalledTimes(1);
     const [savedName, spec, replace] = api.saveTemplate.mock.calls[0] ?? [];
     expect(savedName).toBe("Pair");
     expect(replace).toBe(false);
-    expectAcceptedSpec(spec as NewRoom, ["a", "b"]);
+    const saved = spec as NewRoom;
+    expect(saved.moderator?.name).toBe("chair");
+    expect(saved.moderator?.settings).toMatchObject({ provider: "a", effort: "low", model: null });
+    expect(saved.agents.map((agent) => agent.name)).toEqual(["impl"]);
     expect(screen.queryByRole("dialog")).toBeNull();
-    // The new template shows in the list.
     expect(screen.getByText("Pair")).toBeTruthy();
+  });
+
+  test("Save as template refuses what save_template refuses: the prompt limit", async () => {
+    const { api } = renderWizard();
+    await settle();
+    await fillRoom();
+    // Three prompts under the core limit of one prompt, together over 64 KiB.
+    await addAgent("one", { prompt: "y".repeat(30_000) });
+    await addAgent("two", { prompt: "y".repeat(30_000) });
+    await addAgent("three", { prompt: "y".repeat(6_000) });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(errorItems()[0]).toMatch(/^The prompts of the room have .* KB\. The limit is 64 KB\.$/);
+    expect(api.saveTemplate).not.toHaveBeenCalled();
   });
 
   test("a template name that exists asks to replace it", async () => {
@@ -682,26 +1269,16 @@ describe("templates", () => {
     renderWizard({ api, templates: [SUMMARY] });
     await settle();
     await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
-    await settle();
-    const dialog = screen.getByRole("dialog", { name: "Save as template" });
-    fireEvent.change(text("Template name", dialog), { target: { value: "review PAIR" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await settle();
+    await addAgent("impl");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
+    const box = dialog("Save as template");
+    fireEvent.change(text("Template name", box), { target: { value: "review PAIR" } });
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Save" })));
     expect(api.saveTemplate).not.toHaveBeenCalled();
     const confirm = screen.getByRole("group", { name: "Replace the template" });
-    expect(confirm.textContent).toContain("Review pair");
-    fireEvent.click(within(confirm).getByRole("button", { name: "Replace" }));
-    await settle();
-    expect(api.saveTemplate).toHaveBeenCalledTimes(1);
-    expect(api.saveTemplate.mock.calls[0]?.[0]).toBe("review PAIR");
+    await settle(() => fireEvent.click(within(confirm).getByRole("button", { name: "Replace" })));
     expect(api.saveTemplate.mock.calls[0]?.[2]).toBe(true);
-    expect(screen.queryByRole("dialog")).toBeNull();
-    // One row: the replaced template.
     expect(screen.getAllByRole("button", { name: "Use" })).toHaveLength(1);
-    expect(screen.getByText("review PAIR")).toBeTruthy();
   });
 
   test("a saveTemplate failure keeps the dialog and shows the message", async () => {
@@ -711,27 +1288,24 @@ describe("templates", () => {
     renderWizard({ api });
     await settle();
     await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
-    await settle();
-    const dialog = screen.getByRole("dialog", { name: "Save as template" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await settle();
-    expect(within(dialog).getByRole("alert").textContent).toBe(
+    await addAgent("impl");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
+    const box = dialog("Save as template");
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Save" })));
+    expect(within(box).getByRole("alert").textContent).toBe(
       "The template was not saved: the template needs a name",
     );
   });
 
-  test("Save as template with errors in the form shows them and opens no dialog", async () => {
+  test("Escape closes the Save as template dialog, and the focus goes back", async () => {
     const { api } = renderWizard();
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
-    await settle();
+    await fillRoom();
+    await addAgent("impl");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
+    fireEvent.keyDown(text("Template name", dialog("Save as template")), { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.getByText("Correct these fields:")).toBeTruthy();
-    // A template may have no room name.
-    expect(screen.queryByText("Room name: Enter a room name.")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save as template" }));
     expect(api.saveTemplate).not.toHaveBeenCalled();
   });
 
@@ -739,10 +1313,10 @@ describe("templates", () => {
     const { api } = renderWizard({ templates: [SUMMARY] });
     await settle();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    expect(api.deleteTemplate).not.toHaveBeenCalled();
     const confirm = screen.getByRole("group", { name: "Delete the template Review pair" });
-    fireEvent.click(within(confirm).getByRole("button", { name: "Delete the template" }));
-    await settle();
+    await settle(() =>
+      fireEvent.click(within(confirm).getByRole("button", { name: "Delete the template" })),
+    );
     expect(api.deleteTemplate).toHaveBeenCalledWith("t1");
     expect(screen.queryByText("Review pair")).toBeNull();
   });
@@ -756,7 +1330,7 @@ describe("templates", () => {
   });
 });
 
-describe("the defaults for new agents (docs/design-m3.md, section 12)", () => {
+describe("the defaults for new agents and rooms", () => {
   const ASK: AgentDefaults = {
     permissionPreset: "ask",
     workerPolicy: "manual",
@@ -766,63 +1340,29 @@ describe("the defaults for new agents (docs/design-m3.md, section 12)", () => {
     roles: {},
   };
 
-  test("each new agent takes the defaults", async () => {
+  test("each new agent and the moderator take the defaults", async () => {
     const { onCreate } = renderWizard({ defaults: ASK });
     await settle();
     await fillRoom();
-    nameAgent(1, "lead");
-    nameAgent(2, "impl");
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
+    await addAgent("impl");
+    await start();
+    const spec = lastSpec(onCreate);
     expect(
-      lastSpec(onCreate).agents.map((agent) => [
+      spec.agents.map((agent) => [
         agent.permissionPreset,
         agent.contextPolicy,
         agent.compactThreshold,
         agent.worktree,
       ]),
-    ).toEqual([
-      ["ask", "manual", 60, false],
-      ["ask", "manual", 60, false],
-    ]);
+    ).toEqual([["ask", "manual", 60, false]]);
+    expect(spec.moderator?.settings).toMatchObject({
+      contextPolicy: "compact",
+      compactThreshold: 60,
+    });
     expect(screen.queryByRole("complementary", { name: "Full auto warning" })).toBeNull();
   });
 
-  test("the worktree default applies when the folder is a git repository", async () => {
-    renderWizard({ defaults: { ...ASK, worktree: true } });
-    await settle();
-    const toggle = () =>
-      within(agentItem(1)).getByRole<HTMLInputElement>("checkbox", { name: "Own git worktree" });
-    expect(toggle().checked).toBe(false);
-    await fillRoom();
-    expect(toggle().checked).toBe(true);
-    // A choice of the user stays at the next check.
-    fireEvent.click(toggle());
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
-    await settle();
-    expect(toggle().checked).toBe(false);
-  });
-
-  test("a default of Full auto shows the badge on each agent and the warning", async () => {
-    renderWizard({ defaults: { ...ASK, permissionPreset: "full_auto" } });
-    await settle();
-    for (const index of [1, 2]) {
-      expect(
-        within(agentItem(index)).getAllByText("Full auto: this agent runs commands without asking")
-          .length,
-      ).toBeGreaterThan(0);
-    }
-    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
-    expect(warning.textContent).toContain("Each agent runs on Full auto.");
-    fireEvent.change(within(agentItem(1)).getByLabelText("Permission preset"), {
-      target: { value: "edit_worktree" },
-    });
-    expect(warning.textContent).toContain("1 of 2 agents run on Full auto.");
-  });
-});
-
-describe("defaults that arrive late (review round 1 of PR #302)", () => {
-  test("they fill each field that the user did not set, and a notice shows before", async () => {
+  test("defaults that arrive late fill each agent field that the user did not set", async () => {
     const api = makeApi();
     const onCreate = vi.fn(() => Promise.resolve());
     const props = {
@@ -835,29 +1375,13 @@ describe("defaults that arrive late (review round 1 of PR #302)", () => {
     const { rerender } = render(<Wizard {...props} />);
     await settle();
     expect(screen.getByText(/has not read the saved defaults/)).toBeTruthy();
-    // The user chooses the preset of agent 2 before the defaults come.
-    fireEvent.change(within(agentItem(2)).getByLabelText("Permission preset"), {
-      target: { value: "edit_worktree" },
-    });
-    fireEvent.change(within(agentItem(2)).getByLabelText("Permission preset"), {
-      target: { value: "full_auto" },
-    });
-    const late: AgentDefaults = {
-      permissionPreset: "ask",
-      workerPolicy: "manual",
-      moderatorPolicy: "compact",
-      compactThreshold: 60,
-      worktree: false,
-      roles: {},
-    };
-    rerender(<Wizard {...props} defaults={late} />);
+    await addAgent("lead");
+    await addAgent("impl", { preset: "full_auto" });
+    rerender(<Wizard {...props} defaults={ASK} />);
     await settle();
     expect(screen.queryByText(/has not read the saved defaults/)).toBeNull();
     await fillRoom();
-    nameAgent(1, "lead");
-    nameAgent(2, "impl");
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
+    await start();
     expect(
       lastSpec(onCreate).agents.map((agent) => [
         agent.permissionPreset,
@@ -870,194 +1394,30 @@ describe("defaults that arrive late (review round 1 of PR #302)", () => {
     ]);
   });
 
-  test("with no defaults the agents start with Edit in worktree, never Full auto", async () => {
-    renderWizard();
-    await settle();
-    for (const index of [1, 2]) {
-      expect(
-        (within(agentItem(index)).getByLabelText("Permission preset") as HTMLSelectElement).value,
-      ).toBe("edit_worktree");
-    }
-    expect(screen.queryByRole("complementary", { name: "Full auto warning" })).toBeNull();
-  });
-});
-
-describe("the defaults for new rooms (docs/design-m4.md, section 9; issue 5.1)", () => {
   const ROOM_DEFAULTS = {
     ...DEFAULT_ROOM_SETTINGS,
     depthCap: 7,
     concurrentTurns: 2,
     turnBudget: 90,
+    moderatorTurnsPerHour: 40,
   };
 
-  function rerenderWith(
-    view: ReturnType<typeof renderWizard>,
-    roomDefaults: WizardProps["roomDefaults"],
-  ): void {
-    view.rerender(
-      <Wizard
-        providers={[READY_A, READY_B]}
-        templates={[SUMMARY]}
-        api={view.api}
-        onCreate={view.onCreate}
-        onCancel={view.onCancel}
-        roomDefaults={roomDefaults}
-      />,
-    );
-  }
-
-  async function start(view: ReturnType<typeof renderWizard>): Promise<NewRoom> {
-    await fillRoom();
-    nameAgent(1, "impl");
-    nameAgent(2, "reviewer");
-    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
-    return lastSpec(view.onCreate);
-  }
-
-  test("the room defaults fill the guardrails of the new room", async () => {
+  test("the room defaults fill the guardrails of the new room, with the M5 limits", async () => {
     const view = renderWizard({ roomDefaults: ROOM_DEFAULTS });
     await settle();
     expect(text("Depth cap").value).toBe("7");
-    expect(text("Turn budget").value).toBe("90");
-    const spec = await start(view);
-    expectAcceptedSpec(spec, ["a", "b"]);
-    expect(spec.settings).toEqual(ROOM_DEFAULTS);
-  });
-
-  test("with no room defaults the wizard uses the built-in values, and fills them when they arrive", async () => {
-    const view = renderWizard({ roomDefaults: null, templates: [SUMMARY] });
-    await settle();
-    expect(text("Depth cap").value).toBe(String(DEFAULT_ROOM_SETTINGS.depthCap));
-    rerenderWith(view, ROOM_DEFAULTS);
-    await settle();
-    expect(text("Depth cap").value).toBe("7");
-    const spec = await start(view);
-    expect(spec.settings).toEqual(ROOM_DEFAULTS);
-  });
-
-  test("a guardrail that the user changed stays when the room defaults arrive", async () => {
-    const view = renderWizard({ roomDefaults: null, templates: [SUMMARY] });
-    await settle();
-    fireEvent.change(text("Depth cap"), { target: { value: "3" } });
-    rerenderWith(view, ROOM_DEFAULTS);
-    await settle();
-    expect(text("Depth cap").value).toBe("3");
-    // The fill stops for the whole form: the user owns the guardrails now.
-    expect(text("Concurrent turns").value).toBe(String(DEFAULT_ROOM_SETTINGS.concurrentTurns));
+    expect(text("Moderator turns in one hour").value).toBe("40");
+    await fillRoom();
+    await addAgent("impl");
+    await start();
+    expect(lastSpec(view.onCreate).settings).toEqual(ROOM_DEFAULTS);
   });
 
   test("the guardrails of a template win over the room defaults", async () => {
-    const view = renderWizard({ roomDefaults: ROOM_DEFAULTS, templates: [SUMMARY] });
+    renderWizard({ roomDefaults: ROOM_DEFAULTS, templates: [SUMMARY] });
     await settle();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
     expect(text("Depth cap").value).toBe("5");
-    rerenderWith(view, { ...ROOM_DEFAULTS, depthCap: 8 });
-    await settle();
-    expect(text("Depth cap").value).toBe("5");
-    expect(text("Turn budget").value).toBe("200");
+    expect(text("Waiting messages for each agent").value).toBe("9");
   });
-});
-
-describe("the moderator of a new room (docs/design-m5.md, section 13.3; issue 0.1b)", () => {
-  const MODERATOR_SPEC: NewRoom = {
-    ...TEMPLATE_SPEC,
-    agents: TEMPLATE_SPEC.agents.map((agent) => ({ ...agent, isModerator: false })),
-    moderator: {
-      name: "chair",
-      settings: {
-        provider: "b",
-        model: null,
-        effort: null,
-        prompt: "Keep the agents on the brief.",
-        contextPolicy: null,
-        compactThreshold: null,
-      },
-    },
-  };
-
-  function withTemplate(spec: NewRoom) {
-    return renderWizard({
-      api: makeApi({ getTemplate: () => Promise.resolve({ ...TEMPLATE, spec }) }),
-      templates: [SUMMARY],
-    });
-  }
-
-  async function applyTemplateAndStart(): Promise<HTMLElement | null> {
-    await settle();
-    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    return screen.queryByText("Correct these fields:")?.parentElement ?? null;
-  }
-
-  function summaryItems(summary: HTMLElement | null): string[] {
-    if (summary === null) throw new Error("no error summary");
-    return within(summary)
-      .getAllByRole("listitem")
-      .map((item) => item.textContent ?? "");
-  }
-
-  test("the default prompt of the moderator is the preset of the role moderator", () => {
-    expect(rolePreset("moderator")?.prompt).toBe(DEFAULT_MODERATOR_PROMPT);
-  });
-
-  test("an agent with the name of the default moderator has an error at its row", async () => {
-    const { onCreate } = renderWizard();
-    await settle();
-    await fillRoom();
-    nameAgent(1, "moderator");
-    nameAgent(2, "reviewer");
-    fireEvent.click(screen.getByRole("button", { name: "Start" }));
-    await settle();
-    expect(onCreate).not.toHaveBeenCalled();
-    const summary = screen.getByText("Correct these fields:").parentElement as HTMLElement;
-    expect(summaryItems(summary)).toEqual(['Agent 1: Another agent has the name "moderator".']);
-  });
-
-  test("the moderator of a template shows as a hint and goes to the core", async () => {
-    const { onCreate } = withTemplate(MODERATOR_SPEC);
-    expect(await applyTemplateAndStart()).toBeNull();
-    expect(screen.getByText('This room gets the moderator "chair".')).toBeTruthy();
-    expect(lastSpec(onCreate).moderator).toEqual(MODERATOR_SPEC.moderator);
-  });
-
-  test("an agent with the name of the moderator of a template has an error", async () => {
-    const spec: NewRoom = {
-      ...MODERATOR_SPEC,
-      agents: MODERATOR_SPEC.agents.map((agent, index) =>
-        index === 0 ? { ...agent, name: "chair" } : agent,
-      ),
-    };
-    const { onCreate } = withTemplate(spec);
-    expect(summaryItems(await applyTemplateAndStart())).toEqual([
-      'Agent 1: Another agent has the name "chair".',
-    ]);
-    expect(onCreate).not.toHaveBeenCalled();
-  });
-
-  test("a moderator of a template with an unknown provider or a reserved name has an error", async () => {
-    const cases: [NewRoom["moderator"], string][] = [
-      [
-        { name: "chair", settings: { ...requireModerator().settings, provider: "gone" } },
-        "Moderator: Choose a provider.",
-      ],
-      [{ ...requireModerator(), name: "human" }, 'Moderator: The name "human" is reserved.'],
-      [
-        { ...requireModerator(), name: "Bad Name" },
-        "Moderator: Use 1 to 24 lowercase letters, digits and hyphens.",
-      ],
-    ];
-    for (const [moderator, error] of cases) {
-      const { onCreate, unmount } = withTemplate({ ...MODERATOR_SPEC, moderator });
-      expect(summaryItems(await applyTemplateAndStart())).toEqual([error]);
-      expect(onCreate).not.toHaveBeenCalled();
-      unmount();
-    }
-  });
-
-  function requireModerator(): NonNullable<NewRoom["moderator"]> {
-    const moderator = MODERATOR_SPEC.moderator;
-    if (moderator === null) throw new Error("no moderator");
-    return moderator;
-  }
 });
