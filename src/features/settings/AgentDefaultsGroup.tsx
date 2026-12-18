@@ -18,6 +18,13 @@ import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningB
 import { normalRoles, RoleDefaultsEditor, sameRoles } from "./RoleDefaultsEditor";
 import "./settings.css";
 
+/** The note under "Permission preset" (design-m5 15.6). */
+export const MODERATOR_PRESET_NOTE =
+  "The moderator has no preset: it cannot edit files or run commands.";
+
+/** The note under "Own git worktree" (design-m5 15.6). */
+export const MODERATOR_WORKTREE_NOTE = "Not for the moderator.";
+
 /** The props of design-m4 14.3: the M3 group, plus the data of the role defaults. */
 export type AgentDefaultsGroupProps = {
   defaults: AgentDefaults;
@@ -134,6 +141,7 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
               ) : (
                 <PresetHelp providers={props.providers} preset={draft.permissionPreset} />
               )}
+              <p>{MODERATOR_PRESET_NOTE}</p>
             </div>
           </div>
 
@@ -215,10 +223,13 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
               />
               Own git worktree
             </label>
-            <p className="hint" id={`${id}-worktree-hint`}>
-              Only when the room has a git repository. An agent that uses an existing session has no
-              worktree.
-            </p>
+            <div className="hint" id={`${id}-worktree-hint`}>
+              <p>
+                Only when the room has a git repository. An agent that uses an existing session has
+                no worktree.
+              </p>
+              <p>{MODERATOR_WORKTREE_NOTE}</p>
+            </div>
           </div>
 
           <RoleDefaultsEditor

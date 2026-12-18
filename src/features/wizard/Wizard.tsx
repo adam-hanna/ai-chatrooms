@@ -1,11 +1,25 @@
-// The New room wizard (PRD F1; docs/design-m2.md, sections 10 and 11.5):
-// three steps on one page. (1) The room, with the git state of its
-// repository path, or a template to start from. (2) The agents, each with
-// the agent form. (3) The guardrails, folded. Start calls `onCreate`.
+// The New room wizard (PRD F1; docs/design-m2.md, sections 10 and 11.5;
+// docs/design-m5.md, section 15.1). One page with these steps: a template to
+// start from; (1) the room, with the git state of its repository path; (2)
+// the moderator, one summary row with the agent dialog; (3) the agents, one
+// summary row for each agent with the agent dialog; (4) the guardrails,
+// folded. Start calls `onCreate`.
+//
+// The dialogs keep no draft: the wizard gives a copy of the value to the
+// dialog and writes it back only on Done (or Add agent).
 
-import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type JSX,
+  type RefObject,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { NewAgent } from "../../bindings/NewAgent";
+import type { NewModerator } from "../../bindings/NewModerator";
 import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
@@ -13,17 +27,23 @@ import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { AgentForm } from "../agentForm/AgentForm";
+import { AgentDialog } from "../agentForm/AgentDialog";
+import { moderatorStartProvider, moderatorStartValues } from "../agentForm/moderatorStart";
+import { agentErrors, hasErrors, providerError } from "../agentForm/validate";
 import { BUILT_IN_DEFAULTS, withPolicy } from "../members/agentSettings";
+import { effortLabel } from "../members/memberText";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import { ROOM_SETTING_FIELDS } from "../roomSettings/form";
 import { SETTINGS_LIMITS } from "../roomSettings/limits";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
 import { TemplateList } from "../templates/TemplateList";
 import { RepoTrustPanel } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
 import {
+  AGENT_LIMIT_TEXT,
   type AgentDraft,
   ALL_CHOSEN,
+  agentNames,
   checkDraft,
   chosenAfter,
   type DraftErrors,
@@ -31,16 +51,36 @@ import {
   emptyDraft,
   errorList,
   isAbsolutePath,
-  MAX_AGENTS,
+  MAX_OTHER_AGENTS,
+  type ModeratorDraft,
+  moderatorForCreate,
+  moderatorRole,
   NOTHING_CHOSEN,
   otherNames,
-  SETTING_FIELDS,
+  promptBytes,
   settingsDraft,
+  startModerator,
   templateAgent,
   type WizardDraft,
   withNewDefaults,
 } from "./draft";
 import "./wizard.css";
+
+/** The hint of the moderator step (design-m5 15.1). */
+export const MODERATOR_STEP_HINT =
+  "Each room has one moderator. It decides each message that an agent sends to another agent: it allows it, sends it to another agent, or refuses it. It does no work in the repository.";
+
+/** The line of the agent step with no agent (a text of issue 4.2). */
+export const NO_AGENTS_TEXT = "No agents yet. Add one agent or more.";
+
+/** The hint of the agent step (design-m5 15.1). */
+export const AGENT_STEP_HINT = "Each agent gets the prompts of the other agents.";
+
+/** The model of a summary row: the ID, or "Provider default" (design-m5 15.1). */
+export function rowModel(model: string | null): string {
+  const text = model?.trim() ?? "";
+  return text.length === 0 ? "Provider default" : text;
+}
 
 export type WizardProps = {
   providers: ProviderStatus[];
@@ -54,8 +94,9 @@ export type WizardProps = {
    */
   initialView?: "room" | "templates" | undefined;
   /**
-   * The defaults for new agents (docs/design-m3.md, section 12). `undefined`
-   * before the first read: the wizard uses the built-in defaults.
+   * The defaults for new agents (docs/design-m3.md, section 12), also the
+   * role default of the moderator (design-m5 13.3). `undefined` before the
+   * first read: the wizard uses the built-in defaults.
    */
   defaults?: AgentDefaults | undefined;
   /**
@@ -67,9 +108,6 @@ export type WizardProps = {
    */
   roomDefaults?: RoomSettings | null | undefined;
 };
-
-/** The wizard starts with this count of agents (one review and fix pair). */
-const START_AGENTS = 2;
 
 /** The result of `inspect_repo` for one path. */
 type RepoCheck =
@@ -138,6 +176,20 @@ function defaultProvider(providers: readonly ProviderStatus[], index: number): s
   return usable[index % Math.max(usable.length, 1)]?.id ?? "";
 }
 
+/** The open dialog of the wizard: the moderator, a new agent, or an agent of the list. */
+type DialogState =
+  | { kind: "moderator"; value: NewModerator; opened: NewModerator }
+  | { kind: "agent"; key: number | null; value: NewAgent; showErrors: boolean };
+
+/** Tells if two moderators have the same provider, model and effort (the start values). */
+function sameStartFields(a: NewModerator, b: NewModerator): boolean {
+  return (
+    a.settings.provider === b.settings.provider &&
+    a.settings.model === b.settings.model &&
+    a.settings.effort === b.settings.effort
+  );
+}
+
 export function Wizard(props: WizardProps): JSX.Element {
   const { providers, api } = props;
   const defaults = props.defaults ?? BUILT_IN_DEFAULTS;
@@ -148,31 +200,32 @@ export function Wizard(props: WizardProps): JSX.Element {
     return nextKey.current;
   };
   const [draft, setDraft] = useState<WizardDraft>(() => ({
-    ...emptyDraft(),
+    ...emptyDraft(providers, props.defaults),
     ...(props.roomDefaults != null ? { settings: settingsDraft(props.roomDefaults) } : {}),
-    agents: Array.from({ length: START_AGENTS }, (_, index) => ({
-      key: newKey(),
-      agent: emptyAgent(defaultProvider(providers, index), defaults),
-      open: true,
-      chosen: NOTHING_CHOSEN,
-    })),
   }));
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
   const repoRequest = useRef(0);
   // The check that runs, so that Start waits for it and does not start a second one.
   const running = useRef<{ target: string; promise: Promise<CheckOutcome> } | null>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const moderatorButton = useRef<HTMLButtonElement>(null);
+  // The Edit button of the agent of the open dialog, for the focus at the close.
+  const rowButton = useRef<HTMLButtonElement | null>(null);
   // After the first Start or Save as template, the errors follow each change.
   // `template`: the checks of a template, which may have no room name.
   const [checked, setChecked] = useState<false | "room" | "template">(false);
   const [guardrailsOpen, setGuardrailsOpen] = useState(false);
   // `start` and `save`: Start or Save as template waits for the check of the
-  // path, then for the core. The form is locked.
+  // path, then for the core. The form is locked. The ref stops a second
+  // click before the next render: two quick clicks send one command.
   const [busy, setBusy] = useState<null | "start" | "save">(null);
+  const busyRef = useRef(false);
   const submitting = busy !== null;
   const [submitError, setSubmitError] = useState<CoreError | null>(null);
   const [templateNote, setTemplateNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [dialog, setDialog] = useState<DialogState | null>(null);
   // The changes of the template list in this wizard: a saved template and a
   // deleted template. They win over the props for the life of the wizard,
   // because the controller does not have to read the list again.
@@ -181,6 +234,10 @@ export function Wizard(props: WizardProps): JSX.Element {
   const summaryRef = useRef<HTMLElement>(null);
   const templatesRef = useRef<HTMLHeadingElement>(null);
   const [focusSummary, setFocusSummary] = useState(0);
+  const [focusAdd, setFocusAdd] = useState(0);
+  // The key of a new row whose Edit button takes the focus (the list is full).
+  const [focusRow, setFocusRow] = useState<number | null>(null);
+  const editButtons = useRef(new Map<number, HTMLButtonElement>());
 
   // The providers can arrive after the wizard. Give each agent with no provider a default.
   useEffect(() => {
@@ -197,6 +254,50 @@ export function Wizard(props: WizardProps): JSX.Element {
     });
   }, [providers]);
 
+  // The start values of the moderator (design-m5 14). Until the user or a
+  // template sets the moderator, its provider, model and effort follow the
+  // providers, the role default of `moderator` and the model list of the
+  // provider. `startRun` starts them again after a template with no moderator.
+  const [startRun, setStartRun] = useState(0);
+  const role = moderatorRole(props.defaults);
+  const startProvider = moderatorStartProvider(providers, role);
+  const startKey = JSON.stringify([
+    startProvider,
+    role ?? null,
+    providers.find((status) => status.id === startProvider)?.moderatorDefault ?? null,
+  ]);
+  const moderatorFixed = draft.moderator.fixed;
+  const startInput = useRef({ providers, role });
+  startInput.current = { providers, role };
+  const startRequest = useRef(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `startKey` holds the inputs; the answer reads the latest through a ref.
+  useEffect(() => {
+    startRequest.current += 1;
+    if (moderatorFixed) return;
+    const mine = startRequest.current;
+    const provider = startProvider;
+    const unfixed = (current: WizardDraft) =>
+      !current.moderator.fixed && current.moderator.value.settings.provider === provider;
+    setDraft((current) =>
+      current.moderator.fixed
+        ? current
+        : withModeratorStart(current, { provider, model: null, effort: null }),
+    );
+    if (provider === "") return;
+    api.listModels(provider, false).then(
+      (answer) => apply(answer.models),
+      () => apply(null),
+    );
+    function apply(list: Parameters<typeof moderatorStartValues>[1]): void {
+      if (startRequest.current !== mine) return;
+      const status = startInput.current.providers.find((item) => item.id === provider);
+      const values = moderatorStartValues(status, list, startInput.current.role);
+      setDraft((current) =>
+        unfixed(current) ? withModeratorStart(current, { provider, ...values }) : current,
+      );
+    }
+  }, [startKey, moderatorFixed, startRun]);
+
   useEffect(() => {
     if (props.initialView === "templates") {
       templatesRef.current?.focus();
@@ -208,6 +309,20 @@ export function Wizard(props: WizardProps): JSX.Element {
       summaryRef.current?.focus();
     }
   }, [focusSummary]);
+
+  useEffect(() => {
+    if (focusAdd > 0) {
+      addButton.current?.focus();
+    }
+  }, [focusAdd]);
+
+  // After the return of the focus of the dialog, which can only find the
+  // disabled "Add agent".
+  useEffect(() => {
+    if (focusRow === null) return;
+    editButtons.current.get(focusRow)?.focus();
+    setFocusRow(null);
+  }, [focusRow]);
 
   // The git state applies only to the path that it was read for.
   const repoPath = draft.repoPath.trim();
@@ -302,44 +417,89 @@ export function Wizard(props: WizardProps): JSX.Element {
     }
   }
 
-  function updateAgent(key: number, next: NewAgent): void {
-    setDraft((current) => ({
-      ...current,
-      agents: current.agents.map((item) => {
-        if (item.key === key) {
-          const chosen = chosenAfter(item.chosen, item.agent, next, defaults);
-          return { ...item, agent: next, chosen };
-        }
-        return item;
-      }),
-    }));
+  function openAgent(item: AgentDraft | null, button: HTMLButtonElement | null): void {
+    rowButton.current = button;
+    setDialog({
+      kind: "agent",
+      key: item?.key ?? null,
+      value:
+        item?.agent ??
+        emptyAgent(defaultProvider(providers, draft.agents.length), defaults, hasGit.current),
+      showErrors: item !== null && checked !== false,
+    });
   }
 
-  function addAgent(): void {
-    const key = newKey();
-    setDraft((current) => ({
-      ...current,
-      agents: [
-        ...current.agents.map((item) => ({ ...item, open: false })),
-        {
-          key,
-          agent: emptyAgent(
-            defaultProvider(providers, current.agents.length),
-            defaults,
-            repo?.isGit === true,
-          ),
-          open: true,
-          chosen: NOTHING_CHOSEN,
+  /** Done or Add agent of the agent dialog: the value goes back to the draft. */
+  async function submitAgent(): Promise<void> {
+    if (dialog?.kind !== "agent") return;
+    const taken = otherNames(draft, dialog.key);
+    if (hasErrors(agentErrors(dialog.value, providers, repo, taken))) {
+      setDialog({ ...dialog, showErrors: true });
+      return;
+    }
+    const { key, value } = dialog;
+    const addedKey = key === null ? newKey() : null;
+    // The eleventh agent disables "Add agent": the focus goes to the Edit
+    // button of the new row, not to the disabled button.
+    if (addedKey !== null && draft.agents.length + 1 >= MAX_OTHER_AGENTS) {
+      setFocusRow(addedKey);
+    }
+    setDraft((current) => {
+      if (addedKey !== null) {
+        const added: AgentDraft = {
+          key: addedKey,
+          agent: value,
+          chosen: chosenAfter(NOTHING_CHOSEN, emptyAgentFor(current), value),
+        };
+        return { ...current, agents: [...current.agents, added] };
+      }
+      return {
+        ...current,
+        agents: current.agents.map((item) =>
+          item.key === key
+            ? { ...item, agent: value, chosen: chosenAfter(item.chosen, item.agent, value) }
+            : item,
+        ),
+      };
+    });
+    closeDialog();
+  }
+
+  /** The new agent that the dialog started from, for the fields that the user chose. */
+  function emptyAgentFor(current: WizardDraft): NewAgent {
+    return emptyAgent(defaultProvider(providers, current.agents.length), defaults, hasGit.current);
+  }
+
+  /**
+   * Done of the moderator dialog (the dialog checked the value). The
+   * provider, the model and the effort count as a choice only when they
+   * differ from the value at the open of the dialog and from the current
+   * draft (start values that came while the dialog was open). With no such
+   * change the draft keeps its values and `fixed` stays: a change of only
+   * the prompt does not pin the model.
+   */
+  async function submitModerator(): Promise<void> {
+    if (dialog?.kind !== "moderator") return;
+    const { value, opened } = dialog;
+    setDraft((current) => {
+      const now = current.moderator.value;
+      const chosen = !sameStartFields(value, opened) && !sameStartFields(value, now);
+      const { provider, model, effort } = now.settings;
+      return {
+        ...current,
+        moderator: {
+          value: chosen
+            ? value
+            : { ...value, settings: { ...value.settings, provider, model, effort } },
+          fixed: current.moderator.fixed || chosen,
         },
-      ],
-    }));
+      };
+    });
+    closeDialog();
   }
 
-  function setOpen(key: number, open: boolean): void {
-    setDraft((current) => ({
-      ...current,
-      agents: current.agents.map((item) => (item.key === key ? { ...item, open } : item)),
-    }));
+  function closeDialog(): void {
+    setDialog(null);
   }
 
   function removeAgent(key: number): void {
@@ -347,17 +507,14 @@ export function Wizard(props: WizardProps): JSX.Element {
       ...current,
       agents: current.agents.filter((item) => item.key !== key),
     }));
+    // The row and its buttons go: the focus goes to Add agent, after the
+    // render that enables it again.
+    setFocusAdd((count) => count + 1);
   }
 
-  /** Shows each error: opens the agents and the guardrails with an error, and moves the focus to the list. */
+  /** Shows each error: opens the guardrails with an error, and moves the focus to the list. */
   function showErrors(found: DraftErrors, mode: "room" | "template"): void {
     setChecked(mode);
-    setDraft((current) => ({
-      ...current,
-      agents: current.agents.map((item) =>
-        found.agent[item.key] !== undefined && !item.open ? { ...item, open: true } : item,
-      ),
-    }));
     if (Object.keys(found.settings).length > 0) setGuardrailsOpen(true);
     setFocusSummary((count) => count + 1);
   }
@@ -366,22 +523,31 @@ export function Wizard(props: WizardProps): JSX.Element {
     const template = await api.getTemplate(templateId);
     const spec = template.spec;
     guardrailsChosen.current = true;
+    const agents = spec.agents.map((agent) => ({
+      key: newKey(),
+      agent: templateAgent(agent, defaults),
+      chosen: ALL_CHOSEN,
+    }));
+    // M5: the moderator of the template. A template of an earlier version
+    // with no moderator gets the start values (design-m5 13.3).
+    const moderator: ModeratorDraft =
+      spec.moderator !== null
+        ? { value: spec.moderator, fixed: true }
+        : startModerator(
+            providers,
+            props.defaults,
+            agents.map((item) => item.agent.name),
+          );
     setDraft({
       name: spec.name,
       brief: spec.brief,
       repoPath: spec.repoPath,
       baseBranch: spec.baseBranch,
       settings: settingsDraft(spec.settings),
-      agents: spec.agents.map((agent) => ({
-        key: newKey(),
-        agent: templateAgent(agent, defaults),
-        open: false,
-        chosen: ALL_CHOSEN,
-      })),
-      // M5: the moderator of the template (`get_template` upgrades a
-      // template of an earlier version).
-      moderator: spec.moderator,
+      agents,
+      moderator,
     });
+    setStartRun((count) => count + 1);
     setChecked(false);
     setSubmitError(null);
     setTemplateNote(
@@ -417,9 +583,11 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   async function openSave(): Promise<void> {
-    if (busy !== null) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy("save");
     const prepared = await checkedDraft();
+    busyRef.current = false;
     setBusy(null);
     if (prepared === null) return;
     const found = checkDraft(prepared.draft, providers, prepared.repo, true);
@@ -446,36 +614,44 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busy !== null) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setSubmitError(null);
     setBusy("start");
+    const done = () => {
+      busyRef.current = false;
+      setBusy(null);
+    };
     const prepared = await checkedDraft();
     if (prepared === null) {
-      setBusy(null);
+      done();
       return;
     }
     const found = checkDraft(prepared.draft, providers, prepared.repo);
-    if (found.spec === null) {
-      setBusy(null);
+    if (found.spec === null || found.spec.moderator === null) {
+      done();
       showErrors(found.errors, "room");
       return;
     }
     setChecked("room");
     try {
-      // The policy of the role comes from the defaults (section 12).
+      // The policy of each role comes from the defaults (section 12), and the
+      // core gets it explicitly, also for the moderator (review of PR #413).
       await props.onCreate({
         ...found.spec,
         agents: found.spec.agents.map((agent) => withPolicy(agent, defaults)),
+        moderator: moderatorForCreate(found.spec.moderator, defaults),
       });
       // The app shows the room. The wizard goes away.
     } catch (reason: unknown) {
       setSubmitError(toCoreError(reason));
-      setBusy(null);
+      done();
     }
   }
 
   const list = checked !== false ? errorList(draft, errors) : [];
   const fullAuto = draft.agents.filter((item) => item.agent.permissionPreset === "full_auto");
+  const full = draft.agents.length >= MAX_OTHER_AGENTS;
 
   return (
     <div className="wizard">
@@ -638,57 +814,84 @@ export function Wizard(props: WizardProps): JSX.Element {
             )}
           </section>
 
+          <section className="wizard-card" aria-labelledby={`${id}-moderator-title`}>
+            <h2 id={`${id}-moderator-title`}>2. Moderator</h2>
+            <p className="hint">{MODERATOR_STEP_HINT}</p>
+            <ul className="wizard-rows">
+              <ModeratorRow
+                moderator={draft.moderator.value}
+                providers={providers}
+                errors={errors.moderator}
+                buttonRef={moderatorButton}
+                onEdit={() =>
+                  setDialog({
+                    kind: "moderator",
+                    value: draft.moderator.value,
+                    opened: draft.moderator.value,
+                  })
+                }
+              />
+            </ul>
+          </section>
+
           <section className="wizard-card" aria-labelledby={`${id}-agents-title`}>
-            <h2 id={`${id}-agents-title`}>2. Agents</h2>
+            <h2 id={`${id}-agents-title`}>3. Agents</h2>
+            <p className="hint">{AGENT_STEP_HINT}</p>
             {stored === undefined && (
               <p className="wizard-warning" role="note">
                 The app has not read the saved defaults for new agents. The agents start with Edit
                 in worktree. They take the saved defaults when the app reads them.
               </p>
             )}
-            <ol className="wizard-agents">
-              {draft.agents.map((item, index) => (
-                <AgentRow
-                  key={item.key}
-                  item={item}
-                  index={index}
-                  draft={draft}
-                  providers={providers}
-                  repo={repo}
-                  showErrors={checked !== false}
-                  hasError={errors.agent[item.key] !== undefined}
-                  listModels={api.listModels}
-                  defaults={defaults}
-                  onChange={(next) => updateAgent(item.key, next)}
-                  onOpen={(open) => setOpen(item.key, open)}
-                  onRemove={() => removeAgent(item.key)}
-                />
-              ))}
-            </ol>
+            {draft.agents.length === 0 && errors.agents === undefined && (
+              <p className="muted">{NO_AGENTS_TEXT}</p>
+            )}
+            {draft.agents.length > 0 && (
+              <ol className="wizard-rows">
+                {draft.agents.map((item, index) => (
+                  <AgentRow
+                    key={item.key}
+                    agent={item.agent}
+                    index={index}
+                    providers={providers}
+                    hasError={errors.agent[item.key] !== undefined}
+                    editRef={(button) => {
+                      if (button === null) editButtons.current.delete(item.key);
+                      else editButtons.current.set(item.key, button);
+                    }}
+                    onEdit={(button) => openAgent(item, button)}
+                    onRemove={() => removeAgent(item.key)}
+                  />
+                ))}
+              </ol>
+            )}
             <button
               type="button"
-              disabled={draft.agents.length >= MAX_AGENTS}
-              aria-describedby={errors.agents !== undefined ? `${id}-agents-error` : undefined}
-              onClick={addAgent}
+              ref={addButton}
+              disabled={full}
+              aria-describedby={describedBy(
+                full && `${id}-agents-full`,
+                errors.agents !== undefined && `${id}-agents-error`,
+              )}
+              onClick={() => openAgent(null, addButton.current)}
             >
               Add agent
             </button>
-            {draft.agents.length >= MAX_AGENTS && (
-              <p className="hint">A room has at most {MAX_AGENTS} agents.</p>
+            {full && (
+              <p className="hint" id={`${id}-agents-full`}>
+                {AGENT_LIMIT_TEXT}
+              </p>
             )}
             {errors.agents !== undefined && (
               <p className="field-error" id={`${id}-agents-error`}>
                 {errors.agents}
               </p>
             )}
-            {draft.moderator !== undefined && draft.moderator !== null && (
-              <p className="hint">This room gets the moderator "{draft.moderator.name}".</p>
-            )}
-            {errors.moderator !== undefined && <p className="field-error">{errors.moderator}</p>}
+            {errors.prompts !== undefined && <p className="field-error">{errors.prompts}</p>}
           </section>
 
           <section className="wizard-card" aria-labelledby={`${id}-guardrails-title`}>
-            <h2 id={`${id}-guardrails-title`}>3. Guardrails</h2>
+            <h2 id={`${id}-guardrails-title`}>4. Guardrails</h2>
             <details
               open={guardrailsOpen}
               onToggle={(event) => setGuardrailsOpen(event.currentTarget.open)}
@@ -701,7 +904,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                 Change them for this room here, or later in the room settings.
               </p>
               <div className="wizard-grid">
-                {SETTING_FIELDS.map((field) => {
+                {ROOM_SETTING_FIELDS.map((field) => {
                   const error = errors.settings[field.key];
                   const range = SETTINGS_LIMITS[field.key];
                   const fieldId = `${id}-setting-${field.key}`;
@@ -793,8 +996,229 @@ export function Wizard(props: WizardProps): JSX.Element {
           onClose={closeSave}
         />
       )}
+      {dialog?.kind === "moderator" && (
+        <AgentDialog
+          kind="moderator"
+          mode="new"
+          title="Edit moderator"
+          value={dialog.value}
+          providers={providers}
+          defaults={defaults}
+          listModels={api.listModels}
+          roomPromptBytes={promptBytes(draft, "moderator")}
+          takenNames={agentNames(draft)}
+          // The role default shows its status line only while the moderator
+          // has its start values; then the fill changes nothing.
+          // One rule with the row (design-m5 14): while the moderator has its
+          // start values, the dialog applies the same chain when the model
+          // list comes, with the role default as step 1.
+          fillOnOpen={role}
+          startValues={draft.moderator.fixed ? "change" : "open"}
+          onChange={(value) => setDialog({ ...dialog, value })}
+          onSubmit={submitModerator}
+          onClose={closeDialog}
+          returnFocus={[moderatorButton]}
+        />
+      )}
+      {dialog?.kind === "agent" && (
+        <AgentDialog
+          kind="agent"
+          mode="new"
+          title={
+            dialog.key === null
+              ? "Add agent"
+              : `Edit ${dialog.value.name.trim().length > 0 ? dialog.value.name.trim() : "agent"}`
+          }
+          submitLabel={dialog.key === null ? "Add agent" : "Done"}
+          roomPromptBytes={promptBytes(draft, dialog.key)}
+          submitBlocked={
+            dialog.showErrors &&
+            hasErrors(agentErrors(dialog.value, providers, repo, otherNames(draft, dialog.key)))
+          }
+          onSubmit={submitAgent}
+          onClose={closeDialog}
+          returnFocus={[rowButton, addButton]}
+          form={{
+            value: dialog.value,
+            providers,
+            repo,
+            roomHasModerator: true,
+            listModels: api.listModels,
+            onChange: (value) => setDialog({ ...dialog, value }),
+            takenNames: otherNames(draft, dialog.key),
+            showErrors: dialog.showErrors,
+            defaults,
+            mode: "new",
+          }}
+        />
+      )}
     </div>
   );
+}
+
+/** The draft with the start values of the moderator in its provider, model and effort. */
+function withModeratorStart(
+  draft: WizardDraft,
+  values: Pick<NewModerator["settings"], "provider" | "model" | "effort">,
+): WizardDraft {
+  const { settings } = draft.moderator.value;
+  if (
+    settings.provider === values.provider &&
+    settings.model === values.model &&
+    settings.effort === values.effort
+  ) {
+    return draft;
+  }
+  return {
+    ...draft,
+    moderator: {
+      ...draft.moderator,
+      value: { ...draft.moderator.value, settings: { ...settings, ...values } },
+    },
+  };
+}
+
+/**
+ * The provider part of a summary row: the display name, or one error line
+ * that says what to do ("Choose a provider." with no known provider, the
+ * text of the form for a provider that is not usable).
+ */
+function ProviderFact(props: { provider: string; providers: ProviderStatus[] }): JSX.Element {
+  const status = props.providers.find((item) => item.id === props.provider);
+  if (status === undefined) return <span className="field-error">Choose a provider.</span>;
+  const error = providerError(props.provider, props.providers);
+  return error === null ? (
+    <bdi>{status.displayName}</bdi>
+  ) : (
+    <span className="field-error">{error}</span>
+  );
+}
+
+/** The summary row of the moderator (design-m5 15.1). It is never empty. */
+function ModeratorRow(props: {
+  moderator: NewModerator;
+  providers: ProviderStatus[];
+  errors: DraftErrors["moderator"];
+  buttonRef: RefObject<HTMLButtonElement | null>;
+  onEdit: () => void;
+}): JSX.Element {
+  const id = useId();
+  const { settings } = props.moderator;
+  const hasError = props.errors !== undefined;
+  return (
+    <li className="wizard-summary-row" aria-labelledby={`${id}-name`}>
+      <div className="wizard-summary-main">
+        <p className="wizard-summary-title">
+          <span id={`${id}-name`} className="wizard-summary-name wizard-untrusted">
+            {props.moderator.name.length > 0 ? props.moderator.name : "(no name)"}
+          </span>
+          {hasError && (
+            <span className="field-error" id={`${id}-errors`}>
+              {" "}
+              Has errors
+            </span>
+          )}
+        </p>
+        <p className="wizard-summary-facts muted">
+          <ProviderFact provider={settings.provider} providers={props.providers} />
+          {" · "}
+          <span className="wizard-untrusted">{rowModel(settings.model)}</span>
+          {" · "}
+          {effortLabel(settings.effort)}
+        </p>
+        {/* The provider error shows in the facts above: one line, not two. */}
+        {props.errors?.name !== undefined && <p className="field-error">{props.errors.name}</p>}
+      </div>
+      <div className="wizard-summary-actions">
+        <button
+          type="button"
+          ref={props.buttonRef}
+          aria-label="Edit moderator"
+          aria-describedby={hasError ? `${id}-errors` : undefined}
+          onClick={props.onEdit}
+        >
+          Edit
+        </button>
+      </div>
+    </li>
+  );
+}
+
+/** The summary row of an agent (design-m5 15.1). */
+function AgentRow(props: {
+  agent: NewAgent;
+  index: number;
+  providers: ProviderStatus[];
+  hasError: boolean;
+  editRef: (button: HTMLButtonElement | null) => void;
+  onEdit: (button: HTMLButtonElement | null) => void;
+  onRemove: () => void;
+}): JSX.Element {
+  const { agent } = props;
+  const id = useId();
+  const edit = useRef<HTMLButtonElement | null>(null);
+  const name = agent.name.trim();
+  const label = name.length > 0 ? name : `agent ${props.index + 1}`;
+  const role = agent.role.trim();
+  return (
+    <li className="wizard-summary-row" aria-labelledby={`${id}-name`}>
+      <div className="wizard-summary-main">
+        <p className="wizard-summary-title">
+          <span id={`${id}-name`} className="wizard-summary-name wizard-untrusted">
+            {name.length > 0 ? name : "(no name)"}
+          </span>
+          {agent.permissionPreset === "full_auto" && (
+            <>
+              {" "}
+              <PresetWarningBadge warning="full_auto" />
+            </>
+          )}
+          {agent.worktree && <span className="wizard-summary-mark">Own worktree</span>}
+          {props.hasError && (
+            <span className="field-error" id={`${id}-errors`}>
+              {" "}
+              Has errors
+            </span>
+          )}
+        </p>
+        <p className="wizard-summary-facts muted">
+          {role.length > 0 && (
+            <>
+              <span className="wizard-untrusted">{role}</span>
+              {" · "}
+            </>
+          )}
+          <ProviderFact provider={agent.provider} providers={props.providers} />
+          {" · "}
+          <span className="wizard-untrusted">{rowModel(agent.model)}</span>
+          {" · "}
+          {effortLabel(agent.effort)}
+        </p>
+      </div>
+      <div className="wizard-summary-actions">
+        <button
+          type="button"
+          ref={(button) => {
+            edit.current = button;
+            props.editRef(button);
+          }}
+          aria-label={`Edit ${label}`}
+          aria-describedby={props.hasError ? `${id}-errors` : undefined}
+          onClick={() => props.onEdit(edit.current)}
+        >
+          Edit
+        </button>
+        <button type="button" aria-label={`Remove ${label}`} onClick={props.onRemove}>
+          Remove
+        </button>
+      </div>
+    </li>
+  );
+}
+
+function describedBy(...ids: (string | false)[]): string | undefined {
+  const list = ids.filter((item): item is string => item !== false);
+  return list.length > 0 ? list.join(" ") : undefined;
 }
 
 function RepoState(props: { check: RepoCheck | null; repoPath: string }): JSX.Element | null {
@@ -849,83 +1273,4 @@ function RepoState(props: { check: RepoCheck | null; repoPath: string }): JSX.El
       );
     }
   }
-}
-
-function AgentRow(props: {
-  item: AgentDraft;
-  index: number;
-  draft: WizardDraft;
-  providers: ProviderStatus[];
-  repo: RepoInfo | null;
-  showErrors: boolean;
-  hasError: boolean;
-  listModels: WizardApi["listModels"];
-  defaults: AgentDefaults;
-  onChange: (agent: NewAgent) => void;
-  onOpen: (open: boolean) => void;
-  onRemove: () => void;
-}): JSX.Element {
-  const { item, draft } = props;
-  const { agent } = item;
-  const id = useId();
-  const label = `Agent ${props.index + 1}`;
-  const provider = props.providers.find((status) => status.id === agent.provider);
-  const roomHasModerator = draft.agents.some(
-    (other) => other.key !== item.key && other.agent.isModerator,
-  );
-  const parts = [
-    agent.role.trim(),
-    provider?.displayName ?? agent.provider,
-    agent.isModerator ? "moderator" : "",
-    agent.worktree ? "own worktree" : "",
-  ].filter((part) => part.length > 0);
-  return (
-    <li className="wizard-agent" aria-labelledby={`${id}-title`}>
-      <div className="wizard-agent-header">
-        <h3 id={`${id}-title`} className="wizard-agent-title">
-          {label}:{" "}
-          <span className="wizard-untrusted">
-            {agent.name.length > 0 ? agent.name : "(no name)"}
-          </span>
-          {parts.length > 0 && <span className="muted"> ({parts.join(", ")})</span>}
-          {props.hasError && <span className="field-error"> Has errors</span>}
-        </h3>
-        {agent.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
-        <div className="wizard-agent-actions">
-          <button
-            type="button"
-            aria-expanded={item.open}
-            aria-controls={`${id}-form`}
-            aria-label={`${item.open ? "Done with" : "Edit"} ${label.toLowerCase()}`}
-            onClick={() => props.onOpen(!item.open)}
-          >
-            {item.open ? "Done" : "Edit"}
-          </button>
-          <button
-            type="button"
-            aria-label={`Remove ${label.toLowerCase()}`}
-            onClick={props.onRemove}
-          >
-            Remove
-          </button>
-        </div>
-      </div>
-      {item.open && (
-        <div id={`${id}-form`}>
-          <AgentForm
-            value={agent}
-            providers={props.providers}
-            repo={props.repo}
-            roomHasModerator={roomHasModerator}
-            listModels={props.listModels}
-            mode="new"
-            defaults={props.defaults}
-            onChange={props.onChange}
-            takenNames={otherNames(draft, item.key)}
-            showErrors={props.showErrors}
-          />
-        </div>
-      )}
-    </li>
-  );
 }

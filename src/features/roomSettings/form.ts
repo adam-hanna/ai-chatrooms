@@ -5,7 +5,7 @@
 import type { RoomPatch } from "../../bindings/RoomPatch";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { SettingRange } from "../../bindings/SettingRange";
-import { SETTING_FIELDS, type SettingKey, type SettingsDraft } from "../wizard/draft";
+import type { SettingKey, SettingsDraft } from "../wizard/draft";
 import { SETTINGS_LIMITS } from "./limits";
 
 export type SettingsErrors = Partial<Record<SettingKey, string>>;
@@ -35,19 +35,40 @@ export const M5_SETTING_FIELDS: readonly SettingField[] = [
   },
 ];
 
-const M5_KEYS = new Set<SettingKey>(M5_SETTING_FIELDS.map((field) => field.key));
-
 /**
- * The fields of the room settings dialog: the M2 fields with the M5 label of
- * the time limit, then the two M5 limits. Each key of `RoomSettings` has
- * one field, so the checks and the patch cover each setting.
+ * The fields of the guardrails: the M2 fields with the M5 label of the time
+ * limit, then the two M5 limits. Each key of `RoomSettings` has one field,
+ * so the checks and the patch cover each setting. The one list of each label
+ * and hint: the room settings dialog, the New room wizard and the settings
+ * group "Defaults for new rooms" use it (issue 4.2).
  */
 export const ROOM_SETTING_FIELDS: readonly SettingField[] = [
-  ...SETTING_FIELDS.filter((field) => !M5_KEYS.has(field.key)).map((field) =>
-    field.key === "routingTimeoutSecs"
-      ? { ...field, label: ROUTING_TIMEOUT_LABEL, hint: ROUTING_TIMEOUT_HINT }
-      : field,
-  ),
+  {
+    key: "depthCap",
+    label: "Depth cap",
+    hint: "A message deeper than this in a chain of replies waits for you.",
+  },
+  {
+    key: "turnsPerAgentPerHour",
+    label: "Turns for each agent in one hour",
+    hint: "An agent over this count waits.",
+  },
+  {
+    key: "concurrentTurns",
+    label: "Concurrent turns",
+    hint: "The most agents that work at the same time.",
+  },
+  {
+    key: "turnBudget",
+    label: "Turn budget",
+    hint: "The room pauses after this count of turns. Empty: no budget.",
+  },
+  {
+    key: "duplicateWindowSecs",
+    label: "Duplicate window (seconds)",
+    hint: "The same message in this time is refused. 0: no check.",
+  },
+  { key: "routingTimeoutSecs", label: ROUTING_TIMEOUT_LABEL, hint: ROUTING_TIMEOUT_HINT },
   ...M5_SETTING_FIELDS,
 ];
 

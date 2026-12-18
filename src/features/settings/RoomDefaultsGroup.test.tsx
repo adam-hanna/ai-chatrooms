@@ -1,6 +1,6 @@
 // The settings group "Defaults for new rooms" (docs/design-m4.md, sections 9
-// and 14.3; issue 5.1): the guardrail limits with the ranges of the room
-// settings dialog.
+// and 14.3; issue 5.1; docs/design-m5.md, section 15.6): the guardrail
+// limits with the ranges, labels and hints of the room settings dialog.
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -8,8 +8,8 @@ import type { RoomSettings } from "../../bindings/RoomSettings";
 import { CoreError } from "../../core/errors";
 import { deferred } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { ROOM_SETTING_FIELDS, ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
-import { SETTING_FIELDS } from "../wizard/draft";
 import { RoomDefaultsGroup } from "./RoomDefaultsGroup";
 
 failOnConsoleErrors();
@@ -38,7 +38,7 @@ describe("Defaults for new rooms", () => {
   test("each field shows the value of the core and its range", async () => {
     renderGroup({ ...DEFAULT_ROOM_SETTINGS, turnBudget: 40 });
     await settle();
-    for (const item of SETTING_FIELDS) {
+    for (const item of ROOM_SETTING_FIELDS) {
       const expected = item.key === "turnBudget" ? "40" : String(DEFAULT_ROOM_SETTINGS[item.key]);
       expect(field(item.label).value).toBe(expected);
       const range = SETTINGS_LIMITS[item.key];
@@ -55,7 +55,9 @@ describe("Defaults for new rooms", () => {
     fireEvent.change(field("Concurrent turns"), { target: { value: "2" } });
     fireEvent.change(field("Turn budget"), { target: { value: "" } });
     fireEvent.change(field("Duplicate window (seconds)"), { target: { value: "0" } });
-    fireEvent.change(field("Routing timeout (seconds)"), { target: { value: "600" } });
+    fireEvent.change(field(ROUTING_TIMEOUT_LABEL), { target: { value: "600" } });
+    fireEvent.change(field("Moderator turns in one hour"), { target: { value: "600" } });
+    fireEvent.change(field("Waiting messages for each agent"), { target: { value: "1" } });
     await save();
     expect(onSave).toHaveBeenCalledWith({
       depthCap: 20,
@@ -64,14 +66,13 @@ describe("Defaults for new rooms", () => {
       turnBudget: null,
       duplicateWindowSecs: 0,
       routingTimeoutSecs: 600,
-      // M5: the two limits with no field yet keep their values (issue 4.2).
-      moderatorTurnsPerHour: 120,
-      waitingPerAgent: 5,
+      moderatorTurnsPerHour: 600,
+      waitingPerAgent: 1,
     });
     expect(screen.getByText("The defaults are saved. They apply to each new room.")).toBeTruthy();
   });
 
-  test.each(SETTING_FIELDS.map((item) => [item.label, item.key] as const))(
+  test.each(ROOM_SETTING_FIELDS.map((item) => [item.label, item.key] as const))(
     "%s: a value out of its range is refused with its text, and nothing is sent",
     async (label, key) => {
       const { save: onSave } = renderGroup();
@@ -91,6 +92,39 @@ describe("Defaults for new rooms", () => {
       expect(screen.getByText(text)).toBeTruthy();
     },
   );
+
+  test("M5: the two limits of design-m5 15.6, with the new label of the time limit", async () => {
+    renderGroup();
+    await settle();
+    expect(field("Moderator turns in one hour").value).toBe("120");
+    expect(field("Waiting messages for each agent").value).toBe("5");
+    expect(SETTINGS_LIMITS.moderatorTurnsPerHour).toEqual({ min: 1, max: 600 });
+    expect(SETTINGS_LIMITS.waitingPerAgent).toEqual({ min: 1, max: 50 });
+    expect(field("Time until a waiting message asks for you (seconds)")).toBeTruthy();
+    expect(
+      screen.getByText(
+        /^A message that the moderator does not decide in this time shows for you\. The moderator can still decide it\./,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByLabelText("Routing timeout (seconds)")).toBeNull();
+  });
+
+  test.each([
+    ["Moderator turns in one hour", "moderatorTurnsPerHour", "60"],
+    ["Waiting messages for each agent", "waitingPerAgent", "9"],
+  ] as const)("a change of only %s counts as a change and is saved", async (label, key, value) => {
+    const { save: onSave } = renderGroup();
+    await settle();
+    const saveButton = screen.getByRole<HTMLButtonElement>("button", { name: "Save" });
+    expect(saveButton.disabled).toBe(true);
+    fireEvent.change(field(label), { target: { value } });
+    expect(saveButton.disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Undo changes" }).disabled).toBe(
+      false,
+    );
+    await save();
+    expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_ROOM_SETTINGS, [key]: Number(value) });
+  });
 
   test("an empty field that needs a number is refused", async () => {
     const { save: onSave } = renderGroup();

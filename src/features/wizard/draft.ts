@@ -1,6 +1,7 @@
 // The draft of the New room wizard and its checks (PRD F1; docs/design-m2.md,
-// section 10). The core does the same checks (`hub/validate.rs`) and is the
-// authority. These checks only give the user a fast answer at the field.
+// section 10; docs/design-m5.md, sections 13.3 and 15.1). The core does the
+// same checks (`hub/validate.rs`) and is the authority. These checks only
+// give the user a fast answer before the call.
 
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { NewAgent } from "../../bindings/NewAgent";
@@ -9,9 +10,14 @@ import type { NewRoom } from "../../bindings/NewRoom";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
-import type { SettingRange } from "../../bindings/SettingRange";
-import { policyFor } from "../agentForm/context";
-import { MODERATOR_PROMPT } from "../agentForm/rolePresets";
+import { moderatorStartProvider } from "../agentForm/moderatorStart";
+import {
+  kbText,
+  ROOM_PROMPT_LIMIT_BYTES,
+  ROOM_PROMPT_LIMIT_KB,
+  textBytes,
+} from "../agentForm/promptSize";
+import { MODERATOR_PROMPT, MODERATOR_ROLE } from "../agentForm/rolePresets";
 import {
   type AgentErrors,
   agentErrors,
@@ -20,48 +26,23 @@ import {
   providerError,
 } from "../agentForm/validate";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
+import { ROOM_SETTING_FIELDS, settingError } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 
-/** The most agents in one room (`MAX_AGENTS` in `hub/validate.rs`, decision 12). */
+/**
+ * The most agents in one room, with the moderator (`MAX_ROOM_AGENTS` in
+ * `hub/validate.rs`, design-m5 13.2).
+ */
 export const MAX_AGENTS = 12;
+/** The most agents of the agent step: the moderator is the twelfth. */
+export const MAX_OTHER_AGENTS = MAX_AGENTS - 1;
 /** The longest room name, in characters (`MAX_ROOM_NAME_CHARS`). */
 export const MAX_ROOM_NAME_CHARS = 80;
 
-export type SettingKey = keyof RoomSettings;
+/** The text under "Add agent" at the limit (design-m5 15.1). */
+export const AGENT_LIMIT_TEXT = `A room has at most ${MAX_OTHER_AGENTS} agents and the moderator.`;
 
-/** The settings in the order of the form, with their labels. */
-export const SETTING_FIELDS: readonly { key: SettingKey; label: string; hint: string }[] = [
-  {
-    key: "depthCap",
-    label: "Depth cap",
-    hint: "A message deeper than this in a chain of replies waits for you.",
-  },
-  {
-    key: "turnsPerAgentPerHour",
-    label: "Turns for each agent in one hour",
-    hint: "An agent over this count waits.",
-  },
-  {
-    key: "concurrentTurns",
-    label: "Concurrent turns",
-    hint: "The most agents that work at the same time.",
-  },
-  {
-    key: "turnBudget",
-    label: "Turn budget",
-    hint: "The room pauses after this count of turns. Empty: no budget.",
-  },
-  {
-    key: "duplicateWindowSecs",
-    label: "Duplicate window (seconds)",
-    hint: "The same message in this time is refused. 0: no check.",
-  },
-  {
-    key: "routingTimeoutSecs",
-    label: "Routing timeout (seconds)",
-    hint: "A message that the moderator does not decide in this time goes to you.",
-  },
-];
+export type SettingKey = keyof RoomSettings;
 
 /** The settings as the text of their fields. */
 export type SettingsDraft = Record<SettingKey, string>;
@@ -70,8 +51,6 @@ export type AgentDraft = {
   /** A key for React. It is not sent to the core. */
   key: number;
   agent: NewAgent;
-  /** The form of the agent shows. */
-  open: boolean;
   /**
    * The fields that the user or a template set. Each other field follows the
    * defaults for new agents: also defaults that come after the wizard opened,
@@ -101,24 +80,11 @@ export const ALL_CHOSEN: ChosenFields = {
   worktree: true,
 };
 
-/**
- * The chosen fields after the change from `before` to `next`. A policy that
- * changes with the moderator flag to the default of the new role is not a
- * choice (`withModerator`).
- */
-export function chosenAfter(
-  chosen: ChosenFields,
-  before: NewAgent,
-  next: NewAgent,
-  defaults: AgentDefaults,
-): ChosenFields {
-  const policyChanged = next.contextPolicy !== before.contextPolicy;
-  const byRole =
-    next.isModerator !== before.isModerator &&
-    next.contextPolicy === policyFor(next.isModerator, defaults);
+/** The chosen fields after the change from `before` to `next`. */
+export function chosenAfter(chosen: ChosenFields, before: NewAgent, next: NewAgent): ChosenFields {
   return {
     preset: chosen.preset || next.permissionPreset !== before.permissionPreset,
-    policy: chosen.policy || (policyChanged && !byRole),
+    policy: chosen.policy || next.contextPolicy !== before.contextPolicy,
     threshold: chosen.threshold || next.compactThreshold !== before.compactThreshold,
     worktree: chosen.worktree || next.worktree !== before.worktree,
   };
@@ -146,6 +112,23 @@ export function withNewDefaults(
   };
 }
 
+/**
+ * The moderator of the wizard (design-m5 13.3 and 15.1). Its policy and its
+ * threshold stay `null` until the user sets them: `null` follows the
+ * defaults for new agents, and Start sends the value of the defaults
+ * (`moderatorForCreate`).
+ */
+export type ModeratorDraft = {
+  value: NewModerator;
+  /**
+   * The provider, the model and the effort come from the user (Done in the
+   * dialog) or from a template. Until then they follow the start values of
+   * design-m5 14, also start values that change after the wizard opened (the
+   * providers, the defaults, the model list).
+   */
+  fixed: boolean;
+};
+
 export type WizardDraft = {
   name: string;
   brief: string;
@@ -153,12 +136,8 @@ export type WizardDraft = {
   baseBranch: string | null;
   settings: SettingsDraft;
   agents: AgentDraft[];
-  /**
-   * M5: the moderator of a template. `null` or absent: the room gets the
-   * default moderator (`defaultModerator`). The wizard has no moderator step
-   * yet (docs/design-m5.md, section 15.1).
-   */
-  moderator?: NewModerator | null;
+  /** M5: the moderator of the room. A room is never created without it. */
+  moderator: ModeratorDraft;
 };
 
 /** M5: the default name of the moderator (`DEFAULT_MODERATOR_NAME` of the core). */
@@ -171,50 +150,70 @@ export const DEFAULT_MODERATOR_NAME = "moderator";
 export const DEFAULT_MODERATOR_PROMPT = MODERATOR_PROMPT;
 
 /**
- * M5 (docs/design-m5.md, section 13.3): the moderator of a new room until the
- * wizard has its moderator step. The name `moderator`, the first usable
- * provider and the default prompt. `null` when no provider is usable: then
- * no agent is valid either.
+ * The first free name of `moderator`, `moderator-2`, `moderator-3`, … among
+ * `taken` (design-m5 13.4).
  */
-export function defaultModerator(providers: readonly ProviderStatus[]): NewModerator | null {
-  const provider = providers.find((status) => status.usable);
-  if (provider === undefined) return null;
+export function firstFreeModeratorName(taken: readonly string[]): string {
+  if (!taken.includes(DEFAULT_MODERATOR_NAME)) return DEFAULT_MODERATOR_NAME;
+  for (let count = 2; ; count += 1) {
+    const name = `${DEFAULT_MODERATOR_NAME}-${count}`;
+    if (!taken.includes(name)) return name;
+  }
+}
+
+/** The role default of `moderator` in the settings, or `undefined`. */
+export function moderatorRole(defaults: AgentDefaults | undefined) {
+  const roles = defaults?.roles;
+  return roles !== undefined && Object.hasOwn(roles, MODERATOR_ROLE)
+    ? roles[MODERATOR_ROLE]
+    : undefined;
+}
+
+/**
+ * The start moderator of a new room (design-m5 13.3 and 14): the first free
+ * name, the provider of the start values, the default of the CLI (the model
+ * list fills the model and the effort later) and the default prompt. With no
+ * usable provider the provider is `""`: the step shows "Choose a provider."
+ */
+export function startModerator(
+  providers: readonly ProviderStatus[],
+  defaults: AgentDefaults | undefined,
+  agentNames: readonly string[] = [],
+): ModeratorDraft {
   return {
-    name: DEFAULT_MODERATOR_NAME,
-    settings: {
-      provider: provider.id,
-      model: null,
-      effort: null,
-      prompt: DEFAULT_MODERATOR_PROMPT,
-      contextPolicy: null,
-      compactThreshold: null,
+    value: {
+      name: firstFreeModeratorName(agentNames),
+      settings: {
+        provider: moderatorStartProvider(providers, moderatorRole(defaults)),
+        model: null,
+        effort: null,
+        prompt: DEFAULT_MODERATOR_PROMPT,
+        contextPolicy: null,
+        compactThreshold: null,
+      },
     },
+    fixed: false,
   };
 }
 
 /**
- * M5: the moderator that the room of the draft gets: the moderator of the
- * template, else the default moderator. `null` for a draft of an earlier
- * version with a marked agent (that agent is the moderator), or when no
- * provider is usable.
+ * The moderator as `create_room` gets it: the policy and the threshold of
+ * the defaults where the draft has none. `None` would give the built-in
+ * defaults of the core, not the defaults of the user (review of PR #413).
  */
-export function moderatorOf(
-  draft: WizardDraft,
-  providers: readonly ProviderStatus[],
-): NewModerator | null {
-  if (draft.moderator !== undefined && draft.moderator !== null) return draft.moderator;
-  if (draft.agents.some((item) => item.agent.isModerator)) return null;
-  return defaultModerator(providers);
-}
-
-/**
- * M5: the name of the moderator of the draft, or `null`. It does not need a
- * usable provider: an agent cannot have this name in any case.
- */
-export function moderatorName(draft: WizardDraft): string | null {
-  if (draft.moderator !== undefined && draft.moderator !== null) return draft.moderator.name;
-  if (draft.agents.some((item) => item.agent.isModerator)) return null;
-  return DEFAULT_MODERATOR_NAME;
+export function moderatorForCreate(
+  moderator: NewModerator,
+  defaults: AgentDefaults | undefined,
+): NewModerator {
+  const values = defaults ?? BUILT_IN_DEFAULTS;
+  return {
+    ...moderator,
+    settings: {
+      ...moderator.settings,
+      contextPolicy: moderator.settings.contextPolicy ?? values.moderatorPolicy,
+      compactThreshold: moderator.settings.compactThreshold ?? values.compactThreshold,
+    },
+  };
 }
 
 /** The errors of the draft. An agent error has the key of its agent. */
@@ -222,8 +221,10 @@ export type DraftErrors = {
   name?: string;
   repoPath?: string;
   agents?: string;
-  /** M5: an error of the moderator of a template (its name or provider). */
-  moderator?: string;
+  /** M5: the errors of the moderator step. */
+  moderator?: { name?: string; provider?: string };
+  /** M5: the prompts of the room are over the limit (design-m5 12.2). */
+  prompts?: string;
   settings: Partial<Record<SettingKey, string>>;
   agent: Record<number, AgentErrors>;
 };
@@ -236,8 +237,6 @@ export function settingsDraft(settings: RoomSettings): SettingsDraft {
     turnBudget: settings.turnBudget === null ? "" : String(settings.turnBudget),
     duplicateWindowSecs: String(settings.duplicateWindowSecs),
     routingTimeoutSecs: String(settings.routingTimeoutSecs),
-    // M5: no field shows them yet (issues 3.3 and 4.2). The draft keeps the
-    // values.
     moderatorTurnsPerHour: String(settings.moderatorTurnsPerHour),
     waitingPerAgent: String(settings.waitingPerAgent),
   };
@@ -246,12 +245,10 @@ export function settingsDraft(settings: RoomSettings): SettingsDraft {
 /**
  * A new agent with the defaults for new agents (docs/design-m3.md, section
  * 12): the preset, the threshold, and the worktree toggle. The policy stays
- * `null` (the policy of the role): the form shows the default of the role,
- * and `withPolicy` fills it at the submit, because it follows the moderator
- * toggle. With no defaults, the built-in defaults: never Full auto. The worktree is on only when the
- * default is on and `hasGit` is `true` (the room has a git repository). The
- * wizard gives `true` and turns the worktree off when the check of the path
- * finds no repository. Add agent gives `repo?.isGit === true`.
+ * `null` (the policy of the role): Start fills it with `withPolicy`. With no
+ * defaults, the built-in defaults: never Full auto. The worktree is on only
+ * when the default is on and `hasGit` is `true` (the room has a git
+ * repository). Add agent of the members panel gives `repo?.isGit === true`.
  */
 export function emptyAgent(
   provider = "",
@@ -274,18 +271,24 @@ export function emptyAgent(
 }
 
 /**
- * An agent of a template with the defaults where the template has no value:
- * the policy of its role and the threshold. The preset of a template stays.
+ * An agent of a template with the threshold of the defaults where the
+ * template has none. The policy stays `null` (Start fills the policy of the
+ * defaults), and the preset of a template stays. M5: no agent is the
+ * moderator (`get_template` gives a marked agent of an earlier version as
+ * the moderator, design-m5 13.3).
  */
 export function templateAgent(agent: NewAgent, defaults: AgentDefaults): NewAgent {
   return {
     ...agent,
-    contextPolicy: agent.contextPolicy ?? policyFor(agent.isModerator, defaults),
+    isModerator: false,
     compactThreshold: agent.compactThreshold ?? defaults.compactThreshold,
   };
 }
 
-export function emptyDraft(): WizardDraft {
+export function emptyDraft(
+  providers: readonly ProviderStatus[] = [],
+  defaults?: AgentDefaults,
+): WizardDraft {
   return {
     name: "",
     brief: "",
@@ -293,7 +296,7 @@ export function emptyDraft(): WizardDraft {
     baseBranch: null,
     settings: settingsDraft(DEFAULT_ROOM_SETTINGS),
     agents: [],
-    moderator: null,
+    moderator: startModerator(providers, defaults),
   };
 }
 
@@ -303,18 +306,6 @@ export function emptyDraft(): WizardDraft {
  */
 export function isAbsolutePath(path: string): boolean {
   return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
-}
-
-function settingError(text: string, range: SettingRange, optional: boolean): string | null {
-  const trimmed = text.trim();
-  if (trimmed.length === 0) {
-    return optional ? null : "Enter a number.";
-  }
-  const value = Number(trimmed);
-  if (!Number.isInteger(value) || value < range.min || value > range.max) {
-    return `Enter a whole number from ${range.min} to ${range.max}.`;
-  }
-  return null;
 }
 
 function settingsOf(draft: SettingsDraft): RoomSettings {
@@ -331,17 +322,22 @@ function settingsOf(draft: SettingsDraft): RoomSettings {
   };
 }
 
-/** The agent as the core gets it: the text fields trimmed, no empty model. */
-function agentOf(agent: NewAgent): NewAgent {
-  const model = agent.model?.trim() ?? "";
+/** A model as the core gets it: `null`, never an empty text (design-m5 13.4). */
+function modelOf(model: string | null): string | null {
+  const text = model?.trim() ?? "";
+  return text.length === 0 ? null : text;
+}
+
+/** The agent as the core gets it: the text fields trimmed, no empty model, never the moderator. */
+export function agentOf(agent: NewAgent): NewAgent {
   return {
     name: agent.name.trim(),
     role: agent.role.trim(),
     provider: agent.provider,
-    model: model.length === 0 ? null : model,
+    model: modelOf(agent.model),
     effort: agent.effort,
     prompt: agent.prompt.trim(),
-    isModerator: agent.isModerator,
+    isModerator: false,
     worktree: agent.worktree,
     permissionPreset: agent.permissionPreset,
     contextPolicy: agent.contextPolicy,
@@ -349,14 +345,73 @@ function agentOf(agent: NewAgent): NewAgent {
   };
 }
 
+/** The moderator as the core gets it: the name and the prompt trimmed, no empty model. */
+export function moderatorOf(moderator: NewModerator): NewModerator {
+  return {
+    name: moderator.name.trim(),
+    settings: {
+      ...moderator.settings,
+      model: modelOf(moderator.settings.model),
+      prompt: moderator.settings.prompt.trim(),
+    },
+  };
+}
+
 /**
  * The names that an agent of the draft cannot have: the names of the other
- * agents, and (M5) the name of the moderator of the room.
+ * agents, and (M5) the name of the moderator.
  */
-export function otherNames(draft: WizardDraft, key: number): string[] {
+export function otherNames(draft: WizardDraft, key: number | null): string[] {
   const names = draft.agents.filter((item) => item.key !== key).map((item) => item.agent.name);
-  const moderator = moderatorName(draft);
-  return moderator === null ? names : [...names, moderator];
+  return [...names, draft.moderator.value.name];
+}
+
+/** The names that the moderator cannot have: the names of the agents. */
+export function agentNames(draft: WizardDraft): string[] {
+  return draft.agents.map((item) => item.agent.name);
+}
+
+/**
+ * The bytes of the prompts of the room as the core counts them (design-m5
+ * 12.2): each prompt trimmed, as Start sends it. `except`: the key of an
+ * agent whose prompt the dialog counts itself; `"moderator"`: the moderator.
+ */
+export function promptBytes(
+  draft: WizardDraft,
+  except: number | "moderator" | null = null,
+): number {
+  const agents = draft.agents
+    .filter((item) => item.key !== except)
+    .reduce((sum, item) => sum + textBytes(item.agent.prompt.trim()), 0);
+  return except === "moderator"
+    ? agents
+    : agents + textBytes(draft.moderator.value.settings.prompt.trim());
+}
+
+/** The error of the size of the prompts of the room, or `null` (design-m5 15.1). */
+export function promptsError(bytes: number): string | null {
+  return bytes > ROOM_PROMPT_LIMIT_BYTES
+    ? `The prompts of the room have ${kbText(bytes)} KB. The limit is ${ROOM_PROMPT_LIMIT_KB} KB.`
+    : null;
+}
+
+/** The error of the provider of the moderator (design-m5 15.1). */
+export const MODERATOR_PROVIDER_ERROR = "Choose a provider for the moderator.";
+
+/** The errors of the moderator, or `undefined`. */
+export function moderatorErrorsOf(
+  draft: WizardDraft,
+  providers: readonly ProviderStatus[],
+): DraftErrors["moderator"] {
+  const { value } = draft.moderator;
+  const errors: NonNullable<DraftErrors["moderator"]> = {};
+  // A clash with the name of an agent shows at the agent (`otherNames`).
+  const name = agentNameError(value.name);
+  if (name !== null) errors.name = name;
+  if (providerError(value.settings.provider, providers) !== null) {
+    errors.provider = MODERATOR_PROVIDER_ERROR;
+  }
+  return Object.keys(errors).length > 0 ? errors : undefined;
 }
 
 /** Tells if the draft errors have an error. */
@@ -366,6 +421,7 @@ export function draftHasErrors(errors: DraftErrors): boolean {
     errors.repoPath !== undefined ||
     errors.agents !== undefined ||
     errors.moderator !== undefined ||
+    errors.prompts !== undefined ||
     Object.keys(errors.settings).length > 0 ||
     Object.keys(errors.agent).length > 0
   );
@@ -374,7 +430,10 @@ export function draftHasErrors(errors: DraftErrors): boolean {
 /**
  * Checks the draft. `forTemplate`: the room name may be empty, because a
  * template keeps the name only as a suggestion (docs/design-m2.md, section 10).
- * Returns the `NewRoom` when there is no error.
+ * The rules of the moderator, the agent count and the prompt limit apply to
+ * a template too: `save_template` refuses a spec with a moderator that breaks
+ * them (design-m5 13.4, "As built"). Returns the `NewRoom` when there is no
+ * error.
  */
 export function checkDraft(
   draft: WizardDraft,
@@ -397,12 +456,13 @@ export function checkDraft(
     errors.repoPath = "Enter an absolute path, for example /path/to/repository.";
   }
 
+  const moderator = moderatorErrorsOf(draft, providers);
+  if (moderator !== undefined) errors.moderator = moderator;
+
   if (draft.agents.length === 0) {
     errors.agents = "Add one agent or more.";
-  } else if (draft.agents.length > MAX_AGENTS) {
-    errors.agents = `A room has at most ${MAX_AGENTS} agents. Remove ${draft.agents.length - MAX_AGENTS}.`;
-  } else if (draft.agents.filter((item) => item.agent.isModerator).length > 1) {
-    errors.agents = "Only one agent can be the moderator.";
+  } else if (draft.agents.length > MAX_OTHER_AGENTS) {
+    errors.agents = `${AGENT_LIMIT_TEXT} Remove ${draft.agents.length - MAX_OTHER_AGENTS}.`;
   }
 
   for (const item of draft.agents) {
@@ -412,19 +472,10 @@ export function checkDraft(
     }
   }
 
-  // M5: the moderator of a template, by the checks of the core
-  // (`check_new_moderator`). An agent with the name of the moderator has the
-  // error at its own row (`otherNames`).
-  const moderator = moderatorOf(draft, providers);
-  if (draft.moderator !== undefined && draft.moderator !== null) {
-    const found = draft.agents.some((item) => item.agent.isModerator)
-      ? "The room has a moderator. Remove the moderator mark of the agent."
-      : (agentNameError(draft.moderator.name) ??
-        providerError(draft.moderator.settings.provider, providers));
-    if (found !== null) errors.moderator = found;
-  }
+  const prompts = promptsError(promptBytes(draft));
+  if (prompts !== null) errors.prompts = prompts;
 
-  for (const field of SETTING_FIELDS) {
+  for (const field of ROOM_SETTING_FIELDS) {
     const error = settingError(
       draft.settings[field.key],
       SETTINGS_LIMITS[field.key],
@@ -447,10 +498,7 @@ export function checkDraft(
       baseBranch: draft.baseBranch,
       settings: settingsOf(draft.settings),
       agents: draft.agents.map((item) => agentOf(item.agent)),
-      // M5 (docs/design-m5.md, section 13.3): the moderator of the template,
-      // else the default moderator. A spec of an earlier version with a
-      // marked agent keeps that agent as its one moderator.
-      moderator,
+      moderator: moderatorOf(draft.moderator.value),
     },
   };
 }
@@ -460,8 +508,9 @@ export function errorList(draft: WizardDraft, errors: DraftErrors): string[] {
   const list: string[] = [];
   if (errors.name !== undefined) list.push(`Room name: ${errors.name}`);
   if (errors.repoPath !== undefined) list.push(`Repository path: ${errors.repoPath}`);
+  if (errors.moderator?.name !== undefined) list.push(`Moderator: ${errors.moderator.name}`);
+  if (errors.moderator?.provider !== undefined) list.push(errors.moderator.provider);
   if (errors.agents !== undefined) list.push(`Agents: ${errors.agents}`);
-  if (errors.moderator !== undefined) list.push(`Moderator: ${errors.moderator}`);
   draft.agents.forEach((item, index) => {
     const found = errors.agent[item.key];
     if (found === undefined) return;
@@ -470,7 +519,8 @@ export function errorList(draft: WizardDraft, errors: DraftErrors): string[] {
       if (text !== undefined) list.push(`${label}: ${text}`);
     }
   });
-  for (const field of SETTING_FIELDS) {
+  if (errors.prompts !== undefined) list.push(errors.prompts);
+  for (const field of ROOM_SETTING_FIELDS) {
     const text = errors.settings[field.key];
     if (text !== undefined) list.push(`${field.label}: ${text}`);
   }
