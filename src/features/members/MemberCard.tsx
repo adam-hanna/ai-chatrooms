@@ -13,6 +13,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { errorKey, errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
+import { ABOUT_LABEL } from "../agentForm/validate";
 import { ContextActionsPart, ContextMeter, type MemberM3Calls } from "./ContextControls";
 import {
   canDeleteWorktree,
@@ -147,6 +148,10 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
   // repository access, and an earlier worktree has its own line), the
   // working directory.
   const moreFacts: Fact[] = [
+    // Issue #428: the description that the other agents read.
+    ...(member.about.length === 0
+      ? []
+      : [{ term: ABOUT_LABEL, value: member.about, untrusted: true }]),
     ...(route === null ? [] : [{ term: "Route", value: route.text }]),
     ...(member.isModerator ? [] : facts),
     ...(member.cwd === null || member.isModerator

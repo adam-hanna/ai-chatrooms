@@ -74,7 +74,8 @@ export const MODERATOR_STEP_HINT =
 export const NO_AGENTS_TEXT = "No agents yet. Add one agent or more.";
 
 /** The hint of the agent step (design-m5 15.1). */
-export const AGENT_STEP_HINT = "Each agent gets the prompts of the other agents.";
+export const AGENT_STEP_HINT =
+  "Each agent sees the name, the role and the description of the other agents. The moderator also gets their prompts.";
 
 /** The model of a summary row: the ID, or "Provider default" (design-m5 15.1). */
 export function rowModel(model: string | null): string {

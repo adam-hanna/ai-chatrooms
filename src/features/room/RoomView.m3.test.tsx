@@ -93,6 +93,7 @@ describe("MembersPanel", () => {
   test("gets the read of the current settings for the Edit dialog", async () => {
     const settings = {
       role: "r",
+      about: "",
       prompt: "p",
       model: null,
       effort: null,

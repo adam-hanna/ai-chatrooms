@@ -24,6 +24,7 @@ import { AgentDialog } from "../agentForm/AgentDialog";
 import type { RulesApi } from "../agentForm/AgentForm";
 import { otherPromptBytes } from "../agentForm/promptSize";
 import { agentRolePreset } from "../agentForm/rolePresets";
+import { trimAbout } from "../agentForm/validate";
 import { Modal } from "../roomSettings/Modal";
 import { agentOfMember, BUILT_IN_DEFAULTS, settingsOf, thresholdError } from "./agentSettings";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
@@ -257,6 +258,7 @@ export function moderatorOfMember(member: MemberView, prompt: string): NewModera
       provider: member.provider ?? "",
       model: member.model,
       effort: member.effort,
+      about: member.about,
       prompt,
       contextPolicy: member.contextPolicy,
       compactThreshold: member.compactThreshold,
@@ -290,6 +292,7 @@ function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element 
         settings: {
           ...settings,
           model: modelOf(settings.model),
+          about: trimAbout(settings.about),
           prompt: blankToEmpty(settings.prompt),
         },
       });
@@ -297,6 +300,7 @@ function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element 
       // The role and the preset of the moderator do not change (section 13.7).
       await props.onEdit(member.id, {
         role: member.role,
+        about: trimAbout(settings.about),
         prompt: blankToEmpty(settings.prompt),
         model: modelOf(settings.model),
         effort: settings.effort,

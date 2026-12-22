@@ -740,6 +740,7 @@ fn agent(
     worktree: bool,
 ) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: role_of(name).to_owned(),
         provider: ProviderId::from(provider),

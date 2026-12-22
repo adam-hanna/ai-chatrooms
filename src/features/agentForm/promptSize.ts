@@ -45,5 +45,10 @@ export function roomPromptLine(bytes: number): string {
   return `Prompts of the room: ${kbText(bytes)} of ${ROOM_PROMPT_LIMIT_KB} KB.`;
 }
 
-/** The first line under the prompt of each dialog. */
-export const PROMPT_SHARED_NOTE = "Each agent of the room gets this prompt.";
+/**
+ * The first line under the prompt of each dialog. Issue #428: the card of
+ * the moderator holds each prompt; an ordinary agent gets a prompt of
+ * another member only from `members(prompts: true)`.
+ */
+export const PROMPT_SHARED_NOTE =
+  "The moderator sees this prompt. Each agent can read it with the members tool.";

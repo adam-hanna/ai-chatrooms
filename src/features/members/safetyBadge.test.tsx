@@ -49,6 +49,7 @@ const PRESETS = {
 const NEW_AGENT: NewAgent = {
   name: "impl",
   role: "implementer",
+  about: "",
   provider: "provider-a",
   model: null,
   effort: null,

@@ -230,6 +230,7 @@ fn room_spec(room: Room, members: &[Member]) -> NewRoom {
             Some(NewAgent {
                 name: member.name.clone(),
                 role: member.role.clone(),
+                about: member.about.clone(),
                 // The human has no provider, so it is not an agent here.
                 provider: member.provider.clone()?,
                 model: member.model.clone(),
@@ -270,6 +271,7 @@ mod tests {
 
     fn agent(name: &str, is_moderator: bool) -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: name.into(),
             role: if is_moderator {
                 MODERATOR_ROLE
@@ -311,6 +313,7 @@ mod tests {
         let moderator = NewModerator {
             name: "moderator".into(),
             settings: ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from("fake"),
                 model: None,
                 effort: None,
@@ -334,6 +337,7 @@ mod tests {
         let moderator = |prompt: String| NewModerator {
             name: "moderator".into(),
             settings: ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from("fake"),
                 model: None,
                 effort: None,
@@ -396,6 +400,7 @@ mod tests {
 
     fn member(name: &str, is_moderator: bool) -> Member {
         Member {
+            about: String::new(),
             id: crate::model::MemberId::from(name),
             room_id: RoomId::from("r"),
             name: name.into(),

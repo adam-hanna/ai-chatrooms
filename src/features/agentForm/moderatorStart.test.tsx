@@ -83,6 +83,7 @@ const MODERATOR: NewModerator = {
     provider: "p-plain",
     model: null,
     effort: null,
+    about: "",
     prompt: "Decide.",
     contextPolicy: null,
     compactThreshold: null,

@@ -177,6 +177,7 @@ async fn room(
         agents: agents
             .iter()
             .map(|(name, provider)| NewAgent {
+                about: String::new(),
                 name: (*name).to_owned(),
                 role: "worker".to_owned(),
                 provider: ProviderId::from(*provider),
@@ -197,6 +198,7 @@ async fn room(
         moderator: Some(ai_chatrooms::model::NewModerator {
             name: "moderator".to_owned(),
             settings: ai_chatrooms::model::ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from(agents[0].1),
                 model: None,
                 effort: None,

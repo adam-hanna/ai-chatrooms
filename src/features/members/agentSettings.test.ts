@@ -23,6 +23,7 @@ describe("a member in the form", () => {
     const value = agentOfMember(
       member("impl", {
         role: "implementer",
+        about: "Writes the parser.",
         model: "m",
         effort: "high",
         permissionPreset: "ask",
@@ -35,6 +36,7 @@ describe("a member in the form", () => {
     expect(value).toEqual({
       name: "impl",
       role: "implementer",
+      about: "Writes the parser.",
       provider: "provider-a",
       model: "m",
       effort: "high",

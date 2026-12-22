@@ -143,6 +143,7 @@ async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
 
 fn new_agent(name: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.into(),
         role: "implementer".into(),
         provider: ProviderId::from("fake"),
@@ -187,6 +188,7 @@ impl Harness {
             moderator: moderated.then(|| NewModerator {
                 name: LEAD.into(),
                 settings: ModeratorSettings {
+                    about: String::new(),
                     provider: ProviderId::from("fake"),
                     model: None,
                     effort: None,

@@ -245,6 +245,7 @@ impl Harness {
 
 fn agent(name: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.into(),
         role: format!("the role of {name}"),
         provider: ProviderId::from("test-provider"),
@@ -537,7 +538,8 @@ async fn a_new_role_or_prompt_comes_once_in_the_you_block_and_the_role_reaches_t
 
     // A prompt change alone gives the block. M5 (`docs/design-m5.md`,
     // section 12.3): it also changes the roster, but the reader gets its own
-    // prompt only in the [you] block; the other agent gets the prompt.
+    // prompt only in the [you] block. Issue #428: the other agent is not the
+    // moderator, so it gets the description of the entry and no prompt.
     h.edit(&room, "impl", |s| s.prompt = "only the prompt".into())
         .await;
     let batch = h.turn(&room, "impl", "i3").await;
@@ -546,13 +548,13 @@ async fn a_new_role_or_prompt_comes_once_in_the_you_block_and_the_role_reaches_t
     assert!(roster.iter().all(|entry| entry.prompt.is_none()));
     h.finish(&room, "impl", "i3").await;
     let other = h.turn(&room, "review", "r1").await;
-    let prompts: Vec<_> = other
-        .roster
-        .expect("a roster line")
-        .into_iter()
-        .filter_map(|entry| Some((entry.name, entry.prompt?)))
+    let roster = other.roster.expect("a roster line");
+    let abouts: Vec<_> = roster
+        .iter()
+        .filter_map(|entry| Some((entry.name.as_str(), entry.about.as_deref()?)))
         .collect();
-    assert_eq!(prompts, [("impl".to_owned(), "only the prompt".to_owned())]);
+    assert_eq!(abouts, [("impl", "")]);
+    assert!(roster.iter().all(|entry| entry.prompt.is_none()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

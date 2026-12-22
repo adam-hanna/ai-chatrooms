@@ -161,6 +161,7 @@ impl Harness {
 
 fn agent(name: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: format!("the {name}"),
         provider: ProviderId::from(PROVIDER_A),
@@ -922,6 +923,7 @@ fn new_moderator(name: &str, provider: &str) -> NewModerator {
     NewModerator {
         name: name.to_owned(),
         settings: ModeratorSettings {
+            about: String::new(),
             provider: ProviderId::from(provider),
             model: None,
             effort: None,

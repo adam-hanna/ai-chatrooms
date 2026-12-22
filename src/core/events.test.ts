@@ -34,6 +34,7 @@ const MEMBER: MemberView = {
   name: "impl",
   kind: "agent",
   role: "implementer",
+  about: "",
   provider: "p",
   model: null,
   effort: null,

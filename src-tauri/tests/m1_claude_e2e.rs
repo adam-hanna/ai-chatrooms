@@ -220,6 +220,7 @@ impl Harness {
             brief: String::new(),
             repo_path: self.path("repo").to_string_lossy().into_owned(),
             agents: vec![NewAgent {
+                about: String::new(),
                 name: AGENT.to_owned(),
                 role: "the reviewer".to_owned(),
                 provider: ProviderId::from(PROVIDER_ID),
@@ -237,6 +238,7 @@ impl Harness {
             moderator: Some(ai_chatrooms::model::NewModerator {
                 name: "moderator".to_owned(),
                 settings: ai_chatrooms::model::ModeratorSettings {
+                    about: String::new(),
                     provider: ProviderId::from(MODERATOR_PROVIDER),
                     model: None,
                     effort: None,

@@ -58,6 +58,9 @@ struct MemberJson<'a> {
     id: &'a str,
     name: &'a str,
     role: &'a str,
+    /// The description of an agent for the other members (issue #428),
+    /// empty when it has none; `None` for the human.
+    about: Option<&'a str>,
     kind: &'static str,
     is_moderator: bool,
     provider: Option<&'a str>,
@@ -271,6 +274,7 @@ impl Writer for JsonWriter {
                     id: member.id.as_str(),
                     name: &member.name,
                     role: &member.role,
+                    about: (member.kind != MemberKind::Human).then_some(member.about.as_str()),
                     kind: member.kind.as_str(),
                     is_moderator: member.is_moderator,
                     provider: member.provider.as_ref().map(|provider| provider.as_str()),

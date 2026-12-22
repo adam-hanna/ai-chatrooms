@@ -16,7 +16,12 @@ import type { Route } from "./Route";
 /**
  * A member as the UI shows it. `member://changed` carries the full value.
  */
-export type MemberView = { id: MemberId, roomId: RoomId, name: string, kind: MemberKind, role: string, provider: ProviderId | null, model: string | null, effort: Effort | null, permissionPreset: PermissionPreset | null, state: MemberState, error: MemberError | null, route: Route | null, 
+export type MemberView = { id: MemberId, roomId: RoomId, name: string, kind: MemberKind, role: string, 
+/**
+ * The description of the agent for the other members (issue #428).
+ * Empty: none.
+ */
+about: string, provider: ProviderId | null, model: string | null, effort: Effort | null, permissionPreset: PermissionPreset | null, state: MemberState, error: MemberError | null, route: Route | null, 
 /**
  * The count of deliveries to this member in `pending`.
  */

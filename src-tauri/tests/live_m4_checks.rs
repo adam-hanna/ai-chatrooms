@@ -3339,6 +3339,7 @@ impl L5 {
         let agents = [CLAUDE, CODEX]
             .into_iter()
             .map(|provider| NewAgent {
+                about: String::new(),
                 name: format!("l5-{provider}"),
                 role: "a test agent".to_owned(),
                 provider: ProviderId::from(provider),
@@ -3370,6 +3371,7 @@ impl L5 {
                 moderator: Some(ai_chatrooms::model::NewModerator {
                     name: "l5-moderator".to_owned(),
                     settings: ai_chatrooms::model::ModeratorSettings {
+                        about: String::new(),
                         provider: ProviderId::from(CLAUDE),
                         model: None,
                         effort: None,

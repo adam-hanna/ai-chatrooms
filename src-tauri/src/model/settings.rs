@@ -148,6 +148,10 @@ pub fn clamp_compact_threshold(value: f64) -> u8 {
 #[serde(rename_all = "camelCase")]
 pub struct AgentSettings {
     pub role: String,
+    /// The description of the agent for the other members (issue #428).
+    /// Absent in the JSON of an earlier version: empty.
+    #[serde(default)]
+    pub about: String,
     pub prompt: String,
     /// `None`: the default of the CLI.
     pub model: Option<String>,
@@ -165,6 +169,7 @@ impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             role: String::new(),
+            about: String::new(),
             prompt: String::new(),
             model: None,
             effort: None,

@@ -584,6 +584,7 @@ fn room_row(id: &str, name: &str, brief: &str, repo: Option<&str>, created_at: i
 
 fn human_row(id: &str, room: &str) -> Member {
     Member {
+        about: String::new(),
         id: MemberId::from(id),
         room_id: RoomId::from(room),
         name: "human".into(),
@@ -615,6 +616,7 @@ fn human_row(id: &str, room: &str) -> Member {
 
 fn agent_row(id: &str, name: &str, role: &str, status: MemberStatus) -> Member {
     Member {
+        about: String::new(),
         id: MemberId::from(id),
         room_id: RoomId::from(ROOM),
         name: name.into(),

@@ -350,10 +350,19 @@ pub struct RosterEntry {
     pub role: String,
     pub kind: MemberKind,
     pub is_moderator: bool,
-    /// M5 (`docs/design-m5.md`, sections 6.4 and 12.3): `Some` when the
-    /// prompt of this member is new for the reader of the input: the
-    /// member is another active agent with `roster_at > seen.roster` of
-    /// the reader. Always `None` in a catch-up.
+    /// Issue #428 (`docs/design-m5.md`, sections 11.3 and 12.3): `Some`
+    /// when the entry of this member is new for the reader of the input:
+    /// the member is another active agent with `roster_at > seen.roster`
+    /// of the reader (its join, a new role, a new description, a new
+    /// prompt, or a replace of the moderator). The text is the
+    /// description of the member, empty when it has none. Always `None` in
+    /// a catch-up.
+    pub about: Option<String>,
+    /// M5 (`docs/design-m5.md`, sections 6.4 and 12.3): the prompt of a
+    /// member whose entry is new for the reader (`about` is `Some`), only
+    /// when the reader is the moderator (issue #428: an ordinary agent gets
+    /// no prompt of another member in its turn input). Always `None` in a
+    /// catch-up.
     pub prompt: Option<String>,
 }
 
@@ -515,7 +524,7 @@ pub enum HubError {
     RefusedBefore { seq: Seq },
     /// The prompt limit of a room (section 12.2).
     #[error(
-        "the prompts of the room have {bytes} bytes; the limit is {limit}. Each agent reads each prompt: make a prompt shorter"
+        "the prompts of the room have {bytes} bytes; the limit is {limit}. The moderator reads each prompt: make a prompt shorter"
     )]
     RosterTooLarge { bytes: usize, limit: usize },
     /// A bus call of a session that was replaced (section 10.2).
@@ -951,6 +960,7 @@ pub(crate) fn test_moderator(name: &str) -> NewModerator {
     NewModerator {
         name: name.to_owned(),
         settings: crate::model::ModeratorSettings {
+            about: String::new(),
             provider: crate::model::ProviderId::from("test-provider"),
             model: None,
             effort: None,
@@ -1295,7 +1305,7 @@ mod tests {
                     bytes: 70_000,
                     limit: 65_536,
                 },
-                "the prompts of the room have 70000 bytes; the limit is 65536. Each agent reads each prompt: make a prompt shorter",
+                "the prompts of the room have 70000 bytes; the limit is 65536. The moderator reads each prompt: make a prompt shorter",
             ),
             (
                 HubError::SessionReplaced,
@@ -1346,6 +1356,7 @@ mod tests {
         let moderator = NewModerator {
             name: "moderator".into(),
             settings: ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from("p"),
                 model: None,
                 effort: None,
@@ -1431,6 +1442,7 @@ mod tests {
         );
         let member = NewMember {
             agent: NewAgent {
+                about: String::new(),
                 name: "a".into(),
                 role: String::new(),
                 provider: ProviderId::from("p"),

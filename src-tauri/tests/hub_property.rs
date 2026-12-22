@@ -785,6 +785,7 @@ impl Harness {
             agents: agents
                 .iter()
                 .map(|agent| NewAgent {
+                    about: String::new(),
                     name: agent.clone(),
                     role: "worker".to_owned(),
                     provider: ProviderId::from("test-provider"),
@@ -805,6 +806,7 @@ impl Harness {
             moderator: Some(NewModerator {
                 name: MODERATOR_NAME.to_owned(),
                 settings: ModeratorSettings {
+                    about: String::new(),
                     provider: ProviderId::from("test-provider"),
                     model: None,
                     effort: None,
@@ -854,6 +856,7 @@ impl Harness {
         moderator: bool,
     ) -> (RoomId, MemberId, Vec<MemberId>) {
         let agent = |name: &str, is_moderator: bool| NewAgent {
+            about: String::new(),
             name: name.to_owned(),
             role: if is_moderator { "moderator" } else { "worker" }.to_owned(),
             provider: ProviderId::from("test-provider"),
@@ -6074,6 +6077,9 @@ struct Model2 {
     roster_at: Vec<u32>,
     roles: Vec<String>,
     prompts: Vec<String>,
+    /// Issue #428 (review of PR #430): the stored description of each
+    /// agent, as `stored_about` of the hub gives it.
+    abouts: Vec<String>,
     /// M5 (issue 5.2): `seen.roster` of each agent, as the rules of
     /// design-m2 7.1, design-m3 8.5 and `docs/design-m5.md`, section 13.4
     /// give it. The roster delta of a batch reads it.
@@ -6565,6 +6571,7 @@ impl Runner2 {
             roster_at: vec![0; n],
             roles,
             prompts: vec![String::new(); n],
+            abouts: vec![String::new(); n],
             seen_roster: vec![roster_rev; n],
             replace_count: vec![0; n],
             human_at: n,
@@ -8024,13 +8031,19 @@ impl Runner2 {
     /// human), then each added agent.
     fn check_roster(&self, agent: usize, roster: &[RosterEntry], seen: u32) {
         let model = &self.model;
-        let entry = |other: usize| RosterEntry {
-            name: self.names[other].clone(),
-            role: model.roles[other].clone(),
-            kind: MemberKind::Agent,
-            is_moderator: model.gate.moderator == Some(other),
-            prompt: (other != agent && model.roster_at[other] > seen)
-                .then(|| model.prompts[other].clone()),
+        // Issue #428: each new entry has its description; only the
+        // moderator gets the prompt.
+        let reader_moderates = model.gate.moderator == Some(agent);
+        let entry = |other: usize| {
+            let changed = other != agent && model.roster_at[other] > seen;
+            RosterEntry {
+                about: changed.then(|| model.abouts[other].clone()),
+                name: self.names[other].clone(),
+                role: model.roles[other].clone(),
+                kind: MemberKind::Agent,
+                is_moderator: model.gate.moderator == Some(other),
+                prompt: (changed && reader_moderates).then(|| model.prompts[other].clone()),
+            }
         };
         let human = roster
             .iter()
@@ -9429,7 +9442,8 @@ impl Runner2 {
     }
 
     /// An Edit (section 10.1): a new role or a new prompt adds
-    /// `roster_rev + 1` (M5) and `prompt_rev + 1`.
+    /// `roster_rev + 1` (M5) and `prompt_rev + 1`. A new description adds
+    /// `roster_rev + 1` only (issue #428).
     async fn edit(&mut self, agent: usize, change: u8) {
         let members = self.h.store().members(&self.room).await.unwrap();
         let old = members
@@ -9439,9 +9453,11 @@ impl Runner2 {
             .agent_settings();
         let mut new = old.clone();
         let tag = self.m3.next("edit");
-        match change % 5 {
+        match change % 6 {
             0 => new.role = format!("role {tag}"),
             1 => new.prompt = format!("prompt {tag}"),
+            // Issue #428: with white space, which the hub trims.
+            5 => new.about = format!("\tabout {tag} "),
             2 => new.model = old.model.is_none().then(|| "m-1".to_owned()),
             3 => {
                 new.context_policy = match old.context_policy {
@@ -9476,21 +9492,37 @@ impl Runner2 {
         let after = self.revs(agent).await;
         let role = new.role != old.role;
         let prompt = new.prompt != old.prompt;
-        if role || prompt {
+        let about = new.about.trim() != old.about;
+        if role || prompt || about {
             let model = &mut self.model;
             model.roster_rev += 1;
             model.roster_at[agent] = model.roster_rev;
             model.roles[agent].clone_from(&new.role);
             model.prompts[agent].clone_from(&new.prompt);
+            model.abouts[agent] = new.about.trim().to_owned();
         }
+        let stored = self.h.store().members(&self.room).await.unwrap();
+        let row = stored
+            .iter()
+            .find(|member| member.id == self.agents[agent])
+            .unwrap();
+        assert_eq!(
+            row.about, self.model.abouts[agent],
+            "{}: the stored description after the Edit",
+            self.step
+        );
         assert_eq!(
             [
                 after.current[0] - before.current[0],
                 after.current[2] - before.current[2]
             ],
             // M5 (`docs/design-m5.md`, section 12.3): a new prompt also adds
-            // 1 to `roster_rev`.
-            [u32::from(role || prompt), u32::from(role || prompt)],
+            // 1 to `roster_rev`. Issue #428: a new description adds 1 to
+            // `roster_rev` only.
+            [
+                u32::from(role || prompt || about),
+                u32::from(role || prompt)
+            ],
             "{}: the roster and prompt revisions after the Edit",
             self.step
         );
@@ -9687,6 +9719,7 @@ impl Runner2 {
         let name = format!("a{index}");
         let member = NewMember {
             agent: NewAgent {
+                about: String::new(),
                 name: name.clone(),
                 role: "worker".to_owned(),
                 provider: ProviderId::from("test-provider"),
@@ -9741,6 +9774,7 @@ impl Runner2 {
         model.joined.push(model.gate.len() + 1);
         model.roles.push("worker".to_owned());
         model.prompts.push(String::new());
+        model.abouts.push(String::new());
         self.m3.sessions.push(Vec::new());
         self.m3.adopt.push(Some(vendor));
         self.check(&[]).await;
@@ -10558,7 +10592,7 @@ impl Runner2 {
         // the moderator of M2 with the settings of its row (section 13.6).
         self.model.gate.convert_human();
         if moderator.is_some() {
-            self.set_moderator_model(String::new());
+            self.set_moderator_model(String::new(), String::new());
         }
         // `recover` sets each agent of a running room to `starting`.
         for agent in self.model.active_agents() {
@@ -10576,7 +10610,7 @@ impl Runner2 {
     /// The supervisor starts an actor (an add) or a new one (a replace),
     /// which claims. Returns the moderator and `true` for a replace. The
     /// caller adds the member ID of an add.
-    fn set_moderator_model(&mut self, prompt: String) -> (usize, bool) {
+    fn set_moderator_model(&mut self, prompt: String, about: String) -> (usize, bool) {
         let replace = self.model.gate.active_moderator().is_some();
         let model = &mut self.model;
         model.roster_rev += 1;
@@ -10584,6 +10618,7 @@ impl Runner2 {
         if replace {
             model.replace_count[moderator] += 1;
             model.prompts[moderator] = prompt;
+            model.abouts[moderator] = about;
         } else {
             model.open.push(VecDeque::new());
             model.last_turn_depth.push(None);
@@ -10593,6 +10628,7 @@ impl Runner2 {
             model.roster_at.push(0);
             model.roles.push("moderator".to_owned());
             model.prompts.push(prompt);
+            model.abouts.push(about);
             model.seen_roster.push(0);
             model.replace_count.push(0);
             model.joined.push(0);
@@ -10624,6 +10660,8 @@ impl Runner2 {
                 None => MODERATOR_NAME.to_owned(),
             },
             settings: ModeratorSettings {
+                // Issue #428: with white space, which the hub trims.
+                about: format!(" moderator about {}\n", self.moderator_prompts),
                 provider: ProviderId::from("test-provider"),
                 model: None,
                 effort: None,
@@ -10638,13 +10676,15 @@ impl Runner2 {
     async fn set_moderator(&mut self) {
         let spec = self.moderator_spec();
         let prompt = spec.settings.prompt.clone();
+        // The hub stores the trimmed description (issue #428).
+        let about = spec.settings.about.trim().to_owned();
         let answer = self.h.hub.set_moderator(self.room.clone(), spec).await;
         if self.model.state == RoomState::Closed {
             self.refused(answer, "InvalidRoomState(closed)").await;
             return;
         }
         let view = self.accepted(answer);
-        let (moderator, replace) = self.set_moderator_model(prompt);
+        let (moderator, replace) = self.set_moderator_model(prompt, about);
         if replace {
             assert_eq!(
                 view.id, self.agents[moderator],

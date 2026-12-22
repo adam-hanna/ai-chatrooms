@@ -400,6 +400,7 @@ impl Harness {
 
 fn agent(name: &str, provider: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: format!("the {name}"),
         provider: ProviderId::from(provider),
@@ -418,6 +419,7 @@ fn moderator(name: &str, provider: &str) -> NewModerator {
     NewModerator {
         name: name.to_owned(),
         settings: ModeratorSettings {
+            about: String::new(),
             provider: ProviderId::from(provider),
             model: Some(FAKE_MODEL.to_owned()),
             effort: Some(Effort::Low),
@@ -752,6 +754,8 @@ const REASON_REFUSE: &str = "That is off the brief.";
 const REASON_REDIRECT: &str = "tester owns the test plan.";
 const TESTER_DONE: &str = "tester: the test plan is ready.";
 const NEW_REV_PROMPT: &str = "agent-prompt-of-rev, version 2: review the parser and the totals.";
+/// The new description of `rev` in step 7 (issue #428).
+const NEW_REV_ABOUT: &str = "Reviews the parser and the totals.";
 
 // The first prompt of each session is the first turn of the start
 // (`templates/first_turn.txt`): `first_turn` of each script does nothing.
@@ -900,22 +904,16 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     assert_eq!(cfg.effort, Some(Effort::Low));
     assert!(std::fs::read_dir(&cfg.cwd).unwrap().next().is_none());
     assert!(h.workspace_calls().is_empty(), "{:?}", h.workspace_calls());
-    // The card of each agent holds the full prompt of each other agent
-    // between the fence lines; the moderator reads the same roster.
+    // Issue #428: the card of an agent names each other agent with its role
+    // and holds no prompt of another member; the card of the moderator holds
+    // the full prompt of each agent between the fence lines.
     let impl_card = last_launch(&h.a, &impl_id).instructions;
     let rev_card = last_launch(&h.b, &rev_id).instructions;
-    assert!(
-        has_member_block(&impl_card, REV, &prompt_of(REV)),
-        "{impl_card}"
-    );
-    assert!(
-        has_member_block(&impl_card, MOD, &prompt_of(MOD)),
-        "{impl_card}"
-    );
-    assert!(
-        has_member_block(&rev_card, IMPL, &prompt_of(IMPL)),
-        "{rev_card}"
-    );
+    for (card, other) in [(&impl_card, REV), (&impl_card, MOD), (&rev_card, IMPL)] {
+        assert!(card.contains(&format!("\n- \"{other}\" (")), "{card}");
+        assert!(!card.contains(&prompt_of(other)), "{card}");
+        assert!(!card.contains(&format!(" member \"{other}\"")), "{card}");
+    }
     assert!(has_member_block(&cfg.instructions, IMPL, &prompt_of(IMPL)));
     assert!(has_member_block(&cfg.instructions, REV, &prompt_of(REV)));
     assert!(!has_member_block(&impl_card, IMPL, &prompt_of(IMPL)));
@@ -1510,12 +1508,18 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     sql_write(&h.data, &counted(-1)).await;
     assert_eq!(messages(&core, &room).await.len(), last);
     // The replace is a new roster entry of the moderator (section 12.3):
-    // the next input of impl has its block.
+    // the next input of impl has its description line. Issue #428: impl is
+    // not the moderator, so the input holds no prompt of another member.
     let impl_from = prompts(&h.a, &impl_id).len();
     post(&core, &room, IMPL, "The moderator was replaced.").await;
     let input = h.next_prompt(&core, &room, P_A, &impl_id, impl_from).await;
-    assert!(has_member_block(&input, MOD, &prompt_of(MOD)), "{input}");
-    assert!(input.contains("The prompt of 1 member is new."), "{input}");
+    assert!(
+        input.contains("\n[member descriptions] 1 member has a new entry."),
+        "{input}"
+    );
+    assert!(input.contains(&format!("\n- \"{MOD}\"")), "{input}");
+    assert!(!input.contains("[member prompts]"), "{input}");
+    assert!(!input.contains(&prompt_of(MOD)), "{input}");
     h.wait_state(&core, &room, IMPL, MemberState::Idle).await;
 
     // -- Step 7: a prompt edit reaches each other agent one time.
@@ -1527,6 +1531,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         rev_id.clone(),
         ai_chatrooms::model::AgentSettings {
             prompt: NEW_REV_PROMPT.to_owned(),
+            about: NEW_REV_ABOUT.to_owned(),
             ..settings
         },
     )
@@ -1548,8 +1553,30 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         })
         .await;
     }
-    for (fake, id, from) in [(&h.a, &impl_id, impl_from), (&h.b, &mod_id, mod_from)] {
-        let later: Vec<String> = prompts(fake, id)[from..].to_vec();
+    // Issue #428: impl gets the new description one time, and no prompt.
+    let later: Vec<String> = prompts(&h.a, &impl_id)[impl_from..].to_vec();
+    let described: Vec<&String> = later
+        .iter()
+        .filter(|text| text.contains("[member descriptions]"))
+        .collect();
+    assert_eq!(described.len(), 1, "{later:#?}");
+    assert!(
+        described[0].contains(&format!("\n- \"{REV}\": \"{NEW_REV_ABOUT}\"\n")),
+        "{}",
+        described[0]
+    );
+    assert!(later.iter().all(|text| !text.contains("[member prompts]")));
+    assert!(later.iter().all(|text| !text.contains(NEW_REV_PROMPT)));
+    // The moderator gets the description and the new prompt one time.
+    {
+        let later: Vec<String> = prompts(&h.b, &mod_id)[mod_from..].to_vec();
+        assert_eq!(
+            later
+                .iter()
+                .map(|text| text.matches(NEW_REV_ABOUT).count())
+                .sum::<usize>(),
+            1
+        );
         let with_block: Vec<&String> = later
             .iter()
             .filter(|text| text.contains("[member prompts]"))

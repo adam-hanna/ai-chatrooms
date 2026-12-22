@@ -35,6 +35,31 @@ const MAX_ECHOED_PATH_CHARS: usize = 200;
 /// section 13.3). The role goes into the roster line of each agent.
 pub const MAX_ROLE_CHARS: usize = 200;
 
+/// The longest description of an agent ("About this agent"), in characters
+/// (issue #428; `docs/design-m5.md`, section 11.1). The description goes
+/// into the card of each other agent, into its turn input after a change,
+/// and into each row of `members`. The limit keeps the largest answer of
+/// `members(prompts: true)` within the margin of issue #415 (the test
+/// `the_largest_members_answer_fits_in_the_result_limit` of
+/// `bus_mcp/tools.rs`): 12 agents with descriptions of 300 characters of 4
+/// bytes add about 14 500 bytes of JSON. The hub refuses a longer text and
+/// never cuts it. The limit counts the text that the hub stores
+/// ([`stored_about`]).
+pub const MAX_ABOUT_CHARS: usize = 300;
+
+/// The description that the hub stores for `about` (issue #428): the text
+/// with no white space at its start and its end (`str::trim`). This is the
+/// one trim rule of the description. The hub applies it at each write
+/// (create, add, Edit, `SetModerator`), and the limit and the character
+/// checks count the trimmed text. So the card, the turn input, the
+/// `members` row and the export show the stored text with no change, and
+/// the form counts the same characters (`trimAbout` of
+/// `src/features/agentForm/validate.ts`).
+#[must_use]
+pub fn stored_about(about: &str) -> String {
+    about.trim().to_owned()
+}
+
 /// The largest prompt of an agent, in bytes: the body limit (section 13.3).
 /// The prompt goes into the protocol card and into the `[you]` block.
 pub const MAX_PROMPT_BYTES: usize = MAX_BODY_BYTES;
@@ -180,7 +205,8 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
     let mut names = HashSet::with_capacity(spec.agents.len());
     for agent in &spec.agents {
         check_agent_name(&agent.name)?;
-        check_agent_texts(Some(&agent.name), &agent.role, &agent.prompt).map_err(invalid_room)?;
+        check_agent_texts(Some(&agent.name), &agent.role, &agent.about, &agent.prompt)
+            .map_err(invalid_room)?;
         if !names.insert(agent.name.as_str()) {
             return Err(invalid_room(format!(
                 "two agents have the name \"{}\"; give each agent a different name",
@@ -368,7 +394,8 @@ pub fn check_set_moderator<'a>(
 ) -> Result<Option<&'a Member>, HubError> {
     let settings = &moderator.settings;
     check_moderator_settings(moderator)?;
-    check_agent_texts(Some(&moderator.name), "", &settings.prompt).map_err(invalid_room)?;
+    check_agent_texts(Some(&moderator.name), "", &settings.about, &settings.prompt)
+        .map_err(invalid_room)?;
     let current = roster.iter().find(|member| {
         member.kind == MemberKind::Agent && member.removed_at.is_none() && member.is_moderator
     });
@@ -442,7 +469,13 @@ pub fn check_new_moderator(spec: &NewRoom) -> Result<(), HubError> {
         )));
     }
     check_moderator_settings(moderator)?;
-    check_agent_texts(Some(&moderator.name), "", &moderator.settings.prompt).map_err(invalid_room)
+    check_agent_texts(
+        Some(&moderator.name),
+        "",
+        &moderator.settings.about,
+        &moderator.settings.prompt,
+    )
+    .map_err(invalid_room)
 }
 
 /// The provider and the model of a moderator, the same rules at a create
@@ -595,7 +628,8 @@ pub fn validate_new_member(
 ) -> Result<(), HubError> {
     let agent = &member.agent;
     check_agent_name(&agent.name)?;
-    check_agent_texts(Some(&agent.name), &agent.role, &agent.prompt).map_err(invalid_room)?;
+    check_agent_texts(Some(&agent.name), &agent.role, &agent.about, &agent.prompt)
+        .map_err(invalid_room)?;
     if agent.provider.as_str().trim().is_empty() {
         return Err(invalid_room(format!(
             "the agent \"{}\" has no provider; select a provider",
@@ -857,18 +891,32 @@ fn check_urgent(
     Ok(())
 }
 
-/// The size limits of the role and the prompt of an agent
-/// (`docs/design-m4.md`, section 13.3), and the characters that a body
-/// cannot have ([`refused`]; issue #415): the JSON of a control character is
-/// 6 bytes, so a prompt of them would pass the size of the largest answer
-/// of `members(prompts: true)`. The error text names the field, the agent
-/// when `name` is given, and the limit or the characters.
-fn check_agent_texts(name: Option<&str>, role: &str, prompt: &str) -> Result<(), String> {
+/// The size limits of the role, the description and the prompt of an agent
+/// (`docs/design-m4.md`, section 13.3; issue #428), and the characters that
+/// a body cannot have ([`refused`]; issue #415): the JSON of a control
+/// character is 6 bytes, so a prompt of them would pass the size of the
+/// largest answer of `members(prompts: true)`. The description has the rule
+/// of the role. The error text names the field, the agent when `name` is
+/// given, and the limit or the characters.
+fn check_agent_texts(
+    name: Option<&str>,
+    role: &str,
+    about: &str,
+    prompt: &str,
+) -> Result<(), String> {
     let of = name.map_or_else(String::new, |name| format!(" of \"{}\"", echo(name)));
     let chars = role.chars().count();
     if chars > MAX_ROLE_CHARS {
         return Err(format!(
             "the role{of} has {chars} characters; the limit is {MAX_ROLE_CHARS}"
+        ));
+    }
+    // Issue #428: the hub stores the trimmed description.
+    let about = about.trim();
+    let chars = about.chars().count();
+    if chars > MAX_ABOUT_CHARS {
+        return Err(format!(
+            "the description{of} has {chars} characters; the limit is {MAX_ABOUT_CHARS}"
         ));
     }
     if prompt.len() > MAX_PROMPT_BYTES {
@@ -877,7 +925,7 @@ fn check_agent_texts(name: Option<&str>, role: &str, prompt: &str) -> Result<(),
             prompt.len()
         ));
     }
-    for (field, text) in [("role", role), ("prompt", prompt)] {
+    for (field, text) in [("role", role), ("description", about), ("prompt", prompt)] {
         let found = tally(
             with_lines(text)
                 .filter_map(|(c, line)| refused(c).map(|kind| (c, kind.describe(), line))),
@@ -900,8 +948,9 @@ fn check_agent_texts(name: Option<&str>, role: &str, prompt: &str) -> Result<(),
 }
 
 /// The size limits of an Edit (`docs/design-m4.md`, section 13.3): the role
-/// ([`MAX_ROLE_CHARS`]) and the prompt ([`MAX_PROMPT_BYTES`]), each only
-/// when the Edit changes it. A text from before M4 over a limit thus does
+/// ([`MAX_ROLE_CHARS`]), the description ([`MAX_ABOUT_CHARS`], issue #428)
+/// and the prompt ([`MAX_PROMPT_BYTES`]), each only when the Edit changes
+/// it. A text from before M4 over a limit thus does
 /// not block a change of another setting.
 ///
 /// # Errors
@@ -914,12 +963,17 @@ pub fn check_edited_texts(old: &AgentSettings, new: &AgentSettings) -> Result<()
     } else {
         new.role.as_str()
     };
+    let about = if stored_about(&new.about) == old.about {
+        ""
+    } else {
+        new.about.as_str()
+    };
     let prompt = if new.prompt == old.prompt {
         ""
     } else {
         new.prompt.as_str()
     };
-    check_agent_texts(None, role, prompt).map_err(HubError::InvalidSettings)
+    check_agent_texts(None, role, about, prompt).map_err(HubError::InvalidSettings)
 }
 
 /// The size limit of the brief of a room (`docs/design-m4.md`, section
@@ -1669,6 +1723,7 @@ pub(super) mod fixtures {
     pub fn member(name: &str, kind: MemberKind) -> Member {
         let agent = kind != MemberKind::Human;
         Member {
+            about: String::new(),
             id: MemberId::from(format!("id-{name}")),
             room_id: RoomId::from(ROOM),
             name: name.into(),
@@ -2360,6 +2415,7 @@ mod tests {
 
     fn new_agent(name: &str) -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: name.into(),
             role: "implementer".into(),
             provider: ProviderId::from("test-provider"),
@@ -3439,6 +3495,7 @@ mod m2_tests {
 
     fn new_agent(name: &str) -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: name.into(),
             role: "implementer".into(),
             provider: ProviderId::from("test-provider"),
@@ -3733,6 +3790,7 @@ mod m3_tests {
     fn adopted(adopt: AdoptSession) -> NewMember {
         NewMember {
             agent: NewAgent {
+                about: String::new(),
                 name: "old".into(),
                 role: "implementer".into(),
                 provider: ProviderId::from("test-provider"),
@@ -3760,6 +3818,7 @@ mod m3_tests {
 
     fn settings() -> AgentSettings {
         AgentSettings {
+            about: String::new(),
             role: "reviewer".into(),
             prompt: "check the tests".into(),
             model: None,
@@ -3996,6 +4055,7 @@ mod m4_tests {
 
     fn new_agent(role: String, prompt: String) -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: "impl".into(),
             role,
             provider: ProviderId::from("test-provider"),
@@ -4042,6 +4102,7 @@ mod m4_tests {
 
     fn edit(role: String, prompt: String) -> AgentSettings {
         AgentSettings {
+            about: String::new(),
             role,
             prompt,
             model: None,
@@ -4109,6 +4170,94 @@ mod m4_tests {
             },
         )
         .unwrap();
+    }
+
+    /// Issue #428: the description ("About this agent") has at most
+    /// [`MAX_ABOUT_CHARS`] characters at a create, an add and an Edit that
+    /// changes it. A longer text is refused, never cut. It has the
+    /// character rule of the role.
+    #[test]
+    fn the_description_has_at_most_300_characters_in_each_form() {
+        assert_eq!(MAX_ABOUT_CHARS, 300);
+        let with_about = |about: String| NewAgent {
+            about,
+            ..ok_agent()
+        };
+        let edit_about = |about: String| AgentSettings {
+            about,
+            ..edit("r".into(), "p".into())
+        };
+        // In characters: each `é` is two bytes.
+        let at = role(MAX_ABOUT_CHARS);
+        let over = role(MAX_ABOUT_CHARS + 1);
+        validate_new_room(&spec(String::new(), with_about(at.clone())), &[]).unwrap();
+        validate_new_member(&joiner(with_about(at.clone())), &room(0), &roster()[1..]).unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit_about(at.clone())).unwrap();
+        // The limit counts the stored text: the hub trims it (`stored_about`).
+        let padded = format!(" \n\t{at}\r\n \u{3000}");
+        assert_eq!(stored_about(&padded), at);
+        validate_new_room(&spec(String::new(), with_about(padded.clone())), &[]).unwrap();
+        validate_new_member(
+            &joiner(with_about(padded.clone())),
+            &room(0),
+            &roster()[1..],
+        )
+        .unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit_about(padded)).unwrap();
+        // A change of white space only is no change of the text.
+        let stored = edit_about(at.clone());
+        let spaced = edit_about(format!("{at}\n"));
+        check_edited_texts(&stored, &spaced).unwrap();
+
+        let text = "the description of \"impl\" has 301 characters; the limit is 300";
+        let error =
+            validate_new_room(&spec(String::new(), with_about(over.clone())), &[]).unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        assert_eq!(error.to_string(), text);
+        let error =
+            validate_new_member(&joiner(with_about(over.clone())), &room(0), &roster()[1..])
+                .unwrap_err();
+        assert_eq!(error.to_string(), text);
+        let error =
+            check_edited_texts(&AgentSettings::default(), &edit_about(over.clone())).unwrap_err();
+        assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "the description has 301 characters; the limit is 300"
+        );
+        // A stored description over the limit that the Edit does not change
+        // passes.
+        let stored = edit_about(over);
+        check_edited_texts(
+            &stored,
+            &AgentSettings {
+                compact_threshold: 80,
+                ..stored.clone()
+            },
+        )
+        .unwrap();
+
+        // The characters: the rule of the role. Tab, line feed, carriage
+        // return and form feed stay.
+        let good = "Plans.\tChecks.\r\nTests.\u{c}";
+        validate_new_room(&spec(String::new(), with_about(good.into())), &[]).unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit_about(good.into())).unwrap();
+        let error =
+            validate_new_room(&spec(String::new(), with_about("a\u{1}b".into())), &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the description of \"impl\" has 1 character that it cannot have: U+0001 \
+             (control character) 1 time, on line 1. Remove each of them. Tab, line feed, \
+             carriage return and form feed are permitted."
+        );
+        let error = check_edited_texts(&AgentSettings::default(), &edit_about("\u{202e}".into()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("the description has 1 character that it cannot have: U+202E"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4276,6 +4425,7 @@ mod m5_tests {
 
     fn new_agent(name: &str) -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: name.into(),
             role: "implementer".into(),
             provider: ProviderId::from("test-provider"),
@@ -4294,6 +4444,7 @@ mod m5_tests {
         NewModerator {
             name: name.into(),
             settings: ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from("test-provider"),
                 model: None,
                 effort: None,
@@ -4557,6 +4708,36 @@ mod m5_tests {
             error
                 .to_string()
                 .starts_with("the prompt of \"lead\" has 1 character"),
+            "{error}"
+        );
+    }
+
+    /// Issue #428: the description of the moderator, at a create and at
+    /// `SetModerator`: at most [`MAX_ABOUT_CHARS`] characters, and the
+    /// character rule of the role.
+    #[test]
+    fn the_description_of_the_moderator_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let roster = vec![row("a", ""), super::fixtures::human()];
+        let mut lead = moderator("lead");
+        lead.settings.about = "é".repeat(MAX_ABOUT_CHARS);
+        validate_create_room(&spec(dir.path(), &["dev"], Some(lead.clone())), &[]).unwrap();
+        check_set_moderator(&lead, &roster).unwrap();
+        lead.settings.about.push('x');
+        let text = "the description of \"lead\" has 301 characters; the limit is 300";
+        assert_eq!(
+            refused(&spec(dir.path(), &["dev"], Some(lead.clone()))),
+            text
+        );
+        let error = check_set_moderator(&lead, &roster).unwrap_err();
+        assert!(matches!(error, HubError::InvalidRoom(_)), "{error:?}");
+        assert_eq!(error.to_string(), text);
+        lead.settings.about = "decides\u{7}".into();
+        let error = check_set_moderator(&lead, &roster).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("the description of \"lead\" has 1 character"),
             "{error}"
         );
     }

@@ -84,6 +84,7 @@ const MODERATOR: NewModerator = {
     provider: "a",
     model: null,
     effort: null,
+    about: "",
     prompt: "Route the work.",
     contextPolicy: null,
     compactThreshold: null,

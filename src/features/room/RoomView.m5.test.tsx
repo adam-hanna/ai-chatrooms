@@ -24,7 +24,7 @@ import {
   summary,
 } from "../../state/testing";
 import { failOnConsoleErrors, settle, settledScreen } from "../../state/testingDom";
-import { MODERATOR_PROMPT } from "../agentForm/rolePresets";
+import { MODERATOR_ABOUT, MODERATOR_PROMPT } from "../agentForm/rolePresets";
 import { MODERATOR_CANNOT_RUN, NO_MODERATOR_BANNER } from "./GateBanners";
 import { moderatorTurnsTitle } from "./RoomView";
 
@@ -103,6 +103,8 @@ describe("the banner of a room with no moderator (design-m5 15.3)", () => {
             provider: "a",
             model: null,
             effort: null,
+            // Issue #428: the default description of the moderator.
+            about: MODERATOR_ABOUT,
             prompt: MODERATOR_PROMPT,
             // The defaults for new agents, sent explicitly (review of PR #418).
             contextPolicy: AGENT_DEFAULTS.moderatorPolicy,

@@ -688,6 +688,7 @@ async fn wizard_agent(core: &Core, name: &str, role: &str) -> NewAgent {
         .model
         .filter(|model| models.models.iter().any(|option| option.id == *model));
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: role.to_owned(),
         provider,
@@ -726,6 +727,7 @@ async fn create(core: &Core, mut spec: NewRoom) -> (RoomId, HashMap<String, Memb
         spec.moderator = Some(ai_chatrooms::model::NewModerator {
             name: "moderator".to_owned(),
             settings: ai_chatrooms::model::ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from(P_MOD),
                 model: None,
                 effort: None,
@@ -1708,6 +1710,7 @@ async fn the_api_key_route_ends_after_the_running_turn_and_comes_back() {
         brief: "The brief.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),
         agents: vec![NewAgent {
+            about: String::new(),
             name: "solo".to_owned(),
             role: "the solo".to_owned(),
             provider: ProviderId::from(P_KEY),
@@ -1834,6 +1837,7 @@ async fn the_api_key_route_through_the_commands_of_issue_3_2() {
         brief: "The brief.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),
         agents: vec![NewAgent {
+            about: String::new(),
             name: "solo".to_owned(),
             role: "the solo".to_owned(),
             provider: ProviderId::from(P_KEY),

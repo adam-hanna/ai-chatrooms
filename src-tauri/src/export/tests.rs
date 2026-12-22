@@ -57,6 +57,12 @@ fn member(id: &str, name: &str, kind: MemberKind, joined: i64) -> Member {
     });
     let agent = kind != MemberKind::Human;
     Member {
+        // Issue #428: a description with Markdown and a line break.
+        about: if agent {
+            format!("Writes *the* code.\n{name} | owns it.")
+        } else {
+            String::new()
+        },
         id: MemberId::from(id),
         room_id: RoomId::from("room-1"),
         name: name.to_owned(),
@@ -342,8 +348,10 @@ fn markdown_has_each_part_of_the_export() {
     assert!(text.contains("```\nFix the invoice export.\n```\n"));
     // The member table: a quoted, escaped role; the removed member.
     assert!(text.contains(
-        "| \"impl\" | \"the \\*implementer\\*\" | agent | no | \"fake\" | \"fake-model\" | low | full_auto | - | - | #0 | - |"
+        "| \"impl\" | \"the \\*implementer\\*\" | \"Writes \\*the\\* code.\\\\u{a}impl \\| owns it.\" | agent | no | \"fake\" | \"fake-model\" | low | full_auto | - | - | #0 | - |"
     ));
+    // Issue #428: the human has no description.
+    assert!(text.contains("| \"human\" | - | - | human |"), "{text}");
     assert!(text.contains("| \"old\" |"));
     assert!(text.contains("| #1 | 2000-02-29T00:01:40Z |"));
     // The messages, with the fence rule on the body.
@@ -408,6 +416,9 @@ fn json_has_each_part_of_the_export() {
     // M5 (decision P19): the prompt of each agent; `null` for the human.
     assert_eq!(impl_member["prompt"], prompt_of("impl"));
     assert_eq!(value["members"][0]["prompt"], Value::Null);
+    // Issue #428: the description of each agent; `null` for the human.
+    assert_eq!(impl_member["about"], "Writes *the* code.\nimpl | owns it.");
+    assert_eq!(value["members"][0]["about"], Value::Null);
     assert_eq!(value["routingDecisions"][0]["noticeSeq"], Value::Null);
     assert_eq!(value["members"][3]["removedAt"], 951_782_500_000_i64);
     assert_eq!(value["messages"][1]["from"], "impl");
@@ -731,7 +742,7 @@ fn markdown_shows_each_gate_decision_next_to_its_message() {
     assert!(text.contains("- Turns: 9, of them 4 turns of the moderator\n"));
     assert!(text.contains(super::markdown::LEGEND));
     assert!(text.contains(
-        "| \"lead\" | \"the \\*implementer\\*\" | agent | yes | \"fake\" | \"fake-model\" | low | ask | \"aichatrooms/r/lead\" | \"/work/repo/.aichatrooms/worktrees/lead\" | #0 | - |"
+        "| \"lead\" | \"the \\*implementer\\*\" | \"Writes \\*the\\* code.\\\\u{a}lead \\| owns it.\" | agent | yes | \"fake\" | \"fake-model\" | low | ask | \"aichatrooms/r/lead\" | \"/work/repo/.aichatrooms/worktrees/lead\" | #0 | - |"
     ));
     assert!(text.contains(&format!(
         "### \"lead\"\n\n````\n{}\n````\n",

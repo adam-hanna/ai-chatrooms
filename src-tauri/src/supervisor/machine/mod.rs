@@ -6679,6 +6679,7 @@ mod tests {
                     routing: Default::default(),
                 }],
                 roster: Some(vec![RosterEntry {
+                    about: None,
                     name: token.to_owned(),
                     role: token.to_owned(),
                     kind: MemberKind::Agent,
@@ -8760,6 +8761,7 @@ mod tests {
                     brief: "the brief".to_owned(),
                     repo_path: dir.path().to_str().unwrap().to_owned(),
                     agents: vec![NewAgent {
+                        about: String::new(),
                         name: "impl".to_owned(),
                         role: "implementer".to_owned(),
                         provider: ProviderId::from("test-provider"),

@@ -253,6 +253,7 @@ async fn catch_up_input(
             role: row.role.clone(),
             kind: row.kind,
             is_moderator: row.is_moderator,
+            about: None,
             prompt: None,
         })
         .collect();

@@ -171,6 +171,7 @@ mod tests {
             },
             agents: (0..agents)
                 .map(|n| NewAgent {
+                    about: String::new(),
                     name: format!("agent-{n}"),
                     role: "builder".to_owned(),
                     provider: ProviderId::from("fake"),

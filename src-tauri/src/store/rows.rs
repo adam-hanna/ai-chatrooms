@@ -41,7 +41,7 @@ macro_rules! member_columns {
         "id, room_id, name, kind, role, is_moderator, provider, model, effort, prompt, \
          permission_preset, launch_env, cwd, state, status_json, joined_seq, removed_at, \
          worktree_path, branch, catch_up_json, seen_json, context_policy, compact_threshold, \
-         prompt_rev, adopt_session, roster_at, replace_count"
+         prompt_rev, adopt_session, roster_at, replace_count, about"
     };
 }
 
@@ -328,6 +328,7 @@ pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
         name: get_text(row, "name")?,
         kind: get_enum(row, "kind")?,
         role: get_text(row, "role")?,
+        about: get_text(row, "about")?,
         is_moderator,
         provider: get_opt_text(row, "provider")?.map(ProviderId),
         model: get_opt_text(row, "model")?,

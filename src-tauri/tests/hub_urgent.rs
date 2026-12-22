@@ -89,6 +89,7 @@ struct Harness {
 
 fn agent(name: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.into(),
         role: format!("the role of {name}"),
         provider: ProviderId::from("test-provider"),

@@ -51,6 +51,7 @@ fn moderator() -> ai_chatrooms::model::NewModerator {
     ai_chatrooms::model::NewModerator {
         name: MODERATOR.to_owned(),
         settings: ai_chatrooms::model::ModeratorSettings {
+            about: String::new(),
             provider: ProviderId::from(PROVIDER),
             model: None,
             effort: None,
@@ -161,6 +162,7 @@ impl Harness {
 
 fn agent(name: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: format!("the {name}"),
         provider: ProviderId::from(PROVIDER),

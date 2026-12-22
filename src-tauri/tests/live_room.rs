@@ -78,6 +78,7 @@ fn agent(name: &str, provider: &str, prompt: &str) -> NewAgent {
         .ok()
         .filter(|value| !value.is_empty());
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: format!("the {name}"),
         provider: ProviderId::from(provider),

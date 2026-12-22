@@ -19,7 +19,7 @@ import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { MODERATOR_MODEL_HINT } from "../agentForm/moderatorStart";
 import { ROOM_PROMPT_LIMIT_BYTES } from "../agentForm/promptSize";
-import { rolePreset } from "../agentForm/rolePresets";
+import { MODERATOR_ABOUT, rolePreset } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
@@ -70,6 +70,7 @@ const CHAIR: NewModerator = {
     provider: "b",
     model: "fast",
     effort: "medium",
+    about: "",
     prompt: "Keep the room on the brief.",
     contextPolicy: "compact",
     compactThreshold: 80,
@@ -86,6 +87,7 @@ const TEMPLATE_SPEC: NewRoom = {
     {
       name: "lead",
       role: "implementer",
+      about: "",
       provider: "a",
       model: "big",
       effort: "low",
@@ -99,6 +101,7 @@ const TEMPLATE_SPEC: NewRoom = {
     {
       name: "impl",
       role: "implementer",
+      about: "",
       provider: "b",
       model: null,
       effort: null,
@@ -195,13 +198,22 @@ async function fillRoom(path = "/repo"): Promise<void> {
 /** Opens Add agent, fills the dialog and adds the agent. */
 async function addAgent(
   name: string,
-  change: { role?: string; prompt?: string; preset?: string; worktree?: boolean } = {},
+  change: {
+    role?: string;
+    about?: string;
+    prompt?: string;
+    preset?: string;
+    worktree?: boolean;
+  } = {},
 ): Promise<void> {
   await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
   const box = dialog("Add agent");
   fireEvent.change(text("Name", box), { target: { value: name } });
   if (change.role !== undefined) {
     fireEvent.change(text("Role", box), { target: { value: change.role } });
+  }
+  if (change.about !== undefined) {
+    fireEvent.change(text("About this agent", box), { target: { value: change.about } });
   }
   if (change.prompt !== undefined) {
     fireEvent.change(text("Prompt", box), { target: { value: change.prompt } });
@@ -298,6 +310,7 @@ const START_MODERATOR: NewModerator = {
     provider: "a",
     model: null,
     effort: "low",
+    about: MODERATOR_ABOUT,
     prompt: DEFAULT_MODERATOR_PROMPT,
     // Start sends the policy and the threshold of the defaults (review of PR #413).
     contextPolicy: BUILT_IN_DEFAULTS.moderatorPolicy,
@@ -336,6 +349,7 @@ describe("a new room from scratch", () => {
         {
           name: "impl",
           role: "implementer",
+          about: rolePreset("implementer")?.about,
           provider: "a",
           model: null,
           effort: null,
@@ -349,6 +363,7 @@ describe("a new room from scratch", () => {
         {
           name: "reviewer",
           role: "reviewer",
+          about: rolePreset("reviewer")?.about,
           provider: "b",
           model: null,
           effort: null,
@@ -943,6 +958,11 @@ describe("the moderator step (docs/design-m5.md, sections 13.3 and 14)", () => {
     await settle(() => fireEvent.change(providerSelect, { target: { value: "b" } }));
     expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
     expect(within(box).getByLabelText<HTMLSelectElement>("Effort").value).toBe("medium");
+    // Issue #428 (review of PR #430): a typed description of the moderator
+    // reaches the spec, trimmed.
+    fireEvent.change(text("About this agent", box), {
+      target: { value: "Decides each message.\n" },
+    });
     // The name of an agent is taken.
     await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -951,12 +971,19 @@ describe("the moderator step (docs/design-m5.md, sections 13.3 and 14)", () => {
       within(moderatorRow()).getByRole("button", { name: "Edit moderator" }),
     );
     await fillRoom();
-    await addAgent("impl");
+    await addAgent("impl", { about: "  Writes the parser." });
     await start();
     expect(lastSpec(onCreate).moderator).toEqual({
       ...START_MODERATOR,
-      settings: { ...START_MODERATOR.settings, provider: "b", model: "fast", effort: "medium" },
+      settings: {
+        ...START_MODERATOR.settings,
+        provider: "b",
+        model: "fast",
+        effort: "medium",
+        about: "Decides each message.",
+      },
     });
+    expect(lastSpec(onCreate).agents.map((agent) => agent.about)).toEqual(["Writes the parser."]);
   });
 
   test("the moderator dialog refuses the name of an agent and keeps its value", async () => {

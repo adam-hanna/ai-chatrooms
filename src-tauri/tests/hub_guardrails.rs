@@ -197,6 +197,7 @@ impl Harness {
             agents: names
                 .iter()
                 .map(|name| NewAgent {
+                    about: String::new(),
                     name: (*name).into(),
                     role: "implementer".into(),
                     provider: ProviderId::from("fake"),

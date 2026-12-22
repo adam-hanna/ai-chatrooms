@@ -516,6 +516,10 @@ describe("Add agent", () => {
     const { form } = await openAdd({ onAddAgent });
     fireEvent.change(form.getByLabelText("Name"), { target: { value: "tester" } });
     fireEvent.change(form.getByLabelText("Count of messages"), { target: { value: "7" } });
+    // Issue #428 (review of PR #430): the typed description reaches the core.
+    fireEvent.change(form.getByLabelText("About this agent"), {
+      target: { value: "Writes the tests." },
+    });
     await settle(() => fireEvent.click(form.getByRole("button", { name: "Add agent" })));
     expect(onAddAgent).toHaveBeenCalledTimes(1);
     expect(onAddAgent.mock.calls[0]).toEqual([
@@ -523,6 +527,7 @@ describe("Add agent", () => {
         agent: {
           name: "tester",
           role: "",
+          about: "Writes the tests.",
           provider: "provider-a",
           model: null,
           effort: null,
