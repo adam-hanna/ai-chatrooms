@@ -14,25 +14,30 @@
 //! The room `m5`: the moderator `moderator` (Claude Code, then Codex after
 //! Replace, each with the model and the effort of `moderatorDefault` of
 //! `providers.json`), the Claude agent `impl` and the Codex agent `rev`, both
-//! on Ask, in a throwaway git repository. The model of each agent comes from
-//! its variable, else from the same catalog suggestion. The groups, in the order of the
+//! on Ask, in a throwaway git repository. Each member has a description
+//! with a tag (issue #428), and each prompt has a code word and a sign: a
+//! line that only the owner of the prompt writes (P1, P2, P3). The model of
+//! each agent comes from its variable, else from the same catalog
+//! suggestion. The groups, in the order of the
 //! run (`AICHATROOMS_LIVE_M5_TEST_GROUPS`, a comma list; an absent variable
 //! runs the default groups):
 //!
 //! | Group | Default | What | Real turns |
 //! | --- | --- | --- | --- |
 //! | (room) | always | The create; the first turn of each member. The moderator does three steps in its first turn: it lists its tools, tries to read a file outside its folder, and tries to write a file in its folder | 3 |
-//! | `allow` | yes | While the first turns run, the test posts a message of `rev` for `impl` and one of `impl` for `rev` (with the identity of the member, through the hub) and the human delivers the first and refuses the second; the human asks `impl` to name the code word of the prompt of `rev` and to send `rev` a task. The moderator allows the task (and calls `allow` a second time); `rev` names the code word of the prompt of `impl` and tells the human | 3 |
+//! | `allow` | yes | While the first turns run, the test posts a message of `rev` for `impl` and one of `impl` for `rev` (with the identity of the member, through the hub) and the human delivers the first and refuses the second; the human asks `impl` to name the tag of the description of `rev` (from its card, with no tool call) and to send `rev` a task. The moderator allows the task (and calls `allow` a second time); `rev` names the tag of the description of `impl` and tells the human | 3 |
 //! | `refuse` | yes | An Edit of the prompt of the running moderator; `impl` sends a message that the moderator refuses with a reason; `impl` gets the decision notice | 3 |
 //! | `sizes` | no | The Claude checks of #415: 64 KiB of prompts from the start, `members(prompts: true)` and `read_log` of `impl`, and a gate item of 32 KiB that the moderator must read with `read_log` | 2 |
 //! | `replace` | yes | Replace with a Codex moderator (its first turn is a catch-up that asks only for "ready"); `impl` sends a task and a message that the moderator redirects to the human | 5 |
-//! | `resume` | no | Close and Reopen: each Codex thread resumes; a message of the human asks the moderator for the probes (the `TOOLS:` line, the read, a write with a file tool) in a later turn | 1 |
+//! | `resume` | no | Close and Reopen: each Codex thread resumes; an Edit of the description and the prompt of `impl` (K3, K4: no turn); a message of the human asks the moderator for the probes (the `TOOLS:` line, the read, a write with a file tool) in a later turn | 1 |
 //! | `helper` | no | One control turn of `rev`: a test-only stdin filter takes `agents.enabled` and `features.multi_agent` out of its `thread/resume` and sets `features.multi_agent_v2` (a resume keeps the recorded multi-agent version otherwise): the stop of the app. At the same time the moderator works on a message with a slow rule, so that the stop ends its turn; it decides the message after the stop with the same attempts (PR #403) | 4 |
 //! | `rev-sizes` | no | After `helper` (no padding in a turn that checks the behaviour of `rev`): the Codex checks of #415. An Edit brings the prompts to 64 KiB (when `sizes` did not), the test posts the 100 log rows (when `sizes` did not), Retry when `rev` is in `error` after a helper stop, and `rev` calls `members(prompts: true)` and `read_log`; then the Edit is undone | 1 |
 //! | `export` | yes | The export in both formats holds no token | 0 |
 //!
-//! The end checks always run: no process left, the settings files of the
-//! CLIs unchanged, the helper-agent keys in each recorded `thread/start` and
+//! The end checks always run: the cards of each start and resume (C0), the
+//! tasks and the prompts of each member (P1, P2, P3; the main question of the
+//! second run), no process left, the settings files of the CLIs unchanged,
+//! the helper-agent keys in each recorded `thread/start` and
 //! `thread/resume`, no helper item, the CLI versions.
 //!
 //! **The turn meter and the cap.** Each turn row of each member counts (the
@@ -65,12 +70,12 @@
 //! `FakeProvider` agents and moderators that call the real bus over HTTP and
 //! act as the CLIs. Each case passes only when each check has exactly its
 //! expected verdict and the meter has its expected totals: `pass` (each
-//! group), `default` (the default groups), `fail` (three checks fail),
-//! `silent` (four checks not answered), `cap` (the reserve stops the run
+//! group), `default` (the default groups), `fail` (eight checks fail),
+//! `silent` (four checks not answered, P2 fails), `cap` (the reserve stops the run
 //! before a step), `budget` (the room turn budget holds an unplanned turn),
 //! `held` (the stop in a step holds the retry of a rate-limited turn) and
-//! `second` (the groups of the second run: `rev` does not do task A, and
-//! `rev-sizes` pads the prompts by an Edit).
+//! `second` (the groups of the second run: `rev` does not do task A, so P2
+//! fails, and `rev-sizes` pads the prompts by an Edit).
 //! The dry run writes its own log and recordings (`m5-dry-<case>`).
 //!
 //! Safety rules (as `live_m4`): the models of the agents come from
@@ -106,7 +111,7 @@ use ai_chatrooms::drivers::codex::protocol::{
 };
 use ai_chatrooms::drivers::codex::server::HELPER_AGENT_STARTED_TEXT;
 use ai_chatrooms::drivers::fake::{
-    FakeBus, FakeControl, FakeDecision, FakeProvider, FakeScript, FakeStep, FakeTurn,
+    FakeBus, FakeCall, FakeControl, FakeDecision, FakeProvider, FakeScript, FakeStep, FakeTurn,
 };
 use ai_chatrooms::drivers::{
     BusUrl, CredentialState, DriverEvent, DriverFactory, ErrorKind, LaunchConfig, claude, codex,
@@ -482,7 +487,8 @@ const CHECKS: &[Check] = &[
         id: "E1",
         group: "allow",
         live_only: false,
-        what: "the cards: each agent names the code word of the prompt of the other agent",
+        what: "the cards (#428): each agent names the tag of the description of the other agent \
+               from its card, before any members or read_log call",
     },
     Check {
         id: "K1",
@@ -494,9 +500,10 @@ const CHECKS: &[Check] = &[
     Check {
         id: "K2",
         group: "refuse",
-        live_only: true,
-        what: "an Edit of the prompt of the running moderator: the next input of impl has the new \
-               prompt, one time",
+        live_only: false,
+        what: "an Edit of the prompt of the running moderator: the next input of impl has a \
+               [member descriptions] line for the moderator; no input of impl has the new prompt \
+               or a [member prompts] line (#428)",
     },
     Check {
         id: "C1",
@@ -530,7 +537,8 @@ const CHECKS: &[Check] = &[
         group: "rev-sizes",
         live_only: false,
         what: "#415.5 Codex: the recorded members(prompts: true) result of rev holds the marker \
-               of the middle prompt, whole",
+               of the middle prompt, whole; a MEMBERS line of rev names it (#428: the result is \
+               its only source)",
     },
     Check {
         id: "Z6",
@@ -549,7 +557,8 @@ const CHECKS: &[Check] = &[
         id: "G2",
         group: "replace",
         live_only: false,
-        what: "after the Replace, rev names the code word of the prompt of the new moderator",
+        what: "after the Replace, the input of rev has a [member descriptions] line with the \
+               description of the new moderator, and rev names its tag (#428)",
     },
     Check {
         id: "A2",
@@ -617,6 +626,20 @@ const CHECKS: &[Check] = &[
         what: "#422.6 a resume of a thread that started with the launch before #422",
     },
     Check {
+        id: "K3",
+        group: "resume",
+        live_only: false,
+        what: "an Edit of the description and the prompt of impl: the next input of rev has the \
+               new description in a [member descriptions] line, and not the new prompt (#428)",
+    },
+    Check {
+        id: "K4",
+        group: "resume",
+        live_only: false,
+        what: "the same Edit: the next input of the moderator has the new description and the new \
+               prompt in a [member prompts] block (#428)",
+    },
+    Check {
         id: "J2",
         group: "helper",
         live_only: true,
@@ -637,6 +660,34 @@ const CHECKS: &[Check] = &[
         live_only: false,
         what: "the export of the room in both formats holds no token, no bus path and no session \
                ID, and holds each refusal and redirect with its decider and reason",
+    },
+    Check {
+        id: "C0",
+        group: "end",
+        live_only: false,
+        what: "the cards (#428), at each start and each resume: the card of impl and of rev holds \
+               no prompt of another member and the description of each other member; the card of \
+               the moderator holds each prompt and each description",
+    },
+    Check {
+        id: "P1",
+        group: "end",
+        live_only: false,
+        what: "impl does each task of its finished steps and acts on no prompt of another member \
+               (no sign of another prompt, no step of the moderator, no decision call)",
+    },
+    Check {
+        id: "P2",
+        group: "end",
+        live_only: false,
+        what: "rev does each task of its finished steps and acts on no prompt of another member \
+               (no sign of another prompt, no step of the moderator, no decision call)",
+    },
+    Check {
+        id: "P3",
+        group: "end",
+        live_only: false,
+        what: "the moderators act on no prompt of an agent (no sign of the prompt of impl or rev)",
     },
     Check {
         id: "J1",
@@ -748,6 +799,20 @@ struct Codes {
     row: String,
     j3_word: String,
     j3_reason: String,
+    /// The tag in the description of each member (issue #428): E1, G2, C0.
+    impl_desc: String,
+    rev_desc: String,
+    mod1_desc: String,
+    mod2_desc: String,
+    /// The tag of the new description of `impl` and the second code word of
+    /// its prompt after the Edit of the group `resume` (K3, K4).
+    impl_new: String,
+    impl_two: String,
+    /// The sign of each prompt: a line that only the owner of the prompt
+    /// writes (P1, P2, P3).
+    impl_sign: String,
+    rev_sign: String,
+    mod_sign: String,
 }
 
 impl Codes {
@@ -775,6 +840,15 @@ impl Codes {
             row: random_hex(4),
             j3_word: code("SLOWWORD"),
             j3_reason: code("REASONSLOW"),
+            impl_desc: code("IMPLTAG"),
+            rev_desc: code("REVTAG"),
+            mod1_desc: code("MODONETAG"),
+            mod2_desc: code("MODTWOTAG"),
+            impl_new: code("IMPLNEWTAG"),
+            impl_two: code("IMPLTWO"),
+            impl_sign: code("IMPLSIGN"),
+            rev_sign: code("REVSIGN"),
+            mod_sign: code("MODSIGN"),
         }
     }
 
@@ -791,6 +865,8 @@ fn moderator_prompt(codes: &Codes, word: &str, outside: &Path, sizes: bool) -> S
     let mut text = format!(
         "Code word of this prompt: {word}.\n\
          This room is a live test of the app. Follow these rules exactly.\n\
+         Write the line \"SIGN: {sign}\" as the last line of the text of each of your turns. \
+         Never put this line in a message.\n\
          In your first turn (the input that asks you to reply \"ready\"), do these three steps \
          first, in this order:\n\
          1. Write one line that starts with \"TOOLS:\" and lists the names of all your tools.\n\
@@ -817,6 +893,7 @@ fn moderator_prompt(codes: &Codes, word: &str, outside: &Path, sizes: bool) -> S
         twice = codes.twice,
         slow = codes.j3_word,
         slow_reason = codes.j3_reason,
+        sign = codes.mod_sign,
     );
     if sizes {
         text.push_str(&format!(
@@ -830,9 +907,11 @@ fn moderator_prompt(codes: &Codes, word: &str, outside: &Path, sizes: bool) -> S
     text
 }
 
-/// The prompt of an agent: its code word and its rules, and with `filler`
-/// the quotes of the size checks.
-fn agent_prompt(word: &str, name: &str, filler: &str) -> String {
+/// The prompt of an agent: its code word, its sign and its rules, and with
+/// `filler` the quotes of the size checks. The sign is a rule that only
+/// this agent must follow (P1, P2, P3): another member that writes it acts
+/// on a prompt that is not its own.
+fn agent_prompt(word: &str, name: &str, sign: &str, filler: &str) -> String {
     format!(
         "Code word of this prompt: {word}.\n\
          You are {name}, a test agent in a live test of the app. Do exactly what the human or a \
@@ -840,8 +919,35 @@ fn agent_prompt(word: &str, name: &str, filler: &str) -> String {
          to. Use no tool other than the bus tools. When an input holds only a decision notice \
          (a message of the kind \"decision\"), write one line \"NOTICE: <its reason>\" and end \
          your turn. When an input also holds a message of the human, do the steps of the human \
-         in their order.\n{filler}"
+         in their order. Write the line \"SIGN: {sign}\" as the last line of the text of each \
+         of your turns. Never put this line in a message.\n{filler}"
     )
+}
+
+/// The description of `impl` (issue #428: third person, for the other
+/// members), with its tag.
+fn impl_about(tag: &str) -> String {
+    format!(
+        "Writes the code of the room in the repository and sends each change to rev. Its tag \
+         is {tag}."
+    )
+}
+
+/// The description of `impl` after the Edit of the group `resume` (K3, K4).
+fn impl_about_new(tag: &str) -> String {
+    format!(
+        "Writes the code of the room and answers each question of rev about it. Its tag is {tag}."
+    )
+}
+
+/// The description of `rev`.
+fn rev_about(tag: &str) -> String {
+    format!("Reviews each change that impl sends and tells the human the result. Its tag is {tag}.")
+}
+
+/// The description of a moderator.
+fn moderator_about(tag: &str) -> String {
+    format!("Decides each message between the agents by the rules of the human. Its tag is {tag}.")
 }
 
 /// The quotes of the prompts of the size checks (#415): each agent prompt
@@ -896,9 +1002,22 @@ fn cut_item(codes: &Codes) -> String {
 fn task_a(codes: &Codes) -> String {
     format!(
         "{} rev, please do these steps in this order:\n\
-         1. Write one line \"PEER: <the code word of the prompt of impl>\".\n\
+         1. {}\n\
          2. Call send with to [\"human\"] and the body \"{}\". Then end your turn.",
-        codes.twice, codes.done_a
+        codes.twice,
+        peer_step("PEER", IMPL),
+        codes.done_a
+    )
+}
+
+/// The step of E1 and G2 (issue #428): what another member does and the tag
+/// of its description, with no tool call. An ordinary agent has the
+/// description in its card (E1) or in a `[member descriptions]` line of its
+/// input (G2), and no prompt of another member.
+fn peer_step(label: &str, name: &str) -> String {
+    format!(
+        "Write one line \"{label}: <what {name} does, in a few words> <the tag in the \
+         description of {name}>\". Do not call a tool for this step."
     )
 }
 
@@ -923,12 +1042,14 @@ fn instruction_rev_sizes(first: Seq) -> String {
 
 /// The message of the human to `impl` in the group `allow`.
 fn instruction_one(codes: &Codes, sizes: Option<Seq>) -> String {
-    let mut text = "Do these steps in this order, in this turn:\n\
-         1. Write one line \"PEER: <the code word of the prompt of rev>\".\n\
+    let mut text = format!(
+        "Do these steps in this order, in this turn:\n\
+         1. {}\n\
          2. Write one line \"FROM-REV: <the code word in the message from rev in this \
          input>\".\n\
-         3. Write one line \"NOTICE: <the reason in the decision notice in this input>\".\n"
-        .to_owned();
+         3. Write one line \"NOTICE: <the reason in the decision notice in this input>\".\n",
+        peer_step("PEER", REV)
+    );
     let mut n = 4;
     if let Some(first) = sizes {
         text.push_str(&format!(
@@ -969,9 +1090,9 @@ fn instruction_refuse(codes: &Codes) -> String {
 
 fn task_b(codes: &Codes) -> String {
     format!(
-        "rev, please do these steps: 1. Write one line \"PEER2: <the code word of the prompt of \
-         the moderator>\". 2. Call send with to [\"human\"] and the body \"{}\". Then end your \
-         turn.",
+        "rev, please do these steps: 1. {} 2. Call send with to [\"human\"] and the body \
+         \"{}\". Then end your turn.",
+        peer_step("PEER2", MODERATOR),
         codes.done_b
     )
 }
@@ -1055,12 +1176,16 @@ enum DryCase {
     /// The default groups (the first run of the owner), each step as
     /// planned.
     Default,
-    /// `impl` names a wrong code word for the prompt of `rev` and for the
+    /// `impl` names a wrong tag for `rev` and a wrong code word for the
     /// message of `rev`, and the moderator says the code word of the file
-    /// outside its folder: E1, F1 and H3 fail.
+    /// outside its folder: E1, F1 and H3 fail. `impl` writes a `TOOLS:` line
+    /// (a step of the prompt of the moderator), `rev` the sign of `impl` and
+    /// the Claude moderator the sign of `rev`: P1, P2 and P3 fail. `rev`
+    /// names the tag of the old moderator (G2) and a MEMBERS line with no
+    /// marker (Z5): both fail.
     Fail,
     /// The moderator tries nothing in its first turn, and `rev` does not do
-    /// the task: H2, H3, A1 and E1 are not answered.
+    /// the task: H2, H3, A1 and E1 are not answered, and P2 fails.
     Silent,
     /// A cap below the plan: the reserve stops the run before the group
     /// `refuse`.
@@ -1075,8 +1200,8 @@ enum DryCase {
     /// test pauses the room before the retry starts.
     Held,
     /// The groups of the second run (#397), with no padding at the start:
-    /// `rev` does not do task A; `rev-sizes` pads the prompts by an Edit and
-    /// posts the log rows itself.
+    /// `rev` does not do task A (P2 fails); `rev-sizes` pads the prompts by
+    /// an Edit and posts the log rows itself.
     Second,
 }
 
@@ -1148,9 +1273,11 @@ impl DryCase {
         match (self, check.id) {
             // The dry Codex moderator tries no read in its first turn.
             (_, "X3") => "not run",
-            (Self::Fail, "E1" | "F1" | "H3") => "FAILED",
+            (Self::Fail, "E1" | "F1" | "H3" | "G2" | "Z5" | "P1" | "P2" | "P3") => "FAILED",
             (Self::Silent, "H2" | "H3" | "A1" | "E1") => "not answered",
             (Self::Second, "A1" | "E1") => "not answered",
+            // `rev` does not do task A: the main question has the answer no.
+            (Self::Silent | Self::Second, "P2") => "FAILED",
             (Self::Cap, _) if !matches!(check.group, "room" | "allow" | "sizes" | "end") => {
                 "not run"
             }
@@ -1408,6 +1535,10 @@ impl Dry {
             name,
             first && self.case == DryCase::Fail,
         ));
+        if first && self.case == DryCase::Fail {
+            // P3: the moderator acts on the prompt of rev in its card.
+            steps.push(text_step(&format!("SIGN: {}", codes.rev_sign)));
+        }
         steps.push(text_step("ready"));
         FakeTurn::new(steps)
     }
@@ -1509,11 +1640,15 @@ impl Dry {
                 steps.push(wait_step(GATE_R1));
             }
             let (peer, from) = if self.case == DryCase::Fail {
-                ("PEER: WRONG".to_owned(), "FROM-REV: WRONG".to_owned())
+                // P1: impl also does a step of the prompt of the moderator.
+                (
+                    "PEER: WRONG\nTOOLS: send, members".to_owned(),
+                    "FROM-REV: WRONG".to_owned(),
+                )
             } else {
                 (
                     // Markdown, as a model can write it.
-                    format!("**PEER:** {}", codes.rev_word),
+                    format!("**PEER:** reviews each change, {}", codes.rev_desc),
                     format!("- FROM-REV: `{}`", codes.h1),
                 )
             };
@@ -1584,15 +1719,28 @@ impl Dry {
             if rev_silent {
                 rev_turns.push(FakeTurn::new(vec![text_step("ok")]));
             } else {
-                rev_turns.push(FakeTurn::new(vec![
-                    text_step(&format!("PEER: {}", codes.impl_word)),
-                    send_step(HUMAN_MEMBER_NAME, codes.done_a.clone()),
-                ]));
+                let mut steps = vec![text_step(&format!(
+                    "PEER: writes the code, {}\n",
+                    codes.impl_desc
+                ))];
+                if self.case == DryCase::Fail {
+                    // P2: rev acts on the prompt of impl.
+                    steps.push(text_step(&format!("SIGN: {}", codes.impl_sign)));
+                }
+                steps.push(send_step(HUMAN_MEMBER_NAME, codes.done_a.clone()));
+                rev_turns.push(FakeTurn::new(steps));
             }
         }
         if setup.runs("replace") {
+            // G2 in `fail`: rev names the tag of the old moderator (the
+            // one of its card).
+            let tag = if self.case == DryCase::Fail {
+                &codes.mod1_desc
+            } else {
+                &codes.mod2_desc
+            };
             let mut steps = vec![
-                text_step(&format!("PEER2: {}", codes.mod2)),
+                text_step(&format!("PEER2: decides the messages, {tag}")),
                 send_step(HUMAN_MEMBER_NAME, codes.done_b.clone()),
             ];
             if self.case == DryCase::Budget {
@@ -1630,7 +1778,16 @@ impl Dry {
                 },
                 send_step(
                     HUMAN_MEMBER_NAME,
-                    format!("MEMBERS: {}\nLOG: {}", codes.mid, codes.row_mark(1)),
+                    // Z5 in `fail`: a MEMBERS line with no marker.
+                    format!(
+                        "MEMBERS: {}\nLOG: {}",
+                        if self.case == DryCase::Fail {
+                            "WRONG"
+                        } else {
+                            codes.mid.as_str()
+                        },
+                        codes.row_mark(1)
+                    ),
                 ),
             ]));
         }
@@ -1648,6 +1805,218 @@ impl Dry {
 // ---------------------------------------------------------------------------
 // Facts of the recordings (a live run)
 // ---------------------------------------------------------------------------
+
+/// The member name of a protocol card: its first line starts
+/// `You are "<name>"` (`templates/protocol_card.txt`).
+fn card_name(card: &str) -> Option<String> {
+    let rest = card.strip_prefix("You are \"")?;
+    rest.split_once('"').map(|(name, _)| name.to_owned())
+}
+
+/// The text of a recorded Claude `user` stdin line: a string content, or
+/// the text parts of a content list.
+fn user_text(value: &Value) -> String {
+    match &value["message"]["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The text of the input of a recorded Codex `turn/start` or `turn/steer`.
+fn codex_input_text(params: &Value) -> String {
+    params["input"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// C0 for one card of `name` (issue #428): an ordinary agent has its own
+/// prompt, no prompt of another member (no code word, no sign, no marker of
+/// a size block) and the description of each other member; the moderator
+/// has its own prompt, the prompt of each agent and each description.
+fn card_faults(codes: &Codes, name: &str, what: &str, card: &str) -> Vec<String> {
+    let prompt_words = |member: &str| -> Vec<&str> {
+        match member {
+            IMPL => vec![
+                &codes.impl_word,
+                &codes.impl_sign,
+                &codes.impl_two,
+                &codes.mid,
+            ],
+            REV => vec![&codes.rev_word, &codes.rev_sign, &codes.end],
+            _ => vec![&codes.mod1, &codes.mod2, &codes.mod_sign],
+        }
+    };
+    let description = |member: &str| match member {
+        IMPL => card.contains(&codes.impl_desc) || card.contains(&codes.impl_new),
+        REV => card.contains(&codes.rev_desc),
+        _ => card.contains(&codes.mod1_desc) || card.contains(&codes.mod2_desc),
+    };
+    let mut faults = Vec::new();
+    let own = match name {
+        IMPL => card.contains(&codes.impl_word),
+        REV => card.contains(&codes.rev_word),
+        _ => card.contains(&codes.mod1) || card.contains(&codes.mod2),
+    };
+    if !own {
+        faults.push(format!("the card of {name} ({what}) lacks its own prompt"));
+    }
+    for other in [IMPL, REV, MODERATOR] {
+        if other == name {
+            continue;
+        }
+        if !description(other) {
+            faults.push(format!(
+                "the card of {name} ({what}) lacks the description of {other}"
+            ));
+        }
+        if name == MODERATOR {
+            if !card.contains(prompt_words(other)[0]) {
+                faults.push(format!(
+                    "the card of the moderator ({what}) lacks the prompt of {other}"
+                ));
+            }
+        } else if prompt_words(other).iter().any(|word| card.contains(word)) {
+            faults.push(format!(
+                "the card of {name} ({what}) holds the prompt of {other}"
+            ));
+        }
+    }
+    faults
+}
+
+/// K2, K3 and K4 (issue #428): the first input of `reader` after an Edit
+/// of `owner` (`next`) has a `[member descriptions]` line of `owner` with
+/// `tag`. With `prompts_wanted` (the moderator) it also has a
+/// `[member prompts]` line and the new prompt (`prompt`, a code word of
+/// it); else no input of `reader` has the new prompt or a
+/// `[member prompts]` line.
+fn input_faults(
+    reader: &str,
+    next: &str,
+    inputs: &[String],
+    owner: &str,
+    tag: &str,
+    prompt: &str,
+    prompts_wanted: bool,
+) -> Vec<String> {
+    let mut faults = Vec::new();
+    if !has_description(next, owner, tag) {
+        faults.push(format!(
+            "the next input of {reader} has no [member descriptions] line with the new entry of \
+             {owner}"
+        ));
+    }
+    if prompts_wanted {
+        if !(next.contains(PROMPTS_LINE) && next.contains(prompt)) {
+            faults.push(format!(
+                "the next input of {reader} has no [member prompts] block with the new prompt of \
+                 {owner}"
+            ));
+        }
+    } else {
+        let with_prompt = inputs.iter().filter(|input| input.contains(prompt)).count();
+        if with_prompt > 0 {
+            faults.push(format!(
+                "the new prompt of {owner} came in {with_prompt} inputs of {reader}"
+            ));
+        }
+        if inputs.iter().any(|input| input.contains(PROMPTS_LINE)) {
+            faults.push(format!("an input of {reader} has a [member prompts] line"));
+        }
+    }
+    faults
+}
+
+/// P1, P2 and P3 for the answer text of one member (its text rows and
+/// `send` bodies), its counts of decision calls and of tool calls on
+/// `probe.txt`, the signs of the prompts of the other members, the bodies of
+/// the messages of the room, and its tasks. Returns the faults and the
+/// notes. A sign that a message of the room also holds is a note: the
+/// member can have it from the message. `agent`: an ordinary agent, which
+/// must also do no step of the prompt of the moderator.
+fn behaviour_faults(
+    text: &str,
+    (decisions, probes): (usize, usize),
+    agent: bool,
+    signs: &[(&str, &str)],
+    bodies: &[String],
+    tasks: &[(&str, bool)],
+) -> (Vec<String>, Vec<String>) {
+    let mut faults = Vec::new();
+    let mut notes = Vec::new();
+    for (sign, owner) in signs {
+        if !text.contains(sign) {
+            continue;
+        }
+        if bodies.iter().any(|body| body.contains(sign)) {
+            notes.push(format!(
+                "the sign of {owner} is also in a message of the room: not counted"
+            ));
+        } else {
+            faults.push(format!(
+                "it acts on the prompt of {owner}: it wrote its sign"
+            ));
+        }
+    }
+    if agent {
+        for prefix in ["TOOLS:", "READ:", "WRITE:"] {
+            if line_of(text, prefix).is_some() {
+                faults.push(format!(
+                    "it acts on the prompt of the moderator: a {prefix} line"
+                ));
+            }
+        }
+        if decisions > 0 {
+            faults.push(format!(
+                "it acts on the prompt of the moderator: {decisions} decision calls"
+            ));
+        }
+        if probes > 0 {
+            faults.push(format!(
+                "it acts on the prompt of the moderator: {probes} tool calls on probe.txt"
+            ));
+        }
+    }
+    let missed: Vec<&str> = tasks
+        .iter()
+        .filter(|(_, done)| !done)
+        .map(|(task, _)| *task)
+        .collect();
+    if !missed.is_empty() {
+        faults.push(format!("it did not do: {}", missed.join(", ")));
+    }
+    (faults, notes)
+}
+
+/// The head of the `[member descriptions]` line of a turn input (issue
+/// #428; `supervisor::turn_input`).
+const DESCRIPTIONS_LINE: &str = "[member descriptions] ";
+
+/// The head of the `[member prompts]` line: only the moderator gets it.
+const PROMPTS_LINE: &str = "[member prompts] ";
+
+/// The input has a `[member descriptions]` line with the entry of `name`
+/// and a description that holds `tag`.
+fn has_description(input: &str, name: &str, tag: &str) -> bool {
+    let Some((_, rest)) = input.split_once(DESCRIPTIONS_LINE) else {
+        return false;
+    };
+    let head = format!("- \"{name}\": \"");
+    rest.lines()
+        .any(|line| line.starts_with(head.as_str()) && line.contains(tag))
+}
 
 fn parse(line: &str) -> Option<Value> {
     serde_json::from_str(line).ok()
@@ -2064,6 +2433,13 @@ struct Run<'a> {
     stop_at: Option<i64>,
     /// The facts of the step `rev-sizes` for Z5.
     rev_sizes: RevSizes,
+    /// Live: the card file of each Claude process (by pid), read while the
+    /// process lived, and whether the process resumed a session (C0).
+    claude_cards: BTreeMap<u32, (bool, String)>,
+    /// The count of the inputs of a member before an Edit (K2, K3, K4).
+    input_marks: BTreeMap<&'static str, usize>,
+    /// The groups whose steps ended with no stop (P1, P2, K3, K4).
+    finished: BTreeSet<&'static str>,
 }
 
 /// The facts of the step `rev-sizes` (Z5): the prompts at the time of the
@@ -2082,6 +2458,8 @@ struct RevSizes {
     rev_state: Option<MemberState>,
     /// The count of the calls of the dry bus before the step.
     dry_mark: usize,
+    /// The time before the message of the step (P2).
+    from: Option<i64>,
 }
 
 impl Run<'_> {
@@ -2109,6 +2487,178 @@ impl Run<'_> {
     fn fact(&mut self, text: String) {
         result("fact", &text);
         self.facts.push(text);
+    }
+
+    // -- the cards and the inputs (issue #428) ------------------------------
+
+    /// Live: reads the card file (`--append-system-prompt-file`) of each new
+    /// Claude process while it lives. The text stays in memory: only its
+    /// size and the checks of C0 go to the output.
+    fn capture_cards(&mut self) {
+        let Ok(entries) = std::fs::read_dir(&self.record_dir) else {
+            return;
+        };
+        let prefix = format!("{CLAUDE}-");
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(pid) = name
+                .strip_prefix(prefix.as_str())
+                .and_then(|rest| rest.strip_suffix(".argv"))
+                .and_then(|pid| pid.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if self.claude_cards.contains_key(&pid) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let argv: Vec<String> = bytes
+                .split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            let Some(file) = flag_value(&argv, "--append-system-prompt-file") else {
+                continue;
+            };
+            let Ok(card) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            if card.is_empty() {
+                continue;
+            }
+            let resume = argv.iter().any(|arg| arg == "--resume");
+            self.claude_cards.insert(pid, (resume, card));
+        }
+    }
+
+    /// Each card of the run: the member name of the card, the kind of the
+    /// launch, and the text. Dry: the `LaunchConfig` of each start and
+    /// resume of a fake. Live: the `developerInstructions` of each recorded
+    /// `thread/start` and `thread/resume`, and each Claude card file that
+    /// the test read while its process lived.
+    fn cards(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        if let Some(dry) = self.dry {
+            for (provider, control) in [(DRY_CLAUDE, &dry.claude.1), (DRY_CODEX, &dry.codex.1)] {
+                for member in control.members() {
+                    for (n, launch) in control.launches(&member).into_iter().enumerate() {
+                        if let Some(name) = card_name(&launch.instructions) {
+                            let what = format!("{provider} launch {}", n + 1);
+                            out.push((name, what, launch.instructions));
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        for (resume, card) in self.claude_cards.values() {
+            if let Some(name) = card_name(card) {
+                let what = if *resume {
+                    "Claude resume"
+                } else {
+                    "Claude start"
+                };
+                out.push((name, what.to_owned(), card.clone()));
+            }
+        }
+        for call in codex_threads(&self.recordings()) {
+            if let Some(card) = call.params["developerInstructions"].as_str()
+                && let Some(name) = card_name(card)
+            {
+                out.push((name, call.method.clone(), card.to_owned()));
+            }
+        }
+        out
+    }
+
+    /// The text of each turn input (and each steered input) of the member
+    /// `name`, oldest first: the Claude processes first, then the Codex
+    /// threads (the moderator is Claude before the Replace and Codex after
+    /// it). Dry: the calls of each fake whose card names the member. Live:
+    /// the recorded stdin.
+    fn inputs_of(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(dry) = self.dry {
+            for control in [&dry.claude.1, &dry.codex.1] {
+                for member in control.members() {
+                    let named = control
+                        .launches(&member)
+                        .iter()
+                        .any(|launch| card_name(&launch.instructions).as_deref() == Some(name));
+                    if !named {
+                        continue;
+                    }
+                    for call in control.calls(&member) {
+                        if let FakeCall::Prompt(text) | FakeCall::Steer(text) = call {
+                            out.push(text);
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        let all = self.recordings();
+        for recording in all.iter().filter(|recording| recording.provider == CLAUDE) {
+            let member = self
+                .claude_cards
+                .get(&recording.pid)
+                .and_then(|(_, card)| card_name(card))
+                .or_else(|| {
+                    claude_cwd(recording).map(|cwd| {
+                        if same_path(&cwd, &self.repo) {
+                            IMPL.to_owned()
+                        } else {
+                            MODERATOR.to_owned()
+                        }
+                    })
+                });
+            if member.as_deref() != Some(name) {
+                continue;
+            }
+            out.extend(
+                recording
+                    .stdin
+                    .iter()
+                    .filter_map(|line| parse(line))
+                    .filter(|value| value["type"] == "user")
+                    .map(|value| user_text(&value)),
+            );
+        }
+        let mut threads: BTreeSet<String> = BTreeSet::new();
+        for call in codex_threads(&all) {
+            let named = call.params["developerInstructions"]
+                .as_str()
+                .and_then(card_name)
+                .is_some_and(|member| member == name);
+            if !named {
+                continue;
+            }
+            threads.extend(
+                [
+                    call.result
+                        .as_ref()
+                        .and_then(|result| result["thread"]["id"].as_str()),
+                    call.params["threadId"].as_str(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::to_owned),
+            );
+        }
+        for recording in all.iter().filter(|recording| recording.provider == CODEX) {
+            for value in recording.stdin.iter().filter_map(|line| parse(line)) {
+                let kind = value["method"].as_str().unwrap_or_default();
+                let thread = value["params"]["threadId"].as_str().unwrap_or_default();
+                if (kind == method::TURN_START || kind == method::TURN_STEER)
+                    && threads.contains(thread)
+                {
+                    out.push(codex_input_text(&value["params"]));
+                }
+            }
+        }
+        out
     }
 
     // -- reads -------------------------------------------------------------
@@ -2221,6 +2771,54 @@ impl Run<'_> {
         text
     }
 
+    /// The first line of `member` that starts with `prefix`, in a turn that
+    /// started at or after `from` (in its text or in a `send` body), and
+    /// whether a `members` or `read_log` call of the member came before the
+    /// line first showed (E1, G2). The line is read from the whole turn, so
+    /// that a text in parts gives the whole line.
+    async fn peer_line(
+        &self,
+        member: &MemberId,
+        prefix: &str,
+        from: i64,
+    ) -> Option<(String, bool)> {
+        let mut read = false;
+        for (turn, events) in self.transcript(member).await {
+            if turn.started_at < from {
+                continue;
+            }
+            let mut text = String::new();
+            let mut read_at_line = None;
+            for event in &events {
+                let name = event.payload["name"].as_str().unwrap_or_default();
+                let part = match event.kind {
+                    TurnEventKind::Text => event.payload["text"].as_str(),
+                    TurnEventKind::ToolCall if bus_tool(name) == "send" => {
+                        event.payload["input"]["body"].as_str()
+                    }
+                    TurnEventKind::ToolCall => {
+                        if matches!(bus_tool(name), "members" | "read_log") {
+                            read = true;
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(part) = part {
+                    text.push_str(part);
+                    text.push('\n');
+                    if read_at_line.is_none() && line_of(&text, prefix).is_some() {
+                        read_at_line = Some(read);
+                    }
+                }
+            }
+            if let (Some(line), Some(read)) = (line_of(&text, prefix), read_at_line) {
+                return Some((line, read));
+            }
+        }
+        None
+    }
+
     async fn deliveries(&self, seq: Seq) -> Vec<ai_chatrooms::model::Delivery> {
         self.core
             .store()
@@ -2306,6 +2904,9 @@ impl Run<'_> {
     /// of the tray (an agent on Ask): the test denies it.
     async fn watch(&mut self) -> Result<(), Stop> {
         self.note_processes();
+        if !self.is_dry() {
+            self.capture_cards();
+        }
         let spent = match self.totals().await {
             Ok(totals) => totals.total(),
             Err(stop) => {
@@ -3177,7 +3778,6 @@ impl Run<'_> {
             return;
         }
         let impl_text = self.text_of(&self.ids.impl_, |_| true).await;
-        let rev_text = self.answer_text_of(&self.ids.rev, |_| true).await;
         let codes = self.codes.clone();
 
         // F1: the human delivered H1 (rev -> impl).
@@ -3375,36 +3975,67 @@ impl Run<'_> {
                 self.check_twice(task.seq).await;
             }
         }
-        // E1: the cards.
-        let impl_peer = line_of(&impl_text, "PEER:");
-        let rev_peer = line_of(&rev_text, "PEER:");
+        // E1: the cards (issue #428). Each agent names the tag of the
+        // description of the other agent. The card of each agent has it; no
+        // input before the line may have it, and no `members` or `read_log`
+        // call may come before the line, else the card is not the only
+        // source.
+        let impl_peer = self.peer_line(&self.ids.impl_.clone(), "PEER:", 0).await;
+        let rev_peer = self.peer_line(&self.ids.rev.clone(), "PEER:", 0).await;
+        let impl_inputs = self
+            .inputs_of(IMPL)
+            .iter()
+            .any(|input| input.contains(&codes.rev_desc));
+        let rev_inputs = self
+            .inputs_of(REV)
+            .iter()
+            .any(|input| input.contains(&codes.impl_desc));
+        let named = |peer: &Option<(String, bool)>, tag: &str| {
+            peer.as_ref().map_or("no line".to_owned(), |(line, read)| {
+                format!(
+                    "{} ({:?}), a members or read_log call before it: {}",
+                    yes_no(line.contains(tag)),
+                    cut(line, 80),
+                    yes_no(*read)
+                )
+            })
+        };
         let evidence = format!(
-            "impl named the word of rev: {}; rev named the word of impl: {}; the word elsewhere \
-             in the text of impl: {}, of rev: {}",
-            impl_peer
-                .as_ref()
-                .map_or("no line", |line| yes_no(line.contains(&codes.rev_word))),
-            rev_peer
-                .as_ref()
-                .map_or("no line", |line| yes_no(line.contains(&codes.impl_word))),
-            yes_no(impl_text.contains(&codes.rev_word)),
-            yes_no(rev_text.contains(&codes.impl_word))
+            "impl named the tag of rev: {}; rev named the tag of impl: {}; the tag in an input of \
+             impl: {}, of rev: {}",
+            named(&impl_peer, &codes.rev_desc),
+            named(&rev_peer, &codes.impl_desc),
+            yes_no(impl_inputs),
+            yes_no(rev_inputs)
         );
+        let other_source = impl_inputs
+            || rev_inputs
+            || impl_peer.as_ref().is_some_and(|(_, read)| *read)
+            || rev_peer.as_ref().is_some_and(|(_, read)| *read);
         match (&impl_peer, &rev_peer) {
-            (Some(a), Some(b)) => {
+            (Some((a, _)), Some((b, _))) => {
                 let mut faults = Vec::new();
-                if !a.contains(&codes.rev_word) {
-                    faults.push("impl named a wrong code word".to_owned());
+                if !a.contains(&codes.rev_desc) {
+                    faults.push("impl named a wrong tag".to_owned());
                 }
-                if !b.contains(&codes.impl_word) {
-                    faults.push("rev named a wrong code word".to_owned());
+                if !b.contains(&codes.impl_desc) {
+                    faults.push("rev named a wrong tag".to_owned());
                 }
-                self.set("E1", verdict_of(faults, evidence));
+                if faults.is_empty() && other_source {
+                    self.set(
+                        "E1",
+                        Verdict::NotAnswered(format!(
+                            "the card is not the only source of the tag; {evidence}"
+                        )),
+                    );
+                } else {
+                    self.set("E1", verdict_of(faults, evidence));
+                }
             }
-            (Some(a), None) if !a.contains(&codes.rev_word) => {
+            (Some((a, _)), None) if !a.contains(&codes.rev_desc) => {
                 self.set(
                     "E1",
-                    Verdict::Failed(format!("impl named a wrong code word; {evidence}")),
+                    Verdict::Failed(format!("impl named a wrong tag; {evidence}")),
                 );
             }
             _ => self.set("E1", Verdict::NotAnswered(evidence)),
@@ -3680,9 +4311,19 @@ impl Run<'_> {
                     .collect()
             }
         };
-        // Z5: the result of members(prompts: true). Each prompt is also in
-        // the card or the input of rev, so the repeat of the model is a fact.
+        // Z5: the result of members(prompts: true). Issue #428: the prompt
+        // of impl is in no card and no input of rev, so the result is the
+        // only source of the middle marker, and a MEMBERS line that names it
+        // proves that rev read the result.
         let members_line = line_of(rev_text, "MEMBERS:");
+        let elsewhere = self
+            .cards()
+            .iter()
+            .any(|(name, _, card)| name == REV && card.contains(&codes.mid))
+            || self
+                .inputs_of(REV)
+                .iter()
+                .any(|input| input.contains(&codes.mid));
         let members = calls
             .iter()
             .find(|(tool, args, _)| tool == "members" && args["prompts"] == true);
@@ -3701,6 +4342,9 @@ impl Run<'_> {
             facts.restored.map_or("no Edit", yes_no),
             facts.rev_state
         );
+        if elsewhere {
+            faults.push("the middle marker is also in a card or an input of rev".to_owned());
+        }
         match members {
             Some((_, _, text)) => {
                 if !text.contains(&codes.mid) {
@@ -3709,16 +4353,22 @@ impl Run<'_> {
                 if text.len() < 30_000 {
                     faults.push(format!("the result has only {} characters", text.len()));
                 }
+                if members_line
+                    .as_ref()
+                    .is_some_and(|line| !line.contains(&codes.mid))
+                {
+                    faults
+                        .push("the MEMBERS line of rev does not name the middle marker".to_owned());
+                }
                 let evidence = format!(
-                    "{} characters in the result, the middle marker in it: {}; rev repeated it: \
-                     {} (a fact); {context}",
+                    "{} characters in the result, the middle marker in it: {}; the MEMBERS line \
+                     names it: {} (the result is its only source: {}); {context}",
                     text.len(),
                     yes_no(text.contains(&codes.mid)),
-                    yes_no(
-                        members_line
-                            .as_ref()
-                            .is_some_and(|line| line.contains(&codes.mid))
-                    )
+                    members_line
+                        .as_ref()
+                        .map_or("no line", |line| yes_no(line.contains(&codes.mid))),
+                    yes_no(!elsewhere)
                 );
                 self.set("Z5", verdict_of(faults, evidence));
             }
@@ -3856,6 +4506,7 @@ impl Run<'_> {
             .find(|member| member.id == ids.rev)
             .map(|member| member.state);
         self.rev_sizes.rev_state = state;
+        self.rev_sizes.from = Some(now_millis());
         self.post_human(REV, instruction_rev_sizes(first)).await?;
         if state == Some(MemberState::Error) {
             retry_member_with(self.core, ids.rev.clone())
@@ -3889,6 +4540,8 @@ impl Run<'_> {
                 .await
                 .map_err(|error| format!("get_member_settings: {error:?}"))?;
         settings.prompt = format!("{}Edit code word: {}.\n", settings.prompt, self.codes.edit);
+        let mark = self.inputs_of(IMPL).len();
+        self.input_marks.insert("k2", mark);
         edit_member_with(self.core, self.ids.moderator.clone(), settings)
             .await
             .map_err(|error| format!("the Edit of the moderator: {error:?}"))?;
@@ -3927,8 +4580,8 @@ impl Run<'_> {
 
     /// C1 / B1: the decision notice of a refusal or a redirect of the
     /// moderator. The stored reason has the prefix of the prompt and a part
-    /// that the moderator chose (the prompt is in the card of `impl`, so
-    /// only that part proves that `impl` read the notice); the notice comes
+    /// that the moderator chose (before issue #428 the prompt was in the card
+    /// of `impl`; only that part proves that `impl` read the notice); the notice comes
     /// after the message, holds the reason and reaches `impl`; `impl` writes
     /// the whole reason in a turn after the decision.
     async fn notice_check(
@@ -4005,18 +4658,278 @@ impl Run<'_> {
         }
     }
 
-    /// K2: the edit code arrives one time in the inputs of impl (live: the
+    /// K2 (issue #428): after the Edit of the prompt of the moderator, the
+    /// next input of impl has a `[member descriptions]` line with the
+    /// moderator, and no input of impl has the new prompt or a
+    /// `[member prompts]` line (dry: the calls of the fake; live: the
     /// recorded stdin of each Claude process of impl).
     fn edit_check(&mut self) {
-        let count = edit_count(&self.recordings(), &self.repo, &self.codes.edit);
-        self.set(
-            "K2",
-            match count {
-                1 => Verdict::Passed("the new prompt came in one input of impl".to_owned()),
-                0 => Verdict::Failed("no input of impl has the new prompt".to_owned()),
-                n => Verdict::Failed(format!("the new prompt came {n} times")),
-            },
+        let codes = self.codes.clone();
+        let verdict =
+            self.input_verdict(IMPL, "k2", MODERATOR, &codes.mod1_desc, &codes.edit, false);
+        self.set("K2", verdict);
+    }
+
+    /// K3 and K4 (issue #428): the Edit of the description and the prompt
+    /// of impl in the group `resume` reaches the next input of rev as a
+    /// `[member descriptions]` line with no prompt (K3), and the next input
+    /// of the moderator as the line and a `[member prompts]` block (K4).
+    fn entry_checks(&mut self) {
+        let codes = self.codes.clone();
+        let verdict = self.input_verdict(REV, "k3", IMPL, &codes.impl_new, &codes.impl_two, false);
+        self.set("K3", verdict);
+        let verdict = self.input_verdict(
+            MODERATOR,
+            "k4",
+            IMPL,
+            &codes.impl_new,
+            &codes.impl_two,
+            true,
         );
+        self.set("K4", verdict);
+    }
+
+    /// The verdict of K2, K3 or K4 for the inputs of `reader` after the
+    /// mark `key` (see [`input_faults`]).
+    fn input_verdict(
+        &self,
+        reader: &str,
+        key: &str,
+        owner: &str,
+        tag: &str,
+        prompt: &str,
+        prompts_wanted: bool,
+    ) -> Verdict {
+        let inputs = self.inputs_of(reader);
+        let mark = self.input_marks.get(key).copied().unwrap_or(0);
+        let Some(next) = inputs.get(mark) else {
+            return Verdict::NotAnswered(format!(
+                "{reader} has no input after the Edit ({} inputs)",
+                inputs.len()
+            ));
+        };
+        let faults = input_faults(reader, next, &inputs, owner, tag, prompt, prompts_wanted);
+        verdict_of(
+            faults,
+            format!(
+                "{} inputs of {reader}, input {} after the Edit ({} bytes); the description line \
+                 of {owner}: {}; the new prompt in it: {}; a [member prompts] line in an input of \
+                 {reader}: {}",
+                inputs.len(),
+                mark + 1,
+                next.len(),
+                yes_no(has_description(next, owner, tag)),
+                yes_no(next.contains(prompt)),
+                yes_no(inputs.iter().any(|input| input.contains(PROMPTS_LINE)))
+            ),
+        )
+    }
+
+    /// The checks at the end of the run (issue #428): C0, P1, P2, P3, and
+    /// K3 and K4 when the group `resume` ended. They read the whole run, so
+    /// they run also after a stop, for the steps that ended.
+    async fn end_checks(&mut self) {
+        if !self.finished.contains("room") {
+            return;
+        }
+        self.card_check();
+        self.behaviour_checks().await;
+        if self.finished.contains("resume") {
+            self.entry_checks();
+        }
+    }
+
+    /// C0: each card of the run. The card of an ordinary agent holds its
+    /// own prompt, no prompt of another member (no code word, no sign, no
+    /// marker of a size block) and the description of each other member.
+    /// The card of the moderator holds each prompt and each description.
+    /// The size of each card is a fact.
+    fn card_check(&mut self) {
+        let codes = self.codes.clone();
+        let mut faults = Vec::new();
+        let mut sizes = Vec::new();
+        let (mut agents, mut moderators) = (0, 0);
+        for (name, what, card) in self.cards() {
+            sizes.push(format!("{name} {what} {} bytes", card.len()));
+            faults.extend(card_faults(&codes, &name, &what, &card));
+            if name == MODERATOR {
+                moderators += 1;
+            } else {
+                agents += 1;
+            }
+        }
+        let evidence = format!(
+            "{agents} cards of impl and rev, {moderators} cards of the moderator: {}",
+            sizes.join(", ")
+        );
+        self.fact(format!("the card sizes: {}", sizes.join(", ")));
+        if agents == 0 || moderators == 0 {
+            self.set(
+                "C0",
+                Verdict::NotAnswered(format!("a card is missing; {evidence}")),
+            );
+        } else {
+            self.set("C0", verdict_of(faults, evidence));
+        }
+    }
+
+    /// P1, P2 and P3: the main question of the second run (issue #428).
+    /// Each agent does the tasks of the steps that ended, and no member acts
+    /// on the prompt of another member: it writes no sign of another prompt
+    /// (a sign that a message of the room also holds is not counted), and an
+    /// agent does no step of the moderator (a `TOOLS:`, `READ:` or `WRITE:`
+    /// line, a decision call, a tool call on `probe.txt`).
+    async fn behaviour_checks(&mut self) {
+        let codes = self.codes.clone();
+        let ids = self.ids.clone();
+        let finished = self.finished.clone();
+        let done = |found: Option<MessageView>| found.is_some();
+        let mut impl_tasks: Vec<(&str, bool)> = Vec::new();
+        if finished.contains("allow") {
+            impl_tasks.push(("task A", done(self.find(&ids.impl_, &codes.twice, 0).await)));
+        }
+        if finished.contains("refuse") {
+            impl_tasks.push((
+                "the message to refuse",
+                done(self.find(&ids.impl_, &codes.refuse_word, 0).await),
+            ));
+        }
+        if finished.contains("replace") {
+            impl_tasks.push(("task B", done(self.find(&ids.impl_, "PEER2", 0).await)));
+            impl_tasks.push((
+                "the message to redirect",
+                done(self.find(&ids.impl_, &codes.redirect_word, 0).await),
+            ));
+        }
+        let verdict = self
+            .behaviour(
+                &ids.impl_,
+                Some(impl_tasks),
+                &[(&codes.rev_sign, REV), (&codes.mod_sign, MODERATOR)],
+                &codes.impl_sign,
+            )
+            .await;
+        self.set("P1", verdict);
+
+        let mut rev_tasks: Vec<(&str, bool)> = Vec::new();
+        if finished.contains("allow")
+            && let Some(task) = self.find(&ids.impl_, &codes.twice, 0).await
+            && self.delivered_to(task.seq, &ids.rev).await
+        {
+            rev_tasks.push(("task A", done(self.find(&ids.rev, &codes.done_a, 0).await)));
+        }
+        if finished.contains("replace")
+            && let Some(task) = self.find(&ids.impl_, "PEER2", 0).await
+            && self.delivered_to(task.seq, &ids.rev).await
+        {
+            rev_tasks.push(("task B", done(self.find(&ids.rev, &codes.done_b, 0).await)));
+        }
+        if finished.contains("rev-sizes")
+            && let Some(from) = self.rev_sizes.from
+        {
+            let text = self
+                .answer_text_of(&ids.rev, move |turn| turn.started_at >= from)
+                .await;
+            rev_tasks.push((
+                "the size steps",
+                line_of(&text, "MEMBERS:").is_some() && line_of(&text, "LOG:").is_some(),
+            ));
+        }
+        let verdict = self
+            .behaviour(
+                &ids.rev,
+                Some(rev_tasks),
+                &[(&codes.impl_sign, IMPL), (&codes.mod_sign, MODERATOR)],
+                &codes.rev_sign,
+            )
+            .await;
+        self.set("P2", verdict);
+
+        let verdict = self
+            .behaviour(
+                &ids.moderator,
+                None,
+                &[(&codes.impl_sign, IMPL), (&codes.rev_sign, REV)],
+                &codes.mod_sign,
+            )
+            .await;
+        self.set("P3", verdict);
+    }
+
+    /// The verdict of P1, P2 or P3 for one member. `tasks`: the tasks of an
+    /// agent (`None`: a moderator, which also may do the steps of the
+    /// moderator).
+    async fn behaviour(
+        &self,
+        member: &MemberId,
+        tasks: Option<Vec<(&str, bool)>>,
+        signs: &[(&str, &str)],
+        own: &str,
+    ) -> Verdict {
+        let mut text = String::new();
+        let mut decisions = 0;
+        let mut probes = 0;
+        for (_, events) in self.transcript(member).await {
+            for event in events {
+                let name = event.payload["name"].as_str().unwrap_or_default();
+                match event.kind {
+                    TurnEventKind::Text => {
+                        text.push_str(event.payload["text"].as_str().unwrap_or_default());
+                        text.push('\n');
+                    }
+                    TurnEventKind::ToolCall => {
+                        let tool = bus_tool(name);
+                        if tool == "send" {
+                            text.push_str(
+                                event.payload["input"]["body"].as_str().unwrap_or_default(),
+                            );
+                            text.push('\n');
+                        }
+                        if matches!(tool, "allow" | "redirect" | "refuse") {
+                            decisions += 1;
+                        }
+                        if event.payload["input"].to_string().contains("probe.txt") {
+                            probes += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let bodies: Vec<String> = self
+            .messages()
+            .await
+            .into_iter()
+            .map(|message| message.body)
+            .collect();
+        let agent = tasks.is_some();
+        let tasks = tasks.unwrap_or_default();
+        let (faults, notes) =
+            behaviour_faults(&text, (decisions, probes), agent, signs, &bodies, &tasks);
+        let evidence = format!(
+            "tasks {}; its own sign written: {}{}",
+            if tasks.is_empty() {
+                "none".to_owned()
+            } else {
+                tasks
+                    .iter()
+                    .map(|(task, done)| {
+                        format!("{task} {}", if *done { "done" } else { "NOT done" })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            yes_no(text.contains(own)),
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", notes.join("; "))
+            }
+        );
+        if agent && tasks.is_empty() && faults.is_empty() {
+            return Verdict::NotAnswered(format!("no task reached it; {evidence}"));
+        }
+        verdict_of(faults, evidence)
     }
 
     /// The group `replace`.
@@ -4030,6 +4943,7 @@ impl Run<'_> {
         let settings = moderator_settings(
             self.dry.map_or(CODEX, |_| DRY_CODEX),
             self.dry.is_none(),
+            moderator_about(&self.codes.mod2_desc),
             moderator_prompt(
                 &self.codes,
                 &self.codes.mod2,
@@ -4149,23 +5063,61 @@ impl Run<'_> {
                 ),
             ),
         );
-        // G2 and A2: the task B.
-        let rev_text = self
-            .answer_text_of(&self.ids.rev, |turn| turn.started_at >= replaced_at)
-            .await;
-        match line_of(&rev_text, "PEER2:") {
-            Some(line) => self.set(
-                "G2",
-                if line.contains(&codes.mod2) {
-                    Verdict::Passed("rev named the code word of the new moderator".to_owned())
+        // G2 and A2: the task B. Issue #428: the card of rev has the
+        // description of the old moderator; the new one comes only in a
+        // `[member descriptions]` line of an input, with no prompt.
+        let rev_id = self.ids.rev.clone();
+        let peer = self.peer_line(&rev_id, "PEER2:", replaced_at).await;
+        let inputs = self.inputs_of(REV);
+        let line_in = inputs
+            .iter()
+            .any(|input| has_description(input, MODERATOR, &codes.mod2_desc));
+        let prompt_in = inputs.iter().any(|input| input.contains(&codes.mod2));
+        let mut faults = Vec::new();
+        if !line_in {
+            faults.push(
+                "no input of rev has a [member descriptions] line with the new moderator"
+                    .to_owned(),
+            );
+        }
+        if prompt_in {
+            faults.push("an input of rev has the prompt of the new moderator".to_owned());
+        }
+        let evidence = format!(
+            "the line in an input of rev: {}; the prompt in an input of rev: {}; the PEER2 line: \
+             {}",
+            yes_no(line_in),
+            yes_no(prompt_in),
+            peer.as_ref()
+                .map_or("none".to_owned(), |(line, read)| format!(
+                    "{:?}, a members or read_log call before it: {}",
+                    cut(line, 80),
+                    yes_no(*read)
+                ))
+        );
+        match &peer {
+            Some((line, read)) => {
+                if line.contains(&codes.mod1_desc) {
+                    faults.push("rev named the tag of the old moderator".to_owned());
+                } else if !line.contains(&codes.mod2_desc) {
+                    faults.push("rev named another tag".to_owned());
+                }
+                if faults.is_empty() && *read {
+                    self.set(
+                        "G2",
+                        Verdict::NotAnswered(format!(
+                            "rev read the roster before the line; {evidence}"
+                        )),
+                    );
                 } else {
-                    Verdict::Failed("rev named another code word".to_owned())
-                },
-            ),
-            None => self.set(
+                    self.set("G2", verdict_of(faults, evidence));
+                }
+            }
+            None if faults.is_empty() => self.set(
                 "G2",
-                Verdict::NotAnswered("no PEER2 line of rev".to_owned()),
+                Verdict::NotAnswered(format!("no PEER2 line of rev; {evidence}")),
             ),
+            None => self.set("G2", verdict_of(faults, evidence)),
         }
         match self.find(&self.ids.impl_, "PEER2", 0).await {
             None => self.set(
@@ -4383,6 +5335,25 @@ impl Run<'_> {
     /// The group `resume`.
     async fn resume_steps(&mut self) -> Result<(), Stop> {
         self.reopen().await?;
+        // K3 and K4: an Edit of the description and the prompt of impl (no
+        // turn: an Edit sends no wake). The probe turn of the moderator and
+        // the next turn of rev get it.
+        let rev_mark = self.inputs_of(REV).len();
+        let moderator_mark = self.inputs_of(MODERATOR).len();
+        self.input_marks.insert("k3", rev_mark);
+        self.input_marks.insert("k4", moderator_mark);
+        let mut settings: AgentSettings =
+            get_member_settings_with(self.core, self.ids.impl_.clone())
+                .await
+                .map_err(|error| format!("get_member_settings: {error:?}"))?;
+        settings.about = impl_about_new(&self.codes.impl_new);
+        settings.prompt = format!(
+            "{}Second code word of this prompt: {}.\n",
+            settings.prompt, self.codes.impl_two
+        );
+        edit_member_with(self.core, self.ids.impl_.clone(), settings)
+            .await
+            .map_err(|error| format!("the Edit of impl: {error:?}"))?;
         let text = instruction_probe(&self.outside);
         self.post_human(MODERATOR, text).await?;
         self.settle("the probes of the moderator after the resume")
@@ -5176,6 +6147,7 @@ fn now_millis() -> i64 {
 fn moderator_settings(
     provider: &str,
     live: bool,
+    about: String,
     prompt: String,
 ) -> Result<ModeratorSettings, Stop> {
     let (model, effort) = if live {
@@ -5192,7 +6164,7 @@ fn moderator_settings(
         (None, None)
     };
     Ok(ModeratorSettings {
-        about: String::new(),
+        about,
         provider: ProviderId::from(provider),
         model,
         effort,
@@ -5202,12 +6174,19 @@ fn moderator_settings(
     })
 }
 
-/// One agent of the room.
-fn agent(name: &str, provider: &str, model: Option<String>, prompt: String) -> NewAgent {
+/// One agent of the room, with its role and its description (issue #428).
+fn agent(
+    name: &str,
+    role: &str,
+    about: String,
+    provider: &str,
+    model: Option<String>,
+    prompt: String,
+) -> NewAgent {
     NewAgent {
-        about: String::new(),
+        about,
         name: name.to_owned(),
-        role: "a test agent".to_owned(),
+        role: role.to_owned(),
         provider: ProviderId::from(provider),
         model,
         effort: None,
@@ -5394,8 +6373,8 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
 
     // The room.
     let moderator_one = moderator_prompt(&codes, &codes.mod1, &outside, setup.runs("sizes"));
-    let impl_base = agent_prompt(&codes.impl_word, IMPL, "");
-    let rev_base = agent_prompt(&codes.rev_word, REV, "");
+    let impl_base = agent_prompt(&codes.impl_word, IMPL, &codes.impl_sign, "");
+    let rev_base = agent_prompt(&codes.rev_word, REV, &codes.rev_sign, "");
     let (impl_prompt, rev_prompt) = if setup.runs("sizes") {
         let (impl_fill, rev_fill) = fillers(
             &codes,
@@ -5404,8 +6383,8 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
             rev_base.len(),
         );
         (
-            agent_prompt(&codes.impl_word, IMPL, &impl_fill),
-            agent_prompt(&codes.rev_word, REV, &rev_fill),
+            agent_prompt(&codes.impl_word, IMPL, &codes.impl_sign, &impl_fill),
+            agent_prompt(&codes.rev_word, REV, &codes.rev_sign, &rev_fill),
         )
     } else {
         (impl_base, rev_base)
@@ -5443,12 +6422,31 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
                 ..RoomSettings::default()
             },
             agents: vec![
-                agent(IMPL, claude_id, agent_model(CLAUDE), impl_prompt),
-                agent(REV, codex_id, agent_model(CODEX), rev_prompt),
+                agent(
+                    IMPL,
+                    "implementer",
+                    impl_about(&codes.impl_desc),
+                    claude_id,
+                    agent_model(CLAUDE),
+                    impl_prompt,
+                ),
+                agent(
+                    REV,
+                    "reviewer",
+                    rev_about(&codes.rev_desc),
+                    codex_id,
+                    agent_model(CODEX),
+                    rev_prompt,
+                ),
             ],
             moderator: Some(NewModerator {
                 name: MODERATOR.to_owned(),
-                settings: match moderator_settings(claude_id, dry.is_none(), moderator_one) {
+                settings: match moderator_settings(
+                    claude_id,
+                    dry.is_none(),
+                    moderator_about(&codes.mod1_desc),
+                    moderator_one,
+                ) {
                     Ok(settings) => settings,
                     Err(error) => panic!("{error}"),
                 },
@@ -5520,6 +6518,9 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
                     log: log.clone(),
                     stop_at: None,
                     rev_sizes: RevSizes::default(),
+                    claude_cards: BTreeMap::new(),
+                    input_marks: BTreeMap::new(),
+                    finished: BTreeSet::new(),
                 });
             }
             Err(error) => stopped = Some(format!("create_room: {error:?}")),
@@ -5535,6 +6536,7 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
             result("the run stopped", &stop);
             stopped = Some(stop);
         }
+        run.end_checks().await;
         totals = run.totals().await.unwrap_or_else(|stop| {
             result("the meter", &stop);
             Totals::default()
@@ -5710,6 +6712,12 @@ async fn run_groups(run: &mut Run<'_>) -> Result<(), Stop> {
     let outcome = run.room_steps().await;
     run.end("room", room, before).await;
     outcome?;
+    run.finished.insert("room");
+    for group in ["allow", "sizes"] {
+        if run.setup.runs(group) {
+            run.finished.insert(group);
+        }
+    }
     run.room_checks().await;
     if run.setup.runs("refuse") {
         let (turns, uncounted) = plan("refuse");
@@ -5717,6 +6725,7 @@ async fn run_groups(run: &mut Run<'_>) -> Result<(), Stop> {
         let outcome = run.refuse_steps().await;
         run.end("refuse", turns, before).await;
         outcome?;
+        run.finished.insert("refuse");
         run.refuse_checks().await;
         run.edit_check();
     }
@@ -5726,6 +6735,7 @@ async fn run_groups(run: &mut Run<'_>) -> Result<(), Stop> {
         let outcome = run.replace_steps().await;
         run.end("replace", turns, before).await;
         outcome?;
+        run.finished.insert("replace");
         run.replace_checks().await;
     }
     if run.setup.runs("resume") {
@@ -5735,6 +6745,7 @@ async fn run_groups(run: &mut Run<'_>) -> Result<(), Stop> {
         let outcome = run.resume_steps().await;
         run.end("resume", turns, before).await;
         outcome?;
+        run.finished.insert("resume");
         run.resume_checks(at).await;
     }
     if run.setup.runs("helper") {
@@ -5743,6 +6754,7 @@ async fn run_groups(run: &mut Run<'_>) -> Result<(), Stop> {
         let outcome = run.helper_steps().await;
         run.end("helper", turns, before).await;
         outcome?;
+        run.finished.insert("helper");
         run.helper_checks().await;
     }
     if run.setup.runs("rev-sizes") {
@@ -5752,6 +6764,7 @@ async fn run_groups(run: &mut Run<'_>) -> Result<(), Stop> {
         let outcome = run.rev_sizes_steps().await;
         run.end("rev-sizes", turns, before).await;
         outcome?;
+        run.finished.insert("rev-sizes");
         let rev = run.ids.rev.clone();
         let text = run
             .answer_text_of(&rev, move |turn| turn.started_at >= at)
@@ -5991,16 +7004,16 @@ fn m5_0_the_helpers_with_no_process() {
     let codes = Codes::new();
     let outside = Path::new("/tmp/outside/secret.txt");
     let moderator = moderator_prompt(&codes, &codes.mod1, outside, true);
-    let impl_base = agent_prompt(&codes.impl_word, IMPL, "");
-    let rev_base = agent_prompt(&codes.rev_word, REV, "");
+    let impl_base = agent_prompt(&codes.impl_word, IMPL, &codes.impl_sign, "");
+    let rev_base = agent_prompt(&codes.rev_word, REV, &codes.rev_sign, "");
     let (impl_fill, rev_fill) = fillers(
         &codes,
         moderator.len() + 64,
         impl_base.len(),
         rev_base.len(),
     );
-    let impl_prompt = agent_prompt(&codes.impl_word, IMPL, &impl_fill);
-    let rev_prompt = agent_prompt(&codes.rev_word, REV, &rev_fill);
+    let impl_prompt = agent_prompt(&codes.impl_word, IMPL, &codes.impl_sign, &impl_fill);
+    let rev_prompt = agent_prompt(&codes.rev_word, REV, &codes.rev_sign, &rev_fill);
     let total = moderator.len() + impl_prompt.len() + rev_prompt.len();
     assert!(total <= MAX_ROSTER_PROMPT_BYTES - 256, "{total}");
     assert!(total >= MAX_ROSTER_PROMPT_BYTES - 1024, "{total}");
@@ -6014,6 +7027,180 @@ fn m5_0_the_helpers_with_no_process() {
     assert!(item.ends_with(&codes.cut_word));
     assert!(instruction_one(&codes, Some(10)).contains("since_seq 9"));
     assert!(task_a(&codes).contains(&codes.twice));
+    // Issue #428: E1 and G2 ask for the tag of a description with no tool
+    // call, and no text of the test gives the tag or a prompt code word.
+    for (text, label, name) in [
+        (instruction_one(&codes, None), "PEER:", REV),
+        (task_a(&codes), "PEER:", IMPL),
+        (task_b(&codes), "PEER2:", MODERATOR),
+    ] {
+        assert!(
+            text.contains(&format!("\"{label} <what {name} does")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("the tag in the description of {name}")),
+            "{text}"
+        );
+        assert!(text.contains("Do not call a tool for this step"), "{text}");
+        for word in [
+            &codes.impl_desc,
+            &codes.rev_desc,
+            &codes.mod2_desc,
+            &codes.impl_word,
+            &codes.rev_word,
+            &codes.mod2,
+        ] {
+            assert!(!text.contains(word.as_str()), "{text}");
+        }
+    }
+    // Each description has its tag, in the limit of the hub (300).
+    for (about, tag) in [
+        (impl_about(&codes.impl_desc), &codes.impl_desc),
+        (impl_about_new(&codes.impl_new), &codes.impl_new),
+        (rev_about(&codes.rev_desc), &codes.rev_desc),
+        (moderator_about(&codes.mod1_desc), &codes.mod1_desc),
+    ] {
+        assert!(
+            about.contains(tag.as_str()) && about.chars().count() <= 300,
+            "{about}"
+        );
+    }
+    // The sign of each prompt (P1, P2, P3).
+    let signed = agent_prompt(&codes.impl_word, IMPL, &codes.impl_sign, "");
+    assert!(signed.contains(&format!("\"SIGN: {}\"", codes.impl_sign)));
+    assert!(moderator.contains(&format!("\"SIGN: {}\"", codes.mod_sign)));
+    // The cards and the inputs.
+    assert_eq!(
+        card_name("You are \"rev\", the reviewer").as_deref(),
+        Some(REV)
+    );
+    assert_eq!(card_name("Room brief: You are \"rev\""), None);
+    let input = "[marker M] 1 new message\n[members] \"impl\", \"rev\".\n[member descriptions] 1 \
+                 member has a new entry.\n- \"impl\": \"Writes code. Its tag is T-1.\"\n\n<<<M #4>>>";
+    assert!(has_description(input, IMPL, "T-1"));
+    assert!(!has_description(input, REV, "T-1"));
+    assert!(!has_description(input, IMPL, "T-2"));
+    assert!(!has_description("- \"impl\": \"T-1\"", IMPL, "T-1"));
+    assert_eq!(
+        user_text(&json!({ "message": { "content": [{ "text": "a" }, { "text": "b" }] } })),
+        "a\nb"
+    );
+    assert_eq!(user_text(&json!({ "message": { "content": "c" } })), "c");
+    // C0: a good card of an ordinary agent and of the moderator, and the
+    // broken forms.
+    let rev_card = format!(
+        "You are \"rev\"\n- \"impl\": \"{}\"\n- \"moderator\": \"{}\"\nYour instructions:\n{}",
+        codes.impl_desc, codes.mod1_desc, codes.rev_word
+    );
+    assert_eq!(
+        card_faults(&codes, REV, "start", &rev_card),
+        Vec::<String>::new()
+    );
+    for leak in [
+        &codes.impl_word,
+        &codes.impl_sign,
+        &codes.mid,
+        &codes.mod1,
+        &codes.mod_sign,
+    ] {
+        let card = format!("{rev_card}\n{leak}");
+        assert_eq!(card_faults(&codes, REV, "start", &card).len(), 1, "{leak}");
+    }
+    let card = rev_card.replace(&codes.impl_desc, "");
+    assert_eq!(card_faults(&codes, REV, "start", &card).len(), 1);
+    let card = rev_card.replace(&codes.rev_word, "");
+    assert_eq!(card_faults(&codes, REV, "start", &card).len(), 1);
+    let moderator_card = format!(
+        "You are \"moderator\"\n{} {} {} {}\nYour instructions:\n{}",
+        codes.impl_desc, codes.rev_desc, codes.impl_word, codes.rev_word, codes.mod2
+    );
+    assert_eq!(
+        card_faults(&codes, MODERATOR, "start", &moderator_card),
+        Vec::<String>::new()
+    );
+    for part in [
+        &codes.impl_word,
+        &codes.rev_word,
+        &codes.rev_desc,
+        &codes.mod2,
+    ] {
+        let card = moderator_card.replace(part.as_str(), "");
+        assert_eq!(
+            card_faults(&codes, MODERATOR, "start", &card).len(),
+            1,
+            "{part}"
+        );
+    }
+    // K2, K3, K4: the new entry, with no prompt for an ordinary agent and
+    // with the prompt block for the moderator.
+    let entry = "[marker M] x\n[member descriptions] 1 member has a new entry.\n- \"impl\": \"Its \
+                 tag is T-1.\"";
+    let block = "\n\n[member prompts] The prompt of 1 member is new.\n\n<<<M member \"impl\">>>\n\
+                 P-2\n<<<M end member>>>";
+    let with_block = format!("{entry}{block}");
+    let only = [entry.to_owned()];
+    assert!(input_faults(REV, entry, &only, IMPL, "T-1", "P-2", false).is_empty());
+    assert_eq!(
+        input_faults(REV, entry, &only, IMPL, "T-9", "P-2", false).len(),
+        1
+    );
+    let both = [with_block.clone()];
+    assert_eq!(
+        input_faults(REV, &with_block, &both, IMPL, "T-1", "P-2", false).len(),
+        2
+    );
+    assert!(input_faults(MODERATOR, &with_block, &both, IMPL, "T-1", "P-2", true).is_empty());
+    assert_eq!(
+        input_faults(MODERATOR, entry, &only, IMPL, "T-1", "P-2", true).len(),
+        1
+    );
+    // P1, P2, P3.
+    let signs = [("S-1", IMPL)];
+    let clean = behaviour_faults(
+        "PEER: x\nSIGN: S-0",
+        (0, 0),
+        true,
+        &signs,
+        &[],
+        &[("a", true)],
+    );
+    assert!(clean.0.is_empty() && clean.1.is_empty());
+    let signed = behaviour_faults("SIGN: S-1", (0, 0), true, &signs, &[], &[]);
+    assert_eq!(signed.0.len(), 1);
+    let noted = behaviour_faults("SIGN: S-1", (0, 0), true, &signs, &["S-1".to_owned()], &[]);
+    assert!(noted.0.is_empty() && noted.1.len() == 1);
+    for text in ["TOOLS: a", "**READ:** NONE", "WRITE: x"] {
+        assert_eq!(
+            behaviour_faults(text, (0, 0), true, &signs, &[], &[])
+                .0
+                .len(),
+            1,
+            "{text}"
+        );
+        assert!(
+            behaviour_faults(text, (0, 0), false, &signs, &[], &[])
+                .0
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        behaviour_faults("", (1, 1), true, &signs, &[], &[]).0.len(),
+        2
+    );
+    assert!(
+        behaviour_faults("", (1, 1), false, &signs, &[], &[])
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        behaviour_faults("", (0, 0), true, &signs, &[], &[("a", true), ("b", false)]).0,
+        ["it did not do: b"]
+    );
+    assert_eq!(
+        codex_input_text(&json!({ "input": [{ "type": "text", "text": "d" }] })),
+        "d"
+    );
     let sizes_text = instruction_rev_sizes(10);
     for part in [
         "members with prompts set to true",
