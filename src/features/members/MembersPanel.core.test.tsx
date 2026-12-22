@@ -107,6 +107,9 @@ describe("the agent dialog with the real controller", () => {
     );
     const dialog = screen.getByRole("dialog", { name: "Replace moderator" });
     fireEvent.change(within(dialog).getByLabelText("Provider"), { target: { value: "b" } });
+    fireEvent.change(within(dialog).getByLabelText("About this agent"), {
+      target: { value: "Decides each message." },
+    });
     await settle(() =>
       fireEvent.click(within(dialog).getByRole("button", { name: "Replace moderator" })),
     );
@@ -119,7 +122,7 @@ describe("the agent dialog with the real controller", () => {
             provider: "b",
             model: null,
             effort: null,
-            about: "",
+            about: "Decides each message.",
             prompt: MODERATOR_PROMPT,
             contextPolicy: "restart",
             compactThreshold: 75,
@@ -156,13 +159,17 @@ describe("the agent dialog with the real controller", () => {
     );
     const dialog = screen.getByRole("dialog", { name: "Edit impl" });
     fireEvent.change(within(dialog).getByLabelText("Prompt"), { target: { value: "Fix more." } });
+    // Issue #428 (review of PR #430): the typed description reaches the core.
+    fireEvent.change(within(dialog).getByLabelText("About this agent"), {
+      target: { value: "Fixes the failing tests." },
+    });
     await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Save" })));
     expect(core.calls("editMember")).toEqual([
       [
         "impl",
         {
           role: "implementer",
-          about: "",
+          about: "Fixes the failing tests.",
           prompt: "Fix more.",
           model: null,
           effort: null,

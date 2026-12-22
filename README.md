@@ -144,9 +144,9 @@ For a redirect and a refusal, the moderator must give a reason. The app then sen
 
 ### The New room wizard and the members panel
 
-- The wizard starts with the moderator row ("2. Moderator") and no agents. The moderator row is always there. Click **Edit** in the row to change the name, the provider, the model, the effort or the prompt. Add each agent with **Add agent**. When the core refuses the room, the reason shows next to **Start**.
+- The wizard starts with the moderator row ("2. Moderator") and no agents. The moderator row is always there. Click **Edit** in the row to change the name, the provider, the model, the effort, the description or the prompt. Add each agent with **Add agent**. When the core refuses the room, the reason shows next to **Start**.
 - Each agent, also the moderator, has an optional description: the field **About this agent**, at most 300 characters. Write in it what the agent does, for the other agents. Each agent gets the name, the role and the description of each other agent and of the moderator. An agent gets the full prompts of the others only when it asks for them (the `members` tool). The moderator gets the full prompt of each agent. The prompts of one room have a limit of 64 KiB together.
-- In a room, the moderator card is the first card of the members panel. **Edit** changes its model, its effort and its prompt. **Replace** starts a new moderator, also on another provider: its session and its context end, and the messages that wait stay for the new moderator. The app never removes the moderator of a room.
+- In a room, the moderator card is the first card of the members panel. **Edit** changes its model, its effort, its description and its prompt. **Replace** starts a new moderator, also on another provider: its session and its context end, and the messages that wait stay for the new moderator. The app never removes the moderator of a room.
 
 ### Rooms of an earlier version
 

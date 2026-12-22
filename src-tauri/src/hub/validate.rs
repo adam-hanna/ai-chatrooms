@@ -43,8 +43,22 @@ pub const MAX_ROLE_CHARS: usize = 200;
 /// `the_largest_members_answer_fits_in_the_result_limit` of
 /// `bus_mcp/tools.rs`): 12 agents with descriptions of 300 characters of 4
 /// bytes add about 14 500 bytes of JSON. The hub refuses a longer text and
-/// never cuts it.
+/// never cuts it. The limit counts the text that the hub stores
+/// ([`stored_about`]).
 pub const MAX_ABOUT_CHARS: usize = 300;
+
+/// The description that the hub stores for `about` (issue #428): the text
+/// with no white space at its start and its end (`str::trim`). This is the
+/// one trim rule of the description. The hub applies it at each write
+/// (create, add, Edit, `SetModerator`), and the limit and the character
+/// checks count the trimmed text. So the card, the turn input, the
+/// `members` row and the export show the stored text with no change, and
+/// the form counts the same characters (`trimAbout` of
+/// `src/features/agentForm/validate.ts`).
+#[must_use]
+pub fn stored_about(about: &str) -> String {
+    about.trim().to_owned()
+}
 
 /// The largest prompt of an agent, in bytes: the body limit (section 13.3).
 /// The prompt goes into the protocol card and into the `[you]` block.
@@ -897,6 +911,8 @@ fn check_agent_texts(
             "the role{of} has {chars} characters; the limit is {MAX_ROLE_CHARS}"
         ));
     }
+    // Issue #428: the hub stores the trimmed description.
+    let about = about.trim();
     let chars = about.chars().count();
     if chars > MAX_ABOUT_CHARS {
         return Err(format!(
@@ -947,7 +963,7 @@ pub fn check_edited_texts(old: &AgentSettings, new: &AgentSettings) -> Result<()
     } else {
         new.role.as_str()
     };
-    let about = if new.about == old.about {
+    let about = if stored_about(&new.about) == old.about {
         ""
     } else {
         new.about.as_str()
@@ -4176,7 +4192,22 @@ mod m4_tests {
         let over = role(MAX_ABOUT_CHARS + 1);
         validate_new_room(&spec(String::new(), with_about(at.clone())), &[]).unwrap();
         validate_new_member(&joiner(with_about(at.clone())), &room(0), &roster()[1..]).unwrap();
-        check_edited_texts(&AgentSettings::default(), &edit_about(at)).unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit_about(at.clone())).unwrap();
+        // The limit counts the stored text: the hub trims it (`stored_about`).
+        let padded = format!(" \n\t{at}\r\n \u{3000}");
+        assert_eq!(stored_about(&padded), at);
+        validate_new_room(&spec(String::new(), with_about(padded.clone())), &[]).unwrap();
+        validate_new_member(
+            &joiner(with_about(padded.clone())),
+            &room(0),
+            &roster()[1..],
+        )
+        .unwrap();
+        check_edited_texts(&AgentSettings::default(), &edit_about(padded)).unwrap();
+        // A change of white space only is no change of the text.
+        let stored = edit_about(at.clone());
+        let spaced = edit_about(format!("{at}\n"));
+        check_edited_texts(&stored, &spaced).unwrap();
 
         let text = "the description of \"impl\" has 301 characters; the limit is 300";
         let error =

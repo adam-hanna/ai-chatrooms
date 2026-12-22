@@ -43,6 +43,12 @@ export const ABOUT_LABEL = "About this agent";
 export const ABOUT_HINT =
   "The other agents see this text. Write what this agent does, in one to three sentences.";
 
+/**
+ * The note under the description field in an Edit (review of PR #430): the
+ * description is for the other agents, so it applies at their next turn.
+ */
+export const ABOUT_NEXT_TURN = "The other agents get it at their next turn.";
+
 /** The fields of the agent form that can have an error. */
 export type AgentField = "name" | "provider" | "worktree" | "threshold" | "about";
 
@@ -90,11 +96,29 @@ export function charCount(text: string): number {
 }
 
 /**
+ * The white space at the ends of a description that the core removes: the
+ * `White_Space` set of Unicode, which `str::trim` of Rust uses. It differs
+ * from `String.prototype.trim` (U+0085 is in it, U+FEFF is not).
+ */
+const ABOUT_EDGE_SPACE =
+  /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+
+/**
+ * The description that the core stores (`stored_about` in
+ * `src-tauri/src/hub/validate.rs`, issue #428): the text with no white space
+ * at its ends. The form sends it, and the limit counts it.
+ */
+export function trimAbout(about: string): string {
+  return about.replace(ABOUT_EDGE_SPACE, "");
+}
+
+/**
  * Returns the error of the description of an agent, or `null`. The core
- * refuses a longer text and never cuts it.
+ * refuses a longer text and never cuts it. The count is of the trimmed text,
+ * as the core counts it.
  */
 export function aboutError(about: string): string | null {
-  const count = charCount(about);
+  const count = charCount(trimAbout(about));
   return count > MAX_ABOUT_CHARS
     ? `The text has ${count} characters. The limit is ${MAX_ABOUT_CHARS}.`
     : null;

@@ -311,6 +311,10 @@ describe("Replace moderator", () => {
     const { dialog, button } = await openReplace({ onSetModerator });
     const box = within(dialog);
     fireEvent.change(box.getByLabelText("Provider"), { target: { value: "provider-b" } });
+    // Issue #428 (review of PR #430): the typed description reaches the core.
+    fireEvent.change(box.getByLabelText("About this agent"), {
+      target: { value: "Keeps the room on the brief." },
+    });
     await settle(() => fireEvent.click(box.getByRole("button", { name: "Replace moderator" })));
     expect(onSetModerator).toHaveBeenCalledWith({
       name: "moderator",
@@ -318,7 +322,7 @@ describe("Replace moderator", () => {
         provider: "provider-b",
         model: null,
         effort: null,
-        about: SETTINGS.about,
+        about: "Keeps the room on the brief.",
         prompt: SETTINGS.prompt,
         contextPolicy: "restart",
         compactThreshold: 75,
@@ -407,6 +411,13 @@ describe("Add moderator", () => {
     expect(box.getByText(REMOVED_NAME_NOTE)).toBeTruthy();
     // The prompt of impl and the default prompt of the moderator.
     expect(box.getByText(roomPromptLine(100 + textBytes(MODERATOR_PROMPT)))).toBeTruthy();
+    // The default description of a new moderator, then a typed one.
+    expect((box.getByLabelText("About this agent") as HTMLTextAreaElement).value).toBe(
+      MODERATOR_ABOUT,
+    );
+    fireEvent.change(box.getByLabelText("About this agent"), {
+      target: { value: "Decides each message." },
+    });
     await settle(() => fireEvent.click(box.getByRole("button", { name: "Add moderator" })));
     expect(onSetModerator).toHaveBeenCalledWith({
       name: "moderator-2",
@@ -414,7 +425,7 @@ describe("Add moderator", () => {
         provider: "provider-a",
         model: null,
         effort: null,
-        about: MODERATOR_ABOUT,
+        about: "Decides each message.",
         prompt: MODERATOR_PROMPT,
         // The defaults of the user, sent explicitly (review of PR #418).
         contextPolicy: AGENT_DEFAULTS.moderatorPolicy,

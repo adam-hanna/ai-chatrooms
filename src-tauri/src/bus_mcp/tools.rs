@@ -1964,8 +1964,10 @@ mod tests {
                         ..stored.clone()
                     },
                     // Issue #428: the description has the rule of the role.
+                    // The hub trims it (vertical tab is white space), so the
+                    // character is inside the text.
                     crate::model::AgentSettings {
-                        about: c.to_string(),
+                        about: format!("a{c}b"),
                         ..stored.clone()
                     },
                 ] {

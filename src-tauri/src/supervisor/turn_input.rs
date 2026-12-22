@@ -913,8 +913,9 @@ fn roster_line(roster: &[RosterEntry]) -> String {
 
 /// One line of the `[member descriptions]` line (issue #428): the quoted
 /// name, then `: ` and the quoted description when it is not empty:
-/// `"impl": "Writes the code."`, or `"impl"`. As the role in the
-/// `[members]` line, the description is not trimmed.
+/// `"impl": "Writes the code."`, or `"impl"`. The description is the stored
+/// text with no change, as in the card: the hub trims it at each write
+/// (`hub::validate::stored_about`).
 fn member_line(name: &str, about: &str) -> String {
     let mut line = quote(name);
     if !about.is_empty() {

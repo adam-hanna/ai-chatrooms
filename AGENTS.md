@@ -29,7 +29,7 @@ Each milestone has an engineering design. Read the design of your milestone, and
 | M2 | `docs/design-m2.md`: changes of the M1 contracts in its section 13 | | section 15 |
 | M3 | `docs/design-m3.md`: changes of the M1 and M2 contracts in its section 15, the PRD changes in its section 16 | `docs/design-m3-issues.md` | section 17 (PR #269) |
 | M4 | `docs/design-m4.md`: changes of the M1 to M3 contracts in its section 16, the PRD changes in its section 17 | `docs/design-m4-issues.md` (issues #313 to #333) | section 18 (13 and 14 December 2026, PR #312) |
-| M5 | `docs/design-m5.md`: the gate, one moderator in each room, the roster with full prompts, the agents UI; changes of the M1 to M4 contracts in its section 20, the PRD changes in its section 21 | `docs/design-m5-issues.md` | section 2.1 (15 December 2026, epic #378). The proposals of its section 2.2 and the open points of its section 22 wait for the owner |
+| M5 | `docs/design-m5.md`: the gate, one moderator in each room, the roster (with full prompts until issue #428; then descriptions, and full prompts for the moderator and on request), the agents UI; changes of the M1 to M4 contracts in its section 20, the PRD changes in its section 21 | `docs/design-m5-issues.md` | section 2.1 (15 December 2026, epic #378). The proposals of its section 2.2 and the open points of its section 22 wait for the owner |
 
 Each later design adds to the earlier ones, and the earlier ones stay valid where the later one does not change them. In M4, decision 11 (update notices) is open, and no M4 issue depends on it. The M4 issues 0.1a (#313) and 0.1b (#314) put the M4 contracts in the code. A stub returns a `NotImplemented` error until the issue that owns its file builds it.
 

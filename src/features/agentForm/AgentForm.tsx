@@ -42,6 +42,7 @@ import { AGENT_ROLE_PRESETS, aboutForRole, agentRolePreset, promptForRole } from
 import {
   ABOUT_HINT,
   ABOUT_LABEL,
+  ABOUT_NEXT_TURN,
   type AgentField,
   agentErrors,
   EFFORT_LABELS,
@@ -867,7 +868,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               {aboutFieldError}
             </p>
           )}
-          {nextTurn}
+          {editing ? <p className="hint">{ABOUT_NEXT_TURN}</p> : null}
         </div>
 
         <div className="agent-form-field agent-form-wide">

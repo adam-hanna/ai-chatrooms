@@ -52,7 +52,7 @@ use tokio::task::JoinHandle;
 use super::guardrails::{self, ClaimFacts, ClaimGate};
 use super::members::agent_fields;
 use super::routing::{cap_applies, depth, moderator_of, route, wait_reason};
-use super::validate::{validate_create_room, validate_draft};
+use super::validate::{stored_about, validate_create_room, validate_draft};
 use super::{
     Claim, HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PartialRevs, PostOrigin, Reply,
     SupervisorLink,
@@ -169,7 +169,7 @@ fn moderator_row(room: &Room, moderator: NewModerator, seen: ContextRevs) -> Mem
         name: moderator.name,
         kind: MemberKind::Agent,
         role: MODERATOR_ROLE.to_owned(),
-        about: settings.about,
+        about: stored_about(&settings.about),
         is_moderator: true,
         provider: Some(settings.provider),
         model: settings.model,
@@ -818,7 +818,7 @@ impl Hub {
                     name: agent.name,
                     kind: MemberKind::Agent,
                     role: agent.role,
-                    about: agent.about,
+                    about: stored_about(&agent.about),
                     is_moderator: agent.is_moderator,
                     provider: Some(agent.provider),
                     model: agent.model,

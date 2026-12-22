@@ -12,7 +12,14 @@ import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { AgentForm, type AgentFormProps, catchUpError, effortLevelsOf } from "./AgentForm";
 import { ROLE_PRESETS } from "./rolePresets";
-import { ABOUT_HINT, aboutError, agentNameError, MAX_ABOUT_CHARS, MAX_NAME_LEN } from "./validate";
+import {
+  ABOUT_HINT,
+  aboutError,
+  agentNameError,
+  MAX_ABOUT_CHARS,
+  MAX_NAME_LEN,
+  trimAbout,
+} from "./validate";
 
 failOnConsoleErrors();
 
@@ -488,6 +495,24 @@ describe("the description of the agent (issue #428)", () => {
     expect(box.getAttribute("aria-describedby")?.split(" ")).toContain(error.id);
     expect(aboutError("x".repeat(MAX_ABOUT_CHARS))).toBeNull();
     expect(MAX_ABOUT_CHARS).toBe(300);
+  });
+
+  test("the limit counts the trimmed text, as the core does (review of PR #430)", async () => {
+    renderForm();
+    await settle();
+    const box = field("About this agent");
+    // 300 characters and white space at the ends: the core stores 300.
+    fireEvent.change(box, { target: { value: ` \n${"é".repeat(MAX_ABOUT_CHARS)}\r\n\t ` } });
+    expect(screen.queryByText(/The limit is 300\./)).toBeNull();
+    expect(box.getAttribute("aria-invalid")).toBe("false");
+    // The trim of the core is `str::trim` of Rust: U+0085 and U+3000 are
+    // white space, U+FEFF is not.
+    expect(trimAbout("\u0085\u3000 Writes code.\u2028")).toBe("Writes code.");
+    expect(trimAbout("\ufeffWrites code.")).toBe("\ufeffWrites code.");
+    expect(aboutError(`\u0085${"x".repeat(MAX_ABOUT_CHARS)}`)).toBeNull();
+    expect(aboutError(`\ufeff${"x".repeat(MAX_ABOUT_CHARS)}`)).toBe(
+      "The text has 301 characters. The limit is 300.",
+    );
   });
 
   test("a preset role fills its default description, but never a text of the user", async () => {

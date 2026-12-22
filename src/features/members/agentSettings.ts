@@ -8,6 +8,7 @@ import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberView } from "../../bindings/MemberView";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
+import { trimAbout } from "../agentForm/validate";
 
 /** The range of the compaction threshold (`COMPACT_THRESHOLD_RANGE`, section 3.2). */
 export const THRESHOLD_MIN = 50;
@@ -72,7 +73,7 @@ export function settingsOf(agent: NewAgent, member: MemberView): AgentSettings {
   const model = agent.model?.trim() ?? "";
   return {
     role: blankToEmpty(agent.role),
-    about: blankToEmpty(agent.about),
+    about: trimAbout(agent.about),
     prompt: blankToEmpty(agent.prompt),
     model: model.length === 0 ? null : model,
     effort: agent.effort,

@@ -20,7 +20,7 @@
 
 use super::actor::{After, Hub};
 use super::validate::{
-    check_edit_gate, check_edited_texts, check_set_moderator, compact_target,
+    check_edit_gate, check_edited_texts, check_set_moderator, compact_target, stored_about,
     validate_agent_settings,
 };
 use super::{Claim, ContextAction, HubError};
@@ -99,7 +99,7 @@ fn moderator_row(room: &Room, current: Option<&Member>, moderator: NewModerator)
             provider: Some(settings.provider),
             model: settings.model,
             effort: settings.effort,
-            about: settings.about,
+            about: stored_about(&settings.about),
             prompt: settings.prompt,
             context_policy,
             compact_threshold,
@@ -113,7 +113,7 @@ fn moderator_row(room: &Room, current: Option<&Member>, moderator: NewModerator)
         name: moderator.name,
         kind: MemberKind::Agent,
         role: MODERATOR_ROLE.to_owned(),
-        about: settings.about,
+        about: stored_about(&settings.about),
         is_moderator: true,
         provider: Some(settings.provider),
         model: settings.model,
@@ -503,6 +503,12 @@ impl Hub {
         if !is_active_agent(&old) {
             return Err(HubError::MemberNotFound(member.clone()));
         }
+        // Issue #428: the hub stores the trimmed description, so a change of
+        // white space only is no change.
+        let settings = &AgentSettings {
+            about: stored_about(&settings.about),
+            ..settings.clone()
+        };
         let room = self.room_row(&old.room_id).await?;
         if !matches!(room.state, RoomState::Running | RoomState::Paused) {
             return Err(HubError::InvalidRoomState { state: room.state });

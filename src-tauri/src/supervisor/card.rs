@@ -271,9 +271,11 @@ fn members_text(others: &[&Member], with_prompts: bool, marker: &str) -> String 
         if other.is_moderator {
             line.push_str(MODERATOR_LABEL);
         }
-        let about = other.about.trim();
-        if !about.is_empty() {
-            let _ = write!(line, ": {}", quote(about));
+        // Issue #428: the hub stores the trimmed description
+        // (`hub::validate::stored_about`), so the card shows the stored text,
+        // as the turn input does.
+        if !other.about.is_empty() {
+            let _ = write!(line, ": {}", quote(&other.about));
         }
         let _ = write!(text, "\n- {line}");
     }
@@ -748,14 +750,14 @@ mod tests {
     }
 
     /// Issue #428: an empty description gives the name and the role only.
-    /// A description is trimmed, as a role is, and a description of only
-    /// white space is empty.
+    /// The card shows the stored description with no change: the hub trims
+    /// it at each write (`hub::validate::stored_about`).
     #[test]
     fn an_empty_description_gives_the_name_and_the_role_only() {
         let mut roster = roster();
         roster[2].about = String::new();
-        roster[1].about = " \n\t ".to_owned();
-        roster[4].about = "  Fixes the failing tests.\n".to_owned();
+        roster[1].about = String::new();
+        roster[4].about = "Fixes the failing tests.".to_owned();
         let text = render(&room(), &roster[3], &roster);
         assert!(text.contains(
             "\n- \"lead\" (\"moderator\") (the moderator)\n- \"impl\" (\"implementer\")\n\
@@ -1023,7 +1025,7 @@ mod tests {
                 name: m.name.clone(),
                 role: m.role.trim().to_owned(),
                 moderator: m.is_moderator,
-                about: m.about.trim().to_owned(),
+                about: m.about.clone(),
             })
             .collect()
     }
@@ -1185,11 +1187,12 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    /// The largest legal card (`docs/design-m5.md`, section 12.2): the card
-    /// of the moderator, with the prompts of the room at 64 KiB, a brief of
-    /// 32 KiB and (issue #428) the longest descriptions. The card holds
-    /// each prompt whole. The card of an ordinary agent in the same room is
-    /// much smaller: it holds no prompt of another member.
+    /// A large card (`docs/design-m5.md`, section 12.2): the card of the
+    /// moderator, with the prompts of the room at 64 KiB, a brief of 32 KiB
+    /// and (issue #428) the longest descriptions. The card holds each
+    /// prompt whole. The card of an ordinary agent in the same room is much
+    /// smaller: it holds no prompt of another member. The largest legal
+    /// cards are in `the_largest_legal_cards_have_these_sizes`.
     #[test]
     fn the_largest_card_holds_each_prompt_whole() {
         use crate::hub::validate::MAX_ABOUT_CHARS;
@@ -1218,6 +1221,113 @@ mod tests {
         assert!(text.ends_with(roster[1].prompt.trim()));
         let ordinary = render(&room, &roster[2], &roster);
         assert!(ordinary.len() < 60 * kib, "{}", ordinary.len());
+    }
+
+    /// The legal character with the longest quoted form in a card: the
+    /// hub accepts it in a role and in a description, and `quote` escapes
+    /// it as `\u{hex}` (review of PR #430).
+    fn worst_card_char() -> (char, usize) {
+        let stored = crate::model::AgentSettings::default();
+        let mut worst = ('a', 1);
+        for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
+            let len = quote(&c.to_string()).len() - 2;
+            if len <= worst.1 {
+                continue;
+            }
+            let legal = |role: String, about: String| {
+                crate::hub::validate::check_edited_texts(
+                    &stored,
+                    &crate::model::AgentSettings {
+                        role,
+                        about,
+                        ..stored.clone()
+                    },
+                )
+                .is_ok()
+            };
+            let inner = format!("a{c}b");
+            if legal(inner.clone(), String::new()) && legal(String::new(), inner) {
+                worst = (c, len);
+            }
+        }
+        worst
+    }
+
+    /// The cards of the largest legal room with the character `c` in each
+    /// role, description and room name: the card of the moderator and the
+    /// card of an ordinary agent, in bytes. The room has the moderator and
+    /// 11 agents, names of [`MAX_NAME_LEN`] characters, roles of
+    /// [`MAX_ROLE_CHARS`] and descriptions of [`MAX_ABOUT_CHARS`]
+    /// characters, the prompts of the room at [`MAX_ROSTER_PROMPT_BYTES`]
+    /// (the moderator has none, so the card of the moderator holds each
+    /// byte of them), a brief of [`MAX_BRIEF_BYTES`] and a room name of
+    /// [`MAX_ROOM_NAME_CHARS`]. The ordinary agent has its own prompt of
+    /// [`MAX_PROMPT_BYTES`]. The work rule names `/work/repo`: the path of a
+    /// worktree has no limit of the hub.
+    fn largest_cards(c: char) -> (usize, usize) {
+        use crate::hub::validate::{
+            MAX_ABOUT_CHARS, MAX_AGENTS, MAX_BRIEF_BYTES, MAX_PROMPT_BYTES, MAX_ROLE_CHARS,
+            MAX_ROOM_NAME_CHARS,
+        };
+        use crate::model::{MAX_NAME_LEN, MAX_ROSTER_PROMPT_BYTES};
+
+        let field = |chars: usize| c.to_string().repeat(chars);
+        let text = |len: usize, tag: char| -> String {
+            let line = format!("{tag} rule: {}\n", "word ".repeat(15));
+            line.repeat(len / line.len() + 1)[..len].to_owned()
+        };
+        let mut room = room();
+        room.name = field(MAX_ROOM_NAME_CHARS);
+        room.brief = text(MAX_BRIEF_BYTES, 'b');
+        let mut roster = vec![member("h", "human", MemberKind::Human, "")];
+        let share = MAX_ROSTER_PROMPT_BYTES / (MAX_AGENTS - 1);
+        for n in 0..MAX_AGENTS {
+            let name = format!("{n:0>width$}", width = MAX_NAME_LEN);
+            let role = field(MAX_ROLE_CHARS);
+            let mut agent = member(&format!("m{n}"), &name, MemberKind::Agent, &role);
+            agent.about = field(MAX_ABOUT_CHARS);
+            agent.prompt = text(share, 'p');
+            roster.push(agent);
+        }
+        roster[1].is_moderator = true;
+        roster[1].role = "moderator".to_owned();
+        roster[1].cwd = None;
+        roster[1].prompt = String::new();
+        let total: usize = roster.iter().map(|member| member.prompt.len()).sum();
+        assert!(total <= MAX_ROSTER_PROMPT_BYTES && total + MAX_AGENTS > MAX_ROSTER_PROMPT_BYTES);
+
+        let moderator = render(&room, &roster[1], &roster);
+        let card = parse_card(&moderator).unwrap();
+        assert_eq!(card.blocks.map(|blocks| blocks.len()), Some(MAX_AGENTS - 1));
+        // The ordinary agent is not the moderator: no prompt of another
+        // member.
+        roster[2].prompt = text(MAX_PROMPT_BYTES, 'o');
+        let ordinary = render(&room, &roster[2], &roster);
+        assert_eq!(parse_card(&ordinary).unwrap().blocks, None);
+        (moderator.len(), ordinary.len())
+    }
+
+    /// The largest legal cards (review of PR #430; `docs/design-m5.md`,
+    /// section 12.2), pinned. Two cases: each role, description and room
+    /// name of a visible character of 4 bytes (an emoji), and of the legal
+    /// character with the longest quoted form (a format character of 4
+    /// bytes that `quote` writes as `\u{xxxxx}`, 9 bytes). The live check
+    /// L4 of `live_m5_checks` (#382) passed with a card of 103 619 bytes on
+    /// both CLIs. Each card here is larger, except the ordinary card of
+    /// the first case: those sizes are not tested live.
+    #[test]
+    fn the_largest_legal_cards_have_these_sizes() {
+        let (worst, quoted) = worst_card_char();
+        assert_eq!((worst.len_utf8(), quoted), (4, 9), "{worst:?}");
+        let visible = largest_cards('\u{1F600}');
+        let escaped = largest_cards(worst);
+        println!(
+            "the largest cards (moderator, ordinary): visible {visible:?}, escaped {escaped:?}"
+        );
+        // 132.9 KiB and 89.4 KiB.
+        assert_eq!(visible, (136_060, 91_547), "4-byte visible characters");
+        // 170.9 KiB and 116.6 KiB.
+        assert_eq!(escaped, (174_960, 119_447), "the character {worst:?}");
     }
 
     #[test]

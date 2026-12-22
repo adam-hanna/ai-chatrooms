@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use super::HubError;
 use super::actor::{After, Hub};
 use super::members::agent_fields;
-use super::validate::{check_brief, check_new_member_gate, validate_new_member, validate_settings};
+use super::validate::{
+    check_brief, check_new_member_gate, stored_about, validate_new_member, validate_settings,
+};
 use crate::events::UiEvent;
 use crate::model::{
     CatchUp, CatchUpKind, ContextRevs, LaunchEnv, Member, MemberId, MemberKind, MemberState,
@@ -387,7 +389,7 @@ impl Hub {
             name: agent.name,
             kind: MemberKind::Agent,
             role: agent.role,
-            about: agent.about,
+            about: stored_about(&agent.about),
             is_moderator: agent.is_moderator,
             provider: Some(agent.provider),
             model: agent.model,

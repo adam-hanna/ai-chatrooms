@@ -24,7 +24,7 @@ import {
   type SessionsApi,
 } from "../agentForm/AgentForm";
 import { otherPromptBytes } from "../agentForm/promptSize";
-import { agentErrors, hasErrors } from "../agentForm/validate";
+import { agentErrors, hasErrors, trimAbout } from "../agentForm/validate";
 import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
 import { BUILT_IN_DEFAULTS, type ChangedDefaults, withDefaults, withPolicy } from "./agentSettings";
 
@@ -86,7 +86,7 @@ function trimmed(agent: NewAgent): NewAgent {
     ...agent,
     name: agent.name.trim(),
     role: agent.role.trim(),
-    about: agent.about.trim(),
+    about: trimAbout(agent.about),
     prompt: agent.prompt.trim(),
     model: model.length === 0 ? null : model,
   };

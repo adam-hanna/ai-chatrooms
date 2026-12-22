@@ -257,8 +257,10 @@ describe("the uses of the table of design-m5 15.2", () => {
     expect(box.getByLabelText("Provider").getAttribute("aria-describedby")).toContain(note.id);
     expect(box.queryByRole("region", { name: "Always allow rules" })).toBeNull();
     expect((box.getByLabelText("Name") as HTMLInputElement).readOnly).toBe(true);
-    // Model, effort, description and prompt.
-    expect(box.getAllByText("Applies at the next turn.").length).toBe(4);
+    // Model, effort and prompt. The description applies at the next turn of
+    // the other agents (review of PR #430).
+    expect(box.getAllByText("Applies at the next turn.").length).toBe(3);
+    expect(box.getByText("The other agents get it at their next turn.")).toBeTruthy();
     expect(box.getByRole("button", { name: "Save" })).toBeTruthy();
   });
 

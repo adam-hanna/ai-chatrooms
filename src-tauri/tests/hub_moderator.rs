@@ -237,6 +237,12 @@ impl Harness {
     /// A running room of M5 with these agents and the moderator `lead`.
     async fn moderated(agents: &[&str]) -> Self {
         let agents = agents.iter().map(|name| new_agent(name)).collect();
+        Self::created(agents, moderator(LEAD, "fake", "keep order")).await
+    }
+
+    /// A running room of M5 from `CreateRoom` with these agents and this
+    /// moderator.
+    async fn created(agents: Vec<NewAgent>, moderator: NewModerator) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let clock = ManualClock::new(SystemClock.now());
         let store = open_store(dir.path(), &clock).await;
@@ -244,7 +250,6 @@ impl Harness {
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
         let (hub, task) = spawn(&store, &clock, &link, &sink, writer);
-        let moderator = moderator(LEAD, "fake", "keep order");
         let snapshot = hub
             .create_room(spec(dir.path(), agents, Some(moderator)))
             .await
@@ -699,6 +704,93 @@ async fn a_room_of_an_earlier_version_with_no_moderator_runs() {
         (row.state, row.needs_routing),
         (DeliveryState::Pending, true)
     );
+}
+
+// ---------------------------------------------------------------------------
+// The description of a member (issue #428)
+
+/// `NewAgent` for `name` with the description `about`.
+fn described(name: &str, about: &str) -> NewAgent {
+    NewAgent {
+        about: about.into(),
+        ..new_agent(name)
+    }
+}
+
+/// `NewModerator` `name` with the description `about`.
+fn described_moderator(name: &str, provider: &str, about: &str) -> NewModerator {
+    let mut spec = moderator(name, provider, "decide well");
+    spec.settings.about = about.into();
+    spec
+}
+
+/// Issue #428: the hub stores the description of each member that a
+/// command gives: `CreateRoom` (an agent and the moderator), `AddMember`,
+/// a replace (`SetModerator` on a room with a moderator) and an add of a
+/// moderator (`SetModerator` on a room with none). The hub stores the
+/// trimmed text (`stored_about`). A replace takes the new description, not
+/// the old one.
+#[tokio::test]
+async fn the_hub_stores_the_description_of_each_command() {
+    let h = Harness::created(
+        vec![described("a", "Writes the parser.\n"), described("b", "")],
+        described_moderator(LEAD, "fake", "  Decides each message."),
+    )
+    .await;
+    assert_eq!(h.member("a").await.about, "Writes the parser.");
+    assert_eq!(h.member("b").await.about, "");
+    assert_eq!(h.member(LEAD).await.about, "Decides each message.");
+
+    h.hub
+        .add_member(
+            h.room.id.clone(),
+            NewMember {
+                agent: described("c", "Reviews each change.\tDoes not write code."),
+                catch_up: CatchUp::default(),
+                adopt: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.member("c").await.about,
+        "Reviews each change.\tDoes not write code."
+    );
+
+    let old = h.member(LEAD).await;
+    h.set(described_moderator(
+        LEAD,
+        "fake-2",
+        "Keeps the room on the brief.",
+    ))
+    .await
+    .unwrap();
+    let lead = h.member(LEAD).await;
+    assert_eq!(lead.id, old.id);
+    assert_eq!(lead.replace_count, old.replace_count + 1);
+    assert_eq!(lead.about, "Keeps the room on the brief.");
+    // A replace with no description stores none: it does not keep the old one.
+    h.set(described_moderator(LEAD, "fake", "")).await.unwrap();
+    assert_eq!(h.member(LEAD).await.about, "");
+    // The other rows keep their descriptions.
+    assert_eq!(h.member("a").await.about, "Writes the parser.");
+    assert_eq!(
+        h.member("c").await.about,
+        "Reviews each change.\tDoes not write code."
+    );
+
+    // The add of a moderator to a room of an earlier version.
+    let h = Earlier::new(vec![new_agent("a"), new_agent("b")])
+        .await
+        .start()
+        .await;
+    h.all_idle().await;
+    h.set(described_moderator(LEAD, "fake", "Decides each message.\n"))
+        .await
+        .unwrap();
+    let lead = h.member(LEAD).await;
+    assert!(lead.is_moderator);
+    assert_eq!(lead.about, "Decides each message.");
 }
 
 // ---------------------------------------------------------------------------

@@ -24,6 +24,7 @@ import {
   agentNameError,
   hasErrors,
   providerError,
+  trimAbout,
 } from "../agentForm/validate";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { ROOM_SETTING_FIELDS, settingError } from "../roomSettings/form";
@@ -338,7 +339,7 @@ export function agentOf(agent: NewAgent): NewAgent {
     provider: agent.provider,
     model: modelOf(agent.model),
     effort: agent.effort,
-    about: agent.about.trim(),
+    about: trimAbout(agent.about),
     prompt: agent.prompt.trim(),
     isModerator: false,
     worktree: agent.worktree,
@@ -355,7 +356,7 @@ export function moderatorOf(moderator: NewModerator): NewModerator {
     settings: {
       ...moderator.settings,
       model: modelOf(moderator.settings.model),
-      about: moderator.settings.about.trim(),
+      about: trimAbout(moderator.settings.about),
       prompt: moderator.settings.prompt.trim(),
     },
   };
