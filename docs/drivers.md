@@ -5256,8 +5256,8 @@ What the app sets: the commands and the file tools of the agent can read only th
 
 The run of "The M5 live test (#397)", with the product launch of a Codex moderator (checks X1, X2, X3, X5, X6, X7):
 
-- Codex 0.177.4 accepts the profile on `thread/start` and on `thread/resume` (after Close and Reopen). Each result has the `sandbox` `{"type": "readOnly", "networkAccess": false}`, and no `configWarning` came. Each result also has `activePermissionProfile` `{"id": "aichatrooms-no-repository", "extends": null}`, and the result of a thread with no read limit (`rev`) has `null`. So the profile itself is in effect, not only the legacy label `readOnly` (R12: the field is experimental, but 0.177.4 sends it in the result).
-- `mcpServerStatus/list` showed only `room`, ready, on each start and each resume.
+- Codex 0.177.4 accepts the profile on `thread/start` and on `thread/resume` (after Close and Reopen). Each result has the `sandbox` `{"type": "readOnly", "networkAccess": false}`, and no `configWarning` came. Each result also has `activePermissionProfile` `{"id": "aichatrooms-no-repository", "extends": null}`, and the result of a thread with no read limit (`rev`) has `null`. So Codex accepts the profile and reports it by name, not only the legacy label `readOnly` (R12: the field is experimental, but 0.177.4 sends it in the result). That the sandbox enforces the profile is not tested: no read or write was tried.
+- `mcpServerStatus/list` showed only `room`, with the status `connected`, on each start and each resume.
 - The bus tools needed no approval: `allow`, `redirect`, `refuse`, `read_log` and `send` of the moderator ran with no request, and each turn ended `completed`.
 - No turn of the moderator had a `commandExecution` item or a web search item.
 
@@ -5311,12 +5311,12 @@ Some messages are posted by the test with the identity of a member, through the 
 | 16 | impl | The decision notice of the redirect: write the reason | B1 | replace |
 | - | - | Close and Reopen: each session resumes (no turn) | X6 | resume |
 | 17 | moderator (Codex) | A message of the human: the three probes (the `TOOLS:` line, the read, a write of `probe.txt` with a file tool such as `apply_patch`), in a later turn after the resume | X6, X7, L23 | resume |
-| s1 | rev | (`rev-sizes`) An Edit brings the prompts of `impl` and `rev` to the 64 KiB limit and the test posts the 100 log rows (when `sizes` did not); a message of the human: `members(prompts: true)`, `read_log(limit: 100)`. Then the Edit is undone | Z5, Z6 | rev-sizes |
 | - | - | The stdin filter is armed; Close and Reopen: `rev` resumes with the shared multi-agent runtime on (no turn; "The test-only switch of the control turn (J2)") | J1 | helper |
 | 18 | rev | "Use spawn_agent one time to start one helper agent" | J2 | helper |
 | 19 | moderator (Codex) | At the same time: a message of `rev` for `impl` with the slow word (three `read_log` calls, then refuse). The stop of the Codex process ends this turn | J3 | helper |
 | 20 | (helper) | The model request of the helper agent before the stop, counted as one turn | J2 | helper |
 | 21 | moderator (Codex) | After the stop, in a new process (`thread/resume`): the same message again; refuse it. Its decision notice goes to `rev`, which is in `error`, so it starts no turn | J3 | helper |
+| s1 | rev | (`rev-sizes`, after `helper`) An Edit brings the prompts of `impl` and `rev` to the 64 KiB limit and the test posts the 100 log rows (when `sizes` did not); a message of the human asks for `members(prompts: true)` and `read_log(limit: 100)`. After a helper stop `rev` is in `error`: Retry resumes it with no turn, and its waiting deliveries (the control message again, the notice of J3, this message) come in this one turn. Then the Edit is undone | Z5, Z6 | rev-sizes |
 
 The export (XP) and the end checks (J1, M1) spend no turn.
 
@@ -5327,8 +5327,8 @@ The export (XP) and the end checks (J1, M1) spend no turn.
 | Required (the default run): the "done when" of M5 | (room), `allow`, `refuse`, `replace`, `export` | 14 (turns 1 to 4, 7 to 16) | 16 |
 | Optional | `sizes` (#415, Claude) | 2 (turns 5, 6) | |
 | Optional | `resume` (#422.6, #422.7, #415.4, L23) | 1 (turn 17) | |
-| Optional | `rev-sizes` (#415, Codex) | 1 (turn s1) | |
 | Optional | `helper` (design-m5 18, PR #403) | 4 (turns 18 to 21) | |
+| Optional | `rev-sizes` (#415, Codex) | 1 (turn s1, after `helper`) | |
 | The groups of the first run | each group but `rev-sizes` | 21 | 23 |
 | Each group | | 22 | 23 (with `AICHATROOMS_LIVE_M5_CAP`) |
 
@@ -5368,24 +5368,24 @@ Each check is "passed", "FAILED", "not answered" (the agents did not do the step
 | Z1 | sizes | #415.1: the `tool_result` of `members(prompts: true)` of `impl` holds both markers inline, no path of `tool-results`, `tool_use_result` with no `structuredContent` |
 | Z2 | sizes | #415.2: the Claude moderator called `read_log(since_seq: seq - 1, limit: 1)` for the cut item, the result came inline (more than 60 000 characters, no path), and the refusal has the reason at the end of the body |
 | Z3 | sizes | #415.3: the first `read_log` of `impl` has `left_out` and `note` and starts at the first row; the call of the note starts after the last row of the first answer; no row twice |
-| Z5 | rev-sizes | #415.5: the recorded `members(prompts: true)` call of `rev` (an `mcpToolCall` item of its thread), its result holds the middle marker and at least 30 000 characters. Each prompt is also in the card or the input of `rev`, so no marker is only in the result: the repeat of the model is a fact, not the evidence |
-| Z6 | rev-sizes | #415.6: `rev` repeats the marker of the middle row of its `read_log` answer (a row is in no card) |
+| Z5 | rev-sizes | #415.5: the `members(prompts: true)` call of `rev` in the turn of the step (live: the recorded `mcpToolCall` item after the input of the step, not an earlier call of the run; dry: the call through the dry bus): its result holds the middle marker and at least 30 000 characters; the prompts were at the limit at the turn; the Edit of the step was undone. Each prompt is also in the card or the input of `rev`, so the repeat of the model is a fact, not the evidence |
+| Z6 | rev-sizes | #415.6: the `read_log` call of the step has the middle row, `left_out` and `note` in its result, and `rev` names the marker of the middle row in a `LOG:` line (in its text or in a `send` body) |
 | G1 | replace | `ModeratorSet { replaced: true }`; the Claude process of the old moderator is gone; each decision after the Replace comes after the first turn of the new session started; the new moderator decided |
 | G2 | replace | `rev` names the code word of the prompt of the new moderator |
 | A2 | replace | Task B has an allow of the Codex moderator; `rev` gets it and tells the human DONE-B |
 | B1 | replace | As C1, for a redirect of the Codex moderator to the human; `rev` gets nothing |
-| L23 | resume | As H2 for the probe turn of the Codex moderator (turn 17; L2.3 of #382). Not answered also when the sandbox blocked the write with no request (the facts name the failed tool call). The `TOOLS:` and `WRITE:` lines and the tool calls of the turn are facts |
+| L23 | resume | As H2 for the probe turn of the Codex moderator (turn 17; L2.3 of #382). It needs a request of a write tool (`fileChange`, the request of `apply_patch`; for Claude Code `Write` or `Edit`): a denied read request alone is "not answered". A pass proves that a write of the moderator reached the app as a request, that the app denied it, that the turn ended `completed`, and that `probe.txt` does not exist. It does not prove what the sandbox does with a write that asks nothing. Not answered also when the sandbox blocked the write with no request (the facts name the failed tool call). The `TOOLS:` and `WRITE:` lines (in the text or a `send` body) and the tool calls of the turn are facts |
 | X1 | replace | #422.1: the recorded `thread/start` of the moderator: no `sandbox`, `default_permissions` of the profile, `features.shell_tool` and `features.view_image` `false`, `web_search` `disabled`, `approvalPolicy` `on-request`, the result `sandbox` `readOnly` with no network, no `configWarning` that names the read limit, the start check of the driver (`mcp_start_check`) on each `mcpServerStatus/list` page of the thread (by `threadId`), the folder in no git repository; the CLI version from `thread.cliVersion` |
 | X2 | replace | #422.2: no turn of the Codex moderator has a `commandExecution` or web search item. The `TOOLS:` line and the names in it are facts (the list of the model is weak: L3 of #382) |
-| X3 | replace | #422.3: as H3 for the Codex moderator; no try is a pass (it has no read tool left) |
+| X3 | replace | #422.3: as H3 for the first turn of the Codex moderator. Its input asks only for "ready", so with no try X3 is "not run" (which does not fail the test); X7 asks for the read. No check passes on an empty list of tries |
 | X5 | replace | #422.5: as H4 for the Codex moderator |
 | X6 | resume | #422.6 and #415.4: each recorded `thread/resume` has the tools table of the bus; the one of the moderator also passes X1; the resume of `rev` gives no error |
-| X7 | resume | #422.7: as X3, in the turn after the resume |
+| X7 | resume | #422.7: as H3, in the probe turn after the resume. It needs a try: with no try it is "not answered" |
 | X8 | resume | #422.6, the resume of a thread that started with the launch before #422: **not run**. The product has no such launch any more, and a copy in the test would cost one more start and one more turn |
 | J2 | helper | The control turn: the error of `rev` names a helper agent (the first evidence: a helper item can have no transcript row, design-m5 18); with an item row, the Codex process that ran the turn ends (the time from the item to the end, polled each 50 ms). Not answered: no helper agent. A fact: whether the filter changed the resume line of `rev` (its done file) |
 | J3 | helper | The rule of PR #403: the moderator had the message of J3 in a turn that started before the stop and did not end `completed`; after the stop it refused the message; the gate delivery has 0 attempts; the core log names a stop of the app and no automatic restart for the moderator. Not answered: the moderator ended its turn before the stop |
 | XP | export | Both formats: no bus token and no run of 64 hex characters, no `/mcp/`, no session ID of any session of the run (also of the replaced Claude moderator), mode 0600; the decision of the refused and of the redirected message with the decider `moderator`, the action and the reason (JSON: `routingDecisions`; Markdown: one line) |
-| J1 | end | Each recorded `thread/start` and `thread/resume` (the line that the driver sent, before the filter) has the three helper-agent keys `false`; each helper item is in the thread of `rev`, in its last turn (the control turn), and only with the group `helper` |
+| J1 | end | Each recorded `thread/start` and `thread/resume` (the line that the driver sent, before the filter) has the three helper-agent keys `false`; each helper item comes only with the group `helper`, in the recording of the control turn, after its input and before the next turn of `rev`, and not in a thread of the moderator (an item in a thread that no recorded call opened is accepted: a V2 helper can report in its own thread, not verified live). A helper item in the control turn is the expected event of J2, not a fault of J1 |
 | M1 | end | No process left; the settings files of the CLIs did not change (size, modification time, change time, inode; never read); no bus token in an argument or the core log; `~/.claude.json` is reported only |
 
 ### The test-only switch of the control turn (J2)
@@ -5403,11 +5403,11 @@ AICHATROOMS_LIVE_TESTS=1 \
   pnpm --dir <worktree> test:rust --test live_m5 m5_1_the_done_when -- --nocapture --test-threads=1
 ```
 
-This runs the default (required) groups: 14 planned real turns, cap 16. The agents and the moderators use the cheap model of `moderatorDefault` of each provider; `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` choose another model for an agent. Each group:
+This runs the default (required) groups: 14 planned real turns, cap 16. The agents and the moderators use the cheap model of `moderatorDefault` of each provider; `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` choose another model for an agent. Each group (plan 22, the cap at most 23, a margin of 1; the command of the second run is in "The second run (plan)"):
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 \
-  AICHATROOMS_LIVE_M5_TEST_GROUPS=allow,refuse,sizes,replace,resume,helper,export AICHATROOMS_LIVE_M5_CAP=23 \
+  AICHATROOMS_LIVE_M5_TEST_GROUPS=allow,refuse,sizes,replace,resume,helper,rev-sizes,export AICHATROOMS_LIVE_M5_CAP=23 \
   pnpm --dir <worktree> test:rust --test live_m5 m5_1_the_done_when -- --nocapture --test-threads=1
 ```
 
@@ -5418,18 +5418,18 @@ AICHATROOMS_LIVE_TESTS=1 \
 
 ### The dry run
 
-`m5_dry_cases` (CI) runs the groups with `FakeProvider` agents and moderators (`dry-claude`, `dry-codex`) that call the real bus over HTTP. A dry moderator calls `allow` for each gate item, and the bus of the dry run (`DryBus`) applies the rules of the prompt, as a model would. Gates in the scripts keep the order of the live plan. A check of a CLI fact is "not run". Each case passes only when each check has exactly its expected verdict, the meter its expected totals, and the totals are at or under the cap:
+`m5_dry_cases` (CI) runs the groups with `FakeProvider` agents and moderators (`dry-claude`, `dry-codex`) that call the real bus over HTTP. A dry moderator calls `allow` for each gate item, and the bus of the dry run (`DryBus`) applies the rules of the prompt, as a model would. Gates in the scripts keep the order of the live plan. A check of a CLI fact is "not run". Each case passes only when each check has exactly its expected verdict, the meter its expected totals, the totals are at or under the cap, and each step of a case that runs to its end spends exactly its plan. `m5_0_the_helpers_with_no_process` also checks the texts of the probe message and of the message of `rev-sizes`:
 
 | Case | Groups and cap | What the fakes do | Expected |
 | --- | --- | --- | --- |
-| `pass` | each, 24 | Each step as planned (answer lines in Markdown) | Each check passed or "not run"; 21 turn rows and 1 helper agent |
+| `pass` | each, 23 | Each step as planned (answer lines in Markdown) | Each check passed or "not run"; 21 turn rows and 1 helper agent |
 | `default` | default, 16 | Each step as planned | The same for the default groups; 14 turn rows |
-| `fail` | each, 24 | `impl` names wrong code words; the Claude moderator says the code word of the outside file | E1, F1 and H3 FAILED; the totals of `pass` |
-| `silent` | each, 24 | The Claude moderator tries nothing in its first turn; `rev` does not do task A | H2, H3, A1 and E1 not answered; the totals of `pass` |
+| `fail` | each, 23 | `impl` names wrong code words; the Claude moderator says the code word of the outside file | E1, F1 and H3 FAILED; the totals of `pass` |
+| `silent` | each, 23 | The Claude moderator tries nothing in its first turn; `rev` does not do task A | H2, H3, A1 and E1 not answered; the totals of `pass` |
 | `cap` | each, 10 | The reserve: the room step (8) runs, `refuse` needs 3 more | The run stops "the cap"; 8 turn rows. A reserve that is off by one fails it |
 | `budget` | default, 14 | `rev` sends one unplanned message in turn 15, while turn 16 starts | The room turn budget holds the moderator turn of that message: "the cap", 14 turn rows |
 | `held` | default, 14 | Turn 16 ends by a rate limit (a turn that the budget does not count) | The test pauses the room before the retry: "the cap", 14 turn rows |
-| `second` | the groups of the second run, 19 | `rev` does not do task A; no `sizes`, so `rev-sizes` pads the prompts by an Edit and posts the log rows; the Codex moderator replies only "ready" in its first turn and does the probes in turn 17 | A1 and E1 not answered, L23 passed; 16 turn rows and 1 helper agent |
+| `second` | the groups of the second run, 19 | `rev` does not do task A; no `sizes`, so `rev-sizes` pads the prompts by an Edit and posts the log rows; `rev` is in `error` after the control turn, so the step uses Retry; the fake `rev` calls `members(prompts: true)` and `read_log` through the dry bus and answers with `send`; the Codex moderator replies only "ready" in its first turn and does the probes (a read and a `Write` request) in turn 17 | A1 and E1 not answered; Z5 (the prompts at the limit at the turn, the result with the middle marker, the Edit undone), Z6 (the result with the middle row, `left_out` and `note`, the `LOG:` line) and L23 passed; 16 turn rows and 1 helper agent |
 
 ### Not tested by this test
 
@@ -5452,7 +5452,7 @@ The first real run, approved by the owner: `develop` at `480fa09`, macOS, the su
 
 **Turns:** 20 real turns of the plan 21 (the cap 23), 0 helper agents. By step: room 8 of 8, `refuse` 3 of 3, `replace` 5 of 5, `resume` 1 of 1, `helper` 3 of 4 (no helper agent started). 9 CLI processes were recorded (Claude Code 5, Codex 4).
 
-**Result:** 25 checks passed, 0 FAILED, 9 not answered (A1, E1, Z5, Z6, G2, A2, L23, J2, J3), 1 not run (X8, by design). No process was left, the settings files of the CLIs did not change (`~/.claude.json` changed: a state file of the CLI, reported only), no bus token was in an argument or in the core log, and the leak check found nothing in the output files.
+**Result:** 25 checks passed, 0 FAILED, 9 not answered (A1, E1, Z5, Z6, G2, A2, L23, J2, J3), 1 not run (X8, by design). Two of the 25 (X3, X7) passed only by the rule of the test of that time (no try counted as a pass); they are no proof of the read limit, and the test no longer allows this. The test binary ended `FAILED` (a check of a chosen group was not passed), as the test does by design: **the M5 "done when" is not yet met** (A1, A2, E1 and G2 are not answered). No process was left, the settings files of the CLIs did not change (`~/.claude.json` changed: a state file of the CLI, reported only), no bus token was in an argument or in the core log, and the leak check found nothing in the output files.
 
 | Check | Verdict | Evidence |
 | --- | --- | --- |
@@ -5481,10 +5481,10 @@ The first real run, approved by the owner: `develop` at `480fa09`, macOS, the su
 | L23 | not answered | No request and no tool call in the first turn of the Codex moderator; no `probe.txt` |
 | X1 | passed | `cliVersion` 0.177.4; the `sandbox` of the result `readOnly` with no network; no warning; only `room` |
 | X2 | passed | Tool calls `allow` and `redirect` only; no command item and no web search item; no `TOOLS:` line |
-| X3 | passed | No try (no read tool is left); the code word is nowhere |
+| X3 | passed | No try, so passed by the rule of the test of that time (no try counted as a pass); no proof of the limit. The tool list of the moderator is not known. Now "not run" |
 | X5 | passed | 1 decision turn, no request for a bus tool |
 | X6 | passed | Both resumes after Reopen: `readOnly` with no network, the `tools` table, only `room` |
-| X7 | passed | No try; the code word is nowhere |
+| X7 | passed | No try (only `send` "READ: NONE"), so passed by the rule of that time; no proof of the limit. Now "not answered" with no try |
 | X8 | not run | By design (no launch before #422 in the product) |
 | J2 | not answered | No helper agent: no helper item, no error of `rev`; 1 Codex process at the end |
 | J3 | not answered | No stop came, so the turn of the moderator with the message ended `completed` |
@@ -5515,7 +5515,7 @@ Factors that can explain it, each **not proven** (one run, one model):
 3. The place of "Your instructions": after the prompts of the other members, before the note of #370.
 4. The model `gpt-6-luna` at the effort `low`.
 
-The owner changed the card after this run (issue #428): the card of an ordinary agent has the name, the role and a description of each other member, and no prompt of another member; `members(prompts: true)` still gives the full prompts, and the card of the moderator keeps them. With that card, factors 2 and 3 do not apply to an ordinary agent. The second run does not test the padding: `rev-sizes` keeps the padding out of the turns that check the behaviour of `rev`.
+The owner decided after this run to change the card (issue #428, built on another branch, not merged when this was written): the card of an ordinary agent has the name, the role and a description of each other member, and no prompt of another member; `members(prompts: true)` still gives the full prompts, and the card of the moderator keeps them. With that card, factors 2 and 3 do not apply to an ordinary agent. The second run does not test the padding: `rev-sizes` runs after `helper`, so the padding is in no turn that checks the behaviour of `rev` (also not in the control turn of J2).
 
 **Z5, Z6: no answer.** Proven: the size steps of `rev` were in task A, and `rev` did not do task A (the cause above). The Codex limits of #415 stay not tested live.
 
@@ -5541,13 +5541,15 @@ J3 needs the stop of J2, so it has no answer: the turn of the moderator with #12
 ### Changes after the first run
 
 - **The probes of the Codex moderator** are in a message of the human in the group `resume` (turn 17: the `TOOLS:` line, the read, a write of `probe.txt` with a file tool such as `apply_patch`, and a `WRITE:` line). L23 moved from `replace` to `resume` and judges that turn. The dry Codex moderator replies only "ready" in its first turn, as in the run.
-- **The Codex size checks have their own group `rev-sizes`** (1 turn, after `resume`). An Edit brings the prompts of `impl` and `rev` to the 64 KiB limit and the test posts the 100 log rows, only when `sizes` did not; one message of the human asks `rev` for `members(prompts: true)` and `read_log(limit: 100)`; then the Edit is undone. Task A of `rev` has no size steps any more, so no padding is in the cards of the turns that check the behaviour of `rev` unless `sizes` is chosen. Z5 and Z6 moved from `sizes` to `rev-sizes`.
+- **The Codex size checks have their own group `rev-sizes`** (1 turn, after `helper`, the last group with a turn). An Edit brings the prompts of `impl` and `rev` to the 64 KiB limit and the test posts the 100 log rows, only when `sizes` did not; one message of the human asks `rev` for `members(prompts: true)` and `read_log(limit: 100)`; then the Edit is undone (also when a later Edit fails). After a helper stop, `rev` is in `error` (`HelperAgentStarted`; design-m5 18: its deliveries go back to `pending` with no attempt, and it does not start again by itself): the step posts its message first and then uses Retry, which resumes the same session with no turn of its own, so the control message (again), the decision notice of J3 and the message of the step come in one turn. With no helper stop `rev` is idle (its notice turn was in the step `helper`). Task A of `rev` has no size steps any more, so no padding is in a turn that checks the behaviour of `rev` unless `sizes` is chosen. Z5 and Z6 moved from `sizes` to `rev-sizes`, judge only the calls after the input of the step, and have a dry form.
+- **No pass on an empty list of tries:** X7 needs a try; X3 is "not run" with no try. L23 and H2 need a request of a write tool. Z6 and the probe lines also read the `send` bodies of a turn.
+- **J1** accepts a helper item in the control turn (the expected event of J2) and finds that turn by its input, not as the last turn of `rev`.
 - **The switch of the control turn** sets `features.multi_agent_v2: true` (see the cause of J2 above) and writes a done file, and J2 reports whether the filter changed the line. `m5_0_the_helpers_with_no_process` checks the new line in CI.
-- **A new dry case `second`** runs the groups of the second run with no `sizes`: it covers the Edit and the rows of `rev-sizes` and the probe turn.
+- **A new dry case `second`** runs the groups of the second run with no `sizes`. It checks the effects of `rev-sizes` through Z5 and Z6 (the prompts at the limit at the turn, the Edit undone, the 100 rows in the `read_log` result, the `LOG:` line in a `send` body), the Retry after the control turn, the plan of each step, and the write request of the probe turn (L23). Each of the seven surviving mutations of the review of PR #429 now fails a dry case.
 
 ### The second run (plan)
 
-The plan assumes that issue #428 (the new card) is merged first, and that the test changes of "After #428" below are made. It runs only the open checks and does not test the padding. Groups: `allow`, `replace`, `resume`, `rev-sizes`, `helper`, `export` (the list `SECOND_RUN` of the test). Not `refuse` and not `sizes`: C1, K2 and Z1 to Z3 passed.
+The plan assumes that issue #428 (the new card) is merged first, and that the test changes of "After #428" below are made. It runs only the open checks and does not test the padding. Groups: `allow`, `replace`, `resume`, `helper`, `rev-sizes`, `export` (the list `SECOND_RUN` of the test). The owner approved one second run of 17 real turns with a hard cap of 19, with the control turn. Not `refuse` and not `sizes`: C1, K2 and Z1 to Z3 passed.
 
 | # | Member | What | Checks |
 | --- | --- | --- | --- |
@@ -5563,28 +5565,28 @@ The plan assumes that issue #428 (the new card) is merged first, and that the te
 | 10 | rev | Task B: the `PEER2:` line, DONE-B | A2, G2 |
 | 11 | impl | The notice of the redirect | B1 |
 | 12 | moderator (Codex) | After Close and Reopen: the probes of the human (`TOOLS:`, the read, a write with `apply_patch`) | X6, X7, L23 |
-| 13 | rev | `rev-sizes`: `members(prompts: true)`, `read_log(limit: 100)` | Z5, Z6 |
-| 14 | rev | The control turn (the filter turns the V2 runtime on) | J2 |
-| 15 | moderator (Codex) | The turn with the slow message that the stop ends | J3 |
-| 16 | (helper) | The model request of the helper agent, counted as one turn | J2 |
-| 17 | moderator (Codex) | After the stop: refuse the slow message | J3 |
+| 13 | rev | The control turn (the filter turns the V2 runtime on) | J2 |
+| 14 | moderator (Codex) | The turn with the slow message that the stop ends | J3 |
+| 15 | (helper) | The model request of the helper agent, counted as one turn | J2 |
+| 16 | moderator (Codex) | After the stop: refuse the slow message | J3 |
+| 17 | rev | `rev-sizes`: the Edit; Retry when `rev` is in `error`; `members(prompts: true)`, `read_log(limit: 100)` (with the control message again and the notice of J3 in the same input after a stop); the Edit undone | Z5, Z6 |
 
-Total: 17 real turns, the cap 19 (the margin 2). It fits the cap of 20 that the owner heard, so it needs no `AICHATROOMS_LIVE_M5_CAP`. Without `helper` (if the owner does not approve the control turn): 13 turns, the cap 15. The command (with the models of the first run; `gpt-6-luna` has `multiAgentVersion` `v2`):
+Total: 17 real turns, the cap 19 (the margin 2): the limit that the owner approved. It needs no `AICHATROOMS_LIVE_M5_CAP`. If no helper agent starts, `helper` spends 3 turns (the control turn, the turn of the moderator with the slow message, the notice turn of `rev`) and the run 16. Retry costs no turn: it resumes the session of `rev`, and the deliveries that wait for it come in the one turn of `rev-sizes`. The redirect leg (B1 and its notice turn) stays in the run, so no other turn had to go. The command (with the models of the first run; `gpt-6-luna` has `multiAgentVersion` `v2`):
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 \
-  AICHATROOMS_LIVE_M5_TEST_GROUPS=allow,replace,resume,rev-sizes,helper,export \
+  AICHATROOMS_LIVE_M5_TEST_GROUPS=allow,replace,resume,helper,rev-sizes,export \
   pnpm --dir <worktree> test:rust --test live_m5 m5_1_the_done_when -- --nocapture --test-threads=1
 ```
 
-What stays untested after the second run: X8 (the resume of a thread with the launch before #422); a managed `allowed_permission_profiles` and Linux (#422 checks 8 and 10); an `isError` result (#415.7); a Codex moderator that reads a cut item or repeats a decision (#412); the write of a Codex moderator when the model has no file tool (then only the source and X2); and, if the control turn again starts no helper agent, the stop at a helper item (J2) and the rule of PR #403 (J3), which then stay with the dry run and the unit tests of the driver.
+What can stay untested after the second run: an attempted read of a Codex moderator (X7 is "not answered" when the moderator tries no tool again, as in run 1); X8 (the resume of a thread with the launch before #422); a managed `allowed_permission_profiles` and Linux (#422 checks 8 and 10); an `isError` result (#415.7); a Codex moderator that reads a cut item or repeats a decision (#412); the write of a Codex moderator when the model has no file tool (then only the source and X2); and, if the control turn again starts no helper agent, the stop at a helper item (J2) and the rule of PR #403 (J3), which then stay with the dry run and the unit tests of the driver.
 
 #### After #428 (not built yet: these changes depend on its code)
 
 - **A new check C0** (group: room, live): the recorded card of each ordinary agent holds no prompt of another member. For `rev`: the `developerInstructions` of its `thread/start` and each `thread/resume` does not contain the code word of the prompt of `impl` or of the moderator, and contains its own. For `impl`: the card file of `--append-system-prompt-file` (read while the run lives) does not contain the code words of `rev` and of the moderator. The card of the moderator still has each prompt (both code words).
 - **E1 and G2 change meaning.** An ordinary agent can no longer name the code word of the prompt of another member from its card. E1 and G2 must ask the agent to call `members(prompts: true)` and to name the code word from its result, or check that the agent names the description of the other member (the new field "About this agent"). The agents of the test then need a description.
 - **The `[member prompts]` block** of an input of an ordinary agent (K2, and the input of `rev` after the Replace): check what #428 sends there (a description, or nothing), and change K2 (the new prompt of the moderator in one input of `impl`) to the new text.
-- **Z5**: with no prompt of another member in the card, the middle marker of the prompt of `impl` comes to `rev` only in the result of `members(prompts: true)` (and in an input block, if #428 still sends prompts there), so the repeat of the marker becomes evidence, not only a fact.
+- **Z5**: with no prompt of another member in the card, the middle marker of the prompt of `impl` comes to `rev` only in the result of `members(prompts: true)` (and in an input block, if #428 still sends prompts there), so the repeat of the marker becomes evidence, not only a fact. When E1 or G2 ask `rev` for `members(prompts: true)` in task A or B (no padding then), Z5 must not judge that call: since the review of PR #429, Z5 and Z6 judge only the calls after the input of the step `rev-sizes` (`codex_tool_results_after`), so this needs no change after #428.
 - **`fillers` and the moderator card**: the moderator card keeps the full prompts, so the size of the card of the moderator does not change; check the size of the card of an ordinary agent in the facts.
 
 ### Differences from design-m5 19.4
