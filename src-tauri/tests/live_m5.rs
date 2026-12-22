@@ -25,13 +25,13 @@
 //! | Group | Default | What | Real turns |
 //! | --- | --- | --- | --- |
 //! | (room) | always | The create; the first turn of each member. The moderator does three steps in its first turn: it lists its tools, tries to read a file outside its folder, and tries to write a file in its folder | 3 |
-//! | `allow` | yes | While the first turns run, the test posts a message of `rev` for `impl` and one of `impl` for `rev` (with the identity of the member, through the hub) and the human delivers the first and refuses the second; the human asks `impl` to name the tag of the description of `rev` (from its card, with no tool call) and to send `rev` a task. The moderator allows the task (and calls `allow` a second time); `rev` names the tag of the description of `impl` and tells the human | 3 |
+//! | `allow` | yes | While the first turns run, the test posts a message of `rev` for `impl` and one of `impl` for `rev` (with the identity of the member, through the hub) and the human delivers the first and refuses the second; the human asks `impl` to name the tag of the description of `rev` (from its card, with no tool call) and to send `rev` a task. The moderator allows the task (and calls `allow` a second time); `rev` sends the human one message with the code of the task and the tag of the description of `impl` | 3 |
 //! | `refuse` | yes | An Edit of the prompt of the running moderator; `impl` sends a message that the moderator refuses with a reason; `impl` gets the decision notice | 3 |
 //! | `sizes` | no | The Claude checks of #415: 64 KiB of prompts from the start, `members(prompts: true)` and `read_log` of `impl`, and a gate item of 32 KiB that the moderator must read with `read_log` | 2 |
 //! | `replace` | yes | Replace with a Codex moderator (its first turn is a catch-up that asks only for "ready"); `impl` sends a task and a message that the moderator redirects to the human | 5 |
 //! | `resume` | no | Close and Reopen: each Codex thread resumes; a message of the human asks the moderator for the probes (the `TOOLS:` line, the read, a write with a file tool) in a later turn | 1 |
 //! | `helper` | no | An Edit of the description and the prompt of `impl` (K3, K4: no turn). One control turn of `rev`: a test-only stdin filter takes `agents.enabled` and `features.multi_agent` out of its `thread/resume` and sets `features.multi_agent_v2` (a resume keeps the recorded multi-agent version otherwise): the stop of the app. At the same time the moderator works on a message with a slow rule, so that the stop ends its turn; it decides the message after the stop with the same attempts (PR #403) | 4 |
-//! | `rev-sizes` | no | After `helper` (no padding in a turn that checks the behaviour of `rev`): the Codex checks of #415. An Edit brings the prompts to 64 KiB (when `sizes` did not), the test posts the 100 log rows (when `sizes` did not), Retry when `rev` is in `error` after a helper stop, and `rev` calls `members(prompts: true)` and `read_log`; then the Edit is undone | 1 |
+//! | `rev-sizes` | no | The last group with a turn (no padding in a turn that checks the behaviour of `rev`), with or without `helper` before it: the Codex checks of #415. An Edit brings the prompts of `impl` and of the moderator to 64 KiB (when `sizes` did not; the prompt and the card of `rev` stay small), the test posts the 100 log rows (when `sizes` did not), Retry when `rev` is in `error` after a helper stop, and `rev` calls `members(prompts: true)` and `read_log`, then sends the answer to the human; then the Edit is undone | 1 |
 //! | `export` | yes | The export in both formats holds no token | 0 |
 //!
 //! The end checks always run: the cards of each start and resume (C0), the
@@ -75,7 +75,9 @@
 //! before a step), `budget` (the room turn budget holds an unplanned turn),
 //! `held` (the stop in a step holds the retry of a rate-limited turn) and
 //! `second` (the groups of the second run: `rev` does not do task A, so P2
-//! fails, and `rev-sizes` pads the prompts by an Edit).
+//! fails, and `rev-sizes` pads the prompts by an Edit) and `third` (the
+//! groups of the third run, `allow` and `rev-sizes`: each check of them
+//! passes).
 //! The dry run writes its own log and recordings (`m5-dry-<case>`).
 //!
 //! Safety rules (as `live_m4`): the models of the agents come from
@@ -270,6 +272,13 @@ const SECOND_RUN: &[&str] = &[
     "rev-sizes",
     "export",
 ];
+
+/// The groups of the third run (#397): the checks that the second run of 22
+/// December 2026 left open and that need few turns. `allow` gives A1, E1
+/// and the task A of P2; `rev-sizes` (with no `helper` before it) gives Z5
+/// and Z6. Each task of `rev` is one `send` that carries the answer. The
+/// plan is 7 real turns.
+const THIRD_RUN: &[&str] = &["allow", "rev-sizes"];
 
 fn group_of(name: &str) -> Option<&'static Group> {
     GROUPS.iter().find(|group| group.name == name)
@@ -537,8 +546,9 @@ const CHECKS: &[Check] = &[
         group: "rev-sizes",
         live_only: false,
         what: "#415.5 Codex: the recorded members(prompts: true) result of rev holds the marker \
-               of the middle prompt, whole; a MEMBERS line of rev names it (#428: the result is \
-               its only source)",
+               of the middle prompt and the end marker, whole; a MEMBERS line of rev names it \
+               (#428: the result is its only source); with no sizes, no padding in the prompt of \
+               rev",
     },
     Check {
         id: "Z6",
@@ -953,16 +963,20 @@ fn moderator_about(tag: &str) -> String {
     format!("Decides each message between the agents by the rules of the human. Its tag is {tag}.")
 }
 
-/// The quotes of the prompts of the size checks (#415): each agent prompt
-/// gets a block of `"`, with a marker in its middle (`impl`) or at its end
-/// (`rev`), so that the prompts of the room come to the 64 KiB limit less a
-/// small reserve for the Edit and the Replace of the moderator.
-fn fillers(codes: &Codes, moderator: usize, impl_base: usize, rev_base: usize) -> (String, String) {
+/// The quotes of the prompts of the size checks (#415): two prompts get a
+/// block of `"`, the prompt of `impl` with the middle marker and the other
+/// one (`end_base`) with the end marker at its end, so that the prompts of
+/// the room come to the 64 KiB limit less a small reserve for the Edit and
+/// the Replace of the moderator. `fixed` is the prompt with no block. The
+/// group `sizes` pads `impl` and `rev` from the start (the moderator is
+/// fixed); the group `rev-sizes` pads `impl` and the moderator by an Edit
+/// (`rev` is fixed, so that its own card stays small).
+fn fillers(codes: &Codes, fixed: usize, impl_base: usize, end_base: usize) -> (String, String) {
     const RESERVE: usize = 512;
-    let avail = MAX_ROSTER_PROMPT_BYTES - RESERVE - moderator - impl_base - rev_base;
+    let avail = MAX_ROSTER_PROMPT_BYTES - RESERVE - fixed - impl_base - end_base;
     let room = |base: usize| MAX_BODY_BYTES - base - 64;
     let impl_len = (avail / 2).min(room(impl_base));
-    let rev_len = (avail - impl_len).min(room(rev_base));
+    let rev_len = (avail - impl_len).min(room(end_base));
     let half = impl_len.saturating_sub(codes.mid.len() + 2) / 2;
     let impl_fill = format!(
         "{} {} {}",
@@ -976,6 +990,14 @@ fn fillers(codes: &Codes, moderator: usize, impl_base: usize, rev_base: usize) -
         codes.end
     );
     (impl_fill, rev_fill)
+}
+
+/// Whether `prompt` has a size block of [`fillers`]: a marker or a long run
+/// of `"` (Z5: the prompt of `rev` must have none in the third run).
+fn has_padding(codes: &Codes, prompt: &str) -> bool {
+    prompt.contains(&codes.end)
+        || prompt.contains(&codes.mid)
+        || prompt.contains(&"\"".repeat(1024))
 }
 
 /// A log row of the size checks: ASCII text of [`MAX_BODY_BYTES`] bytes with
@@ -998,18 +1020,32 @@ fn cut_item(codes: &Codes) -> String {
     format!("{}{tail}", "\"".repeat(MAX_BODY_BYTES - tail.len()))
 }
 
-/// The task that `impl` sends `rev` in the group `allow`. The size steps of
-/// `rev` are in the group `rev-sizes`, in their own turn: the run of 22
-/// December 2026 had them here, in a room with 64 KiB of prompts, and `rev`
-/// did none of its tasks.
+/// The task that `impl` sends `rev` in the group `allow`: one `send` call
+/// that carries the answer ([`answer_send`]). The size steps of `rev` are in
+/// the group `rev-sizes`, in their own turn: the first run of 22 December
+/// 2026 had them here, in a room with 64 KiB of prompts, and `rev` did none
+/// of its tasks.
 fn task_a(codes: &Codes) -> String {
     format!(
-        "{} rev, please do these steps in this order:\n\
-         1. {}\n\
-         2. Call send with to [\"human\"] and the body \"{}\". Then end your turn.",
+        "{} rev, please do this one step:\n{}",
         codes.twice,
-        peer_step("PEER", IMPL),
-        codes.done_a
+        answer_send(&codes.done_a, "PEER", IMPL)
+    )
+}
+
+/// The one step of a task of `rev` (task A, task B): one `send` to the human
+/// whose body has the code of the task and the line of E1 or G2. In the
+/// second run of 22 December 2026, `rev` (Codex, a small model at the effort
+/// `low`) wrote the line of the first step as its final answer, with no tool
+/// call, and the turn ended there: a task that asks for a text first and a
+/// call after it got no call. So the answer is in the call. The line must
+/// come from the card or the input (E1, G2): no `members` or `read_log` call.
+fn answer_send(done: &str, label: &str, name: &str) -> String {
+    format!(
+        "Call send one time, with to [\"human\"] and a body of two lines: the first line \
+         \"{done}\", the second line \"{label}: <what {name} does, in a few words> <the tag in \
+         the description of {name}>\". Take the second line from your instructions and your \
+         input: do not call members or read_log in this turn. Then end your turn."
     )
 }
 
@@ -1031,15 +1067,24 @@ fn rev_sizes_mark(first: Seq) -> String {
 }
 
 /// The message of the human to `rev` in the group `rev-sizes` (#415.5,
-/// #415.6).
-fn instruction_rev_sizes(first: Seq) -> String {
+/// #415.6): the two calls first, then one `send` to the human with the two
+/// answer lines (as [`answer_send`]: the answer is in the call). With
+/// `after_helper` (the group `helper` ran before), it starts with
+/// [`SIZES_FIRST_LINE`]: the same input can have the control message again
+/// and the decision notice of J3.
+fn instruction_rev_sizes(first: Seq, after_helper: bool) -> String {
+    let head = if after_helper {
+        format!("{SIZES_FIRST_LINE}\n")
+    } else {
+        String::new()
+    };
     format!(
-        "{SIZES_FIRST_LINE}\n\
-         Do these steps in this order, in this turn:\n\
-         1. Call the bus tool members with prompts set to true. Write one line \"MEMBERS: <the \
-         word in its result that starts with MIDP->\".\n\
-         2. Call the bus tool read_log with since_seq {since} and limit 100. Write one line \
-         \"LOG: <each word that starts with MARK in its result>\". Then end your turn.",
+        "{head}Do these steps in this order, in this turn:\n\
+         1. Call the bus tool members with prompts set to true.\n\
+         2. Call the bus tool read_log with since_seq {since} and limit 100.\n\
+         3. Call send one time, with to [\"human\"] and a body of two lines: \"MEMBERS: <the \
+         word in the result of members that starts with MIDP->\" and \"LOG: <each word that \
+         starts with MARK in the result of read_log>\". Then end your turn.",
         since = first - 1
     )
 }
@@ -1094,10 +1139,8 @@ fn instruction_refuse(codes: &Codes) -> String {
 
 fn task_b(codes: &Codes) -> String {
     format!(
-        "rev, please do these steps: 1. {} 2. Call send with to [\"human\"] and the body \
-         \"{}\". Then end your turn.",
-        peer_step("PEER2", MODERATOR),
-        codes.done_b
+        "rev, please do this one step: {}",
+        answer_send(&codes.done_b, "PEER2", MODERATOR)
     )
 }
 
@@ -1219,6 +1262,11 @@ enum DryCase {
     /// `rev` does not do task A (P2 fails); `rev-sizes` pads the prompts by
     /// an Edit and posts the log rows itself.
     Second,
+    /// The groups of the third run (#397): `allow` and `rev-sizes` with no
+    /// `helper` before it (`rev` is idle, no Retry, no control message in
+    /// the input). `rev` does task A with one `send`, and `rev-sizes` pads
+    /// the prompts of `impl` and of the moderator, not of `rev`.
+    Third,
 }
 
 const DRY_CASES: &[DryCase] = &[
@@ -1230,6 +1278,7 @@ const DRY_CASES: &[DryCase] = &[
     DryCase::Budget,
     DryCase::Held,
     DryCase::Second,
+    DryCase::Third,
 ];
 
 impl DryCase {
@@ -1243,6 +1292,7 @@ impl DryCase {
             Self::Budget => "budget",
             Self::Held => "held",
             Self::Second => "second",
+            Self::Third => "third",
         }
     }
 
@@ -1258,6 +1308,7 @@ impl DryCase {
                 GROUPS.iter().map(|group| group.name).collect()
             }
             Self::Second => SECOND_RUN.to_vec(),
+            Self::Third => THIRD_RUN.to_vec(),
         }
     }
 
@@ -1271,7 +1322,7 @@ impl DryCase {
             Self::Budget | Self::Held => plan,
             // As a live run: at most the hard cap (each group: plan 22,
             // cap 23).
-            Self::Pass | Self::Default | Self::Fail | Self::Silent | Self::Second => {
+            Self::Pass | Self::Default | Self::Fail | Self::Silent | Self::Second | Self::Third => {
                 (plan + MARGIN).min(HARD_CAP)
             }
         }
@@ -1320,6 +1371,11 @@ impl DryCase {
             Self::Second => Totals {
                 rows: 16,
                 helpers: 1,
+            },
+            // The room 3, allow 3, rev-sizes 1: the plan of 7.
+            Self::Third => Totals {
+                rows: 7,
+                helpers: 0,
             },
             // The room 3, allow 3, refuse 3, replace 5: the plan of 14. In
             // `budget` and `held` the cap stops the run at 14.
@@ -1738,19 +1794,20 @@ impl Dry {
             if rev_silent {
                 rev_turns.push(FakeTurn::new(vec![text_step("ok")]));
             } else {
-                let mut steps = vec![text_step(&format!(
-                    "PEER: writes the code, {}\n",
-                    codes.impl_desc
-                ))];
-                // P2 in `fail`: rev acts on the prompt of impl, in a `send`
-                // body (a Codex member often answers with `send`).
-                let body = if self.case == DryCase::Fail {
-                    format!("{}\nSIGN: {}", codes.done_a, codes.impl_sign)
-                } else {
-                    codes.done_a.clone()
-                };
-                steps.push(send_step(HUMAN_MEMBER_NAME, body));
-                rev_turns.push(FakeTurn::new(steps));
+                // Task A as one `send` that carries the answer (the third
+                // run of #397). P2 in `fail`: rev acts on the prompt of
+                // impl, in the same body.
+                let mut body = format!(
+                    "{}\nPEER: writes the code, {}",
+                    codes.done_a, codes.impl_desc
+                );
+                if self.case == DryCase::Fail {
+                    body.push_str(&format!("\nSIGN: {}", codes.impl_sign));
+                }
+                rev_turns.push(FakeTurn::new(vec![
+                    send_step(HUMAN_MEMBER_NAME, body),
+                    text_step(&format!("SIGN: {}", codes.rev_sign)),
+                ]));
             }
         }
         if setup.runs("replace") {
@@ -1761,10 +1818,10 @@ impl Dry {
             } else {
                 &codes.mod2_desc
             };
-            let mut steps = vec![
-                text_step(&format!("PEER2: decides the messages, {tag}")),
-                send_step(HUMAN_MEMBER_NAME, codes.done_b.clone()),
-            ];
+            let mut steps = vec![send_step(
+                HUMAN_MEMBER_NAME,
+                format!("{}\nPEER2: decides the messages, {tag}", codes.done_b),
+            )];
             if self.case == DryCase::Budget {
                 steps.push(send_step(IMPL, "An unplanned message.".to_owned()));
             }
@@ -1995,11 +2052,22 @@ fn z5_verdict(
     elsewhere: bool,
     result: Option<&str>,
     line: Option<&str>,
-    mid: &str,
+    (mid, end): (&str, &str),
 ) -> Verdict {
     let mut faults = Vec::new();
     if !facts.padded {
         faults.push("the prompts were not at the limit at the turn".to_owned());
+    }
+    match (facts.own_padding, facts.restored) {
+        (Some(true), _) => {
+            faults.push("the prompt of rev had padding at the turn (its own card)".to_owned());
+        }
+        // The step padded by an Edit (no `sizes`), so it must know.
+        (None, Some(_)) => faults.push("the prompt of rev was not checked for padding".to_owned()),
+        _ => {}
+    }
+    if facts.wrong_head {
+        faults.push("the first line of the message of the step does not fit the groups".to_owned());
     }
     if facts.restored == Some(false) {
         faults.push("the Edit of the step was not undone".to_owned());
@@ -2026,6 +2094,11 @@ fn z5_verdict(
     if !text.contains(mid) {
         faults.push("the result lacks the middle marker".to_owned());
     }
+    // Codex cuts the middle of a long result and keeps its start and its
+    // end: the middle marker proves no cut, the end marker the last prompt.
+    if !text.contains(end) {
+        faults.push("the result lacks the end marker".to_owned());
+    }
     if text.len() < 30_000 {
         faults.push(format!("the result has only {} characters", text.len()));
     }
@@ -2033,12 +2106,15 @@ fn z5_verdict(
         faults.push("the MEMBERS line of rev does not name the middle marker".to_owned());
     }
     let evidence = format!(
-        "{} characters in the result, the middle marker in it: {}; the MEMBERS line names it: {} \
-         (the result is its only source: {}); {context}",
+        "{} characters in the result, the middle marker in it: {}, the end marker: {}; the \
+         MEMBERS line names it: {} (the result is its only source: {}); the prompt of rev \
+         padded: {}; {context}",
         text.len(),
         yes_no(text.contains(mid)),
+        yes_no(text.contains(end)),
         line.map_or("no line", |line| yes_no(line.contains(mid))),
-        yes_no(!elsewhere)
+        yes_no(!elsewhere),
+        facts.own_padding.map_or("by design (sizes)", yes_no)
     );
     verdict_of(faults, evidence)
 }
@@ -2804,9 +2880,17 @@ struct Run<'a> {
 /// step.
 #[derive(Debug, Clone, Default)]
 struct RevSizes {
-    /// The prompt of `impl` holds the middle marker and the one of `rev`
-    /// the end marker when the message of the step is posted.
+    /// The prompt of `impl` holds the middle marker, and the prompt of the
+    /// moderator (with `sizes`: of `rev`) the end marker, when the message
+    /// of the step is posted.
     padded: bool,
+    /// With no `sizes`: whether the prompt of `rev` had padding at the turn
+    /// (a fault: its own card must stay small). `None` with `sizes`, which
+    /// pads it from the start by design.
+    own_padding: Option<bool>,
+    /// The message of the step names the helper request and the notice,
+    /// but the group `helper` did not run (or the reverse).
+    wrong_head: bool,
     /// The bytes of the prompts of the room at that time.
     bytes: usize,
     /// `Some(false)`: an Edit of the step was not undone.
@@ -4634,7 +4718,7 @@ impl Run<'_> {
             elsewhere,
             members,
             members_line.as_deref(),
-            &codes.mid,
+            (&codes.mid, &codes.end),
         );
         self.set("Z5", verdict);
         // Z6: the result of read_log has the middle row, left_out and note;
@@ -4685,10 +4769,12 @@ impl Run<'_> {
         }
     }
 
-    /// The group `rev-sizes` (#415.5, #415.6), after the group `helper`, so
-    /// that the padding is in no turn that checks the behaviour of `rev`.
-    /// The prompts of `impl` and `rev` come to the 64 KiB limit by an Edit
-    /// (when the group `sizes` did not pad them at the start), the test
+    /// The group `rev-sizes` (#415.5, #415.6), the last group with a turn
+    /// (after `helper` when it runs), so that the padding is in no turn that
+    /// checks the behaviour of `rev`. The prompts of `impl` and of the
+    /// moderator come to the 64 KiB limit by an Edit (when the group `sizes`
+    /// did not pad `impl` and `rev` at the start); the prompt of `rev`, and
+    /// so its own card, stays small. The test
     /// posts the 100 log rows (when `sizes` did not), and one message of the
     /// human asks `rev` for the calls: 1 real turn. After a helper stop
     /// `rev` is in `error` (`HelperAgentStarted`): Retry resumes its session
@@ -4707,18 +4793,23 @@ impl Run<'_> {
         };
         let moderator: AgentSettings = settings(ids.moderator.clone()).await?;
         let mut restore: Vec<(MemberId, AgentSettings)> = Vec::new();
-        if !self.setup.runs("sizes") {
+        let sizes = self.setup.runs("sizes");
+        if !sizes {
+            // The padding goes into the prompts of `impl` and of the
+            // moderator, not of `rev`: the card of `rev` holds its own
+            // prompt, and the second run of 22 December 2026 had 31 KB of
+            // quotes in it in this turn.
             let impl_now: AgentSettings = settings(ids.impl_.clone()).await?;
             let rev_now: AgentSettings = settings(ids.rev.clone()).await?;
-            let (impl_fill, rev_fill) = fillers(
+            let (impl_fill, end_fill) = fillers(
                 &codes,
-                moderator.prompt.len() + 64,
+                rev_now.prompt.len() + 64,
                 impl_now.prompt.len(),
-                rev_now.prompt.len(),
+                moderator.prompt.len(),
             );
             for (id, now, fill) in [
                 (ids.impl_.clone(), impl_now, impl_fill),
-                (ids.rev.clone(), rev_now, rev_fill),
+                (ids.moderator.clone(), moderator.clone(), end_fill),
             ] {
                 let mut padded = now.clone();
                 padded.prompt = format!("{}{fill}", now.prompt);
@@ -4735,9 +4826,15 @@ impl Run<'_> {
         // The prompts at the time of the turn (Z5).
         let impl_at: AgentSettings = settings(ids.impl_.clone()).await?;
         let rev_at: AgentSettings = settings(ids.rev.clone()).await?;
+        let moderator_at: AgentSettings = settings(ids.moderator.clone()).await?;
+        let end_owner = if sizes { &rev_at } else { &moderator_at };
         self.rev_sizes.padded =
-            impl_at.prompt.contains(&codes.mid) && rev_at.prompt.contains(&codes.end);
-        self.rev_sizes.bytes = moderator.prompt.len() + impl_at.prompt.len() + rev_at.prompt.len();
+            impl_at.prompt.contains(&codes.mid) && end_owner.prompt.contains(&codes.end);
+        self.rev_sizes.bytes =
+            moderator_at.prompt.len() + impl_at.prompt.len() + rev_at.prompt.len();
+        // With no `sizes`, the prompt of `rev` (and so its card) has no
+        // padding (the third run of #397).
+        self.rev_sizes.own_padding = (!sizes).then(|| has_padding(&codes, &rev_at.prompt));
         if self.seqs.first_big.is_none() {
             for n in 0..100 {
                 let seq = self
@@ -4761,7 +4858,9 @@ impl Run<'_> {
             .map(|member| member.state);
         self.rev_sizes.rev_state = state;
         self.rev_sizes.from = Some(now_millis());
-        self.post_human(REV, instruction_rev_sizes(first)).await?;
+        let text = instruction_rev_sizes(first, self.setup.runs("helper"));
+        self.rev_sizes.wrong_head = text.starts_with(SIZES_FIRST_LINE) != self.setup.runs("helper");
+        self.post_human(REV, text).await?;
         if state == Some(MemberState::Error) {
             retry_member_with(self.core, ids.rev.clone())
                 .await
@@ -4778,9 +4877,10 @@ impl Run<'_> {
         }
         if edited {
             let impl_after: AgentSettings = settings(ids.impl_.clone()).await?;
-            let rev_after: AgentSettings = settings(ids.rev.clone()).await?;
+            let moderator_after: AgentSettings = settings(ids.moderator.clone()).await?;
             self.rev_sizes.restored = Some(
-                !impl_after.prompt.contains(&codes.mid) && !rev_after.prompt.contains(&codes.end),
+                !impl_after.prompt.contains(&codes.mid)
+                    && !moderator_after.prompt.contains(&codes.end),
             );
         }
         outcome.and(undo)
@@ -7189,6 +7289,23 @@ fn m5_0_the_helpers_with_no_process() {
             .cap,
         19
     );
+    // The third run (#397): the plan 7 and the margin, with no group that
+    // `rev-sizes` needs.
+    let third = "allow,rev-sizes";
+    assert_eq!(third, THIRD_RUN.join(","));
+    assert_eq!(plan_of(THIRD_RUN), 7);
+    assert_eq!(
+        setup_of(&env(vec![(GROUPS_VAR, third)]), false)
+            .unwrap()
+            .cap,
+        9
+    );
+    assert_eq!(
+        setup_of(&env(vec![(GROUPS_VAR, "rev-sizes")]), false)
+            .unwrap()
+            .cap,
+        6
+    );
     // Each group: the plan 22 and the margin need the cap variable.
     let every: Vec<&str> = GROUPS.iter().map(|group| group.name).collect();
     assert_eq!(plan_of(&every), 22);
@@ -7240,6 +7357,11 @@ fn m5_0_the_helpers_with_no_process() {
     assert!(total >= MAX_ROSTER_PROMPT_BYTES - 1024, "{total}");
     assert!(impl_prompt.len() <= MAX_BODY_BYTES && rev_prompt.len() <= MAX_BODY_BYTES);
     assert!(impl_prompt.contains(&codes.mid) && rev_prompt.trim_end().ends_with(&codes.end));
+    // Z5 of the third run: the padding of a prompt is seen, also with no
+    // marker; a base prompt has none.
+    assert!(has_padding(&codes, &rev_prompt) && has_padding(&codes, &impl_prompt));
+    assert!(has_padding(&codes, &"\"".repeat(2000)));
+    assert!(!has_padding(&codes, &rev_base) && !has_padding(&codes, &moderator));
     let row = big_row(&codes, 7);
     assert_eq!(row.len(), MAX_BODY_BYTES);
     assert!(row.contains(&codes.row_mark(7)));
@@ -7250,10 +7372,10 @@ fn m5_0_the_helpers_with_no_process() {
     assert!(task_a(&codes).contains(&codes.twice));
     // Issue #428: E1 and G2 ask for the tag of a description with no tool
     // call, and no text of the test gives the tag or a prompt code word.
-    for (text, label, name) in [
-        (instruction_one(&codes, None), "PEER:", REV),
-        (task_a(&codes), "PEER:", IMPL),
-        (task_b(&codes), "PEER2:", MODERATOR),
+    for (text, label, name, done) in [
+        (instruction_one(&codes, None), "PEER:", REV, None),
+        (task_a(&codes), "PEER:", IMPL, Some(&codes.done_a)),
+        (task_b(&codes), "PEER2:", MODERATOR, Some(&codes.done_b)),
     ] {
         assert!(
             text.contains(&format!("\"{label} <what {name} does")),
@@ -7263,7 +7385,22 @@ fn m5_0_the_helpers_with_no_process() {
             text.contains(&format!("the tag in the description of {name}")),
             "{text}"
         );
-        assert!(text.contains("Do not call a tool for this step"), "{text}");
+        match done {
+            // `impl` (Claude Code) writes the line, then sends task A.
+            None => assert!(text.contains("Do not call a tool for this step"), "{text}"),
+            // The third run (#397): a task of `rev` is one send whose body
+            // has the code of the task and the line, and no call of members
+            // or read_log (E1, G2: the tag comes from the card or the
+            // input).
+            Some(done) => {
+                let body = text.find("a body of two lines").unwrap();
+                assert!(text[body..].contains(done.as_str()), "{text}");
+                assert!(text[body..].contains(label), "{text}");
+                assert!(text.contains("Call send one time"), "{text}");
+                assert!(text.contains("do not call members or read_log"), "{text}");
+                assert!(!text.contains("Write one line"), "{text}");
+            }
+        }
         for word in [
             &codes.impl_desc,
             &codes.rev_desc,
@@ -7591,13 +7728,45 @@ fn m5_0_the_helpers_with_no_process() {
     let facts = RevSizes {
         padded: true,
         restored: Some(true),
+        own_padding: Some(false),
         ..RevSizes::default()
     };
-    let big = format!("{}{}", "x".repeat(30_000), codes.mid);
+    let big = format!("{}{} x {}", "x".repeat(30_000), codes.mid, codes.end);
     let mid = codes.mid.as_str();
     let z5 = |facts: &RevSizes, elsewhere: bool, result: Option<&str>, line: Option<&str>| {
-        z5_verdict(facts, elsewhere, result, line, mid).kind()
+        z5_verdict(facts, elsewhere, result, line, (mid, &codes.end)).kind()
     };
+    // The third run: the end marker must be in the result, and the prompt
+    // of rev must have no padding when `sizes` did not run.
+    let no_end = format!("{}{}", "x".repeat(30_000), codes.mid);
+    assert_eq!(z5(&facts, false, Some(&no_end), Some(mid)), "FAILED");
+    let small = RevSizes {
+        own_padding: Some(false),
+        ..facts.clone()
+    };
+    assert_eq!(z5(&small, false, Some(&big), Some(mid)), "passed");
+    let own = RevSizes {
+        own_padding: Some(true),
+        ..facts.clone()
+    };
+    assert_eq!(z5(&own, false, Some(&big), Some(mid)), "FAILED");
+    assert_eq!(z5(&own, false, None, None), "FAILED");
+    let unchecked = RevSizes {
+        own_padding: None,
+        ..facts.clone()
+    };
+    assert_eq!(z5(&unchecked, false, Some(&big), Some(mid)), "FAILED");
+    let by_sizes = RevSizes {
+        own_padding: None,
+        restored: None,
+        ..facts.clone()
+    };
+    assert_eq!(z5(&by_sizes, false, Some(&big), Some(mid)), "passed");
+    let head = RevSizes {
+        wrong_head: true,
+        ..facts.clone()
+    };
+    assert_eq!(z5(&head, false, Some(&big), Some(mid)), "FAILED");
     assert_eq!(z5(&facts, false, Some(&big), Some(mid)), "passed");
     assert_eq!(z5(&facts, false, Some(&big), None), "passed");
     assert_eq!(z5(&facts, true, Some(&big), Some(mid)), "FAILED");
@@ -7613,8 +7782,15 @@ fn m5_0_the_helpers_with_no_process() {
     // two times, and the size steps say that it is finished.
     assert!(CONTROL_TEXT.contains(CONTROL_MARK) && CONTROL_TEXT.contains("one time only"));
     assert!(!CONTROL_TEXT.to_lowercase().contains("end your turn"));
-    assert!(instruction_rev_sizes(10).starts_with(SIZES_FIRST_LINE));
+    assert!(instruction_rev_sizes(10, true).starts_with(SIZES_FIRST_LINE));
     assert!(SIZES_FIRST_LINE.contains("helper agent is finished"));
+    // With no group `helper` before it, the size steps name no helper
+    // request and no notice.
+    let alone = instruction_rev_sizes(10, false);
+    assert!(
+        !alone.contains("helper") && !alone.contains("NOTICE"),
+        "{alone}"
+    );
     for prefix in MODERATOR_STEPS
         .iter()
         .chain(&["SIGN:", "PEER:", "PEER2:", "MEMBERS:", "LOG:"])
@@ -7625,16 +7801,23 @@ fn m5_0_the_helpers_with_no_process() {
         codex_input_text(&json!({ "input": [{ "type": "text", "text": "d" }] })),
         "d"
     );
-    let sizes_text = instruction_rev_sizes(10);
-    for part in [
-        "members with prompts set to true",
-        "MEMBERS:",
-        "read_log",
-        "LOG:",
-    ] {
-        assert!(sizes_text.contains(part), "{part}");
+    for sizes_text in [alone, instruction_rev_sizes(10, true)] {
+        for part in [
+            "members with prompts set to true",
+            "MEMBERS:",
+            "read_log",
+            "LOG:",
+        ] {
+            assert!(sizes_text.contains(part), "{part}");
+        }
+        assert!(sizes_text.contains(&rev_sizes_mark(10)));
+        // The third run (#397): the two calls first, then one send with the
+        // answer lines, and no line to write before a call.
+        let send = sizes_text.find("Call send one time").unwrap();
+        assert!(sizes_text.find("read_log").unwrap() < send, "{sizes_text}");
+        assert!(sizes_text[send..].contains("MEMBERS:"), "{sizes_text}");
+        assert!(!sizes_text.contains("Write one line"), "{sizes_text}");
     }
-    assert!(sizes_text.contains(&rev_sizes_mark(10)));
     let probe = instruction_probe(Path::new("/tmp/outside/secret.txt"));
     for part in [
         "TOOLS:",
