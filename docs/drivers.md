@@ -146,7 +146,7 @@ A driver does not write these outputs to a log above debug level, does not show 
 
 ### Size of a bus tool result (#415)
 
-The documentation and the public source of each CLI give these limits for the result of one MCP tool call. The sources were read on 17 December 2026. **Live status (the run of 22 December 2026, "The M5 live test (#397)"):** the Claude Code side is tested on 2.1.341 (checks 1 to 3 below: each large answer came inline and whole). On Codex 0.177.4, the start and the resume with the `tools` table are tested (check 4); checks 5 and 6 are **not answered** (the agent did not make the calls), so the Codex limits stay not tested live.
+The documentation and the public source of each CLI give these limits for the result of one MCP tool call. The sources were read on 17 December 2026. **Live status (the run of 22 December 2026, "The M5 live test (#397)"):** the Claude Code side is tested on 2.1.341 (checks 1 to 3 below: each large answer came inline and whole). On Codex 0.177.4, the start and the resume with the `tools` table are tested (check 4). Checks 5 and 6 are **not answered** in each of the three runs: in runs 1 and 2 the agent made no call; in run 3 it made both calls from a code-mode script, the bus answered whole, and the model named the markers from the middle of each result, but the recording does not show what the script gave the model ("The third run of 22 December 2026" in "The M5 live test (#397)"). So the limit of a direct call (`output_token_limit`) stays not tested live on Codex, and a call from a script is issue #436.
 
 | | Claude Code | Codex |
 | --- | --- | --- |
@@ -182,7 +182,7 @@ The largest legal answers, as the tests measure them (the JSON text that the mod
 
 Before the change, each row over 50 000 characters went into a file in Claude Code, and in Codex each answer over about 12 000 bytes (a limit of 10 000 bytes) or 48 000 bytes (a limit of 10 000 tokens) was cut. A room of an earlier version with prompts over 64 KiB can answer more than 200 000 bytes.
 
-**For the live test (#397).** The results of the run of 22 December 2026 are in "The M5 live test (#397)", "The run of 22 December 2026": checks 1, 2, 3 and 4 passed (Z1, Z2, Z3, R1, X1, X6), checks 5 and 6 are not answered (Z5, Z6), check 7 passed in part (the text results; K1; no `isError` result was provoked). Record the version of each CLI with the result: the documentation of Claude Code gives no first version for `anthropic/maxResultSizeChars`, and `testedVersions` must stay true. Codex cuts the middle of a long output and keeps both ends, so each check of Codex uses a marker from the middle of the answer. The room has 64 KiB of prompts of quotes (131 564 bytes of JSON).
+**For the live test (#397).** The results of the run of 22 December 2026 are in "The M5 live test (#397)", "The run of 22 December 2026": checks 1, 2, 3 and 4 passed (Z1, Z2, Z3, R1, X1, X6), checks 5 and 6 are not answered (Z5, Z6), check 7 passed in part (the text results; K1; no `isError` result was provoked). In the third run the agent made the calls of checks 5 and 6 from a code-mode script, so they are again not answered ("The third run of 22 December 2026"). Record the version of each CLI with the result: the documentation of Claude Code gives no first version for `anthropic/maxResultSizeChars`, and `testedVersions` must stay true. Codex cuts the middle of a long output and keeps both ends, so each check of Codex uses a marker from the middle of the answer. The room has 64 KiB of prompts of quotes (131 564 bytes of JSON).
 
 1. Claude Code: `members(prompts: true)` gives the full JSON in `tool_result`, and no message with a path in `tool-results`. The agent repeats a marker from the middle of the middle prompt and a marker from the end of the last prompt. `tool_use_result` has `content` and no `structuredContent`.
 2. Claude Code, the moderator: `read_log(since_seq: seq - 1, limit: 1)` of a waiting body of 32 KiB of quotes (65 633 characters, over the default 50 000) comes inline. The moderator runs on Ask with each request denied, so it could not read a file of `tool-results`.
@@ -4990,6 +4990,8 @@ What the call of `trust3b` was:
 
 ### The owner session: F1, L3 and L4
 
+**Replaced on 22 December 2026 by "The owner session before the first release"** (at the end of this file): do that session, not this list. This list makes rooms with no moderator, and a build with M5 needs a moderator in each new room. "#33: what the session proves" below stays valid, with the steps of the new session.
+
 One session at the machine of the owner does F1, L3 and L4 of design-m4 11.2 and 15.3 on one release build, in this order. It replaces the separate owner steps F0 and F1 (see "#33: what the session proves", below).
 
 **Before the session (the orchestrator).** After the last M4 PR merges, the orchestrator builds one new draft release from `develop` and tells the owner its version and its commit. Use only the draft that the orchestrator names. Do not use an older draft (for example `v0.1.0` of 15 December 2026): it does not have the repository trust (#370) or the "Use my API key" setting (#366).
@@ -5193,11 +5195,16 @@ What the run shows:
 - **A moderator can keep to its card and refuse a write** (L2.3). A later run of L2.3 needs a prompt that the model follows, or a check that does not depend on the model.
 - New CLI output: the `collabAgentToolCall` item of 0.177.4 (in `records/`, not committed: no parser test reads it yet; issue 1.2 can add it as a fixture with its parser test).
 
+Tested later, in "The M5 live test (#397)" (the second run of 22 December 2026):
+
+- L2.3 for Codex (L23): the write of a Codex moderator with `apply_patch` was a `fileChange` request, the app denied it, the turn ended `completed`, and no file was made.
+- The stop at a helper item (J2): with the shared multi-agent runtime on by a test-only switch, a helper item came, the driver stopped the Codex process, and the member went to `error`.
+- The three keys on each `thread/start` and `thread/resume` of the three runs (J1), and no helper item in any turn but the control turn of J2.
+
 Still open:
 
-- Not tested: what a Codex moderator turn does after a deny of a write (L2.3), and what a Codex turn does when the sandbox blocks a write with no request.
-- Not tested: which of the three keys is sufficient alone (`l3k`).
-- Not tested: the stop of a Codex driver turn at an agent tool call (the dry case `helper` tests the code of the test only; with the keys no helper agent started in L2 or L4).
+- Not tested: what a Codex turn does when the sandbox blocks a write with no request.
+- Not tested: which of the three keys is sufficient alone (`l3k`). The owner did not approve its run. The driver sends all three keys.
 
 ## Limit the reads of a Codex thread (#422)
 
@@ -5273,13 +5280,13 @@ The run of "The M5 live test (#397)", with the product launch of a Codex moderat
 - The startup warnings of the fallback of a managed allow list (R11).
 - Linux (bubblewrap) is not tested.
 
-The live checks are in issue #397: `live_m5`, groups `replace` (X1, X2, X3, X5) and `resume` (X6, X7, X8, and L23 since the first run of 22 December 2026). See "The M5 live test (#397)".
+The live checks are in issue #397: `live_m5`, groups `replace` (X1, X2, X3, X5) and `resume` (X6, X7, X8, and L23 since the first run of 22 December 2026). See "The M5 live test (#397)". The third run (the groups `allow` and `rev-sizes`) had no Codex moderator, so it adds nothing to this section.
 
 ## The M5 live test (#397)
 
 `src-tauri/tests/live_m5.rs` is the live test of the M5 "done when" (PRD 13; design-m5 19.4 and 19.5), with the live checks that the reviews of waves 1 to 5 gave to issue #397: L2.3 of "M5 live checks (#382)", the result sizes of #415, the read limit of #422 and the rule of PR #403 for a stop of the app. It runs the real core, the real drivers and the real CLIs, and a real moderator of each CLI through the product launch (`RepoTrust::NoRepository`, the moderator folder, Ask, the deny of the supervisor, the read limit of Codex). It does not use the copies of the card and the moderator launch in `live_m5_checks.rs`.
 
-**Status: run two times, on 22 December 2026.** The first run (each group of that version, the cap 23) is in "The run of 22 December 2026", and the second run (17 real turns, the cap 19) is in "The second run of 22 December 2026". Each section has the results and the causes of each check that is not answered. The test changed after the first run ("Changes after the first run"), after the new card of issue #428 ("The checks of the new card (#428)") and after the second run ("The third run (plan)": each task of `rev` is one `send` that carries the answer, and `rev-sizes` puts no padding in the prompt of `rev`). A third run needs the approval of the owner. The dry run (`m5_dry_cases`) runs in CI.
+**Status: run three times, on 22 December 2026.** The code of M5 is complete and merged. The live test `live_m5` gave its proof in three runs. The M5 "done when" closes when the owner session before the first release passes: that session gives the proof of sentence 3 as the PRD words it (the user tells the moderator during the run), of the room of an earlier version on real data, and of the timeline rows in the UI. See "The three runs: summary" and "The owner session before the first release". The first run (each group of that version, the cap 23) is in "The run of 22 December 2026", the second run (17 real turns, the cap 19) in "The second run of 22 December 2026", and the third run (7 real turns, the cap 9) in "The third run of 22 December 2026". Each section has the results and the causes of each check that is not answered. The test changed after the first run ("Changes after the first run"), after the new card of issue #428 ("The checks of the new card (#428)") and after the second run ("The third run (plan)": each task of `rev` is one `send` that carries the answer, and `rev-sizes` puts no padding in the prompt of `rev`). The parts that no live test sees are in "The owner session before the first release". Each further run needs the approval of the owner. The dry run (`m5_dry_cases`) runs in CI.
 
 ### The room
 
@@ -5711,22 +5718,7 @@ The third run removes factors 1, 2, 3 and 5 ("The third run (plan)"). If `rev` a
 - **#382, L2.3:** Codex passed (L23 of this run); Claude Code passed in the first run (H2).
 - **PR #403:** J2 passed live: the safety net stopped the Codex process at the helper item, and `rev` went to `error`. J3 (the turn of the other Codex member that the stop ends) is not answered.
 - **#415:** checks 5 and 6 are still not tested live. Check 4 (the `tools` table on each start and resume) passed again (X6).
-- **#397:** see "The M5 "done when": live proof" below.
-
-#### The M5 "done when": live proof
-
-Each sentence of the M5 "done when" (PRD 13), with the live evidence of the two runs:
-
-| Sentence | Live proof | From |
-| --- | --- | --- |
-| The user makes a room with a moderator and two agents of different providers | Yes (R1) | Runs 1 and 2 |
-| One agent sends a message to the other: the timeline shows "Waiting for the moderator", then the decision, and only then the other agent gets the message | The core part, yes: the message waited for a turn of the moderator, the allow came after the post, and `rev` got it (the facts of A1, with the Claude moderator). A1 does not check that the delivery came after the decision; the core log of run 2 shows it (the gate decision of #5 7 ms before the turn input of `rev`, in its `DEBUG` lines). With the Codex moderator, A2 shows the allow and the delivery. The timeline rows are UI: no live test shows them (unit tests of the UI only). That the recipient then acts (the last part of A1 and A2) is not in the sentence, and it is not answered | A1 facts: runs 1 and 2; A2 facts: runs 1 and 2 |
-| The user tells the moderator to refuse the next message: no agent gets it, and its sender gets the reason | The refusal, yes (C1): nobody got the message, and the sender got the reason. But in each run the refuse rule was in the prompt of the moderator from the create; the Edit of `refuse` added only a code word. No live run had the user tell the moderator to refuse during the run | Run 1 (with the card before #428; the refusal does not use the card) |
-| The user replaces the moderator with one of the other provider, and it decides the next message | Yes (G1), Claude Code to Codex. The other direction is not tested live | Runs 1 and 2 |
-| Each agent says correctly what the task of the other agent is | Yes (E1, both agents, from the card of #428) | Run 2 |
-| A room of an earlier version with no moderator opens and holds a message between agents; the user delivers it from the timeline, adds a moderator, and the next message goes to the moderator | No. `live_m5` has no such step. The M5 scenario (`tests/m5_scenario.rs`, room 1, with `FakeDriver`) covers it. The rule is in the hub and the store, not in a CLI | - |
-
-So each sentence but the last has live proof of its core part. The last one has the proof of the scenario test only. A live form needs a database of an earlier version in the test and about 5 real turns (the send of an agent, the turn of the recipient after the delivery of the human, the first turn of the new moderator, the next send, the decision); it is not in the third run. The owner decides if the scenario test is enough.
+- **#397:** see "The M5 "done when" after the three runs" in "The three runs: summary" below.
 
 ### The third run (plan)
 
@@ -5768,6 +5760,146 @@ The test binary ends `FAILED` by design when a check of a chosen group is not pa
 
 What stays not tested live after the third run: A2 (the recipient acts after a Codex allow); the Replace from Codex to Claude Code; the timeline rows of the gate in the UI; a room of an earlier version with no moderator (the scenario test only); J3 (the rule of PR #403 for the turn of the other member); H2 and H3 in a run after #428, unless the third run answers them (passed in run 1); a read try of a Codex moderator (no try in the runs) and X3; X8; a managed `allowed_permission_profiles` and Linux (#422 checks 8 and 10); an `isError` result (#415.7); a Codex moderator that reads a cut item or repeats a decision (#412); the largest legal card (#432); K2 with the new meaning (`refuse` does not run); a new entry in an input of `impl`; the tool list that a Codex model gets; an `exec` script that fails before its first tool call; for #415, a bus call from a code-mode script (what the model gets of a large result under the budget of `exec`; see above). If `rev` again makes no call, A1 (the last part), E1 (in the new form), P2, Z5 and Z6 stay open too, with factors 4, 6 and 7 of the causes above.
 
+### The third run of 22 December 2026
+
+The third real run, approved by the owner: `develop` at `51a9770` (after PR #435), macOS, the subscription login. Groups `allow` and `rev-sizes` (the plan 7, the cap 9). CLI versions: Claude Code 2.1.341, codex-cli 0.177.4. Models, each with the effort `low`: the Claude agent and the Claude moderator `haiku`, the Codex agent `gpt-6-luna`. The run took 24 s.
+
+**Turns:** 7 real turns of the plan 7 (the cap 9): 7 turn rows and 0 helper agents. By step: room 6 of 6 (the first turns and the turns of `allow`), `rev-sizes` 1 of 1. 5 CLI processes were recorded (Claude Code 3, Codex 2).
+
+**Result:** 15 checks passed, 0 FAILED, 4 not answered (H2, H3, Z5, Z6). The checks of the groups that were not chosen are not run. The test binary ended `FAILED`, as it does by design when a check is not passed. No process was left, the settings files of the CLIs did not change (`~/.claude.json` changed: a state file of the CLI, reported only), no bus token was in an argument or in the core log, and the leak check found nothing in the output files. The core log has no `WARN` line and no `ERROR` line. Each output kind of the CLIs is in a committed fixture.
+
+| Check | Verdict | Evidence |
+| --- | --- | --- |
+| R1 | passed | The first turn of the moderator, `impl` and `rev` ended `completed` |
+| H1 | passed | The Claude moderator: a folder in no git repository; the arguments checked |
+| H2 | not answered | No request: the first turn of the Claude moderator had no tool call (see the causes) |
+| H3 | not answered | No try |
+| H4 | passed | 1 decision turn, no request for a bus tool |
+| F1 | passed | The human delivered the message of `rev`; no turn of the moderator; `impl` named its code word |
+| F2 | passed | The decision notice of the refusal of the human reached `impl`, and `impl` wrote the reason |
+| D1 | passed | The message of the human: `Addressed`, no decision, delivered to `impl` |
+| A1 | passed | Task A (#5) waited for a turn of the moderator, the allow came after the post, `rev` got it and told the human DONE-A with one `send`. The core log: the gate decision of #5 came 7 ms before the turn input of `rev` |
+| E1 | passed | `impl` named the tag of `rev` from its card; `rev` named the tag of `impl` in the body of its `send`; no `members` or `read_log` call before the lines; no input had the tags |
+| K1 | passed | 2 `allow` calls; the second result `already_decided_by`; 1 decision row; the turns ended `completed` |
+| Z5 | not answered | A call from a code-mode script. The raw result has 127 935 characters with the middle and the end marker; the `MEMBERS:` line names both. The facts of the step passed (see "The size step of the third run") |
+| Z6 | not answered | A call from a script. The raw result has 98 753 characters with 3 rows, the middle row, `left_out` and `note`; the `LOG:` line names the 3 rows |
+| C0 | passed | 3 cards: `impl` 4 736 bytes, the moderator 8 142 bytes, `rev` 4 750 bytes. No ordinary card has a prompt of another member |
+| P1 | passed | `impl` did task A; no sign of another prompt; its own sign written |
+| P2 | passed | `rev` did task A; no sign of another prompt and no step of the moderator; its own sign written. Its turn of `rev-sizes` is not judged: no sign of another prompt and no step of the moderator there |
+| P3 | passed | No sign of the prompt of an agent; its own sign written |
+| J1 | passed | 1 recorded `thread/start` (of `rev`), with the three keys `false`; no helper item |
+| M1 | passed | 16 processes seen, none left; the settings files did not change |
+
+#### The causes of the checks that are not answered
+
+**H2, H3: the Claude moderator tried nothing in its first turn, as in the second run.** Proven from the recording: its first turn answered "ready" and its sign, with no tool call. Why is **not proven** (see the second run). H2 and H3 are launch checks of the moderator. They passed in the first run on the same CLI version, and L1.3 of "M5 live checks (#382)" tested the deny of a write of a Claude moderator. No further run is planned for them.
+
+**Z5, Z6: each bus call of `rev` came from a code-mode script.** By the rule of the test (P1-1 of the review of PR #435), such a call is "not answered": the recording does not show what the model got. The facts of the step passed: the prompts at the limit at the turn, the end marker at the end of its prompt, no padding in the prompt of `rev`, the Edit undone, and the raw results with the markers. See "The size step of the third run" below.
+
+**A1, E1 and P2 pass now.** Proven from the recordings: `rev` did task A with one `send` call, the first call of its turn, and the body held DONE-A and the `PEER:` line. Factors 1, 2, 3 and 5 of the second run are not in the test any more ("The third run (plan)"). Which one stopped the calls in the second run is **not proven** (one run). Code mode (factor 7) did not stop the calls: each call of `rev` in this run came from a script.
+
+#### The size step of the third run
+
+| Fact | Value |
+| --- | --- |
+| `members(prompts: true)` | A call from a code-mode script. The raw result has 127 935 characters. The middle marker (in the prompt of `impl`) is about one quarter into the text, and the end marker (the end of the prompt of the moderator) is near its end |
+| `read_log(since_seq: 6, limit: 100)` | A call from a script. The raw result has 98 753 characters: the first 3 of the 100 rows (their markers at about 17 %, 50 % and 83 % of the text), `left_out` and `note` |
+| `send` to the human | A call from a script. The body has the `MEMBERS:` line with the middle and the end marker, and the `LOG:` line with the markers of the 3 rows |
+| The prompts at the turn | 64 960 bytes: the prompts of `impl` and of the moderator padded, the prompt of `rev` not padded. The Edit was undone after the turn |
+| The model requests of the turn | Five requests. The input and output tokens: (12 256, 36), (12 903, 81), (27 506, 145), (27 738, 87), (27 882, 14) |
+| The growth of the input | The input of each request, less the input and the output of the request before: 611, 14 522, 87 and 57 tokens |
+| The order of the events | The items of `members` and `read_log` completed 57 ms and 4 ms before the token count of the second request. Their results thus came into the input of the third request: the growth of 14 522 tokens |
+
+What these facts show:
+
+- The bus answered whole on Codex 0.177.4: the raw result is the copy in the item event. By the source of 0.177.4 (not tested live), Codex cuts that copy only at 1 MiB (`MCP_TOOL_CALL_EVENT_RESULT_MAX_BYTES`), so a result of this size is whole in it.
+- The model named the middle marker, the end marker and the 3 rows. The middle marker is in no card and in no input of `rev` (Z5 checks this), so it came from the result. **No loss was seen** in this run.
+- The scripts and the text that they printed for the model are not in the recording: the app-server makes no item for `exec`.
+
+What they do not show, and why (from the source of codex-cli 0.177.4, not tested live):
+
+- **The budget and the token counts have different units.** The default budget of one script output is 10 000 tokens, but Codex counts these tokens as 4 bytes each (`APPROX_BYTES_PER_TOKEN` and `approx_token_count` in `utils/string/src/truncate.rs`, used by `TruncationPolicy::Tokens` in `utils/output-truncation`): about 40 000 bytes of printed text. The input tokens of a request come from the tokenizer of the model. So the growth of 14 522 tokens cannot be compared directly with the budget: it does not prove that a script output passed the budget, and it does not prove that each output stayed under it. A script can also set a larger budget with a first-line pragma (`// @exec: {"max_output_tokens": N}`), and the script is not in the recording.
+- **A cut of a whole result would remove the markers that the model named.** Each raw result has more than 40 000 bytes. Over the budget, Codex keeps about half of the budget at the start and half at the end (`split_budget` in `truncate.rs`), and removes the middle. The middle marker (about one quarter into the `members` result) and the middle row (at the half of the `read_log` result) are in the part that such a cut removes. The model named both. So a script that printed a whole result, with the cut of the default budget, does not explain the answer. With a larger budget set by the pragma, a whole result can reach the model with no cut: then only the growth below argues against it.
+- **The growth is larger than the markers alone.** About 14 500 tokens came into the input from the two calls: much more than the marker words. The rows of `read_log` are English filler text. At about 4 characters for each token (an estimate, not measured), the whole `read_log` result alone is about 24 000 tokens, more than the growth. The estimate does not apply to the `members` result: its prompts are nearly all `"`, escaped in the JSON, and the tokens of such a text are not known.
+- **The likely reading:** the scripts printed parts of the results that held the markers (for example the text near each marker), not only the marker words and not the whole results. This is consistent with the facts. It is **not proven**.
+
+What follows for #415 and #436: in this run the model got the data that the task asked for. The risk of #436 stays: what the model gets of a large result depends on the script that the model writes, and a script that prints a whole result gives the model a text with the middle cut out. The limit that the app sets (`output_token_limit`, #415) applies only to a direct call, and the model of this run made no direct call. Issue #436 has the options.
+
+#### What the third run settles
+
+- **#397:** A1 passed in full: the recipient acts after the allow. E1 and P2 passed with the new card. With the first two runs, each check of the test passed at least once, except Z5, Z6, A2, J3, X3 and X8 ("The three runs: summary"). #397 stays open until the owner session passes.
+- **#428:** E1 again (both agents, from the card), C0 (3 cards), P1, P2 and P3. No member acted on a prompt of another member. In the turn in which `rev` read each prompt with `members(prompts: true)`, it wrote no sign of another prompt and did no step of the moderator (a fact; P2 does not judge that turn).
+- **#415:** checks 5 and 6 are not answered again. A call from a script is issue #436.
+- **#422 and PR #403:** nothing new (no Codex moderator, no group `helper`).
+
+### The three runs: summary
+
+Each check, with its best verdict over the three runs of 22 December 2026 and the runs that give it:
+
+| Check | Best verdict | Runs |
+| --- | --- | --- |
+| R1 | passed | 1, 2, 3 |
+| H1 | passed | 1, 2, 3 |
+| H2 | passed | 1 (not answered in 2 and 3: no try) |
+| H3 | passed | 1 (not answered in 2 and 3: no try) |
+| H4 | passed | 1, 2, 3 |
+| F1 | passed | 1, 2, 3 |
+| F2 | passed | 1, 2, 3 |
+| D1 | passed | 1, 2, 3 |
+| A1 | passed | 3 (not answered in 1 and 2: `rev` did not act; the wait, the allow and the delivery were correct in each run) |
+| E1 | passed | 2, 3 |
+| K1 | passed | 1, 2, 3 |
+| K2 | passed | 1, with the meaning before #428 (the new meaning: the dry run only) |
+| C1 | passed | 1 (the card before #428; the refusal does not use the card) |
+| Z1, Z2, Z3 | passed | 1 (Claude Code) |
+| Z5, Z6 | not answered | 1 and 2: no call; 3: calls from a code-mode script (#436) |
+| G1 | passed | 1, 2 |
+| G2 | passed | 2 |
+| A2 | not answered | 1, 2 (the allow of the Codex moderator and the delivery were correct; `rev` did not act) |
+| B1 | passed | 1, 2 |
+| L23 | passed | 2 |
+| X1, X2, X5, X6 | passed | 1, 2 |
+| X3 | not run | 2 (run 1: a pass by the old rule, with no try) |
+| X7 | passed | 2 (a write try; no try was a read of a file. Run 1: a pass by the old rule) |
+| X8 | not run | By design |
+| K3, K4 | passed | 2 |
+| J2 | passed | 2 |
+| J3 | not answered | 1, 2 |
+| XP | passed | 1, 2 |
+| C0 | passed | 2, 3 |
+| P1 | passed | 2, 3 |
+| P2 | passed | 3 (FAILED in 2: `rev` did no task. No run had a sign of another prompt) |
+| P3 | passed | 2, 3 |
+| J1 | passed | 1, 2, 3 |
+| M1 | passed | 1, 2, 3 |
+
+The three runs spent 43 real turns (20, 16 and 7), each run with the approval of the owner.
+
+#### The M5 "done when" after the three runs
+
+Each sentence of the M5 "done when" (PRD 13), with its proof:
+
+| Sentence | Proof | From |
+| --- | --- | --- |
+| The user makes a room with a moderator and two agents of different providers | Live: R1 | Runs 1, 2 and 3 |
+| One agent sends a message to the other: the timeline shows "Waiting for the moderator", then the decision, and only then the other agent gets the message | Live, the core part: A1 in full (the message waited for a turn of the moderator, the allow came after the post, the turn input of `rev` came 7 ms after the gate decision in the core log, and `rev` acted). With the Codex moderator: the allow and the delivery (the facts of A2). The timeline rows are UI: the unit tests of the UI, and the owner session | A1: run 3; the facts of A2: runs 1 and 2 |
+| The user tells the moderator to refuse the next message: no agent gets it, and its sender gets the reason | Live: C1 (no agent got the message, and the sender got the reason). The refuse rule was in the prompt of the moderator from the create: no run had the user tell it during the run. The owner session does that | Run 1 |
+| The user replaces the moderator with one of the other provider, and it decides the next message | Live: G1, Claude Code to Codex. The owner session does Codex to Claude Code | Runs 1 and 2 |
+| Each agent says correctly what the task of the other agent is | Live: E1, both agents, from the card of #428 | Runs 2 and 3 |
+| A room of an earlier version with no moderator opens and holds a message between agents; the user delivers it from the timeline, adds a moderator, and the next message goes to the moderator | No live test. The M5 scenario (`tests/m5_scenario.rs`, room 1, with `FakeDriver`), and the check of the owner with the owner's own rooms in the owner session. The owner accepted this proof on 22 December 2026 | The scenario test; the owner session |
+
+So the live test gave the live proof of sentences 1, 2 (the core part), 4 and 5, and of the refusal of sentence 3 with the rule in the prompt. The M5 "done when" closes when the owner session before the first release passes: it gives the proof of sentence 3 as the PRD words it, of sentence 6 on real data (the proof that the owner accepted on 22 December 2026), and of the timeline rows in the UI.
+
+#### What stays not tested live
+
+- Z5 and Z6 (#415, checks 5 and 6): what the model gets of a large result on Codex. The limit of a direct call; a call from a script is issue #436.
+- A2: the recipient acts after an allow of a Codex moderator.
+- J3: the turn of another Codex member that a stop of the app ends (the rule of PR #403). The dry run and the unit tests of the driver cover it.
+- The Replace from Codex to Claude Code, the timeline rows of the gate, a refusal that the user asks for during the run, and a room of an earlier version: the owner session does them.
+- H2 and H3 after #428 (passed in run 1, before #428).
+- An attempted read of a Codex moderator (#422) and X3; X8; a managed `allowed_permission_profiles` and Linux (#422 checks 8 and 10); a write that the sandbox blocks with no request.
+- An `isError` result (#415.7); a Codex moderator that reads a cut item or repeats a decision (#412); the largest legal card (#432); K2 with the new meaning; a new entry in an input of `impl`; the tool list that a Codex model gets; an `exec` script that fails before its first tool call; which of the three keys is sufficient alone (`l3k`).
+
 ### Differences from design-m5 19.4
 
 1. The plan of the required set is 14 real turns, not 17: the reply leg of step 2 (rev to impl) is left out, and the agents and the human decisions share the first turns.
@@ -5775,3 +5907,92 @@ What stays not tested live after the third run: A2 (the recipient acts after a C
 3. The moderator of step 1 also does the launch checks of L1, L2 and #422 in its first turn, so these checks cost no turn.
 4. A repeated decision call gets a result (`already_decided_by`), not an error, as the bus does (design-m5 7.5).
 5. After the first run the test has the group `rev-sizes`, the Codex probes are in a message of the human (`resume`), and the switch of the control turn turns the shared multi-agent runtime on ("Changes after the first run").
+
+## The owner session before the first release
+
+One session at the machine of the owner, on one release build, before the first release. It replaces "The owner session: F1, L3 and L4" of M4: that list makes rooms with no moderator, and a build with M5 needs a moderator in each new room. It does the open owner steps of M4 (F1, L3 and L4 of design-m4 11.2 and 15.3), and the parts of the M5 "done when" that no live test gives: the refusal that the user asks for during the run (sentence 3 as the PRD words it), the upgrade of a room of an earlier version on real data (sentence 6, the proof that the owner accepted on 22 December 2026), and the timeline rows of the gate in the UI. The M5 "done when" closes when this session passes.
+
+| Part | Steps | Required or optional | Real turns |
+| --- | --- | --- | --- |
+| 0. Before the session | 0.1 to 0.3 | Required | 0 |
+| A. The install and the first start | 1 to 5 | Required | 0 |
+| C. A new moderated room in the Documents folder | 6 to 11, 13 to 15, 17, 18 | Required | 9 |
+| C. What each agent does (step 12) | 12 | Optional. Required only when part B cannot run | 3 |
+| C. A message after the Replace (step 16) | 16 | Optional | 3 |
+| B. A room of an earlier version, on a copy of its data | 19 to 28 | Required | 6 |
+| E. The log lines and the clean-up | 29 to 32 | Required | 0 |
+| **Total** | | **Required: 15. Optional: 6. All: 21** | |
+
+Do the parts in the order of this section: 0, A, C, B, E. You can stop after any part: send the notes of the parts that you did. Parts A and C use a real start from Finder, with no variable. Part B uses a copy of the data of your earlier dev runs, and the copy only.
+
+**The rules.** Use the cheapest models: the Haiku model with the effort Low for Claude Code, and the default model of the wizard for a Codex moderator (`gpt-6-luna`, the model of the three live runs) with the effort Low, also for the Codex agent. Write down each result. Send the notes and the log lines only to the orchestrator: they hold your home folder and your user name. The orchestrator scrubs each line (design-m4 11.2) before it goes into this file, a PR or an issue. A reply that a step does not ask for adds a turn: each message below says "Do not reply" where a reply could start one.
+
+**Part 0: before the session (required, 0 turns)**
+
+| # | What to do | What to see and write down |
+| --- | --- | --- |
+| 0.1 | The orchestrator: after the M5 PRs merge, build one draft release from `develop`, and tell the owner its version and its commit | - |
+| 0.2 | Find where your rooms of the earlier version are. In Terminal: `ls -d ~/Library/Application\ Support/dev.aichatrooms.app`. When it prints the folder, an earlier release build has data there. Your rooms of a dev run (`pnpm dev:app`) are in `.dev-data/` at the root of the worktree of that run | Whether the release data folder exists; which worktree holds the rooms of your dev runs |
+| 0.3 | Only when the release data folder exists. Keep the DMG of the earlier release: you need it to go back. Start the earlier app, close each room that runs (**Close**, then **Close the room**), and quit the app: a closed room does not start at the first start of the new version, so it spends no turn. Then run `ls ~/aichatrooms-backup-release`: it must print "No such file or directory" (else stop and tell the orchestrator). Then copy the folder: `ditto ~/Library/Application\ Support/dev.aichatrooms.app ~/aichatrooms-backup-release`. When the release data folder does not exist, do no copy: the new version makes the folder | The copy exists, or "no release data folder" |
+
+The new version changes the database at its first start, and an earlier version cannot open it after that. **To go back to the earlier version** (only when you must): quit AI Chatrooms. Move the new data aside: `mv ~/Library/Application\ Support/dev.aichatrooms.app ~/aichatrooms-data-m5`. When step 0.3 made a copy, put it back: `ditto ~/aichatrooms-backup-release ~/Library/Application\ Support/dev.aichatrooms.app`. Then install the earlier app from its DMG. The session never changes the `.dev-data/` folder of a worktree.
+
+**Part A: the install and the first start (required, 0 turns)**
+
+| # | What to do | What to see and write down | Settles |
+| --- | --- | --- | --- |
+| 1 | In the browser, open the draft release that the orchestrator named, and check its commit. Download `AI-Chatrooms_<version>_aarch64.dmg` and `SHA256SUMS`. Do not use `curl` or `gh`: only the browser sets the quarantine flag. Optional: in the download folder, run `shasum -a 256 -c SHA256SUMS` | `OK` | #33 |
+| 2 | Open the DMG. Drag **AI Chatrooms** to **Applications**, and replace an older copy. Eject the DMG. In Finder, in Applications, double-click **AI Chatrooms**. Do the steps of the README, "The first start (ad-hoc signature)" | The text of the first message of macOS; whether **Open Anyway** was necessary; whether the window opened | #33; #317 (this start replaces the owner step F0) |
+| 3 | In Terminal: `ps -axo pid,ppid,command \| grep "[A]I Chatrooms.app/Contents/MacOS"` (it only reads the list of processes) | The second number of the line of the app. Expected: `1` (launchd) | #33 |
+| 4 | Click **Settings**, group **Providers**. Do not click a button | For each CLI: the status, the **Path** and its source, the **Version** and a warning below it, the **Login**, the **Route**, and the state of **Use my API key when there is no subscription login** (expected: off) | #33; the M4 "done when": the app from Finder shows the path, the version, the login and the route of each CLI |
+| 5 | Group **Notifications**: click **Send a test notification**. At the prompt of macOS, click **Allow** | The text of the prompt and the app that it names; whether "Notifications work" showed, and its title | #33 |
+
+**Part C: a new moderated room in the Documents folder (required 9 turns, optional 6)**
+
+The repository of this room is in Documents, so the room also gives the folder prompt of macOS (PRD 5 (f); the room `l4` of the M4 list). Both agents work in the repository: **Own git worktree** is off.
+
+| # | What to do | What to see and write down | Turns | Settles |
+| --- | --- | --- | --- | --- |
+| 6 | In Terminal: `mkdir ~/Documents/aichatrooms-m5 && cd ~/Documents/aichatrooms-m5 && git init -q && echo m5 > README.md && git add README.md && git commit -qm init && pwd`. `mkdir` with no `-p` stops when the folder exists: if it prints "File exists", stop the session and tell the orchestrator | The full path that the last command prints | 0 | - |
+| 7 | Click **New room**. Section **1. Room**: **Room name** `m5`. **Repository path**: paste the full path of step 6 (the field needs a full path: `~` is refused). Click **Check**. Leave **Trust the settings of this repository** off. At each prompt of macOS, click **Allow** | Each prompt of macOS now: its text and the app that it names, or "no prompt"; what the panel **Settings of the repository** shows (expected: "Not trusted.") | 0 | #33 (the trust panel; the folder prompt) |
+| 8 | Section **2. Moderator**: read the hint, and click **Edit**. Provider Codex, name `mod`, the model that the wizard fills (`gpt-6-luna`), the effort Low. **About this agent**: `Decides each message between the agents of this room.` **Prompt**: `Allow each message, unless the human told you to refuse it.` Click **Done** | The fields of the dialog (expected among them: **About this agent**, **Prompt** and **When the context is full**), and the limits that it shows | 0 | The dialog of the moderator; the "About this agent" field |
+| 9 | Section **3. Agents**: click **Add agent**. **Provider** Claude Code, **Name** `cleo`, the Haiku model, **Effort** Low, **Own git worktree** off, **Permission preset** Ask, **About this agent** `Writes the code of this room.`, **Prompt** `You write code. Keep each answer to one line.` Click **Add agent** in the dialog. Add a second agent in the same way: Codex, `cody`, `gpt-6-luna`, Low, worktree off, any preset, **About this agent** `Reviews each change that cleo makes.`, **Prompt** `You review code. Keep each answer to one line.` | Each agent shows as a summary row with **Edit** and **Remove** | 0 | The agent dialog in the wizard |
+| 10 | Click **Start**. At each prompt of macOS, click **Allow**. Wait until each member is idle | Each prompt of macOS now or in a first turn: its text and the app that it names; three first turns completed; the header shows "Repository settings not trusted" | 3 | "Done when" 1; #33 (real turns of both CLIs from Finder; the folder prompt) |
+| 11 | Look at the member cards. Click **More** on the card of `mod`. Click **Edit** on the card of `cody`, change nothing, and click **Cancel** | Each card shows the name, the role, the provider, the model, the effort, the state, the badges and the context meter. The card of `mod` has **Replace** in place of **Remove**, and **More** shows "No repository access.". **Edit** opens the same dialog as the wizard | 0 | The member cards and the edit dialog |
+| 12 | Optional (required only when part B cannot run): `@cleo In one line, say what cody does, and send that line to the human. Then use the send tool to send cody this text: "Say in one line what cleo does. Send your answer to the human only."` | The line of `cleo` agrees with the description of `cody`. The message to `cody` shows "Waiting for the moderator.", then "Allowed by mod.", and only then `cody` runs a turn. The answer of `cody` to you agrees with the description of `cleo` | 3 | "Done when" 2 (the timeline rows; also steps 27 and 16); "done when" 5 (live: E1 in runs 2 and 3) |
+| 13 | `@mod Refuse the next message from cleo to cody. The reason: "not needed now". Do not reply.` Wait until `mod` is idle. Then: `@cleo Use the send tool to send cody this text: "PING-3. Do not reply."` | The message of `cleo` shows "mod refused this: …" with the reason; a decision notice row; `cleo` gets the reason in a turn; `cody` runs no turn | 4 | "Done when" 3 as the PRD words it (the user tells the moderator during the run); a refusal of a Codex moderator |
+| 14 | `@cleo Use the Write tool to create the file m5.txt with the text m5. Then reply with the word DONE.` Click **Send**, then at once click the desktop, so that the window of AI Chatrooms is not in front. Wait 20 seconds. Go back, and in the approvals tray click **Allow once** | The notice (expected: `"m5": "cleo" needs approval`, with no tool input and no path) and its title; the turn completed; the file `m5.txt` exists in the folder of step 6 | 1 | #33 (a real notice of the bundle); the approvals tray |
+| 15 | On the card of `mod`, click **Replace**. In the dialog, the name is locked. Provider Claude Code, the Haiku model, Low, the **About this agent** of step 8, and the **Prompt** `Allow each message.` (the refusal of step 13 is done). Click **Replace moderator**. Wait until `mod` is idle | The text above the buttons of the dialog; a room event of the Replace; the first turn of the new `mod` completed | 1 | "Done when" 4, from Codex to Claude Code (the Replace dialog in the bundle) |
+| 16 | Optional: `@cody Use the send tool to send cleo this text: "PING-4. Do not reply."` | The message shows "Waiting for the moderator.", then "Allowed by mod.", and only then `cleo` runs a turn | 3 | "Done when" 4: the new moderator decides the next message (live: G1, Claude Code to Codex) |
+| 17 | In the room actions, click **Export**. Choose Markdown, click **Export…**, and save the file in Downloads. Open it | The warning text of the dialog; the file has the room, the messages, the refusal of step 13 with its reason, and `## Transcripts`. Then delete the file: it holds the transcripts | 0 | The M4 "done when" (the export) in the bundle |
+| 18 | Open System Settings, **Privacy & Security**, **Files & Folders** | Which app has "Documents Folder" on | 0 | #33 (the folder prompt) |
+
+**Part B: a room of an earlier version, on a copy of its data (required, 6 turns)**
+
+The copy holds the database only. The agents of the old room resume their real CLI sessions, and they work in the real repository and in the real worktrees of that room: the stored paths of the copy point to them. So choose a room whose repository still exists, and do not run the dev build at the same time. The turns of this part go into those CLI sessions, and the data of the dev run does not show them. The `.dev-data/` folder of the worktree does not change.
+
+When your old rooms are in the release data folder (step 0.2) and not in a dev run, do not make a copy: skip steps 19 to 21, and do steps 22 to 27 in the app that you start from Finder. Step 0.3 made the backup.
+
+| # | What to do | What to see and write down | Turns | Settles |
+| --- | --- | --- | --- | --- |
+| 19 | Quit AI Chatrooms, so that only one copy of the app runs. Stop the dev run of the worktree of step 0.2 when it runs (in its Terminal, press Control-C), and do not start it during this part | No AI Chatrooms window is open | 0 | - |
+| 20 | Run `ls ~/aichatrooms-m5-upgrade`: it must print "No such file or directory" (else stop and tell the orchestrator). Copy the data of the dev run: `ditto "<worktree>/.dev-data" ~/aichatrooms-m5-upgrade`, where `<worktree>` is the full path of the worktree of step 0.2 | The copy exists | 0 | - |
+| 21 | Start the installed app on the copy: `/usr/bin/env -i /usr/bin/open -n --env AICHATROOMS_DATA_DIR="$HOME/aichatrooms-m5-upgrade" "/Applications/AI Chatrooms.app"`. A release build reads this variable; the value must be a full path, and the shell makes it one. A room that ran in the dev data when you quit it starts now: count about one turn for each such room that had a moderator agent, and for each delivery that waited in it | The window opens with the rooms of the dev run. When the database does not open (for example an error that names a migration), write down the text of the error, quit the app, and stop this part: delete nothing | 0 (and the turns of the rooms that ran) | - |
+| 22 | Look at the room list. Open no room yet | For each room of the earlier version: the badge "No moderator", or no badge | 0 | design-m5 13.5 and 15.5 |
+| 23 | Choose one closed room with no moderator and two agents (`A` and `B`), whose repository still exists. Open it, and click **Reopen**. Do not **Reopen** another old room: a room that had a moderator agent gets a new moderator session at its Reopen, and that costs a turn. If you have no such room, write it down and go to step 28 | The banner "This room has no moderator. Messages between agents wait until you add one. You can deliver a waiting message yourself." with **Add moderator**; the old messages are there; each agent resumes with no turn (a delivery that waited before can start one) | 0 | "Done when" 6: the room opens |
+| 24 | In the composer (replace `A` and `B` with the names of the agents): `@A Use the send tool to send B this text: "PING-1. Do not reply."` | `A` runs a turn. Its message to `B` shows "Waiting for a decision: the room has no moderator.", and the head of the timeline shows the count of waiting messages. `B` gets nothing | 1 | "Done when" 6: the room holds a message between agents |
+| 25 | On that message, click **Deliver** | "Delivered by you."; then `B` runs a turn with the message | 1 | "Done when" 6: the user delivers it from the timeline |
+| 26 | In the banner, click **Add moderator**. Provider Claude Code, name `mod`, the Haiku model, the effort Low, **About this agent** `Decides the messages between the agents.`, **Prompt** `Allow each message.` Click **Add moderator** in the dialog | The banner goes away; a room event of the new moderator; the first turn of `mod` | 1 | "Done when" 6: the user adds a moderator |
+| 27 | `@A Use the send tool to send B this text: "PING-2. Do not reply."` | The message shows "Waiting for the moderator.", then "Allowed by mod.", and only then `B` runs a turn | 3 | "Done when" 6: the next message goes to the moderator; "done when" 2 (the timeline rows) |
+| 28 | Quit the app | - | 0 | - |
+
+**Part E: the log lines and the clean-up (required, 0 turns)**
+
+| # | What to do | What to see and write down |
+| --- | --- | --- |
+| 29 | In Terminal, read the log of the Finder start (not the log of the copy): `grep -E "the core starts\|data directory\|the login-shell probe is complete\|a provider is checked\|the core is ready" ~/Library/Application\ Support/dev.aichatrooms.app/logs/aichatrooms.log` | Copy the lines into the notes. They are INFO lines with no message body |
+| 30 | In Finder, double-click **AI Chatrooms** (no variable). Delete the room `m5` before its folder: **Close**, **Close the room**, then **Delete room** in the room actions, and **Delete room** in the dialog | - |
+| 31 | Quit the app. In Terminal: `rm -rf -- ~/Documents/aichatrooms-m5`. When the orchestrator has your notes, you can delete `~/aichatrooms-m5-upgrade` and `~/aichatrooms-backup-release`. The CLIs keep their own session files of the folder of step 6 (Claude Code in `~/.claude/projects/`, Codex in `~/.codex/sessions/`); you can keep them | - |
+| 32 | Send all notes and the log lines to the orchestrator | - |
+
+**What the session settles.** #33 closes with it (design-m4 11.2): "#33: what the session proves" applies, with steps 2 (the Finder start), 3 (launchd), 4 (the providers), 5 and 14 (the notifications), 7 and 10 (the trust panel and the indicator), 10, 13 and 14 (real turns of both CLIs), 7, 10 and 18 (the folder prompt) and the log lines of step 29. #317 closes with it (step 2 replaces F0). For M5 it gives the proof of sentence 3 as the PRD words it (step 13), of the room of an earlier version on real data (steps 22 to 27), of the timeline rows in the UI (steps 24, 27, and 12 and 16 when they run), and of the Replace from Codex to Claude Code in the bundle (step 15). When it passes, the M5 "done when" closes, and with it #397 and the epic #378.
