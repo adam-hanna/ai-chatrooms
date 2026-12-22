@@ -235,6 +235,7 @@ mod tests {
 
     fn agent() -> Member {
         Member {
+            about: String::new(),
             id: MemberId::from("m1"),
             room_id: RoomId::from("r1"),
             name: "impl".into(),
@@ -280,6 +281,7 @@ mod tests {
         assert_eq!(
             settings_of(Some(agent()), &id()).unwrap(),
             AgentSettings {
+                about: String::new(),
                 role: "implementer".into(),
                 prompt: "Fix the parser.\nKeep the tests.".into(),
                 model: Some("m".into()),

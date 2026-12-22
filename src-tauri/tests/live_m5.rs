@@ -4690,6 +4690,7 @@ fn moderator_settings(
         (None, None)
     };
     Ok(ModeratorSettings {
+        about: String::new(),
         provider: ProviderId::from(provider),
         model,
         effort,
@@ -4702,6 +4703,7 @@ fn moderator_settings(
 /// One agent of the room.
 fn agent(name: &str, provider: &str, model: Option<String>, prompt: String) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: "a test agent".to_owned(),
         provider: ProviderId::from(provider),

@@ -737,6 +737,7 @@ impl Rig {
             agents: agents
                 .iter()
                 .map(|name| NewAgent {
+                    about: String::new(),
                     name: (*name).to_owned(),
                     role: "a test agent".to_owned(),
                     provider: provider.clone(),
@@ -762,6 +763,7 @@ impl Rig {
             moderator: Some(ai_chatrooms::model::NewModerator {
                 name: "rig-moderator".to_owned(),
                 settings: ai_chatrooms::model::ModeratorSettings {
+                    about: String::new(),
                     provider: provider.clone(),
                     model: None,
                     effort: None,

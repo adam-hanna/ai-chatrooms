@@ -19,7 +19,7 @@ import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { MODERATOR_MODEL_HINT } from "../agentForm/moderatorStart";
 import { ROOM_PROMPT_LIMIT_BYTES } from "../agentForm/promptSize";
-import { rolePreset } from "../agentForm/rolePresets";
+import { MODERATOR_ABOUT, rolePreset } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
@@ -70,6 +70,7 @@ const CHAIR: NewModerator = {
     provider: "b",
     model: "fast",
     effort: "medium",
+    about: "",
     prompt: "Keep the room on the brief.",
     contextPolicy: "compact",
     compactThreshold: 80,
@@ -86,6 +87,7 @@ const TEMPLATE_SPEC: NewRoom = {
     {
       name: "lead",
       role: "implementer",
+      about: "",
       provider: "a",
       model: "big",
       effort: "low",
@@ -99,6 +101,7 @@ const TEMPLATE_SPEC: NewRoom = {
     {
       name: "impl",
       role: "implementer",
+      about: "",
       provider: "b",
       model: null,
       effort: null,
@@ -298,6 +301,7 @@ const START_MODERATOR: NewModerator = {
     provider: "a",
     model: null,
     effort: "low",
+    about: MODERATOR_ABOUT,
     prompt: DEFAULT_MODERATOR_PROMPT,
     // Start sends the policy and the threshold of the defaults (review of PR #413).
     contextPolicy: BUILT_IN_DEFAULTS.moderatorPolicy,
@@ -336,6 +340,7 @@ describe("a new room from scratch", () => {
         {
           name: "impl",
           role: "implementer",
+          about: rolePreset("implementer")?.about,
           provider: "a",
           model: null,
           effort: null,
@@ -349,6 +354,7 @@ describe("a new room from scratch", () => {
         {
           name: "reviewer",
           role: "reviewer",
+          about: rolePreset("reviewer")?.about,
           provider: "b",
           model: null,
           effort: null,

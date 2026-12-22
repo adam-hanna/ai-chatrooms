@@ -257,6 +257,7 @@ export function moderatorOfMember(member: MemberView, prompt: string): NewModera
       provider: member.provider ?? "",
       model: member.model,
       effort: member.effort,
+      about: member.about,
       prompt,
       contextPolicy: member.contextPolicy,
       compactThreshold: member.compactThreshold,
@@ -290,6 +291,7 @@ function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element 
         settings: {
           ...settings,
           model: modelOf(settings.model),
+          about: blankToEmpty(settings.about),
           prompt: blankToEmpty(settings.prompt),
         },
       });
@@ -297,6 +299,7 @@ function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element 
       // The role and the preset of the moderator do not change (section 13.7).
       await props.onEdit(member.id, {
         role: member.role,
+        about: blankToEmpty(settings.about),
         prompt: blankToEmpty(settings.prompt),
         model: modelOf(settings.model),
         effort: settings.effort,

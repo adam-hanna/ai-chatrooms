@@ -86,6 +86,7 @@ function trimmed(agent: NewAgent): NewAgent {
     ...agent,
     name: agent.name.trim(),
     role: agent.role.trim(),
+    about: agent.about.trim(),
     prompt: agent.prompt.trim(),
     model: model.length === 0 ? null : model,
   };

@@ -52,6 +52,7 @@ fn moderator() -> ai_chatrooms::model::NewModerator {
     ai_chatrooms::model::NewModerator {
         name: MODERATOR.to_owned(),
         settings: ai_chatrooms::model::ModeratorSettings {
+            about: String::new(),
             provider: ProviderId::from(PROVIDER),
             model: None,
             effort: None,
@@ -123,6 +124,7 @@ impl Harness {
         let agents = names
             .iter()
             .map(|name| NewAgent {
+                about: String::new(),
                 name: (*name).to_owned(),
                 role: format!("the {name}"),
                 provider: ProviderId::from(PROVIDER),
@@ -455,6 +457,7 @@ async fn a_request_in_a_first_turn_goes_back_to_starting() {
             brief: "The brief.".to_owned(),
             repo_path: h.repo.to_string_lossy().into_owned(),
             agents: vec![NewAgent {
+                about: String::new(),
                 name: "a".to_owned(),
                 role: "the a".to_owned(),
                 provider: ProviderId::from(PROVIDER),

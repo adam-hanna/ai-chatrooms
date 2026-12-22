@@ -47,6 +47,7 @@ export function member(id: string, change: Partial<MemberView> = {}): MemberView
     name: id,
     kind: "agent",
     role: "implementer",
+    about: "",
     provider: "provider-a",
     model: null,
     effort: null,

@@ -573,6 +573,7 @@ impl Harness {
 
 fn agent(name: &str, preset: PermissionPreset) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: format!("the {name}"),
         provider: ProviderId::from(provider_of(name)),
@@ -618,6 +619,7 @@ fn summary(id: &str, first_prompt: &str, cwd: &Path, last_active: i64) -> Sessio
 /// The settings of a member as the Edit dialog sends them, with its prompt.
 fn settings_of(view: &MemberView, prompt: &str) -> AgentSettings {
     AgentSettings {
+        about: String::new(),
         role: view.role.clone(),
         prompt: prompt.to_owned(),
         model: view.model.clone(),
@@ -650,6 +652,7 @@ async fn create_room(
         spec.moderator = Some(ai_chatrooms::model::NewModerator {
             name: MODERATOR.to_owned(),
             settings: ai_chatrooms::model::ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from(P_MOD),
                 model: None,
                 effort: None,
@@ -1466,6 +1469,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     let e = ids[E].clone();
     let e_view = member(&core, &main, E).await;
     let edited = AgentSettings {
+        about: String::new(),
         role: E_ROLE.to_owned(),
         prompt: E_PROMPT.to_owned(),
         model: Some(FAKE_MODEL.to_owned()),

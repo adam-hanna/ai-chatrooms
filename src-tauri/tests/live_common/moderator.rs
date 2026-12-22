@@ -55,6 +55,7 @@ pub fn moderator() -> NewModerator {
     NewModerator {
         name: MODERATOR_NAME.to_owned(),
         settings: ModeratorSettings {
+            about: String::new(),
             provider: ProviderId::from(LIVE_MODERATOR),
             model: None,
             effort: None,

@@ -523,6 +523,7 @@ describe("Add agent", () => {
         agent: {
           name: "tester",
           role: "",
+          about: "",
           provider: "provider-a",
           model: null,
           effort: null,

@@ -1068,6 +1068,7 @@ impl Harness {
                 .iter()
                 .map(|name| {
                     let mut agent = NewAgent {
+                        about: String::new(),
                         name: (*name).to_owned(),
                         role: "worker".to_owned(),
                         provider: ProviderId::from(FAKE),
@@ -1093,6 +1094,7 @@ impl Harness {
             moderator: Some(ai_chatrooms::model::NewModerator {
                 name: MODERATOR.to_owned(),
                 settings: ai_chatrooms::model::ModeratorSettings {
+                    about: String::new(),
                     provider: ProviderId::from(FAKE),
                     model: None,
                     effort: None,
@@ -4843,6 +4845,7 @@ async fn a_late_joiner_gets_the_catch_up_as_its_first_turn() {
             room.id.clone(),
             ai_chatrooms::model::NewMember {
                 agent: NewAgent {
+                    about: String::new(),
                     name: "late".to_owned(),
                     role: "reviewer".to_owned(),
                     provider: ProviderId::from(FAKE),
@@ -4886,6 +4889,7 @@ async fn a_late_joiner_gets_the_catch_up_as_its_first_turn() {
             .iter()
             .filter(|m| m.removed_at.is_none())
             .map(|m| ai_chatrooms::hub::RosterEntry {
+                about: None,
                 name: m.name.clone(),
                 role: m.role.clone(),
                 kind: m.kind,

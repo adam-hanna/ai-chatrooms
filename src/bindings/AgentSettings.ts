@@ -7,7 +7,12 @@ import type { PermissionPreset } from "./PermissionPreset";
  * The editable settings of a running agent (PRD 11.6). `edit_member`
  * replaces all of them (`docs/design-m3.md`, section 10.1).
  */
-export type AgentSettings = { role: string, prompt: string, 
+export type AgentSettings = { role: string, 
+/**
+ * The description of the agent for the other members (issue #428).
+ * Absent in the JSON of an earlier version: empty.
+ */
+about: string, prompt: string, 
 /**
  * `None`: the default of the CLI.
  */

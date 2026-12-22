@@ -12,7 +12,7 @@ import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { AgentForm, type AgentFormProps, catchUpError, effortLevelsOf } from "./AgentForm";
 import { ROLE_PRESETS } from "./rolePresets";
-import { agentNameError, MAX_NAME_LEN } from "./validate";
+import { ABOUT_HINT, aboutError, agentNameError, MAX_ABOUT_CHARS, MAX_NAME_LEN } from "./validate";
 
 failOnConsoleErrors();
 
@@ -58,6 +58,7 @@ function agent(change: Partial<NewAgent> = {}): NewAgent {
   return {
     name: "impl",
     role: "",
+    about: "",
     provider: "a",
     model: null,
     effort: null,
@@ -454,4 +455,60 @@ test("effortLevelsOf knows the levels only from the list", () => {
   expect(effortLevelsOf(MODELS, null)).toEqual(["low", "medium", "high", "max"]);
   expect(effortLevelsOf(MODELS, "flat")).toEqual([]);
   expect(effortLevelsOf(MODELS, "unknown")).toBeNull();
+});
+
+describe("the description of the agent (issue #428)", () => {
+  test("the field has its label and its hint, and sends the text as typed", async () => {
+    const { onChange } = renderForm();
+    await settle();
+    const box = field("About this agent");
+    expect(box instanceof HTMLTextAreaElement).toBe(true);
+    const hint = screen.getByText(ABOUT_HINT);
+    expect(hint.textContent).toBe(
+      "The other agents see this text. Write what this agent does, in one to three sentences.",
+    );
+    expect(box.getAttribute("aria-describedby")?.split(" ")).toContain(hint.id);
+    fireEvent.change(box, { target: { value: "Reviews each change.\nDoes not write code." } });
+    expect(onChange.mock.lastCall?.[0].about).toBe("Reviews each change.\nDoes not write code.");
+    expect(box.getAttribute("aria-invalid")).toBe("false");
+  });
+
+  test("a text over the limit shows the limit message at once; the limit counts characters", async () => {
+    renderForm();
+    await settle();
+    const box = field("About this agent");
+    // At the limit, in characters: each "é" is two bytes in UTF-8, and each
+    // emoji two UTF-16 units.
+    fireEvent.change(box, { target: { value: `${"é".repeat(MAX_ABOUT_CHARS - 1)}😀` } });
+    expect(screen.queryByText(/The limit is 300\./)).toBeNull();
+    fireEvent.change(box, { target: { value: "é".repeat(MAX_ABOUT_CHARS + 1) } });
+    const error = screen.getByText("The text has 301 characters. The limit is 300.");
+    expect(error.classList.contains("field-error")).toBe(true);
+    expect(box.getAttribute("aria-invalid")).toBe("true");
+    expect(box.getAttribute("aria-describedby")?.split(" ")).toContain(error.id);
+    expect(aboutError("x".repeat(MAX_ABOUT_CHARS))).toBeNull();
+    expect(MAX_ABOUT_CHARS).toBe(300);
+  });
+
+  test("a preset role fills its default description, but never a text of the user", async () => {
+    const { onChange } = renderForm();
+    await settle();
+    const reviewer = ROLE_PRESETS.find((preset) => preset.role === "reviewer");
+    const tester = ROLE_PRESETS.find((preset) => preset.role === "tester");
+    fireEvent.change(field("Role"), { target: { value: "reviewer" } });
+    expect(field("About this agent").value).toBe(reviewer?.about);
+    // A new preset replaces a default description.
+    fireEvent.change(field("Role"), { target: { value: "tester" } });
+    expect(field("About this agent").value).toBe(tester?.about);
+    // A text of the user stays.
+    fireEvent.change(field("About this agent"), { target: { value: "Owns the parser." } });
+    fireEvent.change(field("Role"), { target: { value: "reviewer" } });
+    expect(onChange.mock.lastCall?.[0].about).toBe("Owns the parser.");
+    // Each preset has a description within the limit, in the third person.
+    for (const preset of ROLE_PRESETS) {
+      expect(preset.about.length).toBeGreaterThan(0);
+      expect(aboutError(preset.about)).toBeNull();
+      expect(preset.about.startsWith("You ")).toBe(false);
+    }
+  });
 });

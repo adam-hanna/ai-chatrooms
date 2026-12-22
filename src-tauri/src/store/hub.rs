@@ -1034,9 +1034,11 @@ pub(super) const LAST_COMPACTED: &str = concat!(
 /// The M3 writes (`docs/design-m3.md`, section 4.2).
 impl HubWriter {
     /// Replaces the [`AgentSettings`] of an active agent (section 10.1). A
-    /// new role or a new prompt adds `roster_rev + 1` to the room and sets
-    /// `roster_at` of the member to it (M5), so that the other agents see
-    /// it. A new role or a new prompt adds `prompt_rev + 1` to the
+    /// new role, a new description (issue #428) or a new prompt adds
+    /// `roster_rev + 1` to the room and sets `roster_at` of the member to it
+    /// (M5), so that the other agents see it. A new role or a new prompt
+    /// (not a new description: it is for the other members) adds
+    /// `prompt_rev + 1` to the
     /// member, so that the agent sees it in its `[you]` block (section
     /// 11.4). One transaction. Returns the row after the change and the
     /// room.
@@ -1075,32 +1077,35 @@ impl HubWriter {
         let new_role = settings.role != old.role;
         let new_prompt = settings.prompt != old.prompt;
         let changed = new_role || new_prompt;
-        // M5 (`docs/design-m5.md`, sections 8.2 and 12.3): a new prompt also
-        // adds 1 to `roster_rev`, and a new role or prompt sets `roster_at`
-        // of the member to the new revision. So the other agents get the
-        // prompt in their next roster update.
+        // M5 (`docs/design-m5.md`, sections 8.2 and 12.3): a new prompt or
+        // (issue #428) a new description also adds 1 to `roster_rev`, and a
+        // new role, description or prompt sets `roster_at` of the member to
+        // the new revision. So the other agents get the entry in their next
+        // roster update.
+        let entry_changed = changed || settings.about != old.about;
         let room = sqlx::query(concat!(
             "UPDATE rooms SET roster_rev = roster_rev + ? WHERE id = ? RETURNING ",
             room_columns!()
         ))
-        .bind(i64::from(changed))
+        .bind(i64::from(entry_changed))
         .bind(old.room_id.as_str())
         .fetch_one(&mut *tx)
         .await?;
         let room = rows::room_from_row(&room)?;
-        let roster_at = if changed {
+        let roster_at = if entry_changed {
             room.roster_rev
         } else {
             old.roster_at
         };
         let row = sqlx::query(concat!(
-            "UPDATE members SET role = ?, prompt = ?, model = ?, effort = ?, \
+            "UPDATE members SET role = ?, about = ?, prompt = ?, model = ?, effort = ?, \
                permission_preset = ?, context_policy = ?, compact_threshold = ?, \
                prompt_rev = prompt_rev + ?, roster_at = ? \
              WHERE id = ? RETURNING ",
             member_columns!()
         ))
         .bind(&settings.role)
+        .bind(&settings.about)
         .bind(&settings.prompt)
         .bind(settings.model.as_deref())
         .bind(settings.effort.map(|effort| effort.as_str()))
@@ -1205,8 +1210,8 @@ async fn insert_member(tx: &mut Transaction<'static, Sqlite>, member: &Member) -
            model, effort, prompt, permission_preset, launch_env, cwd, state, \
            status_json, joined_seq, removed_at, worktree_path, branch, catch_up_json, \
            seen_json, context_policy, compact_threshold, prompt_rev, adopt_session, \
-           roster_at, replace_count) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           roster_at, replace_count, about) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(member.id.as_str())
     .bind(room.as_str())
@@ -1235,6 +1240,7 @@ async fn insert_member(tx: &mut Transaction<'static, Sqlite>, member: &Member) -
     .bind(member.adopt_session.as_ref().map(|session| session.as_str()))
     .bind(member.roster_at)
     .bind(member.replace_count)
+    .bind(&member.about)
     .execute(&mut **tx)
     .await
     .map_err(|error| {
@@ -2119,7 +2125,7 @@ async fn replace_moderator_row(
     }
     let new = moderator_fields(room, moderator, old.prompt_rev.saturating_add(1));
     let row = sqlx::query(concat!(
-        "UPDATE members SET provider = ?, model = ?, effort = ?, prompt = ?, \
+        "UPDATE members SET provider = ?, model = ?, effort = ?, prompt = ?, about = ?, \
            context_policy = ?, compact_threshold = ?, permission_preset = ?, cwd = NULL, \
            adopt_session = NULL, joined_seq = ?, catch_up_json = ?, seen_json = ?, \
            prompt_rev = ?, roster_at = ?, replace_count = replace_count + 1 \
@@ -2130,6 +2136,7 @@ async fn replace_moderator_row(
     .bind(new.model.as_deref())
     .bind(new.effort.map(|effort| effort.as_str()))
     .bind(&new.prompt)
+    .bind(&new.about)
     .bind(new.context_policy.as_str())
     .bind(f64::from(new.compact_threshold))
     .bind(new.permission_preset.map(|preset| preset.as_str()))
@@ -2811,6 +2818,7 @@ pub(super) mod testing {
 
     pub(in crate::store) fn agent(room: &Room, name: &str) -> Member {
         Member {
+            about: String::new(),
             id: MemberId::new_v7(),
             room_id: room.id.clone(),
             name: name.to_owned(),
@@ -2842,6 +2850,7 @@ pub(super) mod testing {
 
     pub(in crate::store) fn human(room: &Room) -> Member {
         Member {
+            about: String::new(),
             id: MemberId::new_v7(),
             room_id: room.id.clone(),
             name: "human".to_owned(),
@@ -4513,6 +4522,92 @@ mod tests {
         store.close().await;
     }
 
+    /// Issue #428: the migration `member about` on a database of the
+    /// earlier shape. Each member row, of an agent, of the moderator and of
+    /// the human, reads with an empty description, and each other field
+    /// stays. The test is here because it writes the hub tables.
+    #[tokio::test]
+    async fn the_about_migration_gives_each_earlier_member_an_empty_description() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        use crate::store::{DATABASE_FILE, MIGRATOR};
+
+        let version = MIGRATOR
+            .iter()
+            .find(|migration| migration.description == "member about")
+            .map(|migration| migration.version)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let before = sqlx::migrate::Migrator::with_migrations(
+                MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < version)
+                    .cloned()
+                    .collect(),
+            );
+            before.run(&pool).await.unwrap();
+            assert!(
+                !about_columns_of(&pool, "members")
+                    .await
+                    .contains(&"about".to_owned())
+            );
+            for statement in [
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('r', 'room', 'running', '{}', 5, 1)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, prompt, \
+                 permission_preset, state, status_json, joined_seq) VALUES ('a', 'r', 'impl', \
+                 'agent', 'implementer', 'p', 'Write the code.', 'ask', 'idle', '{}', 0)",
+                "INSERT INTO members (id, room_id, name, kind, role, is_moderator, provider, \
+                 prompt, permission_preset, state, status_json, joined_seq) VALUES ('m', 'r', \
+                 'lead', 'agent', 'moderator', 1, 'p', 'Decide.', 'ask', 'idle', '{}', 0)",
+                "INSERT INTO members (id, room_id, name, kind, role, state, status_json, joined_seq) \
+                 VALUES ('h', 'r', 'human', 'human', '', 'idle', '{}', 0)",
+            ] {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+        }
+
+        let store = Store::open(&path).await.unwrap();
+        let members = store
+            .members(&crate::model::RoomId::from("r"))
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 3);
+        for member in &members {
+            assert_eq!(member.about, "", "{}", member.name);
+        }
+        let agent = members.iter().find(|member| member.name == "impl").unwrap();
+        assert_eq!(
+            (agent.role.as_str(), agent.prompt.as_str()),
+            ("implementer", "Write the code.")
+        );
+        let moderator = members.iter().find(|member| member.is_moderator).unwrap();
+        assert_eq!(moderator.prompt, "Decide.");
+        store.close().await;
+    }
+
+    /// The columns of a table of a pool.
+    async fn about_columns_of(pool: &sqlx::SqlitePool, table: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+            .bind(table)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
     /// The M2 migration on an M1 database (`docs/design-m2.md`, section
     /// 4.1). The test is here because it writes the hub tables of M1.
     #[tokio::test]
@@ -5990,6 +6085,7 @@ mod m3_tests {
 
     fn settings_of(member: &Member) -> AgentSettings {
         AgentSettings {
+            about: String::new(),
             role: member.role.clone(),
             prompt: member.prompt.clone(),
             model: member.model.clone(),

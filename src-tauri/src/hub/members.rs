@@ -99,6 +99,7 @@ fn moderator_row(room: &Room, current: Option<&Member>, moderator: NewModerator)
             provider: Some(settings.provider),
             model: settings.model,
             effort: settings.effort,
+            about: settings.about,
             prompt: settings.prompt,
             context_policy,
             compact_threshold,
@@ -112,6 +113,7 @@ fn moderator_row(room: &Room, current: Option<&Member>, moderator: NewModerator)
         name: moderator.name,
         kind: MemberKind::Agent,
         role: MODERATOR_ROLE.to_owned(),
+        about: settings.about,
         is_moderator: true,
         provider: Some(settings.provider),
         model: settings.model,
@@ -486,7 +488,8 @@ impl Hub {
     /// active agent in a `running` or `paused` room.
     ///
     /// The store adds `prompt_rev + 1` for a new role or prompt, and
-    /// `roster_rev + 1` for a new role, in one transaction. After the
+    /// `roster_rev + 1` for a new role, prompt or (issue #428) description,
+    /// in one transaction. After the
     /// commit: `MemberChanged`, `RoomChanged` when the role changed (the
     /// roster), the room event `MemberEdited`, then `member_edited`. Settings
     /// that are equal to the row are no change: nothing is written and no
@@ -523,6 +526,7 @@ impl Hub {
             member = %member,
             role = role_changed,
             prompt = edited.prompt != old.prompt,
+            about = edited.about != old.about,
             "the hub changed the settings of an agent"
         );
 
@@ -796,6 +800,7 @@ mod tests {
 
     fn agent() -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: "a".into(),
             role: "r".into(),
             provider: ProviderId::from("p"),

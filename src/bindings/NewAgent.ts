@@ -11,7 +11,12 @@ export type NewAgent = {
 /**
  * Matches `[a-z0-9-]{1,24}`. Not `all` or `human`.
  */
-name: string, role: string, provider: ProviderId, 
+name: string, role: string, 
+/**
+ * The description of the agent for the other members (issue #428).
+ * Absent in the JSON of an earlier version (a template): empty.
+ */
+about: string, provider: ProviderId, 
 /**
  * `None`: the default of the CLI.
  */

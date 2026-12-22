@@ -50,6 +50,7 @@ export function agentOfMember(member: MemberView, prompt: string): NewAgent {
     provider: member.provider ?? "",
     model: member.model,
     effort: member.effort,
+    about: member.about,
     prompt,
     isModerator: member.isModerator,
     worktree: member.worktreePath !== null,
@@ -71,6 +72,7 @@ export function settingsOf(agent: NewAgent, member: MemberView): AgentSettings {
   const model = agent.model?.trim() ?? "";
   return {
     role: blankToEmpty(agent.role),
+    about: blankToEmpty(agent.about),
     prompt: blankToEmpty(agent.prompt),
     model: model.length === 0 ? null : model,
     effort: agent.effort,

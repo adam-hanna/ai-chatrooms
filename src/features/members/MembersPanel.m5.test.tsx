@@ -15,7 +15,7 @@ import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { DISCARD_QUESTION, REMOVED_NAME_NOTE, REPLACE_WARNING } from "../agentForm/AgentDialog";
 import { MODERATOR_PERMISSIONS_LINE } from "../agentForm/AgentForm";
 import { roomPromptLine, textBytes } from "../agentForm/promptSize";
-import { MODERATOR_PROMPT } from "../agentForm/rolePresets";
+import { MODERATOR_ABOUT, MODERATOR_PROMPT } from "../agentForm/rolePresets";
 import { firstFreeName } from "./AddModerator";
 import { NO_REPO_ACCESS } from "./MemberCard";
 import { MembersPanel } from "./MembersPanel";
@@ -40,6 +40,7 @@ const MODERATOR = member("mod", {
 
 const SETTINGS: AgentSettings = {
   role: "moderator",
+  about: "",
   prompt: "Decide each message.",
   model: "model-m",
   effort: "low",
@@ -113,6 +114,23 @@ describe("the member cards (design-m5 15.2)", () => {
     // An agent has Remove, not Replace.
     expect(within(impl).getByRole("button", { name: "Remove impl" })).toBeTruthy();
     expect(within(impl).queryByRole("button", { name: /^Replace/ })).toBeNull();
+  });
+
+  test("issue #428: More shows the description of an agent, and none when it has none", () => {
+    renderPanel({
+      members: [
+        member("impl", { role: "implementer", about: "Writes the parser.\nRuns the tests." }),
+        member("rev", { role: "reviewer" }),
+      ],
+    });
+    const details = more("impl");
+    expect(within(details).getByText("About this agent")).toBeTruthy();
+    expect(within(details).getByText(/Writes the parser\./).textContent).toBe(
+      "Writes the parser.\nRuns the tests.",
+    );
+    // The card line stays the basic data.
+    expect(card("impl").querySelector(".member-line")?.textContent).not.toContain("Writes");
+    expect(within(more("rev")).queryByText("About this agent")).toBeNull();
   });
 
   test("the moderator card: first, the badge, the waiting count, no Remove, Replace, no repository access", () => {
@@ -232,8 +250,16 @@ describe("Add agent and Edit open the agent dialog", () => {
     expect(box.getByText(MODERATOR_PERMISSIONS_LINE)).toBeTruthy();
     expect((box.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe(SETTINGS.prompt);
     fireEvent.change(box.getByLabelText("Prompt"), { target: { value: "Decide fast." } });
+    // Issue #428: the moderator has a description too.
+    fireEvent.change(box.getByLabelText("About this agent"), {
+      target: { value: "Decides each message." },
+    });
     await settle(() => fireEvent.click(box.getByRole("button", { name: "Save" })));
-    expect(onEdit).toHaveBeenCalledWith("mod", { ...SETTINGS, prompt: "Decide fast." });
+    expect(onEdit).toHaveBeenCalledWith("mod", {
+      ...SETTINGS,
+      about: "Decides each message.",
+      prompt: "Decide fast.",
+    });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(edit);
   });
@@ -292,6 +318,7 @@ describe("Replace moderator", () => {
         provider: "provider-b",
         model: null,
         effort: null,
+        about: SETTINGS.about,
         prompt: SETTINGS.prompt,
         contextPolicy: "restart",
         compactThreshold: 75,
@@ -387,6 +414,7 @@ describe("Add moderator", () => {
         provider: "provider-a",
         model: null,
         effort: null,
+        about: MODERATOR_ABOUT,
         prompt: MODERATOR_PROMPT,
         // The defaults of the user, sent explicitly (review of PR #418).
         contextPolicy: AGENT_DEFAULTS.moderatorPolicy,

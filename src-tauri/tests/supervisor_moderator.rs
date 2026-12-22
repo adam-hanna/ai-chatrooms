@@ -258,6 +258,7 @@ impl Harness {
 /// An agent of provider A on Full auto. `lead` is the moderator.
 fn agent(name: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: format!("the {name}"),
         provider: ProviderId::from(PROVIDER_A),
@@ -652,6 +653,7 @@ async fn set_moderator_refuses_an_unknown_provider_and_an_empty_model() {
     let settings = |provider: &str, model: Option<&str>| NewModerator {
         name: "lead".to_owned(),
         settings: ModeratorSettings {
+            about: String::new(),
             provider: ProviderId::from(provider),
             model: model.map(str::to_owned),
             effort: None,
@@ -1057,12 +1059,13 @@ async fn each_row_of_the_crash_table_gives_the_next_start_of_the_moderator() {
 // The card at each launch (section 12.3; review of PR #405, P1)
 // ---------------------------------------------------------------------------
 
-/// Edits the prompt of `name` to `prompt`.
+/// Edits the prompt and the description of `member` (issue #428).
 async fn edit_prompt(core: &Core, member: &MemberId, prompt: &str) {
     let mut settings = get_member_settings_with(core, member.clone())
         .await
         .unwrap();
     settings.prompt = prompt.to_owned();
+    settings.about = NEW_ABOUT.to_owned();
     edit_member_with(core, member.clone(), settings)
         .await
         .unwrap();
@@ -1093,12 +1096,21 @@ async fn change_the_roster(h: &Harness, core: &Core, room: &RoomId, b: &MemberId
     new_prompt
 }
 
-/// The card of the new session holds the new prompt of `b`, the prompt of
-/// `c`, and not the old prompt of `b`.
+/// The new description of `b` (issue #428).
+const NEW_ABOUT: &str = "the-new-description-of-b.";
+
+/// The card of the new session of the agent `a` holds the new description
+/// of `b` and the line of `c`. Issue #428: `a` is not the moderator, so its
+/// card holds no prompt of another member, old or new.
 fn assert_current_card(cfg: &LaunchConfig, new_prompt: &str) {
     let card = &cfg.instructions;
-    assert!(card.contains(new_prompt), "{card}");
-    assert!(card.contains(&prompt_of("c")), "{card}");
+    assert!(
+        card.contains(&format!("- \"b\" (\"the b\"): \"{NEW_ABOUT}\"\n")),
+        "{card}"
+    );
+    assert!(card.contains("\n- \"c\" (\"the c\")\n"), "{card}");
+    assert!(!card.contains(new_prompt), "{card}");
+    assert!(!card.contains(&prompt_of("c")), "{card}");
     assert!(!card.contains(&prompt_of("b")), "{card}");
 }
 
@@ -1112,7 +1124,8 @@ async fn start_fresh_gives_a_card_with_the_current_roster() {
     let (room, ids) = h.room(&core, &["a", "b"]).await;
     let a = ids["a"].clone();
     let old = last_launch(&h.a, &a).instructions;
-    assert!(old.contains(&prompt_of("b")), "{old}");
+    assert!(old.contains("\n- \"b\" (\"the b\")\n"), "{old}");
+    assert!(!old.contains(NEW_ABOUT), "{old}");
     let new_prompt = change_the_roster(&h, &core, &room, &ids["b"]).await;
     h.a.script(
         &a,

@@ -107,6 +107,7 @@ async fn a_second_core_on_the_same_directory_changes_nothing_of_the_first() {
             brief: String::new(),
             repo_path: repo.to_string_lossy().into_owned(),
             agents: vec![NewAgent {
+                about: String::new(),
                 name: "a".into(),
                 role: "worker".into(),
                 provider: ProviderId::from(FAKE),
@@ -126,6 +127,7 @@ async fn a_second_core_on_the_same_directory_changes_nothing_of_the_first() {
             moderator: Some(ai_chatrooms::model::NewModerator {
                 name: "moderator".into(),
                 settings: ai_chatrooms::model::ModeratorSettings {
+                    about: String::new(),
                     provider: ProviderId::from(FAKE),
                     model: None,
                     effort: None,

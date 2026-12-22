@@ -15,6 +15,7 @@ import type { RoomTemplate } from "../../bindings/RoomTemplate";
 import { AGENT_DEFAULTS, FakeCore, INFO } from "../../state/fakeCore";
 import { flushPromises, HUMAN, member, provider, snapshot } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { MODERATOR_ABOUT } from "../agentForm/rolePresets";
 import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 import { DEFAULT_MODERATOR_PROMPT } from "./draft";
 
@@ -145,6 +146,7 @@ test("the whole flow to create_room with a moderator, and two clicks send one co
       provider: "b",
       model: "fast",
       effort: "medium",
+      about: MODERATOR_ABOUT,
       prompt: DEFAULT_MODERATOR_PROMPT,
       contextPolicy: AGENT_DEFAULTS.moderatorPolicy,
       compactThreshold: AGENT_DEFAULTS.compactThreshold,
@@ -242,6 +244,7 @@ test("a template of an earlier version with no moderator gets the defaults", asy
       {
         name: "impl",
         role: "implementer",
+        about: "",
         provider: "a",
         model: null,
         effort: null,

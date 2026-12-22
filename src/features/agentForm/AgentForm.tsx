@@ -38,8 +38,10 @@ import {
   settingsNotes,
 } from "./providerText";
 import { type RulesApi, RulesList } from "./RulesList";
-import { AGENT_ROLE_PRESETS, agentRolePreset, promptForRole } from "./rolePresets";
+import { AGENT_ROLE_PRESETS, aboutForRole, agentRolePreset, promptForRole } from "./rolePresets";
 import {
+  ABOUT_HINT,
+  ABOUT_LABEL,
   type AgentField,
   agentErrors,
   EFFORT_LABELS,
@@ -545,6 +547,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   const providerFieldError = editing ? null : shown("provider");
   const worktreeFieldError = editing ? null : shown("worktree");
   const thresholdFieldError = shown("threshold");
+  // Issue #428: the limit of the description shows at once, as the size
+  // line of the prompts does.
+  const aboutFieldError = errors.about ?? null;
   const reasons = editing || selected === undefined ? null : providerReasons(selected);
 
   // An adopted session works in its own folder (section 9.2). Edit cannot
@@ -704,6 +709,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
                 const role = event.target.value;
                 const patch: Partial<NewAgent> = {
                   role,
+                  about: aboutForRole(role, value.about),
                   prompt: promptForRole(role, value.prompt),
                 };
                 // The choice of a role preset fills its default (section 9). Edit
@@ -733,7 +739,7 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               ))}
             </datalist>
             <p className="hint" id={`${id}-role-hint`}>
-              A preset role fills a default prompt.
+              A preset role fills a default description and prompt.
             </p>
             {nextTurn}
           </div>
@@ -834,6 +840,31 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
           {noEffort && (
             <p className="hint" id={`${id}-effort-none`}>
               This model has no effort setting.
+            </p>
+          )}
+          {nextTurn}
+        </div>
+
+        <div className="agent-form-field agent-form-wide">
+          <label htmlFor={`${id}-about`}>{ABOUT_LABEL}</label>
+          <textarea
+            id={`${id}-about`}
+            data-field="about"
+            rows={2}
+            value={value.about}
+            aria-invalid={aboutFieldError !== null}
+            aria-describedby={describedBy(
+              `${id}-about-hint`,
+              aboutFieldError !== null && `${id}-about-error`,
+            )}
+            onChange={(event) => change({ about: event.target.value })}
+          />
+          <p className="hint" id={`${id}-about-hint`}>
+            {ABOUT_HINT}
+          </p>
+          {aboutFieldError !== null && (
+            <p className="field-error" id={`${id}-about-error`}>
+              {aboutFieldError}
             </p>
           )}
           {nextTurn}

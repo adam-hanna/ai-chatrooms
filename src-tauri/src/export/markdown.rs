@@ -377,10 +377,12 @@ impl Writer for MarkdownWriter {
         }
         out.push_str("## Members\n\n");
         out.push_str(
-            "| Name | Role | Kind | Moderator | Provider | Model | Effort | Permission preset \
-             | Branch | Worktree | Joined at | Removed |\n",
+            "| Name | Role | About | Kind | Moderator | Provider | Model | Effort \
+             | Permission preset | Branch | Worktree | Joined at | Removed |\n",
         );
-        out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        out.push_str(
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        );
         for member in &export.members {
             out.push_str(&member_row(member));
         }
@@ -495,6 +497,12 @@ fn member_row(member: &Member) -> String {
             "-".to_owned()
         } else {
             inline(&quote(&member.role))
+        },
+        // Issue #428: the description of the agent for the other members.
+        if member.about.is_empty() {
+            "-".to_owned()
+        } else {
+            inline(&quote(&member.about))
         },
         member.kind.as_str().to_owned(),
         if member.is_moderator { "yes" } else { "no" }.to_owned(),

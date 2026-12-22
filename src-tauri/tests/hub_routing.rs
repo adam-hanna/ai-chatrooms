@@ -153,6 +153,7 @@ impl Harness {
             agents: agents
                 .iter()
                 .map(|agent| NewAgent {
+                    about: String::new(),
                     name: (*agent).to_owned(),
                     role: format!("the role of {agent}"),
                     provider: ProviderId::from("test-provider"),

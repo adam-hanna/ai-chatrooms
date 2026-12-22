@@ -785,6 +785,7 @@ impl Harness {
             agents: agents
                 .iter()
                 .map(|agent| NewAgent {
+                    about: String::new(),
                     name: agent.clone(),
                     role: "worker".to_owned(),
                     provider: ProviderId::from("test-provider"),
@@ -805,6 +806,7 @@ impl Harness {
             moderator: Some(NewModerator {
                 name: MODERATOR_NAME.to_owned(),
                 settings: ModeratorSettings {
+                    about: String::new(),
                     provider: ProviderId::from("test-provider"),
                     model: None,
                     effort: None,
@@ -854,6 +856,7 @@ impl Harness {
         moderator: bool,
     ) -> (RoomId, MemberId, Vec<MemberId>) {
         let agent = |name: &str, is_moderator: bool| NewAgent {
+            about: String::new(),
             name: name.to_owned(),
             role: if is_moderator { "moderator" } else { "worker" }.to_owned(),
             provider: ProviderId::from("test-provider"),
@@ -8024,13 +8027,19 @@ impl Runner2 {
     /// human), then each added agent.
     fn check_roster(&self, agent: usize, roster: &[RosterEntry], seen: u32) {
         let model = &self.model;
-        let entry = |other: usize| RosterEntry {
-            name: self.names[other].clone(),
-            role: model.roles[other].clone(),
-            kind: MemberKind::Agent,
-            is_moderator: model.gate.moderator == Some(other),
-            prompt: (other != agent && model.roster_at[other] > seen)
-                .then(|| model.prompts[other].clone()),
+        // Issue #428: each new entry has its description (each agent of the
+        // model has an empty one); only the moderator gets the prompt.
+        let reader_moderates = model.gate.moderator == Some(agent);
+        let entry = |other: usize| {
+            let changed = other != agent && model.roster_at[other] > seen;
+            RosterEntry {
+                about: changed.then(String::new),
+                name: self.names[other].clone(),
+                role: model.roles[other].clone(),
+                kind: MemberKind::Agent,
+                is_moderator: model.gate.moderator == Some(other),
+                prompt: (changed && reader_moderates).then(|| model.prompts[other].clone()),
+            }
         };
         let human = roster
             .iter()
@@ -9687,6 +9696,7 @@ impl Runner2 {
         let name = format!("a{index}");
         let member = NewMember {
             agent: NewAgent {
+                about: String::new(),
                 name: name.clone(),
                 role: "worker".to_owned(),
                 provider: ProviderId::from("test-provider"),
@@ -10624,6 +10634,7 @@ impl Runner2 {
                 None => MODERATOR_NAME.to_owned(),
             },
             settings: ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from("test-provider"),
                 model: None,
                 effort: None,

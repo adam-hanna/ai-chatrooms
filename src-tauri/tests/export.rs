@@ -454,7 +454,7 @@ async fn each_format_holds_the_full_transcripts_and_no_secret() {
         "`````json\n{{\n  \"command\": \"{TOOL_COMMAND}\"\n}}\n`````\n"
     )));
     assert!(text.contains("### #1 \"human\" to \"impl\" (task)"));
-    assert!(text.contains("| \"impl\" | \"the \\*role\\*\" | agent |"));
+    assert!(text.contains("| \"impl\" | \"the \\*role\\*\" | - | agent |"));
     assert!(text.contains("worktree-of-impl\" | #0 | - |"), "{text}");
     assert!(text.contains("*#2 decision by \"impl\": dismiss, note \"no route\""));
     // M5 (`docs/design-m5.md`, section 12.1): an M4 room in the format of
@@ -777,6 +777,7 @@ async fn delete_room_refuses_a_room_that_is_not_closed() {
             .to_string_lossy()
             .into_owned(),
         agents: vec![NewAgent {
+            about: String::new(),
             name: "worker".to_owned(),
             role: "the worker".to_owned(),
             provider: ProviderId::from(P_FAKE),
@@ -1071,6 +1072,7 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
         brief: String::new(),
         repo_path: repo.to_string_lossy().into_owned(),
         agents: vec![NewAgent {
+            about: String::new(),
             name: "reviewer".to_owned(),
             role: "the reviewer".to_owned(),
             provider: ProviderId::from(PROVIDER_ID),
@@ -1169,6 +1171,7 @@ fn moderator_of(provider: &str) -> ai_chatrooms::model::NewModerator {
     ai_chatrooms::model::NewModerator {
         name: "moderator".to_owned(),
         settings: ai_chatrooms::model::ModeratorSettings {
+            about: String::new(),
             provider: ProviderId::from(provider),
             model: None,
             effort: None,
@@ -1244,6 +1247,7 @@ mod m5 {
 
     fn agent(name: &str) -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: name.to_owned(),
             role: "implementer".to_owned(),
             provider: ProviderId::from(P_FAKE),
@@ -1262,6 +1266,7 @@ mod m5 {
         NewModerator {
             name: "lead".to_owned(),
             settings: ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from(P_FAKE),
                 model: None,
                 effort: None,

@@ -127,6 +127,7 @@ fn options() -> NotifierOptions {
 
 fn agent(name: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.into(),
         role: format!("the role of {name}"),
         provider: ProviderId::from("test-provider"),
@@ -858,6 +859,7 @@ fn moderator(provider: &ProviderId) -> ai_chatrooms::model::NewModerator {
     ai_chatrooms::model::NewModerator {
         name: "lead".into(),
         settings: ai_chatrooms::model::ModeratorSettings {
+            about: String::new(),
             provider: provider.clone(),
             model: None,
             effort: None,

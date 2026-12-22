@@ -266,6 +266,7 @@ fn repo(dir: &Path) -> PathBuf {
 /// Creates the room with `impl` (provider A) and `reviewer` (provider B).
 async fn create_room(core: &Core, repo: &Path) -> (RoomId, HashMap<String, MemberId>) {
     let agent = |name: &str, provider: &str| NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: format!("the {name}"),
         provider: ProviderId::from(provider),
@@ -288,6 +289,7 @@ async fn create_room(core: &Core, repo: &Path) -> (RoomId, HashMap<String, Membe
         moderator: Some(ai_chatrooms::model::NewModerator {
             name: MODERATOR.to_owned(),
             settings: ai_chatrooms::model::ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from(PROVIDER_M),
                 model: None,
                 effort: None,

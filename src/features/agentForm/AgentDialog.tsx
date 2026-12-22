@@ -178,6 +178,7 @@ export function agentOfModerator(moderator: NewModerator): NewAgent {
     provider: settings.provider,
     model: settings.model,
     effort: settings.effort,
+    about: settings.about,
     prompt: settings.prompt,
     // Only for the form: the policy default of the moderator. The core never
     // gets this value from the dialog.
@@ -197,6 +198,7 @@ function moderatorOfAgent(agent: NewAgent): NewModerator {
       provider: agent.provider,
       model: agent.model,
       effort: agent.effort,
+      about: agent.about,
       prompt: agent.prompt,
       contextPolicy: agent.contextPolicy,
       compactThreshold: agent.compactThreshold,

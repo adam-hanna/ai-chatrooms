@@ -169,6 +169,7 @@ fn moderator_row(room: &Room, moderator: NewModerator, seen: ContextRevs) -> Mem
         name: moderator.name,
         kind: MemberKind::Agent,
         role: MODERATOR_ROLE.to_owned(),
+        about: settings.about,
         is_moderator: true,
         provider: Some(settings.provider),
         model: settings.model,
@@ -817,6 +818,7 @@ impl Hub {
                     name: agent.name,
                     kind: MemberKind::Agent,
                     role: agent.role,
+                    about: agent.about,
                     is_moderator: agent.is_moderator,
                     provider: Some(agent.provider),
                     model: agent.model,
@@ -857,6 +859,7 @@ impl Hub {
             name: HUMAN_MEMBER_NAME.to_owned(),
             kind: MemberKind::Human,
             role: String::new(),
+            about: String::new(),
             is_moderator: false,
             provider: None,
             model: None,
@@ -1804,6 +1807,7 @@ mod tests {
                 agents: agents
                     .iter()
                     .map(|agent| NewAgent {
+                        about: String::new(),
                         name: (*agent).to_owned(),
                         role: format!("the role of {agent}"),
                         provider: ProviderId::from("test-provider"),
@@ -3864,6 +3868,7 @@ mod tests {
         spec.moderator = Some(NewModerator {
             name: "moderator".to_owned(),
             settings: crate::model::ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from("test-provider"),
                 model: Some("a-model".to_owned()),
                 effort: Some(Effort::Low),

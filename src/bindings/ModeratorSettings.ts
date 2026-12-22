@@ -16,7 +16,12 @@ model: string | null,
 /**
  * `None`: the default of the CLI.
  */
-effort: Effort | null, prompt: string, 
+effort: Effort | null, 
+/**
+ * The description of the moderator for the other members (issue #428).
+ * Absent in the JSON of an earlier version: empty.
+ */
+about: string, prompt: string, 
 /**
  * `None`: the default of the settings (`AgentDefaults.moderator_policy`).
  */

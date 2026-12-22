@@ -17,7 +17,7 @@ import {
   ROOM_PROMPT_LIMIT_KB,
   textBytes,
 } from "../agentForm/promptSize";
-import { MODERATOR_PROMPT, MODERATOR_ROLE } from "../agentForm/rolePresets";
+import { MODERATOR_ABOUT, MODERATOR_PROMPT, MODERATOR_ROLE } from "../agentForm/rolePresets";
 import {
   type AgentErrors,
   agentErrors,
@@ -187,6 +187,7 @@ export function startModerator(
         provider: moderatorStartProvider(providers, moderatorRole(defaults)),
         model: null,
         effort: null,
+        about: MODERATOR_ABOUT,
         prompt: DEFAULT_MODERATOR_PROMPT,
         contextPolicy: null,
         compactThreshold: null,
@@ -261,6 +262,7 @@ export function emptyAgent(
     provider,
     model: null,
     effort: null,
+    about: "",
     prompt: "",
     isModerator: false,
     worktree: defaults.worktree && hasGit,
@@ -336,6 +338,7 @@ export function agentOf(agent: NewAgent): NewAgent {
     provider: agent.provider,
     model: modelOf(agent.model),
     effort: agent.effort,
+    about: agent.about.trim(),
     prompt: agent.prompt.trim(),
     isModerator: false,
     worktree: agent.worktree,
@@ -352,6 +355,7 @@ export function moderatorOf(moderator: NewModerator): NewModerator {
     settings: {
       ...moderator.settings,
       model: modelOf(moderator.settings.model),
+      about: moderator.settings.about.trim(),
       prompt: moderator.settings.prompt.trim(),
     },
   };

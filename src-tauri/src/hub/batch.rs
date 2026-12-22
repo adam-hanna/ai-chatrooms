@@ -311,23 +311,29 @@ fn gate_preview(body: &str) -> (&str, Option<Cut>) {
 
 /// The roster line: each active member, in roster order. Each other active
 /// agent whose roster entry changed after the last roster that the reader
-/// got (`roster_at > seen.roster`) has its prompt (`docs/design-m5.md`,
-/// section 12.3): its join, a new role, a new prompt, or a replace of the
-/// moderator. The reader gets a change of its own prompt in the `[you]`
-/// block, and the human has no prompt.
+/// got (`roster_at > seen.roster`) has its description (`docs/design-m5.md`,
+/// section 12.3; issue #428): its join, a new role, a new description, a
+/// new prompt, or a replace of the moderator. Such an entry has its prompt
+/// too, but only when the reader is the moderator: an ordinary agent gets
+/// no prompt of another member (it can call `members(prompts: true)`). The
+/// reader gets a change of its own prompt in the `[you]` block, and the
+/// human has no description and no prompt.
 fn roster_entries(reader: &Member, roster: &[Member]) -> Vec<RosterEntry> {
     roster
         .iter()
         .filter(|row| row.removed_at.is_none())
-        .map(|row| RosterEntry {
-            name: row.name.clone(),
-            role: row.role.clone(),
-            kind: row.kind,
-            is_moderator: row.is_moderator,
-            prompt: (row.id != reader.id
+        .map(|row| {
+            let changed = row.id != reader.id
                 && row.kind == MemberKind::Agent
-                && row.roster_at > reader.seen.roster)
-                .then(|| row.prompt.clone()),
+                && row.roster_at > reader.seen.roster;
+            RosterEntry {
+                name: row.name.clone(),
+                role: row.role.clone(),
+                kind: row.kind,
+                is_moderator: row.is_moderator,
+                about: changed.then(|| row.about.clone()),
+                prompt: (changed && reader.is_moderator).then(|| row.prompt.clone()),
+            }
         })
         .collect()
 }
@@ -388,6 +394,7 @@ mod tests {
 
     fn agent(name: &str, is_moderator: bool) -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: name.to_owned(),
             role: format!("the role of {name}"),
             provider: ProviderId::from("test-provider"),
@@ -435,6 +442,7 @@ mod tests {
                 moderator: Some(crate::model::NewModerator {
                     name: "lead".to_owned(),
                     settings: crate::model::ModeratorSettings {
+                        about: String::new(),
                         provider: ProviderId::from("test-provider"),
                         model: None,
                         effort: None,
@@ -904,7 +912,8 @@ mod tests {
         }
     }
 
-    /// The names and prompts of the entries that carry a prompt.
+    /// The names and prompts of the entries that carry a prompt. Only the
+    /// moderator gets a prompt (issue #428).
     fn prompts(batch: &TurnBatch) -> Vec<(String, String)> {
         batch
             .roster
@@ -914,13 +923,37 @@ mod tests {
             .collect()
     }
 
+    /// The names and descriptions of the entries that are new for the
+    /// reader (issue #428).
+    fn abouts(batch: &TurnBatch) -> Vec<(String, String)> {
+        batch
+            .roster
+            .iter()
+            .flatten()
+            .filter_map(|entry| Some((entry.name.clone(), entry.about.clone()?)))
+            .collect()
+    }
+
     fn pair(name: &str, prompt: &str) -> (String, String) {
         (name.to_owned(), prompt.to_owned())
     }
 
-    /// Acceptance of issue 1.3: after a prompt edit of B, the next input of
-    /// A has the block of B only, one time. B gets its own prompt in the
-    /// `[you]` block, not in its roster.
+    impl Harness {
+        async fn edit_about(&self, name: &str, about: &str) {
+            let id = self.id(name).await;
+            let member = self.store.member(&id).await.unwrap().unwrap();
+            let settings = crate::model::AgentSettings {
+                about: about.to_owned(),
+                ..member.agent_settings()
+            };
+            self.hub.edit_member(id, settings).await.unwrap();
+        }
+    }
+
+    /// Acceptance of issue 1.3, changed by issue #428: after a prompt edit
+    /// of B, the next input of A has the entry of B only, one time, with
+    /// its description and no prompt. The moderator gets the prompt of B
+    /// too. B gets its own prompt in the `[you]` block, not in its roster.
     #[tokio::test]
     async fn a_prompt_edit_reaches_each_other_agent_one_time() {
         let h = Harness::new(&["lead", "impl", "rev"]).await;
@@ -934,20 +967,23 @@ mod tests {
         assert!(h.link.take().is_empty());
 
         let batch = h.turn("impl", "a", DONE).await;
-        assert_eq!(prompts(&batch), [pair("rev", "Review each change twice.")]);
+        assert_eq!(abouts(&batch), [pair("rev", "")]);
+        assert!(prompts(&batch).is_empty(), "{batch:?}");
         assert_eq!(h.turn("impl", "b", DONE).await.roster, None);
-        // The moderator gets the same roster.
+        // The moderator gets the same roster, and the prompt.
         let batch = h.turn("lead", "c", DONE).await;
+        assert_eq!(abouts(&batch), [pair("rev", "")]);
         assert_eq!(prompts(&batch), [pair("rev", "Review each change twice.")]);
-        // The editor itself: the `[you]` block, and no prompt in its roster.
+        // The editor itself: the `[you]` block, and no entry in its roster.
         let batch = h.turn("rev", "d", DONE).await;
         assert_eq!(
             batch.you.as_ref().map(|you| you.prompt.as_str()),
             Some("Review each change twice.")
         );
         assert!(prompts(&batch).is_empty(), "{batch:?}");
-        // A change of a setting that is not the role or the prompt: no
-        // update.
+        assert!(abouts(&batch).is_empty(), "{batch:?}");
+        // A change of a setting that is not the role, the description or
+        // the prompt: no update.
         let id = h.id("impl").await;
         let member = h.store.member(&id).await.unwrap().unwrap();
         let settings = crate::model::AgentSettings {
@@ -962,89 +998,140 @@ mod tests {
         assert_eq!(h.turn("rev", "e", DONE).await.roster, None);
     }
 
+    /// Issue #428: a new description of B reaches each other agent one
+    /// time, with the roster line. The moderator also gets the prompt of B.
+    /// B itself gets no `[you]` block: its description is for the others,
+    /// and its `prompt_rev` does not change.
+    #[tokio::test]
+    async fn a_description_edit_reaches_each_other_agent_one_time() {
+        let h = Harness::new(&["lead", "impl", "rev"]).await;
+        let before = h.store.room(&h.room).await.unwrap().unwrap().roster_rev;
+        let prompt_rev = h.member("rev").await.prompt_rev;
+        h.edit_about("rev", "Reviews each change. Does not write code.")
+            .await;
+        let room = h.store.room(&h.room).await.unwrap().unwrap();
+        assert_eq!(room.roster_rev, before + 1);
+        let rev = h.member("rev").await;
+        assert_eq!(rev.roster_at, room.roster_rev);
+        assert_eq!(rev.prompt_rev, prompt_rev);
+        assert_eq!(rev.about, "Reviews each change. Does not write code.");
+        assert!(h.link.take().is_empty());
+
+        let batch = h.turn("impl", "a", DONE).await;
+        assert!(batch.roster.is_some());
+        assert_eq!(
+            abouts(&batch),
+            [pair("rev", "Reviews each change. Does not write code.")]
+        );
+        assert!(prompts(&batch).is_empty());
+        assert_eq!(h.turn("impl", "b", DONE).await.roster, None);
+        let batch = h.turn("lead", "c", DONE).await;
+        assert_eq!(
+            abouts(&batch),
+            [pair("rev", "Reviews each change. Does not write code.")]
+        );
+        assert_eq!(prompts(&batch), [pair("rev", "")]);
+        let batch = h.turn("rev", "d", DONE).await;
+        assert_eq!(batch.you, None);
+        assert!(abouts(&batch).is_empty(), "{batch:?}");
+        // An empty description again: the others learn it.
+        h.edit_about("rev", "").await;
+        assert_eq!(abouts(&h.turn("impl", "e", DONE).await), [pair("rev", "")]);
+    }
+
     /// A join is a change of the roster entry: each other agent gets the
-    /// prompt of the joiner one time. The joiner's card holds each prompt,
-    /// so its first delivery turn has none.
+    /// entry of the joiner one time, and the moderator its prompt. The
+    /// joiner's card holds each entry, so its first delivery turn has none.
     #[tokio::test]
     async fn a_joiner_brings_its_prompt_to_each_other_agent() {
         let h = Harness::new(&["impl", "rev"]).await;
         h.add("late").await;
         let batch = h.turn("impl", "a", DONE).await;
-        // `NewAgent` of the tests has an empty prompt: an empty block.
-        assert_eq!(prompts(&batch), [pair("late", "")]);
+        // `NewAgent` of the tests has an empty prompt and no description.
+        assert_eq!(abouts(&batch), [pair("late", "")]);
+        assert!(prompts(&batch).is_empty());
         assert_eq!(h.turn("late", "b", DONE).await.roster, None);
-        assert_eq!(prompts(&h.turn("rev", "c", DONE).await), [pair("late", "")]);
+        assert_eq!(abouts(&h.turn("rev", "c", DONE).await), [pair("late", "")]);
+        assert_eq!(
+            prompts(&h.turn("lead", "d", DONE).await),
+            [pair("late", "")]
+        );
     }
 
-    /// Two edits before the next turn of the reader: each changed prompt
-    /// comes, once, with its last text. The human never has a prompt.
+    /// Two edits before the next turn of the reader: each changed entry
+    /// comes, once, with its last text. The human never has a description
+    /// or a prompt.
     #[tokio::test]
     async fn the_prompts_of_two_edits_come_together_in_roster_order() {
         let h = Harness::new(&["lead", "impl", "rev", "tester"]).await;
         h.edit_prompt("tester", "t1").await;
-        h.edit_prompt("lead", "l1").await;
-        h.edit_prompt("tester", "t2").await;
+        h.edit_prompt("rev", "r1").await;
+        h.edit_about("tester", "t2").await;
         let batch = h.turn("impl", "a", DONE).await;
-        // M5: the moderator row of the create comes after the agents.
-        assert_eq!(prompts(&batch), [pair("tester", "t2"), pair("lead", "l1")]);
+        assert_eq!(abouts(&batch), [pair("rev", ""), pair("tester", "t2")]);
+        assert!(prompts(&batch).is_empty());
         let human = batch
             .roster
             .unwrap()
             .into_iter()
             .find(|entry| entry.kind == MemberKind::Human)
             .unwrap();
-        assert_eq!(human.prompt, None);
+        assert_eq!((human.about, human.prompt), (None, None));
+        // The moderator: the prompts in roster order.
+        let batch = h.turn("lead", "b", DONE).await;
+        assert_eq!(prompts(&batch), [pair("rev", "r1"), pair("tester", "t1")]);
     }
 
-    /// A retry with no attempt brings the prompt again; a counted retry
+    /// A retry with no attempt brings the entry again; a counted retry
     /// does not. A restart of the hub in the turn brings it again.
     #[tokio::test]
     async fn a_retry_with_no_attempt_or_a_restart_brings_the_prompt_again() {
         let mut h = Harness::new(&["impl", "rev"]).await;
         h.open_session("impl").await;
-        h.edit_prompt("rev", "new").await;
+        h.edit_about("rev", "new").await;
         let first = h.turn("impl", "a", NO_ATTEMPT).await;
-        assert_eq!(prompts(&first), [pair("rev", "new")]);
+        assert_eq!(abouts(&first), [pair("rev", "new")]);
         let again = h.claim("impl", "b").await;
-        assert_eq!(prompts(&again), [pair("rev", "new")]);
+        assert_eq!(abouts(&again), [pair("rev", "new")]);
         h.restart().await;
         let after_crash = h.claim("impl", "c").await;
-        assert_eq!(prompts(&after_crash), [pair("rev", "new")]);
+        assert_eq!(abouts(&after_crash), [pair("rev", "new")]);
         h.finish("impl", "c", COUNTED).await;
         assert_eq!(h.turn("impl", "d", DONE).await.roster, None);
     }
 
     /// After a compaction (`ResetSeen` with the revisions of the card), the
-    /// next input carries each change of a prompt since the card, also the
+    /// next input carries each change of an entry since the card, also the
     /// ones that an earlier input already carried (PRD 8.4,
     /// "Re-injection").
     #[tokio::test]
     async fn after_reset_seen_the_input_has_each_prompt_change_since_the_card() {
         let h = Harness::new(&["lead", "impl", "rev", "tester"]).await;
-        let card = h.seen("impl").await;
+        let card = h.seen("lead").await;
         h.edit_prompt("rev", "r1").await;
         assert_eq!(
-            prompts(&h.turn("impl", "a", DONE).await),
+            prompts(&h.turn("lead", "a", DONE).await),
             [pair("rev", "r1")]
         );
-        h.edit_prompt("tester", "t1").await;
+        h.edit_about("tester", "t1").await;
         assert_eq!(
-            prompts(&h.turn("impl", "b", DONE).await),
+            abouts(&h.turn("lead", "b", DONE).await),
             [pair("tester", "t1")]
         );
-        let id = h.id("impl").await;
+        let id = h.id("lead").await;
         h.hub.reset_seen(id, card).await.unwrap();
-        let batch = h.turn("impl", "c", DONE).await;
-        assert_eq!(prompts(&batch), [pair("rev", "r1"), pair("tester", "t1")]);
-        assert_eq!(h.turn("impl", "d", DONE).await.roster, None);
+        let batch = h.turn("lead", "c", DONE).await;
+        assert_eq!(prompts(&batch), [pair("rev", "r1"), pair("tester", "")]);
+        assert_eq!(abouts(&batch), [pair("rev", ""), pair("tester", "t1")]);
+        assert_eq!(h.turn("lead", "d", DONE).await.roster, None);
     }
 
     /// A steer claim carries no roster and no prompt (the M4 rule): the
-    /// prompt comes in the next delivery turn.
+    /// entry comes in the next delivery turn.
     #[tokio::test]
     async fn a_steer_batch_has_no_prompt() {
         let h = Harness::new(&["impl", "rev"]).await;
-        h.edit_prompt("rev", "new").await;
+        h.edit_about("rev", "new").await;
         let draft = MessageDraft {
             to: vec!["impl".to_owned()],
             body: "now".to_owned(),
@@ -1073,13 +1160,14 @@ mod tests {
         assert_eq!((steer.roster, steer.brief, steer.you), (None, None, None));
         h.finish("impl", "s", DONE).await;
         assert_eq!(
-            prompts(&h.turn("impl", "a", DONE).await),
+            abouts(&h.turn("impl", "a", DONE).await),
             [pair("rev", "new")]
         );
     }
 
     fn row(room: &RoomId, id: &str, name: &str, kind: MemberKind) -> crate::model::Member {
         crate::model::Member {
+            about: String::new(),
             id: MemberId::from(id),
             room_id: room.clone(),
             name: name.to_owned(),

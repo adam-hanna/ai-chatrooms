@@ -159,6 +159,7 @@ async fn open_store(dir: &Path, clock: &Arc<ManualClock>) -> Store {
 
 fn new_agent(name: &str) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.into(),
         role: "implementer".into(),
         provider: ProviderId::from("fake"),
@@ -177,6 +178,7 @@ fn moderator(name: &str, provider: &str, prompt: &str) -> NewModerator {
     NewModerator {
         name: name.into(),
         settings: ModeratorSettings {
+            about: String::new(),
             provider: ProviderId::from(provider),
             model: None,
             effort: None,

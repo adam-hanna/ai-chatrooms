@@ -28,6 +28,7 @@ const listModels = () => Promise.resolve({ models: [], fromFallback: false });
 const AGENT: NewAgent = {
   name: "impl",
   role: "implementer",
+  about: "",
   provider: "provider-a",
   model: null,
   effort: null,
@@ -45,6 +46,7 @@ const MODERATOR: NewModerator = {
     provider: "provider-a",
     model: null,
     effort: null,
+    about: "",
     prompt: "Decide.",
     contextPolicy: null,
     compactThreshold: null,
@@ -204,7 +206,11 @@ describe("the uses of the table of design-m5 15.2", () => {
   test("under the prompt: the shared note and the size line of the room", async () => {
     const dialog = await open(<AgentHarness {...calls()} mode="new" />, "Add agent");
     const box = within(dialog);
-    expect(box.getByText("Each agent of the room gets this prompt.")).toBeTruthy();
+    expect(
+      box.getByText(
+        "The moderator sees this prompt. Each agent can read it with the members tool.",
+      ),
+    ).toBeTruthy();
     // 1024 bytes of the other agents and the 9 bytes of "Fix bugs.".
     expect(box.getByText("Prompts of the room: 1.1 of 64 KB.")).toBeTruthy();
     fireEvent.change(box.getByLabelText("Prompt"), { target: { value: "x".repeat(65 * 1024) } });
@@ -227,6 +233,7 @@ describe("the uses of the table of design-m5 15.2", () => {
       "Provider",
       "Model",
       "Effort",
+      "About this agent",
       "Prompt",
       "When the context is full",
       "Threshold (percent)",
@@ -250,7 +257,8 @@ describe("the uses of the table of design-m5 15.2", () => {
     expect(box.getByLabelText("Provider").getAttribute("aria-describedby")).toContain(note.id);
     expect(box.queryByRole("region", { name: "Always allow rules" })).toBeNull();
     expect((box.getByLabelText("Name") as HTMLInputElement).readOnly).toBe(true);
-    expect(box.getAllByText("Applies at the next turn.").length).toBe(3);
+    // Model, effort, description and prompt.
+    expect(box.getAllByText("Applies at the next turn.").length).toBe(4);
     expect(box.getByRole("button", { name: "Save" })).toBeTruthy();
   });
 

@@ -387,6 +387,7 @@ impl Hub {
             name: agent.name,
             kind: MemberKind::Agent,
             role: agent.role,
+            about: agent.about,
             is_moderator: agent.is_moderator,
             provider: Some(agent.provider),
             model: agent.model,

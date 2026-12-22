@@ -158,6 +158,7 @@ fn model_of(provider: &str) -> String {
 
 fn agent(name: &str, provider: &str, prompt: &str, moderator: bool, worktree: bool) -> NewAgent {
     NewAgent {
+        about: String::new(),
         name: name.to_owned(),
         role: format!("the {name}"),
         provider: ProviderId::from(provider),

@@ -149,6 +149,10 @@ pub struct MemberView {
     pub name: String,
     pub kind: MemberKind,
     pub role: String,
+    /// The description of the agent for the other members (issue #428).
+    /// Empty: none.
+    #[serde(default)]
+    pub about: String,
     pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
@@ -205,6 +209,7 @@ impl MemberView {
             name: member.name.clone(),
             kind: member.kind,
             role: member.role.clone(),
+            about: member.about.clone(),
             provider: member.provider.clone(),
             model: member.model.clone(),
             effort: member.effort,
@@ -367,6 +372,7 @@ impl NewRoom {
                     provider: agent.provider,
                     model: agent.model,
                     effort: agent.effort,
+                    about: agent.about,
                     prompt: agent.prompt,
                     context_policy: agent.context_policy,
                     compact_threshold: agent.compact_threshold,
@@ -403,6 +409,10 @@ pub struct ModeratorSettings {
     pub model: Option<String>,
     /// `None`: the default of the CLI.
     pub effort: Option<Effort>,
+    /// The description of the moderator for the other members (issue #428).
+    /// Absent in the JSON of an earlier version: empty.
+    #[serde(default)]
+    pub about: String,
     pub prompt: String,
     /// `None`: the default of the settings (`AgentDefaults.moderator_policy`).
     #[serde(default)]
@@ -420,6 +430,10 @@ pub struct NewAgent {
     /// Matches `[a-z0-9-]{1,24}`. Not `all` or `human`.
     pub name: String,
     pub role: String,
+    /// The description of the agent for the other members (issue #428).
+    /// Absent in the JSON of an earlier version (a template): empty.
+    #[serde(default)]
+    pub about: String,
     pub provider: ProviderId,
     /// `None`: the default of the CLI.
     pub model: Option<String>,
@@ -856,6 +870,7 @@ mod tests {
 
     fn member() -> Member {
         Member {
+            about: String::new(),
             id: MemberId::from("m1"),
             room_id: RoomId::from("r1"),
             name: "impl".into(),
@@ -902,8 +917,8 @@ mod tests {
             value,
             json!({
                 "id": "m1", "roomId": "r1", "name": "impl", "kind": "agent",
-                "role": "implementer", "provider": "p1", "model": null, "effort": "high",
-                "permissionPreset": "full_auto", "state": "error",
+                "role": "implementer", "about": "", "provider": "p1", "model": null,
+                "effort": "high", "permissionPreset": "full_auto", "state": "error",
                 "error": { "kind": "login_needed", "message": "log in" },
                 "route": "subscription", "pendingDeliveries": 2, "removed": false,
                 "isModerator": false, "hold": null, "cwd": "/repo",
@@ -1137,6 +1152,7 @@ mod tests {
 
     fn new_agent(name: &str, is_moderator: bool) -> NewAgent {
         NewAgent {
+            about: String::new(),
             name: name.into(),
             role: format!("role of {name}"),
             provider: ProviderId::from("p"),
@@ -1167,6 +1183,7 @@ mod tests {
         NewModerator {
             name: name.into(),
             settings: ModeratorSettings {
+                about: String::new(),
                 provider: ProviderId::from("p"),
                 model: Some(format!("model-{name}")),
                 effort: Some(Effort::Medium),
@@ -1279,7 +1296,7 @@ mod tests {
             serde_json::to_value(&moderator).unwrap(),
             json!({ "name": "mod", "settings": {
                 "provider": "p", "model": "model-mod", "effort": "medium",
-                "prompt": "prompt of mod", "contextPolicy": "restart",
+                "about": "", "prompt": "prompt of mod", "contextPolicy": "restart",
                 "compactThreshold": 80 } })
         );
         let default: ModeratorDefault =

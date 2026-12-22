@@ -96,6 +96,7 @@ describe("the agent dialog with the real controller", () => {
     await settle(() =>
       core.resolve("getMemberSettings", {
         role: "moderator",
+        about: "",
         prompt: MODERATOR_PROMPT,
         model: null,
         effort: null,
@@ -118,6 +119,7 @@ describe("the agent dialog with the real controller", () => {
             provider: "b",
             model: null,
             effort: null,
+            about: "",
             prompt: MODERATOR_PROMPT,
             contextPolicy: "restart",
             compactThreshold: 75,
@@ -143,6 +145,7 @@ describe("the agent dialog with the real controller", () => {
     await settle(() =>
       core.resolve("getMemberSettings", {
         role: "implementer",
+        about: "",
         prompt: "Fix bugs.",
         model: null,
         effort: null,
@@ -159,6 +162,7 @@ describe("the agent dialog with the real controller", () => {
         "impl",
         {
           role: "implementer",
+          about: "",
           prompt: "Fix more.",
           model: null,
           effort: null,

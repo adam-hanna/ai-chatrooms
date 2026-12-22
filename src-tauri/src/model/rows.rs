@@ -57,6 +57,10 @@ pub struct Member {
     pub name: String,
     pub kind: MemberKind,
     pub role: String,
+    /// The description of the agent for the other members, in the third
+    /// person (issue #428; `docs/design-m5.md`, section 11.1). Empty: none.
+    /// Empty for the human and for each row of an earlier version.
+    pub about: String,
     pub is_moderator: bool,
     /// `None` for the human.
     pub provider: Option<ProviderId>,
@@ -172,6 +176,7 @@ impl Member {
     pub fn agent_settings(&self) -> AgentSettings {
         AgentSettings {
             role: self.role.clone(),
+            about: self.about.clone(),
             prompt: self.prompt.clone(),
             model: self.model.clone(),
             effort: self.effort,

@@ -104,6 +104,7 @@ const AGENT: NewAgent = {
   provider: "p",
   model: null,
   effort: null,
+  about: "",
   prompt: "",
   isModerator: false,
   worktree: false,
@@ -123,6 +124,7 @@ const SPEC: NewRoom = {
       provider: "p",
       model: null,
       effort: null,
+      about: "",
       prompt: "",
       isModerator: false,
       worktree: false,
@@ -187,6 +189,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   const answer = { kind: "deny", reason: "no" } as const;
   const settings: AgentSettings = {
     role: "r",
+    about: "",
     prompt: "",
     model: null,
     effort: null,
@@ -250,6 +253,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
       provider: "p",
       model: null,
       effort: null,
+      about: "",
       prompt: "route the work",
       contextPolicy: null,
       compactThreshold: null,

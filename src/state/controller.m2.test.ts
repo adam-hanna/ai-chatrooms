@@ -46,6 +46,7 @@ const NEW_MEMBER: NewMember = {
   agent: {
     name: "late",
     role: "reviewer",
+    about: "",
     provider: "a",
     model: null,
     effort: null,

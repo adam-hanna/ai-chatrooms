@@ -373,6 +373,7 @@ describe("Restart with handoff and Start fresh", () => {
 describe("Transcript and Edit", () => {
   const SETTINGS: AgentSettings = {
     role: "implementer",
+    about: "",
     prompt: "Fix bugs.",
     model: null,
     effort: null,

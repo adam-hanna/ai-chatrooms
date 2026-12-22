@@ -33,6 +33,7 @@ const SESSION: SessionOption = {
 };
 const SETTINGS: AgentSettings = {
   role: "implementer",
+  about: "",
   prompt: "Write code.",
   model: null,
   effort: null,

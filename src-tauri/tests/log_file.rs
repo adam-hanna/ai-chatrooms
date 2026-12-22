@@ -445,6 +445,7 @@ async fn one_turn_logged(rust_log: &str) -> String {
             brief: String::new(),
             repo_path: repo.to_string_lossy().into_owned(),
             agents: vec![NewAgent {
+                about: String::new(),
                 name: "a".into(),
                 role: "worker".into(),
                 provider: ProviderId::from(FAKE),
@@ -464,6 +465,7 @@ async fn one_turn_logged(rust_log: &str) -> String {
             moderator: Some(ai_chatrooms::model::NewModerator {
                 name: "moderator".into(),
                 settings: ai_chatrooms::model::ModeratorSettings {
+                    about: String::new(),
                     provider: ProviderId::from(FAKE),
                     model: None,
                     effort: None,

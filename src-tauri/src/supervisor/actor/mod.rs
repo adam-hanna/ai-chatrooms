@@ -1817,6 +1817,7 @@ impl Actor {
                 role: row.role.clone(),
                 kind: row.kind,
                 is_moderator: row.is_moderator,
+                about: None,
                 prompt: None,
             })
             .collect();
@@ -3250,6 +3251,7 @@ pub(crate) mod tests {
             moderator_turns: 0,
         };
         let member = Member {
+            about: String::new(),
             id: MemberId::from("member"),
             room_id: room.id.clone(),
             name: "a".into(),
@@ -3928,6 +3930,7 @@ pub(crate) mod tests {
             moderator_turns: 0,
         };
         let agent = |cwd: Option<String>, worktree_path: Option<String>| Member {
+            about: String::new(),
             id: MemberId::from("member"),
             room_id: room.id.clone(),
             name: "a".into(),

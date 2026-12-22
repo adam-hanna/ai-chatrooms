@@ -70,6 +70,7 @@ pub async fn earlier_room(writer: &mut HubWriter, spec: NewRoom, now: UnixMillis
                 .as_ref()
                 .map(|plan| plan.path.to_string_lossy().into_owned());
             Member {
+                about: String::new(),
                 id: MemberId::new_v7(),
                 room_id: room.id.clone(),
                 name: agent.name,
@@ -106,6 +107,7 @@ pub async fn earlier_room(writer: &mut HubWriter, spec: NewRoom, now: UnixMillis
         })
         .collect();
     members.push(Member {
+        about: String::new(),
         id: MemberId::new_v7(),
         room_id: room.id.clone(),
         name: HUMAN_MEMBER_NAME.to_owned(),

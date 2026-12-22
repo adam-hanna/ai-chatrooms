@@ -12,7 +12,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoleDefault } from "../../bindings/RoleDefault";
 import { AgentDialog } from "../agentForm/AgentDialog";
 import { otherPromptBytes } from "../agentForm/promptSize";
-import { MODERATOR_PROMPT, MODERATOR_ROLE } from "../agentForm/rolePresets";
+import { MODERATOR_ABOUT, MODERATOR_PROMPT, MODERATOR_ROLE } from "../agentForm/rolePresets";
 import { moderatorForCreate, moderatorOf } from "../wizard/draft";
 import { takenNames } from "./AddAgent";
 import { BUILT_IN_DEFAULTS } from "./agentSettings";
@@ -57,6 +57,7 @@ export function newModerator(
       provider: providers.find((status) => status.usable)?.id ?? "",
       model: null,
       effort: null,
+      about: MODERATOR_ABOUT,
       prompt: MODERATOR_PROMPT,
       contextPolicy: null,
       compactThreshold: null,
