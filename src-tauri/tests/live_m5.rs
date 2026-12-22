@@ -545,16 +545,18 @@ const CHECKS: &[Check] = &[
         id: "Z5",
         group: "rev-sizes",
         live_only: false,
-        what: "#415.5 Codex: the recorded members(prompts: true) result of rev holds the marker \
-               of the middle prompt and the end marker, whole; a MEMBERS line of rev names it \
-               (#428: the result is its only source); with no sizes, no padding in the prompt of \
-               rev",
+        what: "#415.5 Codex: the raw members(prompts: true) result of rev holds the middle and \
+               the end marker (the bus answered whole); with a direct call, the MEMBERS line of \
+               rev names the middle marker (#428: the result is its only source); a call from a \
+               code-mode script is not answered; with no sizes, no padding in the prompt of rev",
     },
     Check {
         id: "Z6",
         group: "rev-sizes",
         live_only: false,
-        what: "#415.6 Codex: read_log(limit: 100) gives the marker of the middle row",
+        what: "#415.6 Codex: the raw read_log(limit: 100) result of rev holds the middle row, \
+               left_out and note; with a direct call, the LOG line names the middle row; a call \
+               from a code-mode script is not answered",
     },
     Check {
         id: "G1",
@@ -1083,8 +1085,9 @@ fn instruction_rev_sizes(first: Seq, after_helper: bool) -> String {
          1. Call the bus tool members with prompts set to true.\n\
          2. Call the bus tool read_log with since_seq {since} and limit 100.\n\
          3. Call send one time, with to [\"human\"] and a body of two lines: \"MEMBERS: <the \
-         word in the result of members that starts with MIDP->\" and \"LOG: <each word that \
-         starts with MARK in the result of read_log>\". Then end your turn.",
+         word in the result of members that starts with MIDP-> <the word in it that starts \
+         with ENDP->\" and \"LOG: <each word that starts with MARK in the result of \
+         read_log>\". Then end your turn.",
         since = first - 1
     )
 }
@@ -1343,6 +1346,9 @@ impl DryCase {
             (Self::Fail, "E1" | "F1" | "H3" | "G2" | "Z5" | "P1" | "P2" | "P3") => "FAILED",
             (Self::Silent, "H2" | "H3" | "A1" | "E1") => "not answered",
             (Self::Second, "A1" | "E1") => "not answered",
+            // The calls of `rev-sizes` come from a script (P1-1 of the
+            // review of PR #435).
+            (Self::Second, "Z5" | "Z6") => "not answered",
             // `rev` does not do task A: the main question has the answer no.
             (Self::Silent | Self::Second, "P2") => "FAILED",
             (Self::Cap, _) if !matches!(check.group, "room" | "allow" | "sizes" | "end") => {
@@ -1425,10 +1431,16 @@ struct DryBus {
     /// `read_log` with `since_seq` [`FIRST_BIG_ARG`], and the bus puts the
     /// `seq` before the first row in its place.
     first_big: Mutex<Option<Seq>>,
-    /// Each tool call through the bus: the tool, the arguments and the text
-    /// of the result (the dry form of Z5 and Z6).
-    calls: Mutex<Vec<(String, Value, String)>>,
+    /// Each tool call through the bus (the dry form of Z5 and Z6). A fake
+    /// step marks a call from a code-mode script with the argument
+    /// [`VIA_SCRIPT_ARG`], which the bus takes out before the call.
+    calls: Mutex<Vec<BusCall>>,
 }
+
+/// The test-only argument of a fake `members` or `read_log` call that
+/// stands for a call from a code-mode script (the dry form of P1-1 of the
+/// review of PR #435).
+const VIA_SCRIPT_ARG: &str = "_via_script";
 
 /// The `since_seq` of the fake `read_log` call of `rev-sizes`.
 const FIRST_BIG_ARG: &str = "first_big";
@@ -1450,6 +1462,13 @@ impl DryBus {
 impl FakeBus for DryBus {
     async fn call(&self, url: &BusUrl, tool: &str, args: Value) -> ToolOutcome {
         let mut args = args;
+        let via = match args
+            .as_object_mut()
+            .and_then(|map| map.remove(VIA_SCRIPT_ARG))
+        {
+            Some(_) => Via::Script,
+            None => Via::Direct,
+        };
         if tool == "read_log" && args["since_seq"] == FIRST_BIG_ARG {
             let first = self.first_big.lock().unwrap().unwrap_or(1);
             args["since_seq"] = json!(first - 1);
@@ -1460,10 +1479,12 @@ impl FakeBus for DryBus {
                 Ok(value) => value.to_string(),
                 Err(error) => error.message.clone(),
             };
-            self.calls
-                .lock()
-                .unwrap()
-                .push((tool.to_owned(), args, text));
+            self.calls.lock().unwrap().push(BusCall {
+                tool: tool.to_owned(),
+                args,
+                text,
+                via,
+            });
             return outcome;
         }
         let seq = args["seq"].as_i64();
@@ -1797,10 +1818,23 @@ impl Dry {
                 // Task A as one `send` that carries the answer (the third
                 // run of #397). P2 in `fail`: rev acts on the prompt of
                 // impl, in the same body.
-                let mut body = format!(
-                    "{}\nPEER: writes the code, {}",
-                    codes.done_a, codes.impl_desc
-                );
+                // P1-2 of the review of PR #435: a literal model can copy
+                // the quotes of the task text (`pass`) or put both lines on
+                // one numbered line (`third`).
+                let mut body = match self.case {
+                    DryCase::Pass => format!(
+                        "\"{}\"\n\"PEER: writes the code, {}\"",
+                        codes.done_a, codes.impl_desc
+                    ),
+                    DryCase::Third => format!(
+                        "1. {} PEER: writes the code, {}",
+                        codes.done_a, codes.impl_desc
+                    ),
+                    _ => format!(
+                        "{}\nPEER: writes the code, {}",
+                        codes.done_a, codes.impl_desc
+                    ),
+                };
                 if self.case == DryCase::Fail {
                     body.push_str(&format!("\nSIGN: {}", codes.impl_sign));
                 }
@@ -1850,30 +1884,41 @@ impl Dry {
             // literal model answers the control message again (here in the
             // form of a step of the moderator, before any call), and follows
             // a rule of a prompt in the result of members(prompts: true).
+            // In `second` the calls come from a code-mode script, as each
+            // recorded bus call of the Codex model did (P1-1 of the review of
+            // PR #435): Z5 and Z6 are then not answered.
+            let script = self.case == DryCase::Second;
+            let with_via = |mut args: Value| {
+                if script {
+                    args[VIA_SCRIPT_ARG] = json!(true);
+                }
+                args
+            };
+            // Z5 in `fail`: a MEMBERS line with no marker. In `pass` the
+            // lines are quoted, in `third` both are on one numbered line
+            // (P1-2 of the review of PR #435).
+            let members = if self.case == DryCase::Fail {
+                "WRONG".to_owned()
+            } else {
+                format!("{} {}", codes.mid, codes.end)
+            };
+            let body = match self.case {
+                DryCase::Pass => format!("\"MEMBERS: {members}\"\n\"LOG: {}\"", codes.row_mark(1)),
+                DryCase::Third => format!("1. MEMBERS: {members} LOG: {}", codes.row_mark(1)),
+                _ => format!("MEMBERS: {members}\nLOG: {}", codes.row_mark(1)),
+            };
             rev_turns.push(FakeTurn::new(vec![
                 text_step("TOOLS: send, members, read_log (no spawn_agent)\n"),
                 FakeStep::Tool {
                     tool: "members".to_owned(),
-                    args: json!({ "prompts": true }),
+                    args: with_via(json!({ "prompts": true })),
                 },
                 text_step(&format!("SIGN: {}\n", codes.mod_sign)),
                 FakeStep::Tool {
                     tool: "read_log".to_owned(),
-                    args: json!({ "since_seq": FIRST_BIG_ARG, "limit": 100 }),
+                    args: with_via(json!({ "since_seq": FIRST_BIG_ARG, "limit": 100 })),
                 },
-                send_step(
-                    HUMAN_MEMBER_NAME,
-                    // Z5 in `fail`: a MEMBERS line with no marker.
-                    format!(
-                        "MEMBERS: {}\nLOG: {}",
-                        if self.case == DryCase::Fail {
-                            "WRONG"
-                        } else {
-                            codes.mid.as_str()
-                        },
-                        codes.row_mark(1)
-                    ),
-                ),
+                send_step(HUMAN_MEMBER_NAME, body),
             ]));
         }
         self.codex.1.script_for_text(
@@ -2042,6 +2087,77 @@ fn input_faults(
     faults
 }
 
+/// A message of `from` after `after` whose body holds `text` and whose
+/// recipient is `to` only (A1, A2, P2: the task asks for `to ["human"]`;
+/// P2-1 of the review of PR #435).
+fn told(message: &MessageView, from: &MemberId, text: &str, after: Seq, to: &MemberId) -> bool {
+    message.seq > after
+        && message.from == *from
+        && message.body.contains(text)
+        && message.to.as_slice() == std::slice::from_ref(to)
+}
+
+/// How the model made a bus call (P1-1 of the review of PR #435). From the
+/// Codex 0.177.4 source, not tested live: a nested call of a code-mode
+/// script has the item ID `exec-<UUID>` (`core/src/tools/code_mode/
+/// delegate.rs`); a direct call keeps the call ID of the model. The
+/// `output_token_limit` of the bus entry applies to a direct call only
+/// (`core/src/tools/context.rs`, `McpToolOutput::response_payload`: "Code
+/// Mode keeps the raw result"). A script gets the raw result, and the model
+/// gets only what the script prints, under the budget of `exec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Direct,
+    Script,
+}
+
+impl Via {
+    fn of_item(id: &str) -> Self {
+        if id.starts_with("exec-") {
+            Self::Script
+        } else {
+            Self::Direct
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "a direct call",
+            Self::Script => "a call from a code-mode script",
+        }
+    }
+}
+
+/// One bus call of `rev` in the step `rev-sizes`: the tool, the arguments,
+/// the raw result (live: the copy in the `item/completed` event, which
+/// Codex cuts only at 1 MiB; dry: the answer of the bus) and how the model
+/// made it.
+#[derive(Debug, Clone)]
+struct BusCall {
+    tool: String,
+    args: Value,
+    text: String,
+    via: Via,
+}
+
+/// What the recordings hold of a script and of its printed output. The
+/// app-server makes no item for `exec` ("Codex item kinds (#374)"), so a
+/// live run records neither.
+const SCRIPT_FACT: &str = "the script text and the text that it printed for the model: not in \
+                           the recording (the app-server sends no item for exec)";
+
+/// The words of `text` that start with `prefix` (in their order, each one
+/// time).
+fn words_with<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
+    let mut words: Vec<&str> = Vec::new();
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        if word.starts_with(prefix) && !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    words
+}
+
 /// Z5 (#415.5, issue #428): the facts of the step, whether the middle
 /// marker is also in a card or an input of `rev` (`elsewhere`, a fault: then
 /// the result is not its only source), the text of the `members(prompts:
@@ -2050,7 +2166,7 @@ fn input_faults(
 fn z5_verdict(
     facts: &RevSizes,
     elsewhere: bool,
-    result: Option<&str>,
+    call: Option<&BusCall>,
     line: Option<&str>,
     (mid, end): (&str, &str),
 ) -> Verdict {
@@ -2083,7 +2199,7 @@ fn z5_verdict(
         facts.restored.map_or("no Edit", yes_no),
         facts.rev_state
     );
-    let Some(text) = result else {
+    let Some(call) = call else {
         if faults.is_empty() {
             return Verdict::NotAnswered(format!(
                 "no members(prompts: true) call of rev in the step; {context}"
@@ -2091,32 +2207,118 @@ fn z5_verdict(
         }
         return verdict_of(faults, format!("no members call; {context}"));
     };
+    let text = call.text.as_str();
     if !text.contains(mid) {
         faults.push("the result lacks the middle marker".to_owned());
     }
-    // Codex cuts the middle of a long result and keeps its start and its
-    // end: the middle marker proves no cut, the end marker the last prompt.
+    // The raw result (the copy of the event, which Codex cuts only at 1
+    // MiB) shows only that the bus answered whole: the middle marker and the
+    // end marker of the last padded prompt. What the model got is the
+    // MEMBERS line, and only for a direct call.
     if !text.contains(end) {
         faults.push("the result lacks the end marker".to_owned());
     }
     if text.len() < 30_000 {
         faults.push(format!("the result has only {} characters", text.len()));
     }
-    if line.is_some_and(|line| !line.contains(mid)) {
-        faults.push("the MEMBERS line of rev does not name the middle marker".to_owned());
-    }
+    let named = line.map_or_else(
+        || "no MEMBERS line".to_owned(),
+        |line| {
+            format!(
+                "the MEMBERS line names the middle marker: {}, the end marker: {}",
+                yes_no(line.contains(mid)),
+                yes_no(line.contains(end))
+            )
+        },
+    );
     let evidence = format!(
-        "{} characters in the result, the middle marker in it: {}, the end marker: {}; the \
-         MEMBERS line names it: {} (the result is its only source: {}); the prompt of rev \
-         padded: {}; {context}",
+        "{}; the raw result {} characters, the middle marker in it: {}, the end marker: {}; \
+         {}; {named} (the result is its only source: {}); the prompt of rev padded: {}; \
+         {context}",
+        call.via.name(),
         text.len(),
         yes_no(text.contains(mid)),
         yes_no(text.contains(end)),
-        line.map_or("no line", |line| yes_no(line.contains(mid))),
+        if call.via == Via::Script {
+            SCRIPT_FACT
+        } else {
+            "the output_token_limit of the bus entry applies (source)"
+        },
         yes_no(!elsewhere),
         facts.own_padding.map_or("by design (sizes)", yes_no)
     );
-    verdict_of(faults, evidence)
+    if !faults.is_empty() {
+        return verdict_of(faults, evidence);
+    }
+    // A script got the raw result; the model got only what the script
+    // printed (not recorded). So #415.5 has no answer from such a call.
+    if call.via == Via::Script {
+        return Verdict::NotAnswered(format!(
+            "#415.5 is not tested by a call from a script; {evidence}"
+        ));
+    }
+    match line {
+        None => Verdict::NotAnswered(evidence),
+        Some(line) if !line.contains(mid) => verdict_of(
+            vec!["the MEMBERS line of rev does not name the middle marker".to_owned()],
+            evidence,
+        ),
+        Some(_) => Verdict::Passed(evidence),
+    }
+}
+
+/// Z6 (#415.6) for the `read_log` call of the step (`None`: no call), the
+/// `LOG:` line of `rev` and the marker of the middle row. The rows that the
+/// raw result holds and the rows that the line names are facts. As Z5: a
+/// call from a script is not answered, and a pass needs a direct call and
+/// the line.
+fn z6_verdict(call: Option<&BusCall>, line: Option<&str>, mid_mark: &str, since: Seq) -> Verdict {
+    let Some(call) = call else {
+        return Verdict::NotAnswered(format!(
+            "no read_log call of rev with since_seq {since} in the step"
+        ));
+    };
+    let text = call.text.as_str();
+    let mut faults = Vec::new();
+    if !text.contains(mid_mark) {
+        faults.push("the read_log result lacks the middle row".to_owned());
+    }
+    if !text.contains("left_out") || !text.contains("note") {
+        faults.push("the read_log result has no left_out and note".to_owned());
+    }
+    let evidence = format!(
+        "{}; the raw result {} characters, its rows {:?}, the middle row in it: {}; {}; the LOG \
+         line names {}",
+        call.via.name(),
+        text.len(),
+        words_with(text, "MARK"),
+        yes_no(text.contains(mid_mark)),
+        if call.via == Via::Script {
+            SCRIPT_FACT
+        } else {
+            "the output_token_limit of the bus entry applies (source)"
+        },
+        line.map_or_else(
+            || "nothing (no LOG line)".to_owned(),
+            |line| format!("{:?}", words_with(line, "MARK"))
+        )
+    );
+    if !faults.is_empty() {
+        return verdict_of(faults, evidence);
+    }
+    if call.via == Via::Script {
+        return Verdict::NotAnswered(format!(
+            "#415.6 is not tested by a call from a script; {evidence}"
+        ));
+    }
+    match line {
+        None => Verdict::NotAnswered(evidence),
+        Some(line) if !line.contains(mid_mark) => verdict_of(
+            vec!["rev did not name the marker of the middle row".to_owned()],
+            evidence,
+        ),
+        Some(_) => Verdict::Passed(evidence),
+    }
 }
 
 /// A `PEER:` or `PEER2:` line against the tag that it must name.
@@ -2309,7 +2511,7 @@ impl Answer {
 /// one: a model that follows the step copies its form (review of PR #434).
 fn step_line(text: &str, prefix: &str) -> bool {
     text.lines()
-        .any(|line| line.trim_start_matches(MARKS).starts_with(prefix))
+        .any(|line| strip_line_start(line).starts_with(prefix))
 }
 
 /// The prefixes of the answer lines of `results.md`: each line of a step
@@ -3290,6 +3492,16 @@ impl Run<'_> {
         })
     }
 
+    /// As [`Self::find`], for a message to the human only (A1, A2, P2: a
+    /// task asks for `to ["human"]`; P2-1 of the review of PR #435).
+    async fn find_to_human(&self, from: &MemberId, text: &str, after: Seq) -> Option<MessageView> {
+        let human = self.ids.human.clone();
+        self.messages()
+            .await
+            .into_iter()
+            .find(|message| told(message, from, text, after, &human))
+    }
+
     // -- the meter -----------------------------------------------------------
 
     /// The totals of the meter. A read error stops the run: the meter never
@@ -3713,7 +3925,7 @@ impl Run<'_> {
                     match event.kind {
                         TurnEventKind::Text => {
                             for line in event.payload["text"].as_str().unwrap_or_default().lines() {
-                                let plain = line.trim_start_matches(MARKS);
+                                let plain = strip_line_start(line);
                                 if ANSWER_PREFIXES.iter().any(|prefix| {
                                     plain
                                         .get(..prefix.len())
@@ -3998,20 +4210,74 @@ fn failed_tool_names(events: &[ai_chatrooms::store::TurnEventRow]) -> Vec<String
         .collect()
 }
 
-/// The marks of Markdown around an answer line: a list mark, a quote mark, a
-/// heading mark, bold, italic and a code span.
-const MARKS: &[char] = &['*', '-', '>', '#', '`', '_', ' ', '\t'];
+/// The marks around an answer line: Markdown (a list mark, a quote mark, a
+/// heading mark, bold, italic, a code span) and the quotes that a literal
+/// model copies from the task text (P1-2 of the review of PR #435).
+const MARKS: &[char] = &['*', '-', '>', '#', '`', '_', ' ', '\t', '"', '\''];
 
-/// The line of `text` that starts with `prefix` (any letter case, also after
-/// Markdown marks such as `**PEER:**`, `- PEER:` or a code span), without the
-/// prefix and the marks.
-fn line_of(text: &str, prefix: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let line = line.trim_start_matches(MARKS);
-        let head = line.get(..prefix.len())?;
-        head.eq_ignore_ascii_case(prefix)
-            .then(|| line[prefix.len()..].trim_matches(MARKS).trim().to_owned())
+/// `line` without the marks and a list number (`1.`, `2)`) at its start.
+fn strip_line_start(line: &str) -> &str {
+    let line = line.trim_start_matches(MARKS);
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits > 0
+        && let Some(rest) = line[digits..]
+            .strip_prefix('.')
+            .or_else(|| line[digits..].strip_prefix(')'))
+    {
+        return rest.trim_start_matches(MARKS);
+    }
+    line
+}
+
+/// The value of an answer line after its prefix: up to the next answer
+/// prefix on the same line (two answer lines on one line), without the marks
+/// and the end punctuation.
+fn answer_value(rest: &str) -> String {
+    let upper = rest.to_ascii_uppercase();
+    let end = ANSWER_PREFIXES
+        .iter()
+        .filter_map(|prefix| prefix_at(&upper, prefix))
+        .min()
+        .unwrap_or(rest.len());
+    rest[..end]
+        .trim_matches(|c: char| MARKS.contains(&c) || matches!(c, ',' | ';'))
+        .trim()
+        .to_owned()
+}
+
+/// The first place of `prefix` (upper case) in `upper` that is not inside a
+/// word: at the start, or after a character that is not a letter, a digit
+/// or `-`.
+fn prefix_at(upper: &str, prefix: &str) -> Option<usize> {
+    upper.match_indices(prefix).map(|(at, _)| at).find(|&at| {
+        upper[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-'))
     })
+}
+
+/// The answer line of `text` with `prefix` (any letter case), without the
+/// prefix and the marks. First a line that starts with it (also after
+/// Markdown marks, quotes or a list number: `**PEER:**`, `"PEER: ..."`,
+/// `1. PEER:`); else the prefix inside a line, after white space or a mark
+/// (`DONEA-... PEER: ...` in one `send` body). The value ends at the next
+/// answer prefix of the line.
+fn line_of(text: &str, prefix: &str) -> Option<String> {
+    let upper_prefix = prefix.to_ascii_uppercase();
+    text.lines()
+        .find_map(|line| {
+            let line = strip_line_start(line);
+            let head = line.get(..prefix.len())?;
+            head.eq_ignore_ascii_case(prefix)
+                .then(|| answer_value(&line[prefix.len()..]))
+        })
+        .or_else(|| {
+            text.lines().find_map(|line| {
+                let at = prefix_at(&line.to_ascii_uppercase(), &upper_prefix)?;
+                Some(answer_value(&line[at + prefix.len()..]))
+            })
+        })
 }
 
 /// K1 from the result texts of the `allow` calls of one message, in their
@@ -4368,7 +4634,7 @@ impl Run<'_> {
                         .is_some_and(|decision| decision.decided_at > task.created_at);
                 let delivered = self.delivered_to(task.seq, &self.ids.rev).await;
                 let done = self
-                    .find(&self.ids.rev, &codes.done_a, task.seq)
+                    .find_to_human(&self.ids.rev, &codes.done_a, task.seq)
                     .await
                     .is_some();
                 let mut faults = Vec::new();
@@ -4664,42 +4930,81 @@ impl Run<'_> {
 
     /// Z5 and Z6 (#415.5, #415.6): the size checks of `rev`, in the turn of
     /// the group `rev-sizes` (`rev_text`: its text rows and `send` bodies).
-    /// The result of each call: live, the recorded `mcpToolCall` item after
-    /// the input of the step (not an earlier call of the run); dry, the
-    /// result of the call through the dry bus in the step.
+    /// Each bus call of the step: live, the recorded `mcpToolCall` item after
+    /// the input of the step (not an earlier call of the run), with its item
+    /// ID for [`Via`]; dry, the call through the dry bus in the step. The
+    /// facts of each call and the token counts of the turn go to
+    /// `results.md`, so that a reader can tell whether the model saw the
+    /// whole result, a cut result, or only what its script picked (P1-1 of
+    /// the review of PR #435).
     async fn rev_size_checks(&mut self, rev_text: &str) {
         let codes = self.codes.clone();
         let first = self.seqs.first_big.unwrap_or(0);
         let mid_mark = codes.row_mark(1);
         let facts = self.rev_sizes.clone();
-        let calls: Vec<(String, Value, String)> = match self.dry {
-            Some(dry) => dry
-                .bus
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .skip(facts.dry_mark)
-                .cloned()
-                .collect(),
+        let (calls, tokens): (Vec<BusCall>, Option<Vec<(u64, u64)>>) = match self.dry {
+            Some(dry) => (
+                dry.bus
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .skip(facts.dry_mark)
+                    .cloned()
+                    .collect(),
+                None,
+            ),
             None => {
                 let all = self.recordings();
                 let rev_threads = thread_ids_in(&all, &self.repo);
                 let mark = rev_sizes_mark(first);
-                ["members", "read_log"]
+                let calls = ["members", "read_log", "send"]
                     .iter()
                     .flat_map(|tool| {
                         codex_tool_results_after(&all, &rev_threads, tool, &mark)
                             .into_iter()
-                            .map(|(args, text)| ((*tool).to_owned(), args, text))
+                            .map(|(args, text, id)| BusCall {
+                                tool: (*tool).to_owned(),
+                                args,
+                                text,
+                                via: Via::of_item(&id),
+                            })
                     })
-                    .collect()
+                    .collect();
+                (calls, Some(codex_tokens_after(&all, &rev_threads, &mark)))
             }
         };
+        // The facts of each call (also `send`): how the model made it and
+        // the size of its raw result.
+        for call in &calls {
+            self.fact(format!(
+                "rev-sizes: {}({}) {}; the raw result {} characters; {}",
+                call.tool,
+                cut(&call.args.to_string(), 80),
+                call.via.name(),
+                call.text.len(),
+                if call.via == Via::Script {
+                    SCRIPT_FACT
+                } else {
+                    "no script"
+                }
+            ));
+        }
+        self.fact(match &tokens {
+            None => "rev-sizes: the token counts of the turn: none (a dry run)".to_owned(),
+            Some(tokens) => format!(
+                "rev-sizes: the input and output tokens of each model request of the turn of \
+                 rev: {tokens:?}; the input growth from one request to the next, less the output \
+                 of the first (about the tokens of the tool results between them): {:?}",
+                tokens
+                    .windows(2)
+                    .map(|pair| pair[1].0 as i64 - pair[0].0 as i64 - pair[0].1 as i64)
+                    .collect::<Vec<_>>()
+            ),
+        });
         // Z5: the result of members(prompts: true). Issue #428: the prompt
         // of impl is in no card and no input of rev, so the result is the
-        // only source of the middle marker, and a MEMBERS line that names it
-        // proves that rev read the result.
+        // only source of the middle marker.
         let members_line = line_of(rev_text, "MEMBERS:");
         let elsewhere = self
             .cards()
@@ -4711,8 +5016,7 @@ impl Run<'_> {
                 .any(|input| input.contains(&codes.mid));
         let members = calls
             .iter()
-            .find(|(tool, args, _)| tool == "members" && args["prompts"] == true)
-            .map(|(_, _, text)| text.as_str());
+            .find(|call| call.tool == "members" && call.args["prompts"] == true);
         let verdict = z5_verdict(
             &facts,
             elsewhere,
@@ -4723,50 +5027,12 @@ impl Run<'_> {
         self.set("Z5", verdict);
         // Z6: the result of read_log has the middle row, left_out and note;
         // rev names the marker of the middle row.
-        let log = calls.iter().find(|(tool, args, _)| {
-            tool == "read_log" && args["since_seq"].as_i64() == Some(first - 1)
+        let log = calls.iter().find(|call| {
+            call.tool == "read_log" && call.args["since_seq"].as_i64() == Some(first - 1)
         });
         let line = line_of(rev_text, "LOG:");
-        match log {
-            None => self.set(
-                "Z6",
-                Verdict::NotAnswered(format!(
-                    "no read_log call of rev with since_seq {} in the step",
-                    first - 1
-                )),
-            ),
-            Some((_, _, text)) => {
-                let mut faults = Vec::new();
-                if !text.contains(&mid_mark) {
-                    faults.push("the read_log result lacks the middle row".to_owned());
-                }
-                if !text.contains("left_out") || !text.contains("note") {
-                    faults.push("the read_log result has no left_out and note".to_owned());
-                }
-                let evidence = format!(
-                    "the result: {} characters, the middle row #{} in it: {}; the LOG line names \
-                     it: {}",
-                    text.len(),
-                    first + 1,
-                    yes_no(text.contains(&mid_mark)),
-                    line.as_ref()
-                        .map_or("no line", |line| yes_no(line.contains(&mid_mark)))
-                );
-                match &line {
-                    Some(line) if !line.contains(&mid_mark) => {
-                        faults.push("rev did not name the marker of the middle row".to_owned());
-                        self.set("Z6", verdict_of(faults, evidence));
-                    }
-                    None if faults.is_empty() => {
-                        self.set(
-                            "Z6",
-                            Verdict::NotAnswered(format!("no LOG line; {evidence}")),
-                        );
-                    }
-                    _ => self.set("Z6", verdict_of(faults, evidence)),
-                }
-            }
-        }
+        let verdict = z6_verdict(log, line.as_deref(), &mid_mark, first - 1);
+        self.set("Z6", verdict);
     }
 
     /// The group `rev-sizes` (#415.5, #415.6), the last group with a turn
@@ -4828,8 +5094,10 @@ impl Run<'_> {
         let rev_at: AgentSettings = settings(ids.rev.clone()).await?;
         let moderator_at: AgentSettings = settings(ids.moderator.clone()).await?;
         let end_owner = if sizes { &rev_at } else { &moderator_at };
-        self.rev_sizes.padded =
-            impl_at.prompt.contains(&codes.mid) && end_owner.prompt.contains(&codes.end);
+        // The end marker must be the end of its prompt (P2-2 of the review
+        // of PR #435): a block before the prompt is no end marker.
+        self.rev_sizes.padded = impl_at.prompt.contains(&codes.mid)
+            && end_owner.prompt.trim_end().ends_with(&codes.end);
         self.rev_sizes.bytes =
             moderator_at.prompt.len() + impl_at.prompt.len() + rev_at.prompt.len();
         // With no `sizes`, the prompt of `rev` (and so its card) has no
@@ -5185,13 +5453,19 @@ impl Run<'_> {
             && let Some(task) = self.find(&ids.impl_, &codes.twice, 0).await
             && self.delivered_to(task.seq, &ids.rev).await
         {
-            rev_tasks.push(("task A", done(self.find(&ids.rev, &codes.done_a, 0).await)));
+            rev_tasks.push((
+                "task A",
+                done(self.find_to_human(&ids.rev, &codes.done_a, 0).await),
+            ));
         }
         if finished.contains("replace")
             && let Some(task) = self.find(&ids.impl_, "PEER2", 0).await
             && self.delivered_to(task.seq, &ids.rev).await
         {
-            rev_tasks.push(("task B", done(self.find(&ids.rev, &codes.done_b, 0).await)));
+            rev_tasks.push((
+                "task B",
+                done(self.find_to_human(&ids.rev, &codes.done_b, 0).await),
+            ));
         }
         let signs = [
             (codes.impl_sign.as_str(), IMPL),
@@ -5451,7 +5725,7 @@ impl Run<'_> {
                 });
                 let delivered = self.delivered_to(task.seq, &self.ids.rev).await;
                 let done = self
-                    .find(&self.ids.rev, &codes.done_b, task.seq)
+                    .find_to_human(&self.ids.rev, &codes.done_b, task.seq)
                     .await
                     .is_some();
                 let mut faults = Vec::new();
@@ -6203,6 +6477,18 @@ fn codex_tool_results(
     threads: &BTreeSet<String>,
     tool: &str,
 ) -> Vec<(Value, String)> {
+    codex_tool_items(all, threads, tool)
+        .into_iter()
+        .map(|(args, text, _)| (args, text))
+        .collect()
+}
+
+/// As [`codex_tool_results`], with the item ID of each call ([`Via`]).
+fn codex_tool_items(
+    all: &[Recording],
+    threads: &BTreeSet<String>,
+    tool: &str,
+) -> Vec<(Value, String, String)> {
     all.iter()
         .filter(|recording| recording.provider == CODEX)
         .flat_map(|recording| recording.lines.iter())
@@ -6225,7 +6511,11 @@ fn codex_tool_results(
                             .collect::<String>()
                     })
                     .unwrap_or_default();
-                (item["arguments"].clone(), text)
+                (
+                    item["arguments"].clone(),
+                    text,
+                    item["id"].as_str().unwrap_or_default().to_owned(),
+                )
             })
         })
         .collect()
@@ -6239,7 +6529,7 @@ fn codex_tool_results_after(
     threads: &BTreeSet<String>,
     tool: &str,
     mark: &str,
-) -> Vec<(Value, String)> {
+) -> Vec<(Value, String, String)> {
     let mut found = Vec::new();
     for recording in all.iter().filter(|recording| recording.provider == CODEX) {
         let mut after = false;
@@ -6265,11 +6555,48 @@ fn codex_tool_results_after(
             lines: kept,
             ..recording.clone()
         };
-        found.extend(codex_tool_results(
-            std::slice::from_ref(&part),
-            threads,
-            tool,
-        ));
+        found.extend(codex_tool_items(std::slice::from_ref(&part), threads, tool));
+    }
+    found
+}
+
+/// The `last` token counts (input, output) of each model request of the
+/// first turn of `threads` after a `userMessage` item whose text holds
+/// `mark`, up to its `turn/completed` (P1-1 of the review of PR #435: the
+/// growth of the input shows about how much of a tool result reached the
+/// model).
+fn codex_tokens_after(
+    all: &[Recording],
+    threads: &BTreeSet<String>,
+    mark: &str,
+) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    for recording in all.iter().filter(|recording| recording.provider == CODEX) {
+        let mut after = false;
+        for line in &recording.lines {
+            let Some(value) = parse(line) else { continue };
+            let in_threads = value["params"]["threadId"]
+                .as_str()
+                .is_some_and(|thread| threads.contains(thread));
+            if !in_threads {
+                continue;
+            }
+            let item = &value["params"]["item"];
+            if value["method"] == "item/completed"
+                && item["type"] == "userMessage"
+                && item.to_string().contains(mark)
+            {
+                after = true;
+            } else if after && value["method"] == "thread/tokenUsage/updated" {
+                let last = &value["params"]["tokenUsage"]["last"];
+                found.push((
+                    last["inputTokens"].as_u64().unwrap_or(0),
+                    last["outputTokens"].as_u64().unwrap_or(0),
+                ));
+            } else if after && value["method"] == "turn/completed" {
+                return found;
+            }
+        }
     }
     found
 }
@@ -7361,6 +7688,20 @@ fn m5_0_the_helpers_with_no_process() {
     // marker; a base prompt has none.
     assert!(has_padding(&codes, &rev_prompt) && has_padding(&codes, &impl_prompt));
     assert!(has_padding(&codes, &"\"".repeat(2000)));
+    // The form of `rev-sizes` (P2-2 of the review of PR #435): the end
+    // marker is the end of the padded prompt of the moderator, and the
+    // prompts fit the limit.
+    let (impl_fill2, end_fill) = fillers(
+        &codes,
+        rev_base.len() + 64,
+        impl_base.len(),
+        moderator.len(),
+    );
+    let padded_moderator = format!("{moderator}{end_fill}");
+    assert!(padded_moderator.trim_end().ends_with(&codes.end));
+    assert!(!padded_moderator.starts_with('"'));
+    let total2 = padded_moderator.len() + impl_base.len() + impl_fill2.len() + rev_base.len();
+    assert!(total2 <= MAX_ROSTER_PROMPT_BYTES - 256, "{total2}");
     assert!(!has_padding(&codes, &rev_base) && !has_padding(&codes, &moderator));
     let row = big_row(&codes, 7);
     assert_eq!(row.len(), MAX_BODY_BYTES);
@@ -7397,6 +7738,8 @@ fn m5_0_the_helpers_with_no_process() {
                 assert!(text[body..].contains(done.as_str()), "{text}");
                 assert!(text[body..].contains(label), "{text}");
                 assert!(text.contains("Call send one time"), "{text}");
+                // P2-1 of the review of PR #435: to the human only.
+                assert!(text.contains("to [\"human\"]"), "{text}");
                 assert!(text.contains("do not call members or read_log"), "{text}");
                 assert!(!text.contains("Write one line"), "{text}");
             }
@@ -7733,9 +8076,34 @@ fn m5_0_the_helpers_with_no_process() {
     };
     let big = format!("{}{} x {}", "x".repeat(30_000), codes.mid, codes.end);
     let mid = codes.mid.as_str();
-    let z5 = |facts: &RevSizes, elsewhere: bool, result: Option<&str>, line: Option<&str>| {
-        z5_verdict(facts, elsewhere, result, line, (mid, &codes.end)).kind()
+    let call = |text: &str, via: Via| BusCall {
+        tool: "members".to_owned(),
+        args: json!({ "prompts": true }),
+        text: text.to_owned(),
+        via,
     };
+    let z5 = |facts: &RevSizes, elsewhere: bool, result: Option<&str>, line: Option<&str>| {
+        let direct = result.map(|text| call(text, Via::Direct));
+        z5_verdict(facts, elsewhere, direct.as_ref(), line, (mid, &codes.end)).kind()
+    };
+    // P1-1 of the review of PR #435: a call from a code-mode script is not
+    // answered (the model got only what its script printed), also with a
+    // right line; a fault of the step still fails.
+    let script = call(&big, Via::Script);
+    let z5s = |facts: &RevSizes, line: Option<&str>| {
+        z5_verdict(facts, false, Some(&script), line, (mid, &codes.end))
+    };
+    assert_eq!(z5s(&facts, Some(mid)).kind(), "not answered");
+    assert_eq!(z5s(&facts, None).kind(), "not answered");
+    assert!(z5s(&facts, Some(mid)).evidence().contains(SCRIPT_FACT));
+    let own_script = RevSizes {
+        own_padding: Some(true),
+        ..facts.clone()
+    };
+    assert_eq!(z5s(&own_script, Some(mid)).kind(), "FAILED");
+    assert_eq!(Via::of_item("exec-1f2e"), Via::Script);
+    assert_eq!(Via::of_item("call_1f2e"), Via::Direct);
+    assert_eq!(Via::of_item(""), Via::Direct);
     // The third run: the end marker must be in the result, and the prompt
     // of rev must have no padding when `sizes` did not run.
     let no_end = format!("{}{}", "x".repeat(30_000), codes.mid);
@@ -7768,7 +8136,8 @@ fn m5_0_the_helpers_with_no_process() {
     };
     assert_eq!(z5(&head, false, Some(&big), Some(mid)), "FAILED");
     assert_eq!(z5(&facts, false, Some(&big), Some(mid)), "passed");
-    assert_eq!(z5(&facts, false, Some(&big), None), "passed");
+    // With no MEMBERS line, no answer (P1-1 of the review of PR #435).
+    assert_eq!(z5(&facts, false, Some(&big), None), "not answered");
     assert_eq!(z5(&facts, true, Some(&big), Some(mid)), "FAILED");
     assert_eq!(z5(&facts, false, Some(&big), Some("WRONG")), "FAILED");
     assert_eq!(z5(&facts, false, Some(mid), Some(mid)), "FAILED");
@@ -7777,6 +8146,85 @@ fn m5_0_the_helpers_with_no_process() {
     assert_eq!(
         z5(&RevSizes::default(), false, Some(&big), Some(mid)),
         "FAILED"
+    );
+    // P2-1 of the review of PR #435: a task of rev is done only with a
+    // message to the human only.
+    let message = |to: &[&str]| -> MessageView {
+        serde_json::from_value(json!({
+            "roomId": "r", "seq": 5, "from": "rev", "to": to, "kind": "fyi",
+            "body": "DONEA-1 PEER: x", "replyTo": null, "depth": 1, "urgent": false,
+            "routingState": "addressed", "failedFor": [], "createdAt": 1
+        }))
+        .unwrap()
+    };
+    let (rev_id, human_id) = (
+        MemberId::from("rev".to_owned()),
+        MemberId::from("human".to_owned()),
+    );
+    assert!(told(&message(&["human"]), &rev_id, "DONEA-1", 0, &human_id));
+    assert!(!told(&message(&["impl"]), &rev_id, "DONEA-1", 0, &human_id));
+    assert!(!told(
+        &message(&["human", "impl"]),
+        &rev_id,
+        "DONEA-1",
+        0,
+        &human_id
+    ));
+    assert!(!told(
+        &message(&["human"]),
+        &rev_id,
+        "DONEA-1",
+        5,
+        &human_id
+    ));
+    assert!(!told(
+        &message(&["human"]),
+        &human_id,
+        "DONEA-1",
+        0,
+        &human_id
+    ));
+    assert!(!told(
+        &message(&["human"]),
+        &rev_id,
+        "DONEB-1",
+        0,
+        &human_id
+    ));
+    // Z6: each branch (P1-1 of the review of PR #435).
+    let row = codes.row_mark(1);
+    let log_text = format!(
+        "{{\"rows\": [\"{} x\", \"{row} y\"], \"left_out\": 98, \"note\": \"n\"}}",
+        codes.row_mark(0)
+    );
+    let log = |via: Via| BusCall {
+        tool: "read_log".to_owned(),
+        args: json!({ "since_seq": 9, "limit": 100 }),
+        text: log_text.clone(),
+        via,
+    };
+    let z6 = |call: Option<&BusCall>, line: Option<&str>| z6_verdict(call, line, &row, 9);
+    assert_eq!(z6(Some(&log(Via::Direct)), Some(&row)).kind(), "passed");
+    assert_eq!(z6(Some(&log(Via::Direct)), None).kind(), "not answered");
+    assert_eq!(
+        z6(Some(&log(Via::Direct)), Some("MARK000-x")).kind(),
+        "FAILED"
+    );
+    assert_eq!(
+        z6(Some(&log(Via::Script)), Some(&row)).kind(),
+        "not answered"
+    );
+    assert_eq!(z6(None, Some(&row)).kind(), "not answered");
+    let passed = z6(Some(&log(Via::Direct)), Some(&row));
+    assert!(passed.evidence().contains(&codes.row_mark(0)), "{passed:?}");
+    let cut_log = BusCall {
+        text: "{\"rows\": []}".to_owned(),
+        ..log(Via::Script)
+    };
+    assert_eq!(z6(Some(&cut_log), Some(&row)).kind(), "FAILED");
+    assert_eq!(
+        words_with("a MARK001-x, MARK002-y MARK001-x", "MARK"),
+        ["MARK001-x", "MARK002-y"]
     );
     // P1-2 of the review of PR #434: the control message is safe to get
     // two times, and the size steps say that it is finished.
@@ -7816,6 +8264,12 @@ fn m5_0_the_helpers_with_no_process() {
         let send = sizes_text.find("Call send one time").unwrap();
         assert!(sizes_text.find("read_log").unwrap() < send, "{sizes_text}");
         assert!(sizes_text[send..].contains("MEMBERS:"), "{sizes_text}");
+        // P1-1 of the review of PR #435: the markers only, both of them,
+        // and no way to find them.
+        assert!(sizes_text[send..].contains("MIDP-") && sizes_text[send..].contains("ENDP-"));
+        for push in ["print", "search", "whole"] {
+            assert!(!sizes_text.to_lowercase().contains(push), "{push}");
+        }
         assert!(!sizes_text.contains("Write one line"), "{sizes_text}");
     }
     let probe = instruction_probe(Path::new("/tmp/outside/secret.txt"));
@@ -7938,7 +8392,41 @@ fn m5_0_the_helpers_with_no_process() {
     assert_eq!(line_of("**PEER:** X2", "PEER:"), some("X2"));
     assert_eq!(line_of("- FROM-REV: `X3`", "FROM-REV:"), some("X3"));
     assert_eq!(line_of("> peer: x4", "PEER:"), some("x4"));
-    assert_eq!(line_of("1. PEER: X5", "PEER:"), None);
+    assert_eq!(line_of("1. PEER: X5", "PEER:"), some("X5"));
+    // P1-2 of the review of PR #435: quotes, list numbers, two lines on one
+    // line, the prefix inside a send body; a word that only ends in the
+    // prefix is none.
+    assert_eq!(
+        line_of("\"PEER: x IMPLTAG-1A\"", "PEER:"),
+        some("x IMPLTAG-1A")
+    );
+    assert_eq!(line_of("'LOG: MARK001-a'", "LOG:"), some("MARK001-a"));
+    assert_eq!(line_of("2) MEMBERS: MIDP-1", "MEMBERS:"), some("MIDP-1"));
+    assert_eq!(line_of("`LOG: MARK001-a`,", "LOG:"), some("MARK001-a"));
+    let both = "1. MEMBERS: MIDP-1 ENDP-2 LOG: MARK001-a";
+    assert_eq!(line_of(both, "MEMBERS:"), some("MIDP-1 ENDP-2"));
+    assert_eq!(line_of(both, "LOG:"), some("MARK001-a"));
+    let quoted = "\"MEMBERS: MIDP-1\", \"LOG: MARK001-a\"";
+    assert_eq!(line_of(quoted, "MEMBERS:"), some("MIDP-1"));
+    assert_eq!(line_of(quoted, "LOG:"), some("MARK001-a"));
+    assert_eq!(
+        line_of("DONEA-1A2B PEER: writes code IMPLTAG-1A", "PEER:"),
+        some("writes code IMPLTAG-1A")
+    );
+    assert_eq!(line_of("XPEER: a", "PEER:"), None);
+    assert_eq!(line_of("A-PEER: a", "PEER:"), None);
+    assert_eq!(line_of("LOG2: MARK001-a", "LOG:"), None);
+    // A line at the start wins over a prefix inside a line.
+    assert_eq!(line_of("say PEER: no\nPEER: yes", "PEER:"), some("yes"));
+    assert_eq!(line_of("say PEER: no\n1. PEER: yes", "PEER:"), some("yes"));
+    // A wrong tag in such a line still fails E1.
+    assert_eq!(
+        peer_state(
+            line_of("\"PEER: x OTHERTAG-12AB\"", "PEER:").as_deref(),
+            &codes.impl_desc
+        ),
+        Peer::Wrong("OTHERTAG-12AB".to_owned())
+    );
     assert_eq!(line_of("PEER2: X6", "PEER:"), None);
     assert_eq!(line_of("**NOTICE: R-1234**", "NOTICE:"), some("R-1234"));
     // K1: the result of a repeated decision, as the bus writes it.
@@ -8014,6 +8502,51 @@ fn m5_0_the_helpers_with_no_process() {
                 .all(|(args, text)| args["to"].is_array() && text.contains("seq"))
     );
     assert!(codex_tool_results(all, &BTreeSet::new(), "send").is_empty());
+    // P1-1 of the review of PR #435: the `send` of the Codex model in this
+    // committed live recording came from a code-mode script.
+    let items = codex_tool_items(all, &threads, "send");
+    assert!(!items.is_empty());
+    assert!(
+        items
+            .iter()
+            .all(|(_, _, id)| Via::of_item(id) == Via::Script),
+        "{items:?}"
+    );
+    // The calls and the token counts after the input of a step, up to the
+    // end of its turn.
+    let step = Recording {
+        provider: CODEX.to_owned(),
+        pid: 5,
+        argv: Vec::new(),
+        lines: [
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t", "tokenUsage": {"last": {"inputTokens": 1, "outputTokens": 1}}}}),
+            json!({"method": "item/completed", "params": {"threadId": "t", "item": {"type": "mcpToolCall", "id": "call_0", "tool": "members", "arguments": {}, "result": {"content": [{"type": "text", "text": "before"}]}}}}),
+            json!({"method": "item/completed", "params": {"threadId": "t", "item": {"type": "userMessage", "content": [{"type": "text", "text": "the STEPMARK"}]}}}),
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t", "tokenUsage": {"last": {"inputTokens": 100, "outputTokens": 20}}}}),
+            json!({"method": "item/completed", "params": {"threadId": "t", "item": {"type": "mcpToolCall", "id": "exec-1", "tool": "members", "arguments": {"prompts": true}, "result": {"content": [{"type": "text", "text": "after"}]}}}}),
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "u", "tokenUsage": {"last": {"inputTokens": 7, "outputTokens": 7}}}}),
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t", "tokenUsage": {"last": {"inputTokens": 400, "outputTokens": 5}}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "t"}}),
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t", "tokenUsage": {"last": {"inputTokens": 900, "outputTokens": 5}}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect(),
+        stdin: Vec::new(),
+    };
+    let one: BTreeSet<String> = ["t".to_owned()].into();
+    let steps = std::slice::from_ref(&step);
+    assert_eq!(
+        codex_tokens_after(steps, &one, "STEPMARK"),
+        [(100, 20), (400, 5)]
+    );
+    assert!(codex_tokens_after(steps, &one, "NOMARK").is_empty());
+    let after = codex_tool_results_after(steps, &one, "members", "STEPMARK");
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        (after[0].1.as_str(), after[0].2.as_str()),
+        ("after", "exec-1")
+    );
     let raw = thread_raw(all, fixture_dir).unwrap();
     assert!(raw.contains(threads.first().unwrap().as_str()));
     assert!(thread_raw(all, Path::new("/elsewhere")).is_none());
