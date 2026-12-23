@@ -5197,6 +5197,8 @@ struct SettingsPick {
     short_timeout: bool,
     /// M5: an index into the values of `waiting_per_agent`.
     waiting: u8,
+    /// Issue #447: an index into the values of `moderator_turns_per_hour`.
+    moderator: u8,
 }
 
 fn settings_of(pick: SettingsPick) -> RoomSettings {
@@ -5218,7 +5220,7 @@ fn settings_of(pick: SettingsPick) -> RoomSettings {
         turn_budget: at(&budgets, pick.budget),
         duplicate_window_secs: if pick.duplicate { 60 } else { 0 },
         routing_timeout_secs: if pick.short_timeout { 30 } else { 300 },
-        moderator_turns_per_hour: Some(120),
+        moderator_turns_per_hour: at(&[Some(120), Some(120), Some(120), None], pick.moderator),
         waiting_per_agent: at(&[Some(1), Some(2), Some(5), Some(50), None], pick.waiting),
     }
 }
@@ -5630,9 +5632,19 @@ fn settings_pick() -> impl Strategy<Value = SettingsPick> {
         any::<bool>(),
         any::<bool>(),
         any::<u8>(),
+        any::<u8>(),
     )
         .prop_map(
-            |(depth_cap, turns, concurrent, budget, duplicate, short_timeout, waiting)| {
+            |(
+                depth_cap,
+                turns,
+                concurrent,
+                budget,
+                duplicate,
+                short_timeout,
+                waiting,
+                moderator,
+            )| {
                 SettingsPick {
                     depth_cap,
                     turns,
@@ -5641,6 +5653,7 @@ fn settings_pick() -> impl Strategy<Value = SettingsPick> {
                     duplicate,
                     short_timeout,
                     waiting,
+                    moderator,
                 }
             },
         )
@@ -11655,6 +11668,7 @@ fn no_limits() -> SettingsPick {
         duplicate: false,
         short_timeout: false,
         waiting: 3,
+        moderator: 0,
     }
 }
 

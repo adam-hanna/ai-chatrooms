@@ -233,9 +233,12 @@ describe("No limit", () => {
 
   test("-1 typed in a limit is no limit", async () => {
     const { onSave } = renderSettings();
+    field(label("turnsPerAgentPerHour")).focus();
     fireEvent.change(field(label("turnsPerAgentPerHour")), { target: { value: "-1" } });
     expect(noLimitBox("turnsPerAgentPerHour").checked).toBe(true);
     expect(field(label("turnsPerAgentPerHour")).value).toBe(UNLIMITED_TEXT);
+    // The field is disabled now: the focus is on the box, in the form.
+    expect(document.activeElement).toBe(noLimitBox("turnsPerAgentPerHour"));
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(onSave.mock.calls).toEqual([
       [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, turnsPerAgentPerHour: null } }],

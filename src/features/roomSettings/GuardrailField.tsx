@@ -3,12 +3,13 @@
 // settings dialog, the New room wizard and the settings group "Defaults for
 // new rooms" use it, each with its own class for the field.
 
-import type { JSX } from "react";
+import { type JSX, useRef } from "react";
 import type { SettingsDraft } from "../wizard/draft";
 import {
   isLimitKey,
   NO_LIMIT_HINT,
   NO_LIMIT_LABEL,
+  NO_LIMIT_TYPED,
   type SettingField,
   UNLIMITED_TEXT,
   withNoLimit,
@@ -34,6 +35,7 @@ export function GuardrailField(props: GuardrailFieldProps): JSX.Element {
   const key = field.key;
   const limit = isLimitKey(key);
   const noLimit = limit && draft.noLimit[key];
+  const box = useRef<HTMLInputElement>(null);
   const describedBy = `${fieldId}-hint${error !== undefined ? ` ${fieldId}-error` : ""}`;
   return (
     <div className={props.className}>
@@ -56,11 +58,15 @@ export function GuardrailField(props: GuardrailFieldProps): JSX.Element {
           onChange={(event) => {
             const value = event.target.value;
             props.onChange((current) => withText(current, key, value));
+            // "-1" turns the box on and disables the field: the focus goes to
+            // the box, so that it stays in the form.
+            if (limit && value.trim() === NO_LIMIT_TYPED) box.current?.focus();
           }}
         />
         {limit && (
           <label className="guardrail-no-limit">
             <input
+              ref={box}
               type="checkbox"
               checked={noLimit}
               aria-label={`${field.label}: ${NO_LIMIT_LABEL.toLowerCase()}`}

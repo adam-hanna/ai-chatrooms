@@ -729,11 +729,6 @@ fn block_of(text: &str, seq: i64) -> &str {
     &text[start..end]
 }
 
-/// `docs/design-m5.md`, section 12.1: a reader of the Markdown file follows
-/// each gate decision with no app. The decision line is in the block of its
-/// message, with the decider, the action, the targets, the reason and the
-/// number of the decision notice; each waiting state has its meaning; the
-/// room events of M5 name the members.
 /// Issue #447: the export keeps a limit with no value. The JSON has `null`,
 /// and the Markdown says "unlimited".
 #[test]
@@ -759,6 +754,11 @@ fn the_export_keeps_a_limit_with_no_value() {
     );
 }
 
+/// `docs/design-m5.md`, section 12.1: a reader of the Markdown file follows
+/// each gate decision with no app. The decision line is in the block of its
+/// message, with the decider, the action, the targets, the reason and the
+/// number of the decision notice; each waiting state has its meaning; the
+/// room events of M5 name the members.
 #[test]
 fn markdown_shows_each_gate_decision_next_to_its_message() {
     let export = moderated_export();

@@ -447,14 +447,14 @@ pub(crate) const LEGEND: &str = "Each message shows its routing state. A decisio
      of a message of an agent to another agent that the depth cap held gives allow by \"human\". A message of an agent to another agent before the `gate_notice` line of a room of an \
      earlier version was delivered with no gate decision.\n\n";
 
-/// The routing state of a message. A state in which the message waits or
-/// got no delivery has its meaning (`docs/design-m5.md`, section 4.2).
 /// A count limit of the room settings: its number, or "unlimited" for no
 /// limit (issue #447).
 fn limit_text(limit: Option<u32>) -> String {
     limit.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
 }
 
+/// The routing state of a message. A state in which the message waits or
+/// got no delivery has its meaning (`docs/design-m5.md`, section 4.2).
 fn routing(state: RoutingState) -> String {
     let meaning = match state {
         RoutingState::StoredOnly => "stored only: no agent got it",
