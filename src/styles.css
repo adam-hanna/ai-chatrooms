@@ -217,7 +217,14 @@ fieldset {
   font-weight: 600;
 }
 
+/*
+ * `position: relative` (issue #440, review P1-1): the containing block of the
+ * hidden text in the pages with no positioned box of their own (the wizard,
+ * the settings). Without it that text is in the overflow of the document,
+ * and the whole window, also the header, can scroll.
+ */
 .app-main {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -299,7 +306,17 @@ fieldset {
   border-top: 1px solid var(--color-border);
 }
 
+/*
+ * `position: relative` (issue #440): the members panel holds text for a
+ * screen reader only (`position: absolute`). Without a positioned ancestor
+ * inside this box, that text has `.room` as its containing block. It is then
+ * not in the overflow of this box, but in the overflow of `.app-main`, at its
+ * place far down in a long panel. `.app-main` then scrolls past the end of the
+ * room. Each box that scrolls and holds such text needs this rule
+ * (`src/App.layout.test.tsx`).
+ */
 .room-members {
+  position: relative;
   grid-area: members;
   min-width: 0;
   min-height: 0;

@@ -17,6 +17,8 @@
 /* All parts below the text box. It has the gap of `.composer`, so that a
    high window shows no change. */
 .composer-below {
+  /* It scrolls in a low window and holds hidden text: the containing block of that text (issue #440, styles.css). */
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-1);

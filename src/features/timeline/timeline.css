@@ -25,6 +25,8 @@
 }
 
 .timeline-scroll {
+  /* It scrolls and holds hidden text (a safety badge): the containing block of that text (issue #440, src/styles.css). */
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
