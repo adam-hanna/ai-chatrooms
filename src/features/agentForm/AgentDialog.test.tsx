@@ -11,7 +11,7 @@ import type { NewModerator } from "../../bindings/NewModerator";
 import { CoreError } from "../../core/errors";
 import { AGENT_DEFAULTS } from "../../state/fakeCore";
 import { deferred, provider } from "../../state/testing";
-import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { chooseOption, failOnConsoleErrors, settle } from "../../state/testingDom";
 import { AgentDialog, DISCARD_QUESTION, REMOVED_NAME_NOTE, REPLACE_WARNING } from "./AgentDialog";
 import { MODERATOR_PERMISSIONS_LINE, MODERATOR_PROVIDER_NOTE } from "./AgentForm";
 import { ROLE_PRESETS } from "./rolePresets";
@@ -373,6 +373,60 @@ describe("the modal rules", () => {
     await settle(() => call.resolve());
     expect(box.getByLabelText("Name").matches(":disabled")).toBe(false);
   });
+
+  // Issue #439: a browser sends `input` before `change` for a select. A
+  // render between the two events set the select back to the old value, so
+  // the first choice in a dialog was lost.
+  const firstSelectChanges: { use: string; ui: () => JSX.Element; title: string; field: string }[] =
+    [
+      {
+        use: "Add agent",
+        ui: () => <AgentHarness {...calls()} mode="new" />,
+        title: "Add agent",
+        field: "Provider",
+      },
+      {
+        use: "Edit agent",
+        ui: () => <AgentHarness {...calls()} mode="edit" title="Edit impl" />,
+        title: "Edit impl",
+        field: "Permission preset",
+      },
+      {
+        use: "Replace moderator",
+        ui: () => <ModeratorHarness {...calls()} mode="replace" title="Replace moderator" />,
+        title: "Replace moderator",
+        field: "Provider",
+      },
+      {
+        use: "Add moderator",
+        ui: () => <ModeratorHarness {...calls()} mode="add" title="Add moderator" />,
+        title: "Add moderator",
+        field: "Provider",
+      },
+      {
+        use: "Edit moderator",
+        ui: () => <ModeratorHarness {...calls()} mode="edit" title="Edit moderator" />,
+        title: "Edit moderator",
+        field: "When the context is full",
+      },
+    ];
+  test.each(firstSelectChanges)(
+    "$use: the first choice in a select stays, with the event order of a browser",
+    async ({ ui, title, field }) => {
+      const dialog = await open(ui(), title);
+      const select = within(dialog).getByLabelText(field) as HTMLSelectElement;
+      const before = select.value;
+      const other = [...select.options].find(
+        (option) => !option.disabled && option.value !== "" && option.value !== before,
+      );
+      if (other === undefined) throw new Error(`${field} has no other option`);
+      await chooseOption(select, other.value);
+      expect(select.value).toBe(other.value);
+      // The change counts: Escape asks first.
+      await settle(() => fireEvent.keyDown(dialog, { key: "Escape" }));
+      expect(within(dialog).getByText(DISCARD_QUESTION)).toBeTruthy();
+    },
+  );
 
   test("an error of the core shows in the dialog, and the dialog stays open", async () => {
     const props = {
