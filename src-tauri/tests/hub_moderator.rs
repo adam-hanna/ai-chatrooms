@@ -193,7 +193,7 @@ fn moderator(name: &str, provider: &str, prompt: &str) -> NewModerator {
 fn open_settings() -> RoomSettings {
     RoomSettings {
         duplicate_window_secs: 0,
-        waiting_per_agent: 50,
+        waiting_per_agent: Some(50),
         ..RoomSettings::default()
     }
 }

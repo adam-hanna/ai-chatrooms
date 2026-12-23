@@ -834,7 +834,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         agents: vec![agent(IMPL, P_A), agent(REV, P_B)],
         base_branch: None,
         settings: RoomSettings {
-            waiting_per_agent: 2,
+            waiting_per_agent: Some(2),
             ..RoomSettings::default()
         },
         moderator: Some(moderator(MOD, P_A)),
@@ -1820,7 +1820,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
         RoomPatch {
             brief: None,
             settings: Some(RoomSettings {
-                moderator_turns_per_hour: u32::try_from(starts).unwrap(),
+                moderator_turns_per_hour: Some(u32::try_from(starts).unwrap()),
                 ..settings
             }),
         },

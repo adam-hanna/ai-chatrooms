@@ -80,7 +80,7 @@ export function ModeratorBanner(props: {
   moderator: MemberView;
   waiting: number;
   /** The turn limit of the moderator, for the text of a hold. */
-  turnLimit: number;
+  turnLimit: number | null;
   onRetry: (memberId: string) => Promise<void>;
 }): JSX.Element {
   const { moderator } = props;

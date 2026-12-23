@@ -504,7 +504,7 @@ async fn reach_the_depth_cap(h: &Harness) -> Seq {
 
 fn cap_of(cap: u32) -> RoomSettings {
     RoomSettings {
-        depth_cap: cap,
+        depth_cap: Some(cap),
         ..RoomSettings::default()
     }
 }
@@ -547,7 +547,7 @@ async fn a_message_over_the_depth_cap_is_stored_with_no_delivery_and_continue_de
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_31st_turn_in_an_hour_is_held_until_the_oldest_turn_is_an_hour_old() {
     let h = Harness::new(&["a"], RoomSettings::default()).await;
-    assert_eq!(RoomSettings::default().turns_per_agent_per_hour, 30);
+    assert_eq!(RoomSettings::default().turns_per_agent_per_hour, Some(30));
     h.write_turn_starts("a", 30).await;
     let a = h.id("a").await;
     let starts = h.store.turn_starts(&a, 0).await.unwrap();
@@ -594,7 +594,7 @@ async fn the_31st_turn_in_an_hour_is_held_until_the_oldest_turn_is_an_hour_old()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_raised_turn_limit_and_a_wake_free_a_held_claim() {
     let settings = RoomSettings {
-        turns_per_agent_per_hour: 2,
+        turns_per_agent_per_hour: Some(2),
         ..RoomSettings::default()
     };
     let h = Harness::new(&["a"], settings).await;
@@ -604,13 +604,84 @@ async fn a_raised_turn_limit_and_a_wake_free_a_held_claim() {
     let patch = RoomPatch {
         brief: None,
         settings: Some(RoomSettings {
-            turns_per_agent_per_hour: 3,
+            turns_per_agent_per_hour: Some(3),
             ..settings
         }),
     };
     h.hub.update_room(h.room.id.clone(), patch).await.unwrap();
     assert!(h.link.take_wakes().contains(&h.id("a").await));
     assert!(h.claim("a", "i2").await.is_batch());
+}
+
+/// Issue #447, "Done when": the user sets the turns per hour of a room to
+/// no limit, and the room runs past the old limit with no pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_turn_limit_an_agent_runs_past_the_old_limit_with_no_hold() {
+    let settings = RoomSettings::default();
+    let h = Harness::new(&["a"], settings).await;
+    // 601 turns in the last hour, more than the highest limit: the default
+    // limit holds the next one.
+    h.write_turn_starts("a", 601).await;
+    h.human_post(&["a"], "one more").await.unwrap();
+    assert!(matches!(h.claim("a", "i1").await, Claim::Held(_)));
+    let patch = RoomPatch {
+        brief: None,
+        settings: Some(RoomSettings {
+            turns_per_agent_per_hour: None,
+            ..settings
+        }),
+    };
+    h.hub.update_room(h.room.id.clone(), patch).await.unwrap();
+    assert!(h.link.take_wakes().contains(&h.id("a").await));
+    assert!(h.claim("a", "i2").await.is_batch());
+    h.finish("a", "i2").await;
+    // The next turns start too, and the room stays `running`.
+    h.human_post(&["a"], "and one more").await.unwrap();
+    assert!(h.claim("a", "i3").await.is_batch());
+    assert_eq!(h.room_row().await.state, RoomState::Running);
+    // The only hold was the one of the old limit.
+    let hits = h
+        .room_events()
+        .await
+        .into_iter()
+        .filter(|kind| matches!(kind, RoomEventKind::TurnLimitHit { .. }))
+        .count();
+    assert_eq!(hits, 1);
+}
+
+/// Issue #447: with no depth cap, a chain of replies deeper than the old
+/// cap is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_depth_cap_a_chain_deeper_than_the_old_cap_is_delivered() {
+    let settings = RoomSettings {
+        depth_cap: None,
+        ..RoomSettings::default()
+    };
+    let h = Harness::new(&["a", "b"], settings).await;
+    h.human_post(&["a"], "start").await.unwrap(); // depth 0
+    let old_cap = RoomSettings::default().depth_cap.unwrap();
+    let mut from = "a";
+    let mut to = "b";
+    for hop in 1..=old_cap + 2 {
+        let input = format!("{from}{hop}");
+        assert!(h.claim(from, &input).await.is_batch(), "hop {hop}");
+        let seq = h
+            .agent_post(from, &[to], &format!("hop {hop}"))
+            .await
+            .unwrap();
+        h.finish(from, &input).await;
+        let message = h.message(seq).await;
+        assert_eq!(message.depth, hop);
+        assert_ne!(message.routing_state, RoutingState::Capped, "hop {hop}");
+        std::mem::swap(&mut from, &mut to);
+    }
+    assert!(h.claim(from, "last").await.is_batch());
+    assert!(
+        !h.room_events()
+            .await
+            .iter()
+            .any(|kind| matches!(kind, RoomEventKind::DepthCapped { .. }))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +724,25 @@ async fn first_turns_and_turns_of_the_cli_take_no_slot() {
     h.write_turn_starts("c", 1).await;
     h.human_post(&["d"], "go").await.unwrap();
     assert!(h.claim("d", "d1").await.is_batch());
+}
+
+/// Issue #447: with no concurrency limit, each agent of the room claims at
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_concurrency_limit_each_agent_runs_at_once() {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let settings = RoomSettings {
+        concurrent_turns: None,
+        ..RoomSettings::default()
+    };
+    let h = Harness::new(&names, settings).await;
+    h.human_post(&["all"], "go").await.unwrap();
+    for name in names {
+        assert!(
+            h.claim(name, &format!("{name}1")).await.is_batch(),
+            "{name}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -755,7 +845,7 @@ async fn running_turns_reserve_the_budget_and_a_turn_with_no_start_counts_nothin
 async fn a_rate_limited_turn_counts_against_no_budget_and_no_turn_rate() {
     let settings = RoomSettings {
         turn_budget: Some(1),
-        turns_per_agent_per_hour: 1,
+        turns_per_agent_per_hour: Some(1),
         ..RoomSettings::default()
     };
     let h = Harness::new(&["a"], settings).await;
@@ -792,7 +882,7 @@ async fn a_rate_limited_turn_counts_against_no_budget_and_no_turn_rate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_done_turn_and_a_counted_retry_still_count_for_the_turn_rate() {
     let settings = RoomSettings {
-        turns_per_agent_per_hour: 3,
+        turns_per_agent_per_hour: Some(3),
         ..RoomSettings::default()
     };
     let h = Harness::new(&["a"], settings).await;
@@ -829,7 +919,7 @@ async fn a_done_turn_and_a_counted_retry_still_count_for_the_turn_rate() {
     let patch = RoomPatch {
         brief: None,
         settings: Some(RoomSettings {
-            turns_per_agent_per_hour: 2,
+            turns_per_agent_per_hour: Some(2),
             ..settings
         }),
     };
@@ -1201,7 +1291,7 @@ async fn a_moderator_whose_only_delivery_is_decided_gets_nothing_and_the_room_do
 
 fn one_slot() -> RoomSettings {
     RoomSettings {
-        concurrent_turns: 1,
+        concurrent_turns: Some(1),
         ..RoomSettings::default()
     }
 }
@@ -1240,7 +1330,7 @@ async fn a_waiter_that_another_member_passes_is_woken_at_the_next_free_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_next_waiter_runs_when_a_woken_waiter_does_not_take_the_slot() {
     let settings = RoomSettings {
-        turns_per_agent_per_hour: 1,
+        turns_per_agent_per_hour: Some(1),
         ..one_slot()
     };
     let h = Harness::new(&["a", "b", "c"], settings).await;

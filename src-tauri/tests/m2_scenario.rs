@@ -774,7 +774,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
         .map(|name| agent(ROOM_B, name, false, false))
         .collect();
     let b_settings = RoomSettings {
-        depth_cap: DEPTH_CAP,
+        depth_cap: Some(DEPTH_CAP),
         ..RoomSettings::default()
     };
     let (room_b, b_ids) = create_room(&core, ROOM_B, &repo, b_agents, b_settings).await;

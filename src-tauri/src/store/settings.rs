@@ -323,10 +323,20 @@ mod tests {
         );
 
         let room = RoomSettings {
-            depth_cap: 5,
+            depth_cap: Some(5),
             turn_budget: Some(40),
             ..RoomSettings::default()
         };
+        store.set_room_defaults(&room).await.unwrap();
+        assert_eq!(store.room_defaults().await.unwrap(), room);
+        // Issue #447: a default with no limit reads back with no limit.
+        let unlimited = RoomSettings {
+            turns_per_agent_per_hour: None,
+            depth_cap: None,
+            ..room
+        };
+        store.set_room_defaults(&unlimited).await.unwrap();
+        assert_eq!(store.room_defaults().await.unwrap(), unlimited);
         store.set_room_defaults(&room).await.unwrap();
         assert_eq!(store.room_defaults().await.unwrap(), room);
 
@@ -404,7 +414,7 @@ mod tests {
         assert_eq!(
             store.room_defaults().await.unwrap(),
             RoomSettings {
-                depth_cap: 7,
+                depth_cap: Some(7),
                 ..RoomSettings::default()
             }
         );

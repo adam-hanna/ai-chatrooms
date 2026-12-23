@@ -761,9 +761,9 @@ impl Harness {
         // limits are over what a case can reach, so they never hold a claim,
         // cap a message or refuse a send. The M2 test models them.
         let settings = RoomSettings {
-            concurrent_turns: 16,
-            depth_cap: 100,
-            waiting_per_agent: 50,
+            concurrent_turns: Some(16),
+            depth_cap: Some(100),
+            waiting_per_agent: Some(50),
             ..RoomSettings::default()
         };
         self.room_with(name, agents, settings).await
@@ -1698,10 +1698,12 @@ impl GateModel {
         from: Who,
         to: &[Who],
         body: &str,
-        limit: u32,
+        limit: Option<u32>,
         now: UnixMillis,
     ) -> Result<(), String> {
-        if self.waiting_of(from).len() >= usize::try_from(limit).unwrap() {
+        // Issue #447: `None` is no limit.
+        if limit.is_some_and(|limit| self.waiting_of(from).len() >= usize::try_from(limit).unwrap())
+        {
             return Err("WaitingLimit".to_owned());
         }
         let wanted: BTreeSet<Who> = to.iter().copied().collect();
@@ -5198,19 +5200,26 @@ struct SettingsPick {
 }
 
 fn settings_of(pick: SettingsPick) -> RoomSettings {
-    let at = |values: &[u32], index: u8| values[usize::from(index) % values.len()];
+    let at = |values: &[Option<u32>], index: u8| values[usize::from(index) % values.len()];
     // A budget holds before the turn rate, so most rooms have none: then
     // the turn rate holds too.
     let budgets = [None, None, None, Some(1), Some(3)];
+    // Issue #447: each count limit can be `None`, no limit.
     RoomSettings {
-        depth_cap: at(&[1, 1, 2, 100], pick.depth_cap),
-        turns_per_agent_per_hour: at(&[1, 1, 2, 600], pick.turns),
-        concurrent_turns: at(&[1, 2, 3, 16], pick.concurrent),
-        turn_budget: budgets[usize::from(pick.budget) % budgets.len()],
+        depth_cap: at(
+            &[Some(1), Some(1), Some(2), Some(100), None],
+            pick.depth_cap,
+        ),
+        turns_per_agent_per_hour: at(&[Some(1), Some(1), Some(2), Some(600), None], pick.turns),
+        concurrent_turns: at(
+            &[Some(1), Some(2), Some(3), Some(16), None],
+            pick.concurrent,
+        ),
+        turn_budget: at(&budgets, pick.budget),
         duplicate_window_secs: if pick.duplicate { 60 } else { 0 },
         routing_timeout_secs: if pick.short_timeout { 30 } else { 300 },
-        moderator_turns_per_hour: 120,
-        waiting_per_agent: at(&[1, 2, 5, 50], pick.waiting),
+        moderator_turns_per_hour: Some(120),
+        waiting_per_agent: at(&[Some(1), Some(2), Some(5), Some(50), None], pick.waiting),
     }
 }
 
@@ -6190,8 +6199,10 @@ impl Model2 {
         } else {
             self.settings.turns_per_agent_per_hour
         };
-        let limit = usize::try_from(limit).unwrap();
-        if starts.len() >= limit {
+        // Issue #447: `None` is no limit.
+        if let Some(limit) = limit.map(|limit| usize::try_from(limit).unwrap())
+            && starts.len() >= limit
+        {
             return Gate::TurnLimit(starts[starts.len() - limit] + HOUR);
         }
         if moderator {
@@ -6201,7 +6212,11 @@ impl Model2 {
             .iter()
             .filter(|slot| **slot != agent && self.gate.moderator != Some(**slot))
             .count();
-        if others >= usize::try_from(self.settings.concurrent_turns).unwrap() {
+        if self
+            .settings
+            .concurrent_turns
+            .is_some_and(|limit| others >= usize::try_from(limit).unwrap())
+        {
             return Gate::Busy;
         }
         Gate::Open
@@ -7729,7 +7744,7 @@ impl Runner2 {
                 routing,
                 RoutingState::Addressed | RoutingState::NeedsRouting
             )
-            && depth > self.model.settings.depth_cap
+            && self.model.settings.depth_cap.is_some_and(|cap| depth > cap)
         {
             routing = RoutingState::Capped;
             recipients.clear();
@@ -8663,8 +8678,8 @@ impl Runner2 {
         }
         let open = RoomSettings {
             turn_budget: None,
-            turns_per_agent_per_hour: 600,
-            concurrent_turns: 16,
+            turns_per_agent_per_hour: Some(600),
+            concurrent_turns: Some(16),
             ..self.model.settings
         };
         self.update_settings(open).await;
@@ -10837,11 +10852,15 @@ impl Runner2 {
         let base = self.step.clone();
         // The waiting limit holds no sender of the burst.
         if self.model.state != RoomState::Closed
-            && self.model.settings.waiting_per_agent < u32::from(count)
+            && self
+                .model
+                .settings
+                .waiting_per_agent
+                .is_some_and(|limit| limit < u32::from(count))
         {
             self.step = format!("{base}: no waiting limit");
             let settings = RoomSettings {
-                waiting_per_agent: 50,
+                waiting_per_agent: Some(50),
                 ..self.model.settings
             };
             self.update_settings(settings).await;
@@ -10887,8 +10906,8 @@ impl Runner2 {
         let base = self.step.clone();
         self.step = format!("{base}: depth cap 1");
         let settings = RoomSettings {
-            depth_cap: 1,
-            waiting_per_agent: 50,
+            depth_cap: Some(1),
+            waiting_per_agent: Some(50),
             ..self.model.settings
         };
         self.update_settings(settings).await;

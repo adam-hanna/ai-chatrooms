@@ -10,9 +10,9 @@ import { type FormEvent, type JSX, useId, useState } from "react";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { checkSettings, ROOM_SETTING_FIELDS } from "../roomSettings/form";
-import { SETTINGS_LIMITS } from "../roomSettings/limits";
-import { type SettingsDraft, settingsDraft } from "../wizard/draft";
+import { checkSettings, ROOM_SETTING_FIELDS, sameDraft, settingsDraft } from "../roomSettings/form";
+import { GuardrailField } from "../roomSettings/GuardrailField";
+import type { SettingsDraft } from "../wizard/draft";
 import "./settings.css";
 
 export type RoomDefaultsGroupProps = {
@@ -20,10 +20,6 @@ export type RoomDefaultsGroupProps = {
   /** Rejects with a `CoreError`. */
   onSave(next: RoomSettings): Promise<void>;
 };
-
-function sameDraft(a: SettingsDraft, b: SettingsDraft): boolean {
-  return ROOM_SETTING_FIELDS.every((field) => a[field.key].trim() === b[field.key].trim());
-}
 
 export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
   const id = useId();
@@ -78,40 +74,20 @@ export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
             change them for one room. A change here does not change a room that exists.
           </p>
           <div className="settings-grid">
-            {ROOM_SETTING_FIELDS.map((field) => {
-              const fieldError = errors[field.key];
-              const range = SETTINGS_LIMITS[field.key];
-              const fieldId = `${id}-${field.key}`;
-              return (
-                <div className="settings-field" key={field.key}>
-                  <label htmlFor={fieldId}>{field.label}</label>
-                  <input
-                    id={fieldId}
-                    // Text, as in the room settings dialog: an empty turn
-                    // budget means "no budget", and the check refuses a typo.
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    value={draft[field.key]}
-                    aria-invalid={fieldError !== undefined}
-                    aria-describedby={`${fieldId}-hint${fieldError !== undefined ? ` ${fieldId}-error` : ""}`}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      setDraft((current) => ({ ...current, [field.key]: value }));
-                      setStatus(null);
-                    }}
-                  />
-                  <p className="hint" id={`${fieldId}-hint`}>
-                    {field.hint} {range.min} to {range.max}.
-                  </p>
-                  {fieldError !== undefined && (
-                    <p className="field-error" id={`${fieldId}-error`}>
-                      {fieldError}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
+            {ROOM_SETTING_FIELDS.map((field) => (
+              <GuardrailField
+                key={field.key}
+                field={field}
+                fieldId={`${id}-${field.key}`}
+                className="settings-field"
+                draft={draft}
+                error={errors[field.key]}
+                onChange={(next) => {
+                  setDraft(next);
+                  setStatus(null);
+                }}
+              />
+            ))}
           </div>
           <div className="settings-actions">
             <button type="submit" className="primary" disabled={!dirty}>

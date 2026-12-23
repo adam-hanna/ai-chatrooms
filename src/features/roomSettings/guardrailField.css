@@ -1,0 +1,27 @@
+/*
+ * One field of the guardrails (GuardrailField.tsx, issue #447). The number
+ * and the "No limit" box share one row, so that each field keeps the four
+ * rows of the subgrid of its form: the label, the input row, the hint and
+ * the error. Each class here starts with "guardrail".
+ */
+
+.guardrail-input {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.guardrail-input > input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.guardrail-no-limit {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-1);
+  font-weight: normal;
+  white-space: nowrap;
+}

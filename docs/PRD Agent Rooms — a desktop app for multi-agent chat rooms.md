@@ -748,6 +748,8 @@ Reply with the send tool. If no reply is needed, end your turn without sending.
 
 All limits are per room, editable in room settings, with these defaults.
 
+The user can set each count limit to "No limit" (issue #447): the depth cap, the turns per agent per hour, the moderator turns per hour, the concurrent turns per room, the room turn budget and the waiting messages per agent. With no limit, the guardrail never holds, and agents can use the subscription with no stop from that guardrail. The UI shows "Unlimited" for such a limit. The defaults of a new room do not change. The time limits (the duplicate send window and the gate wait) and the size limits of the app always have a value.
+
 | Guardrail | Default | Effect when hit |
 | --- | --- | --- |
 | Depth cap | 12 | A deeper message is stored but not delivered. The human sees Continue, which delivers it and resets depth to 0. (M5) The cap applies before the gate: a capped message gets no gate delivery. Continue of a message for another agent is the gate decision "allow" of the human, with the order rule of section 7.3; a capped message that names nobody goes to the gate. A decision notice is one deeper than its message and is never capped, so a refusal and a new send add 2 to the depth. |

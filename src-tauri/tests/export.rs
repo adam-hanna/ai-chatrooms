@@ -1286,9 +1286,9 @@ mod m5 {
             // A depth cap of 1: a message of a turn with a decision notice
             // (depth 1) as input is capped.
             settings: RoomSettings {
-                depth_cap: 1,
+                depth_cap: Some(1),
                 duplicate_window_secs: 0,
-                waiting_per_agent: 50,
+                waiting_per_agent: Some(50),
                 ..RoomSettings::default()
             },
             agents,

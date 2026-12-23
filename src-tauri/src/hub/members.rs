@@ -1100,7 +1100,7 @@ mod tests {
             .await
             .unwrap();
         let settings = RoomSettings {
-            depth_cap: RoomSettings::default().depth_cap + 1,
+            depth_cap: RoomSettings::default().depth_cap.map(|cap| cap + 1),
             ..RoomSettings::default()
         };
         let patch = RoomPatch {
