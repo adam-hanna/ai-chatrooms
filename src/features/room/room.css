@@ -78,6 +78,8 @@
    the timeline keeps its place. The banner takes the keyboard focus for the
    scroll (WCAG 2.1.1), as the brief does. */
 .room-gate-banner {
+  /* It scrolls and holds hidden text: the containing block of that text (issue #440, styles.css). */
+  position: relative;
   display: flex;
   flex: none;
   flex-wrap: wrap;

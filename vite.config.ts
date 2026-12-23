@@ -75,7 +75,9 @@ export default defineConfig({
     setupFiles: ["src/testSetup.ts"],
     // Vitest gives an empty text for a CSS import, also with `?raw`. The style
     // test of the safety badge reads this file as text. No `$`: the module ID
-    // ends with `?raw`.
-    css: { include: [/PresetWarningBadge\.css/] },
+    // ends with `?raw`. The layout test of the app (src/App.layout.test.tsx,
+    // issue #440) reads each CSS file with `?raw`: only that import gets the
+    // text, so jsdom still gets no CSS from the imports of the components.
+    css: { include: [/PresetWarningBadge\.css/, /\.css\?raw$/] },
   },
 });
