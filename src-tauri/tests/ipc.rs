@@ -1541,18 +1541,17 @@ fn a_worktree_needs_a_git_repository_before_the_hub_gets_the_agent() {
             catch_up: CatchUp::default(),
             adopt: None,
         };
-        // On Windows `/repo` is not an absolute path, and the check leaves
-        // such a path to the hub.
-        if platform::UNIX_PATHS {
-            let error = commands::add_member_with(core, RoomId::from(ROOM), member(true))
-                .await
-                .unwrap_err();
-            assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
-            assert!(
-                error.message.contains("not a folder that exists"),
-                "{error:?}"
-            );
-        }
+        // On Windows `/repo` is not an absolute path. The hub does not
+        // check the stored path of a room again, so the command refuses it
+        // with the same text.
+        let error = commands::add_member_with(core, RoomId::from(ROOM), member(true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert!(
+            error.message.contains("not a folder that exists"),
+            "{error:?}"
+        );
         // The refused agent did not take its name.
         let docs = commands::add_member_with(core, RoomId::from(ROOM), member(false))
             .await
@@ -1617,8 +1616,9 @@ fn a_worktree_is_accepted_only_in_the_top_level_folder_of_a_real_repository() {
             .await
             .unwrap();
         let link = root.join("link");
-        // A Windows with no developer mode cannot make the link.
-        if platform::symlink_if_possible(&repo, &link).unwrap() {
+        // A link to a folder: on Windows a junction, which each user can make.
+        platform::dir_link(&repo, &link).unwrap();
+        {
             commands::create_room_with(core, spec_at(&link, "link"))
                 .await
                 .unwrap();

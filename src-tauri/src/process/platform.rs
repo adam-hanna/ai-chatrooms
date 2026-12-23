@@ -140,13 +140,25 @@ pub fn open_file_limit_target(soft: u64, hard: u64) -> Option<u64> {
     (soft < target).then_some(target)
 }
 
+/// [`program_command`] with the `PATH` of this process, for a test that
+/// starts an executable file itself. A file that the system cannot start
+/// gives the file itself: the start then fails with the error of the system.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_program_command(
+    path: &std::path::Path,
+) -> (std::path::PathBuf, Vec<std::ffi::OsString>) {
+    program_command(path, std::env::var_os("PATH").as_deref())
+        .unwrap_or_else(|| (path.to_path_buf(), Vec::new()))
+}
+
 /// Makes a symbolic link at `link` to `target` for a test. `Ok(false)` on a
 /// Windows that cannot make a link (no developer mode): the test then ends
-/// early.
+/// early. For a link to a folder, use `dir_link`: it works on each machine.
 ///
 /// # Errors
 ///
 /// Returns each other error of the system.
+#[cfg(any(test, feature = "test-support"))]
 pub fn symlink_if_possible(
     target: &std::path::Path,
     link: &std::path::Path,

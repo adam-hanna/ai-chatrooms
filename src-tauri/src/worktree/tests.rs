@@ -626,6 +626,30 @@ fn the_worktree_list_is_parsed() {
     assert_eq!(entries[2].branch, None);
     assert!(entries[2].prunable);
     assert!(!entries[1].prunable);
+    assert!(entries.iter().all(|entry| entry.locked.is_none()));
+}
+
+/// The lock of an entry and its reason: only the lock of an add that did not
+/// end has the reason "initializing".
+#[test]
+fn the_lock_of_a_worktree_entry_is_parsed() {
+    let text = "worktree /r\nHEAD abc\nbranch refs/heads/main\n\n\
+                worktree /r/a\nHEAD def\nbranch refs/heads/a\nlocked initializing\n\n\
+                worktree /r/b\nHEAD def\nbranch refs/heads/b\nlocked\n\n\
+                worktree /r/c\nHEAD def\nbranch refs/heads/c\nlocked a disk of the user\n";
+    let locks: Vec<Option<String>> = parse_worktree_list(text)
+        .into_iter()
+        .map(|entry| entry.locked)
+        .collect();
+    assert_eq!(
+        locks,
+        [
+            None,
+            Some("initializing".to_owned()),
+            Some(String::new()),
+            Some("a disk of the user".to_owned()),
+        ]
+    );
 }
 
 /// The paths of `git worktree list` of a repository.
@@ -699,13 +723,7 @@ async fn a_link_in_the_folder_of_the_app_is_refused() {
     let repo = f.repo("repo");
     let outside = f.root.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    if let Err(error) = platform::symlink(&outside, &repo.join(".aichatrooms")) {
-        if platform::UNIX_PATHS {
-            panic!("cannot make the link: {error}");
-        }
-        eprintln!("skipped: Windows cannot make a symbolic link here: {error}");
-        return;
-    }
+    platform::dir_link(&outside, &repo.join(".aichatrooms")).unwrap();
     let plan = f.plan(&repo, "impl", None);
     assert_eq!(
         f.git.ensure(&plan, true).await,
@@ -864,6 +882,46 @@ async fn an_add_over_its_limit_is_stopped_and_leaves_no_branch() {
     // A half-made folder that git did not remove would give `PathTaken`.
     f.git.ensure(&plan, true).await.unwrap();
     assert_eq!(f.current_branch(&plan.path), plan.branch);
+}
+
+/// A name that the system keeps for a device gets a clear error before any
+/// git run (Windows; Unix has no such name).
+#[tokio::test]
+async fn a_device_name_of_the_system_is_refused_with_a_clear_text() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "nul", None);
+    let result = f.git.ensure(&plan, true).await;
+    if platform::is_reserved_file_name("nul") {
+        assert_eq!(result, Err(WorktreeError::ReservedName("nul".to_owned())));
+        assert!(!f.branches(&repo).contains(&plan.branch));
+        assert_eq!(f.assert_each_run_ended().await, 0);
+    } else {
+        result.unwrap();
+    }
+}
+
+/// A lock of the branch that another git holds stays. The add fails on it
+/// at once, and the undo of the add removes no lock that its own stopped
+/// git did not make.
+#[tokio::test]
+async fn a_branch_lock_of_another_git_stays() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", None);
+    let mut lock = repo.join(".git").join("refs").join("heads");
+    lock.extend(plan.branch.split('/'));
+    let mut name = lock.into_os_string();
+    name.push(".lock");
+    let lock = PathBuf::from(name);
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    assert!(matches!(
+        f.git.ensure(&plan, true).await,
+        Err(WorktreeError::Git { .. })
+    ));
+    assert!(lock.is_file(), "the lock of another git is gone");
+    f.assert_each_run_ended().await;
 }
 
 #[tokio::test]
@@ -1303,6 +1361,15 @@ async fn a_dot_git_link_that_points_elsewhere_fails_closed() {
                 }
             })
         }),
+        // A link to a folder, in the form that each user can make (on
+        // Windows a junction).
+        ("symbolic link", {
+            let (dot_git, target) = (dot_git.clone(), repo.join(".git"));
+            Box::new(move || {
+                platform::dir_link(&target, &dot_git).unwrap();
+                true
+            })
+        }),
         ("not a file", {
             let dot_git = dot_git.clone();
             Box::new(move || {
@@ -1358,8 +1425,14 @@ async fn a_dot_git_link_that_points_elsewhere_fails_closed() {
             })
         }),
     ];
+    // Windows removes a link to a folder as a folder.
+    let clear = |path: &Path| {
+        std::fs::remove_file(path)
+            .or_else(|_| std::fs::remove_dir(path))
+            .unwrap();
+    };
     for (reason, plant) in cases {
-        std::fs::remove_file(&dot_git).unwrap();
+        clear(&dot_git);
         if !plant() {
             if platform::UNIX_PATHS {
                 panic!("{reason}: not planted");
@@ -1383,7 +1456,7 @@ async fn a_dot_git_link_that_points_elsewhere_fails_closed() {
         assert!(plan.path.is_dir());
     }
     // The link of git again: each call works.
-    std::fs::remove_file(&dot_git).unwrap();
+    clear(&dot_git);
     std::fs::write(&dot_git, own).unwrap();
     assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(false));
     f.git.ensure(&plan, false).await.unwrap();
@@ -1536,9 +1609,12 @@ async fn no_call_fires_a_hook_or_the_fsmonitor_of_any_configuration() {
     let global = format!(
         "[core]\n\tfsmonitor = {}\n\thooksPath = {}\n[hook \"global\"]\n\tcommand = {}\n\tevent = post-checkout\n\tevent = reference-transaction\n",
         markers.program("global-fsmonitor", false),
+        // A configuration file reads `\` as an escape character: a Windows
+        // path gets `/` between its parts, as in `Markers::program`.
         markers
             .hooks("global-hooks", HOOKS, "global-hook")
-            .display(),
+            .to_string_lossy()
+            .replace('\\', "/"),
         markers.program("global-config-hook", false),
     );
     std::fs::write(f.root.join("gitconfig"), global).unwrap();

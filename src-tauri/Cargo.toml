@@ -27,6 +27,11 @@ harness = false
 # `cargo run` and `tauri dev` build it again. A crate that depends on this one
 # does not get the feature in its tests.
 no-login-shell = []
+# The helpers of the tests in `process/platform.rs` and its system files (a
+# fake CLI, a link, a pause of a process, facts of the system). Only the self
+# dev-dependency below turns it on, as for `no-login-shell`: `cargo build`,
+# `tauri dev` and the bundle do not have these functions.
+test-support = []
 
 [build-dependencies]
 # Keep the Tauri crates and `@tauri-apps/api` in package.json on the same minor
@@ -118,7 +123,7 @@ windows-sys = { version = "0.61.2", features = [
 # The crate itself with the feature `no-login-shell`, for each test build
 # (issue #139). `tests/no_login_shell.rs` checks that a normal build does not
 # get the feature.
-ai-chatrooms = { path = ".", features = ["no-login-shell"] }
+ai-chatrooms = { path = ".", features = ["no-login-shell", "test-support"] }
 proptest = "1.12.0"
 # The source rules of tests/architecture.rs.
 regex = "1.13.2"

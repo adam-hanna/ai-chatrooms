@@ -3644,7 +3644,7 @@ fn m5_checks_0_the_keys_script() {
     let other = codex_proto::request(8, "turn/start", json!({ "config": { "y": 2 } }));
     // The program and the first arguments of the script file: Windows
     // does not read a `#!` line.
-    let (program, first) = platform::program_command(&script);
+    let (program, first) = platform::test_program_command(&script);
     let output = std::process::Command::new(program)
         .args(first)
         .stdin(std::process::Stdio::piped())

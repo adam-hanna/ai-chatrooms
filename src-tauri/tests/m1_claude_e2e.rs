@@ -655,7 +655,7 @@ fn concurrent_starts_take_each_scenario_line_exactly_one_time() {
             .map(|_| {
                 // On Windows the script starts through its shell.
                 let (program, first_args) =
-                    ai_chatrooms::process::platform::program_command(&fake_cli());
+                    ai_chatrooms::process::platform::test_program_command(&fake_cli());
                 std::process::Command::new(program)
                     .args(first_args)
                     .arg("--no-such-flag")

@@ -639,28 +639,35 @@ impl ProcessSpawner for ProcessManager {
         let row = inner.log.record_spawning(&spec.owner, &marker).await?;
 
         // On Windows a command script of npm or a script with a `#!` line
-        // starts through its real program (`platform::program_command`).
-        let (program, first_args) = platform::program_command(&spec.program);
-        let mut command = tokio::process::Command::new(&program);
-        command
-            .args(&first_args)
-            .args(&spec.args)
-            .env_clear()
-            .envs(spec.env.iter())
-            .envs(platform::program_environment(&spec.program))
-            .envs(spec.extra_env.iter().map(|(name, value)| (name, value)))
-            .env(CHILD_MARKER_VAR, &marker)
-            .current_dir(&spec.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        // The child leads a new group: a process group on Unix, a job object
-        // on Windows.
-        let spawned = {
-            let _guard = watchdog::spawn_lock();
-            platform::spawn_group_leader(&mut command)
+        // starts through its real program (`platform::program_command`), and
+        // a file with no such program does not start. An interpreter comes
+        // from the `PATH` of the environment of the child.
+        let search = spec.env.get("PATH");
+        let spawned = match platform::program_command(&spec.program, search) {
+            Some((program, first_args)) => {
+                let mut command = tokio::process::Command::new(&program);
+                command
+                    .args(&first_args)
+                    .args(&spec.args)
+                    .env_clear()
+                    .envs(spec.env.iter())
+                    .envs(platform::program_environment(&spec.program, search))
+                    .envs(spec.extra_env.iter().map(|(name, value)| (name, value)))
+                    .env(CHILD_MARKER_VAR, &marker)
+                    .current_dir(&spec.cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                // The child leads a new group: a process group on Unix, a
+                // job object on Windows.
+                let _guard = watchdog::spawn_lock();
+                platform::spawn_group_leader(&mut command)
+            }
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the app cannot start this file: it is not a program, and it names no program that the app can find",
+            )),
         };
         let mut child = match spawned {
             Ok(child) => child,
@@ -851,6 +858,23 @@ impl ChildControl {
         self.finish(info);
         self.flush_briefly().await;
         info
+    }
+
+    /// The stop of a child that its owner already asked to end, for example
+    /// by the close of its stdin. On a system with a graceful signal this is
+    /// [`ChildControl::stop`]: the signal is the request that each program
+    /// knows. On a system with none (Windows) the stop procedure ends the
+    /// child at once, so the child first gets `grace` to end itself; a child
+    /// that still runs then gets the stop procedure. Without this wait, each
+    /// stop on Windows would end a CLI in the middle of its work, for example
+    /// a write to its session file.
+    pub async fn stop_after_end_request(&mut self, grace: Duration) -> ExitInfo {
+        if !platform::GRACEFUL_SIGNAL
+            && let Ok(info) = tokio::time::timeout(grace, self.wait()).await
+        {
+            return info;
+        }
+        self.stop(grace).await
     }
 
     /// The stop procedure with the graceful step. `grace` is the wait of step
@@ -1113,6 +1137,55 @@ mod tests {
         assert_eq!(platform::check(&leader), platform::IdentityCheck::Gone);
         // A second stop is safe and returns the same value.
         assert_eq!(child.control.stop(Duration::from_millis(10)).await, info);
+        assert!(manager.live_children().is_empty());
+    }
+
+    /// A child that ends itself after the close of its stdin has the time
+    /// for it on each system: its own exit code arrives, not the code of a
+    /// kill. On Windows only the wait of `stop_after_end_request` gives that
+    /// time.
+    #[tokio::test]
+    async fn a_child_that_was_asked_to_end_ends_itself_before_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let mut child = manager
+            .spawn(spec(
+                dir.path(),
+                "trap 'exit 7' TERM; echo ready; cat >/dev/null; exit 7",
+            ))
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        drop(child.stdin);
+        let info = child
+            .control
+            .stop_after_end_request(Duration::from_secs(10))
+            .await;
+        assert_eq!((info.code, info.signal), (Some(7), None));
+        assert!(manager.live_children().is_empty());
+    }
+
+    /// A child that does not end itself still gets the stop procedure after
+    /// the wait.
+    #[tokio::test]
+    async fn a_child_that_does_not_end_itself_is_stopped_after_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let mut child = manager
+            .spawn(spec(
+                dir.path(),
+                "trap '' TERM; /bin/sleep 30 & echo ready; wait",
+            ))
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        let info = child
+            .control
+            .stop_after_end_request(Duration::from_millis(200))
+            .await;
+        assert_eq!((info.code, info.signal), platform::KILLED_EXIT);
         assert!(manager.live_children().is_empty());
     }
 

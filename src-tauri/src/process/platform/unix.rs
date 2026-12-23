@@ -28,6 +28,30 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::{IdentityCheck, ProcessFacts, ProcessIdentity, Signal, check, open_file_limit_target};
 
+/// The other spellings of the absolute path `path` that name the same file
+/// on this system, for a program that compares paths as text. On Unix a
+/// path has one spelling (the real path of a link is another path, not
+/// another spelling).
+pub fn other_spellings(path: &str) -> Vec<String> {
+    let _ = path;
+    Vec::new()
+}
+
+/// Tells if the system keeps `name` for a device, so that no file and no
+/// folder can have it. Unix has no such name.
+pub fn is_reserved_file_name(name: &str) -> bool {
+    let _ = name;
+    false
+}
+
+/// A path that is never a program and that only the system can change: the
+/// null device.
+pub const NULL_DEVICE: &str = "/dev/null";
+
+/// This system has a signal that asks a process to end (`SIGTERM`,
+/// `SIGINT`): the graceful step of the stop procedure sends it.
+pub const GRACEFUL_SIGNAL: bool = true;
+
 /// The login-shell probe of `cli_env` runs on this system: an app that
 /// Finder or launchd starts does not have the environment of the shell.
 pub const HAS_LOGIN_SHELL: bool = true;
@@ -39,9 +63,15 @@ pub fn executable_names(name: &str) -> Vec<String> {
 }
 
 /// The program and the first arguments that start the executable file
-/// `path`. On Unix it is the file itself: the system reads a `#!` line.
-pub fn program_command(path: &std::path::Path) -> (std::path::PathBuf, Vec<std::ffi::OsString>) {
-    (path.to_path_buf(), Vec::new())
+/// `path`. On Unix it is the file itself, for each file: the system reads a
+/// `#!` line. `search` (the `PATH` of the environment of the child) has no
+/// use here. `None` is only for a system that cannot start each file.
+pub fn program_command(
+    path: &std::path::Path,
+    search: Option<&std::ffi::OsStr>,
+) -> Option<(std::path::PathBuf, Vec<std::ffi::OsString>)> {
+    let _ = search;
+    Some((path.to_path_buf(), Vec::new()))
 }
 
 /// The directories of the fallback list of the CLI discovery, after
@@ -84,6 +114,7 @@ pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::p
     std::fs::canonicalize(path)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The facts of a file that tell a change, beyond its size and its
 /// modification time: the change time of the inode in seconds and
 /// nanoseconds, and the inode. The live tests compare them before and after
@@ -93,6 +124,7 @@ pub fn change_stamp(meta: &std::fs::Metadata) -> ((i64, i64), u64) {
     ((meta.ctime(), meta.ctime_nsec()), meta.ino())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The permissions of a new private directory (mode 0700), for a builder
 /// that makes the directory with them.
 pub fn private_dir_permissions() -> Option<std::fs::Permissions> {
@@ -100,12 +132,14 @@ pub fn private_dir_permissions() -> Option<std::fs::Permissions> {
     Some(std::fs::Permissions::from_mode(0o700))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A program that reads nothing, writes nothing and exits with 0 for each
 /// argument list. Tests use it as a stand-in for a CLI.
 pub fn true_program() -> std::path::PathBuf {
     std::path::PathBuf::from("/usr/bin/true")
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A value that is not Unicode, for the tests of such a value in the
 /// environment: the byte `a` and the byte 0xff.
 pub fn not_unicode_os_string() -> std::ffi::OsString {
@@ -113,16 +147,19 @@ pub fn not_unicode_os_string() -> std::ffi::OsString {
     std::ffi::OsString::from_vec(vec![b'a', 0xff])
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A tool of the system that a test starts or names in a script, for
 /// example `sleep`: `/bin/<name>`.
 pub fn posix_tool(name: &str) -> Option<std::path::PathBuf> {
     Some(std::path::Path::new("/bin").join(name))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The `SIGTERM` signals of this process. A test program that stands in for
 /// an agent handles the graceful signal with it.
 pub struct TermSignals(tokio::signal::unix::Signal);
 
+#[cfg(any(test, feature = "test-support"))]
 impl TermSignals {
     /// Installs the handler. It needs a tokio runtime.
     ///
@@ -139,6 +176,7 @@ impl TermSignals {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Pauses (`SIGSTOP`) or continues (`SIGCONT`) a process, after the identity
 /// check. Never pid 0, pid 1 or the core itself. A test uses it for a
 /// watchdog that does not read. Returns `true` when the process got the
@@ -162,8 +200,11 @@ pub fn set_paused(identity: &ProcessIdentity, paused: bool) -> bool {
 
 /// The variables that the interpreter of the executable file `path` needs,
 /// so that each argument arrives as it is. Unix needs none.
-pub fn program_environment(path: &std::path::Path) -> Vec<(&'static str, &'static str)> {
-    let _ = path;
+pub fn program_environment(
+    path: &std::path::Path,
+    search: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, &'static str)> {
+    let _ = (path, search);
     Vec::new()
 }
 
@@ -171,13 +212,16 @@ pub fn program_environment(path: &std::path::Path) -> Vec<(&'static str, &'stati
 // system has asks here and ends early on the other system. They are public,
 // because the integration tests in `tests/` use them too.
 
+#[cfg(any(test, feature = "test-support"))]
 /// A path such as `/work/repo` is an absolute path on this system.
 pub const UNIX_PATHS: bool = true;
 
+#[cfg(any(test, feature = "test-support"))]
 /// This system has signals, sessions and process groups: a process can
 /// catch the graceful signal, and an exit status can name a signal.
 pub const UNIX_PROCESSES: bool = true;
 
+#[cfg(any(test, feature = "test-support"))]
 /// The shell that runs a script with the line `#!/bin/sh`.
 pub fn posix_shell() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from("/bin/sh"))
@@ -761,9 +805,11 @@ pub fn is_executable_file(path: &std::path::Path) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The exit code and the signal of a child that the stop procedure killed.
 pub const KILLED_EXIT: (Option<i32>, Option<i32>) = (None, Some(libc::SIGKILL));
 
+#[cfg(any(test, feature = "test-support"))]
 /// The session of a process (`getsid`), or `None` when it is gone. Tests
 /// check with it that a child leads its own session.
 #[allow(unsafe_code)]
@@ -774,17 +820,27 @@ pub fn session_id(pid: u32) -> Option<u32> {
     u32::try_from(session).ok()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Sets the permission bits of a file. Tests make fake CLIs with it.
 pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The permission bits of a file (no link is followed). Tests check the
 /// mode of the database files with it.
 pub fn mode_of(path: &std::path::Path) -> std::io::Result<u32> {
     use std::os::unix::fs::PermissionsExt;
     Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Makes a link to the directory `target` at `link`, in the form that each
+/// user can make: a symbolic link. Tests of a link to a folder use it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn dir_link(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
 }
 
 /// Makes a symbolic link at `link` to `target`. Tests use it.

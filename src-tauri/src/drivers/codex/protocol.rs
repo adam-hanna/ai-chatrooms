@@ -1532,9 +1532,6 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     let cwd = cwd_text(&cfg.cwd)?;
     let mut config = Map::new();
     config.insert("features.apps".into(), json!(false));
-    for key in PLUGIN_KEYS {
-        config.insert(key.into(), json!(false));
-    }
     for key in HELPER_AGENT_KEYS {
         config.insert(key.into(), json!(false));
     }
@@ -1711,17 +1708,6 @@ fn read_limit_profile() -> Value {
     })
 }
 
-/// The thread `config` keys that turn off the plugins of Codex, each `false`,
-/// on each `thread/start` and `thread/resume`, on each preset (PRD 12: an
-/// agent reaches the bus MCP server and no other MCP server). A plugin of the
-/// Codex desktop app can start an MCP server that is not in `mcp_servers` of
-/// the configuration, so the driver cannot turn it off by its name: with
-/// codex-cli 0.180.0 and the plugin "computer-use", the server `cua_repl`
-/// started and the isolation check refused the start (`docs/drivers.md`,
-/// "Codex plugins (0.180.0)"). The isolation check still runs after these
-/// keys: a server that starts in spite of them fails the start.
-pub const PLUGIN_KEYS: [&str; 2] = ["features.plugins", "features.computer_use"];
-
 /// M5 (`docs/design-m5.md`, section 18; decision 10): the thread `config`
 /// keys that turn off the helper-agent tools of Codex (`spawn_agent`,
 /// `send_input`, `wait_agent`, `resume_agent`, `close_agent`), each `false`,
@@ -1852,14 +1838,28 @@ fn project_trust(cwd: &str, trust: RepoTrust) -> Value {
 /// function calls `canonicalize` once for each folder above the working
 /// directory, in the build of the thread parameters; on a slow mount this
 /// blocks the task for these few calls (review round 2, accepted).
+///
+/// Windows (`docs/windows.md`, "Codex and the trust of a folder"): each
+/// folder also has the spellings of `platform::other_spellings`. Codex
+/// compares the keys of `projects` as text. It looks up the lower-case form
+/// of the real path first, with and without the prefix of a verbatim path,
+/// and takes a key that differs only in the case of its letters when no key
+/// is equal. An entry of the user in such a spelling (Codex itself writes
+/// the lower-case form) would win over an entry of the driver in another
+/// spelling. With each spelling that Codex looks up in the list, the entry of
+/// the driver is the equal key, which Codex takes first (the runs of 23
+/// December 2026 with codex-cli 0.180.0).
 fn untrusted_folders(cwd: &Path) -> Vec<String> {
     let mut folders: Vec<String> = Vec::new();
     let mut add = |folder: &Path| {
-        if let Some(text) = folder.to_str()
-            && !text.is_empty()
-            && !folders.iter().any(|known| known == text)
-        {
-            folders.push(text.to_owned());
+        let Some(text) = folder.to_str().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        let others = crate::process::platform::other_spellings(text);
+        for spelling in std::iter::once(text.to_owned()).chain(others) {
+            if !folders.contains(&spelling) {
+                folders.push(spelling);
+            }
         }
     };
     let mut reals = Vec::new();
@@ -1879,9 +1879,9 @@ fn untrusted_folders(cwd: &Path) -> Vec<String> {
 
 /// The `command` of a turned-off stdio entry ([`off_entry`]). Codex never
 /// starts a server that is off. If a later Codex did, it could not run this
-/// path: `/dev/null` is not a program, and only an administrator can change
-/// it.
-pub const OFF_COMMAND: &str = "/dev/null";
+/// path: the null device of the system (`/dev/null`; on Windows its device
+/// path) is not a program, and only the system can change it.
+pub const OFF_COMMAND: &str = crate::process::platform::NULL_DEVICE;
 
 /// The `url` of a turned-off HTTP entry ([`off_entry`]). Codex never connects
 /// to a server that is off. The top-level domain `.invalid` never resolves
@@ -3278,6 +3278,22 @@ mod tests {
         }
     }
 
+    /// The `projects` table with `untrusted` for each folder of `paths`
+    /// (Unix path texts, [`abs`]), in each spelling of the folder on this
+    /// system (`platform::other_spellings`: on Windows the lower-case form
+    /// and the verbatim forms).
+    fn untrusted_table(paths: &[&str]) -> Value {
+        let mut table = Map::new();
+        for path in paths {
+            let path = abs(path);
+            let others = crate::process::platform::other_spellings(&path);
+            for spelling in std::iter::once(path).chain(others) {
+                table.insert(spelling, json!({ "trust_level": "untrusted" }));
+            }
+        }
+        Value::Object(table)
+    }
+
     fn config() -> LaunchConfig {
         LaunchConfig {
             launch_env: LaunchEnv::Native,
@@ -3652,8 +3668,6 @@ mod tests {
                 "model": "model-from-the-list",
                 "config": {
                     "features.apps": false,
-                    "features.plugins": false,
-                    "features.computer_use": false,
                     "agents.enabled": false,
                     "features.multi_agent": false,
                     "features.multi_agent_v2": false,
@@ -3670,7 +3684,7 @@ mod tests {
                                 "read_log": { "output_token_limit": 50_000 },
                             },
                         },
-                        "mail": { "command": "/dev/null", "enabled": false },
+                        "mail": { "command": OFF_COMMAND, "enabled": false },
                         "github": { "url": "http://disabled.invalid/", "enabled": false },
                     },
                     "projects": {
@@ -4467,12 +4481,7 @@ mod tests {
                 // of the request is in the table.
                 assert_eq!(
                     params["config"]["projects"],
-                    json!({
-                        abs("/work/repo/sub"): { "trust_level": "untrusted" },
-                        abs("/work/repo"): { "trust_level": "untrusted" },
-                        abs("/work"): { "trust_level": "untrusted" },
-                        abs("/"): { "trust_level": "untrusted" },
-                    }),
+                    untrusted_table(&["/work/repo/sub", "/work/repo", "/work", "/"]),
                     "{preset:?}"
                 );
                 let servers = params["config"]["mcp_servers"].as_object().unwrap();
@@ -4511,13 +4520,13 @@ mod tests {
         ] {
             assert_eq!(
                 params["config"]["projects"],
-                json!({
-                    abs("/work/scratch/m1/moderator"): { "trust_level": "untrusted" },
-                    abs("/work/scratch/m1"): { "trust_level": "untrusted" },
-                    abs("/work/scratch"): { "trust_level": "untrusted" },
-                    abs("/work"): { "trust_level": "untrusted" },
-                    abs("/"): { "trust_level": "untrusted" },
-                })
+                untrusted_table(&[
+                    "/work/scratch/m1/moderator",
+                    "/work/scratch/m1",
+                    "/work/scratch",
+                    "/work",
+                    "/"
+                ])
             );
             assert_eq!(params["config"][SKILLS_CATALOG_KEY], false);
             assert_eq!(params["developerInstructions"], "the protocol card");
@@ -4727,13 +4736,7 @@ mod tests {
         cfg.repo_trust = RepoTrust::NotTrusted;
         let cwd = {
             let link = real.join("link");
-            if let Err(error) = crate::process::platform::symlink(&repo, &link) {
-                if crate::process::platform::UNIX_PATHS {
-                    panic!("{error}");
-                }
-                eprintln!("skipped: Windows cannot make a symbolic link here: {error}");
-                return;
-            }
+            crate::process::platform::dir_link(&repo, &link).unwrap();
             link.join("sub")
         };
         cfg.cwd = cwd.clone();
@@ -4752,8 +4755,8 @@ mod tests {
         // table too.
         std::fs::create_dir_all(real.join("a/b")).unwrap();
         std::fs::create_dir_all(real.join("z/w")).unwrap();
-        crate::process::platform::symlink(&real.join("a"), &real.join("outer")).unwrap();
-        crate::process::platform::symlink(&real.join("z"), &real.join("a/b/link")).unwrap();
+        crate::process::platform::dir_link(&real.join("a"), &real.join("outer")).unwrap();
+        crate::process::platform::dir_link(&real.join("z"), &real.join("a/b/link")).unwrap();
         cfg.cwd = real.join("outer/b/link/w");
         let params = thread_start_params(&cfg, &McpIsolation::default()).unwrap();
         let projects = params["config"]["projects"].as_object().unwrap();
@@ -5063,7 +5066,11 @@ mod tests {
             .collect();
         assert_eq!(transports, [OffTransport::Url, OffTransport::Url]);
         // The two values cannot start or reach anything.
-        assert_eq!(OFF_COMMAND, "/dev/null");
+        assert_eq!(OFF_COMMAND, crate::process::platform::NULL_DEVICE);
+        // An absolute path of the system, never a name that a search of the
+        // `PATH` or a folder of the user can give.
+        assert!(std::path::Path::new(OFF_COMMAND).is_absolute());
+        assert!(!std::path::Path::new(OFF_COMMAND).is_file());
         assert!(OFF_URL.starts_with("http://") && OFF_URL.contains(".invalid/"));
     }
 

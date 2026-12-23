@@ -8719,7 +8719,7 @@ fn filtered(script: &Path, args: &[&str], input: &str) -> String {
     use std::io::Write as _;
     // The program and the first arguments of the script file: Windows
     // does not read a `#!` line.
-    let (program, first) = ai_chatrooms::process::platform::program_command(script);
+    let (program, first) = ai_chatrooms::process::platform::test_program_command(script);
     let mut child = std::process::Command::new(program)
         .args(first)
         .args(args)

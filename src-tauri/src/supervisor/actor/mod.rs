@@ -4160,13 +4160,7 @@ pub(crate) mod tests {
         remove_moderator_temp_root(&scratch_root);
         let target = dir.path().join("target");
         std::fs::create_dir_all(&target).unwrap();
-        if let Err(error) = crate::process::platform::symlink(&target, &root) {
-            if crate::process::platform::UNIX_PATHS {
-                panic!("{error}");
-            }
-            eprintln!("skipped: Windows cannot make a symbolic link here: {error}");
-            return;
-        }
+        crate::process::platform::dir_link(&target, &root).unwrap();
         let refused = moderator_workdir(&scratch_root, &scratch_dir, &member).await;
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
@@ -4195,13 +4189,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("keep.txt"), "x").unwrap();
         std::fs::remove_dir(&folder).unwrap();
-        if let Err(error) = crate::process::platform::symlink(&target, &folder) {
-            if crate::process::platform::UNIX_PATHS {
-                panic!("{error}");
-            }
-            eprintln!("skipped: Windows cannot make a symbolic link here: {error}");
-            return;
-        }
+        crate::process::platform::dir_link(&target, &folder).unwrap();
         let folder = moderator_folder(&scratch).await.unwrap();
         assert!(!std::fs::symlink_metadata(&folder).unwrap().is_symlink());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);

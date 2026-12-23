@@ -632,8 +632,8 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
                     "default_tools_approval_mode": "approve",
                     "tools": large_result_tools(),
                 },
-                "mail": { "command": "/dev/null", "enabled": false },
-                "github": { "command": "/dev/null", "enabled": false },
+                "mail": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "github": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
             })
         );
         assert_eq!(params["developerInstructions"], cfg.instructions);
@@ -1429,10 +1429,10 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
                     "default_tools_approval_mode": "approve",
                     "tools": large_result_tools(),
                 },
-                "github": { "command": "/dev/null", "enabled": false },
-                "mail": { "command": "/dev/null", "enabled": false },
-                "parent_tool": { "command": "/dev/null", "enabled": false },
-                "repo_tool": { "command": "/dev/null", "enabled": false },
+                "github": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "mail": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "parent_tool": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "repo_tool": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
             }),
             "{params}"
         );
@@ -1507,10 +1507,10 @@ async fn an_untrusted_repository_opens_each_thread_with_no_project_layer() {
                     "default_tools_approval_mode": "approve",
                     "tools": large_result_tools(),
                 },
-                "github": { "command": "/dev/null", "enabled": false },
-                "mail": { "command": "/dev/null", "enabled": false },
-                "parent_tool": { "command": "/dev/null", "enabled": false },
-                "repo_tool": { "command": "/dev/null", "enabled": false },
+                "github": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "mail": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "parent_tool": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "repo_tool": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
             }),
             "{params}"
         );
@@ -1571,7 +1571,7 @@ async fn a_server_removed_before_the_start_does_not_stop_the_start() {
     assert_eq!(start.len(), 1);
     assert_eq!(
         start[0]["params"]["config"]["mcp_servers"]["ghost"],
-        json!({ "command": "/dev/null", "enabled": false })
+        json!({ "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false })
     );
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;

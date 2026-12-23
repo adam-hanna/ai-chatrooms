@@ -335,7 +335,10 @@ mod tests {
         let target = tree.exe("versions/1.0.0");
         std::fs::create_dir_all(tree.root().join("bin")).unwrap();
         let link = tree.root().join("bin").join(NAME);
-        platform::symlink(&target, &link).unwrap();
+        if !platform::symlink_if_possible(&target, &link).unwrap() {
+            eprintln!("skipped: this Windows cannot make a symbolic link to a file");
+            return;
+        }
         assert_eq!(
             discover(
                 NAME,

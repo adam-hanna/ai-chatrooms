@@ -28,7 +28,7 @@
 //! | Key or mechanism | Decision |
 //! | --- | --- |
 //! | `core.fsmonitor` | `-c core.fsmonitor=false` on each run. Also the global value of the user. |
-//! | `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=/dev/null`: git finds no hook. git reads `/dev/null` as the null device on each system. |
+//! | `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=/dev/null`: git finds no hook: `/dev/null` is no folder. Git for Windows reads a path that starts with `/` below its own install folder (`<Git>/mingw64/dev/null`, git 2.31.1), which has no such folder and which a program of the user cannot change in an install for all users. |
 //! | `hook.<name>.command` (configured hooks, git 2.54 and later) | `core.hooksPath` does not stop them. [`scan_config`] lists each name, and the run gets `hook.<name>.enabled=false` and `hook.<name>.event=` (an empty value clears the events). Each run that can fire a hook (all but the ref reads) gets the scan. |
 //! | `filter.<name>.clean`, `.smudge`, `.process` (with `.gitattributes` in the tree, `<git dir>/info/attributes`, `core.attributesFile`, `attr.tree`) | `status` can run a clean filter. [`scan_config`] gives each filter name `clean=`, `smudge=`, `process=` (empty: off) and `required=false`. Exception: at `git worktree add` a filter of the system or global file of the user stays ([`Filters::User`]), because the checkout needs it (git-lfs). A filter of the repository configuration stays off there too; [`status`] names each one that a file uses ([`unconverted_filters`]). With the clean filters off, a filtered file can differ with no change: [`dirty`] then gives "not known". |
 //! | `diff.external`, `diff.<driver>.command`, `diff.<driver>.textconv`, `GIT_EXTERNAL_DIFF` | Not reachable: the app runs no diff, log or show. `status --porcelain` does not use a diff driver. The variable is removed. |
@@ -959,7 +959,15 @@ pub(super) struct Entry {
     pub(super) branch: Option<String>,
     /// git sees that the folder of the entry is gone.
     pub(super) prunable: bool,
+    /// The reason of the lock of the entry (`git worktree lock`), empty for
+    /// a lock with no reason. `None` for an entry with no lock.
+    pub(super) locked: Option<String>,
 }
+
+/// The reason of the lock that `git worktree add` itself puts on the
+/// worktree that it makes, and removes at its end (git 2.17 and later). An
+/// entry with this lock is an add that did not end.
+const ADD_LOCK_REASON: &str = "initializing";
 
 /// Parses the output of `git worktree list --porcelain`.
 pub(super) fn parse_worktree_list(text: &str) -> Vec<Entry> {
@@ -978,6 +986,10 @@ pub(super) fn parse_worktree_list(text: &str) -> Vec<Entry> {
                 entry.branch = Some(branch.to_owned());
             } else if line == "prunable" || line.starts_with("prunable ") {
                 entry.prunable = true;
+            } else if line == "locked" {
+                entry.locked = Some(String::new());
+            } else if let Some(reason) = line.strip_prefix("locked ") {
+                entry.locked = Some(reason.to_owned());
             }
         }
     }
@@ -1368,11 +1380,12 @@ async fn remove_entry(
 }
 
 /// Removes the entry of the plan path also when it has a lock: `git worktree
-/// remove --force --force`. Only [`undo_add`] calls it, for the half-made
-/// worktree of its own add. A git that the stop ended with no time to clean
-/// up (each stop on Windows, a kill after the graceful wait on Unix) leaves
-/// that worktree with the lock "initializing", and one `--force` refuses a
-/// locked worktree.
+/// remove --force --force`. Only [`undo_add`] calls it, and only for an
+/// entry with the lock of an add ([`ADD_LOCK_REASON`]). A git that the stop
+/// ended with no time to clean up (each stop on Windows, a kill after the
+/// graceful wait on Unix) leaves its half-made worktree with that lock, and
+/// one `--force` refuses a locked worktree. A lock of the user has another
+/// reason, and this function never removes it.
 async fn remove_locked_entry(
     git: &Git,
     repo: &Repo,
@@ -1391,19 +1404,50 @@ async fn remove_locked_entry(
 }
 
 /// Removes the lock file of the branch of the plan
-/// (`<common dir>/refs/heads/<branch>.lock`) that a stopped git left. Only
-/// [`undo_add`] calls it: its add made the branch, each git run of the add
-/// ended, and the caller holds the lock of the repository. With the lock
-/// file, git cannot delete or make the branch.
-fn remove_stale_branch_lock(repo: &Repo, plan: &WorktreePlan) {
+/// (`<common dir>/refs/heads/<branch>.lock`) that the stopped git of an add
+/// left. With the lock file, git cannot delete or make the branch, and no
+/// git removes a lock that it did not make.
+///
+/// The lock of the repository of the app does not stop a git of the user or
+/// of an agent in the same repository, so the file is removed only when
+/// each fact says that it is the lock of the stopped add:
+///
+/// - [`undo_add`] calls it only after the app stopped the git run of the add
+///   at its time limit. A git that ends itself removes its own locks.
+/// - The add made the branch: the branch did not exist before the add, and
+///   no other worktree uses it ([`undo_add`] checks that first).
+/// - The lock file is not older than the start of the add. An older file is
+///   the lock of another git: the add would have failed on it at once.
+///
+/// A git that the stop ended with no time to clean up exists on each system
+/// (each stop on Windows, a kill after the graceful wait on Unix).
+fn remove_own_branch_lock(repo: &Repo, plan: &WorktreePlan, started: std::time::SystemTime) {
     let mut lock = repo.common_dir.join("refs").join("heads");
     lock.extend(plan.branch.split('/'));
     let mut name = lock.into_os_string();
     name.push(".lock");
-    match std::fs::remove_file(PathBuf::from(name)) {
-        Ok(()) => tracing::debug!("the stale lock of the branch of a stopped add is removed"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => tracing::debug!(%error, "the stale lock of the branch stays"),
+    let lock = PathBuf::from(name);
+    let made = match std::fs::symlink_metadata(&lock).and_then(|meta| {
+        if meta.is_file() {
+            meta.modified()
+        } else {
+            Err(std::io::Error::other("not a file"))
+        }
+    }) {
+        Ok(made) => made,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::debug!(%error, "the lock of the branch of a stopped add stays");
+            return;
+        }
+    };
+    if made < started {
+        tracing::debug!("a lock of the branch is older than the add: it stays");
+        return;
+    }
+    match std::fs::remove_file(&lock) {
+        Ok(()) => tracing::debug!("the lock of the branch of a stopped add is removed"),
+        Err(error) => tracing::debug!(%error, "the lock of the branch of a stopped add stays"),
     }
 }
 
@@ -1447,6 +1491,12 @@ pub(super) async fn ensure(
     plan: &WorktreePlan,
     first_start: bool,
 ) -> Result<(), WorktreeError> {
+    // The last part of the path is the name of the agent.
+    if let Some(name) = plan.path.file_name().and_then(|name| name.to_str())
+        && platform::is_reserved_file_name(name)
+    {
+        return Err(WorktreeError::ReservedName(name.to_owned()));
+    }
     let repo = open_repo(git, plan).await?;
     // Before the first worktree folder exists, so that `git status` of the
     // main checkout never shows it.
@@ -1527,6 +1577,7 @@ async fn ensure_locked(
     }
     // Case 5: a new branch from the base.
     let base_commit = base_commit(git, plan).await?;
+    let started = std::time::SystemTime::now();
     let added = run_ok(
         git,
         Run::add(
@@ -1544,7 +1595,10 @@ async fn ensure_locked(
     )
     .await;
     if let Err(error) = added {
-        undo_add(git, repo, plan, &base_commit).await;
+        // Only a run that the app stopped itself can leave a lock of its
+        // own: a git that ends itself removes its locks.
+        let stopped = matches!(error, WorktreeError::Timeout(_)).then_some(started);
+        undo_add(git, repo, plan, &base_commit, stopped).await;
         return Err(error);
     }
     tracing::debug!("a worktree is added on a new branch");
@@ -1640,8 +1694,15 @@ async fn delete_branch_at(git: &Git, plan: &WorktreePlan, commit: &str) -> bool 
 /// git left one, and deletes the branch when no worktree uses it and it
 /// still points at the base commit. Then a retry on a first start does not
 /// give `BranchExists`. Each failure here is only logged. The caller holds
-/// the lock of the repository.
-async fn undo_add(git: &Git, repo: &Repo, plan: &WorktreePlan, base_commit: &str) {
+/// the lock of the repository. `stopped` is the start time of the add when
+/// the app stopped that git run at its time limit, else `None`.
+async fn undo_add(
+    git: &Git,
+    repo: &Repo,
+    plan: &WorktreePlan,
+    base_commit: &str,
+    stopped: Option<std::time::SystemTime>,
+) {
     let entries = match worktrees(git, plan).await {
         Ok(entries) => entries,
         Err(error) => {
@@ -1655,23 +1716,30 @@ async fn undo_add(git: &Git, repo: &Repo, plan: &WorktreePlan, base_commit: &str
         .partition(|entry| entry.path == repo.path || real(&entry.path) == wanted);
     // The path had no entry before the add, so an entry now is the
     // half-made worktree of this call.
-    if !own.is_empty()
-        && let Err(first) = remove_entry(git, repo, plan, true).await
-    {
-        // A git that had no time to clean up left the worktree with a lock.
-        tracing::debug!(error = %first, "the half-made worktree has a lock");
-        if let Err(error) = remove_locked_entry(git, repo, plan).await {
-            tracing::debug!(%error, "cannot remove the half-made worktree");
+    if let Some(entry) = own.first() {
+        // git itself locks the worktree of an add that runs. The lock stays
+        // only when that git ended with no time to clean up. Each other
+        // lock is a lock of the user: one `--force` does not remove it.
+        let half_made = entry.locked.as_deref() == Some(ADD_LOCK_REASON);
+        let removed = if half_made {
+            remove_locked_entry(git, repo, plan).await
+        } else {
+            remove_entry(git, repo, plan, true).await
+        };
+        if let Err(error) = removed {
+            tracing::debug!(%error, half_made, "cannot remove the half-made worktree");
             return;
         }
     }
-    remove_stale_branch_lock(repo, plan);
     if others
         .iter()
         .any(|entry| entry.branch.as_deref() == Some(plan.branch.as_str()))
     {
         // Another worktree uses the branch: keep it.
         return;
+    }
+    if let Some(started) = stopped {
+        remove_own_branch_lock(repo, plan, started);
     }
     // The branch is deleted only when it still points at the base commit.
     if delete_branch_at(git, plan, base_commit).await {

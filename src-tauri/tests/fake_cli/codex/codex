@@ -408,6 +408,8 @@ off_kind() {
 	case "$line" in
 	*"\"$1\":{\"enabled\":false}"*) printf partial ;;
 	*"\"$1\":{\"command\":\"/dev/null\",\"enabled\":false}"*) printf complete ;;
+	# The null device of Windows (`\\.\NUL`), as JSON text.
+	*"\"$1\":{\"command\":\"\\\\\\\\.\\\\NUL\",\"enabled\":false}"*) printf complete ;;
 	*"\"$1\":{\"enabled\":false,\"url\":\"http://disabled.invalid/\"}"*) printf complete ;;
 	esac
 }

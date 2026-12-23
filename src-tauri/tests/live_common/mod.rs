@@ -152,7 +152,7 @@ pub fn env_value<'a>(env: &'a BTreeMap<OsString, OsString>, name: &str) -> Optio
 /// file itself on Unix. On Windows the file can be a script, which needs its
 /// interpreter as the program.
 pub fn cli_command(path: &Path) -> std::process::Command {
-    let (program, first) = platform::program_command(path);
+    let (program, first) = platform::test_program_command(path);
     let mut command = std::process::Command::new(program);
     command.args(first);
     command

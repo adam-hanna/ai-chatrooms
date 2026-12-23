@@ -195,8 +195,9 @@ async fn the_key_and_the_scan_of_links_subfolders_and_nested_clones() {
     set_repo_trust_with(&core, text(&repo), true).await.unwrap();
     let link = real.join("link");
     let mut spellings = vec![format!("{}/", text(&repo))];
-    // A Windows with no developer mode cannot make the link.
-    if platform::symlink_if_possible(&repo, &link).unwrap() {
+    // A link to a folder: on Windows a junction, which each user can make.
+    platform::dir_link(&repo, &link).unwrap();
+    {
         spellings.push(text(&link));
         spellings.push(text(&link.join("sub")));
     }

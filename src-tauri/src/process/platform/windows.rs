@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE,
-    GetHandleInformation, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    LocalFree, SetHandleInformation, WAIT_TIMEOUT,
+    ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE, GetHandleInformation, GetLastError,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -48,12 +48,14 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
     GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileType,
-    READ_CONTROL, WRITE_DAC,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_DATA, GetFileType, OPEN_ALWAYS, READ_CONTROL,
+    WRITE_DAC,
 };
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
@@ -71,11 +73,16 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess,
     GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
-    WaitForSingleObject,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
 use super::{IdentityCheck, ProcessFacts, ProcessIdentity, Signal};
+
+/// Windows has no signal that asks a process to end: [`signal`] sends
+/// nothing for [`Signal::Term`] and [`Signal::Int`], and the stop procedure
+/// has no graceful step. A child that can end itself gets its time before
+/// the stop (`ChildControl::stop_after_end_request`).
+pub const GRACEFUL_SIGNAL: bool = false;
 
 /// Windows has no login shell: a program that the desktop starts has the
 /// environment of the user. `cli_env` runs no probe.
@@ -91,6 +98,58 @@ pub fn normalize_env_name(name: std::ffi::OsString) -> std::ffi::OsString {
         Err(name) => name,
     }
 }
+
+/// The other spellings of the absolute path `path` that name the same file
+/// on this system, for a program that compares paths as text. Windows
+/// ignores the case of a name, and each path has a verbatim form
+/// (`\\?\C:\..`, `\\?\UNC\server\share\..`), which is the form that the
+/// system gives for a real path. The result has the ASCII lower-case form,
+/// the verbatim form and the lower-case verbatim form, each one only when it
+/// differs from `path` and from the ones before it. Only ASCII letters
+/// change: a program that folds the case of other letters is not covered.
+pub fn other_spellings(path: &str) -> Vec<String> {
+    let verbatim = if path.starts_with(r"\\?\") {
+        None
+    } else if let Some(share) = path.strip_prefix(r"\\") {
+        Some(format!(r"\\?\UNC\{share}"))
+    } else if path.as_bytes().get(1) == Some(&b':') {
+        Some(format!(r"\\?\{path}"))
+    } else {
+        None
+    };
+    let mut spellings: Vec<String> = Vec::new();
+    let candidates = [
+        Some(path.to_ascii_lowercase()),
+        verbatim.clone(),
+        verbatim.map(|text| text.to_ascii_lowercase()),
+    ];
+    for spelling in candidates.into_iter().flatten() {
+        if spelling != path && !spellings.contains(&spelling) {
+            spellings.push(spelling);
+        }
+    }
+    spellings
+}
+
+/// Tells if Windows keeps `name` for a device (`con`, `nul`, `com1`, ..):
+/// no file and no folder can have such a name, in each letter case and also
+/// with an extension. The name of an agent becomes the name of a folder and
+/// of a file of a branch.
+pub fn is_reserved_file_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_ascii_lowercase();
+    let port = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|rest| rest.len() == 1 && rest.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || port("com") || port("lpt")
+}
+
+/// A path that is never a program and that only the system can change: the
+/// null device, in its device form. The plain name `NUL` is not sufficient:
+/// a search of the `PATH` could find a file `nul.exe`. A path such as
+/// `/dev/null` is a normal path on Windows, which a user can make.
+pub const NULL_DEVICE: &str = r"\\.\NUL";
 
 /// The variable that gives the home directory when `HOME` is not set.
 pub const PROFILE_VARIABLE: Option<&str> = Some("USERPROFILE");
@@ -138,6 +197,7 @@ pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The facts of a file that tell a change, beyond its size and its
 /// modification time. Windows gives no change time and no inode without an
 /// open file: the creation time and the attributes stand in for the change
@@ -154,6 +214,7 @@ pub fn change_stamp(meta: &std::fs::Metadata) -> ((i64, i64), u64) {
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Windows has no permission bits for a new directory: `None`. Give the
 /// directory the private access control list after its creation
 /// ([`restrict_own_dir`]).
@@ -161,6 +222,7 @@ pub fn private_dir_permissions() -> Option<std::fs::Permissions> {
     None
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A program that reads nothing, writes nothing and exits with 0 for each
 /// argument list: `true.exe` of Git for Windows, else `true.exe` on the
 /// `PATH`. Tests use it as a stand-in for a CLI. When none is installed, the
@@ -178,6 +240,7 @@ pub fn true_program() -> PathBuf {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A value that is not Unicode, for the tests of such a value in the
 /// environment: the letter `a` and one half of a surrogate pair.
 pub fn not_unicode_os_string() -> std::ffi::OsString {
@@ -185,6 +248,7 @@ pub fn not_unicode_os_string() -> std::ffi::OsString {
     std::ffi::OsString::from_wide(&[0x61, 0xD800])
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// A tool that a test starts or names in a script, for example `sleep`: the
 /// program `<name>.exe` of Git for Windows. Its `bin\sh.exe` only starts
 /// `usr\bin\sh.exe`, and the tools are next to that one. `None` when the
@@ -200,9 +264,11 @@ pub fn posix_tool(name: &str) -> Option<PathBuf> {
         .or_else(|| Some(shell.with_file_name(&file)).filter(|tool| tool.is_file()))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Windows has no `SIGTERM`: [`TermSignals::recv`] never returns.
 pub struct TermSignals(());
 
+#[cfg(any(test, feature = "test-support"))]
 impl TermSignals {
     /// Installs nothing.
     ///
@@ -219,11 +285,13 @@ impl TermSignals {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Pauses or continues each thread of a process, after the identity check on
 /// the same handle. Never the core itself. A test uses it for a watchdog
 /// that does not read. Returns `true` when the system did it.
 #[allow(unsafe_code)]
 pub fn set_paused(identity: &ProcessIdentity, paused: bool) -> bool {
+    use windows_sys::Win32::System::Threading::PROCESS_SUSPEND_RESUME;
     if identity.pid == 0 || identity.pid == std::process::id() {
         return false;
     }
@@ -248,8 +316,13 @@ pub fn set_paused(identity: &ProcessIdentity, paused: bool) -> bool {
 /// so that each argument arrives as it is. The shell of Git for Windows
 /// expands an argument of a script as a file pattern (`*`, `{a}`) before the
 /// script gets it; `MSYS=noglob` turns that off. Each other file needs none.
-pub fn program_environment(path: &Path) -> Vec<(&'static str, &'static str)> {
-    if !has_executable_extension(path) && script_interpreter(path).is_some() {
+/// `search` is the `PATH` of the environment of the child, as for
+/// [`program_command`].
+pub fn program_environment(
+    path: &Path,
+    search: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, &'static str)> {
+    if !has_executable_extension(path) && script_interpreter(path, search).is_some() {
         vec![("MSYS", "noglob")]
     } else {
         Vec::new()
@@ -260,23 +333,20 @@ pub fn program_environment(path: &Path) -> Vec<(&'static str, &'static str)> {
 // system has asks here and ends early on the other system. They are public,
 // because the integration tests in `tests/` use them too.
 
+#[cfg(any(test, feature = "test-support"))]
 /// A path such as `/work/repo` is not an absolute path on Windows.
 pub const UNIX_PATHS: bool = false;
 
+#[cfg(any(test, feature = "test-support"))]
 /// Windows has no signals, no sessions and no process groups.
 pub const UNIX_PROCESSES: bool = false;
 
+#[cfg(any(test, feature = "test-support"))]
 /// The shell that runs a script with the line `#!/bin/sh`: the shell of Git
 /// for Windows, else `sh.exe` on the `PATH`. `None` when none is installed:
 /// a test with a shell script then cannot run.
 pub fn posix_shell() -> Option<PathBuf> {
-    let git_shell = system_git()
-        .parent()
-        .and_then(Path::parent)
-        .map(|git| git.join("bin").join("sh.exe"));
-    git_shell
-        .filter(|shell| shell.is_file())
-        .or_else(|| on_core_path("sh"))
+    git_shell().or_else(|| on_core_path("sh"))
 }
 
 /// The exit code of a process that the core ended (`128 + SIGKILL` of Unix,
@@ -302,6 +372,7 @@ unsafe extern "system" {
     /// Resumes each thread of a process that started suspended.
     fn NtResumeProcess(process: HANDLE) -> i32;
     /// Suspends each thread of a process.
+    #[cfg(any(test, feature = "test-support"))]
     fn NtSuspendProcess(process: HANDLE) -> i32;
 }
 
@@ -550,7 +621,12 @@ fn lead_new_job(child: HANDLE, pid: u32) -> std::io::Result<()> {
     if !ready {
         return Err(std::io::Error::last_os_error());
     }
-    let started = started_at_us(child).unwrap_or(0);
+    // The start time is the key of each later use of the job
+    // ([`signal_group`], [`group_members`]). A job with no start time would
+    // never match its leader, so the stop procedure would not find the
+    // members: the child does not run then (the caller ends it).
+    let started = started_at_us(child)
+        .ok_or_else(|| std::io::Error::other("cannot read the start time of the child"))?;
     {
         let mut jobs = jobs();
         // A job that is empty has no use: its child is gone.
@@ -696,10 +772,10 @@ pub fn group_members(leader: &ProcessIdentity, pgid: u32) -> Vec<ProcessIdentity
 
 /// The identity check with three answers and "unknown" (#131). `Gone` only
 /// when the system says that no process has the pid, or when the process
-/// exited. A process that this user cannot open gives `Reused`: the sweep
-/// uses this function for the core of a row, and that core ran as this user.
-/// Any other failure gives `None`: a core that the sweep cannot identify
-/// counts as alive.
+/// exited. Any failure to open or to read the process gives `None`, also
+/// "access denied": a core that the sweep cannot identify counts as alive.
+/// That is the safe side. Such a row waits until the process with that pid
+/// ends (at the latest the next start of the system).
 #[allow(unsafe_code)]
 pub fn check_known(identity: &ProcessIdentity) -> Option<IdentityCheck> {
     if identity.pid == 0 {
@@ -709,7 +785,6 @@ pub fn check_known(identity: &ProcessIdentity) -> Option<IdentityCheck> {
         // SAFETY: `GetLastError` reads the error of this thread.
         return match unsafe { GetLastError() } {
             ERROR_INVALID_PARAMETER => Some(IdentityCheck::Gone),
-            ERROR_ACCESS_DENIED => Some(IdentityCheck::Reused),
             _ => None,
         };
     };
@@ -799,68 +874,187 @@ fn user_sid_text() -> std::io::Result<String> {
     Ok(sid)
 }
 
-/// Gives the file or directory of the handle a protected access control
-/// list: full access for the user of the core, the system account and the
-/// administrators group, and for nobody else. A directory gives the list to
-/// each new file and folder in it. The handle needs `WRITE_DAC`.
-#[allow(unsafe_code)]
+/// Who has access by an access control list of the app.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// The private list: full access for the user of the core, the system
+    /// account and the administrators group, and for nobody else.
+    Private,
+    /// The private list, and each user can read. Only a test makes it, for
+    /// a file that is not private.
+    #[cfg(any(test, feature = "test-support"))]
+    ReadableByAll,
+}
+
+/// A security descriptor with a protected access control list of the app
+/// ([`Access`]). "Protected": the file or directory takes no entry from
+/// its folder. The list of a directory goes to each new file and folder in
+/// it.
+struct AccessList {
+    descriptor: PSECURITY_DESCRIPTOR,
+}
+
+impl AccessList {
+    #[allow(unsafe_code)]
+    fn new(access: Access, directory: bool) -> std::io::Result<Self> {
+        let inherit = if directory { "OICI" } else { "" };
+        let sid = user_sid_text()?;
+        // `WD` is each user ("world"), and `FR` is the read access.
+        let others = match access {
+            Access::Private => String::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            Access::ReadableByAll => format!("(A;{inherit};FR;;;WD)"),
+        };
+        let text = format!(
+            "D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FA;;;{sid}){others}"
+        );
+        let text = wide(std::ffi::OsStr::new(&text));
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `text` ends with a NUL, and `descriptor` is a valid place
+        // for the pointer. The revision 1 is `SDDL_REVISION_1`.
+        let made = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &raw mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if made == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { descriptor })
+    }
+
+    /// The attributes that give the list to a file or a directory at its
+    /// creation. They borrow the descriptor: use them while `self` lives.
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+            lpSecurityDescriptor: self.descriptor,
+            bInheritHandle: 0,
+        }
+    }
+
+    /// Gives the list to the file or directory of the handle, which needs
+    /// `WRITE_DAC`.
+    #[allow(unsafe_code)]
+    fn set_on(&self, handle: HANDLE) -> std::io::Result<()> {
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: the descriptor is valid while `self` lives, and each other
+        // pointer is valid for the call. The list points into the
+        // descriptor.
+        let code = unsafe {
+            if GetSecurityDescriptorDacl(
+                self.descriptor,
+                &raw mut present,
+                &raw mut dacl,
+                &raw mut defaulted,
+            ) == 0
+                || present == 0
+            {
+                1
+            } else {
+                SetSecurityInfo(
+                    handle,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null(),
+                )
+            }
+        };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                "cannot set the access control list of a private file",
+            ))
+        }
+    }
+}
+
+impl Drop for AccessList {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the system made the descriptor with `LocalAlloc`, and
+        // nothing uses it after this.
+        unsafe {
+            LocalFree(self.descriptor);
+        }
+    }
+}
+
+/// Gives the file or directory of the handle the private list
+/// ([`Access::Private`]). The handle needs `WRITE_DAC`. Use it only for a
+/// file that exists: a new file gets the list at its creation
+/// ([`open_with_private_list`]).
 fn restrict_handle(handle: HANDLE, directory: bool) -> std::io::Result<()> {
-    let inherit = if directory { "OICI" } else { "" };
-    let sid = user_sid_text()?;
-    let text = format!("D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FA;;;{sid})");
-    let text = wide(std::ffi::OsStr::new(&text));
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: `text` ends with a NUL, and `descriptor` is a valid place for
-    // the pointer. The revision 1 is `SDDL_REVISION_1`.
-    let made = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text.as_ptr(),
-            1,
-            &raw mut descriptor,
+    AccessList::new(Access::Private, directory)?.set_on(handle)
+}
+
+/// The path as the wide string of a system call. A long absolute path gets
+/// the prefix of a verbatim path, as the standard library gives it: without
+/// it the system refuses a path of 260 or more units.
+fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    let absolute = std::path::absolute(path)?;
+    let mut units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    if units.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a path with a NUL",
+        ));
+    }
+    /// `CreateDirectoryW` takes at most 248 units without the prefix.
+    const LONG: usize = 240;
+    let drive = units.get(1) == Some(&u16::from(b':')) && units.get(2) == Some(&u16::from(b'\\'));
+    if units.len() >= LONG && drive {
+        let mut long: Vec<u16> = r"\\?\".encode_utf16().collect();
+        long.append(&mut units);
+        units = long;
+    }
+    units.push(0);
+    Ok(units)
+}
+
+/// Opens the file `path` itself (never the target of a link) with the
+/// `access` and the creation rule `disposition`. A file that the call makes
+/// has the private list from its first moment: the system makes the file
+/// with the list, so no other user can open it before the list is there. A
+/// file that exists keeps its list.
+#[allow(unsafe_code)]
+fn open_with_private_list(
+    path: &Path,
+    access: u32,
+    disposition: u32,
+) -> std::io::Result<std::fs::File> {
+    let list = AccessList::new(Access::Private, false)?;
+    let attributes = list.attributes();
+    let name = wide_path(path)?;
+    // SAFETY: `name` ends with a NUL, and `attributes` and its descriptor
+    // live until the call returns.
+    let raw = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &raw const attributes,
+            disposition,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
     };
-    if made == 0 {
+    if raw == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
     }
-    let mut present = 0;
-    let mut defaulted = 0;
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    // SAFETY: `descriptor` is valid until `LocalFree`, and each other pointer
-    // is valid for the call. The list points into the descriptor.
-    let code = unsafe {
-        if GetSecurityDescriptorDacl(
-            descriptor,
-            &raw mut present,
-            &raw mut dacl,
-            &raw mut defaulted,
-        ) == 0
-            || present == 0
-        {
-            1
-        } else {
-            SetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                dacl,
-                std::ptr::null(),
-            )
-        }
-    };
-    // SAFETY: the system made `descriptor` with `LocalAlloc`.
-    unsafe {
-        LocalFree(descriptor);
-    }
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
-            "cannot set the access control list of a private file",
-        ))
-    }
+    // SAFETY: `raw` is a new handle that nothing else owns.
+    Ok(std::fs::File::from(unsafe {
+        OwnedHandle::from_raw_handle(raw)
+    }))
 }
 
 /// Opens `path` itself (never the target of a link) to read or change its
@@ -987,10 +1181,19 @@ fn refuse_link(file: &std::fs::File) -> std::io::Result<()> {
 /// Makes the directory `path` with the private access control list: only
 /// the user of the core (and the system) can list it or open a file in it,
 /// and each new file in it gets the same list. The parent must exist, and
-/// `path` must not exist.
+/// `path` must not exist. The system makes the directory with the list, so
+/// no other user can open it before the list is there.
+#[allow(unsafe_code)]
 pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir(path)?;
-    restrict_path(path)
+    let list = AccessList::new(Access::Private, true)?;
+    let attributes = list.attributes();
+    let name = wide_path(path)?;
+    // SAFETY: `name` ends with a NUL, and `attributes` and its descriptor
+    // live until the call returns.
+    if unsafe { CreateDirectoryW(name.as_ptr(), &raw const attributes) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// M5 (`docs/design-m5.md`, section 10.1): `path` is a directory, not a
@@ -1010,8 +1213,8 @@ pub fn is_own_private_dir(path: &Path) -> bool {
 const PRIVATE_WRITE: u32 = GENERIC_WRITE | READ_CONTROL | WRITE_DAC;
 
 /// Makes the new file `path` with the private access control list and
-/// writes `bytes`. The list is set on the empty file, before the first
-/// byte. The call fails when `path` exists, also as a link.
+/// writes `bytes`. The file has the list from its creation. The call fails
+/// when `path` exists, also as a link.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = create_private_file(path)?;
@@ -1024,14 +1227,7 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// refused, also a link to a missing file: the call never writes through a
 /// link.
 pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .access_mode(PRIVATE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    restrict_handle(file.as_raw_handle(), false)?;
-    Ok(file)
+    open_with_private_list(path, PRIVATE_WRITE, CREATE_NEW)
 }
 
 /// Issue #360: reads the regular file `path`, at most `max` bytes. A link
@@ -1086,32 +1282,25 @@ pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 }
 
 /// Opens the lock file `path` for reading and writing, and makes it when it
-/// does not exist. The file gets the private access control list (best
-/// effort for a file that exists). A link at `path` is refused.
+/// does not exist. A new file has the private access control list from its
+/// creation, and a file that exists gets it (best effort). A link at `path`
+/// is refused.
 pub fn open_private_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .access_mode(GENERIC_READ | PRIVATE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+    let file = open_with_private_list(path, GENERIC_READ | PRIVATE_WRITE, OPEN_ALWAYS)?;
     refuse_link(&file)?;
     let _ = restrict_handle(file.as_raw_handle(), false);
     Ok(file)
 }
 
 /// Issue #319: opens the log file `path` for appending, and makes it when it
-/// does not exist. The file gets the private access control list (best
-/// effort). A link at `path` is refused. Each write goes to the end of the
-/// file, also after the user empties it.
+/// does not exist. A new file has the private access control list from its
+/// creation, and a file that exists gets it (best effort). A link at `path`
+/// is refused. Each write goes to the end of the file, also after the user
+/// empties it.
 pub fn open_private_append_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+    // The access of an append, as the standard library gives it: each write
+    // right but the write at a position.
+    let file = open_with_private_list(path, FILE_GENERIC_WRITE & !FILE_WRITE_DATA, OPEN_ALWAYS)?;
     refuse_link(&file)?;
     let _ = restrict_path(path);
     Ok(file)
@@ -1134,16 +1323,14 @@ pub fn prepare_private_database(path: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
         Err(error) => return Err(error),
     };
-    // `create(true)` with no truncate: an existing database keeps its
-    // content. A new empty file is a new database for SQLite.
-    drop(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?,
-    );
+    // No truncate: an existing database keeps its content. A new empty file
+    // is a new database for SQLite, and it has the private list from its
+    // creation. A database that exists gets the list here.
+    drop(open_with_private_list(
+        &path,
+        GENERIC_READ | GENERIC_WRITE,
+        OPEN_ALWAYS,
+    )?);
     restrict_path(&path)?;
     for suffix in ["-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
@@ -1238,8 +1425,9 @@ pub fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
 }
 
 /// The extensions of a file that Windows can start, in the order of the
-/// search.
-const EXECUTABLE_EXTENSIONS: [&str; 4] = ["exe", "cmd", "bat", "com"];
+/// search: the order of the default `PATHEXT` (`.COM;.EXE;.BAT;.CMD`), so
+/// that a folder with two such files gives the file that the shell gives.
+const EXECUTABLE_EXTENSIONS: [&str; 4] = ["com", "exe", "bat", "cmd"];
 
 fn has_executable_extension(path: &Path) -> bool {
     path.extension()
@@ -1251,17 +1439,20 @@ fn has_executable_extension(path: &Path) -> bool {
         })
 }
 
-/// Tells if `path` is a file that the core can start: a file with the
-/// extension `exe`, `cmd`, `bat` or `com`, or a script with a `#!` line
-/// whose interpreter is installed ([`program_command`]). The check follows
-/// links.
+/// Tells if `path` is a file that the core can start: [`program_command`]
+/// gives a program for it. That is a program (`exe`, `com`), a command
+/// script of npm, or a script with a `#!` line whose interpreter is
+/// installed. A command script of another form is not such a file: the
+/// discovery of a CLI skips it, and a configured path to it is refused. The
+/// check follows links. It looks for an interpreter on the `PATH` of the
+/// core.
 pub fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
-        && (has_executable_extension(path) || script_interpreter(path).is_some())
+        && program_command(path, std::env::var_os("PATH").as_deref()).is_some()
 }
 
 /// The executable names that a CLI with the name `name` can have, in the
-/// order of the search: `name.exe`, `name.cmd`, `name.bat`, `name.com`, and
+/// order of the search: `name.com`, `name.exe`, `name.bat`, `name.cmd`, and
 /// then `name` itself (a script with a `#!` line). A name with one of these
 /// extensions stays as it is.
 pub fn executable_names(name: &str) -> Vec<String> {
@@ -1281,23 +1472,39 @@ const SHIM_MAX: usize = 64 * 1024;
 /// The longest `#!` line that [`program_command`] reads.
 const SHEBANG_MAX: usize = 256;
 
-/// The first file with one of the names `name.exe` in the folders of the
-/// `PATH` of the core.
-fn on_core_path(name: &str) -> Option<PathBuf> {
+/// The first file `name.exe` in the absolute folders of `search`, a value
+/// of `PATH`.
+fn on_path(name: &str, search: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let file = format!("{name}.exe");
-    std::env::split_paths(&std::env::var_os("PATH")?)
+    std::env::split_paths(search?)
         .filter(|folder| folder.is_absolute())
         .map(|folder| folder.join(&file))
         .find(|candidate| candidate.is_file())
+}
+
+/// [`on_path`] with the `PATH` of the core. Only the test helpers use it.
+#[cfg(any(test, feature = "test-support"))]
+fn on_core_path(name: &str) -> Option<PathBuf> {
+    on_path(name, std::env::var_os("PATH").as_deref())
+}
+
+/// The shell of Git for Windows (`bin\sh.exe`), when it is installed.
+fn git_shell() -> Option<PathBuf> {
+    system_git()
+        .parent()
+        .and_then(Path::parent)
+        .map(|git| git.join("bin").join("sh.exe"))
+        .filter(|shell| shell.is_file())
 }
 
 /// The interpreter of a script with a `#!` line, for example `#!/bin/sh` or
 /// `#!/usr/bin/env node`. Windows has no such rule itself. The core uses the
 /// rule of Git for Windows: the name of the interpreter counts, not its Unix
 /// path. `sh` and `bash` come from Git for Windows when it is installed,
-/// else, as each other interpreter, from the `PATH` of the core. `None` for
-/// a file with no `#!` line or with an interpreter that is not installed.
-fn script_interpreter(path: &Path) -> Option<PathBuf> {
+/// else, as each other interpreter, from `search` (a value of `PATH`).
+/// `None` for a file with no `#!` line or with an interpreter that is not
+/// installed.
+fn script_interpreter(path: &Path, search: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     use std::io::Read;
     let mut start = Vec::new();
     std::fs::File::open(path)
@@ -1325,7 +1532,7 @@ fn script_interpreter(path: &Path) -> Option<PathBuf> {
     }
     if matches!(name, "sh" | "bash" | "dash") {
         // `bash.exe` is next to `sh.exe` in Git for Windows.
-        let shell = posix_shell()?;
+        let shell = git_shell().or_else(|| on_path("sh", search))?;
         let bash = shell.with_file_name("bash.exe");
         return Some(if name == "bash" && bash.is_file() {
             bash
@@ -1333,31 +1540,41 @@ fn script_interpreter(path: &Path) -> Option<PathBuf> {
             shell
         });
     }
-    on_core_path(name)
+    on_path(name, search)
 }
 
 /// The program and the first arguments that start the executable file
-/// `path`. The arguments of the caller follow them.
+/// `path`, or `None` when the core cannot start the file. The arguments of
+/// the caller follow them. `search` is the `PATH` of the environment that
+/// the child gets: an interpreter that is not next to the file comes from
+/// there, as it does when a shell of that environment starts the file.
+///
+/// The core never starts a program through the command interpreter
+/// (`cmd.exe`). An argument of a CLI holds quotes, line breaks and `%` (the
+/// protocol card, JSON), and `cmd.exe` reads such text as commands: the
+/// standard library refuses the start then. So each file must give a real
+/// program:
 ///
 /// - A program (`.exe`, `.com`): the file itself.
 /// - A command script of npm (`name.cmd`). npm installs a CLI as a script
-///   that starts the real program. When the script names one `.exe` file
-///   below its own folder (`"%dp0%\..\name.exe" %*`), the program is that
-///   file. When it names one `.js` file there, the program is `node.exe`
-///   (next to the script, else on the `PATH`) with that file. The core then
-///   starts the program itself, with no command interpreter between: an
-///   argument with a quote or a line break arrives as it is.
-/// - Any other command script: the script itself. Windows starts it with
-///   `cmd.exe`, which refuses some arguments.
+///   that starts the real program. When the script names exactly one `.exe`
+///   or `.js` file below its own folder
+///   (`"%dp0%\node_modules\<package>\bin\name.exe" %*`), the program is
+///   that `.exe` file, or `node.exe` (next to the script, else from
+///   `search`: the rule of the script itself) with that `.js` file. A
+///   target with `..` in its path is not accepted. The program starts
+///   without the variables that the script sets; the script of npm sets
+///   none that its program reads.
+/// - Any other command script: `None`. This install form is not supported.
 /// - A script with a `#!` line: its interpreter with the script
-///   ([`script_interpreter`]).
-pub fn program_command(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
-    let unchanged = || (path.to_path_buf(), Vec::new());
+///   ([`script_interpreter`]), else `None`.
+pub fn program_command(
+    path: &Path,
+    search: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
     if !has_executable_extension(path) {
-        return match script_interpreter(path) {
-            Some(interpreter) => (interpreter, vec![path.as_os_str().to_owned()]),
-            None => unchanged(),
-        };
+        let interpreter = script_interpreter(path, search)?;
+        return Some((interpreter, vec![path.as_os_str().to_owned()]));
     }
     let is_script = path
         .extension()
@@ -1365,12 +1582,11 @@ pub fn program_command(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
         .is_some_and(|extension| {
             extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
         });
-    let (true, Some(folder)) = (is_script, path.parent()) else {
-        return unchanged();
-    };
-    let Ok(bytes) = read_regular_file(path, SHIM_MAX) else {
-        return unchanged();
-    };
+    if !is_script {
+        return Some((path.to_path_buf(), Vec::new()));
+    }
+    let folder = path.parent()?;
+    let bytes = read_regular_file(path, SHIM_MAX).ok()?;
     let script = String::from_utf8_lossy(&bytes);
     let lower = script.to_ascii_lowercase();
     const MARK: &str = "\"%dp0%\\";
@@ -1396,24 +1612,21 @@ pub fn program_command(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
         from = start + length;
     }
     let [target] = targets.as_slice() else {
-        return unchanged();
+        return None;
     };
     if !target.is_file() {
-        return unchanged();
+        return None;
     }
     if has_executable_extension(target) {
-        return (target.clone(), Vec::new());
+        return Some((target.clone(), Vec::new()));
     }
     let local_node = folder.join("node.exe");
     let node = if local_node.is_file() {
-        Some(local_node)
+        local_node
     } else {
-        on_core_path("node")
+        on_path("node", search)?
     };
-    match node {
-        Some(node) => (node, vec![target.as_os_str().to_owned()]),
-        None => unchanged(),
-    }
+    Some((node, vec![target.as_os_str().to_owned()]))
 }
 
 /// The directories of the fallback list of the CLI discovery, after
@@ -1436,22 +1649,42 @@ pub fn new_process_group(command: &mut tokio::process::Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The exit code and the signal of a child that the stop procedure killed.
 pub const KILLED_EXIT: (Option<i32>, Option<i32>) = (Some(137), None);
 
+#[cfg(any(test, feature = "test-support"))]
 /// Windows has no session of a process.
 pub fn session_id(pid: u32) -> Option<u32> {
     let _ = pid;
     None
 }
 
-/// Windows has no permission bits: each file with an executable extension
-/// can start. Tests that make a fake CLI call it on each system.
+#[cfg(any(test, feature = "test-support"))]
+/// Gives a file or a directory the access that the permission bits `mode`
+/// name, as far as Windows has it. With a bit for the group or for others
+/// (`mode & 0o077`), each user can read: [`mode_of`] then gives 0644 or
+/// 0755. With no such bit, the file gets the private list. The execute bits
+/// have no meaning: each file with an executable extension can start. Tests
+/// make a file that is not private with it, and call it for each fake CLI.
 pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
-    let _ = (path, mode);
-    Ok(())
+    let file = open_for_security(path, true)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a link, not a file",
+        ));
+    }
+    let access = if mode & 0o077 == 0 {
+        Access::Private
+    } else {
+        Access::ReadableByAll
+    };
+    AccessList::new(access, meta.is_dir())?.set_on(file.as_raw_handle())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// The permission bits that Unix would show: 0600 or 0700 for a file or a
 /// directory with the private access control list, and 0644 or 0755 for
 /// each other one. Tests check the private files with it.
@@ -1464,6 +1697,36 @@ pub fn mode_of(path: &Path) -> std::io::Result<u32> {
         (false, true) => 0o755,
         (false, false) => 0o644,
     })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Makes a link to the directory `target` at `link`, in the form that each
+/// user can make: a junction. A symbolic link needs the developer mode of
+/// Windows or an administrator, so an agent on a normal machine makes a
+/// junction. Tests of a link to a folder use it, so that they run on each
+/// machine. `mklink` is a command of the command interpreter.
+#[cfg(any(test, feature = "test-support"))]
+pub fn dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    // `mklink` reads `/` as the start of an option: both paths get `\`.
+    let target = std::path::absolute(target)?;
+    let link = std::path::absolute(link)?;
+    let interpreter = std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("System32")
+        .join("cmd.exe");
+    let status = std::process::Command::new(interpreter)
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("cannot make the junction"))
+    }
 }
 
 /// Makes a symbolic link at `link` to `target`. Tests use it. It needs the
@@ -1515,17 +1778,24 @@ static EXIT_EVENT_PIPE: OnceLock<Mutex<std::io::PipeWriter>> = OnceLock::new();
 /// of a close event returns, and after 5 s at the latest.
 const CLOSE_EVENT_WAIT: std::time::Duration = std::time::Duration::from_millis(4500);
 
+/// The byte that the handler writes for a console event, and if the handler
+/// must wait after it: the number of the Unix signal with the same meaning.
+/// 2 (`SIGINT`) for Ctrl+C and Ctrl+Break, with no wait. 1 (`SIGHUP`) for
+/// the close of the console, a logoff and a shutdown, with the wait: Windows
+/// ends the process when the handler of such an event returns.
+fn console_event_signal(event: u32) -> (u8, bool) {
+    match event {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => (2, false),
+        other => (1, other >= CTRL_CLOSE_EVENT),
+    }
+}
+
 /// The handler of the console events. Windows calls it on a new thread, so
-/// it can lock and write. It writes the number of the Unix signal with the
-/// same meaning: 2 (`SIGINT`) for Ctrl+C and Ctrl+Break, 1 (`SIGHUP`) for
-/// the close of the console, a logoff and a shutdown.
+/// it can lock and write. It writes the byte of [`console_event_signal`].
 #[allow(unsafe_code)]
 unsafe extern "system" fn on_console_event(event: u32) -> i32 {
     use std::io::Write;
-    let (signal, wait) = match event {
-        CTRL_C_EVENT | CTRL_BREAK_EVENT => (2u8, false),
-        other => (1u8, other >= CTRL_CLOSE_EVENT),
-    };
+    let (signal, wait) = console_event_signal(event);
     if let Some(pipe) = EXIT_EVENT_PIPE.get() {
         let _ = pipe
             .lock()
@@ -1779,6 +2049,133 @@ mod tests {
     }
 
     #[test]
+    fn a_path_has_its_lower_case_and_its_verbatim_spellings() {
+        assert_eq!(
+            other_spellings(r"C:\Users\Me\Repo"),
+            [
+                r"c:\users\me\repo",
+                r"\\?\C:\Users\Me\Repo",
+                r"\\?\c:\users\me\repo"
+            ]
+        );
+        // No spelling comes twice, and never the path itself.
+        assert_eq!(other_spellings(r"c:\repo"), [r"\\?\c:\repo"]);
+        assert_eq!(other_spellings(r"\\?\c:\repo"), [] as [&str; 0]);
+        assert_eq!(other_spellings(r"\\?\C:\Repo"), [r"\\?\c:\repo"]);
+        assert_eq!(
+            other_spellings(r"\\Server\Share\x"),
+            [
+                r"\\server\share\x",
+                r"\\?\UNC\Server\Share\x",
+                r"\\?\unc\server\share\x"
+            ]
+        );
+        // A path with no drive has no verbatim form.
+        assert_eq!(other_spellings("/work/Repo"), ["/work/repo"]);
+        assert_eq!(other_spellings("/work/repo"), [] as [&str; 0]);
+    }
+
+    /// The byte of each console event, and the wait: only the events that
+    /// end the process when the handler returns have the wait.
+    #[test]
+    fn each_console_event_gives_the_number_of_its_signal() {
+        use windows_sys::Win32::System::Console::{CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
+        assert_eq!(console_event_signal(CTRL_C_EVENT), (2, false));
+        assert_eq!(console_event_signal(CTRL_BREAK_EVENT), (2, false));
+        assert_eq!(console_event_signal(CTRL_CLOSE_EVENT), (1, true));
+        assert_eq!(console_event_signal(CTRL_LOGOFF_EVENT), (1, true));
+        assert_eq!(console_event_signal(CTRL_SHUTDOWN_EVENT), (1, true));
+    }
+
+    /// A new private file and a new private directory do not take the list
+    /// of their folder, also in a folder that each user can read. And
+    /// `set_mode` gives and takes the read access of each user.
+    #[test]
+    fn a_private_file_in_a_folder_for_all_users_is_private() {
+        let temp = tempfile::tempdir().unwrap();
+        let open = temp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        set_mode(&open, 0o755).unwrap();
+        assert_eq!(mode_of(&open).unwrap(), 0o755);
+        // A plain file takes the list of the folder: each user can read it.
+        let plain = open.join("plain");
+        std::fs::write(&plain, b"x").unwrap();
+        assert_eq!(mode_of(&plain).unwrap(), 0o644);
+        let file = open.join("file");
+        write_private_file(&file, b"x").unwrap();
+        assert_eq!(mode_of(&file).unwrap(), 0o600);
+        let dir = open.join("dir");
+        create_private_dir(&dir).unwrap();
+        assert_eq!(mode_of(&dir).unwrap(), 0o700);
+        assert!(is_own_private_dir(&dir));
+        let lock = open.join("lock");
+        drop(open_private_lock_file(&lock).unwrap());
+        assert_eq!(mode_of(&lock).unwrap(), 0o600);
+        let log = open.join("log");
+        drop(open_private_append_file(&log).unwrap());
+        assert_eq!(mode_of(&log).unwrap(), 0o600);
+        let database = open.join("db");
+        prepare_private_database(&database).unwrap();
+        for name in ["db", "db-wal", "db-shm"] {
+            assert_eq!(mode_of(&open.join(name)).unwrap(), 0o600, "{name}");
+        }
+        // A file that exists and is not private becomes private.
+        set_mode(&log, 0o644).unwrap();
+        assert_eq!(mode_of(&log).unwrap(), 0o644);
+        drop(open_private_append_file(&log).unwrap());
+        assert_eq!(mode_of(&log).unwrap(), 0o600);
+        set_mode(&plain, 0o600).unwrap();
+        assert_eq!(mode_of(&plain).unwrap(), 0o600);
+        // A long path works as with the standard library.
+        let mut long = open.clone();
+        for _ in 0..6 {
+            long.push("a".repeat(50));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        let deep = long.join("file");
+        write_private_file(&deep, b"x").unwrap();
+        assert_eq!(std::fs::read(&deep).unwrap(), b"x");
+        create_private_dir(&long.join("dir")).unwrap();
+    }
+
+    /// A junction is a link: each user can make one.
+    #[test]
+    fn a_junction_is_a_link_that_the_private_file_calls_refuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = temp.path().join("link");
+        dir_link(&target, &link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(!is_own_private_dir(&link));
+        assert!(restrict_path(&link).is_err());
+        assert!(create_private_dir(&link).is_err());
+        assert!(create_private_file(&link).is_err());
+        assert!(open_private_lock_file(&link).is_err());
+        assert!(open_private_append_file(&link).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_device_name_is_reserved() {
+        for name in [
+            "con", "NUL", "aux", "prn", "com1", "LPT9", "nul.txt", "con ",
+        ] {
+            assert!(is_reserved_file_name(name), "{name}");
+        }
+        for name in ["impl", "console", "com", "com10", "null", "lpt", "a-con"] {
+            assert!(!is_reserved_file_name(name), "{name}");
+        }
+        // The system agrees: it makes no folder with such a name.
+        let temp = tempfile::tempdir().unwrap();
+        assert!(std::fs::create_dir(temp.path().join("impl")).is_ok());
+        assert!(
+            std::fs::write(temp.path().join("nul"), b"x").is_err()
+                || !temp.path().join("nul").is_file()
+        );
+    }
+
+    #[test]
     fn a_command_script_of_npm_resolves_to_its_program() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("node_modules").join("tool").join("bin");
@@ -1792,8 +2189,16 @@ mod tests {
         )
         .unwrap();
         assert!(is_executable_file(&shim));
-        assert_eq!(program_command(&shim), (program.clone(), Vec::new()));
-        assert_eq!(program_command(&program), (program, Vec::new()));
+        let search = std::env::var_os("PATH");
+        let search = search.as_deref();
+        assert_eq!(
+            program_command(&shim, search),
+            Some((program.clone(), Vec::new()))
+        );
+        assert_eq!(
+            program_command(&program, search),
+            Some((program, Vec::new()))
+        );
         // A script that runs a script of Node.js starts with `node.exe`.
         let node_shim = temp.path().join("other.cmd");
         let cli = temp
@@ -1808,33 +2213,55 @@ mod tests {
             "IF EXIST \"%dp0%\\node.exe\" (SET \"_prog=%dp0%\\node.exe\")\r\n\"%_prog%\"  \"%dp0%\\node_modules\\other\\cli.js\" %*\r\n",
         )
         .unwrap();
-        let (node, first) = program_command(&node_shim);
-        if on_core_path("node").is_some() {
-            assert_eq!(node.file_name().unwrap(), "node.exe");
-            assert_eq!(first, [cli.as_os_str()]);
-        } else {
-            assert_eq!((node, first), (node_shim.clone(), Vec::new()));
-        }
-        // A command script of another form stays as it is.
+        // With no `node.exe` next to the script, it comes from the `PATH`
+        // of the environment of the child, and from no other place.
+        assert_eq!(program_command(&node_shim, None), None);
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("node.exe"), b"MZ").unwrap();
+        assert_eq!(
+            program_command(&node_shim, Some(elsewhere.as_os_str())),
+            Some((
+                elsewhere.join("node.exe"),
+                vec![cli.clone().into_os_string()]
+            ))
+        );
+        // `node.exe` next to the script comes first.
+        std::fs::write(temp.path().join("node.exe"), b"MZ").unwrap();
+        assert_eq!(
+            program_command(&node_shim, Some(elsewhere.as_os_str())),
+            Some((temp.path().join("node.exe"), vec![cli.into_os_string()]))
+        );
+        // A command script of another form has no program: the core never
+        // starts a file through the command interpreter.
         let plain = temp.path().join("plain.cmd");
         std::fs::write(&plain, "@echo off\r\necho hello\r\n").unwrap();
-        assert_eq!(program_command(&plain), (plain.clone(), Vec::new()));
+        assert_eq!(program_command(&plain, search), None);
+        assert!(!is_executable_file(&plain));
+        // A target above the folder of the script is not accepted.
+        let above = temp.path().join("above.cmd");
+        std::fs::write(&above, "\"%dp0%\\..\\tool.exe\" %*\r\n").unwrap();
+        assert_eq!(program_command(&above, search), None);
         // A script with a `#!` line starts with its interpreter.
         let script = temp.path().join("fake-cli");
         std::fs::write(&script, "#!/bin/sh\necho hello\n").unwrap();
-        if let Some(shell) = script_interpreter(&script) {
+        if let Some(shell) = script_interpreter(&script, search) {
             assert!(is_executable_file(&script));
             assert_eq!(
-                program_command(&script),
-                (shell, vec![script.clone().into_os_string()])
+                program_command(&script, search),
+                Some((shell, vec![script.clone().into_os_string()]))
             );
         }
+        // An interpreter that is not installed gives no program.
+        let other = temp.path().join("other-cli");
+        std::fs::write(&other, "#!/usr/bin/env no-such-interpreter\n").unwrap();
+        assert_eq!(program_command(&other, search), None);
         let text = temp.path().join("notes");
         std::fs::write(&text, "plain text\n").unwrap();
         assert!(!is_executable_file(&text));
         assert_eq!(
             executable_names("tool"),
-            ["tool.exe", "tool.cmd", "tool.bat", "tool.com", "tool"]
+            ["tool.com", "tool.exe", "tool.bat", "tool.cmd", "tool"]
         );
         assert_eq!(executable_names("tool.EXE"), ["tool.EXE"]);
         assert!(!is_executable_file(&temp.path().join("missing.exe")));

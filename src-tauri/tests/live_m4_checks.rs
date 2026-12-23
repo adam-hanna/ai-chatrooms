@@ -2698,7 +2698,7 @@ fn l5_codex_logout(
 ) -> String {
     // The program and the first arguments of the CLI file: on Windows the
     // CLI can be a script.
-    let (program, first) = ai_chatrooms::process::platform::program_command(cli);
+    let (program, first) = ai_chatrooms::process::platform::test_program_command(cli);
     let mut command = std::process::Command::new(program);
     command
         .args(first)

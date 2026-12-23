@@ -8,9 +8,10 @@ The scope is native Windows only: the app and each CLI run as Windows programs. 
 
 - The app builds and starts on Windows 11 with `pnpm dev:app`.
 - The core finds a native Claude Code install, reads its version and its login, and reads the model list from the real CLI.
-- No live test ran on Windows. A live test costs real turns, and only the owner approves a run (`AGENTS.md`, "Live tests").
-- Codex on Windows is not tested with the real CLI: the machine of the port has no native Codex install.
+- No live test of M1 to M5 ran on Windows. A live test costs real turns, and only the owner approves a run (`AGENTS.md`, "Live tests").
+- Codex on Windows: the owner installed codex-cli 0.180.0 (not a tested version) on 23 December 2026. The core finds it and reads its version and its login. One check ran against the real CLI with no turn and no login: the trust keys ("Codex and the trust of a folder" below). No other part of the Codex driver is tested with the real CLI on Windows.
 - The M0 spikes did not run on Windows. PRD 5 asks for them before a Windows release.
+- Windows is not a release target. The list "Not verified on Windows" below gives what a release needs first.
 
 ## What you need
 
@@ -46,38 +47,78 @@ Windows has no signals, no sessions and no process groups that the core can use.
 | `SIGKILL` to a process | `TerminateProcess` on a handle whose creation time was read from the same handle directly before. The exit code is 137. |
 | `killpg` | `TerminateJobObject`. |
 | The core dies (crash, kill) | The job has "kill on close", and only the core holds its handle. The kernel ends each member when the core ends. The watchdog and the startup sweep still run, and stop by identity each process that is left. |
-| Graceful signal (`SIGTERM`, `SIGINT`) | None. `platform::signal` sends nothing for `Term` and `Int`. The stop procedure thus has no graceful step on Windows: a child ends by `TerminateProcess`. |
+| Graceful signal (`SIGTERM`, `SIGINT`) | None (`platform::GRACEFUL_SIGNAL` is false). `platform::signal` sends nothing for `Term` and `Int`. The stop procedure thus has no graceful step on Windows: a child ends by `TerminateProcess`. A CLI that its driver asked to end gets its time before the stop (below). |
 | `SIGTERM`, `SIGINT`, `SIGHUP` to the core | The console events (Ctrl+C, Ctrl+Break, close, logoff, shutdown) through `SetConsoleCtrlHandler`. An app with no console gets none: the window system ends it through the exit events of Tauri. |
 
 The parent pid on Windows can name a process that is gone, or a newer process with the same pid. `platform::facts` gives the parent only when it lives and is older than the child.
 
+A job whose start time cannot be read is refused at the spawn: the child does not run. The start time is the key of each later use of the job, so a job without it would never get the group stop.
+
+### The stop of a CLI
+
+Each CLI ends itself at the end of its input. The stop of a session uses that on Windows, in place of the graceful signal:
+
+- **Codex.** The driver closes stdin, waits for the exit (`stop_grace`, 1 s), then runs the stop procedure (`end_child` in `drivers/codex/server.rs`). This is the same on each system.
+- **Claude Code.** The driver closes stdin and asks for the stop. On Windows, when no turn runs, the process task then waits for the exit (`stop_grace`, 3 s) before the stop procedure: `ChildControl::stop_after_end_request`. A stop while a turn runs ends the process at once: the CLI would end its turn first. On Unix the graceful signal is the request, as before. The tests `a_child_that_was_asked_to_end_ends_itself_before_the_stop` and `a_child_that_does_not_end_itself_is_stopped_after_the_wait` (`process/manager.rs`) prove the wait with a stand-in child. It is not tested with the real CLI.
+- **Each other stop** (a fault, a turn on a wrong route, the stop of the app, a git run at its time limit) ends the process at once on Windows. A CLI that writes its session file at that moment is in the same case as after a crash of the CLI.
+
 Limits:
 
-- A CLI gets no time to end by itself at a stop. Claude Code and Codex write their session files as they run, so a stop between two writes is the same case as a crash of the CLI. This is not tested with the real CLIs on Windows.
+- `stop_all` (the exit hooks, and the last step of a quit) ends at once each child that still runs then.
 - A child that the core starts with no job (`platform::new_session`: the watchdog) does not die with the core. That is the purpose of the watchdog.
+- A git run that passes its time limit ends by `TerminateProcess`. The read runs of the app take no lock in the repository of the user (`GIT_OPTIONAL_LOCKS=0`), so a stopped `git status` leaves no `index.lock`. A stopped write run can leave a lock file: `worktree add` (the app removes what its own add left: "Known limits", 1), `worktree remove` and `update-ref` (the app removes nothing there; git names the lock file in its next error, and the user deletes it).
 
 ## The environment and the CLI discovery
 
 - Windows has no login shell. The login-shell probe does not run (`platform::HAS_LOGIN_SHELL`). The agents get the environment of the app, less the route variables. This is not a failed probe: `probe_failed` stays false.
 - Windows ignores the case of a variable name. `build_agent_env` makes each name upper case first, so that the removal of an API-key variable finds each spelling.
 - The home directory is `HOME`, else `USERPROFILE` (`AgentEnv::home`).
-- A CLI with the name `claude` can be `claude.exe`, `claude.cmd`, `claude.bat`, `claude.com` or `claude` (`platform::executable_names`). The fallback folders after `~/.local/bin` are `%APPDATA%\npm` and `%ProgramFiles%\nodejs`.
-- npm installs a CLI as a command script (`claude.cmd`) that starts the real program. The process manager starts the real program itself (`platform::program_command`): the `.exe` that the script names, or `node.exe` with the `.js` file that the script names. No command interpreter runs between, because `cmd.exe` refuses or changes some arguments (a line break, a quote). The UI shows the path that the discovery found.
-- A script with a `#!` line runs with its interpreter. `sh` and `bash` come from Git for Windows. The tests use this for the fake CLI scripts.
+- A CLI with the name `claude` can be `claude.com`, `claude.exe`, `claude.bat`, `claude.cmd` or `claude` (`platform::executable_names`, in the order of the default `PATHEXT`). The fallback folders after `~/.local/bin` are `%APPDATA%\npm` and `%ProgramFiles%\nodejs`.
+- **The core never starts a program through `cmd.exe`.** An argument of a CLI holds quotes, line breaks and `%` (the protocol card, JSON), and the command interpreter reads such text as commands. `platform::program_command` gives the real program of a file, or nothing:
+  - A program (`.exe`, `.com`): the file itself.
+  - A command script of npm (`claude.cmd`): the one `.exe` file that the script names below its own folder, or `node.exe` with the one `.js` file that it names. `node.exe` comes from the folder of the script, else from the `PATH` of the environment of the agent (the rule of the script itself).
+  - A script with a `#!` line: its interpreter. `sh` and `bash` come from Git for Windows, each other interpreter from the `PATH` of the environment of the agent. The tests use this for the fake CLI scripts.
+  - Any other command script: nothing. **This install form is not supported.** `platform::is_executable_file` is false for such a file, so the discovery skips it: the provider status shows "not found", or "the configured path is missing" for a path that the user set. The UI never offers a CLI that cannot start.
+- The UI shows the path that the discovery found (the script), not the program behind it.
 
 ## Private files
 
 Unix uses the modes 0600 and 0700. Windows uses a protected access control list with full access for three accounts: the user of the core, the system account and the administrators group. Nobody else has access.
 
 - A private directory gives its list to each new file and folder in it.
-- A new private file gets the list while it is empty, before the first byte.
+- A new private file and a new private directory have the list from their creation: the system makes them with it (`CreateFileW` and `CreateDirectoryW` with security attributes). No moment exists in which another account can open the file with the list of its folder. This matters in a data directory that the user chose (`AICHATROOMS_DATA_DIR`) and that other accounts can read.
+- A file that exists and is not private (an older log file, a lock file) gets the list at its next open. Until then it has the list that it had.
 - The database: the core makes an empty `-wal` and an empty `-shm` file with the private list before SQLite opens the database, because SQLite makes them with the list of the folder. In a data directory that the user chose and that is not private, a `-wal` or `-shm` that SQLite removes and makes again while the app runs has the list of that folder until the next start.
 - A symbolic link or a junction at the path of a private file is refused.
 
 ## Paths
 
 - `platform::canonicalize` gives the real path in the normal form (`C:\folder`). The standard library gives the form `\\?\C:\folder`, which git and the CLIs refuse. Do not call `std::fs::canonicalize` for a path that goes to git or to a CLI.
-- A path such as `/work/repo` is not absolute on Windows.
+- A path such as `/work/repo` is not absolute on Windows. The hub refuses it as the path of a repository.
+- `/dev/null` is a normal path on Windows (`\dev\null` on the current drive), which a user can make. `platform::NULL_DEVICE` is the null device of the system (`\\.\NUL` on Windows). The Codex driver uses it as the `command` of a server that is off (`OFF_COMMAND`).
+- git gets `-c core.hooksPath=/dev/null` on each system. Git for Windows reads a path that starts with `/` below its own install folder (`<Git>\mingw64\dev\null`, checked with git 2.31.1), so no folder of a normal user is the hook folder.
+- Windows keeps some names for devices (`con`, `nul`, `aux`, `prn`, `com1`, `lpt1`, ..). The name of an agent is the name of its worktree folder and of its branch file, and the name rule of the hub (`[a-z0-9-]{1,24}`) permits such a name. The worktree manager refuses it with a clear text before any git run (`WorktreeError::ReservedName`, `platform::is_reserved_file_name`). An agent with no worktree can have such a name.
+
+## Codex and the trust of a folder
+
+For a repository that the user did not trust in the app, the Codex driver sends `untrusted` for the working directory and each folder above it (issue #370). Codex compares the keys of its `projects` table as text, and on Windows a folder has more than one spelling.
+
+The runs of 23 December 2026 (codex-cli 0.180.0, Windows 11, `codex app-server` with a new `CODEX_HOME` for each case, no login, no turn) and the source of the tag `rust-v0.180.0` (`codex-rs/config/src/loader/mod.rs`, `project_trust.rs`) gave:
+
+- Codex looks up the ASCII lower-case form of the real path of a folder first, then the lower-case form of the path as given. For the instruction files (`AGENTS.md`) the first key is the lower-case real path with the prefix `\\?\`.
+- A key that is equal wins. With no equal key, Codex takes a key that differs only in the case of its ASCII letters.
+- When Codex itself trusts a project, it writes the lower-case key.
+- **The fault that this found.** The driver sent the path as given and the real path, with the letter case of the file system. A user entry in the lower-case form (the form that Codex writes) or in the upper-case form then won, and Codex loaded the project layer and `AGENTS.md` of a repository that the user did not trust in the app.
+- **The fix.** The driver also sends each spelling of `platform::other_spellings`: the lower-case form, the verbatim form (`\\?\C:\..`) and the lower-case verbatim form. Each key that Codex looks up first then has an equal entry of the driver. On macOS and Linux the table is unchanged.
+- A user entry with `/` between the parts, with a short name (`REPOMI~1`) or with `\` at its end never matched in the runs.
+
+The live check `tests/live_codex_trust.rs` gives Codex a user entry in each spelling and proves that the table of the driver wins. It makes no turn and uses no login. Run it after each new Codex version on Windows:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_codex_trust -- --nocapture
+```
+
+Not checked: a folder name with letters that are not ASCII (Codex folds only ASCII letters, by its source), a path on a network share, a junction or a `subst` drive in the path, `thread/resume` (the same loader, by the source), and the later loads of the configuration in a thread.
 
 ## Commands
 
@@ -97,7 +138,12 @@ The last run on Windows (23 December 2026, Windows 11, `pnpm test:rust --no-fail
 
 About 44 tests end early on Windows, each for one of these causes: the login-shell probe and the watched launcher (21 unit tests and 3 more that need the probe), `SIGTERM`, `SIGINT` and `SIGHUP` (9 tests of `process_cleanup` and `core_startup`), a zombie process, a `setsid` daemon, a FIFO file, file mode bits and a Unix path as text. A test with a symbolic link ends early only when Windows cannot make the link (no developer mode).
 
-A test of a mechanism that only one system has asks a platform fact and ends early on the other system. It prints a line that starts with `skipped:`.
+A test of a mechanism that only one system has asks a platform fact and ends early on the other system. It prints a line that starts with `skipped:`. cargo reports such a test as "ok". On Windows, `pnpm test:rust` thus prints at its end the count of the places in the tests that ask for such a fact, so that a new one is visible in the log of the CI job.
+
+The test helpers of the platform files (the facts below, `set_mode`, `mode_of`, `symlink`, `dir_link`, `set_paused`, `TermSignals` and others) exist only with the cargo feature `test-support`. Only the dev-dependency of the crate on itself turns it on, so the app has none of them.
+
+- `set_mode` on Windows gives or takes the read access of each user, and `mode_of` shows 0644 or 0755 for a file or a folder that is not private. The tests "a wider mode becomes private" thus check the real list on Windows.
+- `dir_link` makes a link to a folder in the form that each user can make: a junction on Windows. The tests of a link to a folder (the folder of the app in a repository, the `.git` entry of a worktree, the folder of a moderator, the trust scan, the log folder) use it, so they run on each machine. A test with a link to a file still ends early on a Windows that cannot make a symbolic link (no developer mode).
 
 | Fact | Meaning |
 | --- | --- |
@@ -108,14 +154,29 @@ A test of a mechanism that only one system has asks a platform fact and ends ear
 
 ## Known limits and open points
 
-1. **A stopped `git worktree add` gets no time to clean up.** git gets no graceful signal on Windows, so it leaves its half-made worktree with the lock "initializing", and sometimes a lock file of the branch. `undo_add` (`src-tauri/src/worktree/git.rs`) removes both: it uses `git worktree remove --force --force` when one `--force` fails, only for the worktree of its own add, and it removes the stale lock file of the branch of the plan. The same code runs on Unix after a kill of git. The test `an_add_over_its_limit_is_stopped_and_leaves_no_branch` proves the retry on Windows.
-2. **No graceful stop of a CLI.** See "Process cleanup".
-3. **The exit path through the console events has no test.** The tests of `SIGTERM`, `SIGINT` and `SIGHUP` end early on Windows.
+1. **A stopped `git worktree add` gets no time to clean up.** git gets no graceful signal on Windows, so it leaves its half-made worktree with the lock "initializing" and a lock file of the branch. `undo_add` (`src-tauri/src/worktree/git.rs`) removes only what the facts show as its own:
+   - The worktree entry at the path of the plan. It uses `git worktree remove --force --force` only when the entry has the lock reason "initializing", which git itself sets for an add that runs. A lock of the user has another reason and stays.
+   - The lock file of the branch, only when the app stopped the git run of the add at its time limit, no other worktree uses the branch, and the file is not older than the start of the add. A lock of another git stays (test `a_branch_lock_of_another_git_stays`).
+
+   The same code runs on Unix after a kill of git. The test `an_add_over_its_limit_is_stopped_and_leaves_no_branch` proves the retry on Windows.
+2. **No graceful signal.** See "The stop of a CLI".
+3. **The exit path through the console events is tested only in part.** A unit test checks the byte and the wait of each console event. No test sends a real console event to the core: the tests of `SIGTERM`, `SIGINT` and `SIGHUP` end early on Windows.
 4. **The time limit of a git run (10 s) can be too short** on a Windows machine with a high load: one test run gave "git did not end in time at status".
-5. **`OFF_COMMAND` of the Codex driver is `/dev/null`.** Codex never starts a server that is off, so this is correct. On Windows the text means `\dev\null` on the current drive, which a normal user can often make. The risk exists only if a later Codex starts a server that is off.
-6. **Codex with the real CLI is not tested on Windows.**
+5. **A process that the sweep cannot open counts as alive.** `platform::check_known` gives "unknown" for "access denied". A row of an old core whose pid now belongs to a process of the system thus waits until that process ends.
+6. **Codex with the real CLI is tested on Windows only for the trust keys.** See "Codex and the trust of a folder".
 7. **The fake CLI scripts are slow on Windows.** Each one runs as two processes (the wrapper `bin\sh.exe` of Git for Windows, then `usr\bin\sh.exe`), and each tool start in a script takes about 0.3 s under load. Some driver tests thus use longer limits on Windows, and `codex_driver` runs at most 6 fake CLIs at the same time there.
-8. **The Unix code of this change was not compiled.** The port was made on a Windows machine with no Unix build. The macOS and Linux jobs of CI are the first check of `platform/unix.rs` and of the tests on those systems.
+8. **The Unix code of this change is compiled only in CI.** The port was made on a Windows machine with no Unix build. The macOS and Linux jobs of CI are the check of `platform/unix.rs` and of the tests on those systems.
+
+### Not verified on Windows
+
+A Windows release needs these first:
+
+- The M0 spikes of PRD 5 (none ran on Windows).
+- A live test of each driver with the real CLIs (real turns: the owner approves each run).
+- The stop of a real CLI: that Claude Code and Codex end in time after the close of stdin, and that a session file is whole after a stop at once.
+- The trust rule for Claude Code on Windows (`--setting-sources user` is the same flag on each system; no run checked it there).
+- The points "Not checked" of "Codex and the trust of a folder".
+- A real console event (Ctrl+C, close, logoff) to the core.
 
 ### The live tests on Windows
 

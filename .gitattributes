@@ -4,3 +4,7 @@
 # recorded CLI fixture has other bytes than the record, and Biome reports
 # each file.
 * text=auto eol=lf
+
+# A recorded CLI fixture keeps each byte of the record, also a carriage
+# return: git changes no line ending in it.
+src-tauri/tests/fixtures/** -text
