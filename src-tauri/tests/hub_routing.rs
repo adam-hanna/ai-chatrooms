@@ -603,7 +603,7 @@ async fn no_new_row_gets_needs_routing_in_a_room_with_no_moderator() {
     // M5 (`docs/design-m5.md`, section 5.1): the waiting limit also holds a
     // message of rule 7. This test sends 8 messages of `impl`.
     let settings = RoomSettings {
-        waiting_per_agent: 50,
+        waiting_per_agent: Some(50),
         ..RoomSettings::default()
     };
     let room = h.plain_with(settings).await;
@@ -1211,7 +1211,7 @@ async fn continue_delivers_a_capped_message_at_depth_0_one_time() {
 async fn a_route_of_a_deep_message_is_not_capped() {
     let mut h = Harness::new().await;
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..RoomSettings::default()
     };
     let room = h

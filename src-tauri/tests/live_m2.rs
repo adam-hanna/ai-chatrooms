@@ -175,7 +175,7 @@ fn agent(name: &str, provider: &str, prompt: &str, moderator: bool, worktree: bo
 
 fn room_settings() -> RoomSettings {
     RoomSettings {
-        depth_cap: DEPTH_CAP,
+        depth_cap: Some(DEPTH_CAP),
         turn_budget: Some(ROOM_TURN_BUDGET),
         ..RoomSettings::default()
     }

@@ -55,7 +55,7 @@ export type MemberCardProps = {
    */
   onRetry: (memberId: string) => Promise<boolean>;
   /** The turn limit of the room, for the text of a `turn_limit` hold. */
-  turnLimit: number;
+  turnLimit: number | null;
   /** The last worktree status of the member. `undefined` before the first answer. */
   worktree: WorktreeRead | undefined;
   /** The room is closed: Delete worktree is possible. */

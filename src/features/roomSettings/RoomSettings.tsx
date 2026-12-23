@@ -6,9 +6,8 @@ import type { RoomPatch } from "../../bindings/RoomPatch";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { settingsDraft } from "../wizard/draft";
-import { checkSettings, patchOf, ROOM_SETTING_FIELDS } from "./form";
-import { SETTINGS_LIMITS } from "./limits";
+import { checkSettings, patchOf, ROOM_SETTING_FIELDS, settingsDraft } from "./form";
+import { GuardrailField } from "./GuardrailField";
 import "./roomSettings.css";
 
 export type RoomSettingsProps = {
@@ -105,40 +104,17 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
         </div>
         <h3>Guardrails</h3>
         <div className="room-settings-grid">
-          {ROOM_SETTING_FIELDS.map((field) => {
-            const fieldError = errors[field.key];
-            const range = SETTINGS_LIMITS[field.key];
-            const fieldId = `${id}-setting-${field.key}`;
-            return (
-              <div className="room-settings-field" key={field.key}>
-                <label htmlFor={fieldId}>{field.label}</label>
-                <input
-                  id={fieldId}
-                  // Text, not a number field: a number field gives an empty
-                  // value for a typo ("5oo"), and an empty turn budget means
-                  // "off". `checkSettings` refuses the text (review of PR #259).
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="off"
-                  value={settings[field.key]}
-                  aria-invalid={fieldError !== undefined}
-                  aria-describedby={`${fieldId}-hint${fieldError !== undefined ? ` ${fieldId}-error` : ""}`}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    setSettings((current) => ({ ...current, [field.key]: value }));
-                  }}
-                />
-                <p className="hint" id={`${fieldId}-hint`}>
-                  {field.hint} {range.min} to {range.max}.
-                </p>
-                {fieldError !== undefined && (
-                  <p className="field-error" id={`${fieldId}-error`}>
-                    {fieldError}
-                  </p>
-                )}
-              </div>
-            );
-          })}
+          {ROOM_SETTING_FIELDS.map((field) => (
+            <GuardrailField
+              key={field.key}
+              field={field}
+              fieldId={`${id}-setting-${field.key}`}
+              className="room-settings-field"
+              draft={settings}
+              error={errors[field.key]}
+              onChange={setSettings}
+            />
+          ))}
         </div>
         <div className="room-settings-actions">
           <button type="submit" className="primary">

@@ -4456,7 +4456,7 @@ async fn a_member_held_by_room_busy_claims_at_the_wake() {
         .room_with_settings(
             &["a", "b"],
             |_| {},
-            |settings| settings.concurrent_turns = 1,
+            |settings| settings.concurrent_turns = Some(1),
         )
         .await;
     let (a, b) = (&ids["a"], &ids["b"]);
@@ -4501,7 +4501,7 @@ async fn a_turn_limit_hold_claims_at_its_time_and_adds_one_room_event() {
     })
     .await;
     let (room, ids) = h
-        .room_with_settings(&["a"], |_| {}, |s| s.turns_per_agent_per_hour = 1)
+        .room_with_settings(&["a"], |_| {}, |s| s.turns_per_agent_per_hour = Some(1))
         .await;
     let a = &ids["a"];
     // The first turn is the one turn of this hour.

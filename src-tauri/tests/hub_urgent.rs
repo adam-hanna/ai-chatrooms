@@ -466,7 +466,7 @@ async fn a_paused_room_gives_no_urgent_claim() {
 async fn the_urgent_claim_has_no_turn_gate() {
     let h = Harness::new().await;
     let settings = RoomSettings {
-        concurrent_turns: 1,
+        concurrent_turns: Some(1),
         ..RoomSettings::default()
     };
     let room = h.room_with("billing", settings).await;

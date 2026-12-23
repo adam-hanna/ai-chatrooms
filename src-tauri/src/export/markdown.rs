@@ -357,16 +357,14 @@ impl Writer for MarkdownWriter {
             "- Guardrails: depth cap {}, {} turns for each agent in an hour, {} concurrent turns, \
              turn budget {}, duplicate window {} s, routing timeout {} s, {} turns of the \
              moderator in an hour, {} waiting messages for each agent\n\n",
-            settings.depth_cap,
-            settings.turns_per_agent_per_hour,
-            settings.concurrent_turns,
-            settings
-                .turn_budget
-                .map_or_else(|| "none".to_owned(), |budget| budget.to_string()),
+            limit_text(settings.depth_cap),
+            limit_text(settings.turns_per_agent_per_hour),
+            limit_text(settings.concurrent_turns),
+            limit_text(settings.turn_budget),
             settings.duplicate_window_secs,
             settings.routing_timeout_secs,
-            settings.moderator_turns_per_hour,
-            settings.waiting_per_agent
+            limit_text(settings.moderator_turns_per_hour),
+            limit_text(settings.waiting_per_agent)
         );
         out.push_str("### Brief\n\n");
         if room.brief.is_empty() {
@@ -448,6 +446,12 @@ pub(crate) const LEGEND: &str = "Each message shows its routing state. A decisio
      Redirect and Dismiss of the human give allow, redirect and refuse by \"human\", and Continue \
      of a message of an agent to another agent that the depth cap held gives allow by \"human\". A message of an agent to another agent before the `gate_notice` line of a room of an \
      earlier version was delivered with no gate decision.\n\n";
+
+/// A count limit of the room settings: its number, or "unlimited" for no
+/// limit (issue #447).
+fn limit_text(limit: Option<u32>) -> String {
+    limit.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
+}
 
 /// The routing state of a message. A state in which the message waits or
 /// got no delivery has its meaning (`docs/design-m5.md`, section 4.2).

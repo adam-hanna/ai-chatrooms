@@ -192,10 +192,15 @@ export function clockTime(at: number, now: Date = new Date()): string {
 
 /**
  * The text of the state `held` with its hold (docs/design-m2.md, 11.4).
- * `turnLimit` is the turn limit of the room (`turnsPerAgentPerHour`). A hold
+ * `turnLimit` is the turn limit of the room (`turnsPerAgentPerHour`), `null`
+ * for no limit. A hold
  * that the core did not send gives "Held".
  */
-export function holdText(hold: Hold | null, turnLimit: number, now: Date = new Date()): string {
+export function holdText(
+  hold: Hold | null,
+  turnLimit: number | null,
+  now: Date = new Date(),
+): string {
   if (hold === null) {
     return STATE_LABELS.held;
   }
@@ -205,10 +210,12 @@ export function holdText(hold: Hold | null, turnLimit: number, now: Date = new D
       return "Held: room paused";
     case "room_busy":
       return "Waiting for a turn slot";
-    case "turn_limit":
-      return until === null
-        ? `Held: ${turnLimit} turns in an hour`
-        : `Held until ${until}: ${turnLimit} turns in an hour`;
+    case "turn_limit": {
+      // Issue #447: with no limit (`null`, a limit that the user just
+      // turned off), the text names no count.
+      const limit = turnLimit === null ? "the turn limit" : `${turnLimit} turns in an hour`;
+      return until === null ? `Held: ${limit}` : `Held until ${until}: ${limit}`;
+    }
     case "rate_limited":
       // `until` is the time of the next try (the later of the reset and the
       // backoff, docs/design-m2.md 6.2), not the reset itself.

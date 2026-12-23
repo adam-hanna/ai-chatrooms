@@ -1057,7 +1057,7 @@ async fn a_setting_out_of_range_gives_invalid_settings_and_writes_nothing() {
     let h = Harness::new().await;
     let room = h.room(&["impl"]).await;
     let settings = RoomSettings {
-        depth_cap: 0,
+        depth_cap: Some(0),
         ..RoomSettings::default()
     };
     let result = h
@@ -1122,7 +1122,7 @@ async fn a_new_brief_adds_brief_rev_and_new_settings_wake_each_agent() {
     assert!(h.take_events().is_empty());
 
     let settings = RoomSettings {
-        depth_cap: 4,
+        depth_cap: Some(4),
         ..RoomSettings::default()
     };
     let summary = h

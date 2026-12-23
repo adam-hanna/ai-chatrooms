@@ -1721,6 +1721,46 @@ fn the_m4_settings_commands_read_back_what_they_write() {
         harness.invoke("get_room_defaults", json!({})).unwrap(),
         written
     );
+    // Issue #447: `null` is no limit, for each count limit, and it reads
+    // back. A negative number (also -1) is no value of the type: Tauri
+    // refuses the arguments before the command runs, and nothing is written.
+    let mut unlimited = written.clone();
+    for key in [
+        "depthCap",
+        "turnsPerAgentPerHour",
+        "concurrentTurns",
+        "turnBudget",
+        "moderatorTurnsPerHour",
+        "waitingPerAgent",
+    ] {
+        unlimited[key] = serde_json::Value::Null;
+        for negative in [-1, -2] {
+            let mut bad = written.clone();
+            bad[key] = json!(negative);
+            let error = harness
+                .invoke("set_room_defaults", json!({ "settings": bad }))
+                .unwrap_err();
+            let text = error.as_str().unwrap_or_default();
+            assert!(
+                text.starts_with("invalid args `settings`"),
+                "{key} {negative}: {error}"
+            );
+            assert_eq!(
+                harness.invoke("get_room_defaults", json!({})).unwrap(),
+                written
+            );
+        }
+    }
+    harness
+        .invoke("set_room_defaults", json!({ "settings": unlimited }))
+        .unwrap();
+    assert_eq!(
+        harness.invoke("get_room_defaults", json!({})).unwrap(),
+        unlimited
+    );
+    harness
+        .invoke("set_room_defaults", valid_args("set_room_defaults"))
+        .unwrap();
     let mut bad = written.clone();
     bad["depthCap"] = json!(0);
     let error = harness
@@ -1739,7 +1779,7 @@ fn the_m4_settings_commands_read_back_what_they_write() {
                 .core
                 .store()
                 .set_room_defaults(&ai_chatrooms::model::RoomSettings {
-                    depth_cap: 0,
+                    depth_cap: Some(0),
                     ..Default::default()
                 }),
         )

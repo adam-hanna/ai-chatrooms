@@ -2,8 +2,9 @@
 import type { SettingRange } from "./SettingRange";
 
 /**
- * The range of each field of [`RoomSettings`]. `turn_budget` is the range of
- * a value that is set: `None` is always permitted.
+ * The range of each field of [`RoomSettings`]. For a limit that can be
+ * `None` (no limit), the range of a value that is set: `None` is always
+ * permitted.
  */
 export type SettingsLimits = { depthCap: SettingRange, turnsPerAgentPerHour: SettingRange, concurrentTurns: SettingRange, turnBudget: SettingRange, duplicateWindowSecs: SettingRange, routingTimeoutSecs: SettingRange, 
 /**
