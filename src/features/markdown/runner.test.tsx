@@ -6,7 +6,12 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { deferred, HUMAN, member } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { CHECKING_TEXT, Composer } from "../composer/Composer";
+import {
+  CHECKING_DELAY_MS,
+  CHECKING_TEXT,
+  Composer,
+  NO_RECIPIENT_TEXT,
+} from "../composer/Composer";
 import { Markdown } from "./Markdown";
 import { type ParseOutcome, parseSource } from "./pipeline";
 import {
@@ -322,20 +327,62 @@ describe("the composer with a worker", () => {
     return element;
   }
 
-  test("while the newest text parses, the To line says so and Send waits", async () => {
+  test("while the newest text parses, Send waits, and after CHECKING_DELAY_MS the To line says so", async () => {
+    vi.useFakeTimers();
     const runner = manualRunner();
     setParseRunner(runner);
     const onSend = vi.fn(() => Promise.resolve());
     render(<Composer members={[HUMAN, impl]} disabled={false} roomRunning onSend={onSend} />);
     fireEvent.change(textBox(), { target: { value: "@impl go" } });
-    expect(screen.getByText(CHECKING_TEXT)).not.toBeNull();
+    // Issue #441: a short parse shows the names of the last text (here: none).
+    expect(screen.queryByText(CHECKING_TEXT)).toBeNull();
+    expect(screen.getByText(NO_RECIPIENT_TEXT)).not.toBeNull();
     const send = screen.getByRole("button", { name: "Send" });
+    expect(send).toHaveProperty("disabled", true);
+    await settle(() => vi.advanceTimersByTime(CHECKING_DELAY_MS));
+    expect(screen.getByText(CHECKING_TEXT)).not.toBeNull();
     expect(send).toHaveProperty("disabled", true);
     fireEvent.keyDown(textBox(), { key: "Enter" });
     expect(onSend).not.toHaveBeenCalled();
     await settle(() => runner.jobs.at(-1)?.end(parseSource("@impl go")));
     expect(screen.getByText("To: impl.")).not.toBeNull();
     expect(send).toHaveProperty("disabled", false);
+  });
+
+  test("a key press with a short parse changes nothing that shows, and a send waits for the parse (issue #441)", async () => {
+    vi.useFakeTimers();
+    const runner = manualRunner();
+    setParseRunner(runner);
+    const onSend = vi.fn((_draft: { to: string[]; body: string }) => Promise.resolve());
+    const { container } = render(
+      <Composer members={[HUMAN, impl]} disabled={false} roomRunning onSend={onSend} />,
+    );
+    fireEvent.change(textBox(), { target: { value: "@impl go" } });
+    await settle(() => runner.jobs.at(-1)?.end(parseSource("@impl go")));
+    const send = screen.getByRole("button", { name: "Send" });
+    const urgent = screen.getByLabelText("Urgent");
+    const below = container.querySelector(".composer-below");
+    const before = below?.innerHTML;
+    expect(screen.getByText("To: impl.")).not.toBeNull();
+    expect(send).toHaveProperty("disabled", false);
+    expect(urgent).toHaveProperty("disabled", false);
+
+    // The next key press: the parse of "@impl go!" runs.
+    fireEvent.change(textBox(), { target: { value: "@impl go!" } });
+    expect(runner.jobs.at(-1)?.source).toBe("@impl go!");
+    expect(below?.innerHTML).toBe(before);
+    expect(send).toHaveProperty("disabled", false);
+    expect(urgent).toHaveProperty("disabled", false);
+    // Enter sends nothing until the names of the newest text are known.
+    fireEvent.keyDown(textBox(), { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+
+    await settle(() => runner.jobs.at(-1)?.end(parseSource("@impl go!")));
+    expect(below?.innerHTML).toBe(before);
+    fireEvent.keyDown(textBox(), { key: "Enter" });
+    await settle();
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0]?.[0]).toMatchObject({ to: ["impl"], body: "@impl go!" });
   });
 
   test("an FYI also waits for the names: it would send the wrong names before the parse ends", async () => {
@@ -345,8 +392,11 @@ describe("the composer with a worker", () => {
     render(<Composer members={[HUMAN, impl]} disabled={false} roomRunning onSend={onSend} />);
     fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "fyi" } });
     fireEvent.change(textBox(), { target: { value: "@impl status" } });
-    expect(screen.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
+    // Issue #441: during a short parse Send keeps its look, but a send waits.
+    const send = screen.getByRole("button", { name: "Send" });
     fireEvent.keyDown(textBox(), { key: "Enter" });
+    fireEvent.click(send);
+    await settle();
     expect(onSend).not.toHaveBeenCalled();
     await settle(() => runner.jobs.at(-1)?.end(parseSource("@impl status")));
     fireEvent.keyDown(textBox(), { key: "Enter" });

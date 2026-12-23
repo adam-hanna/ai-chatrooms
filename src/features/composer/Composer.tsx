@@ -75,6 +75,15 @@ const MAX_LISTED_UNKNOWN = 5;
  */
 export const SEND_TIME_LIMIT_MS = 30_000;
 
+/**
+ * The time that the parse of the newest text can take before the "To" line
+ * says "checking the names" (issue #441). Until then the composer shows the
+ * names of the last text that has an outcome, so that a key press does not
+ * change the text and the height of the composer. A parse usually takes a
+ * few milliseconds, and the time limit of one parse is 200 ms.
+ */
+export const CHECKING_DELAY_MS = 300;
+
 export const SEND_TIMEOUT_TEXT =
   "The core did not answer in 30 seconds. The message can be in the room or not. Look at the timeline. To send the same text again, click Send again.";
 
@@ -192,8 +201,9 @@ export function Composer(props: {
   );
 
   // The parse runs in the worker (`runner.ts`). While the newest text has no
-  // result, the "To" line says so and Send waits: the recipients that a send
-  // gives are always the ones that the "To" line shows.
+  // result, Send waits, and after `CHECKING_DELAY_MS` the "To" line says so:
+  // the recipients that a send gives are always the ones that the "To" line
+  // shows.
   const blank = text.trim().length === 0;
   const outcome = useDraftOutcome(text, !blank);
   const checking = !blank && outcome === null;
@@ -201,6 +211,17 @@ export function Composer(props: {
     () => (outcome === null ? NO_MENTIONS : mentionsIn(textsOf(outcome, text), names)),
     [outcome, text, names],
   );
+  // Issue #441: while a short parse runs (`holding`), the composer shows the
+  // names of the last text with an outcome (`settled`), so that a key press
+  // does not change the "To" line, the help, the Send button and the height.
+  // A send still needs the outcome of the newest text (`canSend`).
+  const [settled, setSettled] = useState<Mentions>(NO_MENTIONS);
+  if (!checking && settled !== mentions) {
+    setSettled(mentions);
+  }
+  const slow = useSlowCheck(checking, text);
+  const holding = checking && !slow;
+  const view = holding ? settled : mentions;
   const mention = useMemo(() => mentionAt(text, caret), [text, caret]);
   const options = useMemo(
     () => (mention === null ? [] : suggestions(names, mention.query)),
@@ -211,10 +232,11 @@ export function Composer(props: {
 
   const empty = text.trim().length === 0;
   const stored = kind === "fyi";
-  const noRecipient = mentions.recipients.length === 0;
+  const noRecipient = view.recipients.length === 0;
   const toModerator = noRecipient && !stored && moderator !== null;
-  const canSend =
-    !disabled && !sending && !empty && !checking && (stored || !noRecipient || toModerator);
+  const ready = !disabled && !sending && !empty && (stored || !noRecipient || toModerator);
+  // Without `holding`, `view` is `mentions`: a send uses the names that show.
+  const canSend = ready && !checking;
   // The rules of the Urgent toggle (section 7.1). The hub is the authority.
   const urgentBlock = urgentBlockText(props.roomRunning && !disabled, stored, noRecipient);
   const urgent = urgentOn && urgentBlock === null;
@@ -397,9 +419,9 @@ export function Composer(props: {
     }
   }
 
-  const route = checking ? CHECKING_TEXT : routeText(mentions, stored, moderator);
-  const warning = typoWarning(mentions.unknown, names);
-  const others = otherTokensText(mentions.unknown, names);
+  const route = slow ? CHECKING_TEXT : routeText(view, stored, moderator);
+  const warning = typoWarning(view.unknown, names);
+  const others = otherTokensText(view.unknown, names);
   const hint = disabled ? DISABLED_TEXT : null;
   const describedBy = [
     error === null ? null : ids.error,
@@ -558,7 +580,9 @@ export function Composer(props: {
           <button
             type="submit"
             className="primary"
-            disabled={!canSend}
+            // During a short parse, Send keeps its look and `send` waits for
+            // the outcome (issue #441).
+            disabled={holding ? !ready : !canSend}
             aria-busy={sending}
             aria-describedby={ids.to}
           >
@@ -582,6 +606,22 @@ export function Composer(props: {
  */
 export const URGENT_HELP =
   "A working agent gets an urgent message during its current turn, when its CLI can take it, or else in its next turn. An urgent message does not stop the work. To stop the work, use Stop turn before you send.";
+
+/**
+ * `true` when the newest text has waited `CHECKING_DELAY_MS` for its parse.
+ * Each new text starts the wait again.
+ */
+function useSlowCheck(checking: boolean, text: string): boolean {
+  const [slowText, setSlowText] = useState<string | null>(null);
+  useEffect(() => {
+    if (!checking) {
+      return;
+    }
+    const timer = setTimeout(() => setSlowText(text), CHECKING_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [checking, text]);
+  return checking && slowText === text;
+}
 
 /** Why the Urgent toggle is off, or `null` when the message can be urgent. */
 export function urgentBlockText(
