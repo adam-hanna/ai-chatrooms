@@ -1532,6 +1532,9 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     let cwd = cwd_text(&cfg.cwd)?;
     let mut config = Map::new();
     config.insert("features.apps".into(), json!(false));
+    for key in PLUGIN_KEYS {
+        config.insert(key.into(), json!(false));
+    }
     for key in HELPER_AGENT_KEYS {
         config.insert(key.into(), json!(false));
     }
@@ -1707,6 +1710,17 @@ fn read_limit_profile() -> Value {
         },
     })
 }
+
+/// The thread `config` keys that turn off the plugins of Codex, each `false`,
+/// on each `thread/start` and `thread/resume`, on each preset (PRD 12: an
+/// agent reaches the bus MCP server and no other MCP server). A plugin of the
+/// Codex desktop app can start an MCP server that is not in `mcp_servers` of
+/// the configuration, so the driver cannot turn it off by its name: with
+/// codex-cli 0.180.0 and the plugin "computer-use", the server `cua_repl`
+/// started and the isolation check refused the start (`docs/drivers.md`,
+/// "Codex plugins (0.180.0)"). The isolation check still runs after these
+/// keys: a server that starts in spite of them fails the start.
+pub const PLUGIN_KEYS: [&str; 2] = ["features.plugins", "features.computer_use"];
 
 /// M5 (`docs/design-m5.md`, section 18; decision 10): the thread `config`
 /// keys that turn off the helper-agent tools of Codex (`spawn_agent`,
@@ -3638,6 +3652,8 @@ mod tests {
                 "model": "model-from-the-list",
                 "config": {
                     "features.apps": false,
+                    "features.plugins": false,
+                    "features.computer_use": false,
                     "agents.enabled": false,
                     "features.multi_agent": false,
                     "features.multi_agent_v2": false,

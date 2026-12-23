@@ -5996,3 +5996,21 @@ When your old rooms are in the release data folder (step 0.2) and not in a dev r
 | 32 | Send all notes and the log lines to the orchestrator | - |
 
 **What the session settles.** #33 closes with it (design-m4 11.2): "#33: what the session proves" applies, with steps 2 (the Finder start), 3 (launchd), 4 (the providers), 5 and 14 (the notifications), 7 and 10 (the trust panel and the indicator), 10, 13 and 14 (real turns of both CLIs), 7, 10 and 18 (the folder prompt) and the log lines of step 29. #317 closes with it (step 2 replaces F0). For M5 it gives the proof of sentence 3 as the PRD words it (step 13), of the room of an earlier version on real data (steps 22 to 27), of the timeline rows in the UI (steps 24, 27, and 12 and 16 when they run), and of the Replace from Codex to Claude Code in the bundle (step 15). When it passes, the M5 "done when" closes, and with it #397 and the epic #378.
+
+## Codex plugins (0.180.0)
+
+Found on 23 December 2026, on Windows 11, with codex-cli 0.180.0 (not a tested version) and the Codex desktop app installed.
+
+- The desktop app adds `[plugins."<name>@<marketplace>"]` tables to `~/.codex/config.toml`, for example `computer-use@openai-bundled`. A plugin can start an MCP server that is not in `mcp_servers` of the configuration. The driver turns off each configured server by its name, so it could not turn off such a server.
+- With the plugin "computer-use", `mcpServerStatus/list` gave the server `cua_repl`. The isolation check refused the start: "MCP isolation: MCP servers other than the bus are active: cua_repl". The check did its job (PRD 12).
+- `codex features list` of 0.180.0 has the stable features `plugins` and `computer_use`, each `true` by default.
+- The driver now sends `features.plugins: false` and `features.computer_use: false` in the thread `config`, on each `thread/start` and `thread/resume` (`PLUGIN_KEYS` in `drivers/codex/protocol.rs`). With them, the start check passed for each Codex member of a room, and the members ran turns. Which key is sufficient alone is not tested. The isolation check still runs after the keys.
+- Not tested: these keys with the tested versions 0.158.0 and 0.177.4, and on macOS. The driver already sends feature keys that an older version does not know (`features.multi_agent_v2`).
+
+## Claude Code versions before `served_by_anthropic`
+
+Found on 23 December 2026 with Claude Code 2.1.322 (older than each tested version).
+
+- `system/init` of 2.1.322 has `apiKeySource` and no `served_by_anthropic`. The driver needs `served_by_anthropic: true` as signal 2 of the subscription route (`docs/design-m4.md`, section 6.3), so each turn failed with "The turn does not run on the subscription login (`system/init`)", and the UI showed "the agent process exited with code 137; after 3 automatic restarts the agent finished no message".
+- The check is correct: the driver cannot prove the route with that version. The fix is an update of Claude Code to a tested version (2.1.335 or 2.1.341).
+- Open point: the provider status does not refuse a CLI that is older than the first version with the field. The user sees the cause only in the log.
