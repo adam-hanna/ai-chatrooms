@@ -11,7 +11,7 @@ import type { NewModerator } from "../../bindings/NewModerator";
 import { CoreError } from "../../core/errors";
 import { AGENT_DEFAULTS } from "../../state/fakeCore";
 import { HUMAN, member, provider, summary } from "../../state/testing";
-import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { chooseOption, failOnConsoleErrors, settle } from "../../state/testingDom";
 import { DISCARD_QUESTION, REMOVED_NAME_NOTE, REPLACE_WARNING } from "../agentForm/AgentDialog";
 import { MODERATOR_PERMISSIONS_LINE } from "../agentForm/AgentForm";
 import { roomPromptLine, textBytes } from "../agentForm/promptSize";
@@ -330,6 +330,19 @@ describe("Replace moderator", () => {
     });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(button);
+  });
+
+  test("issue #439: the provider as the first choice, with the event order of a browser, reaches onSetModerator", async () => {
+    const onSetModerator = vi.fn((_moderator: NewModerator) => Promise.resolve());
+    const { dialog } = await openReplace({ onSetModerator });
+    const box = within(dialog);
+    const select = box.getByLabelText("Provider") as HTMLSelectElement;
+    await chooseOption(select, "provider-b");
+    expect(select.value).toBe("provider-b");
+    // The model stays at the default of the CLI, as the owner left it.
+    await settle(() => fireEvent.click(box.getByRole("button", { name: "Replace moderator" })));
+    expect(onSetModerator).toHaveBeenCalledTimes(1);
+    expect(onSetModerator.mock.calls[0]?.[0].settings.provider).toBe("provider-b");
   });
 
   test("the NotImplemented answer of the core (until issue 3.1) shows in the dialog", async () => {

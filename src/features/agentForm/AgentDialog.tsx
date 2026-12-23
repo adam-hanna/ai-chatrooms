@@ -328,8 +328,15 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
         // Each change of the user marks the dialog as changed. A change that
         // the form makes by itself (a default that came, the model list)
         // sends no DOM event, so it does not count.
+        //
+        // Only `onChange`, never `onInput` (issue #439). For a select, the
+        // browser sends `input` first and `change` after it. A state change
+        // at `input` renders the form between the two events, and that
+        // render sets the select back to the old value: the `change` then
+        // gives the old value, and the first choice in the dialog is lost.
+        // The `onChange` of React comes in the same event as the `onChange`
+        // of the field, for each kind of field.
         onChange={() => setDirty(true)}
-        onInput={() => setDirty(true)}
       >
         <fieldset ref={fields} className="agent-dialog-fields" disabled={busy}>
           {props.kind === "agent" ? (
