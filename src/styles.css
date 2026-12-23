@@ -217,7 +217,14 @@ fieldset {
   font-weight: 600;
 }
 
+/*
+ * `position: relative` (issue #440, review P1-1): the containing block of the
+ * hidden text in the pages with no positioned box of their own (the wizard,
+ * the settings). Without it that text is in the overflow of the document,
+ * and the whole window, also the header, can scroll.
+ */
 .app-main {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;

@@ -16,12 +16,12 @@
 // and holds such text must be positioned itself, or hold a positioned element
 // around the text.
 
-import { cleanup, fireEvent, render } from "@testing-library/react";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import { afterEach, describe, expect, test } from "vitest";
 import { App } from "./App";
 import type { MemberView } from "./bindings/MemberView";
 import type { RoomSummary } from "./bindings/RoomSummary";
-import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
+import { AGENT_DEFAULTS, type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
   flushPromises,
   HUMAN,
@@ -32,14 +32,6 @@ import {
   summary,
 } from "./state/testing";
 import { failOnConsoleErrors, settle, settledScreen } from "./state/testingDom";
-
-// The pages that this file does not check are doubles.
-vi.mock("./features/wizard/Wizard", async () => ({
-  Wizard: (await import("./features/room/testDoubles")).WizardDouble,
-}));
-vi.mock("./features/settings/SettingsPage", async () => ({
-  SettingsPage: (await import("./features/room/testDoubles")).SettingsPageDouble,
-}));
 
 failOnConsoleErrors();
 
@@ -195,8 +187,10 @@ describe("the CSS rules that this test reads", () => {
   test("the check finds hidden text in a box that scrolls with no positioned element between", () => {
     const root = document.createElement("div");
     root.innerHTML =
-      '<div class="room"><aside class="app-main"><span class="members-sr-only">x</span></aside></div>';
-    expect(escapes(root)).toEqual(['<span class="members-sr-only"> in <aside class="app-main">']);
+      '<div class="room"><section class="room-brief"><span class="members-sr-only">x</span></section></div>';
+    expect(escapes(root)).toEqual([
+      '<span class="members-sr-only"> in <section class="room-brief">',
+    ]);
     root.innerHTML =
       '<div class="app-main"><div class="room"><span class="room-sr-only">x</span></div></div>';
     expect(escapes(root)).toEqual([]);
@@ -219,6 +213,56 @@ describe("the room view (issue #440)", () => {
     ]) {
       expect(container.querySelector(selector), selector).not.toBeNull();
     }
+    expect(escapes(container)).toEqual([]);
+  });
+});
+
+/** Starts the app with no room, with Full auto as the default preset of new agents. */
+async function startFullAuto() {
+  const core = new FakeCore();
+  core.manual("getAgentDefaults");
+  const view = render(<App api={core.api} />);
+  await settle(() => core.listen());
+  await waitForCall(core, "listRooms");
+  await settle(() => {
+    core.resolve("appInfo", INFO);
+    core.resolve("listProviders", [provider("a"), provider("b")]);
+    core.resolve("listRooms", []);
+    core.resolve("getAgentDefaults", { ...AGENT_DEFAULTS, permissionPreset: "full_auto" });
+  });
+  const screen = await settledScreen();
+  return { core, screen, container: view.container };
+}
+
+describe("the pages with no positioned box of their own (issue #440, review P1-1)", () => {
+  test("the New room wizard with an agent on Full auto", async () => {
+    const { container, screen } = await startFullAuto();
+    await settle(() =>
+      fireEvent.click(screen.getAllByRole("button", { name: "New room" })[0] as HTMLElement),
+    );
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const dialog = screen.getByRole("dialog", { name: "Add agent" });
+    expect(within(dialog).getByLabelText<HTMLSelectElement>("Permission preset").value).toBe(
+      "full_auto",
+    );
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "impl" },
+    });
+    await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Add agent" })));
+    expect(screen.queryByRole("dialog", { name: "Add agent" })).toBeNull();
+    for (const selector of [
+      ".app-main .wizard-full-auto .member-warning-name",
+      ".app-main .wizard-summary-row .member-warning-name",
+    ]) {
+      expect(container.querySelector(selector), selector).not.toBeNull();
+    }
+    expect(escapes(container)).toEqual([]);
+  });
+
+  test("the Settings page with Full auto as the default preset", async () => {
+    const { container, screen } = await startFullAuto();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Settings" })));
+    expect(container.querySelector(".app-main .member-warning-name")).not.toBeNull();
     expect(escapes(container)).toEqual([]);
   });
 });

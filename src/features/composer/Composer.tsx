@@ -113,6 +113,8 @@ export const SEND_TIMEOUT_TEXT =
  * Keys: Enter sends, Shift+Enter adds a line. Enter that ends an input method
  * composition does not send. When the list of names is open, the arrow keys
  * select a name, Enter or Tab puts it in the text, and Escape closes the list.
+ * An Enter or a Send while the names of the text are not known yet waits for
+ * them, and a change of the text, the kind or Urgent cancels it (issue #441).
  *
  * Layout (design 8.4): `RoomView` puts this component below the timeline, with
  * the height of its content. The text box has a maximum height and scrolls.
@@ -179,6 +181,9 @@ export function Composer(props: {
   const [unanswered, setUnanswered] = useState<string | null>(null);
   const composing = useRef(false);
   const nextCaret = useRef<number | null>(null);
+  // Issue #441 (review P2-1): a send that the human asked for while the parse
+  // of this exact text ran. It goes when the outcome of the text comes.
+  const [queued, setQueued] = useState<QueuedSend | null>(null);
 
   // The human is not a recipient: the hub ignores the name of the sender.
   const recipients = useMemo(
@@ -214,7 +219,8 @@ export function Composer(props: {
   // Issue #441: while a short parse runs (`holding`), the composer shows the
   // names of the last text with an outcome (`settled`), so that a key press
   // does not change the "To" line, the help, the Send button and the height.
-  // A send still needs the outcome of the newest text (`canSend`).
+  // A send still needs the outcome of the newest text (`canSend`): a send
+  // during the parse waits for it (`queued`).
   const [settled, setSettled] = useState<Mentions>(NO_MENTIONS);
   if (!checking && settled !== mentions) {
     setSettled(mentions);
@@ -237,6 +243,33 @@ export function Composer(props: {
   const ready = !disabled && !sending && !empty && (stored || !noRecipient || toModerator);
   // Without `holding`, `view` is `mentions`: a send uses the names that show.
   const canSend = ready && !checking;
+
+  // The queued send: a change of the text, of the kind or of the Urgent
+  // toggle, or a room that closes, cancels it. When the outcome of its text
+  // comes, it goes only if that outcome lets it go (`canSend`), with the
+  // names of that outcome. A new room mounts a new composer.
+  useEffect(() => {
+    if (queued === null) {
+      return;
+    }
+    if (
+      queued.text !== text ||
+      queued.kind !== kind ||
+      queued.urgentOn !== urgentOn ||
+      disabled ||
+      sending
+    ) {
+      setQueued(null);
+      return;
+    }
+    if (checking) {
+      return;
+    }
+    setQueued(null);
+    if (canSend) {
+      void send();
+    }
+  });
   // The rules of the Urgent toggle (section 7.1). The hub is the authority.
   const urgentBlock = urgentBlockText(props.roomRunning && !disabled, stored, noRecipient);
   const urgent = urgentOn && urgentBlock === null;
@@ -306,7 +339,15 @@ export function Composer(props: {
   }
 
   async function send(): Promise<void> {
-    if (inFlight.current || !canSend) {
+    if (inFlight.current) {
+      return;
+    }
+    if (checking && !disabled && !sending && !empty) {
+      // The names of the newest text are not known yet: send when they are.
+      setQueued({ text, kind, urgentOn });
+      return;
+    }
+    if (!canSend) {
       return;
     }
     sendNumber.current += 1;
@@ -580,8 +621,8 @@ export function Composer(props: {
           <button
             type="submit"
             className="primary"
-            // During a short parse, Send keeps its look and `send` waits for
-            // the outcome (issue #441).
+            // During a short parse, Send keeps its look, and a send waits
+            // for the outcome of the newest text (issue #441).
             disabled={holding ? !ready : !canSend}
             aria-busy={sending}
             aria-describedby={ids.to}
@@ -607,20 +648,29 @@ export function Composer(props: {
 export const URGENT_HELP =
   "A working agent gets an urgent message during its current turn, when its CLI can take it, or else in its next turn. An urgent message does not stop the work. To stop the work, use Stop turn before you send.";
 
+/** A send that waits for the outcome of its text (issue #441). */
+type QueuedSend = { text: string; kind: HumanKind; urgentOn: boolean };
+
 /**
- * `true` when the newest text has waited `CHECKING_DELAY_MS` for its parse.
- * Each new text starts the wait again.
+ * `true` when a parse has run `CHECKING_DELAY_MS` with no outcome for the
+ * newest text. A new text before that time starts the wait again. After that
+ * time the value stays `true` until the newest text has an outcome, so that
+ * a key press does not show the old names again (review P2-2).
  */
 function useSlowCheck(checking: boolean, text: string): boolean {
-  const [slowText, setSlowText] = useState<string | null>(null);
+  const [slow, setSlow] = useState(false);
+  if (!checking && slow) {
+    setSlow(false);
+  }
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each new `text` starts the wait again.
   useEffect(() => {
-    if (!checking) {
+    if (!checking || slow) {
       return;
     }
-    const timer = setTimeout(() => setSlowText(text), CHECKING_DELAY_MS);
+    const timer = setTimeout(() => setSlow(true), CHECKING_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [checking, text]);
-  return checking && slowText === text;
+  }, [checking, text, slow]);
+  return checking && slow;
 }
 
 /** Why the Urgent toggle is off, or `null` when the message can be urgent. */
