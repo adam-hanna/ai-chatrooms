@@ -17,6 +17,25 @@ export async function settle(change?: () => unknown): Promise<void> {
   });
 }
 
+/**
+ * Chooses an option of a select as a browser does (issue #439). The browser
+ * sends `input`, then runs the microtasks, where React renders, then sends
+ * `change`. `fireEvent.change` sends only `change`, so it cannot show a
+ * render between the two events.
+ */
+export async function chooseOption(select: HTMLSelectElement, value: string): Promise<void> {
+  await settle(() => {
+    select.value = value;
+    if (select.value !== value) {
+      throw new Error(`the select has no option "${value}"`);
+    }
+    select.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await settle(() => {
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
 /** Settles, then runs the check. */
 export async function settled(check: () => unknown): Promise<void> {
   await settle();

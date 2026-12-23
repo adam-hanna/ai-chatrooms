@@ -160,6 +160,42 @@ describe("the banner of a room with no moderator (design-m5 15.3)", () => {
     expect(within(dialog).getByText(/not yet/)).toBeTruthy();
   });
 
+  test("a running room of an earlier version: a message with an @name sends (owner session, #439)", async () => {
+    // The agents of an earlier version: no model, Full auto, no moderator.
+    const old = [
+      HUMAN,
+      member("impl", { model: null, permissionPreset: "full_auto" }),
+      member("rev", { name: "reviewer", model: null, permissionPreset: "full_auto" }),
+    ];
+    const { core, screen } = await startRoom(
+      summary({ hasModerator: false, state: "running" }),
+      old,
+    );
+    expect(bannerOf(screen, "No moderator")).not.toBeNull();
+    const box = screen.getByLabelText("Message");
+    const send = () => screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    // With no name, Send waits by design: the hub has no moderator to ask.
+    await settle(() => fireEvent.change(box, { target: { value: "who takes this?" } }));
+    expect(screen.getByText(/^To: nobody/)).toBeTruthy();
+    expect(send().disabled).toBe(true);
+    await settle(() => fireEvent.change(box, { target: { value: "@impl fix the parser" } }));
+    expect(screen.getByText("To: impl.")).toBeTruthy();
+    expect(send().disabled).toBe(false);
+    await settle(() => fireEvent.click(send()));
+    expect(core.calls("postMessage")).toEqual([
+      [
+        ROOM_ID,
+        {
+          to: ["impl"],
+          body: "@impl fix the parser",
+          kind: "message",
+          replyTo: null,
+          urgent: false,
+        },
+      ],
+    ]);
+  });
+
   test("a closed room shows no banner", async () => {
     const { screen } = await startRoom(summary({ state: "closed" }), [HUMAN, IMPL, REV]);
     expect(bannerOf(screen, "No moderator")).toBeNull();
