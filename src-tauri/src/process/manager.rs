@@ -638,11 +638,16 @@ impl ProcessSpawner for ProcessManager {
         let marker = new_marker(inner.core.as_ref())?;
         let row = inner.log.record_spawning(&spec.owner, &marker).await?;
 
-        let mut command = tokio::process::Command::new(&spec.program);
+        // On Windows a command script of npm or a script with a `#!` line
+        // starts through its real program (`platform::program_command`).
+        let (program, first_args) = platform::program_command(&spec.program);
+        let mut command = tokio::process::Command::new(&program);
         command
+            .args(&first_args)
             .args(&spec.args)
             .env_clear()
             .envs(spec.env.iter())
+            .envs(platform::program_environment(&spec.program))
             .envs(spec.extra_env.iter().map(|(name, value)| (name, value)))
             .env(CHILD_MARKER_VAR, &marker)
             .current_dir(&spec.cwd)
@@ -650,11 +655,12 @@ impl ProcessSpawner for ProcessManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        platform::new_process_group(&mut command);
 
+        // The child leads a new group: a process group on Unix, a job object
+        // on Windows.
         let spawned = {
             let _guard = watchdog::spawn_lock();
-            command.spawn()
+            platform::spawn_group_leader(&mut command)
         };
         let mut child = match spawned {
             Ok(child) => child,
@@ -1044,7 +1050,8 @@ mod tests {
         vars.insert(OsString::from("FROM_AGENT_ENV"), OsString::from("a"));
         ChildSpec {
             owner: "m1".into(),
-            program: "/bin/sh".into(),
+            // `/bin/sh` on Unix. On Windows, the shell of Git for Windows.
+            program: platform::posix_shell().expect("a POSIX shell"),
             args: vec!["-c".into(), script.into()],
             env: Arc::new(AgentEnv::from_vars(vars)),
             extra_env: vec![("FROM_EXTRA".into(), "b".into())],
@@ -1102,7 +1109,7 @@ mod tests {
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
         let leader = platform::facts(child.control.pid()).unwrap().identity();
         let info = child.control.stop(Duration::from_millis(200)).await;
-        assert_eq!(info.signal, Some(libc::SIGKILL));
+        assert_eq!((info.code, info.signal), platform::KILLED_EXIT);
         assert_eq!(platform::check(&leader), platform::IdentityCheck::Gone);
         // A second stop is safe and returns the same value.
         assert_eq!(child.control.stop(Duration::from_millis(10)).await, info);

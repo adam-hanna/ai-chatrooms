@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -263,8 +262,13 @@ pub fn leaks_in(scrubber: &Scrubber, root: &Path) -> Vec<String> {
             let text = std::fs::read_to_string(file).unwrap_or_default();
             let leaks = scrubber.leaks(&text);
             (!leaks.is_empty()).then(|| {
+                // The name has `/` between its parts on each system.
                 let name = file.strip_prefix(root).unwrap_or(file);
-                format!("{}: {leaks:?}", name.display())
+                let name = name
+                    .display()
+                    .to_string()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                format!("{name}: {leaks:?}")
             })
         })
         .collect()
@@ -417,9 +421,15 @@ impl Scrubber {
         SCRUBBER.get_or_init(|| {
             let mut home = Vec::new();
             let mut users = Vec::new();
-            if let Some(value) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            // The home folder, and on a system with a profile variable
+            // (Windows) also the folder and the user name of the profile.
+            let profile = ai_chatrooms::process::platform::PROFILE_VARIABLE;
+            for var in std::iter::once("HOME").chain(profile) {
+                let Some(value) = std::env::var_os(var).filter(|value| !value.is_empty()) else {
+                    continue;
+                };
                 let path = PathBuf::from(&value);
-                if let Ok(real) = path.canonicalize() {
+                if let Ok(real) = ai_chatrooms::process::platform::canonicalize(&path) {
                     home.push(real.to_string_lossy().into_owned());
                 }
                 if let Some(last) = path.file_name() {
@@ -427,7 +437,8 @@ impl Scrubber {
                 }
                 home.push(path.to_string_lossy().into_owned());
             }
-            for var in ["USER", "LOGNAME"] {
+            let user_vars = ["USER", "LOGNAME"].into_iter();
+            for var in user_vars.chain(profile.map(|_| "USERNAME")) {
                 if let Ok(name) = std::env::var(var) {
                     users.push(name);
                 }
@@ -481,10 +492,12 @@ impl Scrubber {
                 .components()
                 .filter(|part| matches!(part, std::path::Component::Normal(_)))
                 .count();
-            if !path.is_absolute() || parts < 2 {
+            // A path with `/` at its start also counts on a system where
+            // it is not absolute (Windows): a CLI can print such a path.
+            if !(path.is_absolute() || dir.starts_with('/')) || parts < 2 {
                 continue;
             }
-            if let Ok(real) = path.canonicalize() {
+            if let Ok(real) = ai_chatrooms::process::platform::canonicalize(path) {
                 work.push(real.to_string_lossy().into_owned());
             }
             work.push(dir);
@@ -891,7 +904,7 @@ pub fn recording_cli_with_stdin(dir: &Path, provider: &str, real: &Path) -> Path
 
 fn wrapper(dir: &Path, provider: &str, real: &Path, stdin: bool) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(dir, 0o700).unwrap();
     let script = dir.join(format!("record-{provider}"));
     let prefix = dir.join(provider);
     let stdin_copy = if stdin {
@@ -915,7 +928,7 @@ fn wrapper(dir: &Path, provider: &str, real: &Path, stdin: bool) -> PathBuf {
         real = quote(real),
     );
     std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&script, 0o700).unwrap();
     script
 }
 

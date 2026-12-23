@@ -734,6 +734,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn rc_files_that_print_a_banner_and_clear_the_screen_give_only_the_variables() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let home = RcHome::new(
             "printf '\\033[2J\\033[H'\necho 'Welcome banner'\nexport AICHATROOMS_PROBE_TEST=banner-ok\n",
         );
@@ -759,6 +763,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_value_that_holds_the_marker_does_not_end_the_environment() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         // The rc file reads the marker from the command of the probe and
         // exports it as a value, before and after other variables.
         let home = RcHome::new(concat!(
@@ -787,6 +795,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_hook_that_prints_before_each_command_does_not_break_the_probe() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let home = RcHome::new(concat!(
             "if [ -n \"$ZSH_VERSION\" ]; then\n",
             "  TRAPDEBUG() { printf '[hook]'; }\n",
@@ -808,6 +820,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_hung_rc_file_gives_a_timeout_and_the_stop_leaves_no_process() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         // The hung command runs in the background: an interactive shell with
         // job control can give it a process group of its own.
         let home = RcHome::new(concat!(
@@ -872,6 +888,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_daemon_that_keeps_stdout_open_does_not_hold_the_probe() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let plain = RcHome::new("export AICHATROOMS_PROBE_TEST=plain\n");
         let home = RcHome::new(concat!(
             "/bin/sleep 30 &\n",
@@ -906,6 +926,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_daemon_can_write_to_its_stdout_after_the_probe() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         // The background process writes after the probe returned. With a
         // closed pipe it gets SIGPIPE and does not write the file.
         let home = RcHome::new(concat!(
@@ -925,6 +949,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn with_no_shell_variable_the_probe_uses_the_shell_of_the_account() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let account = platform::account_shell().unwrap();
         // The probe needs a shell that accepts `-l -i -c`. tcsh does not: the
         // probe then fails safe, which other tests cover.
@@ -948,6 +976,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_shell_that_does_not_start_or_prints_no_markers_fails() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let home = RcHome::new("");
         let missing = home.path().join("no-such-shell");
         let (error, log) = probe_err(&home.options(Some(&missing), Duration::from_secs(5))).await;
@@ -960,6 +992,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_limit_holds_for_a_shell_that_prints_with_no_end() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let home = RcHome::new("");
         let endless = write_script(home.path(), "endless", "#!/bin/sh\nexec /usr/bin/yes\n");
         let begin = std::time::Instant::now();
@@ -971,6 +1007,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_environment_that_env_cannot_print_is_a_failure() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         // A value larger than the argument limit of `exec` (1 MiB on macOS,
         // 128 KiB for one string on Linux): each `exec` fails with E2BIG.
         let home = RcHome::new(concat!(
@@ -1085,6 +1125,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_test_build_never_runs_a_shell_with_the_home_of_the_user() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         // A stand-in shell that records each start.
         let home = RcHome::new("");
         let record = home.path().join("started");
@@ -1108,6 +1152,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_shell_that_exits_while_a_job_keeps_its_output_open_fails_fast() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         // The rc file starts a job that holds stdout, then the shell exits
         // with no marker. One job is quiet, one writes each 20 ms: the probe
         // must also check the shell when output keeps coming.
@@ -1144,6 +1192,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_rc_file_that_reads_stdin_gets_end_of_file() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         // The program gets stdin from /dev/null, not the watch pipe.
         let home = RcHome::new("read line\nexport AICHATROOMS_PROBE_TEST=read-ok\n");
         for shell in shells() {
@@ -1156,6 +1208,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn no_log_line_and_no_debug_output_holds_a_value() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let secret = "sk-INVALID-test";
         let home = RcHome::new(&format!("export AICHATROOMS_PROBE_SECRET={secret}\n"));
         let capture = capture_trace();

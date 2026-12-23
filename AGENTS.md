@@ -43,7 +43,7 @@ The driver process model is decided (PRD 2, D11): one long-lived `codex app-serv
 
 ## Commands
 
-You need Node 24, pnpm 12 (the version is in `packageManager` in `package.json`) and the Tauri prerequisites for your OS. On Linux, CI installs the system packages in `.github/workflows/ci.yml`. The Rust version is in `rust-toolchain.toml`. rustup installs it, with `rustfmt` and `clippy`, at the first cargo command. The Tauri CLI is a dev dependency.
+You need Node 24, pnpm 12 (the version is in `packageManager` in `package.json`) and the Tauri prerequisites for your OS. On Windows you also need Git for Windows (`docs/windows.md`, "What you need"). On Linux, CI installs the system packages in `.github/workflows/ci.yml`. The Rust version is in `rust-toolchain.toml`. rustup installs it, with `rustfmt` and `clippy`, at the first cargo command. The Tauri CLI is a dev dependency.
 
 Run each task through its pnpm script, from any directory: `pnpm --dir <worktree> <script>`, where `<worktree>` is the absolute path of your worktree (`.../.worktrees/<name>`), never the main checkout. pnpm runs each script in the root of the tree, so cargo always gets the toolchain of `rust-toolchain.toml` and the scripts get their paths right. Do not call cargo directly. A direct cargo command from another directory gets the default toolchain of rustup. When that toolchain has another version, the build fails with a message that names the right version. When it has the same version, the build works. A direct `cargo fmt` runs no build script, so it gets no such check.
 
@@ -185,7 +185,7 @@ The providers are Claude Code and Codex only. Gemini CLI and the generic ACP dri
 
 Tauri 2, Rust core on tokio, SQLite via `sqlx` (WAL mode), `axum`, `rmcp` for the MCP server, React and TypeScript frontend. Verify current crate versions before pinning.
 
-macOS is the first release target. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1 (PRD 5, "Deferred: Windows and WSL"). v1 uses only the `native` launch environment. Do not write platform-specific code where a portable option exists, so that Linux and a later Windows port stay possible. Where paths, signals or process handling must be platform-specific, keep that code in one place.
+macOS is the first release target. Linux must build but is not a release target. Native Windows builds and runs from 23 December 2026 (owner request); `docs/windows.md` gives its design, its limits and its test status. It is not a release target until the M0 spikes and a live test pass on Windows. The launch environment `wsl:<distro>` stays deferred (PRD 5, "Deferred: Windows and WSL"). v1 uses only the `native` launch environment. Do not write platform-specific code where a portable option exists. Where paths, signals or process handling must be platform-specific, keep that code in `process/platform.rs` and its system files `process/platform/unix.rs` and `process/platform/windows.rs`: each system file gives the same public functions.
 
 Layout (PRD 5; the M4 modules from `docs/design-m4.md`, section 2):
 
@@ -200,7 +200,7 @@ src-tauri/src/
   store/        migrations, queries
   model/        shared types
   cli_env/      login-shell probe, CLI discovery, provider status, the route of each provider
-  process/      start and stop of child processes, watchdog, startup sweep
+  process/      start and stop of child processes, watchdog, startup sweep; platform.rs and platform/ hold all platform-specific code
   worktree/     git worktrees of the agents (M2)
   catalog/      reads and checks providers.json (M4)
   notify/       desktop notifications (M4)
@@ -232,7 +232,7 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - `from` on a message is always derived from the member token. No tool accepts a sender name.
 - The UI holds no source of truth. It renders state from the core and sends user actions.
 - On startup, every delivery left `in_turn` is reset to `pending`, with three exceptions. A delivery at its last attempt goes to `failed` (`docs/design.md`, section 3.3). A delivery of a removed member goes to `failed` with no attempt (`docs/design-m2.md`, sections 4.2 and 5.7). A `needs_routing` delivery of a decided message goes to `done` with no attempt (`docs/design-m2.md`, section 5.4).
-- Child processes die with the core, also when the core crashes. Each child process starts and stops through `process/`. A kill of a process group is not sufficient: use the stop procedure, the watchdog and the startup sweep of PRD 5, "Process cleanup". Platform-specific process code and `unsafe` stay in `process/platform.rs`. The exceptions are the counting global allocators of the three memory test crates `src-tauri/tests/claude_line_memory.rs`, `src-tauri/tests/codex_queue_memory.rs` and `src-tauri/tests/codex_line_memory.rs`, which count allocations in tests only. The orchestrator accepted these exceptions for PR #124, PR #128 and issue #145; the owner has not decided them yet. No other file may have `unsafe`.
+- Child processes die with the core, also when the core crashes. Each child process starts and stops through `process/`. A kill of a process group is not sufficient: use the stop procedure, the watchdog and the startup sweep of PRD 5, "Process cleanup". Platform-specific process code and `unsafe` stay in `process/platform.rs` and the system files in `process/platform/`. On Windows the group of a child is a job object, and no graceful signal exists (`docs/windows.md`). The exceptions are the counting global allocators of the three memory test crates `src-tauri/tests/claude_line_memory.rs`, `src-tauri/tests/codex_queue_memory.rs` and `src-tauri/tests/codex_line_memory.rs`, which count allocations in tests only. The orchestrator accepted these exceptions for PR #124, PR #128 and issue #145; the owner has not decided them yet. No other file may have `unsafe`.
 - The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
 - Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default. An API key is used only when the user turned on "Use my API key" for that provider, and only when the provider has no subscription login. When the user turns it off, no new turn runs on the key (`docs/design-m4.md`, section 6.3, decision 1). A missing key is an error only when there is also no login. A login that the user must renew is a separate state with its own message (PRD 5, "Agent process environment", (e)).
 - Never launch Claude with `--bare` (PRD 6.2).

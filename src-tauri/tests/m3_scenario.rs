@@ -372,7 +372,7 @@ impl Harness {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         // The real path, so that each path that the core compares is equal.
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
         let data = root.join("data");
         let repo = root.join("repo");
         std::fs::create_dir_all(&data).unwrap();
@@ -2267,7 +2267,7 @@ async fn a_message_after_an_edit_runs_with_the_new_preset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_m2_agent_on_full_auto_gets_one_notice_and_keeps_its_preset() {
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
     let data = root.join("data");
     let repo = root.join("repo");
     std::fs::create_dir_all(&data).unwrap();

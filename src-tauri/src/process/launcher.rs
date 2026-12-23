@@ -414,6 +414,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_watched_launcher_kills_the_program_when_the_core_dies() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no watched launcher");
+            return;
+        }
         // A stand-in core: a process that holds the write end of the pipe to
         // the launcher and sends it `go`. Its death closes the pipe, as the
         // death of the core does.
@@ -449,6 +453,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn exported_shell_functions_do_not_replace_the_builtins_of_the_launcher() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no watched launcher");
+            return;
+        }
         // bash, which is `/bin/sh` on macOS, imports `BASH_FUNC_<name>%%`. A
         // `read` that returns at once would end the launcher before `go`, and
         // a `kill` that does nothing would keep the watcher from its kill.
@@ -475,6 +483,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_released_watch_keeps_the_program_and_a_stop_ends_it() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no watched launcher");
+            return;
+        }
         let mut launcher = Launcher::new(Path::new("/bin/sleep"));
         launcher.arg("30");
         let mut watched = launcher.spawn().await.unwrap();
@@ -506,6 +518,10 @@ pub(crate) mod tests {
     /// repeat leaves a member in about 1 of 10 stops.
     #[tokio::test]
     async fn a_stop_while_the_program_forks_leaves_no_process_in_its_group() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no watched launcher");
+            return;
+        }
         use tokio::io::AsyncBufReadExt;
         let rounds: u32 = std::env::var("AICHATROOMS_DROP_ROUNDS")
             .ok()
@@ -546,6 +562,10 @@ pub(crate) mod tests {
     /// handle stops the job.
     #[tokio::test]
     async fn a_stop_kills_a_group_job_also_when_the_watcher_is_gone() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no watched launcher");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let job_file = dir.path().join("job");
         let program = format!(
@@ -586,6 +606,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_launcher_starts_nothing_without_the_go_line_of_its_own_pid() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no watched launcher");
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let ran = home.path().join("ran");
         let program = format!("echo ran > '{}'", ran.display());
@@ -636,6 +660,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_identity_of_a_program_that_runs_an_exec_chain_is_always_found() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no watched launcher");
+            return;
+        }
         // The program runs `exec` three times. The core reads the identity of
         // the parked launcher, before any `exec` of the program.
         for _ in 0..40 {

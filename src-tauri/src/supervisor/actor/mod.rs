@@ -2734,9 +2734,27 @@ async fn make_empty_folder(folder: &std::path::Path) -> std::io::Result<()> {
 async fn remove_path(path: &std::path::Path) -> std::io::Result<()> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await,
-        Ok(_) => tokio::fs::remove_file(path).await,
+        Ok(meta) => {
+            let path = path.to_path_buf();
+            let link = meta.file_type().is_symlink();
+            tokio::task::spawn_blocking(move || remove_file_or_link(&path, link))
+                .await
+                .map_err(std::io::Error::other)?
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Removes the file or the symbolic link at `path`, and follows no link.
+/// Windows removes a link to a folder only with the call that removes an
+/// empty folder, so a link gets that call when the first one fails. That
+/// call removes the link, never its target. On each other system it fails
+/// for a link, and the first error stays.
+fn remove_file_or_link(path: &std::path::Path, link: bool) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if link => std::fs::remove_dir(path).map_err(|_| error),
+        result => result,
     }
 }
 
@@ -2744,7 +2762,7 @@ async fn remove_path(path: &std::path::Path) -> std::io::Result<()> {
 /// repository (the rule of [`trust_root`]; file reads only, no git run). A
 /// folder whose real path cannot be read counts as in a repository.
 fn in_git_repository(folder: &std::path::Path) -> bool {
-    let Ok(real) = std::fs::canonicalize(folder) else {
+    let Ok(real) = crate::process::platform::canonicalize(folder) else {
         return true;
     };
     real.ancestors()
@@ -2855,7 +2873,7 @@ pub fn remove_moderator_temp_root(scratch_root: &std::path::Path) {
 fn remove_blocking(path: &std::path::Path) {
     let removed = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
+        Ok(meta) => remove_file_or_link(path, meta.file_type().is_symlink()),
         Err(error) => Err(error),
     };
     match removed {
@@ -3900,7 +3918,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_trust_of_a_launch_is_the_record_of_the_root_of_its_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let real = crate::process::platform::canonicalize(dir.path()).unwrap();
         let store = Store::open(&real.join("db")).await.unwrap();
         let repo = real.join("repo");
         let worktree = repo.join(".aichatrooms/worktrees/r/a");
@@ -4142,7 +4160,13 @@ pub(crate) mod tests {
         remove_moderator_temp_root(&scratch_root);
         let target = dir.path().join("target");
         std::fs::create_dir_all(&target).unwrap();
-        crate::process::platform::symlink(&target, &root).unwrap();
+        if let Err(error) = crate::process::platform::symlink(&target, &root) {
+            if crate::process::platform::UNIX_PATHS {
+                panic!("{error}");
+            }
+            eprintln!("skipped: Windows cannot make a symbolic link here: {error}");
+            return;
+        }
         let refused = moderator_workdir(&scratch_root, &scratch_dir, &member).await;
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
@@ -4171,7 +4195,13 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("keep.txt"), "x").unwrap();
         std::fs::remove_dir(&folder).unwrap();
-        crate::process::platform::symlink(&target, &folder).unwrap();
+        if let Err(error) = crate::process::platform::symlink(&target, &folder) {
+            if crate::process::platform::UNIX_PATHS {
+                panic!("{error}");
+            }
+            eprintln!("skipped: Windows cannot make a symbolic link here: {error}");
+            return;
+        }
         let folder = moderator_folder(&scratch).await.unwrap();
         assert!(!std::fs::symlink_metadata(&folder).unwrap().is_symlink());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);

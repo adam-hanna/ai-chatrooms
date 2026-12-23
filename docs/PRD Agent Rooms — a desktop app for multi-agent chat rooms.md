@@ -302,6 +302,8 @@ Gemini CLI and the generic ACP driver are not part of the current scope. The own
 
 Windows is not part of v1. These notes keep the design work done so far. They are not v1 requirements, and no milestone in section 13 tests them.
 
+**Change of 23 December 2026 (owner request).** Native Windows is built: the app, the process cleanup with job objects, the CLI discovery and the private files (`docs/windows.md`). It is not a release target of v1, and no milestone in section 13 tests it. The points below stay open where `docs/windows.md` does not close them: the launch environment `wsl:<distro>`, the path translation, the bus networking for WSL, the adopted sessions of WSL, the spikes on Windows, and a tested graceful stop (the app ends a CLI on Windows with no graceful signal).
+
 - **Launch environments.** Coding CLIs on Windows often live in WSL, so on Windows an agent runs natively or inside a WSL distro. `launch_env` gets a second form, `wsl:<distro>`. It spawns `wsl.exe -d <distro> --cd <path> -- <cli> <args>` and talks to it over the same stdio pipes. The agent form (section 11.6), the settings defaults (section 11.8) and flow F1 get a Launch environment select: Native, or one entry per installed WSL distro.
 - **Path translation.** The core translates paths between Windows and WSL forms when it passes a working directory or a worktree path.
 - **Process cleanup.** Use a job object so that orphans cannot survive a crash of the core. Keep the startup sweep.

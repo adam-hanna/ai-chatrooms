@@ -94,7 +94,6 @@ mod live_common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -6361,8 +6360,8 @@ impl Run<'_> {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let mode = std::fs::metadata(&path)
-                .map(|meta| meta.permissions().mode() & 0o777)
+            let mode = ai_chatrooms::process::platform::mode_of(&path)
+                .map(|mode| mode & 0o777)
                 .unwrap_or(0);
             let mut run = 0;
             let mut hex64 = false;
@@ -6888,12 +6887,12 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
         .prefix("aichatrooms-live-m5-")
         .tempdir()
         .unwrap();
-    let temp = data.path().canonicalize().unwrap();
+    let temp = ai_chatrooms::process::platform::canonicalize(data.path()).unwrap();
     let repo_dir = repo();
-    let repo = repo_dir.path().canonicalize().unwrap();
+    let repo = ai_chatrooms::process::platform::canonicalize(repo_dir.path()).unwrap();
     let record_dir = temp.join("records");
     std::fs::create_dir_all(&record_dir).unwrap();
-    std::fs::set_permissions(&record_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&record_dir, 0o700).unwrap();
     let log = temp.join("core.log");
     start_log(&log);
     let codes = Codes::new();
@@ -6933,7 +6932,7 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
         );
         let filter = record_dir.join("filter-codex");
         std::fs::write(&filter, filter_script(&record_dir, &real_cli(&codex))).unwrap();
-        std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ai_chatrooms::process::platform::set_mode(&filter, 0o700).unwrap();
         cli_paths.insert(
             ProviderId::from(CODEX),
             recording_cli_with_stdin(&record_dir, CODEX, &filter),
@@ -8367,7 +8366,13 @@ fn m5_0_the_helpers_with_no_process() {
     assert_eq!(helper_key_faults(&broken).len(), 1);
     // The filter script names the arm file and the real CLI.
     let script = filter_script(Path::new("/tmp/rec"), Path::new("/usr/bin/codex"));
-    assert!(script.contains("/tmp/rec/arm-no-helper-keys") && script.contains("'/usr/bin/codex'"));
+    assert!(
+        script.contains(
+            &*Path::new("/tmp/rec")
+                .join("arm-no-helper-keys")
+                .to_string_lossy()
+        ) && script.contains("'/usr/bin/codex'")
+    );
     // A Claude call with its result.
     let claude = Recording {
         provider: CLAUDE.to_owned(),
@@ -8576,6 +8581,13 @@ fn m5_0_the_helpers_with_no_process() {
     assert!(!recorded.is_empty() && recorded.iter().all(|call| !call.name.is_empty()));
     // X6 and the filter: the thread/resume lines of the driver, from the
     // serialization of the product.
+    // The checks of X6 and the filter script read the working directory as
+    // the text of a Unix path (`same_path`, the arm file). On a system with
+    // other paths this part cannot run.
+    if !ai_chatrooms::process::platform::UNIX_PATHS {
+        eprintln!("skipped: the checks of the resume lines read only Unix paths");
+        return;
+    }
     let config = |cwd: &str, repo_trust: RepoTrust| LaunchConfig {
         launch_env: LaunchEnv::Native,
         cwd: PathBuf::from(cwd),
@@ -8637,10 +8649,10 @@ fn m5_0_the_helpers_with_no_process() {
     // A stand-in of the CLI that ignores its arguments and copies stdin.
     let cli = dir.path().join("cli");
     std::fs::write(&cli, "#!/bin/bash\nexec /bin/cat\n").unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&cli, 0o700).unwrap();
     let script = dir.path().join("filter");
     std::fs::write(&script, filter_script(dir.path(), &cli)).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&script, 0o700).unwrap();
     std::fs::write(dir.path().join(ARM_FILE), "/tmp/repo").unwrap();
     let line = |id: u64, params: &Value| {
         json!({"id": id, "method": "thread/resume", "params": params}).to_string()
@@ -8705,7 +8717,11 @@ fn m5_0_the_helpers_with_no_process() {
 /// The output of `script` with `args` for the stdin `input`.
 fn filtered(script: &Path, args: &[&str], input: &str) -> String {
     use std::io::Write as _;
-    let mut child = std::process::Command::new(script)
+    // The program and the first arguments of the script file: Windows
+    // does not read a `#!` line.
+    let (program, first) = ai_chatrooms::process::platform::program_command(script);
+    let mut child = std::process::Command::new(program)
+        .args(first)
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

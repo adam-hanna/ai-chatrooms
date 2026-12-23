@@ -58,7 +58,7 @@ async fn claude_1_start_on_an_empty_directory() {
         .collect();
 
     // The help text of the installed CLI and the flag check.
-    let help = std::process::Command::new(&rig.executable)
+    let help = live_common::cli_command(&rig.executable)
         .arg("--help")
         .env_clear()
         .envs(env.iter().cloned())
@@ -81,7 +81,7 @@ async fn claude_1_start_on_an_empty_directory() {
         "LIVE claude: --help names \"--append-system-prompt[-file]\": {}",
         help.contains("--append-system-prompt[-file]")
     );
-    let version = std::process::Command::new(&rig.executable)
+    let version = live_common::cli_command(&rig.executable)
         .arg("--version")
         .env_clear()
         .envs(env.iter().cloned())
@@ -103,7 +103,7 @@ async fn claude_1_start_on_an_empty_directory() {
     // The field names of `claude auth status --json`. Only the names, and
     // the values of `loggedIn` and `authMethod`: the output holds the
     // e-mail address.
-    let status = std::process::Command::new(&rig.executable)
+    let status = live_common::cli_command(&rig.executable)
         .args(AUTH_STATUS_ARGS)
         .env_clear()
         .envs(env.iter().cloned())

@@ -187,7 +187,9 @@ fn worktree_repo_error(
         Ok(_) => return Some(not_git(None)),
         Err(error) => return Some(not_git(Some(error.to_string()))),
     };
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = |path: &Path| {
+        crate::process::platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
     if real(toplevel) == real(repo_path) {
         return None;
     }
@@ -269,7 +271,7 @@ mod tests {
 
         // The top-level folder, also by another spelling of the same folder.
         assert_eq!(worktree_repo_error(&found(top), top), None);
-        let real_top = std::fs::canonicalize(top).unwrap();
+        let real_top = crate::process::platform::canonicalize(top).unwrap();
         assert_eq!(worktree_repo_error(&found(&real_top), top), None);
 
         // A folder inside the repository.

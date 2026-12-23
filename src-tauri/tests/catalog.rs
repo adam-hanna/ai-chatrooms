@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use ai_chatrooms::catalog::{self, Catalog, OverlayState, overlay::USER_FILE};
 use ai_chatrooms::drivers::ModelInfo;
 use ai_chatrooms::model::{Effort, ProviderId};
+use ai_chatrooms::process::platform;
 use ai_chatrooms::state::app_factories;
 use serde_json::{Value, json};
 
@@ -136,7 +137,6 @@ fn a_good_user_file_is_applied_to_the_entry_that_the_factory_gets() {
 
 /// Runs `catalog::load` on a thread and fails when it does not return in
 /// a few seconds: the open of a FIFO waits for a writer.
-#[cfg(unix)]
 fn load_in_time(dir: &Path) -> Catalog {
     let dir = dir.to_owned();
     let (send, receive) = std::sync::mpsc::channel();
@@ -149,7 +149,6 @@ fn load_in_time(dir: &Path) -> Catalog {
 }
 
 /// Makes a FIFO with `mkfifo` (on macOS and Linux).
-#[cfg(unix)]
 fn make_fifo(path: &Path) {
     let status = std::process::Command::new("mkfifo")
         .arg(path)
@@ -158,9 +157,12 @@ fn make_fifo(path: &Path) {
     assert!(status.success());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_fifo_and_a_link_to_a_fifo_are_ignored_with_no_wait() {
+    if !platform::UNIX_PROCESSES {
+        eprintln!("skipped: Windows has no FIFO file");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     make_fifo(&dir.path().join(USER_FILE));
     let catalog = load_in_time(dir.path());
@@ -169,12 +171,11 @@ fn a_fifo_and_a_link_to_a_fifo_are_ignored_with_no_wait() {
     let dir = tempfile::tempdir().unwrap();
     let fifo = dir.path().join("fifo");
     make_fifo(&fifo);
-    std::os::unix::fs::symlink(&fifo, dir.path().join(USER_FILE)).unwrap();
+    platform::symlink(&fifo, &dir.path().join(USER_FILE)).unwrap();
     let catalog = load_in_time(dir.path());
     assert_ignored(&catalog, "not a regular file");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_link_is_followed_and_a_link_to_nothing_gives_a_note() {
     let (with, _) = providers();
@@ -185,12 +186,18 @@ fn a_link_is_followed_and_a_link_to_nothing_gives_a_note() {
         file(&with, json!({ "fallbackModels": user_models() })),
     )
     .unwrap();
-    std::os::unix::fs::symlink(&target, dir.path().join(USER_FILE)).unwrap();
+    if !platform::symlink_if_possible(&target, &dir.path().join(USER_FILE)).unwrap() {
+        eprintln!("skipped: this Windows cannot make a symbolic link");
+        return;
+    }
     assert_eq!(load_in_time(dir.path()).overlay, OverlayState::Applied);
 
     let dir = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(dir.path().join("nothing.json"), dir.path().join(USER_FILE))
-        .unwrap();
+    platform::symlink(
+        &dir.path().join("nothing.json"),
+        &dir.path().join(USER_FILE),
+    )
+    .unwrap();
     let catalog = load_in_time(dir.path());
     assert_ignored(&catalog, "a link to a file that does not exist");
 }

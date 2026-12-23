@@ -3811,7 +3811,13 @@ mod m3_tests {
     fn adopt() -> AdoptSession {
         AdoptSession {
             session_id: SessionId::from("vendor-1"),
-            cwd: "/repo".into(),
+            // An absolute path of the system: `/repo` is not absolute on
+            // Windows.
+            cwd: if crate::process::platform::UNIX_PATHS {
+                "/repo".into()
+            } else {
+                r"C:\repo".into()
+            },
             terminal_closed: true,
         }
     }

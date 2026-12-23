@@ -480,7 +480,13 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         set_mode(&real, 0o755).unwrap();
         let linked = dir.path().join("linked");
-        symlink(&real, &linked).unwrap();
+        if let Err(error) = symlink(&real, &linked) {
+            if crate::process::platform::UNIX_PATHS {
+                panic!("{error}");
+            }
+            eprintln!("skipped: Windows cannot make a symbolic link here: {error}");
+            return;
+        }
         let store = Store::open(&linked.join(DATABASE_FILE)).await.unwrap();
         sqlx::query("INSERT INTO app_meta (key, value) VALUES ('probe', 'x')")
             .execute(&store.writer)

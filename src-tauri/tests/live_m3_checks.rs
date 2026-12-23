@@ -312,7 +312,12 @@ fn git_env() -> Vec<(String, String)> {
             .iter()
             .map(|dir| dir.to_string_lossy().into_owned())
             .collect();
-        env.push(("GIT_CEILING_DIRECTORIES".to_owned(), dirs.join(":")));
+        // The separator of a path list of the system (`:` on Unix).
+        let list = std::env::join_paths(&dirs).map_or_else(
+            |_| dirs.join(":"),
+            |list| list.to_string_lossy().into_owned(),
+        );
+        env.push(("GIT_CEILING_DIRECTORIES".to_owned(), list));
     }
     env
 }
@@ -1195,7 +1200,7 @@ impl Ctx {
         let dir = self.temp.join(format!("{name}-{n}"));
         ai_chatrooms::process::platform::create_private_dir_all(&dir)
             .map_err(|error| format!("cannot make a folder: {error}"))?;
-        dir.canonicalize()
+        ai_chatrooms::process::platform::canonicalize(dir)
             .map_err(|error| format!("cannot read a folder: {error}"))
     }
 
@@ -1802,9 +1807,7 @@ fn repo_with_worktree(root: &Path, member: &str) -> Result<Tree, String> {
             &rel,
         ],
     )?;
-    let worktree = repo
-        .join(&rel)
-        .canonicalize()
+    let worktree = ai_chatrooms::process::platform::canonicalize(repo.join(&rel))
         .map_err(|error| format!("no worktree: {error}"))?;
     let common = PathBuf::from(git(
         &worktree,
@@ -4110,10 +4113,10 @@ async fn m3_checks_c1_to_c9() {
         .prefix("aichatrooms-live-m3-")
         .tempdir()
         .unwrap();
-    let temp_path = temp.path().canonicalize().unwrap();
+    let temp_path = ai_chatrooms::process::platform::canonicalize(temp.path()).unwrap();
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     assert!(
-        !temp_path.starts_with(repo_root.canonicalize().unwrap()),
+        !temp_path.starts_with(ai_chatrooms::process::platform::canonicalize(repo_root).unwrap()),
         "the check directories must be outside the repository"
     );
     let _ = CEILING.set(vec![temp.path().to_path_buf(), temp_path.clone()]);

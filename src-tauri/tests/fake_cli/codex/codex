@@ -32,7 +32,8 @@
 #   FAKE_CODEX_DIR       A directory. The fake appends its pid to `pids`, each
 #                        line that it reads to `stdin.log`, and the Codex ID of
 #                        each turn that it interrupted to `interrupted`.
-#                        Necessary.
+#                        On Windows it also writes its working directory to
+#                        `cwd`. Necessary.
 #   FAKE_CODEX_LOGIN     `login status`: chatgpt (default), apikey (the text
 #                        of 0.158.0), apikey-0.177 (the text of 0.177.4),
 #                        none, hang, other.
@@ -218,7 +219,16 @@ app-server) ;;
 	;;
 esac
 
-printf '%s\n' "$$" >>"$dir/pids"
+# The pid of this process as the system knows it. The shell of Git for
+# Windows has pids of its own, and gives the pid of Windows in `/proc`. On
+# Windows the fake also writes its working directory to `cwd`: a test cannot
+# read it from another process there.
+self_pid=$$
+if [ -r "/proc/$$/winpid" ]; then
+	read -r self_pid <"/proc/$$/winpid"
+	pwd -W >"$dir/cwd"
+fi
+printf '%s\n' "$self_pid" >>"$dir/pids"
 printf '%s\n' "$*" >>"$dir/args"
 
 account=${FAKE_CODEX_ACCOUNT:-chatgpt}

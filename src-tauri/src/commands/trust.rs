@@ -113,7 +113,7 @@ async fn info_of(
             return (None, Vec::new(), Vec::new());
         };
         // `trust_root` found the folder, so it has a real path.
-        let real = std::fs::canonicalize(&folder).unwrap_or_else(|_| root.clone());
+        let real = crate::process::platform::canonicalize(&folder).unwrap_or_else(|_| root.clone());
         let mut settings = Vec::new();
         let mut instructions = Vec::new();
         for (name, list) in files {

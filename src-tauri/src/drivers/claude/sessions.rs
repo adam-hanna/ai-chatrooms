@@ -50,7 +50,8 @@ pub fn projects_dir(env: &AgentEnv) -> Option<PathBuf> {
     if let Some(config) = non_empty("CLAUDE_CONFIG_DIR") {
         return Some(PathBuf::from(config).join("projects"));
     }
-    non_empty("HOME").map(|home| PathBuf::from(home).join(".claude").join("projects"))
+    env.home()
+        .map(|home| PathBuf::from(home).join(".claude").join("projects"))
 }
 
 /// The directory name of a working directory: the absolute path with
@@ -66,7 +67,7 @@ pub fn directory_name(cwd: &Path) -> String {
 /// The sessions whose working directory is `cwd`, newest first, at most
 /// [`MAX_SESSIONS`]. A missing folder gives an empty list.
 pub fn list_sessions(projects: &Path, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
-    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = crate::process::platform::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let dir = projects.join(directory_name(&cwd));
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,

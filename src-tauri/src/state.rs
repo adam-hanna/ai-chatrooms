@@ -1510,6 +1510,8 @@ async fn wait_for_scan(supervisors: &SupervisorHandle) -> Result<()> {
 /// the text does not name the account.
 fn shown_path(path: &Path) -> String {
     let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .or_else(|| platform::PROFILE_VARIABLE.and_then(std::env::var_os))
         .map(PathBuf::from)
         .filter(|home| home.is_absolute() && home.parent().is_some());
     match home

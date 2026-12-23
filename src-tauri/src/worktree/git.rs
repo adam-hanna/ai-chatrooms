@@ -84,9 +84,6 @@ use crate::process::{ChildControl, ChildSpec, ExitInfo, GracefulSignal, ManagedC
 /// The folder of the worktrees in [`APP_DIR`].
 const WORKTREES_DIR: &str = "worktrees";
 
-/// The git of the system when the `PATH` of the agents has none.
-const SYSTEM_GIT: &str = "/usr/bin/git";
-
 /// The line of `<git dir>/info/exclude` that hides the folder of the app
 /// (decision 2, section 15).
 pub(super) const EXCLUDE_LINE: &str = "/.aichatrooms/";
@@ -462,9 +459,17 @@ pub(super) fn find_git(path_var: Option<&OsStr>, fallback: &Path) -> Option<Path
         .into_iter()
         .flat_map(std::env::split_paths)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("git"))
+        .flat_map(|dir| {
+            platform::executable_names("git")
+                .into_iter()
+                .map(move |name| dir.join(name))
+        })
         .chain(std::iter::once(fallback.to_path_buf()))
-        .find(|candidate| platform::is_executable_file(candidate))
+        // A git of another path system (Cygwin, MSYS2) makes a worktree that
+        // the CLI of an agent cannot open.
+        .find(|candidate| {
+            platform::is_executable_file(candidate) && platform::uses_system_paths(candidate)
+        })
 }
 
 /// Runs git as a recorded child and collects its output. A run of a kind
@@ -493,7 +498,7 @@ async fn run_scanned(git: &Git, run: Run<'_>) -> Result<(Output, BTreeSet<String
 /// [`run`] with the settings `overrides`.
 async fn run_with(git: &Git, run: Run<'_>, overrides: &[String]) -> Result<Output, WorktreeError> {
     let program =
-        find_git(git.env.get("PATH"), Path::new(SYSTEM_GIT)).ok_or(WorktreeError::GitNotFound)?;
+        find_git(git.env.get("PATH"), &platform::system_git()).ok_or(WorktreeError::GitNotFound)?;
     let (limit, grace) = if run.kind == Kind::Add {
         (git.limits.add, ADD_STOP_GRACE)
     } else {
@@ -650,7 +655,9 @@ pub(super) async fn toplevel(git: &Git, path: &Path) -> Result<PathBuf, Worktree
         Run::read(path, "rev-parse", &[os("rev-parse"), os("--show-toplevel")]),
     )
     .await?;
-    Ok(PathBuf::from(first_line(&output.stdout)))
+    // git for Windows prints `/` between the parts. The parts, collected
+    // again, give the path in the form of the system.
+    Ok(Path::new(first_line(&output.stdout)).components().collect())
 }
 
 /// The git state of a folder. It never fails: a failure is in
@@ -991,7 +998,7 @@ struct Repo {
 
 /// The real path of `path` when it exists, else `path`.
 fn real(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::process::platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Checks that the plan names a worktree of the app: the path is
@@ -1096,7 +1103,7 @@ async fn open_repo(git: &Git, plan: &WorktreePlan) -> Result<Repo, WorktreeError
     let (Some(toplevel), Some(common_dir)) = (lines.next(), lines.next()) else {
         return Err(not_a_repo());
     };
-    let real_repo = std::fs::canonicalize(&plan.repo).map_err(|_| not_a_repo())?;
+    let real_repo = crate::process::platform::canonicalize(&plan.repo).map_err(|_| not_a_repo())?;
     if real(Path::new(toplevel)) != real_repo {
         tracing::debug!("the repository path of a worktree is not the top-level folder");
         return Err(not_a_repo());
@@ -1264,9 +1271,9 @@ fn worktree_git_dir(repo: &Repo) -> Result<PathBuf, GitLink> {
     let bytes = platform::read_regular_file(&dot_git, MAX_GIT_LINK)
         .map_err(|_| GitLink::Unsafe("a .git file that the app cannot read"))?;
     let target = parse_link(&bytes, b"gitdir: ", &repo.path).ok_or(elsewhere)?;
-    let git_dir = std::fs::canonicalize(&target).map_err(|_| elsewhere)?;
-    let worktrees =
-        std::fs::canonicalize(repo.common_dir.join(WORKTREES_DIR)).map_err(|_| elsewhere)?;
+    let git_dir = crate::process::platform::canonicalize(&target).map_err(|_| elsewhere)?;
+    let worktrees = crate::process::platform::canonicalize(repo.common_dir.join(WORKTREES_DIR))
+        .map_err(|_| elsewhere)?;
     if git_dir.parent() != Some(worktrees.as_path()) {
         return Err(elsewhere);
     }
@@ -1276,8 +1283,8 @@ fn worktree_git_dir(repo: &Repo) -> Result<PathBuf, GitLink> {
         .ok()
         .and_then(|bytes| parse_link(&bytes, b"", &git_dir))
         .ok_or(elsewhere)?;
-    let own = std::fs::canonicalize(&dot_git).map_err(|_| elsewhere)?;
-    if std::fs::canonicalize(back).ok() != Some(own) {
+    let own = crate::process::platform::canonicalize(&dot_git).map_err(|_| elsewhere)?;
+    if crate::process::platform::canonicalize(back).ok() != Some(own) {
         return Err(elsewhere);
     }
     Ok(git_dir)
@@ -1358,6 +1365,46 @@ async fn remove_entry(
     };
     run_ok(git, Run::write(&plan.repo, "worktree remove", args)).await?;
     Ok(())
+}
+
+/// Removes the entry of the plan path also when it has a lock: `git worktree
+/// remove --force --force`. Only [`undo_add`] calls it, for the half-made
+/// worktree of its own add. A git that the stop ended with no time to clean
+/// up (each stop on Windows, a kill after the graceful wait on Unix) leaves
+/// that worktree with the lock "initializing", and one `--force` refuses a
+/// locked worktree.
+async fn remove_locked_entry(
+    git: &Git,
+    repo: &Repo,
+    plan: &WorktreePlan,
+) -> Result<(), WorktreeError> {
+    let args: &[&OsStr] = &[
+        os("worktree"),
+        os("remove"),
+        os("--force"),
+        os("--force"),
+        os("--end-of-options"),
+        repo.path.as_os_str(),
+    ];
+    run_ok(git, Run::write(&plan.repo, "worktree remove", args)).await?;
+    Ok(())
+}
+
+/// Removes the lock file of the branch of the plan
+/// (`<common dir>/refs/heads/<branch>.lock`) that a stopped git left. Only
+/// [`undo_add`] calls it: its add made the branch, each git run of the add
+/// ended, and the caller holds the lock of the repository. With the lock
+/// file, git cannot delete or make the branch.
+fn remove_stale_branch_lock(repo: &Repo, plan: &WorktreePlan) {
+    let mut lock = repo.common_dir.join("refs").join("heads");
+    lock.extend(plan.branch.split('/'));
+    let mut name = lock.into_os_string();
+    name.push(".lock");
+    match std::fs::remove_file(PathBuf::from(name)) {
+        Ok(()) => tracing::debug!("the stale lock of the branch of a stopped add is removed"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::debug!(%error, "the stale lock of the branch stays"),
+    }
 }
 
 /// One lock for each process: two `ensure` calls at the same time on one
@@ -1609,11 +1656,16 @@ async fn undo_add(git: &Git, repo: &Repo, plan: &WorktreePlan, base_commit: &str
     // The path had no entry before the add, so an entry now is the
     // half-made worktree of this call.
     if !own.is_empty()
-        && let Err(error) = remove_entry(git, repo, plan, true).await
+        && let Err(first) = remove_entry(git, repo, plan, true).await
     {
-        tracing::debug!(%error, "cannot remove the half-made worktree");
-        return;
+        // A git that had no time to clean up left the worktree with a lock.
+        tracing::debug!(error = %first, "the half-made worktree has a lock");
+        if let Err(error) = remove_locked_entry(git, repo, plan).await {
+            tracing::debug!(%error, "cannot remove the half-made worktree");
+            return;
+        }
     }
+    remove_stale_branch_lock(repo, plan);
     if others
         .iter()
         .any(|entry| entry.branch.as_deref() == Some(plan.branch.as_str()))

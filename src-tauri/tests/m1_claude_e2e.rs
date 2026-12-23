@@ -653,7 +653,11 @@ fn concurrent_starts_take_each_scenario_line_exactly_one_time() {
         std::fs::write(&scenarios, format!("{}\n", lines.join("\n"))).unwrap();
         let children: Vec<std::process::Child> = (0..STARTS)
             .map(|_| {
-                std::process::Command::new(fake_cli())
+                // On Windows the script starts through its shell.
+                let (program, first_args) =
+                    ai_chatrooms::process::platform::program_command(&fake_cli());
+                std::process::Command::new(program)
+                    .args(first_args)
                     .arg("--no-such-flag")
                     .env_clear()
                     .env("PATH", "/usr/bin:/bin")
