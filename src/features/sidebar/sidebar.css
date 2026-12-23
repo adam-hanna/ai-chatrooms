@@ -1,6 +1,8 @@
 /* The rooms sidebar (docs/design-m2.md, section 11.4). */
 
 .sidebar {
+  /* It scrolls and holds hidden text: the containing block of that text (issue #440, src/styles.css). */
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
