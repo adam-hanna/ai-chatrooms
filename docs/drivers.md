@@ -6057,3 +6057,32 @@ Found on 23 December 2026 with Claude Code 2.1.322 (older than each tested versi
 - `system/init` of 2.1.322 has `apiKeySource` and no `served_by_anthropic`. The driver needs `served_by_anthropic: true` as signal 2 of the subscription route (`docs/design-m4.md`, section 6.3), so each turn failed with "The turn does not run on the subscription login (`system/init`)", and the UI showed "the agent process exited with code 137; after 3 automatic restarts the agent finished no message".
 - The check is correct: the driver cannot prove the route with that version. The fix is an update of Claude Code to a tested version (2.1.335 or 2.1.341).
 - Open point: the provider status does not refuse a CLI that is older than the first version with the field. The user sees the cause only in the log.
+
+## Codex plugins (0.180.0)
+
+Found on 23 December 2026, on Windows 11, with codex-cli 0.180.0 (not a tested version) and the Codex desktop app installed.
+
+- The desktop app adds `[plugins."<name>@<marketplace>"]` tables to `~/.codex/config.toml`, for example `computer-use@openai-bundled`. A plugin can start an MCP server that is not in `mcp_servers` of the configuration. The driver turns off each configured server by its name, so it cannot turn off such a server.
+- With the plugin "computer-use", `mcpServerStatus/list` gave the server `cua_repl`. The isolation check refused the start: "MCP isolation: MCP servers other than the bus are active: cua_repl". The check did its job (PRD 12). A user with that plugin cannot start a Codex member.
+- The change: the driver sends `features.plugins: false` and `features.computer_use: false` in the thread `config`, on each `thread/start` and `thread/resume`, on each preset, for a trusted and an untrusted repository, and for the moderator (`PLUGIN_KEYS` in `drivers/codex/protocol.rs`). The isolation check still runs after the keys, on each start and each resume. It checks each server by its name, so the keys can only remove servers: a plugin server that starts in spite of the keys still fails the start.
+
+### What the source of Codex shows
+
+Evidence: the public source of openai/codex, `codex-rs/features/src/lib.rs` at the tags `rust-v0.158.0`, `rust-v0.177.4` and `rust-v0.180.0`, and `codex-rs/core-plugins/src/manager.rs`, `codex-rs/core/src/mcp.rs` and `codex-rs/app-server/src/request_processors/mcp_processor.rs` at `rust-v0.177.4`.
+
+- `plugins` and `computer_use` are known features in each of the three tags: `Stage::Stable`, on by default. Each tested version thus applies the two keys. It does not ignore them. `codex features list` of 0.180.0 also shows both, each `true` by default.
+- A known feature key with a bool value takes the same path as `features.apps`, `features.multi_agent` and `features.shell_tool`, which the driver sends already and which 0.177.4 accepted in the live checks of M5. By the source, a `thread/start` does not fail on the two new keys.
+- With `features.plugins` off, the plugin manager gives no plugins (`plugins_for_config`). So the key turns off the skills of each plugin, the MCP servers of each plugin and the hooks of each plugin, and the sync of the curated plugin catalog. Side effect: an agent gets no skill that comes from a plugin. This matches the intent of PRD 12.
+- `features.computer_use` turns off the computer-use feature. In 0.177.4 the feature has no use other than its spec, so there the key changes nothing.
+- The keys do not turn off what a member needs. The bus is `mcp_servers.room` of the thread `config`, a configuration server, and `features.plugins` gates only the plugin roots (`core/src/mcp.rs`). `apply_patch` and the shell tool are core tools with their own keys. The helper-agent keys are other features.
+- `mcpServerStatus/list` of a thread loads the configuration again with the session layers, so the list that the isolation check reads sees the same keys as the thread.
+
+### What ran
+
+- **Windows 11, codex-cli 0.180.0** (not a tested version), a dev build of the app with the keys, the room of the owner with four Codex members. It is not a live test of the repository. The start check passed for each member at `thread/start`, and again at `thread/resume` after a restart of the app (the log has "the Codex thread is ready" four times and no isolation error). The owner then used the room. The log has no count of turns.
+- **macOS, codex-cli 0.177.4 (a tested version), 24 December 2026:** the live check of `live_codex` on the head `7e9c0bb`, with the subscription login and a cheap model at the effort `low`.
+  - `codex_1_start_on_an_empty_directory`: passed (0 turns). `thread/start` with the keys gave a result, and the start checks passed, the isolation check too.
+  - `codex_3_mcp_isolation`: passed (1 turn). The test saw 5 processes, and none was left.
+  - `codex_4_kill_in_a_turn_then_resume`: each step passed with the keys: the turn, the kill in a turn, the `thread/resume` in 0.6 s with the start checks, and the turn after it. Then the test failed at its end: one process was left after 15 s. The keys do not cause this failure. The same test failed the same way on `develop` with no keys. The cause is the limit of `docs/design.md`, section 4.5 (issue #454; PR #455 changes the test).
+- **Not tested:** the keys on Linux, the keys with 0.158.0, and which key is sufficient alone.
+- **Before a recording goes into `tests/fixtures/`:** by the source of 0.177.4 (`thread_processor.rs`), with plugins off the results of `thread/start` and `thread/resume` can list the plugin IDs of the user in `disabledPluginIds`. No run has shown it. The scrub of the live records does not know this field: look at it before you commit a recording, because the repository is public.
