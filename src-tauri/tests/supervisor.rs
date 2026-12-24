@@ -4439,6 +4439,8 @@ impl Workspace for FakeWorkspace {
                 plan.branch.clone(),
             ));
         }
+        // #471: the launch checks that the working directory is a folder.
+        std::fs::create_dir_all(&plan.path).unwrap();
         Ok(())
     }
 }
