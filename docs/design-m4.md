@@ -1492,7 +1492,7 @@ The owner decided on 2026-12-15: the user decides the trust in the app, for each
 | Agent with no worktree | The working directory of the member (`member.cwd`), else the repository path of the room. |
 | Adopted session | Its own folder (`member.cwd`). A session in another folder thus has its own trust. |
 
-The supervisor gives "not trusted" when the member and the room have no folder, when the folder does not exist, when the root is not text, or when the store read fails (the read failure also logs a warning). `RepoTrust::default()` is `NotTrusted`. A unit test of `supervisor/actor/mod.rs` holds each of these rules.
+The supervisor gives "not trusted" when the member and the room have no folder, when the folder does not exist or the app cannot read it (for example no permission; issue #444), when the root is not text, or when the store read fails (the read failure also logs a warning). `RepoTrust::default()` is `NotTrusted`. A unit test of `supervisor/actor/mod.rs` holds each of these rules.
 
 The record has the path as its key only, as both CLIs do. This has two effects:
 

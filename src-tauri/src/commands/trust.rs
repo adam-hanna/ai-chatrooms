@@ -23,7 +23,9 @@ use crate::worktree::trust::{scan_down, trust_root};
 /// # Errors
 ///
 /// Returns a [`CommandError`] of the kind `invalid` for a path that is not
-/// absolute. A folder that does not exist is no error: `root` is `None`.
+/// absolute, and of the kind `io` for a folder that the app cannot read (for
+/// example no permission; issue #444). A folder that does not exist is no
+/// error: `root` is `None`.
 #[tauri::command]
 pub async fn get_repo_trust(
     core: State<'_, CoreState>,
@@ -50,7 +52,8 @@ pub async fn get_repo_trust_with(core: &Core, path: String) -> Result<RepoTrustI
 /// # Errors
 ///
 /// Returns a [`CommandError`] of the kind `invalid` for a path that is not
-/// absolute, and for `trusted: true` on a folder that does not exist.
+/// absolute, and for `trusted: true` on a folder that does not exist. A
+/// folder that the app cannot read gives the kind `io`.
 #[tauri::command]
 pub async fn set_repo_trust(
     core: State<'_, CoreState>,
@@ -113,16 +116,15 @@ async fn info_of(
         // other failure of the read, for example a folder in Documents that
         // macOS does not let the app read, is an error. Else the UI shows it
         // as a missing folder, and the room header shows nothing.
-        if let Err(error) = crate::process::platform::canonicalize(&folder)
-            && !is_missing(&error)
-        {
-            return Err(error);
-        }
-        let Some(root) = trust_root(Path::new(&folder)) else {
+        let real = match crate::process::platform::canonicalize(&folder) {
+            Ok(real) => real,
+            Err(error) if is_missing(&error) => return Ok((None, Vec::new(), Vec::new())),
+            Err(error) => return Err(error),
+        };
+        // `None` here: the path is a file, not a folder.
+        let Some(root) = trust_root(&real) else {
             return Ok((None, Vec::new(), Vec::new()));
         };
-        // `trust_root` found the folder, so it has a real path.
-        let real = crate::process::platform::canonicalize(&folder).unwrap_or_else(|_| root.clone());
         let mut settings = Vec::new();
         let mut instructions = Vec::new();
         for (name, list) in files {
