@@ -40,6 +40,7 @@ use crate::hub::{HubHandle, HubOptions, SupervisorLink, spawn_hub_with};
 use crate::instance::{
     self, Claim, FOCUS_FILE, FocusServer, InstanceError, InstanceLock, LOCK_FILE,
 };
+use crate::logging::shown_path;
 use crate::model::{MemberId, ProviderId};
 use crate::notify::{
     Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
@@ -1503,23 +1504,6 @@ async fn wait_for_scan(supervisors: &SupervisorHandle) -> Result<()> {
             "the supervisor stopped during the startup".to_owned(),
         )),
         Ok(_) => Ok(()),
-    }
-}
-
-/// A path for a text that the UI shows: the home directory is `~`, so that
-/// the text does not name the account.
-fn shown_path(path: &Path) -> String {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .or_else(|| platform::PROFILE_VARIABLE.and_then(std::env::var_os))
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute() && home.parent().is_some());
-    match home
-        .as_deref()
-        .and_then(|home| path.strip_prefix(home).ok())
-    {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
     }
 }
 
