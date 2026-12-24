@@ -11,6 +11,7 @@ Codex 0.177 starts a managed background service with its TUI. The service can ho
 - The test filtered and scrubbed each copy (`live_m3.rs`, `live_common/filter.rs`, `live_common/record.rs`). The temporary folders are `/TMP/...`, the home directory is `/HOME`, the host name is `HOST`, and `planType` is `PLAN`.
 - The `config/read` reply is `REMOVED`. `account` and `userId` of `account/read` are `REMOVED`. `installationId` and `chatgptAccountId` are all zeros.
 - `stdin.txt` holds the lines that the driver wrote to stdin.
+- The rate limit state of the account is neutral (#479): each value of `rate_limit_info`, `rateLimits`, `rateLimitsByLimitId` and `rateLimitResetCredits` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). Numbers are 0, `true` is `false`, lists are empty, `rateLimitType` and the keys of `unifiedWindows` are `<window>`, the overage texts are `<overage>`, and `planType` is `PLAN`. `status`, `errorCode` and the names of the vendor keep their values. The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file below `tests/fixtures/`.
 
 Before you add or change a file here, read it. The repository is public.
 

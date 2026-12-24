@@ -5,8 +5,9 @@
 //! Rules:
 //!
 //! - Each file in the output folder is scrubbed: no bus token, no e-mail
-//!   address, no home directory path, no host name, no account ID and no plan
-//!   name. [`Scrubber::leaks`] checks each file after the write.
+//!   address, no home directory path, no host name, no account ID, no plan
+//!   name and no rate limit state of the account (#479). [`Scrubber::leaks`]
+//!   checks each file after the write.
 //! - The raw recordings stay in the temporary directory of the test, which
 //!   the test removes at its end.
 //! - The test never opens a settings file or a state file of a CLI. It reads
@@ -374,9 +375,138 @@ const REMOVED_KEYS: &[&str] = &[
     "terminal_slash_commands",
 ];
 
+/// The keys whose values hold the rate limit state of the account (#479):
+/// `rate_limit_info` of a Claude Code `rate_limit_event`, and `rateLimits`,
+/// `rateLimitsByLimitId` and `rateLimitResetCredits` of the Codex
+/// `account/rateLimits/updated` notification and `account/rateLimits/read`
+/// reply. Their window kinds, usage, reset times, overage and credit state
+/// are facts of the account. [`neutral_account_state`] gives each value its
+/// neutral form.
+pub const ACCOUNT_STATE_KEYS: &[&str] = &[
+    "rate_limit_info",
+    "rateLimitResetCredits",
+    "rateLimits",
+    "rateLimitsByLimitId",
+];
+
+/// The members of an [`ACCOUNT_STATE_KEYS`] value that keep their values:
+/// the protocol state that the drivers read (`status`, `errorCode`), the
+/// names of the vendor (`limitId`, `limitName`, `normalModelSlug`,
+/// `resetType`, `title`, `description`), and `rateLimitReachedType`.
+const ACCOUNT_STATE_KEPT: &[&str] = &[
+    "description",
+    "errorCode",
+    "limitId",
+    "limitName",
+    "normalModelSlug",
+    "rateLimitReachedType",
+    "resetType",
+    "status",
+    "title",
+];
+
+/// The members of an [`ACCOUNT_STATE_KEYS`] value whose keys are data, and
+/// the neutral name of these keys: the window kinds of `unifiedWindows`, and
+/// the scope IDs in each group of `usageScopes` (the key of the group stays).
+/// The neutral keys are `<name>` for one key, else `<name-1>`, `<name-2>`
+/// and so on, in the order of the keys.
+const ACCOUNT_STATE_KEY_MAPS: &[(&str, usize, &str)] =
+    &[("unifiedWindows", 1, "window"), ("usageScopes", 2, "scope")];
+
+/// The neutral form of the value of an [`ACCOUNT_STATE_KEYS`] key (#479).
+/// The shape and the type of each member stay. A member of
+/// [`ACCOUNT_STATE_KEPT`] keeps its value. The keys of
+/// [`ACCOUNT_STATE_KEY_MAPS`] get their neutral names. Each other value becomes:
+/// - a number: `0` (a number that is 0 stays as it is);
+/// - `true` or `false`: `false`;
+/// - a list: an empty list;
+/// - `null`: `null`;
+/// - a text: `PLAN` for `planType`, `<window>` for `rateLimitType`,
+///   `<overage>` for a key that starts with `overage`, `0` for `balance`,
+///   and `<scrubbed>` for each other key.
+///
+/// The function is idempotent: a neutral value does not change.
+pub fn neutral_account_state(key: &str, value: &serde_json::Value) -> serde_json::Value {
+    neutral_member(key, value, None)
+}
+
+/// [`neutral_account_state`] for one member. `rename`: in a member of
+/// [`ACCOUNT_STATE_KEY_MAPS`], the levels down to the keys that are data,
+/// and their neutral name.
+fn neutral_member(
+    key: &str,
+    value: &serde_json::Value,
+    rename: Option<(usize, &str)>,
+) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (index, (name, member)) in map.iter().enumerate() {
+                match rename {
+                    Some((1, neutral)) => {
+                        let neutral = if map.len() == 1 {
+                            format!("<{neutral}>")
+                        } else {
+                            format!("<{neutral}-{}>", index + 1)
+                        };
+                        out.insert(neutral, neutral_member(name, member, None));
+                    }
+                    Some((depth, neutral)) => {
+                        out.insert(
+                            name.clone(),
+                            neutral_member(name, member, Some((depth.saturating_sub(1), neutral))),
+                        );
+                    }
+                    None if ACCOUNT_STATE_KEPT.contains(&name.as_str()) => {
+                        out.insert(name.clone(), member.clone());
+                    }
+                    None => {
+                        let rename = ACCOUNT_STATE_KEY_MAPS
+                            .iter()
+                            .find(|(map_key, _, _)| map_key == name)
+                            .map(|(_, depth, neutral)| (*depth, *neutral));
+                        out.insert(name.clone(), neutral_member(name, member, rename));
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(_) => Value::Array(Vec::new()),
+        Value::Bool(_) => Value::Bool(false),
+        Value::Number(number) if number.as_f64() == Some(0.0) => value.clone(),
+        Value::Number(_) => Value::from(0),
+        Value::String(_) => Value::String(
+            match key {
+                "planType" | "plan_type" => "PLAN",
+                "rateLimitType" => "<window>",
+                "balance" => "0",
+                _ if key.starts_with("overage") => "<overage>",
+                _ => "<scrubbed>",
+            }
+            .to_owned(),
+        ),
+        Value::Null => Value::Null,
+    }
+}
+
+/// The text with the value of each [`ACCOUNT_STATE_KEYS`] key (anywhere in
+/// a JSON text) in its neutral form ([`neutral_account_state`]). A value
+/// that is already neutral, or that is not JSON, stays as it is, and so does
+/// the other text.
+pub fn neutral_account_state_in(text: &str) -> String {
+    replace_values(text, ACCOUNT_STATE_KEYS, |key, value| {
+        let parsed = serde_json::from_str::<serde_json::Value>(value).ok()?;
+        let neutral = neutral_account_state(key, &parsed);
+        (neutral != parsed).then(|| neutral.to_string())
+    })
+}
+
 /// Removes tokens and personal data from a text. The replacement texts are
 /// those of the committed fixtures (`tests/fixtures/codex-0.158.0/README.md`):
-/// `/HOME`, `EMAIL`, `HOST`, `PLAN`; and `USER` for the user name.
+/// `/HOME`, `EMAIL`, `HOST`, `PLAN`; and `USER` for the user name. The rate
+/// limit state of the account gets its neutral form
+/// ([`neutral_account_state`]).
 pub struct Scrubber {
     home: Vec<String>,
     /// The home path with `-` for `/`, as in a project slug of Claude Code.
@@ -594,6 +724,7 @@ impl Scrubber {
             line = line.replace(secret.as_str(), SECRET_MARK);
         }
         let mut out = remove_values(&line, REMOVED_KEYS);
+        out = neutral_account_state_in(&out);
         out = self
             .url_token
             .replace_all(&out, "/mcp/<token>")
@@ -733,6 +864,9 @@ impl Scrubber {
         {
             found.push("account facts or the setup of the user");
         }
+        if neutral_account_state_in(text) != text {
+            found.push("the rate limit state of the account");
+        }
         found
     }
 }
@@ -825,6 +959,26 @@ fn value_end(bytes: &[u8], start: usize) -> usize {
 /// already a `"REMOVED..."` text stays. The other text, and the order of the
 /// keys, stay as they are.
 fn remove_values(text: &str, keys: &[&str]) -> String {
+    replace_values(text, keys, |_, value| {
+        if value.starts_with("\"REMOVED") {
+            return None;
+        }
+        Some(match serde_json::from_str::<serde_json::Value>(value) {
+            Ok(serde_json::Value::Array(items)) => format!("\"REMOVED ({} items)\"", items.len()),
+            _ => "\"REMOVED\"".to_owned(),
+        })
+    })
+}
+
+/// Replaces the value of each key of `keys` (anywhere in a JSON text) with
+/// the text that `replace` gives for the key and the text of the value. A
+/// value for which `replace` gives `None` stays. The other text, and the
+/// order of the keys, stay as they are.
+fn replace_values(
+    text: &str,
+    keys: &[&str],
+    replace: impl Fn(&str, &str) -> Option<String>,
+) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut i, mut last) = (0usize, 0usize);
@@ -849,14 +1003,9 @@ fn remove_values(text: &str, keys: &[&str]) -> String {
             k += 1;
         }
         let stop = value_end(bytes, k);
-        let value = &text[k..stop];
-        if value.starts_with("\"REMOVED") {
+        let Some(replacement) = replace(key, &text[k..stop]) else {
             i = stop;
             continue;
-        }
-        let replacement = match serde_json::from_str::<serde_json::Value>(value) {
-            Ok(serde_json::Value::Array(items)) => format!("\"REMOVED ({} items)\"", items.len()),
-            _ => "\"REMOVED\"".to_owned(),
         };
         out.push_str(&text[last..k]);
         out.push_str(&replacement);

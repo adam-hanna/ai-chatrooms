@@ -9,6 +9,7 @@ The version 2.1.341 is in `testedVersions` of the Claude entry of `src-tauri/pro
 - The test filtered and scrubbed each copy (`live_m3_checks.rs`, `live_common/record.rs`). The temporary folder of the run is `/TMP/aichatrooms-live-m3-7zBdbI`, and the home directory is `/HOME`.
 - The values of the setup lists of `system/init` (`slash_commands`, `agents`, `skills`, `plugins`) are `REMOVED`. The `get_context_usage` reply keeps only its key names and the two token counts.
 - `stdin.jsonl` holds the lines that the test wrote to stdin.
+- The rate limit state of the account is neutral (#479): each value of `rate_limit_info`, `rateLimits`, `rateLimitsByLimitId` and `rateLimitResetCredits` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). Numbers are 0, `true` is `false`, lists are empty, `rateLimitType` and the keys of `unifiedWindows` are `<window>`, the overage texts are `<overage>`, and `planType` is `PLAN`. `status`, `errorCode` and the names of the vendor keep their values. The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file below `tests/fixtures/`.
 
 Before you add or change a file here, read it. The repository is public.
 
