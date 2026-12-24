@@ -211,8 +211,11 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// its kind (section 8.1). A field that the payload does not have is empty.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item<'a> {
+    /// `parent`: #459, issue 5 (c), the ID of the tool call that started
+    /// the subagent of this text, or `None` for a text of the agent.
     Text {
         text: &'a str,
+        parent: Option<&'a str>,
     },
     ToolCall {
         name: &'a str,
@@ -233,6 +236,19 @@ pub enum Item<'a> {
     Steered {
         text: &'a str,
     },
+    /// #459, issue 5 (b): the plan of the agent. Each step is its text and
+    /// its status.
+    Plan {
+        explanation: Option<&'a str>,
+        steps: Vec<PlanItem<'a>>,
+    },
+}
+
+/// One step of an [`Item::Plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanItem<'a> {
+    pub step: &'a str,
+    pub status: &'a str,
 }
 
 /// The JSON `null`, for a tool call with no input.
@@ -248,7 +264,13 @@ impl<'a> Item<'a> {
                 .unwrap_or("")
         };
         match row.kind {
-            TurnEventKind::Text => Self::Text { text: text("text") },
+            TurnEventKind::Text => Self::Text {
+                text: text("text"),
+                parent: row
+                    .payload
+                    .get("parent")
+                    .and_then(serde_json::Value::as_str),
+            },
             TurnEventKind::ToolCall => Self::ToolCall {
                 name: text("name"),
                 input: row.payload.get("input").unwrap_or(&NULL),
@@ -266,6 +288,33 @@ impl<'a> Item<'a> {
                 by: text("by"),
             },
             TurnEventKind::Steered => Self::Steered { text: text("text") },
+            TurnEventKind::Plan => Self::Plan {
+                explanation: row
+                    .payload
+                    .get("explanation")
+                    .and_then(serde_json::Value::as_str),
+                steps: row
+                    .payload
+                    .get("steps")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|steps| {
+                        steps
+                            .iter()
+                            .map(|step| {
+                                let field = |key: &str| {
+                                    step.get(key)
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("")
+                                };
+                                PlanItem {
+                                    step: field("step"),
+                                    status: field("status"),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
         }
     }
 }

@@ -20,15 +20,24 @@
 // - A read that gives a new `text` row before other rows (an older part)
 //   does not clear an open tail: the tail is the text of a later part.
 //
+// #459, issue 5 (d): the marks. The window keeps the room events of its
+// member that change its session or its turn (`MARK_KINDS`) and shows each
+// one as a line between the turns (`placeMarks`). An event can come again
+// with new facts (the hub writes `afterTokens` of a compaction later into
+// the same event): the newer one replaces the older one by `id`.
+//
 // Pure functions: no React, no DOM and no call of the core.
 
 import type { ActivityEvent } from "../../bindings/ActivityEvent";
 import type { AgentHeader } from "../../bindings/AgentHeader";
 import type { MemberView } from "../../bindings/MemberView";
+import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import type { CoreError } from "../../core/errors";
+import { clockTime } from "../members/memberText";
+import { eventParts, type Part } from "../timeline/describe";
 
 export type AgentWindowState = {
   memberId: string;
@@ -52,7 +61,133 @@ export type AgentWindowState = {
   unseen: number;
   gone: "removed" | "roomDeleted" | null;
   readError: CoreError | null;
+  /** #459, issue 5 (d): the room events of the member that show as marks, by `id`, oldest first. */
+  marks: RoomEventView[];
 };
+
+/** #459, issue 5 (d): the kinds of the room events that show as marks in the window. */
+export const MARK_KINDS: ReadonlySet<RoomEventView["kind"]["type"]> = new Set([
+  "compacted",
+  "compaction_failed",
+  "restarted",
+  "restart_failed",
+  "moderator_control",
+]);
+
+/** Tells if a room event is a mark of the member `memberId`. */
+export function isMark(event: RoomEventView, memberId: string): boolean {
+  const kind = event.kind;
+  switch (kind.type) {
+    case "compacted":
+    case "compaction_failed":
+    case "restarted":
+    case "restart_failed":
+    case "moderator_control":
+      return MARK_KINDS.has(kind.type) && kind.member === memberId;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The place of each mark (section 12, issue 5 (d)): after the last turn that
+ * started at or before the time of the mark. `after` maps a turn ID to its
+ * marks. `before` holds the marks before the first turn: they show only when
+ * `fromStart` (the list starts with the first turn of the member), else they
+ * belong to turns that are not loaded, and `before` is empty.
+ */
+export function placeMarks(
+  turns: readonly TranscriptTurn[],
+  marks: readonly RoomEventView[],
+  fromStart: boolean,
+): { before: RoomEventView[]; after: Map<string, RoomEventView[]> } {
+  const before: RoomEventView[] = [];
+  const after = new Map<string, RoomEventView[]>();
+  const sorted = [...marks].sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
+  for (const mark of sorted) {
+    let owner: TranscriptTurn | undefined;
+    for (const turn of turns) {
+      if (turn.startedAt <= mark.createdAt) owner = turn;
+      else break;
+    }
+    if (owner === undefined) {
+      if (fromStart || turns.length === 0) before.push(mark);
+      continue;
+    }
+    const list = after.get(owner.id);
+    if (list === undefined) after.set(owner.id, [mark]);
+    else list.push(mark);
+  }
+  return { before, after };
+}
+
+/** The text for the moderator in a mark: the window knows only its own member. */
+export const MODERATOR_TEXT = "The moderator";
+
+/**
+ * The text of a mark: the timeline text of the event (`eventParts`), with
+ * the member of the window as the only known member. A control of the
+ * moderator starts with "The moderator".
+ */
+export function markParts(mark: RoomEventView, member: MemberView): Part[] {
+  const members = { [member.id]: member };
+  const parts = eventParts(mark.kind, members, (at) => clockTime(at));
+  return mark.kind.type === "moderator_control" ? [MODERATOR_TEXT, ...parts.slice(1)] : parts;
+}
+
+/** The look of a mark: a failure, a control of the moderator, or a plain mark. */
+export function markLook(mark: RoomEventView): "failed" | "moderator" | "plain" {
+  switch (mark.kind.type) {
+    case "compaction_failed":
+    case "restart_failed":
+      return "failed";
+    case "moderator_control":
+      return "moderator";
+    default:
+      return "plain";
+  }
+}
+
+/** Tells if two room events are equal. */
+function sameMark(a: RoomEventView, b: RoomEventView): boolean {
+  return (
+    a.id === b.id &&
+    a.createdAt === b.createdAt &&
+    JSON.stringify(a.kind) === JSON.stringify(b.kind)
+  );
+}
+
+/**
+ * Tells if `event` is an older form of the compaction `old`: the hub writes
+ * `afterTokens` later into the same event, never back to `null`. So a read
+ * that started before that change cannot take it away.
+ */
+function olderCompaction(old: RoomEventView, event: RoomEventView): boolean {
+  return (
+    old.kind.type === "compacted" &&
+    event.kind.type === "compacted" &&
+    old.kind.afterTokens !== null &&
+    event.kind.afterTokens === null
+  );
+}
+
+/** The marks of `incoming` merged into `list` by `id`: the incoming one wins. The same array when nothing changes. */
+function mergeMarks(
+  list: RoomEventView[],
+  incoming: readonly RoomEventView[],
+  memberId: string,
+): RoomEventView[] {
+  const byId = new Map(list.map((mark) => [mark.id, mark]));
+  let changed = false;
+  for (const event of incoming) {
+    if (!isMark(event, memberId)) continue;
+    const old = byId.get(event.id);
+    if (old !== undefined && (sameMark(old, event) || olderCompaction(old, event))) continue;
+    byId.set(event.id, event);
+    changed = true;
+  }
+  return changed ? [...byId.values()].sort((a, b) => a.id - b.id) : list;
+}
 
 /**
  * The text of a running turn that the store does not have yet. `sealed`: an
@@ -79,6 +214,7 @@ export function initialAgentWindowState(memberId: string): AgentWindowState {
     unseen: 0,
     gone: null,
     readError: null,
+    marks: [],
   };
 }
 
@@ -111,6 +247,8 @@ export type AgentWindowAction =
   /** `member://activity` of the member. */
   | { type: "activity"; activity: ActivityEvent }
   | { type: "follow"; follow: boolean }
+  /** #459, issue 5 (d): room events from `read_room_events` or `room://event`. */
+  | { type: "marks"; events: readonly RoomEventView[] }
   | { type: "readError"; error: CoreError | null };
 
 /** The index of the last row of a turn, or `null` for a turn with no row. */
@@ -368,5 +506,12 @@ export function reduceAgentWindow(
       return { ...state, follow: action.follow, unseen: action.follow ? 0 : state.unseen };
     case "readError":
       return state.readError === action.error ? state : { ...state, readError: action.error };
+    case "marks": {
+      // Only the events of the room of the member: the header names it.
+      const roomId = state.header?.roomId ?? null;
+      const own = action.events.filter((event) => roomId === null || event.roomId === roomId);
+      const marks = mergeMarks(state.marks, own, state.memberId);
+      return marks === state.marks ? state : { ...state, marks };
+    }
   }
 }

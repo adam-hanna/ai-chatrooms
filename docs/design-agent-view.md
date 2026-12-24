@@ -57,11 +57,14 @@ Out of scope: external members (deferred, PRD 6.5), a search over the store (sec
 // src-tauri/src/command_list.rs: a second macro after command_list! (new)
 agent_window_commands! {
     get_agent,
+    read_room_events,
     read_transcript,
     read_turn,
     stop_turn,
 }
 ```
+
+Issue 5 (d) adds `read_room_events`. Its window check is by room, not by member: for a label `agent-<X>`, the core reads the member row of X, and refuses each `roomId` other than the room of X with `invalid` (`commands/moderation.rs`, `check_room_window`, the text `OTHER_ROOM`). A label that is not a valid member ID gets `UNKNOWN_WINDOW`, as for the other commands. The agent window thus also reads the room events of its own room: each event kind of the timeline, not only those of its member (the UI keeps only the marks of section 4.2). A room event holds IDs, counts and app texts, and no message body.
 
 - `build.rs` defines the macro, checks that each name is also in `COMMANDS`, and writes `capabilities/agent-commands.json` with `"windows": ["agent-*"]` and the `allow-<command>` permission of each name. `.gitignore` gets its line, as for `commands.json`. A capability accepts a glob in `windows`, and the ACL matches the label at each call, so a window that the app makes later is covered (`acl/capability.rs`, `ipc/authority.rs`).
 - `capabilities/agent.json` (new, committed) holds the permissions that are not app commands: `core:event:allow-listen` and `core:event:allow-unlisten`, for `"windows": ["agent-*"]`.
@@ -74,7 +77,7 @@ A webview with a script of an attacker can thus read the transcript of its own m
 
 ### 3.3 Events in two windows
 
-The app sends each event with `AppHandle::emit` (`events.rs`), never with `emit_to`. Tauri runs the event script in each webview that has a listener for that event name, also in a webview that the app made later. The agent window listens to `member://activity`, `member://changed`, `room://changed`, `core://resync` and `room://deleted`, and ignores each event of another member or room. The event sink of `events.rs` does not change.
+The app sends each event with `AppHandle::emit` (`events.rs`), never with `emit_to`. Tauri runs the event script in each webview that has a listener for that event name, also in a webview that the app made later. The agent window listens to `member://activity`, `member://changed`, `room://changed`, `core://resync`, `room://deleted` and (issue 5 (d)) `room://event`, and ignores each event of another member or room. The event sink of `events.rs` does not change.
 
 The UI state of the agent window is its own small store in `src/features/agentWindow/`, with its own reducer. It follows the rules of `docs/design.md`, section 8.2: listen first, then read; hold the events that come during a read (`EventGate` of `src/state/gate.ts`); read again at `core://resync`. The two webviews share no state: each one reads the core. The provider-name test of `src/core/providerNames.test.ts` scans `src/features/**`, so it also covers the window.
 
@@ -121,6 +124,7 @@ pub struct AgentHeader {
 | `read_turn` (new) | `memberId`, `turnId`, `afterIdx: number \| null` | `TranscriptTurn` with only the rows with `idx > afterIdx` (each row when `null`). `NotFound` gives `invalid` when the turn row is not written yet | both |
 | `read_transcript` | as today | as today, with `sessionStart` | both |
 | `stop_turn` | as today | as today | both |
+| `read_room_events` (issue 5 (d)) | as today | as today | both (the agent window: only the room of its member) |
 
 ### 4.2 Paging, order and live follow
 
@@ -135,6 +139,7 @@ pub struct AgentHeader {
 - **Follow and jump.** When the view is at the bottom, new rows keep the bottom in view. When the user scrolls up, the view stays, and the button "Jump to newest" shows the count of rows that came. The button scrolls to the bottom and turns follow on again.
 - A line "New session" comes before each turn with `sessionStart` (a restart with handoff, Start fresh, a new session after `UnknownSession`, a replace of the moderator).
 - `room://changed` of the room of the member updates `header.roomState` (a pause, a resume, a close).
+- **Marks (issue 5 (d)).** After the header and the first page, the window reads the newest 200 room events of its room (`read_room_events(roomId, null, null, 200)`), then the pages before them (`beforeId`) until the oldest event read is not later than the start of the first loaded turn, at most 5 pages. "Load older turns" reads the older pages again by the same rule. A resync reads the events after the newest one read (`afterId`), at most 5 pages. Each read goes through the `EventGate`. `room://event` of the room adds each new event. The window keeps only the events of its member of the kinds `compacted`, `compaction_failed`, `restarted`, `restart_failed` and `moderator_control`, by `id`; a newer form of an event replaces the older one, but a `compacted` event with `afterTokens` never goes back to `null`. Each mark is a line after the last turn that started at or before the time of the event, with the timeline text (`eventParts`); a mark before the first loaded turn shows only when the list starts with the first turn of the member. A control of the moderator starts with "The moderator": the window knows only its own member.
 
 ```ts
 // src/features/agentWindow/state.ts (new)
@@ -152,6 +157,8 @@ export type AgentWindowState = {
   unseen: number;
   gone: "removed" | "roomDeleted" | null;
   readError: CoreError | null;
+  /** Issue 5 (d): the room events of the member that show as marks, by `id`, oldest first. */
+  marks: RoomEventView[];
 };
 export const FOLLOW_PAGE = 5;
 ```
@@ -166,6 +173,8 @@ What the stored rows permit, with no knowledge of a provider in the UI:
 - A tool call is one line `● <name>(<summary>)`. The summary is the first of these input fields that is a string: `command`, `file_path`, `path`, `pattern`, `url`, `query`; else the first string field; cut to one line of 120 characters. The full input is folded under it. A bus tool keeps its own style.
 - A result shows its first 5 lines under the call (`⎿`), with "+N lines" to unfold the rest of the stored result. A failed result is red.
 - Permission, steered and error rows keep the texts of the drawer.
+- Issue 5 (b): a `plan` row is a list of its steps with a mark for each status (`✓` completed, `◐` in progress, `○` pending; the status also in words for a screen reader), after its explanation. The last plan of a turn is open; each earlier plan of the turn is folded. Each text is cut to 1 024 characters, and at most 50 steps show.
+- Issue 5 (c): a `text` row with `parent` goes under the tool call with that ID, folded ("Subagent text"). When the turn has no such call, it is a row of its own, "Subagent of tool call <ID>", folded. The drawer uses the same rows.
 
 Not possible from the store: ANSI colours and the widgets of a CLI (spinners, task lists, coloured diffs), the thinking of the model, and command output while it runs (section 4.5).
 
@@ -235,7 +244,9 @@ At most one of `before_turn`, `after_turn` and `turn`. `from_row` and `to_row` o
         { "row": 2, "kind": "tool_result", "id": "toolu_1", "ok": false, "result": "…", "cut": 812 },
         { "row": 3, "kind": "permission", "tool": "Bash", "decision": "denied", "by": "app" },
         { "row": 4, "kind": "steered", "text": "…", "cut": 0 },
-        { "row": 5, "kind": "error", "text": "…", "cut": 0 } ] } ],
+        { "row": 5, "kind": "error", "text": "…", "cut": 0 },
+        { "row": 6, "kind": "text", "text": "…", "cut": 0, "parent": "toolu_2" },
+        { "row": 7, "kind": "plan", "explanation": "…", "steps": [{ "step": "…", "status": "in_progress" }], "cut": 0, "steps_left": 3 } ] } ],
   "left_out": { "turns": 4, "rows": 0 },
   "note": "the answer has the newest 3 of the 7 turns that this call read (…). Call read_turns with member: \"impl\", before_turn: \"0193f0c2-…\", turns: 4 for the earlier turns" }
 ```
@@ -245,6 +256,8 @@ The example is the answer to a call with `turns: 7`.
 - `trigger` and `state` are the texts of `TurnTrigger` and `TurnState`. `seconds` is the length of the turn, or the time since its start for a running turn. `input` is present only with `detail: "full"`.
 - `cut` is the count of bytes of the text after the redaction (section 5.4) that the answer leaves out: `cut` and the given bytes are the redacted text. `input_bytes` is also the size of the redacted input. The redaction comes before the cut, so that a cut cannot split a live token. A field is cut so that its JSON text has at most 1 024 bytes (brief; 4 096 for a `text` row) or 16 384 bytes (full), at a character boundary. A tool input is its JSON text: each string of the input value is redacted, then the JSON text is redacted again and cut.
 - The short fields (`id` and `name` of a tool row, `tool`, `decision` and `by` of a permission row) are cut to 256 bytes of JSON. Their cut is not counted in `cut`. The budget counts them.
+- Issue 5 (c): a `text` row of a subagent also gives `parent`, the ID of the tool call that started it, as a short field.
+- Issue 5 (b): a `plan` row gives `explanation` (`null` when the plan has none) and `steps`, each with `step` and `status` (`pending`, `in_progress`, `completed`). The explanation and the steps share the cut of one field: their JSON together has at most 1 024 bytes (brief) or 16 384 bytes (full). Each text is redacted, then cut at a character boundary. The explanation comes first; a step goes in while at least its first character fits, and the last step that goes in can be cut. `cut` counts the bytes of the explanation and the step texts that the answer leaves out (also the steps that are left out whole), and `steps_left` (present only when it is more than 0) counts the steps that are left out whole. The status is a short field.
 - An `error` row gives only `text` (the message of the row), not the error kind. A later issue can add the kind: it is an app text with no private data.
 - A permission row has no approval ID. A steered row has no input ID. These IDs mean nothing to the moderator.
 - `left_out` is present only when a part is left out. `left_out.turns` counts the turns of the read (at most `turns`) that the budget left out, as `left_out` of `read_log` does: it does not count the older turns after the count that the call asked for.
@@ -649,6 +662,12 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
   - **(b) The Codex plan as a row.** A new `DriverEvent::Plan { explanation: Option<String>, steps: Vec<PlanStep> }` with `PlanStep { step: String, status: PlanStatus }` (`pending`, `in_progress`, `completed`), at most 50 steps of 1 KiB each. The Codex parser gives it for each `turn/plan/updated` (each update is the whole plan). The actor writes one row of the new kind `TurnEventKind::Plan` with the payload `{ "explanation", "steps": [{ "step", "status" }] }`, with the token redaction of each row. The window shows the newest plan of a turn as a list with a mark for each status, and folds the earlier ones. `read_turns` gives a `plan` row with the same fields. The export writes it. Its own marker migration (section 9).
   - **(c) The text of a Claude Code subagent.** A new `DriverEvent::SubagentText { parent: String, text: String }`: the Claude parser gives it for the text of an event with `parent_tool_use_id` set, with the limits of a text event. The actor joins it as it joins text and writes a `text` row with the payload `{ "text", "parent": "<tool call ID>" }`. It is not live activity, not a part of the live tail and never a part of a handoff note. The window shows it under the tool call with that ID, labelled "Subagent", folded. `read_turns` gives `"parent"` on such a row.
   - **(d) Compaction and restart marks in the window.** The agent window list gets `read_room_events`, with the window check (the room of member X only). The window reads the room events of its room and keeps those of its member (`compacted`, `compaction_failed`, `restarted`, `restart_failed`, `moderator_control`), and shows each one as a mark line at its time between the turns, with the timeline text. It listens to `room://event` for new ones (the permission of `agent.json` covers it).
+  - **As built (PR of #466).** These points make the contract above exact:
+    - (a) The pruned parse of a Claude line keeps the first 32 KiB (`MAX_KEPT_LONG_TEXT_BYTES`) of each `text` of a tool result and of a `content` text, so that the redaction and the cut to 16 KiB see enough text. The measured cost is in `docs/drivers.md`, "History gaps (#466)".
+    - (b) The explanation of a plan is also cut to 1 KiB. A step with no `step` text and an unknown status are shape errors of the Codex parser. The plan is not live activity: the window reads the `plan` row at the next signal of its turn, at the latest at the end of the turn. `read_turns` gives the plan as section 5.2 says (`steps_left`).
+    - (c) The text comes only from the `text` blocks of an `assistant` event with a string `parent_tool_use_id`, never from the stream deltas, with at most 16 KiB for each block (`MAX_SUBAGENT_TEXT_BYTES`), after the redaction of the bus URL. The text blocks of the agent itself give no event (the deltas give its text).
+    - (d) The window check of `read_room_events` is in section 3.2, and the read rule in section 4.2.
+    - The export writes a `plan` event (`{ "kind": "plan", "explanation", "steps" }`) and `parent` on a `text` event of a subagent. Its format version stays 2: an added kind and an added field, as `moderator_control` of issue 1.
 - **Owns.** `drivers/mod.rs` (the two events); `drivers/claude/parser.rs`; `drivers/codex/parser.rs`; `drivers/fake.rs` and `drivers/fake/tests.rs` (two steps); `tests/claude_driver.rs`, `tests/codex_driver.rs`, `tests/claude_line_memory.rs`, `tests/codex_line_memory.rs`; `tests/fixtures/**` (new recordings); `model/enums.rs` (`TurnEventKind::Plan`) and `src/bindings/**`; its marker migration; `supervisor/actor/mod.rs` (the rows of the two events); `supervisor/machine/**` (the exhaustive matches only); `bus_mcp/turns.rs` (the `plan` row and `parent`); `export/**` (the `plan` row); `command_list.rs` (the agent list line); `src/core/commands.ts` (`AGENT_WINDOW_COMMANDS`); `commands/moderation.rs` (the window check of `read_room_events`); `src/features/agentWindow/**`; `src/features/transcript/**` (the rows and `RESULT_LIMIT`); `tests/tauri_hardening.rs` (the `read-room-events` entry of `AGENT_WINDOW_GRANTS`); `docs/drivers.md` (the recordings and the new limit).
 - **Done when.** `pnpm check` and `pnpm bundle` pass. The parser tests replay a recorded Codex turn with a plan and a recorded Claude turn with a subagent. The window shows a plan, the text of a subagent under its tool call, a result of 16 KiB, and a compaction mark. `read_turns` gives the `plan` row and `parent`.
 - **Depends on.** Issues 2, 3 and 4 (it edits their files). **Size L. Live: yes, a recording of 2 real turns (one Codex turn with a plan, one Claude turn with a subagent), with the approval of the owner.** Not needed for a first usable version.
@@ -668,7 +687,7 @@ This PR makes these PRD edits, each one with the mark "(proposed, #459)": sectio
 - The memory of one more webview of this bundle (section 3.5).
 - The Tauri facts of sections 3.1 to 3.5 come from the source of Tauri 2.13.0 and `@tauri-apps/api` 2.13.0 (review of PR #461), not from a run. Issue 1 and issue 2 confirm them in `pnpm bundle`. Side note, not caused by this design: the review found in the source that a desktop dev run sets no CSP, so the sentence "A dev run uses `devCsp`" of `AGENTS.md` may not be true.
 - Codex: only the start and the resume with the `tools` table are tested live (#397). The output limit of a direct call (`output_token_limit`) is not tested live (`docs/drivers.md`, "Size of a bus tool result (#415)"), for each name, also `read_turns`.
-- The form of `turn/plan/updated` and of the text of a Claude subagent: no recorded fixture has them. Issue 5 records them before it depends on them.
+- The form of `turn/plan/updated` and of the text of a Claude subagent: no recorded fixture has them. Issue 5 builds them from the vendor source (Codex 0.177.4) and the documentation of the Agent SDK (Claude), and adds the live test `live_history_gaps.rs` (2 real turns, not run). The replay tests of the "done when" wait for that recording. Also not verified: whether Claude Code sends one text block of a subagent in two `assistant` events.
 - Whether a newer Claude Code fills the `thinking` text, or a Codex configuration key gives a reasoning summary.
 - No moderator of a real CLI has used the new tools. The owner can approve a short live check after issue 4 (about 4 turns: one read, one stop of a running turn, one compaction, one restart).
 

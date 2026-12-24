@@ -396,6 +396,11 @@ pub enum TurnEventKind {
     /// M4: an urgent input that reached the running turn
     /// (`docs/design-m4.md`, section 7.7).
     Steered,
+    /// #459, issue 5 (b): the whole plan of the agent after a change
+    /// (`docs/design-agent-view.md`, section 12). An older build cannot read
+    /// such a row: the marker migration `history_gaps` keeps it from the
+    /// database.
+    Plan,
 }
 text_enum!(TurnEventKind {
     Text => "text",
@@ -404,6 +409,7 @@ text_enum!(TurnEventKind {
     Error => "error",
     Permission => "permission",
     Steered => "steered",
+    Plan => "plan",
 });
 
 /// Why a child process row ended: the column `child_processes.end_reason`

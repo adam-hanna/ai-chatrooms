@@ -288,8 +288,18 @@ impl MarkdownWriter {
         out.push('\n');
         for event in &turn.events {
             match Item::from_row(event) {
-                Item::Text { text } => {
-                    out.push_str("Text:\n\n");
+                Item::Text { text, parent } => {
+                    match parent {
+                        // #459, issue 5 (c).
+                        Some(parent) => {
+                            let _ = write!(
+                                out,
+                                "Text of the subagent of tool call {}:\n\n",
+                                inline(&quote(parent))
+                            );
+                        }
+                        None => out.push_str("Text:\n\n"),
+                    }
                     out.push_str(&fenced(text, ""));
                 }
                 Item::ToolCall { name, input } => {
@@ -321,6 +331,22 @@ impl MarkdownWriter {
                 Item::Steered { text } => {
                     out.push_str("Urgent message:\n\n");
                     out.push_str(&fenced(text, ""));
+                }
+                // #459, issue 5 (b).
+                Item::Plan { explanation, steps } => {
+                    out.push_str("Plan:\n\n");
+                    if let Some(explanation) = explanation {
+                        out.push_str(&fenced(explanation, ""));
+                        out.push('\n');
+                    }
+                    for step in &steps {
+                        let _ = writeln!(
+                            out,
+                            "- {}: {}",
+                            inline(&quote(step.status)),
+                            inline(&quote(step.step))
+                        );
+                    }
                 }
             }
             out.push('\n');

@@ -786,6 +786,10 @@ struct Actor {
     turn_logs: VecDeque<TurnLog>,
     /// The joined text deltas of the transcript.
     text: Option<(TurnId, String)>,
+    /// #459, issue 5 (c): the joined text of a subagent: its turn, the ID of
+    /// the tool call that started the subagent, and the text. At most one
+    /// of `text` and `subagent` holds text: each one writes the other first.
+    subagent: Option<(TurnId, String, String)>,
     /// The joined text deltas of the activity, with the time to emit them.
     activity: Option<(TurnId, String, Duration)>,
     /// Issue #361: the length of the activity text that the last join time
@@ -1051,6 +1055,7 @@ pub(crate) async fn run_actor(
         last_prompt: None,
         turn_logs: VecDeque::new(),
         text: None,
+        subagent: None,
         activity: None,
         activity_held: 0,
         tools: VecDeque::new(),
@@ -2413,8 +2418,10 @@ impl Actor {
         let TranscriptItem { turn, event } = item;
         match event {
             DriverEvent::TextDelta { text } => {
+                // The text of a subagent before this text comes first.
+                self.flush_subagent_text().await;
                 if self.text.as_ref().is_some_and(|(open, _)| *open != turn) {
-                    self.flush_text().await;
+                    self.flush_main_text().await;
                 }
                 match &mut self.text {
                     Some((_, joined)) => joined.push_str(&text),
@@ -2477,6 +2484,30 @@ impl Actor {
                     ..Activity::default()
                 };
                 self.emit(turn, ActivityKind::ToolResult, activity);
+            }
+            // #459, issue 5 (c): joined as the text of the agent, but with no
+            // activity: it is not a part of the live tail.
+            DriverEvent::SubagentText { parent, text } => {
+                self.flush_main_text().await;
+                if self
+                    .subagent
+                    .as_ref()
+                    .is_some_and(|(open, of, _)| *open != turn || *of != parent)
+                {
+                    self.flush_subagent_text().await;
+                }
+                match &mut self.subagent {
+                    Some((_, _, joined)) => joined.push_str(&text),
+                    None => self.subagent = Some((turn, parent, text)),
+                }
+            }
+            // #459, issue 5 (b): one row for each plan, with no activity. The
+            // window reads it at the next signal of its turn.
+            DriverEvent::Plan { explanation, steps } => {
+                self.flush_text().await;
+                let payload = plan_payload(explanation.as_deref(), &steps);
+                let event = DriverEvent::Plan { explanation, steps };
+                self.row(&turn, TurnEventKind::Plan, payload, event).await;
             }
             DriverEvent::Error {
                 message,
@@ -2582,11 +2613,28 @@ impl Actor {
         }
     }
 
-    /// Writes the joined text of the transcript.
+    /// Writes the joined text of the transcript: of the agent, and of a
+    /// subagent (#459, issue 5 (c)). At most one of them waits.
     async fn flush_text(&mut self) {
+        self.flush_main_text().await;
+        self.flush_subagent_text().await;
+    }
+
+    /// Writes the joined text of the agent.
+    async fn flush_main_text(&mut self) {
         if let Some((turn, text)) = self.text.take() {
             let payload = json!({ "text": text });
             let event = DriverEvent::TextDelta { text };
+            self.row(&turn, TurnEventKind::Text, payload, event).await;
+        }
+    }
+
+    /// #459, issue 5 (c): writes the joined text of a subagent: a `text` row
+    /// with the ID of the tool call that started the subagent.
+    async fn flush_subagent_text(&mut self) {
+        if let Some((turn, parent, text)) = self.subagent.take() {
+            let payload = json!({ "text": text, "parent": parent });
+            let event = DriverEvent::SubagentText { parent, text };
             self.row(&turn, TurnEventKind::Text, payload, event).await;
         }
     }
@@ -2667,6 +2715,19 @@ impl Actor {
             stop: activity.stop,
         }));
     }
+}
+
+/// #459, issue 5 (b): the payload of a `plan` row
+/// (`docs/design-agent-view.md`, section 12).
+fn plan_payload(
+    explanation: Option<&str>,
+    steps: &[crate::drivers::PlanStep],
+) -> serde_json::Value {
+    let steps: Vec<_> = steps
+        .iter()
+        .map(|step| json!({ "step": step.step, "status": step.status.as_str() }))
+        .collect();
+    json!({ "explanation": explanation, "steps": steps })
 }
 
 /// The optional fields of one activity.
@@ -3331,6 +3392,7 @@ pub(crate) mod tests {
             last_prompt: None,
             turn_logs: VecDeque::new(),
             text: None,
+            subagent: None,
             activity: None,
             activity_held: 0,
             tools: VecDeque::new(),

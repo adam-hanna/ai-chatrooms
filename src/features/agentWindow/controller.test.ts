@@ -5,9 +5,9 @@
 import { describe, expect, test } from "vitest";
 import { CoreError } from "../../core/errors";
 import { activity, flushPromises, member, ROOM_ID, summary, turn } from "../../state/testing";
-import { type AgentWindowController, createAgentWindowController } from "./controller";
+import { type AgentWindowController, createAgentWindowController, EVENT_PAGE } from "./controller";
 import { FOLLOW_PAGE, PAGE_LIMIT } from "./state";
-import { FakeAgentCore, header, MEMBER_ID, row, textRow } from "./testing";
+import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
 
 /** A controller that listens and has its first header and page. */
 async function started(
@@ -354,5 +354,120 @@ describe("the actions", () => {
     core.fail("stopTurn", { kind: "invalid", message: "no turn runs" });
     await expect(done).rejects.toBeInstanceOf(CoreError);
     expect(core.calls.at(-1)).toEqual({ name: "stopTurn", args: [MEMBER_ID] });
+  });
+});
+
+// #459, issue 5 (d): the marks of compaction, restart and moderator control.
+describe("the marks", () => {
+  const compacted = (id: number, at: number, member = MEMBER_ID, after: number | null = null) =>
+    roomEvent(id, at, {
+      type: "compacted",
+      member,
+      cause: "requested",
+      trigger: "human",
+      beforeTokens: 1000,
+      afterTokens: after,
+    });
+
+  test("after the header and the first page, it reads the newest room events and keeps those of its member", async () => {
+    const core = new FakeAgentCore();
+    core.events = [
+      compacted(1, 5),
+      compacted(2, 6, "m2"),
+      roomEvent(3, 7, { type: "restart_failed", member: MEMBER_ID }),
+      roomEvent(4, 8, { type: "paused", reason: "human" }),
+      roomEvent(5, 9, {
+        type: "moderator_control",
+        member: MEMBER_ID,
+        by: "m-mod",
+        action: "compact",
+        keep: false,
+      }),
+    ];
+    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    controller.start();
+    core.listen();
+    await flushPromises();
+    core.answer("getAgent", header());
+    await flushPromises();
+    expect(core.eventReads).toEqual([]);
+    core.answer("readTranscript", [turn("t1", { startedAt: 1 })]);
+    await flushPromises();
+    expect(core.eventReads).toEqual([[ROOM_ID, null, null, EVENT_PAGE]]);
+    expect(controller.getState().marks.map((mark) => mark.id)).toEqual([1, 3, 5]);
+  });
+
+  test("room://event adds a mark of the member, and a newer form replaces it", async () => {
+    const { core, controller } = await started();
+    core.emit({ name: "room://event", payload: compacted(7, 10) });
+    core.emit({ name: "room://event", payload: compacted(8, 10, "m2") });
+    core.emit({ name: "room://event", payload: { ...compacted(9, 10), roomId: "room-2" } });
+    expect(controller.getState().marks.map((mark) => mark.id)).toEqual([7]);
+    core.emit({ name: "room://event", payload: compacted(7, 10, MEMBER_ID, 400) });
+    const [mark] = controller.getState().marks;
+    expect(mark?.kind.type === "compacted" && mark.kind.afterTokens).toBe(400);
+    // An older form never takes the size away again.
+    core.emit({ name: "room://event", payload: compacted(7, 10) });
+    const [same] = controller.getState().marks;
+    expect(same?.kind.type === "compacted" && same.kind.afterTokens).toBe(400);
+  });
+
+  test("a full page of events reads the pages before it until the first loaded turn", async () => {
+    const core = new FakeAgentCore();
+    // 450 events: the newest page of 200 starts at time 251, after the turn.
+    core.events = Array.from({ length: 450 }, (_, index) => compacted(index + 1, index + 1));
+    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    controller.start();
+    core.listen();
+    await flushPromises();
+    core.answer("getAgent", header());
+    await flushPromises();
+    core.answer("readTranscript", [turn("t1", { startedAt: 100 })]);
+    await flushPromises();
+    expect(core.eventReads).toEqual([
+      [ROOM_ID, null, null, EVENT_PAGE],
+      [ROOM_ID, null, 251, EVENT_PAGE],
+    ]);
+    expect(controller.getState().marks).toHaveLength(400);
+  });
+
+  test("a resync reads the events after the newest one that it read", async () => {
+    const { core, controller } = await started();
+    core.events = [compacted(1, 5), compacted(2, 6)];
+    core.emit({ name: "core://resync", payload: { lost: 1 } });
+    await flushPromises();
+    core.answer("getAgent", header());
+    await flushPromises();
+    core.answer("readTranscript", [turn("t1", { events: [textRow(0, "a")] })]);
+    await flushPromises();
+    // The first read (no event yet), then the read of the resync.
+    expect(core.eventReads).toEqual([
+      [ROOM_ID, null, null, EVENT_PAGE],
+      [ROOM_ID, null, null, EVENT_PAGE],
+    ]);
+    expect(controller.getState().marks.map((mark) => mark.id)).toEqual([1, 2]);
+    core.events.push(compacted(3, 7));
+    core.emit({ name: "core://resync", payload: { lost: 1 } });
+    await flushPromises();
+    core.answer("getAgent", header());
+    await flushPromises();
+    core.answer("readTranscript", [turn("t1", { events: [textRow(0, "a")] })]);
+    await flushPromises();
+    expect(core.eventReads.at(-1)).toEqual([ROOM_ID, 2, null, EVENT_PAGE]);
+    expect(controller.getState().marks.map((mark) => mark.id)).toEqual([1, 2, 3]);
+  });
+
+  test("a failed read of the events shows the error", async () => {
+    const core = new FakeAgentCore();
+    core.eventsFailure = new CoreError("unavailable", "no core");
+    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    controller.start();
+    core.listen();
+    await flushPromises();
+    core.answer("getAgent", header());
+    await flushPromises();
+    core.answer("readTranscript", [turn("t1")]);
+    await flushPromises();
+    expect(controller.getState().readError?.kind).toBe("unavailable");
   });
 });

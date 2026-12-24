@@ -8,11 +8,13 @@ import {
   type AgentWindowAction,
   type AgentWindowState,
   initialAgentWindowState,
+  isMark,
   joins,
   lastIdx,
+  placeMarks,
   reduceAgentWindow,
 } from "./state";
-import { header, MEMBER_ID, row, textRow } from "./testing";
+import { header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
 
 function run(
   actions: AgentWindowAction[],
@@ -360,5 +362,34 @@ describe("the root by label", () => {
     for (const label of ["", "agent-", "agent-a:b", "agent-a/b", "agent-a_b", "Main", "other"]) {
       expect(windowRoot(label)).toEqual({ kind: "unknown", label });
     }
+  });
+});
+
+// #459, issue 5 (d).
+describe("the place of the marks", () => {
+  const mark = (id: number, at: number) =>
+    roomEvent(id, at, { type: "restart_failed", member: MEMBER_ID });
+
+  test("each mark goes after the last turn that started at or before it", () => {
+    const list = [turn("t1", { startedAt: 10 }), turn("t2", { startedAt: 20 })];
+    const placed = placeMarks(list, [mark(3, 25), mark(1, 10), mark(2, 19)], false);
+    expect(placed.after.get("t1")?.map((item) => item.id)).toEqual([1, 2]);
+    expect(placed.after.get("t2")?.map((item) => item.id)).toEqual([3]);
+    expect(placed.before).toEqual([]);
+  });
+
+  test("a mark before the first turn shows only when the list starts with the first turn", () => {
+    const list = [turn("t1", { startedAt: 10 })];
+    expect(placeMarks(list, [mark(1, 5)], false).before).toEqual([]);
+    expect(placeMarks(list, [mark(1, 5)], true).before.map((item) => item.id)).toEqual([1]);
+    expect(placeMarks([], [mark(1, 5)], false).before.map((item) => item.id)).toEqual([1]);
+  });
+
+  test("only the marks of the member and of its kinds", () => {
+    expect(isMark(mark(1, 1), MEMBER_ID)).toBe(true);
+    expect(isMark(mark(1, 1), "m2")).toBe(false);
+    expect(isMark(roomEvent(2, 1, { type: "member_edited", member: MEMBER_ID }), MEMBER_ID)).toBe(
+      false,
+    );
   });
 });

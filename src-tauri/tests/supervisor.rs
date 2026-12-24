@@ -31,8 +31,8 @@ use ai_chatrooms::drivers::fake::{
 };
 use ai_chatrooms::drivers::{
     AgentDriver, BusUrl, Capabilities, CredentialState, Decision, DriverContext, DriverError,
-    DriverEvent, DriverFactory, DriverResult, ModelList, ProviderDescriptor, SessionSummary,
-    StartCheck, StopReason, TurnInput,
+    DriverEvent, DriverFactory, DriverResult, ModelList, PlanStatus, PlanStep, ProviderDescriptor,
+    SessionSummary, StartCheck, StopReason, TurnInput,
 };
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::{HubCommand, HubError, HubHandle, PostOrigin, TurnBatch, TurnItem};
@@ -3154,6 +3154,95 @@ async fn the_transcript_joins_text_and_keeps_the_order_and_the_usage() {
     assert_eq!(activity[3].ok, Some(true));
     assert_eq!(activity[5].stop, Some(StopReason::Completed));
     assert!(activity.iter().all(|event| event.room_id == room.id));
+    h.finish().await;
+}
+
+/// #459, issue 5 (b) and (c) (`docs/design-agent-view.md`, section 12): the
+/// text of a subagent is joined as the text of the agent, by its tool call,
+/// into a `text` row with `parent`, and is never live activity. A plan is one
+/// `plan` row. The order of the rows is the order of the events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_transcript_writes_the_text_of_a_subagent_and_a_plan() {
+    let sub = |parent: &str, text: &str| FakeStep::SubagentText {
+        parent: parent.into(),
+        text: text.into(),
+    };
+    let steps = vec![
+        FakeStep::Text("A".into()),
+        sub("toolu_task", "sub "),
+        sub("toolu_task", "one"),
+        sub("toolu_other", "two"),
+        FakeStep::Text("B".into()),
+        FakeStep::Plan {
+            explanation: Some("why".into()),
+            steps: vec![
+                PlanStep {
+                    step: "read".into(),
+                    status: PlanStatus::Completed,
+                },
+                PlanStep {
+                    step: "write".into(),
+                    status: PlanStatus::InProgress,
+                },
+            ],
+        },
+        FakeStep::Text("C".into()),
+        FakeStep::End(StopReason::Completed),
+    ];
+    let h = Harness::start(config_for("a", script(vec![turn(steps)]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
+    let rows = h.store.supervisor().turn_events(&turn_id).await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.kind, row.payload.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (TurnEventKind::Text, json!({"text": "A"})),
+            (
+                TurnEventKind::Text,
+                json!({"text": "sub one", "parent": "toolu_task"})
+            ),
+            (
+                TurnEventKind::Text,
+                json!({"text": "two", "parent": "toolu_other"})
+            ),
+            (TurnEventKind::Text, json!({"text": "B"})),
+            (
+                TurnEventKind::Plan,
+                json!({"explanation": "why", "steps": [
+                    {"step": "read", "status": "completed"},
+                    {"step": "write", "status": "in_progress"}]})
+            ),
+            (TurnEventKind::Text, json!({"text": "C"})),
+        ]
+    );
+    // The activity has the text of the agent only, and no row of its own
+    // for the plan.
+    let activity: Vec<ActivityEvent> = h
+        .sink
+        .activity(a)
+        .into_iter()
+        .filter(|activity| activity.turn_id.as_ref() == Some(&turn_id))
+        .collect();
+    let text: String = activity
+        .iter()
+        .filter(|event| event.kind == ActivityKind::Text)
+        .filter_map(|event| event.text.clone())
+        .collect();
+    assert_eq!(text, "ABC");
+    assert!(
+        activity.iter().all(|event| matches!(
+            event.kind,
+            ActivityKind::TurnStarted | ActivityKind::Text | ActivityKind::TurnCompleted
+        )),
+        "{:?}",
+        kinds(&activity)
+    );
     h.finish().await;
 }
 

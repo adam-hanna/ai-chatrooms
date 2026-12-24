@@ -18,6 +18,7 @@
 //! | `item/completed` of the same item, also after `turn/completed` | `ToolResult` |
 //! | `item/completed` of `contextCompaction` | `Compacted { cause: Provider }` |
 //! | `thread/tokenUsage/updated`, not inside a compaction | `Usage` |
+//! | `turn/plan/updated` of the active turn (#459, issue 5 (b)) | `Plan` |
 //! | `error` | `Error` |
 //! | `turn/completed` | `Error` for `turn.error` (once), then `TurnCompleted` |
 //! | `item/started` or `item/completed` of `userMessage` | none (M4: the match of a steered input) |
@@ -49,7 +50,10 @@ use serde_json::{Map, Value, json};
 
 use super::protocol::{ProtocolError, redact_bus_url};
 use crate::bus_mcp::tokens::redact_json_texts;
-use crate::drivers::{CompactionCause, DriverEvent, ErrorKind, StopReason};
+use crate::drivers::{
+    CompactionCause, DriverEvent, ErrorKind, MAX_PLAN_STEPS, MAX_PLAN_TEXT_BYTES, PlanStatus,
+    PlanStep, StopReason,
+};
 use crate::model::{InputId, TurnId, UnixMillis};
 
 /// Makes the `TurnId` of each turn. The driver gives `TurnId::new_v7`, a test
@@ -57,7 +61,7 @@ use crate::model::{InputId, TurnId, UnixMillis};
 pub type TurnIdSource = Box<dyn FnMut() -> TurnId + Send>;
 
 /// The longest `ToolResult.summary`, in bytes. A command can print megabytes.
-pub const SUMMARY_MAX_BYTES: usize = 4096;
+pub const SUMMARY_MAX_BYTES: usize = 16 * 1024;
 
 /// The most tool items that wait for their `item/completed`. A command of an
 /// interrupted turn can stay alive (#10). Above the limit, the oldest item is
@@ -726,6 +730,7 @@ impl ThreadParser {
             "item/started" => self.item_started(params),
             "item/completed" => self.item_completed(params),
             "thread/tokenUsage/updated" => self.usage(params),
+            "turn/plan/updated" => self.plan_updated(params),
             "error" => self.error(params),
             _ if is_known_without_event(method) => Ok(Vec::new()),
             _ => {
@@ -1003,6 +1008,66 @@ impl ThreadParser {
         Ok(vec![DriverEvent::TextDelta {
             text: text.to_owned(),
         }])
+    }
+
+    /// #459, issue 5 (b): the whole plan of the turn (the tool
+    /// `update_plan`). The shape is `TurnPlanUpdatedNotification` of the
+    /// source at `rust-v0.177.4` (`app-server-protocol/src/protocol/v2/
+    /// turn.rs`): `turnId`, `explanation` (a string or `null`) and `plan`, a
+    /// list of `{ step, status }` with the status `pending`, `inProgress` or
+    /// `completed`. Each text is redacted, then cut to
+    /// [`MAX_PLAN_TEXT_BYTES`]. The first [`MAX_PLAN_STEPS`] steps stay. A
+    /// plan of a turn that is not active gives no event. An unknown status
+    /// fails the notification: no plan with a guessed state.
+    fn plan_updated(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
+        const WHAT: &str = "turn/plan/updated";
+        let turn = turn_of_item(params, WHAT)?;
+        let plan = params
+            .get("plan")
+            .and_then(Value::as_array)
+            .ok_or(ProtocolError::shape(WHAT, "no `plan` list"))?;
+        let explanation = match params.get("explanation") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(plan_text(text)),
+            Some(_) => {
+                return Err(ProtocolError::shape(
+                    WHAT,
+                    "an `explanation` that is not text",
+                ));
+            }
+        };
+        let mut steps = Vec::with_capacity(plan.len().min(MAX_PLAN_STEPS));
+        for item in plan {
+            let step = item
+                .get("step")
+                .and_then(Value::as_str)
+                .ok_or(ProtocolError::shape(WHAT, "a step with no `step` text"))?;
+            let status = match item.get("status").and_then(Value::as_str) {
+                Some("pending") => PlanStatus::Pending,
+                Some("inProgress") => PlanStatus::InProgress,
+                Some("completed") => PlanStatus::Completed,
+                _ => {
+                    return Err(ProtocolError::shape(
+                        WHAT,
+                        "a step with an unknown `status`",
+                    ));
+                }
+            };
+            if steps.len() < MAX_PLAN_STEPS {
+                steps.push(PlanStep {
+                    step: plan_text(step),
+                    status,
+                });
+            }
+        }
+        if plan.len() > MAX_PLAN_STEPS {
+            tracing::debug!(steps = plan.len(), "a plan with more steps than the limit");
+        }
+        if !self.is_active(turn) {
+            tracing::debug!("a plan of a turn that is not active");
+            return Ok(Vec::new());
+        }
+        Ok(vec![DriverEvent::Plan { explanation, steps }])
     }
 
     fn item_started(&mut self, params: &Value) -> Result<Vec<DriverEvent>, ProtocolError> {
@@ -1710,6 +1775,12 @@ fn unknown_item_name(kind: &str) -> String {
     format!("{UNKNOWN_ITEM_NAME} {}", short(&kind))
 }
 
+/// #459, issue 5 (b): a text of a plan, redacted first, then cut to
+/// [`MAX_PLAN_TEXT_BYTES`], so that a cut never leaves a part of a token.
+fn plan_text(text: &str) -> String {
+    cut(&redact_bus_url(text), MAX_PLAN_TEXT_BYTES)
+}
+
 /// Cuts `text` to at most `max` bytes at a character boundary, with `…` after
 /// a cut text.
 fn cut(text: &str, max: usize) -> String {
@@ -1807,7 +1878,6 @@ fn is_known_without_event(method: &str) -> bool {
             | "remoteControl/status/changed"
             | "model/rerouted"
             | "turn/diff/updated"
-            | "turn/plan/updated"
             | "item/commandExecution/outputDelta"
             | "item/mcpToolCall/progress"
     ) || method.starts_with("account/")
@@ -2936,6 +3006,99 @@ mod tests {
 
     // Hand-made messages.
 
+    /// #459, issue 5 (b): `turn/plan/updated` of the active turn gives the
+    /// whole plan, with each text redacted, then cut, and at most
+    /// `MAX_PLAN_STEPS` steps. The shape is the one of the source of
+    /// codex-cli 0.177.4 (`TurnPlanUpdatedNotification`), not a recording.
+    #[test]
+    fn a_plan_update_of_the_active_turn_gives_the_whole_plan() {
+        let mut parser = running();
+        let url = "http://127.0.0.1:4100/mcp/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let events = parser
+            .on_notification(
+                "turn/plan/updated",
+                &json!({ "threadId": "t", "turnId": "v1", "explanation": format!("see {url}"),
+                    "plan": [
+                        { "step": "read the code", "status": "completed" },
+                        { "step": "write the test", "status": "inProgress" },
+                        { "step": "é".repeat(MAX_PLAN_TEXT_BYTES), "status": "pending" } ] }),
+            )
+            .unwrap();
+        let [DriverEvent::Plan { explanation, steps }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        let explanation = explanation.as_deref().unwrap();
+        assert!(
+            explanation.starts_with("see http://127.0.0.1:4100/mcp/"),
+            "{explanation}"
+        );
+        assert!(!explanation.contains("0123456789abcdef"), "{explanation}");
+        assert_eq!(
+            steps.iter().map(|step| step.status).collect::<Vec<_>>(),
+            [
+                PlanStatus::Completed,
+                PlanStatus::InProgress,
+                PlanStatus::Pending
+            ]
+        );
+        assert_eq!(steps[0].step, "read the code");
+        assert!(steps[2].step.len() <= MAX_PLAN_TEXT_BYTES + "…".len());
+        assert!(steps[2].step.ends_with('…'));
+        // No explanation, and more steps than the limit.
+        let many: Vec<_> = (0..MAX_PLAN_STEPS + 3)
+            .map(|index| json!({ "step": format!("s{index}"), "status": "pending" }))
+            .collect();
+        let events = parser
+            .on_notification(
+                "turn/plan/updated",
+                &json!({ "threadId": "t", "turnId": "v1", "explanation": null, "plan": many }),
+            )
+            .unwrap();
+        let [DriverEvent::Plan { explanation, steps }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(*explanation, None);
+        assert_eq!(steps.len(), MAX_PLAN_STEPS);
+        assert_eq!(
+            steps[MAX_PLAN_STEPS - 1].step,
+            format!("s{}", MAX_PLAN_STEPS - 1)
+        );
+        // A plan of another turn gives no event.
+        assert_eq!(
+            parser.on_notification(
+                "turn/plan/updated",
+                &json!({ "threadId": "t", "turnId": "v9", "plan": [] }),
+            ),
+            Ok(vec![])
+        );
+        assert_eq!(parser.active_turn(), Some(&turn("turn-1")));
+    }
+
+    /// #459, issue 5 (b): a plan with an unknown shape is an error, never a
+    /// plan with a guessed state, and the turn goes on.
+    #[test]
+    fn a_plan_update_with_an_unknown_shape_is_an_error() {
+        let mut parser = running();
+        for params in [
+            json!({ "threadId": "t", "turnId": "v1" }),
+            json!({ "threadId": "t", "plan": [] }),
+            json!({ "threadId": "t", "turnId": "v1", "explanation": 3, "plan": [] }),
+            json!({ "threadId": "t", "turnId": "v1", "plan": [{ "status": "pending" }] }),
+            json!({ "threadId": "t", "turnId": "v1", "plan": [{ "step": "x", "status": "skipped" }] }),
+            json!({ "threadId": "t", "turnId": "v1", "plan": [{ "step": "x" }] }),
+        ] {
+            assert!(
+                matches!(
+                    parser.on_notification("turn/plan/updated", &params),
+                    Err(ProtocolError::Shape { .. })
+                ),
+                "{params}"
+            );
+        }
+        assert_eq!(parser.active_turn(), Some(&turn("turn-1")));
+        assert!(!parser.is_blocked());
+    }
+
     #[test]
     fn unknown_notifications_and_items_with_no_event_give_no_event() {
         let mut parser = running();
@@ -2952,9 +3115,8 @@ mod tests {
             ("item/reasoning/summaryTextDelta", json!({ "delta": "x" })),
             ("warning", json!({ "message": "x" })),
             (
-                "turn/plan/updated",
-                json!({ "threadId": "t", "turnId": "v1", "explanation": null,
-                    "plan": [{ "step": "x", "status": "pending" }] }),
+                "turn/diff/updated",
+                json!({ "threadId": "t", "turnId": "v1", "diff": "x" }),
             ),
             (
                 "item/started",

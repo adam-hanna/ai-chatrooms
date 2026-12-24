@@ -5,13 +5,19 @@
 //! that takes the [`Core`]. Each body makes one call to the hub or to a
 //! store read. The hub decides each rule.
 
-use tauri::State;
+use tauri::{Runtime, State, Webview};
 
+use super::agent_window::{UNKNOWN_WINDOW, label_member};
 use super::support::{hub_error, ready, store_error};
+use crate::MAIN_WINDOW;
 use crate::error::{CommandError, ErrorKind};
 use crate::hub::PostOrigin;
-use crate::model::{DecisionDraft, PostReceipt, RoomEventView, RoomId, RoomSummary, Seq};
+use crate::model::{DecisionDraft, MemberId, PostReceipt, RoomEventView, RoomId, RoomSummary, Seq};
 use crate::state::{Core, CoreState};
+
+/// The error text of a `read_room_events` of an agent window for another
+/// room (#459, issue 5 (d)).
+pub const OTHER_ROOM: &str = "this window shows an agent of another room";
 
 /// The most room events that `read_room_events` returns. `ROOM_EVENTS_LIMIT`
 /// in `src/state/controller.ts` must have the same value: the UI takes a
@@ -137,22 +143,66 @@ pub async fn answer_close_with(
 /// # Errors
 ///
 /// Returns a [`CommandError`].
+///
+/// #459, issue 5 (d) (`docs/design-agent-view.md`, section 12): an agent
+/// window reads only the room events of the room of its own member
+/// ([`check_room_window`]).
 #[tauri::command]
-pub async fn read_room_events(
+pub async fn read_room_events<R: Runtime>(
+    webview: Webview<R>,
     core: State<'_, CoreState>,
     room_id: RoomId,
     after_id: Option<i64>,
     before_id: Option<i64>,
     limit: Option<u32>,
 ) -> Result<Vec<RoomEventView>, CommandError> {
-    read_room_events_with(
-        &*ready(&core, "read_room_events").await?,
-        room_id,
-        after_id,
-        before_id,
-        limit,
-    )
-    .await
+    const COMMAND: &str = "read_room_events";
+    let core = ready(&core, COMMAND).await?;
+    let label = webview.label();
+    let own = match label_member(label) {
+        Some(member) => core
+            .store()
+            .member(&member)
+            .await
+            .map_err(|error| store_error(COMMAND, error))?,
+        None => None,
+    };
+    let own = own.as_ref().map(|member| (&member.id, &member.room_id));
+    check_room_window(label, own, &room_id).inspect_err(|error| {
+        tracing::warn!(
+            command = COMMAND,
+            window = label,
+            room = %room_id,
+            reason = %error.message,
+            "the window check refused the command"
+        );
+    })?;
+    read_room_events_with(&core, room_id, after_id, before_id, limit).await
+}
+
+/// #459, issue 5 (d): the window check of `read_room_events`. The main
+/// window reads each room. An agent window (`agent-<X>`) reads only the room
+/// of the member X: `own` is the ID and the room of the member row of X
+/// (`None` when it does not exist). Each other label is refused.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`] of the kind `invalid`.
+pub fn check_room_window(
+    label: &str,
+    own: Option<(&MemberId, &RoomId)>,
+    room: &RoomId,
+) -> Result<(), CommandError> {
+    if label == MAIN_WINDOW {
+        return Ok(());
+    }
+    let Some(member) = label_member(label) else {
+        return Err(CommandError::new(ErrorKind::Invalid, UNKNOWN_WINDOW));
+    };
+    match own {
+        Some((id, own_room)) if *id == member && own_room == room => Ok(()),
+        _ => Err(CommandError::new(ErrorKind::Invalid, OTHER_ROOM)),
+    }
 }
 
 /// The body of [`read_room_events`]. `limit: None` and a limit above
@@ -186,4 +236,33 @@ pub async fn read_room_events_with(
     }
     .map_err(|error| store_error(COMMAND, error))?;
     Ok(events.iter().map(RoomEventView::from_event).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #459, issue 5 (d): the main window reads each room; an agent window
+    /// only the room of its own member; each other label nothing.
+    #[test]
+    fn the_window_check_of_read_room_events() {
+        let room = RoomId::from("r1");
+        let other = RoomId::from("r2");
+        let member = MemberId::from("m1");
+        let stranger = MemberId::from("m2");
+        assert!(check_room_window(MAIN_WINDOW, None, &room).is_ok());
+        assert!(check_room_window("agent-m1", Some((&member, &room)), &room).is_ok());
+        for (label, own, wanted, text) in [
+            ("agent-m1", Some((&member, &room)), &other, OTHER_ROOM),
+            ("agent-m1", None, &room, OTHER_ROOM),
+            ("agent-m1", Some((&stranger, &room)), &room, OTHER_ROOM),
+            ("agent-", None, &room, UNKNOWN_WINDOW),
+            ("agent-m_1", None, &room, UNKNOWN_WINDOW),
+            ("settings", None, &room, UNKNOWN_WINDOW),
+        ] {
+            let error = check_room_window(label, own, wanted).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{label}");
+            assert_eq!(error.message, text, "{label}");
+        }
+    }
 }

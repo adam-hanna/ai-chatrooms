@@ -371,6 +371,45 @@ impl ErrorKind {
     }
 }
 
+/// #459, issue 5 (b) (`docs/design-agent-view.md`, section 12): the most
+/// steps of one [`DriverEvent::Plan`]. A driver keeps the first steps.
+pub const MAX_PLAN_STEPS: usize = 50;
+
+/// #459, issue 5 (b): the most bytes of the text of one plan step and of the
+/// explanation of a plan. A driver redacts the text, then cuts it.
+pub const MAX_PLAN_TEXT_BYTES: usize = 1024;
+
+/// #459, issue 5 (c): the most bytes of the text of one
+/// [`DriverEvent::SubagentText`]. A driver redacts the text, then cuts it.
+pub const MAX_SUBAGENT_TEXT_BYTES: usize = 16 * 1024;
+
+/// #459, issue 5 (b): the state of one step of a plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl PlanStatus {
+    /// The text of the status in the payload of a `plan` row.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+/// #459, issue 5 (b): one step of a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStep {
+    pub step: String,
+    pub status: PlanStatus,
+}
+
 /// An event of a driver, in the order in which the CLI produced it.
 /// A permission request of the CLI (`docs/design-m3.md`, section 5.1).
 #[derive(Debug, Clone, PartialEq)]
@@ -454,6 +493,22 @@ pub enum DriverEvent {
     /// uses no automatic restart for it, and starts the member again on the
     /// normal path of a start.
     StoppedByApp,
+    /// #459, issue 5 (b) (`docs/design-agent-view.md`, section 12): the plan
+    /// of the agent, whole, each time that the agent changes it. At most
+    /// [`MAX_PLAN_STEPS`] steps, and each text at most
+    /// [`MAX_PLAN_TEXT_BYTES`]. The supervisor writes a `plan` row.
+    Plan {
+        explanation: Option<String>,
+        steps: Vec<PlanStep>,
+    },
+    /// #459, issue 5 (c): text of a subagent of the agent. `parent` is the
+    /// ID of the tool call that started the subagent. It is not live
+    /// activity, not a part of the live tail and never a part of a handoff
+    /// note. The supervisor joins it and writes a `text` row with `parent`.
+    SubagentText {
+        parent: String,
+        text: String,
+    },
 }
 
 /// An error of a driver call.

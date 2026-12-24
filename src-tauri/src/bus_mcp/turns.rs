@@ -337,8 +337,16 @@ fn row_value(row: &TurnEventRow, limits: &Limits, tokens: &TokenTable) -> Value 
     match row.kind {
         TurnEventKind::Text => {
             let (text, cut) = redact_and_cut(tokens, text_field(payload, "text"), limits.text);
-            json!({ "row": row.idx, "kind": kind, "text": text, "cut": cut })
+            let mut value = json!({ "row": row.idx, "kind": kind, "text": text, "cut": cut });
+            // #459, issue 5 (c): the text of a subagent names the tool call
+            // that started the subagent.
+            if let Some(parent) = payload.get("parent").and_then(Value::as_str) {
+                value["parent"] = json!(short(tokens, parent));
+            }
+            value
         }
+        // #459, issue 5 (b): the plan of the agent.
+        TurnEventKind::Plan => plan_value(row.idx, payload, limits.field, tokens),
         TurnEventKind::ToolCall => {
             // A tool input is its JSON text (section 5.2). Each string of
             // the value is redacted first, on a copy: in the JSON text an
@@ -387,6 +395,70 @@ fn row_value(row: &TurnEventRow, limits: &Limits, tokens: &TokenTable) -> Value 
             json!({ "row": row.idx, "kind": kind, "text": text, "cut": cut })
         }
     }
+}
+
+/// The JSON size of `text` as a JSON string, with its quotes.
+fn string_size(text: &str) -> usize {
+    Value::from(text).to_string().len()
+}
+
+/// #459, issue 5 (b): the `plan` row. The explanation and the list of steps
+/// together have at most `limit` bytes of JSON: the explanation first, then
+/// each step in order while it fits, the last one cut. Each text is redacted
+/// before its cut. `cut` counts the bytes of the texts that the answer
+/// leaves out, and `steps_left` (present only when it is not 0) the steps
+/// that it leaves out whole. The status of a step is a short field.
+fn plan_value(idx: u32, payload: &Value, limit: usize, tokens: &TokenTable) -> Value {
+    let mut room = limit;
+    let mut left_bytes = 0;
+    let explanation = match payload.get("explanation").and_then(Value::as_str) {
+        Some(text) => {
+            let (given, left) = redact_and_cut(tokens, text, room);
+            left_bytes += left;
+            room = room.saturating_sub(string_size(&given));
+            json!(given)
+        }
+        None => Value::Null,
+    };
+    let stored = payload
+        .get("steps")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut steps = Vec::new();
+    let mut steps_left = 0;
+    for item in stored {
+        let text = tokens.redact(text_field(item, "step"));
+        if steps_left > 0 {
+            steps_left += 1;
+            left_bytes += text.len();
+            continue;
+        }
+        let status = short(tokens, text_field(item, "status"));
+        // The JSON of the step with no text, and its comma. A step is given
+        // only with at least one character of its text (or its empty text).
+        let frame = size_of(&json!({ "step": "", "status": status })) - 2;
+        let first = text.chars().next().map_or(0, json_char_len);
+        let Some(text_room) = room.checked_sub(frame).filter(|room| *room >= 2 + first) else {
+            steps_left += 1;
+            left_bytes += text.len();
+            continue;
+        };
+        let (given, left) = cut(&text, text_room);
+        left_bytes += left;
+        room = room.saturating_sub(frame + string_size(given));
+        steps.push(json!({ "step": given, "status": status }));
+    }
+    let mut value = json!({
+        "row": idx,
+        "kind": TurnEventKind::Plan.as_str(),
+        "explanation": explanation,
+        "steps": steps,
+        "cut": left_bytes,
+    });
+    if steps_left > 0 {
+        value["steps_left"] = json!(steps_left);
+    }
+    value
 }
 
 /// Makes the JSON of a head or of a row only when the choice of the answer
@@ -766,6 +838,26 @@ mod tests {
         (
             TurnEventKind::Steered,
             json!({ "inputId": "i-1", "text": text }),
+        )
+    }
+
+    /// #459, issue 5 (c): the text of a subagent.
+    fn subagent_text(parent: &str, text: &str) -> Row {
+        (
+            TurnEventKind::Text,
+            json!({ "text": text, "parent": parent }),
+        )
+    }
+
+    /// #459, issue 5 (b): a plan of `(step, status)` pairs.
+    fn plan(explanation: Option<&str>, steps: &[(&str, &str)]) -> Row {
+        let steps: Vec<Value> = steps
+            .iter()
+            .map(|(step, status)| json!({ "step": step, "status": status }))
+            .collect();
+        (
+            TurnEventKind::Plan,
+            json!({ "explanation": explanation, "steps": steps }),
         )
     }
 
@@ -1457,6 +1549,94 @@ mod tests {
             json!({"text": "the task", "cut": 0})
         );
         assert_eq!(full["turns"][0]["rows"], turns[0]["rows"]);
+    }
+
+    /// #459, issue 5 (b) and (c): a `plan` row with its fields, and a text
+    /// row of a subagent with `parent`. Each text is redacted.
+    #[tokio::test]
+    async fn a_plan_row_and_the_text_of_a_subagent_have_their_fields() {
+        let room = Room::new().await;
+        let token = room.live_token();
+        let rows = [
+            text("I start a subagent."),
+            tool_call("toolu_task", "Task", json!({"prompt": "look"})),
+            subagent_text("toolu_task", &format!("found {token}")),
+            plan(
+                Some("the order"),
+                &[
+                    ("read", "completed"),
+                    ("write", "in_progress"),
+                    ("ship", "pending"),
+                ],
+            ),
+            plan(None, &[]),
+        ];
+        room.turn("the task", &rows, true).await;
+        for detail in ["brief", "full"] {
+            let answer = room.ok(json!({"member": "impl", "detail": detail})).await;
+            check_answer(&answer, detail == "full", true);
+            let rows = answer["turns"][0]["rows"].as_array().unwrap();
+            assert_eq!(rows[0].get("parent"), None);
+            assert_eq!(
+                rows[2],
+                json!({ "row": 2, "kind": "text", "text": "found <token>", "cut": 0,
+                    "parent": "toolu_task" })
+            );
+            assert_eq!(
+                rows[3],
+                json!({ "row": 3, "kind": "plan", "explanation": "the order",
+                    "steps": [
+                        { "step": "read", "status": "completed" },
+                        { "step": "write", "status": "in_progress" },
+                        { "step": "ship", "status": "pending" }],
+                    "cut": 0 })
+            );
+            assert_eq!(
+                rows[4],
+                json!({ "row": 4, "kind": "plan", "explanation": null, "steps": [], "cut": 0 })
+            );
+        }
+    }
+
+    /// #459, issue 5 (b): the explanation and the steps of a plan together
+    /// have at most the JSON size of one field. The last given step is cut;
+    /// `steps_left` counts the steps that are left out whole, and `cut` the
+    /// bytes of each text that the answer leaves out.
+    #[tokio::test]
+    async fn a_long_plan_is_cut_to_the_size_of_one_field() {
+        let room = Room::new().await;
+        let step = "s".repeat(1000);
+        let steps: Vec<(&str, &str)> = (0..50).map(|_| (step.as_str(), "pending")).collect();
+        let explanation = "e".repeat(800);
+        room.turn("the task", &[plan(Some(&explanation), &steps)], true)
+            .await;
+        for (detail, limit) in [("brief", BRIEF_FIELD_BYTES), ("full", FULL_FIELD_BYTES)] {
+            let answer = room.ok(json!({"member": "impl", "detail": detail})).await;
+            check_answer(&answer, detail == "full", true);
+            let row = &answer["turns"][0]["rows"][0];
+            let given = row["explanation"].to_string().len() + row["steps"].to_string().len();
+            assert!(given <= limit + 2, "{detail}: {given}");
+            let shown: usize = row["explanation"].as_str().unwrap().len()
+                + row["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|step| step["step"].as_str().unwrap().len())
+                    .sum::<usize>();
+            let stored = explanation.len() + 50 * step.len();
+            assert_eq!(
+                row["cut"].as_u64().unwrap() as usize,
+                stored - shown,
+                "{detail}"
+            );
+            let given_steps = row["steps"].as_array().unwrap().len();
+            assert_eq!(
+                row["steps_left"].as_u64().unwrap() as usize,
+                50 - given_steps,
+                "{detail}"
+            );
+            assert!(given_steps < 50, "{detail}");
+        }
     }
 
     /// The cuts of `brief` and `full` (section 5.2), also for a field of

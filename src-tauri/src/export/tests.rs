@@ -1042,3 +1042,60 @@ fn the_markdown_says_what_a_control_event_of_the_moderator_did() {
         assert!(text.contains(&line), "{line}\n{text}");
     }
 }
+
+/// #459, issue 5 (b) and (c): the export writes a `plan` row and marks the
+/// text of a subagent with its tool call, in both formats.
+#[test]
+fn the_export_writes_a_plan_and_the_text_of_a_subagent() {
+    let export = export();
+    let rows = vec![
+        row(
+            "t1",
+            0,
+            TurnEventKind::Text,
+            json!({ "text": "found it", "parent": "toolu_task" }),
+        ),
+        row(
+            "t1",
+            1,
+            TurnEventKind::Plan,
+            json!({ "explanation": "the order", "steps": [
+                { "step": "read", "status": "completed" },
+                { "step": "write `x`", "status": "in_progress" }] }),
+        ),
+        row(
+            "t1",
+            2,
+            TurnEventKind::Plan,
+            json!({ "explanation": null, "steps": [] }),
+        ),
+    ];
+    let pages = vec![vec![turn("t1", "m-impl", rows)]];
+    let text = render(ExportFormat::Markdown, &export, &pages);
+    // `inline` escapes each character of Markdown, also `_`.
+    assert!(
+        text.contains(
+            "Text of the subagent of tool call \"toolu\\_task\":\n\n```\nfound it\n```\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Plan:\n\n```\nthe order\n```\n\n- \"completed\": \"read\"\n- \"in\\_progress\": \"write \\`x\\`\"\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Plan:\n\n\n"), "{text}");
+    let text = render(ExportFormat::Json, &export, &pages);
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        value["transcripts"][0]["turns"][0]["events"],
+        json!([
+            { "kind": "text", "text": "found it", "parent": "toolu_task" },
+            { "kind": "plan", "explanation": "the order", "steps": [
+                { "step": "read", "status": "completed" },
+                { "step": "write `x`", "status": "in_progress" }] },
+            { "kind": "plan", "explanation": null, "steps": [] },
+        ])
+    );
+}

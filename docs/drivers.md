@@ -79,7 +79,9 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 | `Compacted` | `system/compact_boundary`. `before_tokens` is `pre_tokens`. The cause is `trigger`. Not `system/status` with `"compacting"` alone. (#6) | `item/completed` with `contextCompaction`. `before_tokens` is the last `context_tokens`. The cause is provider when no `thread/compact/start` of the driver is open. (#11) |
 | `Error` | `result` with `is_error: true` and no abort reason. A stderr line with exit code 1. Login needed: the text `Not logged in`. (#3, #32) | `error` notification: `recoverable` is `willRetry`. `turn.error` of a failed turn. Login needed: HTTP status 401 in `codexErrorInfo`. (#8, #32) |
 | `Exited` | stdout closes and the process exits (#3) | The same. It applies to each thread of the process. (#8) |
-| No event | `system/status`, `system/thinking_tokens`, `system/task_started`, `rate_limit_event`, `command_lifecycle`, a `thinking` block, the synthetic `user` events of a compaction, `system/permission_denied` (#3, #5, #6) | `thread/status/changed`, `item/*` for `userMessage`, `agentMessage` and `reasoning`, `account/*`, `mcpServer/startupStatus/updated`, `warning`, `deprecationNotice`, `serverRequest/resolved`, `turn/plan/updated` (#8, #12, #374) |
+| `Plan` (#466) | none | `turn/plan/updated` of the active turn: the whole plan of the tool `update_plan` at each update. "History gaps (#466)" below. Not recorded. |
+| `SubagentText` (#466) | Each `text` block of an `assistant` event with a string `parent_tool_use_id`: the text of a subagent. Not from the stream deltas. "History gaps (#466)" below. Not recorded. | none |
+| No event | `system/status`, `system/thinking_tokens`, `system/task_started`, `rate_limit_event`, `command_lifecycle`, a `thinking` block, the text blocks of an `assistant` event of the agent (the deltas give the text), the synthetic `user` events of a compaction, `system/permission_denied` (#3, #5, #6) | `thread/status/changed`, `item/*` for `userMessage`, `agentMessage` and `reasoning`, `account/*`, `mcpServer/startupStatus/updated`, `warning`, `deprecationNotice`, `serverRequest/resolved` (#8, #12, #374) |
 
 ### Permission presets (PRD 6.4)
 
@@ -193,6 +195,26 @@ Before the change, each row over 50 000 characters went into a file in Claude Co
 7. Both CLIs: a text-only result of `send` and of a moderator tool works as before, and an `isError` result shows its text to the model.
 
 The `item/completed` of an `mcpToolCall` holds a copy of the result that Codex cuts to a fixed size (`DEFAULT_OUTPUT_BYTES_CAP`). The model copy is not cut there. The Codex parser reads the text of that copy (`drivers/codex/parser.rs`, `mcp_result`) only for the summary of the tool call in the transcript, so a cut copy only makes that summary shorter.
+
+### History gaps (#466)
+
+Issue 5 of #459 (`docs/design-agent-view.md`, section 12) closes three gaps of the stored history of an agent. The window and `read_turns` read the rows.
+
+**(a) The limit of a tool result.** Both parsers cut the text of a tool result to 16 KiB (`MAX_SUMMARY_BYTES` of the Claude parser, `SUMMARY_MAX_BYTES` of the Codex parser). It was 4096 bytes. The redaction of the bus URL comes before the cut. The pruned parse of a Claude line keeps the first 32 KiB of each `text` of a tool result and of a `content` text (`MAX_KEPT_LONG_TEXT_BYTES`), so that the redaction and the cut see enough text. The memory test `claude_line_memory.rs` measures the cost: a line of 32 MiB with 2 044 results of 16 KiB had a peak of 33.3 MiB and kept 32.0 MiB (it was 17.5 MiB and 8.2 MiB with 4 KiB).
+
+**(b) The Codex plan.** The parser gives `DriverEvent::Plan` for each `turn/plan/updated` of the active turn. The shape comes from the source of codex-cli 0.177.4 (`app-server-protocol/src/protocol/v2/turn.rs`, `TurnPlanUpdatedNotification`): `{ "threadId", "turnId", "explanation": string or null, "plan": [{ "step", "status" }] }`, with the status `pending`, `inProgress` or `completed`. `bespoke_event_handling.rs` sends it at `EventMsg::PlanUpdate`, the event of the tool `update_plan`. Each update is the whole plan. The parser keeps at most 50 steps and cuts the explanation and each step to 1 KiB, after the redaction. An unknown status and a step with no text are shape errors. Over the memory budget of its queue, the shared process drops a `Plan` as it drops a tool call (`Class::Droppable` in `server.rs`). The actor writes one `plan` row with the payload `{ "explanation", "steps": [{ "step", "status" }] }` (the status as `pending`, `in_progress` or `completed`). **Not recorded:** no fixture has `turn/plan/updated`.
+
+**(c) The text of a Claude Code subagent.** The parser gives `DriverEvent::SubagentText { parent, text }` for each non-empty `text` block of an `assistant` event with a string `parent_tool_use_id` (the ID of the tool call that started the subagent). The text of the agent itself comes from the stream deltas, and the parser never reads a text block of the agent, so no text comes two times. The pruned parse keeps the first 32 KiB of a text block, and moves it out of the line only for a subagent. The parser redacts the bus URL, then cuts the text to 16 KiB (`MAX_SUBAGENT_TEXT_BYTES`). The actor joins the texts of one parent into one `text` row with `{ "text", "parent" }`. It is not live activity, not a part of the live tail and never a part of a handoff note. The shape is from the documentation of the Agent SDK ("Subagents": the messages of a subagent have `parent_tool_use_id`). **Not recorded:** no fixture has an `assistant` event of a subagent, and no fixture has a call of the tool `Agent` (or `Task`). **Not verified:** whether the CLI sends one text block in two `assistant` events (the parser has no dedupe for it).
+
+**The recording.** `src-tauri/tests/live_history_gaps.rs` records the two turns of the design: one Codex turn with a plan of three steps, and one Claude Code turn with one subagent. Cap: 2 real turns. Run it only with the approval of the owner:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  AICHATROOMS_LIVE_OUT=<a new empty folder> \
+  pnpm --dir <worktree> test:rust --test live_history_gaps -- --nocapture --test-threads=1
+```
+
+The test writes the scrubbed stdout of each CLI to `records/gaps_1_codex_plan.stdout.jsonl` and `records/gaps_2_claude_subagent.stdout.jsonl`, and the facts to `results.md`. Read each line before a copy goes into `tests/fixtures/`: the repository is public. Then add the replay tests of the "done when" of issue 5.
 
 ### Contradictions between spikes
 
@@ -3222,14 +3244,14 @@ PRD rule: the transcript shows each tool use of an agent. Up to #374, the parser
 | `contextCompaction` | A compaction | no tool call: `Compacted` (#11) | |
 | `userMessage`, `agentMessage`, `reasoning` | The input, the text, the reasoning | no tool call (the text comes as `TextDelta`) | |
 | No item: the code mode tool `exec` | A JavaScript script that calls the other tools as `tools.<name>(...)`. Codex makes no item for `exec` itself. Each tool that the script calls makes its own item (see "Code mode" below). | none | |
-| No item: `update_plan` | The plan list | none (`turn/plan/updated` gives no event) | |
+| No item: `update_plan` | The plan list | none: `turn/plan/updated` gives `DriverEvent::Plan` and a `plan` row (#466) | |
 | An unknown kind | A kind of a later Codex version | The name `unknown tool item <kind>` (the kind cut to 64 bytes), and no input | The status, or `completed`. At most 8 such rows in one turn (`MAX_UNKNOWN_ITEMS_PER_TURN`); later items of unknown kinds in the turn give no row. Each control character of the kind becomes `?`. |
 
-- The parser redacts the bus URL in each text first, and then cuts the text to 1024 bytes (a status and a kind to 64 bytes), so that a cut never leaves a part of a member token (#361, review of #374). The text of the result is also cut to `SUMMARY_MAX_BYTES`.
+- The parser redacts the bus URL in each text first, and then cuts the text to 1024 bytes (a status and a kind to 64 bytes), so that a cut never leaves a part of a member token (#361, review of #374). The text of the result is also cut to `SUMMARY_MAX_BYTES` (16 KiB since #466).
 - At most 512 rows of these kinds in one turn (`MAX_OTHER_ITEMS_PER_TURN`); later items of these kinds in the turn give no row. A turn has far fewer in normal use.
 - A hosted web search with no ID of its own gets the ID `""` from Codex (`core/src/event_mapping.rs`). The parser gives it an ID (`webSearch-with-no-id-<n>`) at `item/started`, and its `item/completed` takes that ID back, so it still gives a row.
 - The pruned parse of a line (`protocol.rs`, `ITEM`) has one schema for each item kind, because `type` can come after the other members. It never keeps `results`, `prompt`, `agentsStates`, `contentItems`, `revisedPrompt`, `result`, `output`, `review` or the fragment text. It keeps `arguments` (for `mcpToolCall`) and `text` (for `agentMessage`) of each kind, so also the `arguments` of a `dynamicToolCall` and the `text` of a `plan`, while the parser reads the line. No reader puts them in an event of these kinds. No output of the "Never log" list is in these items. The bus URL can be in a query, and the redaction removes it.
-- `turn/plan/updated` (the plan list of the tool `update_plan`) gives no event. `DriverEvent` has no event for a plan, and the tool has no item. The transcript thus does not show a call of `update_plan`.
+- `turn/plan/updated` (the plan list of the tool `update_plan`) gives `DriverEvent::Plan` (#466, "History gaps (#466)"). The tool has no item, so the transcript shows the plan as a `plan` row and not as a tool call.
 - A late item of a turn that ended gives no row. For example, Codex sends the `subAgentActivity` `completed` of a child agent to the turn of the parent that started it (`agent/control/completion.rs`), also when that turn ended. The supervisor drops a tool call with no turn.
 
 **Child threads.** A child agent of `spawnAgent` runs in its own thread in the same `codex app-server` process. No driver holds that thread:

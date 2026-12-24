@@ -590,6 +590,15 @@ const PARAMS: Keep = Keep::Object(
         // `configWarning` (issue #422, `names_read_limit`): the text only.
         ("summary", TEXT),
         ("details", TEXT),
+        // `turn/plan/updated` (#459, issue 5 (b); `parser::plan_updated`).
+        ("explanation", TEXT),
+        (
+            "plan",
+            Keep::List(&Keep::Object(
+                Text::Empty,
+                &[("step", TEXT), ("status", TEXT)],
+            )),
+        ),
     ],
 );
 
@@ -6620,6 +6629,10 @@ mod tests {
             json!({ "method": "thread/started", "params": { "thread": { "id": "t" } } }),
             json!({ "method": "turn/started",
                 "params": { "threadId": "t", "turn": { "id": "v1", "status": "inProgress" } } }),
+            // #459, issue 5 (b): the shape of the source of codex-cli 0.177.4.
+            json!({ "method": "turn/plan/updated",
+                "params": { "threadId": "t", "turnId": "v1", "explanation": "why",
+                    "plan": [{ "step": "a", "status": "inProgress" }] } }),
             json!({ "method": "item/agentMessage/delta",
                 "params": { "threadId": "t", "turnId": "v1", "itemId": "msg", "delta": "hi" } }),
             note(

@@ -85,6 +85,7 @@ command_list! {
 // in alphabetical order, with a comma after each.
 agent_window_commands! {
     get_agent,
+    read_room_events,
     read_transcript,
     read_turn,
     stop_turn,

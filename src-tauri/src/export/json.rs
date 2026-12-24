@@ -153,6 +153,9 @@ struct UsageJson {
 enum EventJson<'a> {
     Text {
         text: &'a str,
+        /// #459, issue 5 (c): only on the text of a subagent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent: Option<&'a str>,
     },
     ToolCall {
         name: &'a str,
@@ -173,17 +176,38 @@ enum EventJson<'a> {
     Steered {
         text: &'a str,
     },
+    /// #459, issue 5 (b).
+    Plan {
+        explanation: Option<&'a str>,
+        steps: Vec<PlanStepJson<'a>>,
+    },
+}
+
+#[derive(Serialize)]
+struct PlanStepJson<'a> {
+    step: &'a str,
+    status: &'a str,
 }
 
 impl<'a> From<Item<'a>> for EventJson<'a> {
     fn from(item: Item<'a>) -> Self {
         match item {
-            Item::Text { text } => Self::Text { text },
+            Item::Text { text, parent } => Self::Text { text, parent },
             Item::ToolCall { name, input } => Self::ToolCall { name, input },
             Item::ToolResult { ok, summary } => Self::ToolResult { ok, summary },
             Item::Error { message } => Self::Error { message },
             Item::Permission { tool, decision, by } => Self::Permission { tool, decision, by },
             Item::Steered { text } => Self::Steered { text },
+            Item::Plan { explanation, steps } => Self::Plan {
+                explanation,
+                steps: steps
+                    .into_iter()
+                    .map(|step| PlanStepJson {
+                        step: step.step,
+                        status: step.status,
+                    })
+                    .collect(),
+            },
         }
     }
 }

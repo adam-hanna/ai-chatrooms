@@ -828,6 +828,15 @@ fn the_handoff_request_turn_joins_its_text_and_reaches_the_hook() {
                 text: text.to_owned(),
             }),
         );
+        // #459, issue 5 (c): the text of a subagent is never a part of the
+        // note.
+        step(
+            &mut m,
+            Input::Driver(DriverEvent::SubagentText {
+                parent: "toolu_task".to_owned(),
+                text: "subagent".to_owned(),
+            }),
+        );
     }
     assert_eq!(
         m.turn.as_ref().map(|turn| turn.text.as_str()),
