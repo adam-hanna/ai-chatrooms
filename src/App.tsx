@@ -346,6 +346,8 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
     openTranscript: (memberId) => actions.openTranscript(memberId),
     loadOlderTurns: () => actions.loadOlderTurns(),
     closeTranscript: () => actions.closeTranscript(),
+    // #459 (docs/design-agent-view.md, section 3.1).
+    openAgentWindow: (memberId) => actions.openAgentWindow(memberId),
     // M4 (docs/design-m4.md, sections 8.2 and 8.3).
     exportRoom: (format) => actions.exportRoom(roomId, format),
     deleteRoom: () => actions.deleteRoom(roomId),

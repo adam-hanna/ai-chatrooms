@@ -428,14 +428,6 @@ impl Hub {
                 let result = self.edit_member(&member, &settings).await;
                 self.answer("edit_member", reply, result);
             }
-            HubCommand::RequestCompact {
-                caller,
-                target,
-                reply,
-            } => {
-                let result = self.request_compact(&caller, &target).await;
-                self.answer("request_compact", reply, result);
-            }
             HubCommand::ResetSeen {
                 member,
                 card,
@@ -490,6 +482,16 @@ impl Hub {
             HubCommand::UpgradeRoomOf { member, reply } => {
                 let result = self.upgrade_room_of(&member).await;
                 self.answer("upgrade_room_of", reply, result);
+            }
+            // #459 (`docs/design-agent-view.md`, section 6.3): `control.rs`.
+            HubCommand::ModeratorControl {
+                caller,
+                target,
+                action,
+                reply,
+            } => {
+                let result = self.moderator_control(&caller, &target, action).await;
+                self.answer("moderator_control", reply, result);
             }
         }
         None

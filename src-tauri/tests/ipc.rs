@@ -1029,6 +1029,9 @@ fn valid_args(command: &str) -> Value {
             "name": "moderator",
             "settings": { "provider": FAKE, "model": null, "effort": null,
                 "prompt": "Route the work.", "contextPolicy": null, "compactThreshold": null } } }),
+        // #459 (`docs/design-agent-view.md`, section 4.1).
+        "get_agent" | "open_agent_window" => json!({ "memberId": REVIEWER }),
+        "read_turn" => json!({ "memberId": REVIEWER, "turnId": "t1", "afterIdx": null }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }
@@ -1216,6 +1219,134 @@ fn main_capability_grants_no_app_command() {
         app_permissions.is_empty(),
         "capabilities/main.json must not grant app commands: {app_permissions:?}. Add the command to src/command_list.rs."
     );
+}
+
+/// #459 (`docs/design-agent-view.md`, section 3.2): `agent.json` holds no
+/// app command. `build.rs` grants the agent list in the generated
+/// `agent-commands.json`.
+#[test]
+fn agent_capability_grants_no_app_command() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities/agent.json");
+    let capability: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let app_permissions: Vec<&str> = capability["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|permission| {
+            permission
+                .as_str()
+                .or_else(|| permission["identifier"].as_str())
+        })
+        .filter(|permission| !permission.contains(':'))
+        .collect();
+    assert!(
+        app_permissions.is_empty(),
+        "capabilities/agent.json must not grant app commands: {app_permissions:?}. Add the command to the agent_window_commands! list of src/command_list.rs."
+    );
+    assert_eq!(capability["windows"], json!(["agent-*"]));
+}
+
+/// #459: the generated `agent-commands.json` grants exactly
+/// `AGENT_WINDOW_COMMAND_NAMES` to the agent windows, and each one is an app
+/// command.
+#[test]
+fn the_agent_capability_grants_exactly_the_agent_list() {
+    let all: BTreeSet<&str> = commands::COMMAND_NAMES.iter().copied().collect();
+    let list: BTreeSet<String> = commands::AGENT_WINDOW_COMMAND_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert!(!list.is_empty());
+    for name in &list {
+        assert!(all.contains(name.as_str()), "{name} is not an app command");
+    }
+    let generated: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/capabilities/agent-commands.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(generated["windows"], json!(["agent-*"]));
+    let granted: BTreeSet<String> = generated["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|permission| {
+            permission
+                .as_str()
+                .unwrap()
+                .strip_prefix("allow-")
+                .unwrap()
+                .replace('-', "_")
+        })
+        .collect();
+    assert_eq!(granted, list, "build.rs grants another agent list");
+    // The UI has the same list (`AGENT_WINDOW_COMMANDS`).
+    let code = strip_comments(&read_repo_file("src/core/commands.ts"));
+    let start = code.find("export const AGENT_WINDOW_COMMANDS = {").unwrap();
+    let end = start + code[start..].find("} as const").unwrap();
+    let wrapped: BTreeSet<String> = code[start..end]
+        .lines()
+        .filter_map(|line| line.trim().split_once(": COMMANDS."))
+        .map(|(_, key)| {
+            let key = key.trim_end_matches(',');
+            ts_const_object(&code, "COMMANDS")
+                .get(key)
+                .unwrap_or_else(|| panic!("COMMANDS has no {key}"))
+                .clone()
+        })
+        .collect();
+    assert_eq!(wrapped, list, "AGENT_WINDOW_COMMANDS differs from the list");
+}
+
+/// #459 (section 3.2): the ACL of Tauri gives an agent window (a label
+/// `agent-<X>`) only the commands of the agent list. Each other app command
+/// is an ACL rejection. A window with another label gets no app command.
+/// The main window keeps each command. The core failed at its start, so a
+/// command that the ACL lets through answers `startup` and changes nothing.
+#[test]
+fn an_agent_window_can_call_only_the_agent_list() {
+    let app = app();
+    let main = main_window(&app);
+    let agent = WebviewWindowBuilder::new(&app, "agent-m1", Default::default())
+        .build()
+        .unwrap();
+    let other = WebviewWindowBuilder::new(&app, "other", Default::default())
+        .build()
+        .unwrap();
+    app.state::<CoreState>().set_failed("the disk is full");
+    let list: BTreeSet<&str> = commands::AGENT_WINDOW_COMMAND_NAMES
+        .iter()
+        .copied()
+        .collect();
+    for name in commands::COMMAND_NAMES {
+        let error = invoke_with(&agent, name, valid_args(name)).unwrap_err();
+        if list.contains(name) {
+            assert_eq!(
+                error_kind(&error),
+                "startup",
+                "agent window, {name}: {error}"
+            );
+        } else {
+            assert!(
+                is_acl_rejection(name, &error),
+                "agent window, {name}: {error}"
+            );
+        }
+        let error = invoke_with(&other, name, valid_args(name)).unwrap_err();
+        assert!(
+            is_acl_rejection(name, &error),
+            "other window, {name}: {error}"
+        );
+        let error = invoke_with(&main, name, valid_args(name)).unwrap_err();
+        assert_eq!(
+            error_kind(&error),
+            "startup",
+            "main window, {name}: {error}"
+        );
+    }
 }
 
 #[test]

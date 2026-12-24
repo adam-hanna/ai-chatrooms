@@ -28,7 +28,6 @@ use crate::model::{
     NewApproval, PermissionId, PermissionLog, TurnEventKind, TurnId,
 };
 use crate::store::{Store, StoreError};
-use crate::supervisor::machine::approval::STOP_REASON;
 use crate::supervisor::machine::{Effect, Input, driver_error_name};
 
 /// The "Always allow" rules of the member, for the machine. A failed read
@@ -213,7 +212,8 @@ pub(super) async fn answer(
     if let Some((approval, state, remember)) = &record {
         let reason = match &decision {
             Decision::Deny { reason } => reason.as_deref(),
-            Decision::DenyAndStop => Some(STOP_REASON),
+            // #459 (section 6.4): the reason names who stopped the turn.
+            Decision::DenyAndStop => Some(actor.machine.stop_deny_reason()),
             Decision::Allow => None,
         };
         match actor

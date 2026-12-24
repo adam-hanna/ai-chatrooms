@@ -396,8 +396,30 @@ export function eventParts(
               ` Its earlier worktree stays at ${shortenHome(kind.worktreePath)}${kind.branch === null ? "" : ` (branch ${kind.branch})`}. The app does not delete it.`,
             ]),
       ];
+    // #459 (docs/design-agent-view.md, section 6.7): a control action of
+    // the moderator. The keep text is not in the event.
+    case "moderator_control":
+      return [actorPart(members, kind.by, true), ...controlParts(members, kind)];
     default:
       return unknownValue(kind, ["Room event."]);
+  }
+}
+
+/** The text of a control action after the name of the moderator (#459, section 6.7). */
+function controlParts(
+  members: Record<string, MemberView>,
+  kind: Extract<RoomEventKind, { type: "moderator_control" }>,
+): Part[] {
+  const target = actorPart(members, kind.member, false);
+  switch (kind.action) {
+    case "stop_turn":
+      return [" asked to stop the turn of ", target, "."];
+    case "compact":
+      return [" asked to compact ", target, kind.keep ? ", with text to keep." : "."];
+    case "restart":
+      return [" asked to restart ", target, " with a handoff note."];
+    default:
+      return unknownValue(kind.action, [" asked for a control action on ", target, "."]);
   }
 }
 
@@ -454,6 +476,8 @@ export function eventMembers(kind: RoomEventKind): string[] {
       return kind.members;
     case "close_proposed":
       return [kind.by];
+    case "moderator_control":
+      return [kind.member, kind.by];
     default:
       return [];
   }

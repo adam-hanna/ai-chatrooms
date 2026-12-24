@@ -1289,6 +1289,7 @@ const M5_STUB_FILES: &[&[&str]] = &[
     STUBS_M5_2_1,
     STUBS_M5_2_2,
     STUBS_M5_3_1,
+    STUBS_459_4,
 ];
 
 /// Issue 0.1b: `waiting_count` and `open_session_replace_count` (built).
@@ -1313,6 +1314,10 @@ const STUBS_M5_2_2: &[&str] = &[];
 /// Issue 3.1: `set_moderator` of the store, and `members::set_moderator` of
 /// the hub (issue 0.1b) (built).
 const STUBS_M5_3_1: &[&str] = &[];
+
+/// #459, issue 4 (`docs/design-agent-view.md`, section 12): the hub step
+/// `ModeratorControl` (issue 1 adds the stub).
+const STUBS_459_4: &[&str] = &[];
 
 /// Each file of a non-empty M4 or M5 stub list exists and still has a stub,
 /// so that the issue that builds it also empties its list.

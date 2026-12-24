@@ -1,6 +1,6 @@
 //! The M3 commands of the hub through the real hub (`docs/design-m3.md`,
-//! sections 8.5, 9.2, 10.1 and 11; issue #276): `EditMember`,
-//! `RequestCompact`, `ResetSeen`, the partial revisions of a turn input,
+//! sections 8.5, 9.2, 10.1 and 11; issue #276): `EditMember`, `ResetSeen`,
+//! the partial revisions of a turn input,
 //! `MemberEvent`, `MeasureCompaction`, and the add of an adopted session.
 //!
 //! Each test uses the real hub task and the real store on a temporary
@@ -20,7 +20,7 @@ use ai_chatrooms::drivers::fake::FakeProvider;
 use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{EventSink, RecordingSink, UiEvent};
 use ai_chatrooms::hub::{
-    Claim, ContextAction, HubError, HubHandle, PostOrigin, SupervisorLink, TurnBatch, spawn_hub,
+    Claim, HubError, HubHandle, PostOrigin, SupervisorLink, TurnBatch, spawn_hub,
 };
 use ai_chatrooms::model::{
     AdoptSession, AgentSettings, CatchUp, CompactionCause, ContextPolicy, ContextRequest,
@@ -234,12 +234,6 @@ impl Harness {
         let mut settings = settings_of(&member);
         change(&mut settings);
         self.hub.edit_member(member.id, settings).await.unwrap();
-    }
-
-    async fn compact(&self, caller: &MemberId, target: &str) -> Result<ContextAction, HubError> {
-        self.hub
-            .request_compact(caller.clone(), target.to_owned())
-            .await
     }
 }
 
@@ -677,153 +671,6 @@ async fn seen_at_start_sets_the_prompt_part_for_a_new_session() {
     assert_eq!(batch.you, None);
     let batch = h.turn(&room, "review", "r0").await;
     assert_eq!(batch.you.unwrap().prompt, "p1");
-}
-
-// ----- RequestCompact (section 11.3) -----
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn request_compact_gives_the_action_of_the_policy_and_calls_the_link() {
-    let h = Harness::new().await;
-    let room = h.room().await;
-    let lead = h.id(&room, "lead").await;
-    let implementer = h.id(&room, "impl").await;
-    let moderated = ContextRequest::ByPolicy;
-
-    assert_eq!(
-        h.compact(&lead, "impl").await.unwrap(),
-        ContextAction::Compact
-    );
-    assert_eq!(
-        h.link.take(),
-        [Signal::Context(
-            implementer.clone(),
-            moderated.clone(),
-            ContextTrigger::Moderator
-        )]
-    );
-    // A leading `@` is permitted, and the moderator can name itself: its
-    // default policy is `restart`.
-    assert_eq!(
-        h.compact(&lead, "@lead").await.unwrap(),
-        ContextAction::Restart
-    );
-    assert_eq!(
-        h.link.take(),
-        [Signal::Context(
-            lead.clone(),
-            moderated.clone(),
-            ContextTrigger::Moderator
-        )]
-    );
-    h.edit(&room, "impl", |s| s.context_policy = ContextPolicy::Restart)
-        .await;
-    h.link.take();
-    assert_eq!(
-        h.compact(&lead, "impl").await.unwrap(),
-        ContextAction::Restart
-    );
-    h.link.take();
-    // A second request answers the same action again: the supervisor
-    // queues at most one.
-    assert_eq!(
-        h.compact(&lead, "impl").await.unwrap(),
-        ContextAction::Restart
-    );
-    assert_eq!(h.link.take().len(), 1);
-    // A paused room permits it.
-    h.hub
-        .set_room_state(room.id.clone(), RoomAction::Pause)
-        .await
-        .unwrap();
-    h.sink.take();
-    let before = h.member(&room, "impl").await;
-    assert!(h.compact(&lead, "impl").await.is_ok());
-    // No event and no write.
-    assert!(h.sink.take().is_empty());
-    assert_eq!(h.member(&room, "impl").await, before);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn request_compact_gives_each_error_in_order() {
-    let h = Harness::new().await;
-    let room = h.room().await;
-    let lead = h.id(&room, "lead").await;
-    let implementer = h.id(&room, "impl").await;
-
-    // Not the moderator: also with a name that does not exist.
-    let error = h.compact(&implementer, "nobody").await.unwrap_err();
-    assert!(matches!(error, HubError::NotModerator), "{error:?}");
-
-    // An unknown name, the human, and a removed agent.
-    h.hub
-        .remove_member(h.id(&room, "review").await)
-        .await
-        .unwrap();
-    for name in ["nobody", "human", "review"] {
-        let error = h.compact(&lead, name).await.unwrap_err();
-        match error {
-            HubError::UnknownMember {
-                name: echoed,
-                members,
-            } => {
-                assert_eq!(echoed, name);
-                assert_eq!(members, ["impl", "lead"]);
-            }
-            other => panic!("{name}: {other:?}"),
-        }
-    }
-
-    // The policy `manual`.
-    h.edit(&room, "impl", |s| s.context_policy = ContextPolicy::Manual)
-        .await;
-    let error = h.compact(&lead, "impl").await.unwrap_err();
-    assert!(matches!(error, HubError::ContextManual(ref name) if name == "impl"));
-    assert_eq!(
-        error.to_string(),
-        "\"impl\" has the context policy manual; ask the human to compact it"
-    );
-
-    // A closed room, before the name check.
-    h.hub
-        .set_room_state(room.id.clone(), RoomAction::Close)
-        .await
-        .unwrap();
-    h.link.take();
-    let error = h.compact(&lead, "nobody").await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            HubError::InvalidRoomState {
-                state: RoomState::Closed
-            }
-        ),
-        "{error:?}"
-    );
-    assert!(
-        h.link
-            .take()
-            .iter()
-            .all(|signal| !matches!(signal, Signal::Context(..)))
-    );
-
-    // A removed moderator is no moderator. M5 (`docs/design-m5.md`, section
-    // 13.1): the hub never removes the moderator, so only the M4 hub wrote
-    // such a row. The test writes it on a second connection.
-    let h = Harness::new().await;
-    let room = h.room().await;
-    let lead = h.id(&room, "lead").await;
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(h.dir.path().join(DATABASE_FILE))
-        .busy_timeout(std::time::Duration::from_secs(5));
-    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
-    sqlx::query("UPDATE members SET removed_at = 1 WHERE id = ?")
-        .bind(lead.as_str())
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
-    let error = h.compact(&lead, "impl").await.unwrap_err();
-    assert!(matches!(error, HubError::NotModerator), "{error:?}");
 }
 
 // ----- MemberEvent and MeasureCompaction (section 11.2) -----

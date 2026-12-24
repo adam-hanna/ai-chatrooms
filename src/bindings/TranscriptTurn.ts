@@ -11,4 +11,9 @@ export type TranscriptTurn = { id: TurnId, trigger: TurnTrigger, state: TurnStat
 /**
  * The turn input, with no marker.
  */
-input: string, contextTokens: number | null, inputTokens: number | null, outputTokens: number | null, startedAt: number, endedAt: number | null, events: Array<TranscriptEvent>, };
+input: string, contextTokens: number | null, inputTokens: number | null, outputTokens: number | null, startedAt: number, endedAt: number | null, events: Array<TranscriptEvent>, 
+/**
+ * #459 (`docs/design-agent-view.md`, section 4.1): `true` when this
+ * turn is the first turn of its session row.
+ */
+sessionStart: boolean, };

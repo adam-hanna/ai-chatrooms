@@ -9,9 +9,8 @@
 //! - The server name is the name of the real bus (`room`), so that the
 //!   drivers find it with their own start checks and their own tool
 //!   allowance (`--allowedTools mcp__room`, `default_tools_approval_mode`).
-//! - The tools `send`, `members`, `read_log`, `close_room` and
-//!   `request_compact` have the names, descriptions and input schemas of the
-//!   real bus. `allow`, `redirect` and `refuse` have the schemas and the
+//! - The tools `send`, `members`, `read_log` and `close_room` have the
+//!   names, descriptions and input schemas of the real bus. `allow`, `redirect` and `refuse` have the schemas and the
 //!   descriptions of design-m5 7.2. No tool changes a room: each call gets a
 //!   fixed result, and the server records the tool name and the arguments.
 //! - The URL has the form of a real bus URL: `/mcp/<64 hex characters>`. The
@@ -25,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ai_chatrooms::bus_mcp::SERVER_NAME;
-use ai_chatrooms::bus_mcp::tools::{self, CLOSE_ROOM, MEMBERS, READ_LOG, REQUEST_COMPACT, SEND};
+use ai_chatrooms::bus_mcp::tools::{self, CLOSE_ROOM, MEMBERS, READ_LOG, SEND};
 use ai_chatrooms::drivers::BusUrl;
 use axum::Router;
 use axum::body::Body;
@@ -66,7 +65,7 @@ pub struct BusCall {
 /// the real bus that a moderator of M5 keeps, then the three tools of the
 /// gate decision.
 pub fn tool_list() -> Vec<Tool> {
-    let kept = [SEND, MEMBERS, READ_LOG, CLOSE_ROOM, REQUEST_COMPACT];
+    let kept = [SEND, MEMBERS, READ_LOG, CLOSE_ROOM];
     let mut out: Vec<Tool> = tools::tool_specs()
         .into_iter()
         .filter(|spec| kept.contains(&spec.name))
@@ -138,7 +137,6 @@ pub fn result_of(tool: &str, args: &Value) -> Result<Value, String> {
             { "name": "human", "role": "", "is_moderator": false, "kind": "human" },
         ] })),
         READ_LOG => Ok(json!({ "messages": [] })),
-        REQUEST_COMPACT => Ok(json!({ "ok": true })),
         CLOSE_ROOM => Err("close_room is not part of this live check".to_owned()),
         other => Err(format!("unknown tool {other}")),
     }

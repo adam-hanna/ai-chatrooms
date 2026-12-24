@@ -9,8 +9,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CatchUpKind, CompactionCause, ContextTrigger, MemberId, PauseReason, RestartReason, RoomEvent,
-    RoomId, Route, Seq, UnixMillis,
+    CatchUpKind, CompactionCause, ContextTrigger, ControlKind, MemberId, PauseReason,
+    RestartReason, RoomEvent, RoomId, Route, Seq, UnixMillis,
 };
 
 /// The kind of a room event and its facts. The store writes the tag to
@@ -129,6 +129,17 @@ pub enum RoomEventKind {
         worktree_path: Option<String>,
         branch: Option<String>,
     },
+    // #459 (`docs/design-agent-view.md`, section 7).
+    /// The moderator `by` asked for a control action on the agent `member`.
+    /// Only the hub task writes it, before its signal to the supervisor. The
+    /// event holds no keep text: `keep` tells only if the moderator gave
+    /// one.
+    ModeratorControl {
+        member: MemberId,
+        by: MemberId,
+        action: ControlKind,
+        keep: bool,
+    },
 }
 
 impl RoomEventKind {
@@ -160,6 +171,7 @@ impl RoomEventKind {
             Self::ModeratorSet { .. } => "moderator_set",
             Self::GateNotice => "gate_notice",
             Self::EarlierModeratorReplaced { .. } => "earlier_moderator_replaced",
+            Self::ModeratorControl { .. } => "moderator_control",
         }
     }
 }
@@ -261,9 +273,15 @@ mod tests {
             },
             RoomEventKind::GateNotice,
             RoomEventKind::EarlierModeratorReplaced {
-                member: m,
+                member: m.clone(),
                 worktree_path: Some("/repo/.aichatrooms/worktrees/r/lead".to_owned()),
                 branch: None,
+            },
+            RoomEventKind::ModeratorControl {
+                member: m,
+                by: MemberId::from("lead"),
+                action: ControlKind::Compact,
+                keep: true,
             },
         ]
     }
@@ -348,6 +366,22 @@ mod tests {
             })
             .unwrap(),
             json!({ "type": "moderator_set", "member": "m", "replaced": false })
+        );
+    }
+
+    #[test]
+    fn the_control_event_has_its_text_and_camel_case_fields() {
+        // #459 (`docs/design-agent-view.md`, section 7).
+        let kind = RoomEventKind::ModeratorControl {
+            member: MemberId::from("m"),
+            by: MemberId::from("lead"),
+            action: ControlKind::StopTurn,
+            keep: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&kind).unwrap(),
+            json!({ "type": "moderator_control", "member": "m", "by": "lead",
+                    "action": "stop_turn", "keep": false })
         );
     }
 }

@@ -55,6 +55,16 @@ describe("the drawer", () => {
     expect(document.activeElement).toBe(heading);
   });
 
+  // #459 (docs/design-agent-view.md, A2).
+  test("Open in window opens the agent window, only when the call is given", async () => {
+    const onOpenWindow = vi.fn(() => Promise.resolve());
+    const { update } = renderDrawer();
+    expect(screen.queryByRole("button", { name: "Open in window" })).toBeNull();
+    update({ onOpenWindow });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Open in window" })));
+    expect(onOpenWindow).toHaveBeenCalledTimes(1);
+  });
+
   test("Message this agent puts the name into the composer", () => {
     const { props } = renderDrawer();
     fireEvent.click(screen.getByRole("button", { name: "Message this agent" }));

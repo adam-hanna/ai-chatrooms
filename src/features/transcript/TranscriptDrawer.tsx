@@ -1,33 +1,23 @@
 // The transcript drawer of one agent (PRD 11.5; docs/design-m3.md, sections
 // 13.3 to 13.5).
 
-import {
-  type JSX,
-  type ReactNode,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { type JSX, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { MemberView } from "../../bindings/MemberView";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
-import { boxText } from "../approvals/inputView";
+import { OpenWindowButton } from "../agentWindow/OpenWindowButton";
 import { clockTime, ERROR_TEXT_LIMIT, firstChars } from "../members/memberText";
+import { ClipBox, Fold, RowItem, sizeText } from "./rows";
 import {
-  type Clip,
   clip,
   clipEnd,
   INPUT_LIMIT,
   LIVE_LIMIT,
   MAX_SHOWN_TURNS,
   ROW_STEP,
-  type Row,
   rowsOf,
-  type ToolResult,
   TURN_STEP,
   toolName,
   triggerLabel,
@@ -50,6 +40,12 @@ export type TranscriptDrawerProps = {
   /** Puts `@name` into the composer. */
   onMessage: (name: string) => void;
   onClose: () => void;
+  /**
+   * #459 (docs/design-agent-view.md, A2): opens the agent window of the
+   * member, or focuses it. `undefined`: the drawer offers no "Open in
+   * window". Rejects with a `CoreError`.
+   */
+  onOpenWindow?: (() => Promise<void>) | undefined;
 };
 
 /**
@@ -60,7 +56,8 @@ export type TranscriptDrawerProps = {
  * urgent message that the CLI took into the turn (M4, the `steered` row,
  * folded, at the end of its turn).
  * "Load older turns" reads the page before the first turn. "Message this
- * agent" puts `@name` into the composer. Escape and Close close the drawer.
+ * agent" puts `@name` into the composer. "Open in window" opens the agent
+ * window of the member (#459). Escape and Close close the drawer.
  *
  * The UI state holds the turns (`read_transcript`, pages of at most 50
  * turns). A turn shows its first `ROW_STEP` rows, and "Show more rows" adds
@@ -221,6 +218,7 @@ export function TranscriptDrawer(props: TranscriptDrawerProps): JSX.Element {
               Message this agent
             </button>
           )}
+          {props.onOpenWindow !== undefined && <OpenWindowButton onOpen={props.onOpenWindow} />}
           <button type="button" onClick={props.onClose}>
             Close
           </button>
@@ -334,152 +332,6 @@ function TurnItem(props: { turn: TranscriptTurn; now: Date }): JSX.Element {
         </button>
       )}
     </section>
-  );
-}
-
-function RowItem(props: { row: Row }): JSX.Element {
-  const { row } = props;
-  switch (row.kind) {
-    case "text":
-      return (
-        <div className="transcript-row transcript-text">
-          <ClipBox clip={row.text} />
-        </div>
-      );
-    case "tool":
-      return (
-        <div className={`transcript-row transcript-tool${row.bus ? " transcript-bus" : ""}`}>
-          <p className="transcript-row-title">
-            <span className="transcript-row-label">{row.bus ? "Bus tool" : "Tool"}</span>{" "}
-            <bdi className="transcript-untrusted">{row.name}</bdi>
-            {row.result !== null && <> · {resultLabel(row.result)}</>}
-          </p>
-          <Fold label="Input" detail={sizeText(row.input.text.length + row.input.cut)}>
-            <ClipBox clip={row.input} />
-          </Fold>
-          {row.result !== null && (
-            <Fold
-              label="Result"
-              detail={sizeText(row.result.summary.text.length + row.result.summary.cut)}
-            >
-              <ClipBox clip={row.result.summary} />
-            </Fold>
-          )}
-        </div>
-      );
-    case "result":
-      return (
-        <div className="transcript-row transcript-tool">
-          <p className="transcript-row-title">
-            <span className="transcript-row-label">Tool result</span> · {resultLabel(row.result)}
-          </p>
-          <Fold
-            label="Result"
-            detail={sizeText(row.result.summary.text.length + row.result.summary.cut)}
-          >
-            <ClipBox clip={row.result.summary} />
-          </Fold>
-        </div>
-      );
-    case "permission":
-      return (
-        <p className={`transcript-row transcript-permission${row.bus ? " transcript-bus" : ""}`}>
-          <span className="transcript-row-label">Permission</span>{" "}
-          <bdi className="transcript-untrusted">{row.tool}</bdi>: {row.text}
-        </p>
-      );
-    case "steered":
-      // Folded, like the input of the turn.
-      return (
-        <div className="transcript-row transcript-steered">
-          <p className="transcript-row-title">
-            <span className="transcript-row-label">Urgent message</span>
-          </p>
-          <Fold label="Message" detail={sizeText(row.text.text.length + row.text.cut)}>
-            <ClipBox clip={row.text} />
-          </Fold>
-        </div>
-      );
-    case "error":
-      return (
-        <div className="transcript-row transcript-error">
-          <span className="transcript-row-label">Error</span>
-          <ClipBox clip={row.text} />
-        </div>
-      );
-    case "other":
-      return (
-        <div className="transcript-row transcript-other">
-          <span className="transcript-row-label">
-            Row <bdi className="transcript-untrusted">{row.label}</bdi>
-          </span>
-          <ClipBox clip={row.text} />
-        </div>
-      );
-    default:
-      return unknownRow(row);
-  }
-}
-
-function unknownRow(_row: never): JSX.Element {
-  return <p className="transcript-row muted">An unknown row.</p>;
-}
-
-function resultLabel(result: ToolResult): string {
-  return result.ok === null ? "result" : result.ok ? "succeeded" : "failed";
-}
-
-/** The size of a folded text. */
-function sizeText(length: number): string {
-  return length === 1 ? "1 character" : `${length.toLocaleString("en-US")} characters`;
-}
-
-/**
- * A folded part: a button with `aria-expanded`. The content has no elements
- * until it opens, so a long turn does not fill the DOM.
- */
-function Fold(props: { label: string; detail: string; children: ReactNode }): JSX.Element {
-  const id = useId();
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="transcript-fold">
-      <button
-        type="button"
-        className="transcript-fold-button"
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        onClick={() => setOpen(!open)}
-      >
-        {open ? "Hide" : "Show"} {props.label.toLowerCase()}{" "}
-        <span className="muted">({props.detail})</span>
-      </button>
-      {open && (
-        <div id={id} className="transcript-fold-body">
-          {props.children}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** A text from the core or an agent, as text only, with the count of characters that do not show. */
-function ClipBox(props: { clip: Clip; fromEnd?: boolean }): JSX.Element {
-  const { clip: value } = props;
-  const note =
-    value.cut > 0 ? (
-      <p className="muted transcript-cut">
-        {value.cut.toLocaleString("en-US")} {props.fromEnd === true ? "earlier" : "more"} characters
-        are not shown.
-      </p>
-    ) : null;
-  return (
-    <>
-      {props.fromEnd === true && note}
-      <pre className="transcript-box transcript-untrusted" dir="auto">
-        {boxText(value.text)}
-      </pre>
-      {props.fromEnd !== true && note}
-    </>
   );
 }
 

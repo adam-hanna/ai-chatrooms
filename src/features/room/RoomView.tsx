@@ -153,6 +153,11 @@ export type RoomCalls = {
   /** Reads the turns before the first one of the drawer. */
   loadOlderTurns: () => Promise<void>;
   closeTranscript: () => void;
+  /**
+   * #459 (docs/design-agent-view.md, A2): opens the agent window of a member.
+   * `undefined`: the card and the drawer offer no "Open in window".
+   */
+  openAgentWindow?: ((memberId: string) => Promise<void>) | undefined;
   // M4 (docs/design-m4.md, sections 8.2, 8.3 and 14.3): the room actions.
   /** Exports the room. The core opens the save panel. `null`: the user cancelled. */
   exportRoom: (format: ExportFormat) => Promise<ExportReceipt | null>;
@@ -522,6 +527,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           {...membersRoom}
           {...membersM3}
           {...membersM5}
+          onOpenWindow={calls.openAgentWindow}
         />
       </aside>
       {transcript !== null && drawerMember !== null && (
@@ -542,6 +548,11 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             onLoadOlder={calls.loadOlderTurns}
             onMessage={onMessage}
             onClose={calls.closeTranscript}
+            onOpenWindow={
+              calls.openAgentWindow === undefined
+                ? undefined
+                : () => calls.openAgentWindow?.(drawerMember.id) ?? Promise.resolve()
+            }
           />
         </div>
       )}

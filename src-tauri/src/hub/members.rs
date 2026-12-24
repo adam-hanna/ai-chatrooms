@@ -1,5 +1,5 @@
 //! The M3 commands of the hub (`docs/design-m3.md`, sections 9.2, 10.1 and
-//! 11): `EditMember`, `RequestCompact`, `ResetSeen`, the room events of the
+//! 11): `EditMember`, `ResetSeen`, the room events of the
 //! supervisor (`MemberEvent`, `MeasureCompaction`), the M3 fields of a new
 //! agent, and the adoption of a session at `AddMember`.
 //!
@@ -20,18 +20,16 @@
 
 use super::actor::{After, Hub};
 use super::validate::{
-    check_edit_gate, check_edited_texts, check_set_moderator, compact_target, stored_about,
-    validate_agent_settings,
+    check_edit_gate, check_edited_texts, check_set_moderator, stored_about, validate_agent_settings,
 };
-use super::{Claim, ContextAction, HubError};
+use super::{Claim, HubError};
 use crate::events::UiEvent;
 use crate::model::{
-    AgentSettings, CatchUp, CatchUpKind, ContextPolicy, ContextRequest, ContextRevs,
-    ContextTrigger, DEFAULT_CATCH_UP_COUNT, DEFAULT_COMPACT_THRESHOLD, InputId, LaunchEnv,
-    MODERATOR_ROLE, Member, MemberId, MemberKind, MemberState, MemberStatus, MemberView,
-    MessageView, NewAgent, NewMember, NewModerator, PermissionPreset, Room, RoomDeleted, RoomEvent,
-    RoomEventKind, RoomEventView, RoomId, RoomState, Seq, SessionId, UnixMillis,
-    clamp_compact_threshold,
+    AgentSettings, CatchUp, CatchUpKind, ContextPolicy, ContextRevs, DEFAULT_CATCH_UP_COUNT,
+    DEFAULT_COMPACT_THRESHOLD, InputId, LaunchEnv, MODERATOR_ROLE, Member, MemberId, MemberKind,
+    MemberState, MemberStatus, MemberView, MessageView, NewAgent, NewMember, NewModerator,
+    PermissionPreset, Room, RoomDeleted, RoomEvent, RoomEventKind, RoomEventView, RoomId,
+    RoomState, Seq, SessionId, UnixMillis, clamp_compact_threshold,
 };
 use crate::store::DeletedRoom;
 
@@ -558,50 +556,6 @@ impl Hub {
         Ok((view, After::default()))
     }
 
-    /// `RequestCompact`: the bus tool `request_compact` of the moderator
-    /// (section 11.3).
-    ///
-    /// The checks, in this order: the caller is the active moderator
-    /// (`NotModerator`); the room is not `closed` (`InvalidRoomState`); the
-    /// name is an active agent (`UnknownMember`); its policy is not `manual`
-    /// (`ContextManual`). Then `context_request(member, ByPolicy, Moderator)`
-    /// and the action of the policy. The hub writes nothing: the supervisor
-    /// queues the request (one at most), so a second request queues
-    /// nothing new.
-    pub(super) async fn request_compact(
-        &mut self,
-        caller: &MemberId,
-        target: &str,
-    ) -> Result<(ContextAction, After), HubError> {
-        let caller = self.member_row(caller).await?;
-        if !is_active_agent(&caller) || !caller.is_moderator {
-            return Err(HubError::NotModerator);
-        }
-        let room = self.room_row(&caller.room_id).await?;
-        if room.state == RoomState::Closed {
-            return Err(HubError::InvalidRoomState { state: room.state });
-        }
-        let roster = self.store.members(&room.id).await?;
-        let agent = compact_target(target, &roster)?;
-        let action = match agent.context_policy {
-            ContextPolicy::Compact => ContextAction::Compact,
-            ContextPolicy::Restart => ContextAction::Restart,
-            ContextPolicy::Manual => return Err(HubError::ContextManual(agent.name.clone())),
-        };
-        tracing::info!(
-            room = %room.id,
-            member = %agent.id,
-            action = action.as_str(),
-            "the moderator asked for less context of an agent"
-        );
-        self.link.context_request(
-            agent.id.clone(),
-            ContextRequest::ByPolicy,
-            ContextTrigger::Moderator,
-        );
-        Ok((action, After::default()))
-    }
-
     /// `ResetSeen` (section 8.5): `seen` := the smaller value of `seen` and
     /// `card`, for each part. The next delivery turn of the agent then
     /// carries each part that its card does not hold. It starts no turn and
@@ -791,8 +745,13 @@ impl Hub {
     }
 
     /// Writes a room event after a commit. A failure is logged: the commit
-    /// stays, with no event.
-    async fn logged_event(&mut self, room: &RoomId, kind: RoomEventKind, after: &mut After) {
+    /// stays, with no event. `control.rs` (#459) can use it.
+    pub(super) async fn logged_event(
+        &mut self,
+        room: &RoomId,
+        kind: RoomEventKind,
+        after: &mut After,
+    ) {
         if let Err(error) = self.room_event(room, kind, after).await {
             tracing::warn!(room = %room, %error, "cannot write a room event");
         }
@@ -802,7 +761,7 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CompactionCause, ProviderId};
+    use crate::model::{CompactionCause, ContextTrigger, ProviderId};
 
     fn agent() -> NewAgent {
         NewAgent {

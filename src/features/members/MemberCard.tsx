@@ -14,6 +14,7 @@ import { errorKey, errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
 import { ABOUT_LABEL } from "../agentForm/validate";
+import { OpenWindowButton } from "../agentWindow/OpenWindowButton";
 import { ContextActionsPart, ContextMeter, type MemberM3Calls } from "./ContextControls";
 import {
   canDeleteWorktree,
@@ -75,6 +76,12 @@ export type MemberCardProps = {
   waiting?: number | undefined;
   /** M5: opens "Replace moderator". `undefined`: the card offers no Replace. */
   onReplace?: ((memberId: string) => void) | undefined;
+  /**
+   * #459 (docs/design-agent-view.md, A2): opens the agent window of the
+   * member. `undefined`: the card offers no "Open in window". Rejects with a
+   * `CoreError`.
+   */
+  onOpenWindow?: ((memberId: string) => Promise<void>) | undefined;
 } & MemberM3Calls;
 
 /** The line of "More" on the card of each moderator (design-m5 15.2). */
@@ -263,6 +270,14 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
         onOpenTranscript={props.onOpenTranscript}
         onOpenEdit={props.onOpenEdit}
       />
+      {props.onOpenWindow !== undefined && member.kind === "agent" && (
+        <div className="member-actions">
+          <OpenWindowButton
+            label={`Open the window of ${member.name}`}
+            onOpen={() => props.onOpenWindow?.(member.id) ?? Promise.resolve()}
+          />
+        </div>
+      )}
       {(props.onRemove !== undefined || replace !== undefined || deletable) && (
         <div className="member-actions">
           {replace !== undefined && (
