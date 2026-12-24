@@ -37,6 +37,13 @@ pub fn other_spellings(path: &str) -> Vec<String> {
     Vec::new()
 }
 
+/// The first letter of `path` for which [`other_spellings`] can miss a
+/// spelling of the same file. On Unix a path has one spelling, so none.
+pub fn uncertain_spelling_letter(path: &str) -> Option<char> {
+    let _ = path;
+    None
+}
+
 /// Tells if the system keeps `name` for a device, so that no file and no
 /// folder can have it. Unix has no such name.
 pub fn is_reserved_file_name(name: &str) -> bool {
@@ -47,6 +54,19 @@ pub fn is_reserved_file_name(name: &str) -> bool {
 /// A path that is never a program and that only the system can change: the
 /// null device.
 pub const NULL_DEVICE: &str = "/dev/null";
+
+/// The `core.hooksPath` of one git run (issue #451): the null device, which
+/// is no folder, so git finds no hook in it.
+///
+/// # Errors
+///
+/// None on Unix: the result is always `Ok`.
+pub fn no_hooks_dir() -> std::io::Result<super::NoHooksDir> {
+    Ok(super::NoHooksDir {
+        path: std::path::PathBuf::from(NULL_DEVICE),
+        owned: false,
+    })
+}
 
 /// This system has a signal that asks a process to end (`SIGTERM`,
 /// `SIGINT`): the graceful step of the stop procedure sends it.

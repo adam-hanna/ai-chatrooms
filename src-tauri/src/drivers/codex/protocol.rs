@@ -1542,7 +1542,7 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     if let Some(effort) = cfg.effort {
         config.insert("model_reasoning_effort".into(), json!(effort_value(effort)));
     }
-    config.insert("projects".into(), project_trust(cwd, cfg.repo_trust));
+    config.insert("projects".into(), project_trust(cwd, cfg.repo_trust)?);
     // Issue #370: Codex lists the skills of a repository (`.agents/skills/`,
     // and `.codex/skills/` of a project layer that is off) whatever the
     // trust (codex-cli 0.177.4, `ext/skills/src/host_roots.rs`). For a
@@ -1828,7 +1828,13 @@ pub fn instructions_text(cfg: &LaunchConfig) -> String {
 /// Codex writes nothing on any preset (`thread_processor.rs`: the trust
 /// write needs no level). `untrusted` also makes Codex skip the `AGENTS.md`
 /// files of the project ([`UNTRUSTED_NOTE`]).
-fn project_trust(cwd: &str, trust: RepoTrust) -> Value {
+///
+/// # Errors
+///
+/// Issue #450: `DriverError::InvalidConfig` for a folder that is not
+/// trusted when a folder of [`untrusted_folders`] has a letter of
+/// `platform::uncertain_spelling_letter` (only on Windows).
+fn project_trust(cwd: &str, trust: RepoTrust) -> DriverResult<Value> {
     let mut projects = Map::new();
     match trust {
         RepoTrust::Trusted => {
@@ -1837,12 +1843,25 @@ fn project_trust(cwd: &str, trust: RepoTrust) -> Value {
         // M5: a folder in no repository gets the same entries, so that no
         // project layer above it loads.
         RepoTrust::NotTrusted | RepoTrust::NoRepository => {
-            for folder in untrusted_folders(Path::new(cwd)) {
+            for folder in untrusted_folders(Path::new(cwd))? {
                 projects.insert(folder, json!({ "trust_level": "untrusted" }));
             }
         }
     }
-    Value::Object(projects)
+    Ok(Value::Object(projects))
+}
+
+/// The error of a folder that is not trusted, with `letter` in its path
+/// (issue #450).
+fn uncertain_letter_error(letter: char) -> DriverError {
+    DriverError::InvalidConfig(format!(
+        "the path of the working folder has the letter \"{letter}\" (U+{:04X}); \
+         Codex compares the folders of its trust settings as text in one letter case, \
+         and the app cannot tell which text Codex makes for this letter, so the rule \
+         \"not trusted\" of this folder could fail; trust the repository in the app, \
+         or move it to a folder whose path does not have this letter",
+        u32::from(letter)
+    ))
 }
 
 /// The working directory and each folder above it, each in the spelling of
@@ -1867,32 +1886,45 @@ fn project_trust(cwd: &str, trust: RepoTrust) -> Value {
 /// spelling. With each spelling that Codex looks up in the list, the entry of
 /// the driver is the equal key, which Codex takes first (the runs of 23
 /// December 2026 with codex-cli 0.180.0).
-fn untrusted_folders(cwd: &Path) -> Vec<String> {
+///
+/// Issue #450: the source of codex-cli 0.180.0 folds only ASCII letters, and
+/// no run checked a letter that is not ASCII. The spellings thus have the
+/// ASCII lower-case form and the lower-case forms of Unicode
+/// (`platform::lower_case_forms`), so the list has the key of each of these
+/// folds. For a letter whose lower-case form depends on the method of the
+/// fold (`platform::uncertain_spelling_letter`: `ß`, `İ`, the final `ς`,
+/// ..), the driver cannot know the key, and the start fails with
+/// `DriverError::InvalidConfig` (fail-safe).
+fn untrusted_folders(cwd: &Path) -> DriverResult<Vec<String>> {
     let mut folders: Vec<String> = Vec::new();
-    let mut add = |folder: &Path| {
+    let mut add = |folder: &Path| -> DriverResult<()> {
         let Some(text) = folder.to_str().filter(|text| !text.is_empty()) else {
-            return;
+            return Ok(());
         };
+        if let Some(letter) = crate::process::platform::uncertain_spelling_letter(text) {
+            return Err(uncertain_letter_error(letter));
+        }
         let others = crate::process::platform::other_spellings(text);
         for spelling in std::iter::once(text.to_owned()).chain(others) {
             if !folders.contains(&spelling) {
                 folders.push(spelling);
             }
         }
+        Ok(())
     };
     let mut reals = Vec::new();
     for folder in cwd.ancestors() {
-        add(folder);
+        add(folder)?;
         if let Ok(real) = crate::process::platform::canonicalize(folder) {
             reals.push(real);
         }
     }
     for real in &reals {
         for folder in real.ancestors() {
-            add(folder);
+            add(folder)?;
         }
     }
-    folders
+    Ok(folders)
 }
 
 /// The `command` of a turned-off stdio entry ([`off_entry`]). Codex never
@@ -4816,6 +4848,58 @@ mod tests {
         );
         assert_eq!(params["developerInstructions"], "the protocol card");
         assert!(params["config"].get(SKILLS_CATALOG_KEY).is_none());
+    }
+
+    /// Issue #450: a folder that is not trusted, with a letter whose
+    /// lower-case form depends on the method of the fold, gets no table: the
+    /// start fails with a clear text on a system whose paths have more than
+    /// one spelling (Windows). A letter that is not ASCII with a certain
+    /// fold gets each lower-case form. A trusted repository needs no check.
+    #[test]
+    fn an_untrusted_folder_with_a_letter_of_uncertain_case_is_refused_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = crate::process::platform::canonicalize(dir.path()).unwrap();
+        let mut cfg = config();
+        for trust in [RepoTrust::NotTrusted, RepoTrust::NoRepository] {
+            cfg.repo_trust = trust;
+            cfg.cwd = real.join("Straße").join("repo");
+            std::fs::create_dir_all(&cfg.cwd).unwrap();
+            let result = thread_start_params(&cfg, &McpIsolation::default());
+            if crate::process::platform::uncertain_spelling_letter("ß").is_some() {
+                let Err(DriverError::InvalidConfig(text)) = result else {
+                    panic!("not refused: {result:?}");
+                };
+                assert!(text.contains("\"ß\" (U+00DF)"), "{text}");
+                assert!(text.contains("trust the repository in the app"), "{text}");
+            } else {
+                let params = result.unwrap();
+                let key = cfg.cwd.to_str().unwrap();
+                assert!(params["config"]["projects"].get(key).is_some());
+            }
+            // A letter with a certain fold: each lower-case form is a key.
+            cfg.cwd = real.join("Ärger").join("repo");
+            std::fs::create_dir_all(&cfg.cwd).unwrap();
+            let params = thread_start_params(&cfg, &McpIsolation::default()).unwrap();
+            let projects = params["config"]["projects"].as_object().unwrap();
+            let text = cfg.cwd.to_str().unwrap();
+            let spellings = crate::process::platform::other_spellings(text);
+            for key in std::iter::once(text.to_owned()).chain(spellings.iter().cloned()) {
+                assert!(projects.contains_key(&key), "{key}: {projects:?}");
+            }
+            if !spellings.is_empty() {
+                assert!(
+                    spellings.iter().any(|key| key.contains("ärger")),
+                    "{spellings:?}"
+                );
+                assert!(
+                    spellings.iter().any(|key| key.contains("Ärger")),
+                    "{spellings:?}"
+                );
+            }
+        }
+        cfg.repo_trust = RepoTrust::Trusted;
+        cfg.cwd = real.join("Straße").join("repo");
+        thread_start_params(&cfg, &McpIsolation::default()).unwrap();
     }
 
     /// #368: each name of each layer is turned off, also of a layer that is

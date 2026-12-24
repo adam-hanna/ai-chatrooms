@@ -18,8 +18,8 @@
 //! user at `git worktree add`.
 //!
 //! [`command_args`] builds the arguments of each run, in one place:
-//! `--no-pager`, the settings of [`FIXED_CONFIG`] as `-c`, the settings of
-//! [`scan_config`] as `-c`, then the folder. A `-c` setting wins over each
+//! `--no-pager`, the settings of [`FIXED_CONFIG`] and `core.hooksPath` as
+//! `-c`, the settings of [`scan_config`] as `-c`, then the folder. A `-c` setting wins over each
 //! configuration file, also over an `include` or `includeIf` file, and git
 //! passes it on to each git process that it starts. [`FIXED_ENV`] goes into
 //! the environment. `git_env` (`mod.rs`) removes each other `GIT_*`
@@ -28,7 +28,7 @@
 //! | Key or mechanism | Decision |
 //! | --- | --- |
 //! | `core.fsmonitor` | `-c core.fsmonitor=false` on each run. Also the global value of the user. |
-//! | `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=/dev/null`: git finds no hook: `/dev/null` is no folder. Git for Windows reads a path that starts with `/` below its own install folder (`<Git>/mingw64/dev/null`, git 2.31.1), which has no such folder and which a program of the user cannot change in an install for all users. |
+//! | `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=<path>` with the path of `platform::no_hooks_dir`, made for each run: git finds no hook there. Unix: `/dev/null`, which is no folder. Windows (issue #451): a new, empty, private folder of the run in the temporary folder, which the app removes after the run. `/dev/null` is not used there: Git for Windows reads a path that starts with `/` below its own install folder (`<Git>/mingw64/dev/null`, git 2.31.1), which a program of the user can change in an install for one user. |
 //! | `hook.<name>.command` (configured hooks, git 2.54 and later) | `core.hooksPath` does not stop them. [`scan_config`] lists each name, and the run gets `hook.<name>.enabled=false` and `hook.<name>.event=` (an empty value clears the events). Each run that can fire a hook (all but the ref reads) gets the scan. |
 //! | `filter.<name>.clean`, `.smudge`, `.process` (with `.gitattributes` in the tree, `<git dir>/info/attributes`, `core.attributesFile`, `attr.tree`) | `status` can run a clean filter. [`scan_config`] gives each filter name `clean=`, `smudge=`, `process=` (empty: off) and `required=false`. Exception: at `git worktree add` a filter of the system or global file of the user stays ([`Filters::User`]), because the checkout needs it (git-lfs). A filter of the repository configuration stays off there too; [`status`] names each one that a file uses ([`unconverted_filters`]). With the clean filters off, a filtered file can differ with no change: [`dirty`] then gives "not known". |
 //! | `diff.external`, `diff.<driver>.command`, `diff.<driver>.textconv`, `GIT_EXTERNAL_DIFF` | Not reachable: the app runs no diff, log or show. `status --porcelain` does not use a diff driver. The variable is removed. |
@@ -98,11 +98,10 @@ const MAX_MESSAGE: usize = 400;
 const MAX_GIT_LINK: usize = 4096;
 
 /// The settings of each git run, as `-c <key>=<value>` (issue #360; the
-/// table of the module documentation). `/dev/null` names no folder, so git
-/// finds no hook in it.
+/// table of the module documentation). Each run also gets
+/// `core.hooksPath` ([`command_args`]).
 const FIXED_CONFIG: &[(&str, &str)] = &[
     ("core.fsmonitor", "false"),
-    ("core.hooksPath", "/dev/null"),
     ("credential.helper", ""),
     ("gc.auto", "0"),
     ("maintenance.auto", "false"),
@@ -269,16 +268,26 @@ impl<'a> Run<'a> {
 }
 
 /// The arguments of each git run, in one place (issue #360): `--no-pager`,
-/// [`FIXED_CONFIG`] and `overrides` as `-c`, the place, then `args`.
-fn command_args(place: Place<'_>, overrides: &[String], args: Vec<OsString>) -> Vec<OsString> {
+/// [`FIXED_CONFIG`], `core.hooksPath=<hooks>` (issue #451: the path of
+/// `platform::no_hooks_dir`) and `overrides` as `-c`, the place, then
+/// `args`.
+fn command_args(
+    place: Place<'_>,
+    hooks: &Path,
+    overrides: &[String],
+    args: Vec<OsString>,
+) -> Vec<OsString> {
     let mut all = vec![OsString::from("--no-pager")];
+    let mut hooks_setting = OsString::from("core.hooksPath=");
+    hooks_setting.push(hooks);
     let settings = FIXED_CONFIG
         .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .chain(overrides.iter().cloned());
+        .map(|(key, value)| OsString::from(format!("{key}={value}")))
+        .chain(std::iter::once(hooks_setting))
+        .chain(overrides.iter().map(OsString::from));
     for setting in settings {
         all.push(OsString::from("-c"));
-        all.push(OsString::from(setting));
+        all.push(setting);
     }
     match place {
         Place::Dir(dir) => {
@@ -505,13 +514,24 @@ async fn run_with(git: &Git, run: Run<'_>, overrides: &[String]) -> Result<Outpu
         (git.limits.other, Duration::ZERO)
     };
     let read_only = run.read_only();
-    let args = command_args(run.place, overrides, run.args);
+    // Issue #451: the folder lives until the end of this function, after the
+    // end or the stop of git.
+    let hooks = platform::no_hooks_dir().map_err(|error| WorktreeError::Git {
+        step: run.step,
+        message: format!("cannot make the empty hooks folder of the run: {error}"),
+    })?;
+    let args = command_args(run.place, hooks.path(), overrides, run.args);
     let mut extra_env: Vec<(String, String)> = FIXED_ENV
         .iter()
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
         .collect();
     if read_only {
         extra_env.push(("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned()));
+    }
+    if run.kind == Kind::Add {
+        // Issue #452: the lock reason of the add is the text of
+        // [`ADD_LOCK_REASON`], not a translation of it.
+        extra_env.push(("LC_ALL".to_owned(), "C".to_owned()));
     }
     let spec = ChildSpec {
         owner: GIT_OWNER.to_owned(),
@@ -966,8 +986,15 @@ pub(super) struct Entry {
 
 /// The reason of the lock that `git worktree add` itself puts on the
 /// worktree that it makes, and removes at its end (git 2.17 and later). An
-/// entry with this lock is an add that did not end.
+/// entry with this lock is an add that did not end. git writes the reason
+/// as a message of its language (`_("initializing")` in
+/// `builtin/worktree.c`), so the add run gets `LC_ALL=C` ([`run_with`]):
+/// then the reason is this text in each language of the user (issue #452).
 const ADD_LOCK_REASON: &str = "initializing";
+
+/// The lock file of an admin folder of a worktree
+/// (`<common dir>/worktrees/<id>/locked`). It holds the reason of the lock.
+const LOCK_FILE: &str = "locked";
 
 /// Parses the output of `git worktree list --porcelain`.
 pub(super) fn parse_worktree_list(text: &str) -> Vec<Entry> {
@@ -1720,7 +1747,12 @@ async fn undo_add(
         // git itself locks the worktree of an add that runs. The lock stays
         // only when that git ended with no time to clean up. Each other
         // lock is a lock of the user: one `--force` does not remove it.
-        let half_made = entry.locked.as_deref() == Some(ADD_LOCK_REASON);
+        // Issue #452: a git before 2.31 prints no `locked` line, so with no
+        // such line the lock file of the entry gives the reason.
+        let half_made = match entry.locked.as_deref() {
+            Some(reason) => reason == ADD_LOCK_REASON,
+            None => lock_file_reason(repo).as_deref() == Some(ADD_LOCK_REASON),
+        };
         let removed = if half_made {
             remove_locked_entry(git, repo, plan).await
         } else {
@@ -1745,6 +1777,44 @@ async fn undo_add(
     if delete_branch_at(git, plan, base_commit).await {
         tracing::debug!("the branch of a failed add is deleted");
     }
+}
+
+/// The reason in the lock file of the admin folder of the worktree at the
+/// path of the plan (issue #452), with no line end at its end. `None` when
+/// no admin folder names that path, or when that folder has no lock file.
+///
+/// A git before 2.31 prints no `locked` line in `git worktree list
+/// --porcelain`, so [`undo_add`] reads the file that git reads. An admin
+/// folder names its worktree in its `gitdir` file (`<worktree>/.git`). The
+/// common git folder is not in the worktree of an agent. A folder or a file
+/// that is a link is skipped, and each file is read with a size limit. A
+/// wrong match can only give the reason of another lock: the caller then
+/// removes nothing that has a lock of the user.
+fn lock_file_reason(repo: &Repo) -> Option<String> {
+    let wanted = real(&repo.path);
+    let folders = std::fs::read_dir(repo.common_dir.join(WORKTREES_DIR)).ok()?;
+    for item in folders.flatten() {
+        if !item.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let folder = item.path();
+        let Some(dot_git) = platform::read_regular_file(&folder.join("gitdir"), MAX_GIT_LINK)
+            .ok()
+            .and_then(|bytes| parse_link(&bytes, b"", &folder))
+        else {
+            continue;
+        };
+        let Some(path) = dot_git.parent() else {
+            continue;
+        };
+        if path != repo.path && real(path) != wanted {
+            continue;
+        }
+        let bytes = platform::read_regular_file(&folder.join(LOCK_FILE), MAX_GIT_LINK).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        return Some(text.trim_end_matches(['\n', '\r']).to_owned());
+    }
+    None
 }
 
 /// The branch, the commits ahead of the base and the dirty flag of the

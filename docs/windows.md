@@ -96,7 +96,12 @@ Unix uses the modes 0600 and 0700. Windows uses a protected access control list 
 - `platform::canonicalize` gives the real path in the normal form (`C:\folder`). The standard library gives the form `\\?\C:\folder`, which git and the CLIs refuse. Do not call `std::fs::canonicalize` for a path that goes to git or to a CLI.
 - A path such as `/work/repo` is not absolute on Windows. The hub refuses it as the path of a repository.
 - `/dev/null` is a normal path on Windows (`\dev\null` on the current drive), which a user can make. `platform::NULL_DEVICE` is the null device of the system (`\\.\NUL` on Windows). The Codex driver uses it as the `command` of a server that is off (`OFF_COMMAND`).
-- git gets `-c core.hooksPath=/dev/null` on each system. Git for Windows reads a path that starts with `/` below its own install folder (`<Git>\mingw64\dev\null`, checked with git 2.31.1), so no folder of a normal user is the hook folder.
+- **The hooks folder of the git runs** (issue #451). Each git run of the app gets `-c core.hooksPath=<path>` from `platform::no_hooks_dir`, so that git finds no hook.
+  - On Unix the path is `/dev/null`: a device, which cannot hold a file.
+  - On Windows the path is a new folder for each run: `%TEMP%\aichatrooms-no-hooks-<random>`. The system makes it with the private list ("Private files"), and the call fails when the path exists, so the folder is empty at the start of the run. The app removes it after the end or the stop of git. A file in it at the removal gives a warning in the log.
+  - `/dev/null` is not used on Windows. Git for Windows reads a path that starts with `/` below its own install folder (`<Git>\mingw64\dev\null`, checked with git 2.31.1). In an install for one user (`%LOCALAPPDATA%\Programs\Git`), a program of the user can make that folder and put a hook in it.
+  - The null device (`\\.\NUL`) is not used either: git would look for `\\.\NUL\<hook>`, and no document or test says what the system answers for that path.
+  - The limit: Windows has no folder that a program of the same user cannot change. The folder of a run gives write access only to the user, the system and the administrators, so a sandbox that runs with a restricted token or another account cannot write in it. A program with all the rights of the user can write in it while git runs. Such a program can already run each command as the user, so a hook gives it no new right.
 - Windows keeps some names for devices (`con`, `nul`, `aux`, `prn`, `com1`, `lpt1`, ..). The name of an agent is the name of its worktree folder and of its branch file, and the name rule of the hub (`[a-z0-9-]{1,24}`) permits such a name. The worktree manager refuses it with a clear text before any git run (`WorktreeError::ReservedName`, `platform::is_reserved_file_name`). An agent with no worktree can have such a name.
 
 ## Codex and the trust of a folder
@@ -118,7 +123,16 @@ The live check `tests/live_codex_trust.rs` gives Codex a user entry in each spel
 AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_codex_trust -- --nocapture
 ```
 
-Not checked: a folder name with letters that are not ASCII (Codex folds only ASCII letters, by its source), a path on a network share, a junction or a `subst` drive in the path, `thread/resume` (the same loader, by the source), and the later loads of the configuration in a thread.
+### Letters that are not ASCII (issue #450)
+
+The source of codex-cli 0.180.0 folds only ASCII letters, and no run checked a folder name with other letters. A later Codex can fold each letter. The driver thus covers each fold that it can know, and refuses the start when it cannot know the key:
+
+- `platform::other_spellings` gives each lower-case form of a path (`platform::lower_case_forms`): the ASCII form (`to_ascii_lowercase`), the form of Unicode (`to_lowercase`, with the final `ς`) and the form of each character alone (`char::to_lowercase`, which is also the form of the case folding of Unicode for these letters). Each form also comes as a verbatim path. So `C:\Users\Jürgen\Ärger` gets `c:\users\jürgen\Ärger` and `c:\users\jürgen\ärger`, and the key that Codex looks up is in the table for each of these folds.
+- For some letters the lower-case form depends on the method of the fold (`platform::uncertain_case_letter`): for example `ß` (`SS`, `ss`), `İ` (two characters), the dotless `ı`, the long `ſ`, the final `ς`, `µ`, the Kelvin sign, a title-case letter such as `ǅ`, Cherokee, and an upper-case letter outside the Latin, Greek, Cyrillic and Armenian blocks (an older table of Unicode can have no lower-case form for it). For such a letter the driver cannot know the key that Codex looks up. **The start of a Codex member in a folder that is not trusted then fails** with `InvalidConfig` and a text that names the letter: trust the repository in the app, or move it to a folder whose path does not have this letter. A trusted repository needs no check. Letters with a certain fold (`ä`, `é`, `ü`, Cyrillic, Greek with no final `ς`) and letters with no case (CJK) work.
+- `tests/live_codex_trust.rs` has a case with such a folder (`RepoÄrgerÖlÜber`). It did not run yet.
+- The rule assumes that Codex folds to lower case, as the runs showed for ASCII letters. A Codex that folds to upper case, or with a locale, is not covered.
+
+Not checked: a run of the case above with the real CLI, a path on a network share, a junction or a `subst` drive in the path, `thread/resume` (the same loader, by the source), and the later loads of the configuration in a thread.
 
 ## Commands
 
@@ -159,6 +173,8 @@ The test helpers of the platform files (the facts below, `set_mode`, `mode_of`, 
    - The lock file of the branch, only when the app stopped the git run of the add at its time limit, no other worktree uses the branch, and the file is not older than the start of the add. A lock of another git stays (test `a_branch_lock_of_another_git_stays`).
 
    The same code runs on Unix after a kill of git. The test `an_add_over_its_limit_is_stopped_and_leaves_no_branch` proves the retry on Windows.
+
+   Issue #452: a git before 2.31 prints no `locked` line in `git worktree list --porcelain`. With no such line, `undo_add` reads the lock file of the entry (`<common dir>/worktrees/<id>/locked`, the admin folder whose `gitdir` names the path of the plan). git writes the reason as a message of its language (`_("initializing")`), so the add run gets `LC_ALL=C`, and the reason is `initializing` in each language. A lock with another reason stays, with the entry and the branch (tests `the_undo_of_a_stopped_add_reads_the_lock_file_of_an_old_git` and `the_undo_of_an_add_keeps_a_lock_of_the_user_with_an_old_git`, with a stand-in git that prints no `locked` line). If git ends after the lock file and before the `gitdir` file, no admin folder names the path: the entry and the branch stay, and a retry gives `BranchExists`. The user then deletes the branch.
 2. **No graceful signal.** See "The stop of a CLI".
 3. **The exit path through the console events is tested only in part.** A unit test checks the byte and the wait of each console event. No test sends a real console event to the core: the tests of `SIGTERM`, `SIGINT` and `SIGHUP` end early on Windows.
 4. **The time limit of a git run (10 s) can be too short** on a Windows machine with a high load: one test run gave "git did not end in time at status".

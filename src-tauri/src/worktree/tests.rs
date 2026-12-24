@@ -884,6 +884,87 @@ async fn an_add_over_its_limit_is_stopped_and_leaves_no_branch() {
     assert_eq!(f.current_branch(&plan.path), plan.branch);
 }
 
+/// A `git` script for issue #452: it prints `git worktree list --porcelain`
+/// with no `locked` line (as a git before 2.31 does), and it makes each
+/// `git worktree add` a stopped add: the real add, then the lock `reason`
+/// in each admin folder of the repository, then the exit code 1. It writes
+/// the `LC_ALL` of each add to `git.locale`. Returns the folder.
+fn old_git_with_a_stopped_add(f: &Fixture, repo: &Path, reason: &str) -> PathBuf {
+    let bin = f.root.join("old-git-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A shell path with `/` between its parts, also on Windows.
+    let admin = repo
+        .join(".git")
+        .join("worktrees")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let script = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+         *' worktree list '*) '{git}' \"$@\" | grep -v '^locked'; exit 0 ;;\n\
+         *' worktree add '*)\n\
+           printf '%s\\n' \"${{LC_ALL-unset}}\" >> \"$0.locale\"\n\
+           '{git}' \"$@\" || exit $?\n\
+           for dir in '{admin}'/*/; do printf '%s\\n' '{reason}' > \"${{dir}}{lock}\"; done\n\
+           exit 1 ;;\n\
+         esac\n\
+         exec '{git}' \"$@\"\n",
+        git = f.real_git().display(),
+        lock = "locked",
+    );
+    let path = bin.join("git");
+    std::fs::write(&path, script).unwrap();
+    platform::set_mode(&path, 0o755).unwrap();
+    bin
+}
+
+/// Issue #452: a git that prints no `locked` line in its worktree list (git
+/// before 2.31). The undo of a stopped add reads the lock file of the entry:
+/// with the reason of the add, it removes the half-made worktree and the
+/// branch, so a retry works. The add run gets `LC_ALL=C`, so that git
+/// writes the reason in English.
+#[tokio::test]
+async fn the_undo_of_a_stopped_add_reads_the_lock_file_of_an_old_git() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", None);
+    let bin = old_git_with_a_stopped_add(&f, &repo, "initializing");
+    let old = f.runner(&[], Some(&bin));
+    assert!(matches!(
+        old.ensure(&plan, true).await,
+        Err(WorktreeError::Git { .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(bin.join("git.locale")).unwrap(),
+        "C\n"
+    );
+    assert!(!listed(&f, &repo).contains(&plan.path));
+    assert!(!f.branches(&repo).contains(&plan.branch));
+    f.git.ensure(&plan, true).await.unwrap();
+    assert_eq!(f.current_branch(&plan.path), plan.branch);
+    f.assert_each_run_ended().await;
+}
+
+/// Issue #452: with an old git, a lock with another reason is a lock of the
+/// user. The undo of the add removes neither the entry nor its lock.
+#[tokio::test]
+async fn the_undo_of_an_add_keeps_a_lock_of_the_user_with_an_old_git() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", None);
+    let bin = old_git_with_a_stopped_add(&f, &repo, "a disk of the user");
+    let old = f.runner(&[], Some(&bin));
+    assert!(old.ensure(&plan, true).await.is_err());
+    assert!(listed(&f, &repo).contains(&plan.path));
+    let locks: Vec<String> = std::fs::read_dir(repo.join(".git").join("worktrees"))
+        .unwrap()
+        .map(|item| std::fs::read_to_string(item.unwrap().path().join("locked")).unwrap())
+        .collect();
+    assert_eq!(locks, ["a disk of the user\n"]);
+    assert!(f.branches(&repo).contains(&plan.branch));
+    f.assert_each_run_ended().await;
+}
+
 /// A name that the system keeps for a device gets a clear error before any
 /// git run (Windows; Unix has no such name).
 #[tokio::test]
@@ -1844,6 +1925,48 @@ async fn no_run_can_start_a_transport() {
         assert!(stderr.contains("not allowed"), "{remote}: {stderr}");
     }
     markers.assert_none_ran("a fetch started a program");
+}
+
+/// Issue #451: each git run gets the hooks path of `platform::no_hooks_dir`.
+/// On Unix that is `/dev/null`. On Windows each run gets its own folder in
+/// the temporary folder (never `/dev/null`, which Git for Windows reads
+/// below its install folder), and the folder is gone after the run.
+#[tokio::test]
+async fn each_git_run_gets_a_hooks_path_that_holds_no_hook() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let bin = f.fake_git();
+    let git = f.runner(&[], Some(&bin));
+    let plan = f.plan(&repo, "impl", None);
+    git.ensure(&plan, true).await.unwrap();
+    git.status(&plan).await.unwrap();
+    git.remove(&plan, false).await.unwrap();
+    let log = std::fs::read_to_string(bin.join("git.log")).unwrap();
+    let fixed = platform::no_hooks_dir().unwrap();
+    let mut paths = Vec::new();
+    for line in log.lines() {
+        let args = line.split('|').next().unwrap();
+        let (_, rest) = args.split_once("-c core.hooksPath=").expect(args);
+        let end = [" -c ", " -C "]
+            .iter()
+            .filter_map(|next| rest.find(next))
+            .min()
+            .expect(args);
+        paths.push(PathBuf::from(&rest[..end]));
+    }
+    assert!(paths.len() > 5, "{log}");
+    if fixed.path() == Path::new(platform::NULL_DEVICE) {
+        assert!(paths.iter().all(|path| path == fixed.path()), "{paths:?}");
+        return;
+    }
+    let temp = std::env::temp_dir();
+    for path in &paths {
+        assert_ne!(path, Path::new("/dev/null"));
+        assert_eq!(path.parent(), Some(temp.as_path()), "{}", path.display());
+        assert!(!path.exists(), "{} stays after the run", path.display());
+    }
+    let unique: std::collections::BTreeSet<&PathBuf> = paths.iter().collect();
+    assert_eq!(unique.len(), paths.len(), "{paths:?}");
 }
 
 /// A `git` script that writes the names of its `GIT_*` variables and its
