@@ -9,6 +9,7 @@ import {
   headLines,
   MAX_SHOWN_TURNS,
   permissionText,
+  RESULT_HEAD_CHARS,
   RESULT_LIMIT,
   rowsOf,
   SUMMARY_LIMIT,
@@ -190,9 +191,31 @@ describe("the summary of a tool call", () => {
 
 describe("the first lines of a result", () => {
   test("gives at most the count, and the count of the other lines", () => {
-    expect(headLines("a\nb", 5)).toEqual({ head: "a\nb", more: 0 });
-    expect(headLines("1\n2\n3\n4\n5\n6\n7", 5)).toEqual({ head: "1\n2\n3\n4\n5", more: 2 });
+    expect(headLines("a\nb", 5)).toEqual({ head: "a\nb", more: 0, rest: 0 });
+    expect(headLines("1\n2\n3\n4\n5\n6\n7", 5)).toEqual({
+      head: "1\n2\n3\n4\n5",
+      more: 2,
+      rest: 4,
+    });
     // A last line break is no line.
-    expect(headLines("1\n2\n3\n4\n5\n", 5)).toEqual({ head: "1\n2\n3\n4\n5\n", more: 0 });
+    expect(headLines("1\n2\n3\n4\n5\n", 5)).toEqual({
+      head: "1\n2\n3\n4\n5\n",
+      more: 0,
+      rest: 0,
+    });
+  });
+
+  // Review P3-5 of PR #470.
+  test("one long line also folds, at RESULT_HEAD_CHARS, and a surrogate pair is not cut", () => {
+    const long = "x".repeat(RESULT_HEAD_CHARS + 50);
+    expect(headLines(long, 5)).toEqual({
+      head: "x".repeat(RESULT_HEAD_CHARS),
+      more: 0,
+      rest: 50,
+    });
+    const emoji = `${"x".repeat(RESULT_HEAD_CHARS - 1)}\u{1F600}tail`;
+    const { head } = headLines(emoji, 5);
+    expect(head).toBe("x".repeat(RESULT_HEAD_CHARS - 1));
+    expect(headLines("x".repeat(RESULT_HEAD_CHARS), 5).rest).toBe(0);
   });
 });

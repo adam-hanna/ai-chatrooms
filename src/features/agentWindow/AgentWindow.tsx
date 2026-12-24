@@ -10,13 +10,26 @@
 // the bottom in view. When the user scrolls up, the view stays, and "Jump to
 // newest" shows the count of rows that came. "Load older turns" at the top
 // reads the page before the first turn, and the view keeps its place.
+//
+// The place of the reader. WebKit has no CSS scroll anchoring, so the view
+// keeps the place itself. After "Load older turns", the old first turn stays
+// at the same height in the view: the view measures that turn, not the
+// total height (turns can also leave at the bottom). While the view does not
+// follow, the first shown row of each turn stays: new rows only come below.
+//
+// The cost of a render. A text activity comes each 50 ms while the agent
+// writes. Only the turn of the live tail renders again: `TurnBlock` is a
+// `memo`, its rows parse once for each change of the rows, and the clock of
+// the turn lines changes once a minute.
 
 import {
   type JSX,
+  memo,
   useCallback,
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -53,6 +66,9 @@ import "./agentWindow.css";
 /** The distance from the bottom, in pixels, that still counts as "at the bottom". */
 export const BOTTOM_SLACK = 32;
 
+/** The time between two changes of the clock of the turn lines, in milliseconds. */
+export const CLOCK_STEP_MS = 60_000;
+
 /** The texts of the window that a test reads. */
 export const TEXTS = {
   removed: "This agent was removed.",
@@ -63,7 +79,34 @@ export const TEXTS = {
   noTurns: "This agent has no turns yet.",
   reading: "Reading the history…",
   firstTurn: "The first turn of the agent.",
+  turnEnded: "The turn ended.",
+  turnStarted: "A new turn started.",
 } as const;
+
+/** The text that the status line says for `count` new rows. */
+export function newRowsText(count: number): string {
+  return `${count} new ${count === 1 ? "row" : "rows"}.`;
+}
+
+/** The current time, changed at most once each `CLOCK_STEP_MS`. */
+function useClock(): Date {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), CLOCK_STEP_MS);
+    return () => window.clearInterval(timer);
+  }, []);
+  return now;
+}
+
+/** The top of the turn `turnId` in the scroll box, in pixels from the top of the box. */
+function turnTop(box: HTMLElement, turnId: string): number | null {
+  for (const element of box.querySelectorAll<HTMLElement>("[data-turn]")) {
+    if (element.dataset.turn === turnId) {
+      return element.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    }
+  }
+  return null;
+}
 
 const ROOM_STATE_TEXT: Record<RoomState, string> = {
   running: "running",
@@ -103,9 +146,10 @@ function AgentWindowView(props: {
 }): JSX.Element {
   const { state, controller } = props;
   const body = useRef<HTMLElement>(null);
-  // The scroll height and position before "Load older turns" put turns at
-  // the top: the view moves down by the new height, so that it stays.
-  const anchor = useRef<{ height: number; top: number; first: string | undefined } | null>(null);
+  // The old first turn and its top in the box before "Load older turns".
+  // Each render until the load ends puts that turn back at that top.
+  // `done`: the load ended; the next layout clears the anchor.
+  const anchor = useRef<{ turnId: string; top: number; done: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
   const [olderFailure, setOlderFailure] = useState<string | null>(null);
   // `null`: the shown turns follow the newest ones. A number: the index of
@@ -130,22 +174,22 @@ function AgentWindowView(props: {
     }
   }, [controller]);
 
-  // After each change: keep the bottom in view, or keep the place after
-  // older turns came at the top.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: runs after each change of the shown rows.
+  // After each render: keep the place of the reader after older turns came
+  // at the top, or keep the bottom in view.
   useLayoutEffect(() => {
     const element = body.current;
     if (element === null) return;
     const saved = anchor.current;
-    if (saved !== null && state.turns[0]?.id !== saved.first) {
-      anchor.current = null;
-      element.scrollTop = saved.top + (element.scrollHeight - saved.height);
+    if (saved !== null) {
+      const top = turnTop(element, saved.turnId);
+      if (top !== null && top !== saved.top) element.scrollTop += top - saved.top;
+      if (saved.done) anchor.current = null;
       return;
     }
     if (state.follow) {
       element.scrollTop = element.scrollHeight;
     }
-  }, [state.turns, state.liveTail, state.follow, start]);
+  });
 
   function jump(): void {
     setWindowStart(null);
@@ -157,19 +201,19 @@ function AgentWindowView(props: {
   async function loadOlder(): Promise<void> {
     if (loading) return;
     const element = body.current;
+    const first = shown[0]?.id;
+    const top = element === null || first === undefined ? null : turnTop(element, first);
     anchor.current =
-      element === null
-        ? null
-        : { height: element.scrollHeight, top: element.scrollTop, first: state.turns[0]?.id };
+      first === undefined || top === null ? null : { turnId: first, top, done: false };
     setLoading(true);
     setOlderFailure(null);
     try {
       await controller.loadOlder();
       setWindowStart(0);
     } catch (reason: unknown) {
-      anchor.current = null;
       setOlderFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
     } finally {
+      if (anchor.current !== null) anchor.current.done = true;
       setLoading(false);
     }
   }
@@ -186,8 +230,9 @@ function AgentWindowView(props: {
 
   const tail = state.liveTail;
   const tailTurnShown = tail !== null && shown.some((turn) => turn.id === tail.turnId);
-  const now = new Date();
+  const now = useClock();
   const header = state.header;
+  const said = useStatusText(state);
 
   return (
     <div className="agent-window">
@@ -215,10 +260,15 @@ function AgentWindowView(props: {
           </button>
         </div>
       )}
+      <p className="agent-window-status" role="status">
+        {said}
+      </p>
       <main
         className="agent-window-body"
         ref={body}
         onScroll={onScroll}
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: the scroll box of the history takes the keys of the keyboard from the first focus (WebKit).
+        tabIndex={0}
         aria-label={header === null ? "History" : `History of ${header.member.name}`}
       >
         <div className="agent-window-older">
@@ -263,6 +313,7 @@ function AgentWindowView(props: {
                   <TurnBlock
                     turn={turn}
                     now={now}
+                    follow={state.follow}
                     tail={tail !== null && tail.turnId === turn.id ? tail.text : null}
                   />
                 </li>
@@ -288,6 +339,33 @@ function AgentWindowView(props: {
       )}
     </div>
   );
+}
+
+/**
+ * The text of the polite status line: it changes only when a row comes, a
+ * turn ends or a new turn starts, never for each part of the live text.
+ */
+function useStatusText(state: AgentWindowState): string {
+  const newest = state.turns.at(-1);
+  const id = newest?.id ?? null;
+  const rows = newest?.events.length ?? 0;
+  const ended = newest !== undefined && newest.endedAt !== null;
+  const last = useRef<{ id: string | null; rows: number; ended: boolean } | null>(null);
+  const [said, setSaid] = useState("");
+  useEffect(() => {
+    const before = last.current;
+    last.current = { id, rows, ended };
+    // The first page and an empty list say nothing.
+    if (before === null || before.id === null || id === null) return;
+    if (id !== before.id) {
+      setSaid(TEXTS.turnStarted);
+    } else if (ended && !before.ended) {
+      setSaid(TEXTS.turnEnded);
+    } else if (rows > before.rows) {
+      setSaid(newRowsText(rows - before.rows));
+    }
+  }, [id, rows, ended]);
+  return said;
 }
 
 /** The header: the member, its state, its room, and Stop turn. */
@@ -373,17 +451,32 @@ function LiveTail(props: { text: string }): JSX.Element {
  * One turn: a line with the trigger, the state, the time and the usage; the
  * turn input folded; the rows in the look of a terminal. A turn with more
  * than `ROW_STEP` rows shows its newest rows, and "Show earlier rows" adds
- * the ones before them.
+ * the ones before them. While the view does not follow (`follow` false),
+ * the first shown row stays, so that new rows come only below it.
  */
-function TurnBlock(props: { turn: TranscriptTurn; now: Date; tail: string | null }): JSX.Element {
+const TurnBlock = memo(function TurnBlock(props: {
+  turn: TranscriptTurn;
+  now: Date;
+  follow: boolean;
+  tail: string | null;
+}): JSX.Element {
   const { turn } = props;
   const id = useId();
-  const rows = rowsOf(turn.events);
+  const rows = useMemo(() => rowsOf(turn.events), [turn.events]);
   const [count, setCount] = useState(ROW_STEP);
-  const hidden = Math.max(0, rows.length - count);
+  const [frozenFrom, setFrozenFrom] = useState<number | null>(null);
+  const newestFrom = Math.max(0, rows.length - count);
+  // State from the last render: the first shown row when the follow stopped.
+  if (!props.follow && frozenFrom === null) setFrozenFrom(newestFrom);
+  if (props.follow && frozenFrom !== null) setFrozenFrom(null);
+  const hidden = props.follow ? newestFrom : (frozenFrom ?? newestFrom);
   const usage = usageText(turn);
+  function showEarlier(): void {
+    setCount((value) => value + ROW_STEP);
+    if (!props.follow) setFrozenFrom(Math.max(0, hidden - ROW_STEP));
+  }
   return (
-    <section className={`agent-turn agent-turn-${turn.state}`} aria-labelledby={`${id}-title`}>
+    <article className={`agent-turn agent-turn-${turn.state}`} aria-labelledby={`${id}-title`}>
       <h2 id={`${id}-title`} className="agent-turn-title">
         {triggerLabel(turn.trigger)}
         <span className="agent-turn-facts">
@@ -400,11 +493,7 @@ function TurnBlock(props: { turn: TranscriptTurn; now: Date; tail: string | null
         </Fold>
       )}
       {hidden > 0 && (
-        <button
-          type="button"
-          className="transcript-more"
-          onClick={() => setCount((value) => value + ROW_STEP)}
-        >
+        <button type="button" className="transcript-more" onClick={showEarlier}>
           Show earlier rows ({hidden} not shown)
         </button>
       )}
@@ -421,6 +510,6 @@ function TurnBlock(props: { turn: TranscriptTurn; now: Date; tail: string | null
         </ul>
       )}
       {props.tail !== null && <LiveTail text={props.tail} />}
-    </section>
+    </article>
   );
-}
+});

@@ -5,6 +5,21 @@
 // (`read_transcript`, `read_turn`); the live tail is the text of the
 // `member://activity` events that the supervisor did not write as a row yet.
 //
+// The live tail and the stored rows. The supervisor writes the `text` row of
+// a part of the text (`flush_text`) only before a row of another kind or the
+// end of the turn, and then sends the last joined text of that part, then the
+// activity of the other kind. Thus:
+//
+// - An activity of another kind seals the tail: its text is in the store.
+//   The next `text` activity starts a new tail.
+// - A read that gives a new `text` row as the last row of the turn, with no
+//   activity of another kind during the read, stored the text of the open
+//   tail: the tail clears, and each `text` activity of that turn is dropped
+//   until the next activity of another kind (`textStored`). So the late last
+//   text of the part does not start a tail that repeats the row.
+// - A read that gives a new `text` row before other rows (an older part)
+//   does not clear an open tail: the tail is the text of a later part.
+//
 // Pure functions: no React, no DOM and no call of the core.
 
 import type { ActivityEvent } from "../../bindings/ActivityEvent";
@@ -22,7 +37,15 @@ export type AgentWindowState = {
   turns: TranscriptTurn[];
   fromStart: boolean;
   /** The text of the running turn that has no stored `text` row yet. */
-  liveTail: { turnId: string; text: string } | null;
+  liveTail: LiveTail | null;
+  /**
+   * The count of the activities of the member that are not `text`. A read
+   * takes it at its start: when it changed, an activity came during the
+   * read.
+   */
+  activitySeq: number;
+  /** The turn whose last `text` activities are in a stored row: they are dropped. */
+  textStored: string | null;
   /** `true`: new rows keep the newest row in view. */
   follow: boolean;
   /** The rows that came while `follow` was false. */
@@ -30,6 +53,12 @@ export type AgentWindowState = {
   gone: "removed" | "roomDeleted" | null;
   readError: CoreError | null;
 };
+
+/**
+ * The text of a running turn that the store does not have yet. `sealed`: an
+ * activity of another kind came after it, so its text is in the store.
+ */
+export type LiveTail = { turnId: string; text: string; sealed: boolean };
 
 /** The count of newest turns that a follow read takes (section 4.2). */
 export const FOLLOW_PAGE = 5;
@@ -44,6 +73,8 @@ export function initialAgentWindowState(memberId: string): AgentWindowState {
     turns: [],
     fromStart: false,
     liveTail: null,
+    activitySeq: 0,
+    textStored: null,
     follow: true,
     unseen: 0,
     gone: null,
@@ -65,11 +96,18 @@ export type AgentWindowAction =
    * first read, or a follow read that does not join the turns that the
    * window has). Else the page is merged by turn ID.
    */
-  | { type: "page"; turns: TranscriptTurn[]; fromStart: boolean; replace: boolean }
+  | {
+      type: "page";
+      turns: TranscriptTurn[];
+      fromStart: boolean;
+      replace: boolean;
+      /** `activitySeq` at the start of the read. */
+      seq: number;
+    }
   /** The page before the turn `before` ("Load older turns"). */
   | { type: "older"; turns: TranscriptTurn[]; before: string; fromStart: boolean }
   /** The answer of `read_turn`: the turn with its rows after the last known row. */
-  | { type: "turn"; turn: TranscriptTurn }
+  | { type: "turn"; turn: TranscriptTurn; seq: number }
   /** `member://activity` of the member. */
   | { type: "activity"; activity: ActivityEvent }
   | { type: "follow"; follow: boolean }
@@ -86,19 +124,46 @@ export function lastIdx(turn: TranscriptTurn): number | null {
 
 /**
  * Tells if a page of the newest turns joins the list `turns` with no gap:
- * the list is empty, the page has fewer turns than asked for (so it holds
- * each turn of the member), or the oldest turn of the page is in the list.
+ * the page has fewer turns than asked for (so it holds each turn of the
+ * member), or the oldest turn of the page is in the list. A full page does
+ * not join an empty list: older turns can exist before it.
  */
 export function joins(
   turns: readonly TranscriptTurn[],
   page: readonly TranscriptTurn[],
   limit: number,
 ): boolean {
-  if (turns.length === 0 || page.length < limit) {
+  if (page.length < limit) {
     return true;
   }
   const oldest = page[0];
   return oldest === undefined || turns.some((turn) => turn.id === oldest.id);
+}
+
+/** Tells if two rows are equal. */
+function sameEvent(a: TranscriptEvent, b: TranscriptEvent): boolean {
+  return a.idx === b.idx && a.kind === b.kind && a.payload === b.payload;
+}
+
+/** Tells if two turns are equal: each value and each row. */
+export function sameTurn(a: TranscriptTurn, b: TranscriptTurn): boolean {
+  return (
+    a.id === b.id &&
+    a.trigger === b.trigger &&
+    a.state === b.state &&
+    a.input === b.input &&
+    a.contextTokens === b.contextTokens &&
+    a.inputTokens === b.inputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.startedAt === b.startedAt &&
+    a.endedAt === b.endedAt &&
+    a.sessionStart === b.sessionStart &&
+    a.events.length === b.events.length &&
+    a.events.every((event, index) => {
+      const other = b.events[index];
+      return other !== undefined && sameEvent(event, other);
+    })
+  );
 }
 
 /** The rows of `older` and `newer` together, in `idx` order, one row for each `idx` (the newer wins). */
@@ -112,53 +177,97 @@ function mergeEvents(
   return [...byIdx.values()].sort((a, b) => a.idx - b.idx);
 }
 
-/** The result of a merge: the new list, the count of new rows, and the new `text` rows by turn. */
-type Merged = { turns: TranscriptTurn[]; added: number; newText: Set<string> };
+/**
+ * The result of a merge: the new list (the same array when nothing
+ * changed), the count of new rows, the turns with a new `text` row, and the
+ * turns whose last row is a new `text` row.
+ */
+type Merged = {
+  turns: TranscriptTurn[];
+  added: number;
+  newText: Set<string>;
+  lastText: Set<string>;
+};
+
+/** Adds the counts of the new rows of `turn` (`old`: the turn of the list) to `merged`. */
+function countFresh(merged: Merged, turn: TranscriptTurn, old: TranscriptTurn | undefined): void {
+  const known = new Set(old?.events.map((event) => event.idx) ?? []);
+  const fresh = turn.events.filter((event) => !known.has(event.idx));
+  merged.added += fresh.length;
+  if (fresh.some((event) => event.kind === "text")) merged.newText.add(turn.id);
+}
 
 /**
  * Merges turns that a read gave into the list: a turn that the list has gets
- * the newer values and the union of the rows; a new turn goes at the end.
+ * the newer values and the union of the rows; a new turn goes at the end. A
+ * turn that does not change keeps its object, and a merge that changes
+ * nothing gives the same array, so that the view renders nothing again.
  */
-function mergeTurns(list: readonly TranscriptTurn[], incoming: readonly TranscriptTurn[]): Merged {
-  const turns = [...list];
-  const at = new Map(turns.map((turn, index) => [turn.id, index]));
-  let added = 0;
-  const newText = new Set<string>();
+function mergeTurns(list: TranscriptTurn[], incoming: readonly TranscriptTurn[]): Merged {
+  const merged: Merged = { turns: list, added: 0, newText: new Set(), lastText: new Set() };
+  let turns: TranscriptTurn[] | null = null;
+  const at = new Map(list.map((turn, index) => [turn.id, index]));
   for (const turn of incoming) {
+    const current = turns ?? list;
     const index = at.get(turn.id);
-    const old = index === undefined ? undefined : turns[index];
-    const known = new Set(old?.events.map((event) => event.idx) ?? []);
-    const fresh = turn.events.filter((event) => !known.has(event.idx));
-    added += fresh.length;
-    if (fresh.some((event) => event.kind === "text")) newText.add(turn.id);
-    if (index === undefined || old === undefined) {
+    const old = index === undefined ? undefined : current[index];
+    countFresh(merged, turn, old);
+    const next =
+      old === undefined
+        ? { ...turn, events: mergeEvents([], turn.events) }
+        : { ...turn, events: mergeEvents(old.events, turn.events) };
+    const last = next.events.at(-1);
+    if (
+      last !== undefined &&
+      last.kind === "text" &&
+      !(old?.events.some((event) => event.idx === last.idx) ?? false)
+    ) {
+      merged.lastText.add(turn.id);
+    }
+    if (old !== undefined && index !== undefined && sameTurn(old, next)) continue;
+    turns ??= [...list];
+    if (index === undefined) {
       at.set(turn.id, turns.length);
-      turns.push({ ...turn, events: mergeEvents([], turn.events) });
+      turns.push(next);
     } else {
-      turns[index] = { ...turn, events: mergeEvents(old.events, turn.events) };
+      turns[index] = next;
     }
   }
-  return { turns, added, newText };
+  merged.turns = turns ?? list;
+  return merged;
 }
 
-/** The state after a merge: the list, the count of unseen rows, and the live tail. */
-function afterMerge(state: AgentWindowState, merged: Merged): AgentWindowState {
+/**
+ * The state after a merge: the list, the count of unseen rows, and the live
+ * tail (the rules at the top of this file). `quiet`: no activity of another
+ * kind came during the read.
+ */
+function afterMerge(state: AgentWindowState, merged: Merged, quiet: boolean): AgentWindowState {
   const tail = state.liveTail;
   let liveTail = tail;
   if (tail !== null) {
     const turn = merged.turns.find((item) => item.id === tail.turnId);
-    // A new stored `text` row holds the text of the tail; a turn that ended
-    // has no tail.
-    if (merged.newText.has(tail.turnId) || (turn !== undefined && turn.endedAt !== null)) {
-      liveTail = null;
-    }
+    const ended = turn !== undefined && turn.endedAt !== null;
+    const stored =
+      merged.newText.has(tail.turnId) &&
+      (tail.sealed || (quiet && merged.lastText.has(tail.turnId)));
+    if (ended || stored) liveTail = null;
   }
-  return {
-    ...state,
-    turns: merged.turns,
-    liveTail,
-    unseen: state.follow ? 0 : state.unseen + merged.added,
-  };
+  const newest = merged.turns.at(-1);
+  const textStored =
+    quiet && newest !== undefined && newest.endedAt === null && merged.lastText.has(newest.id)
+      ? newest.id
+      : state.textStored;
+  const unseen = state.follow ? 0 : state.unseen + merged.added;
+  if (
+    merged.turns === state.turns &&
+    liveTail === state.liveTail &&
+    textStored === state.textStored &&
+    unseen === state.unseen
+  ) {
+    return state;
+  }
+  return { ...state, turns: merged.turns, liveTail, textStored, unseen };
 }
 
 function goneOf(state: AgentWindowState, member: MemberView): AgentWindowState["gone"] {
@@ -190,14 +299,22 @@ export function reduceAgentWindow(
     case "roomDeleted":
       return { ...state, gone: "roomDeleted", liveTail: null };
     case "page": {
+      const quiet = action.seq === state.activitySeq;
+      let next: AgentWindowState;
       if (action.replace) {
-        return {
-          ...afterMerge({ ...state, turns: [] }, mergeTurns([], action.turns)),
-          fromStart: action.fromStart,
-          readError: null,
-        };
+        const fresh = mergeTurns([], action.turns);
+        const same =
+          fresh.turns.length === state.turns.length &&
+          fresh.turns.every((turn, index) => {
+            const old = state.turns[index];
+            return old !== undefined && sameTurn(old, turn);
+          });
+        next = same ? state : afterMerge({ ...state, turns: [] }, fresh, quiet);
+        if (next.fromStart !== action.fromStart) next = { ...next, fromStart: action.fromStart };
+      } else {
+        next = afterMerge(state, mergeTurns(state.turns, action.turns), quiet);
       }
-      return { ...afterMerge(state, mergeTurns(state.turns, action.turns)), readError: null };
+      return next.readError === null ? next : { ...next, readError: null };
     }
     case "older": {
       if (state.turns[0]?.id !== action.before) return state;
@@ -209,29 +326,42 @@ export function reduceAgentWindow(
       // Only a turn that the list has: a turn that is not there comes with
       // the next read of the newest turns, in its place.
       if (!state.turns.some((turn) => turn.id === action.turn.id)) return state;
-      return afterMerge(state, mergeTurns(state.turns, [action.turn]));
+      return afterMerge(
+        state,
+        mergeTurns(state.turns, [action.turn]),
+        action.seq === state.activitySeq,
+      );
     }
     case "activity": {
       const event = action.activity;
       if (event.memberId !== state.memberId || state.gone === "roomDeleted") return state;
-      if (event.kind === "turn_started") {
-        return state.liveTail === null ? state : { ...state, liveTail: null };
+      if (event.kind !== "text") {
+        // The text before this activity is in the store.
+        const tail = state.liveTail;
+        let liveTail = tail;
+        if (event.kind === "turn_started") {
+          liveTail = null;
+        } else if (
+          tail !== null &&
+          !tail.sealed &&
+          (event.turnId === null || tail.turnId === event.turnId)
+        ) {
+          liveTail = { ...tail, sealed: true };
+        }
+        return { ...state, activitySeq: state.activitySeq + 1, liveTail, textStored: null };
       }
-      if (
-        event.kind !== "text" ||
-        event.turnId === null ||
-        event.text === null ||
-        event.text.length === 0
-      ) {
+      if (event.turnId === null || event.text === null || event.text.length === 0) {
         return state;
       }
+      if (state.textStored === event.turnId) return state;
       const ended = state.turns.find((turn) => turn.id === event.turnId)?.endedAt;
       if (ended !== undefined && ended !== null) return state;
+      const tail = state.liveTail;
       const text =
-        state.liveTail !== null && state.liveTail.turnId === event.turnId
-          ? state.liveTail.text + event.text
+        tail !== null && tail.turnId === event.turnId && !tail.sealed
+          ? tail.text + event.text
           : event.text;
-      return { ...state, liveTail: { turnId: event.turnId, text } };
+      return { ...state, liveTail: { turnId: event.turnId, text, sealed: false } };
     }
     case "follow":
       if (state.follow === action.follow && (!action.follow || state.unseen === 0)) return state;

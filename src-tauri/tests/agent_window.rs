@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
 use ai_chatrooms::commands::{
-    self, AGENT_WINDOW_COMMAND_NAMES, NO_SUCH_TURN, NOT_AN_AGENT, OTHER_MEMBER, UNKNOWN_WINDOW,
+    self, AGENT_WINDOW_COMMAND_NAMES, NO_SUCH_TURN, NOT_AN_AGENT, OTHER_MEMBER, OpeningWindows,
+    UNKNOWN_WINDOW,
 };
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
@@ -29,7 +30,7 @@ use ai_chatrooms::process::ProcessManager;
 use ai_chatrooms::state::{Core, CoreParts, CoreState};
 use ai_chatrooms::store::{self, NewTurn, Store};
 use ai_chatrooms::supervisor::supervisor_channel;
-use ai_chatrooms::{MAIN_WINDOW, RunAction, run_action};
+use ai_chatrooms::{MAIN_WINDOW, RunAction, on_run_event};
 use serde_json::{Value, json};
 use tauri::ipc::InvokeBody;
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
@@ -453,6 +454,35 @@ fn open_agent_window_twice_makes_one_window() {
     assert_eq!(agents, [format!("agent-{GONE}"), format!("agent-{IMPL}")]);
 }
 
+/// Review P3-1 of PR #470: a call that comes while another call builds the
+/// same window makes no second window. Tauri adds a window to its map only
+/// after the main thread made it; the mock runtime makes windows at once,
+/// so this test holds the claim of the first call itself.
+#[test]
+fn an_open_while_the_same_window_opens_makes_no_second_window() {
+    let harness = Harness::new();
+    harness.app.manage(OpeningWindows::default());
+    let opening = harness.app.state::<OpeningWindows>();
+    let label = format!("agent-{IMPL}");
+    let claim = opening.claim(&label).unwrap();
+    let answer = invoke(
+        &harness.main,
+        "open_agent_window",
+        json!({ "memberId": IMPL }),
+    );
+    assert_eq!(answer, Ok(Value::Null));
+    assert!(harness.app.get_webview_window(&label).is_none());
+    // After the build, an open makes or focuses the window.
+    drop(claim);
+    invoke(
+        &harness.main,
+        "open_agent_window",
+        json!({ "memberId": IMPL }),
+    )
+    .unwrap();
+    assert!(harness.app.get_webview_window(&label).is_some());
+}
+
 /// The ACL gives `open_agent_window` to the main window only.
 #[test]
 fn an_agent_window_cannot_open_a_window() {
@@ -545,26 +575,44 @@ fn read_transcript_fills_session_start() {
 
 /// Section 3.4: a close of the main window asks for the exit of the app.
 /// The mock runtime sends the real `CloseRequested` event; the handler of
-/// the run loop is [`run_action`]. A close of an agent window changes
-/// nothing.
+/// the run loop is [`on_run_event`], the handler of `run`. A close of an
+/// agent window changes nothing.
+///
+/// The mock runtime has no exit, so the `exit` function of this test closes
+/// the last window, as the exit of the app does. When the exit rule breaks,
+/// that window stays and `app.run` does not return: a watchdog thread then
+/// closes each window after a time limit, and the test fails.
 #[test]
 fn a_close_of_the_main_window_asks_for_the_exit_and_an_agent_close_does_not() {
+    const LIMIT: Duration = Duration::from_secs(5);
     let app = app();
     let seen: Arc<Mutex<Vec<(String, RunAction)>>> = Arc::default();
     let record = Arc::clone(&seen);
-    let (done_tx, done_rx) = mpsc::channel();
+    let exits = Arc::new(Mutex::new(Vec::<&str>::new()));
+    let exits_seen = Arc::clone(&exits);
+    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&timed_out);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let watchdog_handle = app.handle().clone();
+    let watchdog = std::thread::spawn(move || {
+        if done_rx.recv_timeout(LIMIT).is_err() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            for window in watchdog_handle.webview_windows().into_values() {
+                let _ = window.close();
+            }
+        }
+    });
     app.run(move |handle, event| {
-        let action = run_action(&event);
-        let name = match &event {
+        if matches!(event, tauri::RunEvent::Ready) {
             // The setup made the main window of `tauri.conf.json`. An agent
             // window closes first, then the main window.
-            tauri::RunEvent::Ready => {
-                let agent = window(handle, "agent-m1");
-                window(handle, "agent-m2");
-                agent.close().unwrap();
-                window(handle, MAIN_WINDOW).close().unwrap();
-                return;
-            }
+            let agent = window(handle, "agent-m1");
+            window(handle, "agent-m2");
+            agent.close().unwrap();
+            window(handle, MAIN_WINDOW).close().unwrap();
+            return;
+        }
+        let name = match &event {
             tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::CloseRequested { .. },
@@ -574,19 +622,27 @@ fn a_close_of_the_main_window_asks_for_the_exit_and_an_agent_close_does_not() {
             tauri::RunEvent::Exit => "exit".to_owned(),
             _ => return,
         };
+        let action = on_run_event(
+            &event,
+            || {
+                exits_seen.lock().unwrap().push("exit");
+                if let Some(window) = handle.get_webview_window("agent-m2") {
+                    window.close().unwrap();
+                }
+            },
+            || exits_seen.lock().unwrap().push("shutdown"),
+        );
         record.lock().unwrap().push((name, action));
-        // The mock runtime has no `exit`: close the last window, as the
-        // exit of the app does.
-        if action == RunAction::ExitApp
-            && let Some(window) = handle.get_webview_window("agent-m2")
-        {
-            window.close().unwrap();
-        }
         if matches!(event, tauri::RunEvent::Exit) {
             let _ = done_tx.send(());
         }
     });
-    done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    watchdog.join().unwrap();
+    assert!(
+        !timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "the close of the main window did not end the app within {LIMIT:?}: {:?}",
+        seen.lock().unwrap()
+    );
     assert_eq!(
         *seen.lock().unwrap(),
         [
@@ -597,4 +653,5 @@ fn a_close_of_the_main_window_asks_for_the_exit_and_an_agent_close_does_not() {
             ("exit".to_owned(), RunAction::Shutdown),
         ]
     );
+    assert_eq!(*exits.lock().unwrap(), ["exit", "shutdown", "shutdown"]);
 }

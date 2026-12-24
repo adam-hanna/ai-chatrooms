@@ -10,14 +10,27 @@
 // - `tool_call`, `tool_result`, `error` and `turn_completed` of a turn that
 //   the window has: read the rows of that turn after its last row
 //   (`read_turn`).
-// - `turn_started`, each `member://changed` of the member, `core://resync`,
-//   an activity of a turn that the window does not have, and a focus of the
-//   window: read the newest page (`read_transcript` of `FOLLOW_PAGE`
-//   turns), merge it by turn ID, then read the newest turn when it has not
-//   ended. A page that does not join the turns of the window (more than
-//   `FOLLOW_PAGE` new turns) is read again with `PAGE_LIMIT` turns, and
-//   when that also does not join, it replaces the list. So the window never
-//   misses a turn.
+// - `turn_started`, `core://resync`, an activity of a turn that the window
+//   does not have, and a focus of the window: read the newest page
+//   (`read_transcript` of `FOLLOW_PAGE` turns), merge it by turn ID, then
+//   read the newest turn when it has not ended. A page that does not join
+//   the turns of the window (more than `FOLLOW_PAGE` new turns) is read
+//   again with `PAGE_LIMIT` turns, and when that also does not join, it
+//   replaces the list. So the window never misses a turn.
+// - `member://changed` of the member (`readsAtChange`) comes at each change
+//   of the state and of the pending count, so it uses the cheapest read
+//   that cannot miss a turn:
+//   - The newest turn of the window has not ended: read only its rows after
+//     its last row (`read_turn`). This also gets a steered row and a
+//     permission row. When that read shows that the turn ended while the
+//     member is in a state of a turn, read the newest page: the next turn
+//     can have started.
+//   - Else, the state changed, or the member is in a state of a turn: read
+//     the newest page. A new turn always comes with a change of the state
+//     to `running` (and a lost `member://changed` gives a `core://resync`),
+//     so the window cannot miss it.
+//   - Else (only the pending count or the context changed, and no turn
+//     runs): read nothing. No row can have come.
 // - At most one read runs at a time. A signal during a read asks for one
 //   more read after it; many signals give one read.
 //
@@ -28,6 +41,8 @@
 // ends each read.
 
 import type { AgentHeader } from "../../bindings/AgentHeader";
+import type { MemberState } from "../../bindings/MemberState";
+import type { MemberView } from "../../bindings/MemberView";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { toCoreError } from "../../core/errors";
 import type { CoreEvent } from "../../core/events";
@@ -45,7 +60,10 @@ import {
 
 /** The calls of the core that the agent window makes. */
 export type AgentWindowApi = {
-  /** Listens to each event of the core. Resolves when each listener exists. */
+  /**
+   * Listens to the events of section 3.3 (`AGENT_WINDOW_EVENTS` of
+   * `api.ts`). Resolves when each listener exists.
+   */
   onCoreEvent(handler: (event: CoreEvent) => void): Promise<() => void>;
   getAgent(memberId: string): Promise<AgentHeader>;
   readTranscript(
@@ -74,6 +92,19 @@ export type AgentWindowController = {
 /** The activity kinds that come after the supervisor wrote a row of the turn. */
 const ROW_SIGNALS = new Set(["tool_call", "tool_result", "error", "turn_completed"]);
 
+/** The member states in which a turn can run or start. */
+const TURN_STATES: ReadonlySet<MemberState> = new Set<MemberState>([
+  "starting",
+  "running",
+  "needs_approval",
+  "compacting",
+]);
+
+/** Tells if the member can be in a turn. */
+function inTurn(member: MemberView | undefined): boolean {
+  return member !== undefined && TURN_STATES.has(member.state);
+}
+
 export function createAgentWindowController(
   memberId: string,
   api: AgentWindowApi,
@@ -94,6 +125,8 @@ export function createAgentWindowController(
   let wantHeader = false;
   let wantNewest = false;
   const wantTurns = new Set<string>();
+  /** The turns whose read comes from `member://changed`: see `readsAtChange`. */
+  const checkNext = new Set<string>();
 
   function dispatch(action: AgentWindowAction): void {
     const next = reduceAgentWindow(state, action);
@@ -163,17 +196,26 @@ export function createAgentWindowController(
   async function readNewest(): Promise<void> {
     try {
       if (!loaded) {
+        const seq = state.activitySeq;
         const page = await api.readTranscript(memberId, null, PAGE_LIMIT);
         if (isEnded()) return;
         loaded = true;
         // A turn read that waits now has its rows in the page.
         wantTurns.clear();
-        dispatch({ type: "page", turns: page, fromStart: page.length < PAGE_LIMIT, replace: true });
+        dispatch({
+          type: "page",
+          turns: page,
+          fromStart: page.length < PAGE_LIMIT,
+          replace: true,
+          seq,
+        });
       } else {
+        let seq = state.activitySeq;
         let page = await api.readTranscript(memberId, null, FOLLOW_PAGE);
         if (isEnded()) return;
         let limit = FOLLOW_PAGE;
         if (!joins(state.turns, page, limit)) {
+          seq = state.activitySeq;
           page = await api.readTranscript(memberId, null, PAGE_LIMIT);
           if (isEnded()) return;
           limit = PAGE_LIMIT;
@@ -184,6 +226,7 @@ export function createAgentWindowController(
           turns: page,
           fromStart: replace ? page.length < PAGE_LIMIT : state.fromStart,
           replace,
+          seq,
         });
         for (const turn of page) wantTurns.delete(turn.id);
       }
@@ -203,8 +246,16 @@ export function createAgentWindowController(
       return;
     }
     try {
+      const seq = state.activitySeq;
       const rows = await api.readTurn(memberId, turnId, lastIdx(turn));
-      if (!isEnded()) dispatch({ type: "turn", turn: rows });
+      if (isEnded()) return;
+      dispatch({ type: "turn", turn: rows, seq });
+      // `member://changed`: the turn ended, and the member can be in the
+      // next turn.
+      if (rows.endedAt !== null && checkNext.has(turnId)) {
+        checkNext.delete(turnId);
+        if (inTurn(state.header?.member)) wantNewest = true;
+      }
     } catch (reason: unknown) {
       // `invalid`: the turn is not a turn of this member, or its row is not
       // written yet. The next signal reads again.
@@ -245,10 +296,12 @@ export function createAgentWindowController(
         }
         return;
       }
-      case "member://changed":
+      case "member://changed": {
+        const before = state.header?.member;
         dispatch({ type: "member", member: event.payload });
-        askNewest();
+        readsAtChange(before, event.payload);
         return;
+      }
       case "room://changed":
         dispatch({ type: "room", room: event.payload });
         return;
@@ -263,6 +316,21 @@ export function createAgentWindowController(
         return;
       default:
         return;
+    }
+  }
+
+  /** The read at `member://changed` (the rules at the top of this file). */
+  function readsAtChange(before: MemberView | undefined, after: MemberView): void {
+    if (!loaded) {
+      askNewest();
+      return;
+    }
+    const newest = state.turns.at(-1);
+    if (newest !== undefined && newest.endedAt === null) {
+      checkNext.add(newest.id);
+      askTurn(newest.id);
+    } else if (before === undefined || before.state !== after.state || inTurn(after)) {
+      askNewest();
     }
   }
 

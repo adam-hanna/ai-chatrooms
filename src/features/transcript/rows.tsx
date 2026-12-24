@@ -221,12 +221,19 @@ function TerminalTool(props: { row: ToolRow }): JSX.Element {
  * and "+N lines" to unfold the rest of the stored result. A failed result is
  * red.
  */
+/** The text of the button that shows the rest of a result. */
+function moreText(lines: number, units: number): string {
+  if (lines > 0) return `+${lines} ${lines === 1 ? "line" : "lines"}`;
+  return `+${units} ${units === 1 ? "character" : "characters"}`;
+}
+
 function TerminalResult(props: { result: ToolResult }): JSX.Element {
   const { result } = props;
   const [open, setOpen] = useState(false);
-  const { head, more } = headLines(result.summary.text, RESULT_HEAD_LINES);
+  const { head, more, rest } = headLines(result.summary.text, RESULT_HEAD_LINES);
   const failed = result.ok === false;
-  const shown: Clip = open || more === 0 ? result.summary : { text: head, cut: 0 };
+  const folds = rest > 0;
+  const shown: Clip = open || !folds ? result.summary : { text: head, cut: 0 };
   return (
     <div className={`transcript-term-result${failed ? " transcript-term-failed" : ""}`}>
       <span className="transcript-term-mark" aria-hidden="true">
@@ -239,14 +246,14 @@ function TerminalResult(props: { result: ToolResult }): JSX.Element {
         ) : (
           <ClipBox clip={shown} />
         )}
-        {more > 0 && (
+        {folds && (
           <button
             type="button"
             className="transcript-fold-button"
             aria-expanded={open}
             onClick={() => setOpen(!open)}
           >
-            {open ? "Show fewer lines" : `+${more} ${more === 1 ? "line" : "lines"}`}
+            {open ? "Show less" : moreText(more, rest)}
           </button>
         )}
       </div>

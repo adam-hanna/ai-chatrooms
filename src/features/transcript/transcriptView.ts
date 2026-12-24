@@ -205,16 +205,30 @@ export function toolSummary(input: unknown): string {
 /** The count of lines of a tool result that show under its call (section 4.3). */
 export const RESULT_HEAD_LINES = 5;
 
+/** The most characters of the first lines of a tool result: one long line also folds. */
+export const RESULT_HEAD_CHARS = 600;
+
 /**
- * The first `count` lines of a text, and the count of the other lines. A
- * last line break does not count as a line.
+ * The first `count` lines of a text, at most `chars` UTF-16 units (a
+ * surrogate pair is not cut), the count of the other lines (`more`), and
+ * the count of the units that do not show (`rest`, 0 when the head is the
+ * full text). A last line break does not count as a line.
  */
-export function headLines(text: string, count: number): { head: string; more: number } {
+export function headLines(
+  text: string,
+  count: number,
+  chars: number = RESULT_HEAD_CHARS,
+): { head: string; more: number; rest: number } {
   const lines = text.replace(/\n$/, "").split("\n");
-  if (lines.length <= count) {
-    return { head: text, more: 0 };
+  let head = lines.length <= count ? text : lines.slice(0, count).join("\n");
+  const more = Math.max(0, lines.length - count);
+  if (head.length > chars) {
+    let end = chars;
+    const code = head.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    head = head.slice(0, end);
   }
-  return { head: lines.slice(0, count).join("\n"), more: lines.length - count };
+  return { head, more, rest: head === text ? 0 : text.length - head.length };
 }
 
 const BY_TEXT: Record<PermissionBy, string> = {

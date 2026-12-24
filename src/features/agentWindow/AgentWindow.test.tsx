@@ -2,11 +2,12 @@
 // 3.4, 4.2 and 4.3).
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { activity, member, ROOM_ID, summary, turn } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { AgentWindow, TEXTS } from "./AgentWindow";
+import { AgentWindow, newRowsText, TEXTS } from "./AgentWindow";
+import { PAGE_LIMIT } from "./state";
 import { FakeAgentCore, header, MEMBER_ID, row, textRow } from "./testing";
 import { UNKNOWN_WINDOW_TEXT, WindowRoot } from "./WindowRoot";
 
@@ -14,6 +15,7 @@ failOnConsoleErrors();
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 /** Renders the window and answers its first reads. */
@@ -62,7 +64,7 @@ describe("the history", () => {
     expect(screen.getByText(TEXTS.firstTurn)).toBeTruthy();
     expect(screen.getAllByText(TEXTS.newSession)).toHaveLength(2);
     expect(
-      screen.getAllByRole("region").map((box) => box.getAttribute("aria-labelledby") !== null),
+      screen.getAllByRole("article").map((box) => box.getAttribute("aria-labelledby") !== null),
     ).toHaveLength(3);
     expect(body().textContent).toContain("first answer");
     expect(body().textContent).toContain("third");
@@ -109,7 +111,7 @@ describe("the live follow", () => {
     const running = turn("t1", {
       state: "running",
       endedAt: null,
-      events: [textRow(0, "Looking.")],
+      events: [row(0, "tool_result", { id: "c0", ok: true, summary: "Looking." })],
     });
     const core = await open([running]);
     await settle(() => core.answer("readTurn", { ...running, events: [] }));
@@ -149,7 +151,10 @@ describe("the live follow", () => {
     expect(jump).toBeTruthy();
     // New rows come: the view stays where it is.
     await settle(() =>
-      core.emit({ name: "member://changed", payload: member(MEMBER_ID, { name: "impl" }) }),
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "turn_started", { turnId: "t2" }),
+      }),
     );
     await settle(() =>
       core.answer("readTranscript", [
@@ -168,7 +173,10 @@ describe("the live follow", () => {
     const core = await open([turn("t1")]);
     const box = sizeBox(1500, 200);
     await settle(() =>
-      core.emit({ name: "member://changed", payload: member(MEMBER_ID, { name: "impl" }) }),
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "turn_started", { turnId: "t2" }),
+      }),
     );
     await settle(() =>
       core.answer("readTranscript", [turn("t1"), turn("t2", { events: [textRow(0, "b")] })]),
@@ -207,5 +215,184 @@ describe("the header", () => {
     await settle(() => core.emit({ name: "room://deleted", payload: { roomId: ROOM_ID } }));
     expect(screen.getByText(TEXTS.roomDeleted)).toBeTruthy();
     expect(screen.queryByText(TEXTS.removed)).toBeNull();
+  });
+});
+
+/** The rows of a realistic turn: text, tool calls with inputs, results. */
+function busyRows(turnIndex: number, count: number) {
+  return Array.from({ length: count }, (_, idx) =>
+    idx % 3 === 0
+      ? textRow(idx, `Turn ${turnIndex}, part ${idx}: I read the code.`)
+      : idx % 3 === 1
+        ? row(idx, "tool_call", {
+            id: `c${idx}`,
+            name: "Bash",
+            input: { command: `cargo test part_${idx}`, description: "x".repeat(200) },
+          })
+        : row(idx, "tool_result", { id: `c${idx - 1}`, ok: true, summary: "ok\n".repeat(20) }),
+  );
+}
+
+// Review P2-1 of PR #470.
+describe("the cost of a render", () => {
+  test("a text activity with 50 turns loaded parses no row again", async () => {
+    const turns = Array.from({ length: PAGE_LIMIT }, (_, index) =>
+      turn(`t${index}`, { events: busyRows(index, 12) }),
+    );
+    const running = turn("t-run", {
+      state: "running",
+      endedAt: null,
+      events: [row(0, "tool_result", { id: "c0", ok: true, summary: "" })],
+    });
+    const core = await open([...turns.slice(1), running]);
+    await settle(() => core.answer("readTurn", { ...running, events: [] }));
+    const parse = vi.spyOn(JSON, "parse");
+    for (const part of ["Now ", "I ", "write."]) {
+      await settle(() =>
+        core.emit({
+          name: "member://activity",
+          payload: activity(MEMBER_ID, "text", { turnId: "t-run", text: part }),
+        }),
+      );
+    }
+    expect(body().querySelector(".agent-window-live")?.textContent).toBe("Now I write.");
+    expect(parse).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * A layout for jsdom: each turn is 100 px high, below a top part of 40 px,
+ * and the box scrolls by its `scrollTop`.
+ */
+function mockLayout(): HTMLElement {
+  const box = body();
+  const height = () => 40 + box.querySelectorAll("[data-turn]").length * 100;
+  Object.defineProperty(box, "scrollHeight", { configurable: true, get: height });
+  Object.defineProperty(box, "clientHeight", { configurable: true, get: () => 500 });
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    let top = 0;
+    if (this instanceof HTMLElement && this.dataset.turn !== undefined) {
+      const index = Array.prototype.indexOf.call(this.parentElement?.children ?? [], this);
+      top = 40 + index * 100 - box.scrollTop;
+    }
+    return {
+      top,
+      bottom: top + 100,
+      left: 0,
+      right: 0,
+      width: 0,
+      height: 100,
+      x: 0,
+      y: top,
+    } as DOMRect;
+  });
+  return box;
+}
+
+function topOf(turnId: string): number {
+  const element = body().querySelector(`[data-turn="${turnId}"]`);
+  if (element === null) throw new Error(`no turn ${turnId}`);
+  return element.getBoundingClientRect().top;
+}
+
+// Review P2-3 of PR #470.
+describe("the place of the reader", () => {
+  test("each Load older turns keeps the old first turn in its place, also past 150 turns", async () => {
+    const page = (from: number) =>
+      Array.from({ length: PAGE_LIMIT }, (_, index) => turn(`t${from + index}`));
+    const core = await open(page(1000));
+    const box = mockLayout();
+    // The user scrolls to the top: the view stops following.
+    box.scrollTop = 0;
+    await settle(() => fireEvent.scroll(box));
+    for (const from of [950, 900, 850, 800]) {
+      const first = `t${from + PAGE_LIMIT}`;
+      const before = topOf(first);
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: TEXTS.loadOlder })));
+      await settle(() => core.answer("readTranscript", page(from)));
+      expect(topOf(first), `after the load of ${from}`).toBe(before);
+    }
+  });
+
+  test("while the view does not follow, the first shown row of a running turn stays", async () => {
+    const rows = Array.from({ length: 100 }, (_, idx) => textRow(idx, `row ${idx}`));
+    const running = turn("t1", { state: "running", endedAt: null, events: rows });
+    const core = await open([running]);
+    await settle(() => core.answer("readTurn", { ...running, events: [] }));
+    const box = sizeBox(5000, 500);
+    box.scrollTop = 100;
+    await settle(() => fireEvent.scroll(box));
+    const firstRow = () => body().querySelector(".agent-turn-rows > li")?.textContent;
+    expect(firstRow()).toBe("row 0");
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "tool_call", { turnId: "t1", tool: "Bash" }),
+      }),
+    );
+    await settle(() =>
+      core.answer("readTurn", {
+        ...running,
+        events: [100, 101, 102].map((idx) => textRow(idx, `row ${idx}`)),
+      }),
+    );
+    expect(firstRow()).toBe("row 0");
+    expect(screen.queryByRole("button", { name: /Show earlier rows/ })).toBeNull();
+    // Following again shows the newest rows.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: /Jump to newest/ })));
+    expect(firstRow()).toBe("row 3");
+  });
+});
+
+// Review P3-6 of PR #470.
+describe("access", () => {
+  test("the history takes the keyboard from the first focus, and each turn is an article", async () => {
+    await open([turn("t1"), turn("t2")]);
+    expect(body().tabIndex).toBe(0);
+    expect(screen.queryAllByRole("region")).toHaveLength(0);
+    expect(screen.getAllByRole("article")).toHaveLength(2);
+  });
+
+  test("the status line says new rows and the end of a turn, not each part of the text", async () => {
+    const running = turn("t1", {
+      state: "running",
+      endedAt: null,
+      events: [row(0, "tool_result", { id: "c0", ok: true, summary: "" })],
+    });
+    const core = await open([running]);
+    await settle(() => core.answer("readTurn", { ...running, events: [] }));
+    const status = () =>
+      screen.getAllByRole("status").find((item) => item.classList.contains("agent-window-status"));
+    expect(status()?.textContent).toBe("");
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "tool_call", { turnId: "t1", tool: "Bash" }),
+      }),
+    );
+    await settle(() =>
+      core.answer("readTurn", {
+        ...running,
+        events: [row(1, "tool_call", { id: "c1", name: "Bash", input: { command: "ls" } })],
+      }),
+    );
+    expect(status()?.textContent).toBe(newRowsText(1));
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", { turnId: "t1", text: "streaming" }),
+      }),
+    );
+    expect(status()?.textContent).toBe(newRowsText(1));
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "turn_completed", { turnId: "t1" }),
+      }),
+    );
+    await settle(() =>
+      core.answer("readTurn", { ...running, state: "completed", endedAt: 9, events: [] }),
+    );
+    expect(status()?.textContent).toBe(TEXTS.turnEnded);
   });
 });

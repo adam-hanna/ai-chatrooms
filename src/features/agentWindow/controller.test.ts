@@ -7,7 +7,7 @@ import { CoreError } from "../../core/errors";
 import { activity, flushPromises, member, ROOM_ID, summary, turn } from "../../state/testing";
 import { type AgentWindowController, createAgentWindowController } from "./controller";
 import { FOLLOW_PAGE, PAGE_LIMIT } from "./state";
-import { FakeAgentCore, header, MEMBER_ID, textRow } from "./testing";
+import { FakeAgentCore, header, MEMBER_ID, row, textRow } from "./testing";
 
 /** A controller that listens and has its first header and page. */
 async function started(
@@ -151,12 +151,80 @@ describe("the live follow", () => {
     // Also the state change of the member reads the newest page.
     core.emit({
       name: "member://changed",
-      payload: member(MEMBER_ID, { name: "impl", state: "idle" }),
+      payload: member(MEMBER_ID, { name: "impl", state: "running" }),
     });
     await flushPromises();
     core.answer("readTranscript", [turn("t1"), turn("t2", { events: [textRow(0, "done")] })]);
     await flushPromises();
     expect(ids(controller)).toEqual(["t1", "t2"]);
+  });
+
+  // The review of PR #470: the cheapest read at `member://changed`.
+  test("member://changed with no change of the state and no running turn reads nothing", async () => {
+    const { core, controller } = await started();
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", pendingDeliveries: 3 }),
+    });
+    await flushPromises();
+    expect(core.waiting).toEqual([]);
+    expect(controller.getState().header?.member.pendingDeliveries).toBe(3);
+  });
+
+  test("member://changed while the newest turn runs reads only its new rows", async () => {
+    const running = turn("t1", { state: "running", endedAt: null, events: [textRow(0, "a")] });
+    const { core, controller } = await started([running]);
+    core.answer("readTurn", { ...running, events: [] });
+    await flushPromises();
+    // The pending count changes: a steered row can have come.
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", state: "running", pendingDeliveries: 1 }),
+    });
+    await flushPromises();
+    expect(core.waiting).toEqual([{ name: "readTurn", args: [MEMBER_ID, "t1", 0] }]);
+    core.answer("readTurn", { ...running, events: [row(1, "steered", { text: "urgent" })] });
+    await flushPromises();
+    expect(core.waiting).toEqual([]);
+    expect(controller.getState().turns[0]?.events).toHaveLength(2);
+  });
+
+  test("member://changed: a running turn that ended while the member runs on reads the newest page", async () => {
+    const running = turn("t1", { state: "running", endedAt: null });
+    const { core, controller } = await started([running]);
+    core.answer("readTurn", running);
+    await flushPromises();
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", state: "running", pendingDeliveries: 2 }),
+    });
+    await flushPromises();
+    core.answer("readTurn", { ...running, state: "completed", endedAt: 5 });
+    await flushPromises();
+    expect(core.waiting).toEqual([
+      { name: "readTranscript", args: [MEMBER_ID, null, FOLLOW_PAGE] },
+    ]);
+    core.answer("readTranscript", [
+      { ...running, state: "completed", endedAt: 5 },
+      turn("t2", { state: "running", endedAt: null }),
+    ]);
+    await flushPromises();
+    expect(ids(controller)).toEqual(["t1", "t2"]);
+  });
+
+  test("member://changed: a running turn that ended with the member idle reads nothing more", async () => {
+    const running = turn("t1", { state: "running", endedAt: null });
+    const { core } = await started([running]);
+    core.answer("readTurn", running);
+    await flushPromises();
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", state: "idle" }),
+    });
+    await flushPromises();
+    core.answer("readTurn", { ...running, state: "completed", endedAt: 5 });
+    await flushPromises();
+    expect(core.waiting).toEqual([]);
   });
 
   test("a page that does not join the window is read again with 50 turns", async () => {
@@ -176,7 +244,10 @@ describe("the live follow", () => {
 
   test("a full page that still does not join replaces the list", async () => {
     const { core, controller } = await started([turn("t0")]);
-    core.emit({ name: "member://changed", payload: member(MEMBER_ID, { name: "impl" }) });
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", state: "running" }),
+    });
     await flushPromises();
     const page = (count: number) => Array.from({ length: count }, (_, index) => turn(`n${index}`));
     core.answer("readTranscript", page(FOLLOW_PAGE));
@@ -230,7 +301,10 @@ describe("the live follow", () => {
 
   test("a failed read shows the error, and refresh reads again", async () => {
     const { core, controller } = await started();
-    core.emit({ name: "member://changed", payload: member(MEMBER_ID, { name: "impl" }) });
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", state: "running" }),
+    });
     await flushPromises();
     core.fail("readTranscript", new CoreError("database", "the database failed"));
     await flushPromises();

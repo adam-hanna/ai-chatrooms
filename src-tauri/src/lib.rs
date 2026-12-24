@@ -70,10 +70,8 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
-        Ok(app) => app.run(|app, event| match run_action(&event) {
-            RunAction::ExitApp => app.exit(0),
-            RunAction::Shutdown => shutdown(app),
-            RunAction::Nothing => {}
+        Ok(app) => app.run(|app, event| {
+            on_run_event(&event, || app.exit(0), || shutdown(app));
         }),
         Err(error) => {
             tracing::error!(%error, "the app did not start");
@@ -114,6 +112,20 @@ pub fn run_action(event: &RunEvent) -> RunAction {
         } if label == MAIN_WINDOW => RunAction::ExitApp,
         _ => RunAction::Nothing,
     }
+}
+
+/// The handler of the run loop of the app: runs `exit` for
+/// [`RunAction::ExitApp`] and `shutdown` for [`RunAction::Shutdown`]. `run`
+/// gives `AppHandle::exit(0)` and the shutdown of the core; a test gives
+/// its own functions, because the mock runtime has no exit.
+pub fn on_run_event(event: &RunEvent, exit: impl FnOnce(), shutdown: impl FnOnce()) -> RunAction {
+    let action = run_action(event);
+    match action {
+        RunAction::ExitApp => exit(),
+        RunAction::Shutdown => shutdown(),
+        RunAction::Nothing => {}
+    }
+    action
 }
 
 fn setup<R: Runtime>(app: &App<R>) {

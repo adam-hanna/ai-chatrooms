@@ -24,7 +24,7 @@ function run(
 const loaded = (turns = [turn("t1", { events: [textRow(0, "a")] })]): AgentWindowState =>
   run([
     { type: "header", header: header() },
-    { type: "page", turns, fromStart: true, replace: true },
+    { type: "page", turns, fromStart: true, replace: true, seq: 0 },
   ]);
 
 const text = (turnId: string, value: string) =>
@@ -36,12 +36,12 @@ describe("the live tail", () => {
       [text("t2", "Hello"), text("t2", ", world")],
       loaded([turn("t2", { endedAt: null, state: "running" })]),
     );
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "Hello, world" });
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "Hello, world", sealed: false });
   });
 
   test("starts again for another turn, and clears at turn_started", () => {
     let state = run([text("t2", "a"), text("t3", "b")], loaded([]));
-    expect(state.liveTail).toEqual({ turnId: "t3", text: "b" });
+    expect(state.liveTail).toEqual({ turnId: "t3", text: "b", sealed: false });
     state = reduceAgentWindow(state, {
       type: "activity",
       activity: activity(MEMBER_ID, "turn_started", { turnId: "t4" }),
@@ -50,17 +50,24 @@ describe("the live tail", () => {
   });
 
   test("clears when a read gives a new text row of its turn", () => {
-    const running = turn("t2", { endedAt: null, state: "running", events: [textRow(0, "a")] });
+    // The last row is no text row: the next text activity is new text.
+    const running = turn("t2", {
+      endedAt: null,
+      state: "running",
+      events: [row(0, "tool_result", { id: "c0", ok: true, summary: "" })],
+    });
     let state = run([text("t2", "partial")], loaded([running]));
     // A tool call row is no text row: the tail stays.
     state = reduceAgentWindow(state, {
       type: "turn",
       turn: { ...running, events: [row(1, "tool_call", { id: "c1", name: "Bash", input: {} })] },
+      seq: 0,
     });
     expect(state.liveTail?.text).toBe("partial");
     state = reduceAgentWindow(state, {
       type: "turn",
       turn: { ...running, events: [textRow(2, "partial and more")] },
+      seq: 0,
     });
     expect(state.liveTail).toBeNull();
     expect(state.turns[0]?.events.map((event) => event.idx)).toEqual([0, 1, 2]);
@@ -72,6 +79,7 @@ describe("the live tail", () => {
     state = reduceAgentWindow(state, {
       type: "turn",
       turn: { ...running, endedAt: 9, state: "completed" },
+      seq: 0,
     });
     expect(state.liveTail).toBeNull();
     // A late text activity of an ended turn makes no tail.
@@ -87,6 +95,135 @@ describe("the live tail", () => {
   });
 });
 
+// Review P3-3 of PR #470: the races of the live tail and the stored rows.
+describe("the live tail and the stored text rows", () => {
+  test("after the first page, a turn whose last row is text drops its late text", () => {
+    const stored = turn("t2", { endedAt: null, state: "running", events: [textRow(0, "Hello")] });
+    const state = run([text("t2", "lo")], loaded([stored]));
+    expect(state.textStored).toBe("t2");
+    expect(state.liveTail).toBeNull();
+  });
+
+  const running = turn("t2", {
+    endedAt: null,
+    state: "running",
+    events: [row(0, "tool_result", { id: "c0", ok: true, summary: "" })],
+  });
+  const other = (kind: "tool_call" | "tool_result") =>
+    ({ type: "activity", activity: activity(MEMBER_ID, kind, { turnId: "t2" }) }) as const;
+  const read = (events: ReturnType<typeof row>[], seq: number): AgentWindowAction => ({
+    type: "turn",
+    turn: { ...running, events },
+    seq,
+  });
+
+  test("a read that stores the text before its last activity drops that late activity", () => {
+    let state = run([text("t2", "Hello")], loaded([running]));
+    // The read gives the text row first, then the last joined text comes.
+    state = reduceAgentWindow(state, read([textRow(1, "Hello, world")], state.activitySeq));
+    expect(state.liveTail).toBeNull();
+    expect(state.textStored).toBe("t2");
+    state = reduceAgentWindow(state, text("t2", ", world"));
+    expect(state.liveTail).toBeNull();
+    // The activity of the tool call ends the part: new text makes a tail again.
+    state = run([other("tool_call"), text("t2", "Next")], state);
+    expect(state.textStored).toBeNull();
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "Next", sealed: false });
+  });
+
+  test("an activity of another kind seals the tail, and the next text starts a new tail", () => {
+    let state = run([text("t2", "part one"), other("tool_call")], loaded([running]));
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "part one", sealed: true });
+    state = reduceAgentWindow(state, text("t2", "part two"));
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "part two", sealed: false });
+  });
+
+  test("a read of an older part keeps the text of the part that streams now", () => {
+    let state = run(
+      [text("t2", "one"), other("tool_call"), other("tool_result"), text("t2", "two")],
+      loaded([running]),
+    );
+    state = reduceAgentWindow(
+      state,
+      read(
+        [
+          textRow(1, "one"),
+          row(2, "tool_call", { id: "c", name: "Bash", input: {} }),
+          row(3, "tool_result", { id: "c", ok: true, summary: "" }),
+        ],
+        state.activitySeq,
+      ),
+    );
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "two", sealed: false });
+    expect(state.textStored).toBeNull();
+  });
+
+  test("a read that an activity passed does not clear the open tail or drop text", () => {
+    let state = run([text("t2", "one")], loaded([running]));
+    const seq = state.activitySeq;
+    // The read starts; then the tool call and the next text come.
+    state = run([other("tool_call"), text("t2", "two")], state);
+    state = reduceAgentWindow(state, read([textRow(1, "one")], seq));
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "two", sealed: false });
+    expect(state.textStored).toBeNull();
+    expect(reduceAgentWindow(state, text("t2", " more")).liveTail?.text).toBe("two more");
+  });
+
+  test("a sealed tail clears at a new text row also when other rows follow it", () => {
+    let state = run([text("t2", "one"), other("tool_call")], loaded([running]));
+    state = reduceAgentWindow(
+      state,
+      read([textRow(1, "one"), row(2, "tool_call", { id: "c", name: "Bash", input: {} })], 0),
+    );
+    expect(state.liveTail).toBeNull();
+  });
+});
+
+// Review P2-1 of PR #470: a merge that changes nothing keeps the state.
+describe("a merge that changes nothing", () => {
+  test("gives the same state for a page, a replacing page and a turn read", () => {
+    const turns = [
+      turn("t1", { events: [textRow(0, "a")] }),
+      turn("t2", { events: [textRow(0, "b")] }),
+    ];
+    const state = loaded(turns);
+    const copy = () =>
+      turns.map((item) => ({ ...item, events: item.events.map((e) => ({ ...e })) }));
+    expect(
+      reduceAgentWindow(state, {
+        type: "page",
+        turns: copy(),
+        fromStart: true,
+        replace: false,
+        seq: 0,
+      }),
+    ).toBe(state);
+    expect(
+      reduceAgentWindow(state, {
+        type: "page",
+        turns: copy(),
+        fromStart: true,
+        replace: true,
+        seq: 0,
+      }),
+    ).toBe(state);
+    expect(
+      reduceAgentWindow(state, { type: "turn", turn: { ...turn("t2"), events: [] }, seq: 0 }),
+    ).toBe(state);
+  });
+
+  test("a turn that changes gets a new object, and the other turns keep theirs", () => {
+    const state = loaded([turn("t1"), turn("t2", { endedAt: null, state: "running" })]);
+    const next = reduceAgentWindow(state, {
+      type: "turn",
+      turn: turn("t2", { events: [textRow(0, "x")] }),
+      seq: 0,
+    });
+    expect(next.turns[0]).toBe(state.turns[0]);
+    expect(next.turns[1]).not.toBe(state.turns[1]);
+  });
+});
+
 describe("the merge", () => {
   test("a page of the newest turns replaces a turn with the same ID and adds new ones at the end", () => {
     const state = run(
@@ -99,6 +236,7 @@ describe("the merge", () => {
           ],
           fromStart: false,
           replace: false,
+          seq: 0,
         },
       ],
       loaded([
@@ -115,7 +253,7 @@ describe("the merge", () => {
 
   test("a turn read of a turn that the list does not have changes nothing", () => {
     const state = loaded();
-    expect(reduceAgentWindow(state, { type: "turn", turn: turn("t9") })).toBe(state);
+    expect(reduceAgentWindow(state, { type: "turn", turn: turn("t9"), seq: 0 })).toBe(state);
   });
 
   test("older turns go first, only before the same first turn", () => {
@@ -138,9 +276,11 @@ describe("the merge", () => {
     ).toBe(older);
   });
 
-  test("joins: an empty list, a short page, or a page whose oldest turn the list has", () => {
+  test("joins: a short page, or a page whose oldest turn the list has", () => {
     const list = [turn("t1"), turn("t2")];
-    expect(joins([], [turn("x")], 1)).toBe(true);
+    expect(joins([], [turn("x")], 2)).toBe(true);
+    // Review P3-4 of PR #470: a full page does not join an empty list.
+    expect(joins([], [turn("x")], 1)).toBe(false);
     expect(joins(list, [turn("x")], 5)).toBe(true);
     expect(joins(list, [turn("t2"), turn("t3")], 2)).toBe(true);
     expect(joins(list, [turn("t3"), turn("t4")], 2)).toBe(false);
@@ -163,6 +303,7 @@ describe("follow and unseen rows", () => {
       ],
       fromStart: true,
       replace: false,
+      seq: 0,
     });
     expect(state.unseen).toBe(2);
     expect(state.follow).toBe(false);
@@ -175,6 +316,7 @@ describe("follow and unseen rows", () => {
     const state = reduceAgentWindow(loaded(), {
       type: "turn",
       turn: turn("t1", { events: [textRow(1, "b")] }),
+      seq: 0,
     });
     expect(state.unseen).toBe(0);
   });
