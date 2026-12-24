@@ -69,6 +69,10 @@ pub const EVENT_LIMIT: Duration = Duration::from_secs(90);
 /// The longest wait for a process to go after its stop.
 pub const GONE_LIMIT: Duration = Duration::from_secs(15);
 
+/// The longest wait for the start of a tool command and its record by the
+/// descendant recorder of the process manager (each 2 s).
+pub const RECORD_LIMIT: Duration = Duration::from_secs(20);
+
 /// The variables of a Claude Code session that runs the tests. The app does
 /// not run inside such a session, so the tests remove them before the probe
 /// result goes to `cli_env`, as `spikes/README.md` does. Prefixes end with
@@ -962,6 +966,85 @@ impl Rig {
                     seen.push(identity);
                 }
             }
+        }
+    }
+
+    /// Each live descendant of each live child whose owner matches, that is
+    /// not in the process group of its child. A tool command of each CLI is
+    /// such a process: the CLI starts it in a new session.
+    pub fn descendants_outside_group(&self, owner: impl Fn(&str) -> bool) -> Vec<ProcessIdentity> {
+        let all = platform::all_processes();
+        let mut found = Vec::new();
+        for child in self.manager.live_children() {
+            if !owner(&child.owner) {
+                continue;
+            }
+            for identity in platform::descendants_in(&all, &child.leader) {
+                let outside = all
+                    .iter()
+                    .any(|process| process.identity() == identity && process.pgid != child.pgid);
+                if outside && !found.contains(&identity) {
+                    found.push(identity);
+                }
+            }
+        }
+        found
+    }
+
+    /// Waits until a child whose owner matches has a descendant outside its
+    /// process group that is not in `before` (the tool command of a turn),
+    /// and until the row of the child records each such descendant. Fails
+    /// after [`RECORD_LIMIT`].
+    ///
+    /// A test that kills the group of a CLI in a tool call (as a crash does)
+    /// calls it before [`Rig::kill_children`]. The tool command is in a new
+    /// session, so the group kill does not reach it, and after the kill
+    /// only the record of the descendant recorder (each 2 s) links it to the
+    /// agent. The stop of the child then kills it. A tool command that the
+    /// recorder did not see stays alive: the documented limit of
+    /// `docs/design.md`, section 4.5, "Limits". A fixed wait shorter than the
+    /// interval of the recorder made the test fail in about half of the runs
+    /// (`docs/drivers.md`, the runs of 24 December 2026).
+    pub async fn wait_for_recorded_tool(
+        &self,
+        owner: impl Fn(&str) -> bool,
+        before: &[ProcessIdentity],
+    ) {
+        let deadline = Instant::now() + RECORD_LIMIT;
+        loop {
+            let outside = self.descendants_outside_group(&owner);
+            let new: Vec<ProcessIdentity> = outside
+                .iter()
+                .filter(|identity| !before.contains(identity))
+                .copied()
+                .collect();
+            let leaders: Vec<u32> = self
+                .manager
+                .live_children()
+                .into_iter()
+                .filter(|child| owner(&child.owner))
+                .map(|child| child.leader.pid)
+                .collect();
+            let recorded: Vec<ProcessIdentity> = self
+                .store
+                .process_log()
+                .open_children()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.pid.is_some_and(|pid| leaders.contains(&pid)))
+                .flat_map(|row| row.descendants)
+                .collect();
+            if !new.is_empty() && outside.iter().all(|identity| recorded.contains(identity)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the descendant recorder did not record the tool command in {RECORD_LIMIT:?}: \
+                 new processes outside the group {new:?}, all outside the group {outside:?}, \
+                 recorded {recorded:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 

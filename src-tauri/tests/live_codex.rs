@@ -16,7 +16,7 @@
 
 mod live_common;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ai_chatrooms::drivers::codex::factory::new_factory;
 use ai_chatrooms::drivers::{DriverEvent, StopReason};
@@ -203,6 +203,7 @@ async fn codex_4_kill_in_a_turn_then_resume() {
     assert_eq!(stop_of(&out), Some(StopReason::Completed));
 
     rig.count_turn();
+    let before_tool = rig.descendants_outside_group(|owner| owner == PROCESS_OWNER);
     driver
         .prompt(input(
             "i2",
@@ -219,7 +220,13 @@ async fn codex_4_kill_in_a_turn_then_resume() {
         "the turn ended with no tool call: {:?}",
         briefs(&before)
     );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Codex starts the tool command in a new session, so the group kill does
+    // not reach it. Kill only after the descendant recorder saw it: then the
+    // stop of the child kills it. A command that the recorder did not see
+    // stays alive (`docs/design.md`, section 4.5, "Limits"), and a fixed
+    // wait of 1 s left it in about half of the runs.
+    rig.wait_for_recorded_tool(|owner| owner == PROCESS_OWNER, &before_tool)
+        .await;
     assert_eq!(rig.kill_children(|owner| owner == PROCESS_OWNER), 1);
     let after = until(&mut events, EVENT_LIMIT, |event| {
         matches!(event, DriverEvent::Exited { .. })
