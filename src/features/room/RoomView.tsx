@@ -38,6 +38,8 @@ import {
   NOT_TRUSTED_INDICATOR,
   RepoTrustPanel,
   TRUST_CHANGED,
+  TRUST_UNKNOWN,
+  TRUST_UNKNOWN_EXPLAINED,
 } from "../trust/RepoTrust";
 import { gateBanner, ModeratorBanner, NoModeratorBanner } from "./GateBanners";
 import { RoomControls } from "./RoomControls";
@@ -255,10 +257,16 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     [summary.repoPath, room.members],
   );
   const trust = useTrust(folders, calls.getRepoTrust);
+  // A folder with no root (it does not exist) is not trusted either
+  // (docs/design-m4.md, section 20.2), so it also shows the indicator.
   const notTrusted = folders.some((folder) => {
     const info = trust.infos[folder.path];
-    return info !== undefined && info.root !== null && !info.trusted;
+    return info !== undefined && !info.trusted;
   });
+  // Issue #444: a failed read shows its own text, not nothing.
+  const trustUnknown = folders.some(
+    (folder) => trust.infos[folder.path] === undefined && trust.failed[folder.path] === true,
+  );
   // Each member, also a removed one, for the members panel (it shows a
   // removed member as removed). The composer gets only the members that can
   // get a message.
@@ -384,6 +392,12 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           <span className="repo-trust-indicator" title={NOT_TRUSTED_EXPLAINED}>
             {NOT_TRUSTED_INDICATOR}
             <span className="repo-trust-hidden">. {NOT_TRUSTED_EXPLAINED}</span>
+          </span>
+        )}
+        {trustUnknown && (
+          <span className="repo-trust-indicator" title={TRUST_UNKNOWN_EXPLAINED}>
+            {TRUST_UNKNOWN}
+            <span className="repo-trust-hidden">. {TRUST_UNKNOWN_EXPLAINED}</span>
           </span>
         )}
         {trust.changed && (
@@ -617,19 +631,23 @@ export function trustFolders(
  * one panel also sets each other folder with the same root, and `version`
  * makes each panel read again (review P2-6: a repository and a session in
  * its subfolder share one record). `changed` is `true` after a change in
- * this view. A failed read leaves the folder out: the room then shows no
- * indicator for it, and Room settings shows the error.
+ * this view. A failed read sets `failed` for the folder (issue #444): the
+ * header then shows "Repository trust unknown", and Room settings shows the
+ * error. The core logs the failure. A later state of the folder (a read of
+ * a panel, or a change) clears it.
  */
 function useTrust(
   folders: TrustFolder[],
   getRepoTrust: (path: string) => Promise<RepoTrustInfo>,
 ): {
   infos: Record<string, RepoTrustInfo>;
+  failed: Record<string, true>;
   update: (info: RepoTrustInfo, changed: boolean) => void;
   version: number;
   changed: boolean;
 } {
   const [infos, setInfos] = useState<Record<string, RepoTrustInfo>>({});
+  const [failed, setFailed] = useState<Record<string, true>>({});
   const [version, setVersion] = useState(0);
   const [changed, setChanged] = useState(false);
   const read = useRef(getRepoTrust);
@@ -641,9 +659,13 @@ function useTrust(
     for (const folder of folders) {
       read.current(folder.path).then(
         (info) => {
-          if (current) setInfos((known) => ({ ...known, [folder.path]: info }));
+          if (!current) return;
+          setInfos((known) => ({ ...known, [folder.path]: info }));
+          setFailed((known) => without(known, folder.path));
         },
-        () => undefined,
+        () => {
+          if (current) setFailed((known) => ({ ...known, [folder.path]: true }));
+        },
       );
     }
     return () => {
@@ -660,12 +682,22 @@ function useTrust(
       }
       return next;
     });
+    setFailed((known) => without(known, info.path));
     if (change) {
       setChanged(true);
       setVersion((value) => value + 1);
     }
   }, []);
-  return { infos, update, version, changed };
+  return { infos, failed, update, version, changed };
+}
+
+/** `known` with no entry for `path`, or `known` itself when it has none. */
+function without(known: Record<string, true>, path: string): Record<string, true> {
+  if (known[path] === undefined) return known;
+  return Object.fromEntries(Object.entries(known).filter(([key]) => key !== path)) as Record<
+    string,
+    true
+  >;
 }
 
 /**

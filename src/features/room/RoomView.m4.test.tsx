@@ -8,7 +8,13 @@ import type { RoomState } from "../../bindings/RoomState";
 import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { NOT_TRUSTED_INDICATOR, TRUST_CHANGED, TRUST_LABEL } from "../trust/RepoTrust";
+import {
+  NOT_TRUSTED_INDICATOR,
+  TRUST_CHANGED,
+  TRUST_LABEL,
+  TRUST_UNKNOWN,
+  TRUST_UNKNOWN_EXPLAINED,
+} from "../trust/RepoTrust";
 import { RoomView, type RoomViewProps, trustFolders } from "./RoomView";
 import { fakeRoomCalls, resetSeen, seen } from "./testDoubles";
 
@@ -120,6 +126,55 @@ describe("the folders of the trust (issue #370)", () => {
       { path: "/b", title: "Settings of the folder of b1, b2" },
     ]);
     expect(trustFolders(null, { human: HUMAN })).toEqual([]);
+  });
+});
+
+describe("the trust state in the header (issue #444)", () => {
+  const info = (path: string, root: string | null, trusted: boolean) => ({
+    path,
+    root,
+    trusted,
+    settings: [],
+    instructions: [],
+  });
+
+  test("a trusted repository shows no trust text", async () => {
+    const calls = fakeRoomCalls({
+      getRepoTrust: vi.fn((path: string) => Promise.resolve(info(path, "/work/repo", true))),
+    });
+    await settle(() => renderRoom("running", { calls }));
+    expect(screen.queryByText(NOT_TRUSTED_INDICATOR)).toBeNull();
+    expect(screen.queryByText(TRUST_UNKNOWN)).toBeNull();
+  });
+
+  test("a folder with no root is not trusted, so the header shows the indicator", async () => {
+    const calls = fakeRoomCalls({
+      getRepoTrust: vi.fn((path: string) => Promise.resolve(info(path, null, false))),
+    });
+    await settle(() => renderRoom("running", { calls }));
+    screen.getByText(NOT_TRUSTED_INDICATOR);
+    expect(screen.queryByText(TRUST_UNKNOWN)).toBeNull();
+  });
+
+  test("a failed read shows its own text, and a later read in Room settings replaces it", async () => {
+    let fail = true;
+    const getRepoTrust = vi.fn((path: string) =>
+      fail
+        ? Promise.reject({ kind: "io", message: "the app cannot read the folder" })
+        : Promise.resolve(info(path, "/work/repo", false)),
+    );
+    await settle(() => renderRoom("running", { calls: fakeRoomCalls({ getRepoTrust }) }));
+    const unknown = screen.getByText(TRUST_UNKNOWN);
+    expect(unknown.className).toBe("repo-trust-indicator");
+    expect(unknown.title).toBe(TRUST_UNKNOWN_EXPLAINED);
+    expect(screen.queryByText(NOT_TRUSTED_INDICATOR)).toBeNull();
+    // Room settings shows the error and reads again.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Room settings" })));
+    screen.getByText("the app cannot read the folder");
+    fail = false;
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Read again" })));
+    expect(screen.queryByText(TRUST_UNKNOWN)).toBeNull();
+    screen.getByText(NOT_TRUSTED_INDICATOR);
   });
 });
 
