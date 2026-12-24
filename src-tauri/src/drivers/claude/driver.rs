@@ -385,6 +385,7 @@ impl State {
     /// `command_lifecycle` `started` line (issue #201). The silence of PRD
     /// 8.6 counts from the write.
     fn note_prompt(&mut self, input: InputId, wire: InputId) {
+        self.end_measure();
         self.stop_pending = false;
         self.interrupt_sent = false;
         self.wire_inputs.clear();
@@ -397,12 +398,33 @@ impl State {
     /// written prompt (issue #201), a turn that the CLI started by itself
     /// (#195), or a steered input that runs as a turn of its own (M3).
     fn begin_turn(&mut self) {
+        self.end_measure();
         self.turn_error_sent = false;
         self.last_event = Some(Instant::now());
         self.silence_warned = false;
         self.line_dropped = false;
         self.requests.clear();
         self.init_seen = false;
+    }
+
+    /// #458: a turn comes. The `result` of that turn measures the context,
+    /// so the reply of a waiting request after a compaction gives no
+    /// `Usage` any more: it can come after that turn, with an older count.
+    fn end_measure(&mut self) {
+        if let Some(request) = self.window_request.as_mut() {
+            request.measure = false;
+        }
+    }
+
+    /// #458: a request after a compaction takes the place of the waiting
+    /// request. A window request that waits is then due again, so that the
+    /// next prompt asks for the window.
+    fn replace_context_request(&mut self, request: ContextRequest) {
+        if let Some(old) = self.window_request.replace(request)
+            && old.window
+        {
+            self.window_due = true;
+        }
     }
 
     /// The facts of a turn that ended. A written prompt that waits keeps its
@@ -606,9 +628,13 @@ struct OpenRequest {
 struct ContextRequest {
     /// The `request_id` of the request.
     id: String,
+    /// The window request that was due (C6 of #271): its reply gives the
+    /// window. A request after a compaction never changes the window: the
+    /// value of `maxTokens` directly after a compaction is not tested (#6).
+    window: bool,
     /// The request follows a compaction: the reply gives a `Usage` with
-    /// `totalTokens` when no turn runs. The `result` of a turn gives the
-    /// `Usage` of that turn.
+    /// `totalTokens` when no turn runs. A prompt or a new turn clears it
+    /// ([`State::end_measure`]): a reply after that turn has an older count.
     measure: bool,
     /// `compact` waits for the reply. A drop of the sender (a newer request,
     /// the exit, the close) also ends the wait.
@@ -963,8 +989,9 @@ impl Session {
             if state.closed || state.exited.is_some() || state.stop_requested {
                 return;
             }
-            state.window_request = Some(ContextRequest {
+            state.replace_context_request(ContextRequest {
                 id: id.clone(),
+                window: false,
                 measure: true,
                 done: Some(done),
             });
@@ -1486,7 +1513,7 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                     .is_some_and(|request| request.id == reply.request_id) =>
             {
                 if let Some(request) = state.window_request.take() {
-                    on_context_usage(state, reply.outcome, request.measure);
+                    on_context_usage(state, reply.outcome, &request);
                     if let Some(done) = request.done {
                         let _ = done.send(());
                     }
@@ -1645,8 +1672,9 @@ fn ask_context_after_idle_compaction(state: &mut State) {
     tracing::debug!("claude: a compaction with no turn; the context usage is asked");
     // A request that waits gets no reply handler any more: its reply has
     // the state from before the compaction.
-    state.window_request = Some(ContextRequest {
+    state.replace_context_request(ContextRequest {
         id: id.clone(),
+        window: false,
         measure: true,
         done: None,
     });
@@ -1656,18 +1684,21 @@ fn ask_context_after_idle_compaction(state: &mut State) {
 /// The reply of `get_context_usage` (C6 of #271, #458). Each request goes
 /// through this handler.
 ///
-/// - The window is `maxTokens`. The driver keeps it only when a turn ended
-///   since the request became due: before the first reply of the model the
-///   CLI gives the model window (#6).
-/// - After a compaction (`measure`), with no turn, the reply gives a
-///   `Usage` with `totalTokens`: the context after the compaction. This
-///   `Usage` has no spend (`input` and `output` are 0). The store keeps the
-///   spend of a turn only from the `Usage` of that turn, and a `Usage` after
-///   the end of its turn is not stored.
+/// - Only the reply of the window request (`request.window`) gives the
+///   window, `maxTokens`. The driver keeps it only when no `set_model` came
+///   after the request (`turn_since_due`). A request after a compaction
+///   never changes the window or `window_due`: the value of `maxTokens`
+///   directly after a compaction is not tested, and before the first reply
+///   of the model the CLI gives the model window (#6).
+/// - After a compaction (`request.measure`), with no turn, the reply gives a
+///   `Usage` with `totalTokens`: the context after the compaction, with the
+///   known window. This `Usage` has no spend (`input` and `output` are 0).
+///   The store keeps the spend of a turn only from the `Usage` of that
+///   turn, and a `Usage` after the end of its turn is not stored.
 ///
 /// The reply holds the setup lists of the session: the parse keeps only
 /// `maxTokens` and `totalTokens`, and no log line holds the payload.
-fn on_context_usage(state: &mut State, outcome: ControlOutcome, measure: bool) {
+fn on_context_usage(state: &mut State, outcome: ControlOutcome, request: &ContextRequest) {
     let payload = match outcome {
         Ok(payload) => payload,
         Err(failure) => {
@@ -1678,21 +1709,20 @@ fn on_context_usage(state: &mut State, outcome: ControlOutcome, measure: bool) {
             return;
         }
     };
-    match payload
-        .get("maxTokens")
-        .and_then(Value::as_u64)
-        .filter(|max| *max > 0)
-    {
-        Some(max) if state.turn_since_due => {
-            state.window = Some(max);
-            state.window_due = false;
+    if request.window {
+        match payload
+            .get("maxTokens")
+            .and_then(Value::as_u64)
+            .filter(|max| *max > 0)
+        {
+            Some(max) if state.turn_since_due => state.window = Some(max),
+            Some(_) => {
+                tracing::debug!("claude: the window reply came after set_model; it is not kept");
+            }
+            None => tracing::debug!("claude: the get_context_usage reply has no window"),
         }
-        Some(_) => {
-            tracing::debug!("claude: the get_context_usage reply came before a turn; no window");
-        }
-        None => tracing::debug!("claude: the get_context_usage reply has no window"),
     }
-    if !measure {
+    if !request.measure {
         return;
     }
     let Some(total) = payload.get("totalTokens").and_then(Value::as_u64) else {
@@ -2800,19 +2830,21 @@ impl ClaudeDriver {
                     // the first turn after `set_model`. The reply comes
                     // while this turn runs, and the `Usage` of a later
                     // turn has the window.
-                    // A request after a compaction that waits gives no
-                    // `Usage` in this turn (`on_context_usage`): this request
-                    // replaces it, and its reply gives the window.
+                    // A request after a compaction that waits gives nothing
+                    // in this turn (`note_prompt` cleared its `measure`):
+                    // this request replaces it, and its reply gives the
+                    // window (#458).
                     if state.window_due
                         && state.turn_since_due
                         && state
                             .window_request
                             .as_ref()
-                            .is_none_or(|request| request.measure)
+                            .is_none_or(|request| !request.window)
                     {
                         state.window_due = false;
                         state.window_request = Some(ContextRequest {
                             id: window_id.clone(),
+                            window: true,
                             measure: false,
                             done: None,
                         });
@@ -5185,9 +5217,8 @@ mod tests {
             let shared = Arc::clone(&rig.shared);
             let feeder = async {
                 // Wait for the write of the command.
-                let request = rig.stdin.recv().await.unwrap();
-                let _ = request.done.send(Ok(()));
-                let value: Value = serde_json::from_str(&request.line).unwrap();
+                let line = next_write(&mut rig.stdin).await;
+                let value: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(value["message"]["content"], "/compact Keep the port.");
                 if compacts {
                     on_stdout_line(
@@ -5226,9 +5257,8 @@ mod tests {
                 );
                 if compacts {
                     // #458: the context request after the step.
-                    let request = rig.stdin.recv().await.unwrap();
-                    let _ = request.done.send(Ok(()));
-                    on_stdout_line(&shared, &context_reply(&request.line, 4748));
+                    let line = next_write(&mut rig.stdin).await;
+                    on_stdout_line(&shared, &context_reply(&line, 4748));
                 }
             };
             let (result, ()) = tokio::join!(
@@ -5268,14 +5298,30 @@ mod tests {
         }
     }
 
+    /// The next stdin line, answered as written. A line that does not come
+    /// fails the test after a limit (paused time moves to it), and does not
+    /// hang it.
+    async fn next_write(stdin: &mut mpsc::Receiver<WriteRequest>) -> String {
+        let request = tokio::time::timeout(Duration::from_secs(60), stdin.recv())
+            .await
+            .expect("a stdin line in time")
+            .expect("an open stdin");
+        let _ = request.done.send(Ok(()));
+        request.line
+    }
+
     /// The reply of the CLI to the `get_context_usage` request `line`, with
     /// a setup list that the driver must not keep.
     fn context_reply(line: &str, total: u64) -> String {
+        context_reply_with(line, total, 400_000)
+    }
+
+    fn context_reply_with(line: &str, total: u64, max: u64) -> String {
         let value: Value = serde_json::from_str(line).unwrap();
         assert_eq!(value["type"], "control_request", "{line}");
         assert_eq!(value["request"]["subtype"], "get_context_usage", "{line}");
         format!(
-            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":{},"response":{{"maxTokens":400000,"totalTokens":{total},"memoryFiles":[{{"path":"/HOME/SECRET"}}]}}}}}}"#,
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":{},"response":{{"maxTokens":{max},"totalTokens":{total},"memoryFiles":[{{"path":"/HOME/SECRET"}}]}}}}}}"#,
             value["request_id"]
         )
     }
@@ -5304,23 +5350,57 @@ mod tests {
         );
     }
 
+    /// A whole turn of the prompt `wire` with its `Usage` (60 tokens); the
+    /// `context_window` of that `Usage`.
+    fn usage_turn(rig: &mut M3Rig, wire: &str) -> Option<u64> {
+        start_prompted_turn(&mut rig.shared.lock(), "input-u", wire);
+        rig.line(&init_line());
+        rig.line(&format!(
+            r#"{{"type":"assistant","message":{{"id":"m-{wire}","model":"x","content":[],"usage":{{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":1}}}},"parent_tool_use_id":null,"session_id":"{SID}"}}"#
+        ));
+        rig.line(&format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"session_id":"{SID}","usage":{{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":20,"cache_creation_input_tokens":30}}}}"#
+        ));
+        let usages: Vec<Option<u64>> = rig
+            .drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                DriverEvent::Usage {
+                    context_tokens: 60,
+                    context_window,
+                    ..
+                } => Some(context_window),
+                _ => None,
+            })
+            .collect();
+        let [window] = usages.as_slice() else {
+            panic!("{usages:?}")
+        };
+        *window
+    }
+
     /// #458: after a requested compaction, one `get_context_usage` request
     /// goes out after the `result` of the step. Its `Usage` (the
-    /// `totalTokens`, the window of the reply after a turn, no spend) comes
-    /// after `Compacted` and before `compact` returns. A reply with no wait
-    /// for it gives nothing.
+    /// `totalTokens`, no spend) comes after `Compacted` and before
+    /// `compact` returns. Review of PR #460, P2-1: the reply does not change
+    /// a known window, also with another `maxTokens`; the `Usage` and each
+    /// later `Usage` keep the known window. A second reply gives nothing.
     #[tokio::test(start_paused = true)]
-    async fn compact_asks_the_context_after_its_step_and_gives_a_usage() {
+    async fn compact_asks_the_context_after_its_step_and_keeps_the_window() {
         let mut rig = m3_rig(false);
-        // A turn of this process ended: the reply gives the window.
-        rig.shared.lock().turn_since_due = true;
+        {
+            // A turn of this process ended, and its window request was
+            // answered.
+            let mut state = rig.shared.lock();
+            state.turn_since_due = true;
+            state.window_due = false;
+            state.window = Some(400_000);
+        }
         let shared = Arc::clone(&rig.shared);
         let feeder = async {
-            let request = rig.stdin.recv().await.unwrap();
-            let _ = request.done.send(Ok(()));
+            next_write(&mut rig.stdin).await;
             compact_step(&shared);
-            let request = rig.stdin.recv().await.unwrap();
-            let _ = request.done.send(Ok(()));
+            let line = next_write(&mut rig.stdin).await;
             // The request goes out after the `result` of the step.
             assert!(!shared.lock().parser.command_pending());
             assert!(
@@ -5330,8 +5410,8 @@ mod tests {
                     .iter()
                     .any(|(_, event)| matches!(event, DriverEvent::Compacted { .. }))
             );
-            on_stdout_line(&shared, &context_reply(&request.line, 4748));
-            request.line
+            on_stdout_line(&shared, &context_reply_with(&line, 4748, 1_000_000));
+            line
         };
         let (result, line) = tokio::join!(rig.driver.compact(None), feeder);
         result.unwrap();
@@ -5355,11 +5435,15 @@ mod tests {
         {
             let state = rig.shared.lock();
             assert_eq!(state.window, Some(400_000));
+            assert!(!state.window_due);
             assert!(state.window_request.is_none());
         }
         // A second reply to the same request gives no event.
-        rig.line(&context_reply(&line, 4748));
+        rig.line(&context_reply_with(&line, 4748, 1_000_000));
         assert!(rig.drain().is_empty());
+        // A later turn keeps the known window, and sends no request.
+        assert_eq!(usage_turn(&mut rig, "wire-2"), Some(400_000));
+        assert!(rig.written().is_empty());
     }
 
     /// #458: a missing reply does not fail the compaction: `compact` returns
@@ -5372,12 +5456,9 @@ mod tests {
             let mut rig = m3_rig(false);
             let shared = Arc::clone(&rig.shared);
             let feeder = async {
-                let request = rig.stdin.recv().await.unwrap();
-                let _ = request.done.send(Ok(()));
+                next_write(&mut rig.stdin).await;
                 compact_step(&shared);
-                let request = rig.stdin.recv().await.unwrap();
-                let _ = request.done.send(Ok(()));
-                request.line
+                next_write(&mut rig.stdin).await
             };
             let started = Instant::now();
             let (result, line) = tokio::join!(rig.driver.compact(None), feeder);
@@ -5412,10 +5493,76 @@ mod tests {
         }
     }
 
+    /// Review of PR #460, P2-2: a request after a compaction that gets no
+    /// reply does not block the window request. The first turn ended, the
+    /// window is not known yet, and `compact` gets no reply: the next prompt
+    /// writes the window request before its user line, and that reply gives
+    /// the window.
+    #[tokio::test(start_paused = true)]
+    async fn a_measure_request_with_no_reply_does_not_block_the_window_request() {
+        let mut rig = m3_rig(false);
+        rig.shared.lock().turn_since_due = true;
+        let shared = Arc::clone(&rig.shared);
+        let feeder = async {
+            next_write(&mut rig.stdin).await;
+            compact_step(&shared);
+            next_write(&mut rig.stdin).await;
+        };
+        let (result, ()) = tokio::join!(rig.driver.compact(None), feeder);
+        result.unwrap();
+        assert!(rig.shared.lock().window_request.is_some(), "no reply came");
+        rig.drain();
+        let (result, lines) = with_write(
+            &mut rig.stdin,
+            rig.driver.prompt(TurnInput {
+                id: InputId::from("in-1"),
+                text: "hello".to_owned(),
+            }),
+        )
+        .await;
+        result.unwrap();
+        let [window_line, user_line] = lines.as_slice() else {
+            panic!("{lines:?}")
+        };
+        let user: Value = serde_json::from_str(user_line).unwrap();
+        assert_eq!(user["type"], "user");
+        rig.line(&context_reply(window_line, 60));
+        let state = rig.shared.lock();
+        assert_eq!(state.window, Some(400_000));
+        assert!(!state.window_due);
+        assert!(state.outbox.is_empty(), "the window reply gives no Usage");
+    }
+
+    /// Review of PR #460, P3-1: a prompt or a new turn ends the measure of a
+    /// waiting request after a compaction. Its reply after that whole turn
+    /// gives no `Usage` with the older count; the `result` of the turn gave
+    /// the value.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_after_a_later_turn_gives_no_older_count() {
+        let mut rig = m3_rig(true);
+        rig.line(&result_line());
+        rig.drain();
+        // The idle compaction: the reader asks, and no reply comes yet.
+        for line in compact_lines("auto") {
+            rig.line(&line);
+        }
+        rig.drain();
+        let lines = rig.written();
+        let [line] = lines.as_slice() else {
+            panic!("{lines:?}")
+        };
+        assert_eq!(usage_turn(&mut rig, "wire-2"), None);
+        rig.line(&context_reply(line, 4748));
+        let events = rig.drain();
+        assert!(events.is_empty(), "{events:?}");
+        assert!(rig.shared.lock().window_request.is_none());
+    }
+
     /// #458: a compaction of the CLI in a running turn sends no request: the
     /// `result` of the turn gives the `Usage`. A compaction with no turn
     /// (the idle compaction of the CLI) sends one request, and its reply
-    /// gives the `Usage`.
+    /// gives the `Usage` with the known window (none here), and leaves the
+    /// window request due.
     #[tokio::test(start_paused = true)]
     async fn a_provider_compaction_asks_the_context_only_with_no_turn() {
         let mut rig = m3_rig(true);
@@ -5455,11 +5602,16 @@ mod tests {
             rig.drain(),
             [DriverEvent::Usage {
                 context_tokens: 5014,
-                context_window: Some(400_000),
+                context_window: None,
                 input: 0,
                 output: 0,
             }]
         );
+        {
+            let state = rig.shared.lock();
+            assert_eq!(state.window, None);
+            assert!(state.window_due);
+        }
         // One request for each compaction.
         rig.line(&context_reply(line, 5014));
         assert!(rig.drain().is_empty());

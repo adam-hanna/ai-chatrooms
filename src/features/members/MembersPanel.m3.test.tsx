@@ -114,20 +114,26 @@ describe("the context meter", () => {
     const { update } = renderPanel({ members: only({ context: stale }) });
     let box = card("impl");
     expect(within(box).getByText("Compacted. Was 82% (164k tokens).")).toBeTruthy();
-    expect(within(box).getByText("The new value comes with the next turn.")).toBeTruthy();
+    expect(
+      within(box).getByText("The new value comes with the next report of the agent."),
+    ).toBeTruthy();
     expect(within(box).queryByRole("meter")).toBeNull();
     expect(within(box).queryByText(/of 200k tokens/)).toBeNull();
     // Tokens with no window.
     update({ members: only({ context: { ...stale, window: null } }) });
     box = card("impl");
     expect(within(box).getByText("Compacted. Was 164k tokens.")).toBeTruthy();
-    expect(within(box).getByText("The new value comes with the next turn.")).toBeTruthy();
+    expect(
+      within(box).getByText("The new value comes with the next report of the agent."),
+    ).toBeTruthy();
     // The new value: the current value, the bar, and no note.
     update({ members: only({ context: { ...REPORT, tokens: 40_000 } }) });
     box = card("impl");
     expect(within(box).getByText("20% (40k of 200k tokens)")).toBeTruthy();
     expect(within(box).getByRole("meter", { name: "Context of impl" })).toBeTruthy();
-    expect(within(box).queryByText("The new value comes with the next turn.")).toBeNull();
+    expect(
+      within(box).queryByText("The new value comes with the next report of the agent."),
+    ).toBeNull();
     expect(within(box).queryByText(/Compacted/)).toBeNull();
   });
 

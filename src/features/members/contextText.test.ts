@@ -101,7 +101,7 @@ describe("the meter", () => {
     expect(tokens.kind).toBe("tokens");
     expect(meterStale(tokens)).toBe(true);
     expect(meterText(tokens)).toBe("Compacted. Was 164k tokens.");
-    expect(STALE_NOTE).toBe("The new value comes with the next turn.");
+    expect(STALE_NOTE).toBe("The new value comes with the next report of the agent.");
   });
 
   test("a value that is not stale is the current value", () => {

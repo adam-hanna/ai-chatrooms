@@ -91,10 +91,11 @@ export function meterText(view: MeterView): string {
 
 /**
  * The second line of a stale meter. The new value comes with the next
- * report of the provider: some drivers give it at once after the
- * compaction, the others with the next turn (PRD 8.4).
+ * report of the agent: for a requested compaction at once or with the next
+ * turn, and for a compaction in a turn with the end of that turn or its next
+ * model request, by provider (PRD 8.4).
  */
-export const STALE_NOTE = "The new value comes with the next turn.";
+export const STALE_NOTE = "The new value comes with the next report of the agent.";
 
 /** The meter shows a value from before a compaction. */
 export function meterStale(view: MeterView): boolean {
