@@ -102,6 +102,11 @@ export type Row =
       name: string;
       /** A bus tool (`mcp__room__*`): the drawer styles it apart. */
       bus: boolean;
+      /**
+       * #459: one line about the input (`toolSummary`), for the line
+       * `● <name>(<summary>)` of the agent window.
+       */
+      summary: string;
       input: Clip;
       /** The result with the same call ID, or `null`. */
       result: ToolResult | null;
@@ -165,6 +170,53 @@ export function toolName(name: string): string {
   return visibleText(cut.cut > 0 ? `${cut.text}…` : cut.text);
 }
 
+/**
+ * #459 (docs/design-agent-view.md, section 4.3): the input fields that name
+ * what a tool call works on, in the order in which the summary looks for
+ * them. They are names of input fields, not of a provider or a tool.
+ */
+export const SUMMARY_FIELDS = ["command", "file_path", "path", "pattern", "url", "query"] as const;
+
+/** The most characters of the summary of a tool call. */
+export const SUMMARY_LIMIT = 120;
+
+/**
+ * The summary of the input of a tool call (section 4.3): the first of
+ * `SUMMARY_FIELDS` that is a string, else the first string field, cut to one
+ * line of `SUMMARY_LIMIT` characters, with each hidden character as
+ * `[U+XXXX]`. An input with no string field gives an empty summary.
+ */
+export function toolSummary(input: unknown): string {
+  if (!isObject(input)) {
+    return "";
+  }
+  const named = SUMMARY_FIELDS.map((key) => input[key]).find((value) => typeof value === "string");
+  const first = named ?? Object.values(input).find((value) => typeof value === "string");
+  if (typeof first !== "string") {
+    return "";
+  }
+  const lines = first.trim().split(/\r\n|\r|\n/);
+  const line = lines[0] ?? "";
+  const cut = clip(line, SUMMARY_LIMIT);
+  const more = cut.cut > 0 || lines.length > 1;
+  return visibleText(more ? `${cut.text}…` : cut.text);
+}
+
+/** The count of lines of a tool result that show under its call (section 4.3). */
+export const RESULT_HEAD_LINES = 5;
+
+/**
+ * The first `count` lines of a text, and the count of the other lines. A
+ * last line break does not count as a line.
+ */
+export function headLines(text: string, count: number): { head: string; more: number } {
+  const lines = text.replace(/\n$/, "").split("\n");
+  if (lines.length <= count) {
+    return { head: text, more: 0 };
+  }
+  return { head: lines.slice(0, count).join("\n"), more: lines.length - count };
+}
+
 const BY_TEXT: Record<PermissionBy, string> = {
   human: "by you",
   rule: "by an Always allow rule",
@@ -225,6 +277,7 @@ export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
           idx,
           name: toolName(name),
           bus: name.startsWith(BUS_PREFIX),
+          summary: toolSummary(payload.input),
           input: clip(jsonText(payload.input), TOOL_INPUT_LIMIT),
           result: null,
         };

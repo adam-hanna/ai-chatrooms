@@ -1,0 +1,219 @@
+/*
+ * The agent output window (#459, docs/design-agent-view.md, section 4.3): a
+ * monospace font, a dark background, and one block for each row with no
+ * card frame. It uses the classes transcript-* of
+ * src/features/transcript/transcript.css for the rows, and the classes
+ * notice, muted and field-error of src/styles.css. Each class here starts
+ * with "agent-".
+ */
+
+.agent-window {
+  --agent-bg: #121417;
+  --agent-surface: #1b1e23;
+  --agent-text: #d8dade;
+  --agent-muted: #8e939c;
+  --agent-border: #2c3038;
+  --agent-accent: #7b9cff;
+  --agent-error: #f97066;
+  --agent-ok: #6fcf97;
+
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--agent-bg);
+  color: var(--agent-text);
+  color-scheme: dark;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.agent-window .muted {
+  color: var(--agent-muted);
+}
+
+.agent-window button {
+  font: inherit;
+}
+
+.agent-window-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--agent-border);
+  background: var(--agent-surface);
+}
+
+.agent-window-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-window-title h1 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.agent-window-role {
+  color: var(--agent-muted);
+  font-weight: normal;
+}
+
+.agent-window-facts {
+  margin: 0;
+  color: var(--agent-muted);
+}
+
+.agent-window-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.agent-window-notice {
+  margin: 0;
+  border-radius: 0;
+}
+
+.agent-window-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3) var(--space-6);
+}
+
+.agent-window-older {
+  margin-bottom: var(--space-2);
+}
+
+.agent-window-turns,
+.agent-turn-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-window-turns > li + li {
+  margin-top: var(--space-4);
+}
+
+.agent-window-session {
+  margin: 0 0 var(--space-2);
+  border-top: 1px dashed var(--agent-accent);
+  color: var(--agent-accent);
+  text-align: center;
+}
+
+.agent-turn-title {
+  margin: 0;
+  font-size: 1em;
+  color: var(--agent-accent);
+}
+
+.agent-turn-failed .agent-turn-title {
+  color: var(--agent-error);
+}
+
+.agent-turn-facts {
+  color: var(--agent-muted);
+  font-weight: normal;
+}
+
+.agent-turn-rows > li + li {
+  margin-top: var(--space-1);
+}
+
+/* The rows of the drawer, in the look of a terminal. */
+.agent-window .transcript-box {
+  max-height: none;
+  font-family: inherit;
+  font-size: inherit;
+}
+
+.agent-window .transcript-fold-button {
+  color: var(--agent-muted);
+  font-size: 0.92em;
+}
+
+.agent-window .transcript-tool,
+.agent-window .transcript-permission,
+.agent-window .transcript-error,
+.agent-window .transcript-steered,
+.agent-window .transcript-other {
+  background: transparent;
+  font-size: inherit;
+}
+
+.transcript-term-tool {
+  padding-inline-start: 0;
+}
+
+.transcript-term-call {
+  margin: 0;
+  font-weight: 600;
+}
+
+.transcript-term-mark {
+  color: var(--agent-ok);
+}
+
+.transcript-term-tool.transcript-bus .transcript-term-mark,
+.transcript-term-tool.transcript-bus .transcript-term-call {
+  color: var(--agent-accent);
+}
+
+.transcript-term-result {
+  display: flex;
+  gap: var(--space-2);
+  padding-inline-start: var(--space-3);
+}
+
+.transcript-term-result-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.transcript-term-result .transcript-box {
+  margin: 0;
+  color: var(--agent-muted);
+}
+
+.transcript-term-failed,
+.transcript-term-failed .transcript-box {
+  color: var(--agent-error);
+}
+
+.transcript-term-empty {
+  margin: 0;
+}
+
+.agent-window .transcript-error {
+  color: var(--agent-error);
+}
+
+.agent-window-live {
+  margin: var(--space-1) 0 0;
+  color: var(--agent-text);
+  opacity: 0.85;
+}
+
+.agent-window-jump {
+  position: absolute;
+  right: var(--space-4);
+  bottom: var(--space-4);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--agent-accent);
+  border-radius: var(--radius);
+  background: var(--agent-surface);
+  color: var(--agent-accent);
+  cursor: pointer;
+}
+
+/* After the rules above: a folded part keeps a limit. */
+.agent-window .transcript-fold-body .transcript-box {
+  max-height: 32rem;
+}

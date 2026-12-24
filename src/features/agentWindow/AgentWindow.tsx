@@ -1,0 +1,426 @@
+// The agent output window (#459, docs/design-agent-view.md, sections 3 and
+// 4): the full output history of one agent, as close to the terminal of its
+// CLI as the stored rows permit, live while a turn runs.
+//
+// Read-only, with one control: Stop turn (the Stop turn of the human). Each
+// other control stays in the main window.
+//
+// The order is the order of a terminal: the oldest turn at the top, the
+// newest row at the bottom. When the view is at the bottom, new rows keep
+// the bottom in view. When the user scrolls up, the view stays, and "Jump to
+// newest" shows the count of rows that came. "Load older turns" at the top
+// reads the page before the first turn, and the view keeps its place.
+
+import {
+  type JSX,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import type { RoomState } from "../../bindings/RoomState";
+import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
+import { errorText } from "../../core/coreText";
+import { toCoreError } from "../../core/errors";
+import { boxText } from "../approvals/inputView";
+import { clockTime, ERROR_TEXT_LIMIT, firstChars, stateLabel } from "../members/memberText";
+import { ClipBox, Fold, RowItem, sizeText } from "../transcript/rows";
+import {
+  clip,
+  INPUT_LIMIT,
+  MAX_SHOWN_TURNS,
+  ROW_STEP,
+  rowsOf,
+  TURN_STEP,
+  triggerLabel,
+  turnStateLabel,
+  turnWindow,
+  usageText,
+} from "../transcript/transcriptView";
+import { agentWindowApi } from "./api";
+import {
+  type AgentWindowApi,
+  type AgentWindowController,
+  createAgentWindowController,
+} from "./controller";
+import type { AgentWindowState } from "./state";
+import "../transcript/transcript.css";
+import "./agentWindow.css";
+
+/** The distance from the bottom, in pixels, that still counts as "at the bottom". */
+export const BOTTOM_SLACK = 32;
+
+/** The texts of the window that a test reads. */
+export const TEXTS = {
+  removed: "This agent was removed.",
+  roomDeleted: "The room of this agent is deleted.",
+  newSession: "New session",
+  jump: "Jump to newest",
+  loadOlder: "Load older turns",
+  noTurns: "This agent has no turns yet.",
+  reading: "Reading the history…",
+  firstTurn: "The first turn of the agent.",
+} as const;
+
+const ROOM_STATE_TEXT: Record<RoomState, string> = {
+  running: "running",
+  paused: "paused",
+  closed: "closed",
+};
+
+/** The window of the agent `memberId`. `api` is read one time, at the first render. */
+export function AgentWindow(props: {
+  memberId: string;
+  api?: AgentWindowApi | undefined;
+}): JSX.Element {
+  const [controller] = useState(() =>
+    createAgentWindowController(props.memberId, props.api ?? agentWindowApi),
+  );
+  const state = useSyncExternalStore(controller.subscribe, controller.getState);
+  useEffect(() => controller.start(), [controller]);
+  // A resync that the core could not send waits for the next event, and a
+  // quiet agent sends none. So read again when the window comes to the front.
+  useEffect(() => {
+    const again = () => {
+      if (document.visibilityState === "visible") controller.refresh();
+    };
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    return () => {
+      window.removeEventListener("focus", again);
+      document.removeEventListener("visibilitychange", again);
+    };
+  }, [controller]);
+  return <AgentWindowView state={state} controller={controller} />;
+}
+
+function AgentWindowView(props: {
+  state: AgentWindowState;
+  controller: AgentWindowController;
+}): JSX.Element {
+  const { state, controller } = props;
+  const body = useRef<HTMLElement>(null);
+  // The scroll height and position before "Load older turns" put turns at
+  // the top: the view moves down by the new height, so that it stays.
+  const anchor = useRef<{ height: number; top: number; first: string | undefined } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [olderFailure, setOlderFailure] = useState<string | null>(null);
+  // `null`: the shown turns follow the newest ones. A number: the index of
+  // the first shown turn, so that new turns at the end do not move the view.
+  const [windowStart, setWindowStart] = useState<number | null>(null);
+  const { start, olderHidden, newerHidden } = turnWindow(state.turns.length, windowStart);
+  const shown = state.turns.slice(start, start + MAX_SHOWN_TURNS);
+  const followRef = useRef(state.follow);
+  followRef.current = state.follow;
+  const startRef = useRef(start);
+  startRef.current = start;
+
+  const onScroll = useCallback(() => {
+    const element = body.current;
+    if (element === null) return;
+    const atBottom =
+      element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_SLACK;
+    if (atBottom !== followRef.current) {
+      // The view stops following: the shown turns stay where they are.
+      setWindowStart(atBottom ? null : startRef.current);
+      controller.setFollow(atBottom);
+    }
+  }, [controller]);
+
+  // After each change: keep the bottom in view, or keep the place after
+  // older turns came at the top.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs after each change of the shown rows.
+  useLayoutEffect(() => {
+    const element = body.current;
+    if (element === null) return;
+    const saved = anchor.current;
+    if (saved !== null && state.turns[0]?.id !== saved.first) {
+      anchor.current = null;
+      element.scrollTop = saved.top + (element.scrollHeight - saved.height);
+      return;
+    }
+    if (state.follow) {
+      element.scrollTop = element.scrollHeight;
+    }
+  }, [state.turns, state.liveTail, state.follow, start]);
+
+  function jump(): void {
+    setWindowStart(null);
+    controller.setFollow(true);
+    const element = body.current;
+    if (element !== null) element.scrollTop = element.scrollHeight;
+  }
+
+  async function loadOlder(): Promise<void> {
+    if (loading) return;
+    const element = body.current;
+    anchor.current =
+      element === null
+        ? null
+        : { height: element.scrollHeight, top: element.scrollTop, first: state.turns[0]?.id };
+    setLoading(true);
+    setOlderFailure(null);
+    try {
+      await controller.loadOlder();
+      setWindowStart(0);
+    } catch (reason: unknown) {
+      anchor.current = null;
+      setOlderFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function move(side: "older" | "newer"): void {
+    setWindowStart(
+      side === "older"
+        ? Math.max(0, start - TURN_STEP)
+        : start + TURN_STEP >= state.turns.length - MAX_SHOWN_TURNS
+          ? null
+          : start + TURN_STEP,
+    );
+  }
+
+  const tail = state.liveTail;
+  const tailTurnShown = tail !== null && shown.some((turn) => turn.id === tail.turnId);
+  const now = new Date();
+  const header = state.header;
+
+  return (
+    <div className="agent-window">
+      <WindowHeader state={state} controller={controller} />
+      {state.gone === "roomDeleted" && (
+        <p className="notice notice-error agent-window-notice" role="status">
+          {TEXTS.roomDeleted}
+        </p>
+      )}
+      {state.gone === "removed" && (
+        <p className="notice agent-window-notice" role="status">
+          {TEXTS.removed}
+        </p>
+      )}
+      {state.readError !== null && state.gone !== "roomDeleted" && (
+        <div className="notice notice-error agent-window-notice" role="alert">
+          <span>
+            The history could not be read:{" "}
+            <span className="transcript-untrusted" dir="auto">
+              {firstChars(errorText(state.readError), ERROR_TEXT_LIMIT)}
+            </span>
+          </span>{" "}
+          <button type="button" onClick={() => controller.refresh()}>
+            Read again
+          </button>
+        </div>
+      )}
+      <main
+        className="agent-window-body"
+        ref={body}
+        onScroll={onScroll}
+        aria-label={header === null ? "History" : `History of ${header.member.name}`}
+      >
+        <div className="agent-window-older">
+          {olderHidden > 0 ? (
+            <p className="muted">
+              {olderHidden} older turns are loaded and not shown.{" "}
+              <button type="button" onClick={() => move("older")}>
+                Show older turns
+              </button>
+            </p>
+          ) : (
+            state.turns.length > 0 &&
+            !state.fromStart &&
+            state.gone !== "roomDeleted" && (
+              <button type="button" aria-disabled={loading} onClick={() => void loadOlder()}>
+                {loading ? "Loading…" : TEXTS.loadOlder}
+              </button>
+            )
+          )}
+          {olderFailure !== null && (
+            <p className="field-error" role="alert">
+              The older turns could not be read:{" "}
+              <span className="transcript-untrusted" dir="auto">
+                {olderFailure}
+              </span>
+            </p>
+          )}
+        </div>
+        {state.turns.length === 0 ? (
+          <p className="muted agent-window-empty">
+            {state.fromStart ? TEXTS.noTurns : TEXTS.reading}
+          </p>
+        ) : (
+          <>
+            {state.fromStart && olderHidden === 0 && (
+              <p className="muted agent-window-start">{TEXTS.firstTurn}</p>
+            )}
+            <ol className="agent-window-turns">
+              {shown.map((turn) => (
+                <li key={turn.id} data-turn={turn.id}>
+                  {turn.sessionStart && <p className="agent-window-session">{TEXTS.newSession}</p>}
+                  <TurnBlock
+                    turn={turn}
+                    now={now}
+                    tail={tail !== null && tail.turnId === turn.id ? tail.text : null}
+                  />
+                </li>
+              ))}
+            </ol>
+            {newerHidden > 0 && (
+              <p className="muted">
+                {newerHidden} newer turns are not shown.{" "}
+                <button type="button" onClick={() => move("newer")}>
+                  Show newer turns
+                </button>
+              </p>
+            )}
+          </>
+        )}
+        {tail !== null && !tailTurnShown && newerHidden === 0 && <LiveTail text={tail.text} />}
+      </main>
+      {!state.follow && (
+        <button type="button" className="agent-window-jump" onClick={jump}>
+          {TEXTS.jump}
+          {state.unseen > 0 && ` (${state.unseen} new ${state.unseen === 1 ? "row" : "rows"})`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** The header: the member, its state, its room, and Stop turn. */
+function WindowHeader(props: {
+  state: AgentWindowState;
+  controller: AgentWindowController;
+}): JSX.Element {
+  const { header, gone } = props.state;
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  if (header === null) {
+    return (
+      <header className="agent-window-header">
+        <h1>Agent</h1>
+      </header>
+    );
+  }
+  const { member } = header;
+  const running = member.state === "running" || member.state === "needs_approval";
+  const canStop = running && gone === null;
+  async function stop(): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setFailure(null);
+    try {
+      await props.controller.stopTurn();
+    } catch (reason: unknown) {
+      setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <header className="agent-window-header">
+      <div className="agent-window-title">
+        <h1>
+          <bdi className="transcript-untrusted">{member.name}</bdi>
+          {member.role.length > 0 && (
+            <span className="agent-window-role">
+              {" "}
+              <bdi className="transcript-untrusted">{firstChars(member.role, 80)}</bdi>
+            </span>
+          )}
+        </h1>
+        <p className="agent-window-facts">
+          {member.isModerator && "Moderator · "}
+          {stateLabel(member.state)} · Room{" "}
+          <bdi className="transcript-untrusted">{header.roomName}</bdi>
+          {header.roomState !== "running" &&
+            ` (${ROOM_STATE_TEXT[header.roomState] ?? header.roomState})`}
+        </p>
+      </div>
+      {canStop && (
+        <div className="agent-window-actions">
+          <button type="button" aria-disabled={busy} onClick={() => void stop()}>
+            Stop turn
+          </button>
+          {failure !== null && (
+            <span className="field-error" role="alert">
+              The turn could not stop: {failure}
+            </span>
+          )}
+        </div>
+      )}
+    </header>
+  );
+}
+
+/** The text of the running turn that is not a stored row yet. */
+function LiveTail(props: { text: string }): JSX.Element {
+  return (
+    <pre
+      className="transcript-box transcript-untrusted agent-window-live"
+      dir="auto"
+      aria-live="off"
+    >
+      {boxText(props.text)}
+    </pre>
+  );
+}
+
+/**
+ * One turn: a line with the trigger, the state, the time and the usage; the
+ * turn input folded; the rows in the look of a terminal. A turn with more
+ * than `ROW_STEP` rows shows its newest rows, and "Show earlier rows" adds
+ * the ones before them.
+ */
+function TurnBlock(props: { turn: TranscriptTurn; now: Date; tail: string | null }): JSX.Element {
+  const { turn } = props;
+  const id = useId();
+  const rows = rowsOf(turn.events);
+  const [count, setCount] = useState(ROW_STEP);
+  const hidden = Math.max(0, rows.length - count);
+  const usage = usageText(turn);
+  return (
+    <section className={`agent-turn agent-turn-${turn.state}`} aria-labelledby={`${id}-title`}>
+      <h2 id={`${id}-title`} className="agent-turn-title">
+        {triggerLabel(turn.trigger)}
+        <span className="agent-turn-facts">
+          {" · "}
+          {turnStateLabel(turn.state)}
+          {" · "}
+          {clockTime(turn.startedAt, props.now)}
+          {usage !== null && ` · ${usage}`}
+        </span>
+      </h2>
+      {turn.input.length > 0 && (
+        <Fold label="Input" detail={sizeText(turn.input.length)}>
+          <ClipBox clip={clip(turn.input, INPUT_LIMIT)} />
+        </Fold>
+      )}
+      {hidden > 0 && (
+        <button
+          type="button"
+          className="transcript-more"
+          onClick={() => setCount((value) => value + ROW_STEP)}
+        >
+          Show earlier rows ({hidden} not shown)
+        </button>
+      )}
+      {rows.length === 0 && props.tail === null ? (
+        turn.endedAt !== null && <p className="muted transcript-empty">No rows.</p>
+      ) : (
+        // biome-ignore lint/a11y/noRedundantRoles: VoiceOver does not read a ul with list-style none as a list.
+        <ul className="agent-turn-rows" role="list">
+          {rows.slice(hidden).map((row) => (
+            <li key={row.idx}>
+              <RowItem row={row} look="terminal" />
+            </li>
+          ))}
+        </ul>
+      )}
+      {props.tail !== null && <LiveTail text={props.tail} />}
+    </section>
+  );
+}
