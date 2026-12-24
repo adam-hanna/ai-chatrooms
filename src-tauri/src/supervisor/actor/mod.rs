@@ -847,7 +847,7 @@ fn answer_with_no_machine(command: MemberCommand) -> Option<MemberCommand> {
         // M3: no machine runs yet.
         MemberCommand::Answer { reply, .. }
         | MemberCommand::Context { reply, .. }
-        | MemberCommand::StopTurn { reply }
+        | MemberCommand::StopTurn { reply, .. }
         | MemberCommand::StartFresh { reply } => {
             let _ = reply.send(Err(SupervisorError::NotRunning));
             None
@@ -1321,7 +1321,7 @@ impl Actor {
                 self.command_replies.push_back(reply);
                 self.ready.push_back(Input::Context { request, trigger });
             }
-            MemberCommand::StopTurn { reply } => {
+            MemberCommand::StopTurn { reply, .. } => {
                 self.command_replies.push_back(reply);
                 self.ready.push_back(Input::StopTurn);
             }

@@ -195,7 +195,7 @@ struct BusCore {
 
 impl BusCore {
     async fn call(&self, member: &MemberRef, tool: &str, args: Value) -> ToolOutcome {
-        tools::call(&self.hub, &self.store, member, tool, args).await
+        tools::call(&self.hub, &self.store, &self.tokens, member, tool, args).await
     }
 
     /// Takes one of the request slots of the member. `None` when it has
@@ -2885,33 +2885,32 @@ mod tests {
             let open = timed_call(&moderator, "close_room", json!({"summary": "again"})).await;
             assert_eq!(text(&open), HubError::CloseProposalOpen(seq).to_string());
 
-            // `request_compact` (`docs/design-m3.md`, section 11.3): the
-            // action of the policy of the agent, also for the moderator
-            // itself. Another agent gets `NotModerator`.
-            let compact =
-                timed_call(&moderator, "request_compact", json!({"member": "impl"})).await;
-            assert_eq!(compact.is_error, Some(false), "{}", text(&compact));
-            assert_eq!(
-                json_of(&compact),
-                json!({"member": "impl", "action": "compact"})
-            );
-            let own = timed_call(&moderator, "request_compact", json!({"member": "lead"})).await;
-            assert_eq!(own.is_error, Some(false), "{}", text(&own));
-            let action = json_of(&own)["action"].clone();
-            assert!(action == "compact" || action == "restart", "{action}");
+            // #459 (`docs/design-agent-view.md`, section 6.8): the M3 tool
+            // `request_compact` is gone. A call gets the text of an unknown
+            // tool with the tools of the member. The new tools answer that
+            // the stub error until issues 3 and 4 of #459.
+            let tools = tools::MODERATOR_TOOL_NAMES.join(", ");
             let unknown =
-                timed_call(&moderator, "request_compact", json!({"member": "nobody"})).await;
+                timed_call(&moderator, "request_compact", json!({"member": "impl"})).await;
             assert_eq!(unknown.is_error, Some(true));
-            assert!(text(&unknown).starts_with("unknown member \"nobody\""));
-            let refused = timed_call(&agent, "request_compact", json!({"member": "impl"})).await;
-            assert_eq!(text(&refused), HubError::NotModerator.to_string());
-
-            // The unknown-tool text names the tools of the member.
-            // M3: `request_compact` is a moderator tool now.
-            let unknown = timed_call(&agent, "compact", json!({})).await;
             assert_eq!(
                 text(&unknown),
-                "unknown tool \"compact\"; the tools are: send, members, read_log"
+                format!("unknown tool \"request_compact\"; the tools are: {tools}")
+            );
+            for tool in ["read_turns", "stop_turn", "compact", "restart"] {
+                let stub = timed_call(&moderator, tool, json!({"member": "impl"})).await;
+                assert_eq!(stub.is_error, Some(true), "{tool}");
+                assert_eq!(
+                    text(&stub),
+                    crate::bus_mcp::control::stub_error(tool).message
+                );
+            }
+
+            // The unknown-tool text names the tools of the member.
+            let unknown = timed_call(&agent, "request_compact", json!({})).await;
+            assert_eq!(
+                text(&unknown),
+                "unknown tool \"request_compact\"; the tools are: send, members, read_log"
             );
             moderator.cancel().await.unwrap();
             agent.cancel().await.unwrap();

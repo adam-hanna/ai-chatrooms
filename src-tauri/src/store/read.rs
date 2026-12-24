@@ -727,53 +727,227 @@ impl Store {
         before: Option<&TurnId>,
         limit: u32,
     ) -> StoreResult<Vec<(TurnRow, Vec<TurnEventRow>)>> {
+        let cursor = match before {
+            None => TurnCursor::Newest,
+            Some(turn) => TurnCursor::Before(turn.clone()),
+        };
+        Ok(self
+            .turns_from(member, &cursor, limit, 0, None)
+            .await?
+            .into_iter()
+            .map(|page| (page.turn, page.events))
+            .collect())
+    }
+}
+
+/// #459 (`docs/design-agent-view.md`, section 7): the place of a read of
+/// [`Store::turns_from`] in the turns of one member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnCursor {
+    /// The newest turns.
+    Newest,
+    /// The turns before this turn.
+    Before(TurnId),
+    /// The turns after this turn.
+    After(TurnId),
+    /// Only this turn.
+    At(TurnId),
+}
+
+/// #459 (section 7): one turn of [`Store::turns_from`], with its rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnPage {
+    pub turn: TurnRow,
+    /// `true` when this turn is the first turn of its session row.
+    pub session_start: bool,
+    /// In `idx` order.
+    pub events: Vec<TurnEventRow>,
+}
+
+/// The columns of a turn row, in the order of `turn_from_row`.
+macro_rules! turn_columns {
+    () => {
+        "id, member_id, session_id, trigger, state, input, context_tokens, context_window, \
+         input_tokens, output_tokens, started_at, ended_at"
+    };
+}
+
+/// The first turns of a member after a position (`started_at`, `rowid`),
+/// oldest first. It uses `turns_by_member`.
+pub(super) const TURNS_AFTER: &str = concat!(
+    "SELECT ",
+    turn_columns!(),
+    " FROM turns WHERE member_id = ?1 AND (started_at, rowid) > (?2, ?3) \
+     ORDER BY started_at, rowid LIMIT ?4"
+);
+
+/// One turn of a member. It uses the primary key of `turns`.
+const TURN_OF_MEMBER: &str = concat!(
+    "SELECT ",
+    turn_columns!(),
+    " FROM turns WHERE id = ?1 AND member_id = ?2"
+);
+
+/// The sort position of one turn of a member.
+const TURN_POSITION: &str = "SELECT started_at, rowid FROM turns WHERE id = ?1 AND member_id = ?2";
+
+/// The rows of one turn with `?2 <= idx` and, when `?3` is not `NULL`,
+/// `idx < ?3`. It uses the primary key of `turn_events`.
+pub(super) const TURN_ROWS: &str = "SELECT turn_id, idx, type, payload_json FROM turn_events \
+     WHERE turn_id = ?1 AND idx >= ?2 AND (?3 IS NULL OR idx < ?3) ORDER BY idx";
+
+/// The ID of the first turn of a session row of a member, in the order of
+/// [`TRANSCRIPT_TURNS`]. It uses `turns_by_member`.
+pub(super) const SESSION_FIRST_TURN: &str = "SELECT id FROM turns \
+     WHERE member_id = ?1 AND session_id = ?2 ORDER BY started_at, rowid LIMIT 1";
+
+/// The count of `moderator_control` room events of a room since a time, of
+/// one target member when `?4` is not `NULL`. It uses `room_events_by_room`.
+pub(super) const CONTROL_COUNT: &str = "SELECT COUNT(*) FROM room_events \
+     WHERE room_id = ?1 AND type = ?2 AND created_at >= ?3 \
+       AND (?4 IS NULL OR json_extract(payload_json, '$.member') = ?4)";
+
+/// The reads of #459 (`docs/design-agent-view.md`, section 7): the agent
+/// window, the bus tool `read_turns` and the guardrail of the control tools.
+impl Store {
+    /// At most `limit` turns of `member` at the cursor, oldest first, each
+    /// with its rows in `idx` order. `Newest` and `Before`: the last `limit`
+    /// turns (before the turn). `After`: the first `limit` turns after the
+    /// turn. `At`: only that turn. The rows of each turn are those from
+    /// `from_idx` and before `to_idx` (each row: `0` and `None`). The order
+    /// of [`TRANSCRIPT_TURNS`]. One read transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the turn of a cursor is not a
+    /// turn of `member`, else a [`StoreError`].
+    pub async fn turns_from(
+        &self,
+        member: &MemberId,
+        cursor: &TurnCursor,
+        limit: u32,
+        from_idx: u32,
+        to_idx: Option<u32>,
+    ) -> StoreResult<Vec<TurnPage>> {
         let mut tx = self.reader.begin().await?;
-        let position: Option<(UnixMillis, i64)> = match before {
-            None => None,
-            Some(turn) => {
-                let position: Option<(UnixMillis, i64)> = sqlx::query_as(
-                    "SELECT started_at, rowid FROM turns WHERE id = ? AND member_id = ?",
-                )
-                .bind(turn.as_str())
-                .bind(member.as_str())
-                .fetch_optional(&mut *tx)
-                .await?;
-                Some(position.ok_or_else(|| {
-                    StoreError::NotFound(format!("turn {turn} of member {member}"))
-                })?)
+        let not_found =
+            |turn: &TurnId| StoreError::NotFound(format!("turn {turn} of member {member}"));
+        let position = match cursor {
+            TurnCursor::Newest | TurnCursor::At(_) => None,
+            TurnCursor::Before(turn) | TurnCursor::After(turn) => {
+                let position: Option<(UnixMillis, i64)> = sqlx::query_as(TURN_POSITION)
+                    .bind(turn.as_str())
+                    .bind(member.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                Some(position.ok_or_else(|| not_found(turn))?)
             }
         };
-        let rows = sqlx::query(TRANSCRIPT_TURNS)
-            .bind(member.as_str())
-            .bind(position.map(|(started_at, _)| started_at))
-            .bind(position.map(|(_, rowid)| rowid))
-            .bind(i64::from(limit))
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = match cursor {
+            TurnCursor::Newest | TurnCursor::Before(_) => {
+                sqlx::query(TRANSCRIPT_TURNS)
+                    .bind(member.as_str())
+                    .bind(position.map(|(started_at, _)| started_at))
+                    .bind(position.map(|(_, rowid)| rowid))
+                    .bind(i64::from(limit))
+                    .fetch_all(&mut *tx)
+                    .await?
+            }
+            TurnCursor::After(_) => {
+                let (started_at, rowid) = position.unwrap_or_default();
+                sqlx::query(TURNS_AFTER)
+                    .bind(member.as_str())
+                    .bind(started_at)
+                    .bind(rowid)
+                    .bind(i64::from(limit))
+                    .fetch_all(&mut *tx)
+                    .await?
+            }
+            TurnCursor::At(turn) => {
+                let row = sqlx::query(TURN_OF_MEMBER)
+                    .bind(turn.as_str())
+                    .bind(member.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| not_found(turn))?;
+                if limit == 0 { Vec::new() } else { vec![row] }
+            }
+        };
         let mut turns = rows
             .iter()
             .map(super::supervisor::turn_from_row)
             .collect::<StoreResult<Vec<_>>>()?;
-        turns.reverse();
-        let mut transcript = Vec::with_capacity(turns.len());
+        if matches!(cursor, TurnCursor::Newest | TurnCursor::Before(_)) {
+            turns.reverse();
+        }
+        // The first turn of each session row of the page: one read for each
+        // session row, not for each turn.
+        let mut first_turns: Vec<(String, TurnId)> = Vec::new();
+        let mut pages = Vec::with_capacity(turns.len());
         for turn in turns {
-            let rows = sqlx::query(
-                "SELECT turn_id, idx, type, payload_json FROM turn_events \
-                 WHERE turn_id = ? ORDER BY idx",
-            )
-            .bind(turn.id.as_str())
-            .fetch_all(&mut *tx)
-            .await?;
+            let first = match first_turns
+                .iter()
+                .find(|(session, _)| *session == turn.session.0)
+            {
+                Some((_, first)) => first.clone(),
+                None => {
+                    let first: String = sqlx::query_scalar(SESSION_FIRST_TURN)
+                        .bind(member.as_str())
+                        .bind(turn.session.0.as_str())
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    let first = TurnId(first);
+                    first_turns.push((turn.session.0.clone(), first.clone()));
+                    first
+                }
+            };
+            let rows = sqlx::query(TURN_ROWS)
+                .bind(turn.id.as_str())
+                .bind(i64::from(from_idx))
+                .bind(to_idx.map(i64::from))
+                .fetch_all(&mut *tx)
+                .await?;
             let events = rows
                 .iter()
                 .map(super::supervisor::turn_event_from_row)
                 .collect::<StoreResult<Vec<_>>>()?;
-            transcript.push((turn, events));
+            pages.push(TurnPage {
+                session_start: first == turn.id,
+                turn,
+                events,
+            });
         }
         tx.commit().await?;
-        Ok(transcript)
+        Ok(pages)
+    }
+
+    /// The count of the `moderator_control` room events of the room (of
+    /// `member` when it is given) with `created_at >= since` (the guardrail
+    /// of section 6.6).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn control_count(
+        &self,
+        room: &RoomId,
+        member: Option<&MemberId>,
+        since: UnixMillis,
+    ) -> StoreResult<u32> {
+        let count: i64 = sqlx::query_scalar(CONTROL_COUNT)
+            .bind(room.as_str())
+            .bind(CONTROL_EVENT)
+            .bind(since)
+            .bind(member.map(MemberId::as_str))
+            .fetch_one(&self.reader)
+            .await?;
+        u32::try_from(count)
+            .map_err(|_| StoreError::Corrupt(format!("room_events: a count of {count}")))
     }
 }
+
+/// The `type` of the room event of a control action.
+const CONTROL_EVENT: &str = "moderator_control";
 
 /// The timeline part of an export (`docs/design-m4.md`, sections 4.2 and
 /// 8.1), as one read transaction saw it. The export writes only the fields
@@ -3362,5 +3536,404 @@ mod m5_tests {
             store.open_session_replace_count(&a.id).await.unwrap(),
             Some(3)
         );
+    }
+}
+
+/// #459 (`docs/design-agent-view.md`, sections 7 and 11): `turns_from` and
+/// `control_count`.
+#[cfg(test)]
+mod agent_view_tests {
+    use serde_json::json;
+
+    use super::super::NewTurn;
+    use super::super::hub::testing::{agent, human, open, room};
+    use super::*;
+    use crate::model::{
+        ControlKind, RoomEventKind, Route, SessionOrigin, SessionRowId, TurnEventKind, TurnTrigger,
+    };
+
+    /// Writes `count` turns of the member in the session row, each with
+    /// three rows (`idx` 0, 1 and 2). Returns their IDs, oldest first.
+    async fn turns(
+        store: &Store,
+        member: &MemberId,
+        session: &SessionRowId,
+        count: usize,
+    ) -> Vec<TurnId> {
+        let supervisor = store.supervisor();
+        let mut ids = Vec::new();
+        for index in 0..count {
+            let id = TurnId::new_v7();
+            supervisor
+                .begin_turn(&NewTurn {
+                    id: id.clone(),
+                    member: member.clone(),
+                    session: session.clone(),
+                    trigger: TurnTrigger::Delivery,
+                    input: format!("turn {index}"),
+                })
+                .await
+                .unwrap();
+            for idx in 0..3 {
+                supervisor
+                    .append_turn_event(&id, idx, TurnEventKind::Text, &json!({ "idx": idx }))
+                    .await
+                    .unwrap();
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    async fn session(store: &Store, member: &MemberId) -> SessionRowId {
+        store
+            .supervisor()
+            .open_session(
+                member,
+                &SessionId::new_v7(),
+                SessionOrigin::Started,
+                Route::Subscription,
+                0,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The member `a` with two session rows (three turns, then two), and the
+    /// member `b` with one turn. Each turn has the same `started_at`, so
+    /// only the `rowid` decides the order.
+    struct Turns {
+        _dir: tempfile::TempDir,
+        store: Store,
+        a: MemberId,
+        /// The turns of `a`, oldest first.
+        ids: Vec<TurnId>,
+        /// The turn of `b`.
+        of_b: TurnId,
+    }
+
+    async fn two_sessions() -> Turns {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_with_clock(
+            &dir.path().join(super::super::DATABASE_FILE),
+            std::sync::Arc::new(crate::clock::ManualClock::new(1_000)),
+        )
+        .await
+        .unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
+        let alpha = room("alpha");
+        let (a, b) = (agent(&alpha, "a"), agent(&alpha, "b"));
+        writer
+            .create_room(&alpha, &[human(&alpha), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let first = session(&store, &a.id).await;
+        let mut ids = turns(&store, &a.id, &first, 3).await;
+        store.supervisor().end_session(&first).await.unwrap();
+        let second = session(&store, &a.id).await;
+        ids.extend(turns(&store, &a.id, &second, 2).await);
+        let of_b = session(&store, &b.id).await;
+        let of_b = turns(&store, &b.id, &of_b, 1).await.remove(0);
+        Turns {
+            _dir: dir,
+            store,
+            a: a.id,
+            ids,
+            of_b,
+        }
+    }
+
+    fn ids(pages: &[TurnPage]) -> Vec<TurnId> {
+        pages.iter().map(|page| page.turn.id.clone()).collect()
+    }
+
+    fn starts(pages: &[TurnPage]) -> Vec<bool> {
+        pages.iter().map(|page| page.session_start).collect()
+    }
+
+    fn idxs(page: &TurnPage) -> Vec<u32> {
+        page.events.iter().map(|event| event.idx).collect()
+    }
+
+    #[tokio::test]
+    async fn turns_from_newest_and_before_page_back_with_no_gap_and_no_repeat() {
+        let t = two_sessions().await;
+        let newest = t
+            .store
+            .turns_from(&t.a, &TurnCursor::Newest, 2, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&newest), t.ids[3..].to_vec(), "oldest first");
+        assert_eq!(starts(&newest), [true, false]);
+        assert!(newest.iter().all(|page| idxs(page) == [0, 1, 2]));
+
+        let mut read: Vec<TurnPage> = Vec::new();
+        let mut cursor = TurnCursor::Newest;
+        loop {
+            let page = t.store.turns_from(&t.a, &cursor, 2, 0, None).await.unwrap();
+            let Some(first) = page.first() else {
+                break;
+            };
+            cursor = TurnCursor::Before(first.turn.id.clone());
+            read.splice(0..0, page);
+        }
+        assert_eq!(ids(&read), t.ids);
+        // The first turn of each session row, also when a page starts in
+        // the middle of a session row.
+        assert_eq!(starts(&read), [true, false, false, true, false]);
+        let rows = t.store.supervisor().turns_of(&t.a).await.unwrap();
+        assert_eq!(
+            read.iter()
+                .map(|page| page.turn.clone())
+                .collect::<Vec<_>>(),
+            rows
+        );
+        let middle = t
+            .store
+            .turns_from(&t.a, &TurnCursor::Before(t.ids[2].clone()), 1, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&middle), [t.ids[1].clone()]);
+        assert_eq!(starts(&middle), [false]);
+    }
+
+    #[tokio::test]
+    async fn turns_from_after_pages_forward_with_no_gap_and_no_repeat() {
+        let t = two_sessions().await;
+        let mut read = Vec::new();
+        let mut cursor = TurnCursor::After(t.ids[0].clone());
+        loop {
+            let page = t.store.turns_from(&t.a, &cursor, 2, 0, None).await.unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            assert!(page.len() <= 2);
+            cursor = TurnCursor::After(last.turn.id.clone());
+            read.extend(page);
+        }
+        assert_eq!(ids(&read), t.ids[1..].to_vec());
+        assert_eq!(starts(&read), [false, false, true, false]);
+        let last = TurnCursor::After(t.ids[4].clone());
+        assert!(
+            t.store
+                .turns_from(&t.a, &last, 5, 0, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn turns_from_at_gives_one_turn_with_the_rows_of_the_range() {
+        let t = two_sessions().await;
+        let at = |turn: &TurnId| TurnCursor::At(turn.clone());
+        let read = |from: u32, to: Option<u32>| {
+            let store = t.store.clone();
+            let (member, cursor) = (t.a.clone(), at(&t.ids[3]));
+            async move {
+                store
+                    .turns_from(&member, &cursor, 20, from, to)
+                    .await
+                    .unwrap()
+            }
+        };
+        let all = read(0, None).await;
+        assert_eq!(ids(&all), [t.ids[3].clone()]);
+        assert_eq!(starts(&all), [true]);
+        assert_eq!(idxs(&all[0]), [0, 1, 2]);
+        assert_eq!(idxs(&read(1, None).await[0]), [1, 2]);
+        assert_eq!(idxs(&read(1, Some(2)).await[0]), [1]);
+        assert_eq!(idxs(&read(0, Some(1)).await[0]), [0]);
+        assert!(idxs(&read(3, None).await[0]).is_empty());
+        assert!(idxs(&read(2, Some(2)).await[0]).is_empty());
+        // The range applies to each turn of each cursor.
+        let newest = t
+            .store
+            .turns_from(&t.a, &TurnCursor::Newest, 2, 2, None)
+            .await
+            .unwrap();
+        assert!(newest.iter().all(|page| idxs(page) == [2]));
+        let second = t
+            .store
+            .turns_from(&t.a, &at(&t.ids[1]), 1, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(starts(&second), [false]);
+    }
+
+    #[tokio::test]
+    async fn turns_from_refuses_a_turn_of_another_member_and_a_limit_of_zero_reads_nothing() {
+        let t = two_sessions().await;
+        for turn in [TurnId::from("none"), t.of_b.clone()] {
+            for cursor in [
+                TurnCursor::Before(turn.clone()),
+                TurnCursor::After(turn.clone()),
+                TurnCursor::At(turn.clone()),
+            ] {
+                assert!(
+                    matches!(
+                        t.store.turns_from(&t.a, &cursor, 2, 0, None).await,
+                        Err(StoreError::NotFound(_))
+                    ),
+                    "{cursor:?}"
+                );
+            }
+        }
+        for cursor in [
+            TurnCursor::Newest,
+            TurnCursor::Before(t.ids[4].clone()),
+            TurnCursor::After(t.ids[0].clone()),
+            TurnCursor::At(t.ids[0].clone()),
+        ] {
+            assert!(
+                t.store
+                    .turns_from(&t.a, &cursor, 0, 0, None)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{cursor:?}"
+            );
+        }
+        // A member with no turn.
+        assert!(
+            t.store
+                .turns_from(&MemberId::from("nobody"), &TurnCursor::Newest, 5, 0, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn transcript_reads_the_pages_of_turns_from() {
+        let t = two_sessions().await;
+        let page = t.store.transcript(&t.a, Some(&t.ids[3]), 2).await.unwrap();
+        let expected = t
+            .store
+            .turns_from(&t.a, &TurnCursor::Before(t.ids[3].clone()), 2, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            page,
+            expected
+                .into_iter()
+                .map(|page| (page.turn, page.events))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    fn control(member: &MemberId, by: &MemberId) -> RoomEventKind {
+        RoomEventKind::ModeratorControl {
+            member: member.clone(),
+            by: by.clone(),
+            action: ControlKind::Compact,
+            keep: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn control_count_counts_the_control_events_of_the_room_and_of_one_member_since_a_time() {
+        let (_dir, store, mut writer) = open().await;
+        let (alpha, beta) = (room("alpha"), room("beta"));
+        let (a, b, lead) = (
+            agent(&alpha, "a"),
+            agent(&alpha, "b"),
+            agent(&alpha, "lead"),
+        );
+        let other = agent(&beta, "a");
+        writer
+            .create_room(&alpha, &[human(&alpha), a.clone(), b.clone(), lead.clone()])
+            .await
+            .unwrap();
+        writer
+            .create_room(&beta, &[human(&beta), other.clone()])
+            .await
+            .unwrap();
+        // The text of the type is the tag of the event.
+        assert_eq!(control(&a.id, &lead.id).type_str(), CONTROL_EVENT);
+        for (room, kind, at) in [
+            (&alpha.id, control(&a.id, &lead.id), 1_000),
+            (&alpha.id, control(&a.id, &lead.id), 2_000),
+            (&alpha.id, control(&b.id, &lead.id), 2_000),
+            (&alpha.id, control(&a.id, &lead.id), 3_000),
+            // Another kind of event about the member, and the event of
+            // another room, do not count.
+            (
+                &alpha.id,
+                RoomEventKind::MemberEdited {
+                    member: a.id.clone(),
+                },
+                3_000,
+            ),
+            (&beta.id, control(&other.id, &lead.id), 3_000),
+        ] {
+            writer.append_room_event(room, &kind, at).await.unwrap();
+        }
+        let count = |member: Option<&MemberId>, since: UnixMillis| {
+            let (store, room, member) = (store.clone(), alpha.id.clone(), member.cloned());
+            async move {
+                store
+                    .control_count(&room, member.as_ref(), since)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(count(None, 0).await, 4);
+        assert_eq!(count(Some(&a.id), 0).await, 3);
+        assert_eq!(count(Some(&b.id), 0).await, 1);
+        assert_eq!(count(Some(&lead.id), 0).await, 0, "`by` is not the target");
+        // The edge of the hour: an event at `since` counts, an event before
+        // it does not.
+        assert_eq!(count(None, 2_000).await, 3);
+        assert_eq!(count(Some(&a.id), 2_000).await, 2);
+        assert_eq!(count(None, 2_001).await, 1);
+        assert_eq!(count(None, 3_001).await, 0);
+        assert_eq!(store.control_count(&beta.id, None, 0).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_reads_of_the_agent_view_use_their_indexes() {
+        let (_dir, store, _writer) = open().await;
+        for (query, binds, indexes) in [
+            (
+                TURNS_AFTER,
+                &["m", "1", "1", "10"][..],
+                &["turns_by_member"][..],
+            ),
+            (
+                SESSION_FIRST_TURN,
+                &["m", "s"][..],
+                &["turns_by_member"][..],
+            ),
+            (TURN_ROWS, &["t", "0", "4"][..], &["turn_events"][..]),
+            (
+                CONTROL_COUNT,
+                &["r", "moderator_control", "0", "m"][..],
+                &["room_events_by_room"][..],
+            ),
+        ] {
+            let mut plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")));
+            for bind in binds {
+                plan = plan.bind(*bind);
+            }
+            let plan: Vec<String> = plan
+                .fetch_all(&store.reader)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| rows::get_text(row, "detail").unwrap())
+                .collect();
+            let text = plan.join("\n");
+            for index in indexes {
+                assert!(
+                    plan.iter().any(|step| step.contains(index)),
+                    "{index}: {text}"
+                );
+            }
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{query}: {text}"
+            );
+        }
     }
 }

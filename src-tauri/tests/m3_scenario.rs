@@ -39,9 +39,11 @@
 //! 5. **Compact** (step 3): the threshold policy, the measure, the update
 //!    blocks again, the card in each start; Compact with no `compact_keep`
 //!    (the `[keep]` block) and with no `compact` (a restart with handoff).
-//! 6. **Handoff** (step 4): the moderator asks for its own compaction, the
-//!    policy `manual` gives `ContextManual`, and a crash between the note and
-//!    the new session keeps the note for the next start.
+//! 6. **Handoff** (step 4): a restart of the moderator, and a crash between
+//!    the note and the new session keeps the note for the next start. #459
+//!    removed the M3 tool of the moderator (`docs/design-agent-view.md`,
+//!    section 6.8): the human asks for the restart, and issue 4 of #459 adds
+//!    the step of the tools `compact` and `restart`.
 //! 7. **Edit and stop** (step 5): `set_model` before the next prompt,
 //!    `RestartNeeded` resumes the same session, Stop turn of a running turn.
 //! 8. **Paused room** (step 6, decision 12): a compaction of the human runs
@@ -67,8 +69,8 @@ use ai_chatrooms::commands::{
     add_member_with, answer_approval_with, compact_member_with, create_room_with, edit_member_with,
     get_room_with, list_approval_rules_with, list_approvals_with, list_sessions_with,
     post_message_with, read_messages_with, read_room_events_with, remove_member_with,
-    retry_member_with, revoke_approval_rule_with, set_room_state_with, start_fresh_with,
-    stop_turn_with, update_room_with,
+    restart_member_with, retry_member_with, revoke_approval_rule_with, set_room_state_with,
+    start_fresh_with, stop_turn_with, update_room_with,
 };
 use ai_chatrooms::drivers::fake::{
     FAKE_MODEL, FakeBus, FakeCall, FakeControl, FakeFailure, FakeProvider, FakeResume, FakeScript,
@@ -216,13 +218,6 @@ fn usage(tokens: u64, window: Option<u64>) -> FakeStep {
     }
 }
 
-fn request_compact(member: &str) -> FakeStep {
-    FakeStep::Tool {
-        tool: "request_compact".to_owned(),
-        args: json!({ "member": member }),
-    }
-}
-
 /// A request for the command `command` that the turn waits for. The key is
 /// the canonical JSON of the tool and the input, as a driver gives it.
 fn ask(id: &str, command: &str) -> FakeStep {
@@ -253,7 +248,7 @@ fn scripts() -> Vec<(&'static str, FakeScript)> {
                     FakeStart::Hang,
                 ],
                 turns: vec![
-                    turn(vec![request_compact(MANUAL), request_compact(LEAD)]),
+                    turn(vec![FakeStep::Text("lead: done.".to_owned())]),
                     // The handoff request turn.
                     turn(vec![FakeStep::Text(LEAD_NOTE.to_owned())]),
                 ],
@@ -363,6 +358,9 @@ struct Harness {
     repo: PathBuf,
     /// In the order of `P_MAIN`, `P_NO_KEEP`, `P_NO_COMPACT`, `P_MOD`.
     fakes: Vec<(&'static str, Fake)>,
+    // #459: no step reads the tool results now; issue 4 of #459 adds the
+    // step of the control tools, which reads them again.
+    #[allow(dead_code)]
     bus: Arc<HttpFakeBus>,
     /// The sink of the core that runs now.
     sink: Mutex<Arc<Sink>>,
@@ -1753,31 +1751,15 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     h.wait_at_rest(&core, &main).await;
 
     // -----------------------------------------------------------------
-    // Part 6: restart with handoff by the moderator (step 4; section 8.6).
+    // Part 6: restart with handoff of the moderator (step 4; section 8.6).
     // -----------------------------------------------------------------
     let lead = ids[LEAD].clone();
     let (old_lead, ..) = open_session(&core, &lead).await.unwrap();
     let lead_task = post(&core, &main, LEAD, "lead: free some context.").await;
     h.wait_done(&core, &main, lead_task, &lead).await;
-    // The tool results: `manual` refuses, and the moderator gets the action
-    // of its own policy.
-    let results: Vec<_> = h
-        .bus
-        .calls()
-        .into_iter()
-        .filter(|(_, tool, _)| tool == "request_compact")
-        .map(|(_, _, outcome)| outcome)
-        .collect();
-    assert_eq!(results.len(), 2, "{results:?}");
-    let manual_error = results[0].as_ref().unwrap_err();
-    assert_eq!(
-        manual_error.message,
-        HubError::ContextManual(MANUAL.to_owned()).to_string()
-    );
-    assert_eq!(
-        results[1].as_ref().unwrap(),
-        &json!({ "member": LEAD, "action": "restart" })
-    );
+    // The human restarts the moderator with a handoff (#459: the M3 tool
+    // of the moderator is gone).
+    restart_member_with(&core, lead.clone()).await.unwrap();
     // After its turn: the handoff request turn, the note in the old row, and
     // the start of the new session, which never returns.
     h.until("the note of lead is written", async || {
@@ -1795,7 +1777,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
                 == RoomEventKind::Restarted {
                     member: lead.clone(),
                     reason: RestartReason::Handoff,
-                    trigger: Some(ContextTrigger::Moderator),
+                    trigger: Some(ContextTrigger::Human),
                 }
         })
         .await
@@ -1806,8 +1788,6 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
             .iter()
             .any(|text| text.starts_with(HANDOFF_REQUEST))
     );
-    // `manual` queued nothing.
-    assert_eq!(member(&core, &main, MANUAL).await.queued, None);
     let since = core.store().last_done_seq(&lead).await.unwrap();
     assert_eq!(since, Some(lead_task));
 

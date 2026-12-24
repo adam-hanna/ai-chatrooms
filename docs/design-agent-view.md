@@ -394,7 +394,14 @@ pub enum StopBy { Human, Moderator }
 
 // hub/mod.rs (no serde). Debug never prints the keep text.
 pub enum ControlAction { StopTurn, Compact { keep: Option<String> }, Restart }
+impl ControlAction { pub fn kind(&self) -> ControlKind; }
 pub struct ControlReceipt { pub member: String, pub action: ControlKind, pub status: ControlStatus }
+
+impl HubHandle {
+    /// #459 (issue 1): sends `ModeratorControl`. `bus_mcp/control.rs` calls it.
+    pub async fn moderator_control(&self, caller: MemberId, target: String, action: ControlAction)
+        -> Result<ControlReceipt, HubError>;
+}
 
 pub enum HubCommand { /* each value of today but RequestCompact, then: */
     ModeratorControl { caller: MemberId, target: String, action: ControlAction, reply: Reply<ControlReceipt> },
@@ -444,9 +451,11 @@ impl Store {
     /// At most `limit` turns of `member` at the cursor, oldest first, each
     /// with its rows in `idx` order. `Newest` and `Before`: the last `limit`
     /// turns (before the turn). `After`: the first `limit` turns after the
-    /// turn. `At`: only that turn, with its rows from `from_idx` and before
-    /// `to_idx`. The order of `TRANSCRIPT_TURNS`. One read transaction.
-    /// `NotFound` when the turn of a cursor is not a turn of `member`.
+    /// turn. `At`: only that turn (no turn when `limit` is 0). Each cursor
+    /// gives the rows from `from_idx` and before `to_idx` of each turn; the
+    /// full page is `0, None`. The order of `TRANSCRIPT_TURNS`. One read
+    /// transaction. `NotFound` when the turn of a cursor is not a turn of
+    /// `member`.
     pub async fn turns_from(&self, member: &MemberId, cursor: &TurnCursor, limit: u32,
         from_idx: u32, to_idx: Option<u32>) -> StoreResult<Vec<TurnPage>>;
     /// The `moderator_control` room events of the room (of `member` when
@@ -456,7 +465,23 @@ impl Store {
 }
 ```
 
-`Store::transcript` and `read_transcript` use `turns_from` and fill `session_start`. TypeScript gets `AgentHeader`, `ControlKind` and the new `RoomEventKind` value from the bindings.
+`Store::transcript` and `read_transcript` use `turns_from` and fill `session_start`. `Store::transcript` keeps its answer of today, the pairs of a turn row and its rows, because many test crates read it; `read_transcript` calls `turns_from` itself. TypeScript gets `AgentHeader`, `ControlKind` and the new `RoomEventKind` value from the bindings.
+
+The stubs of issue 1 (issue 3 and issue 4 keep these signatures):
+
+```rust
+// bus_mcp/turns.rs
+pub(super) async fn read_turns(store: &Store, tokens: &TokenTable, member: &MemberRef, args: Value) -> ToolOutcome;
+// bus_mcp/control.rs
+pub(super) async fn control(hub: &HubHandle, store: &Store, member: &MemberRef, kind: ControlKind, args: Value) -> ToolOutcome;
+// hub/control.rs
+impl Hub {
+    pub(super) async fn moderator_control(&mut self, caller: &MemberId, target: &str, action: ControlAction)
+        -> Result<(ControlReceipt, After), HubError>;
+}
+```
+
+Until issues 3 and 4, each new tool answers the tool error `the tool <name> is not implemented yet`, and `HubCommand::ModeratorControl` answers `HubError::NotImplemented("moderator_control")`. The helpers of `bus_mcp/tools.rs` that the two new files need are `pub(super)`: `check_moderator`, `check_caller`, `is_active_moderator`, `active_roster`, `member_by_name`, `moderator_answer`, `read`, `present`, `optional_integer`, `optional_string`, `parse_args`, `invalid` and `echo`.
 
 ## 8. Invariants and the protocol card
 
@@ -533,19 +558,21 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
 | `bus_mcp/turns.rs` | stub | | X | | rows of (b), (c) |
 | `bus_mcp/control.rs`, `hub/control.rs` | stub | | | X | |
 | `hub/mod.rs`, `hub/actor.rs`, `hub/members.rs`, `error.rs`, `store/**`, `model/**`, `src/bindings/**` | X | | | | `model/enums.rs` (`Plan`), bindings |
-| `hub/validate.rs` | | | | X (`check_keep_text`) | |
+| `hub/validate.rs` | the names of `request_compact` (a doc comment and a test name) | | | X (`check_keep_text`) | |
 | `supervisor/mod.rs`, `supervisor/manager.rs` | X | | | | |
 | `supervisor/actor/**` | `..` only | | | X | rows of (b), (c) |
 | `supervisor/machine/**`, `turn_input.rs`, `card.rs`, `templates/**`, PRD 8.3 blocks | | | | X | matches only |
 | `command_list.rs`, `commands.rs`, `build.rs`, `.gitignore`, `capabilities/**`, `tauri.conf.json`, `src/core/**` | X | | | | agent list line, `AGENT_WINDOW_COMMANDS` |
 | `commands/agent_window.rs` | stub | X | | | |
-| `commands/transcript.rs`, `commands/members.rs` (window check), `lib.rs`, `src/main.tsx` | | X | | | |
+| `commands/transcript.rs` | `turns_from` and `session_start` | X (window check) | | | |
+| `commands/members.rs` (window check), `lib.rs`, `src/main.tsx` | | X | | | |
+| `src/state/testing.ts` | `sessionStart` of `turn()` | | | | |
 | `commands/moderation.rs` (window check of `read_room_events`) | | | | | X |
 | `src/features/agentWindow/**`, `src/features/transcript/**`, `src/features/members/**`, the prop path, `src/state/controller.ts` | | X | | | X (after 2) |
-| `src/features/timeline/describe.ts` | label | | | texts | |
+| `src/features/timeline/describe.ts` and its test | label and its test | | | texts | |
 | `src/features/agentForm/context.ts` | | | | X (hint) | |
 | `export/**` | event | | | | plan row |
-| `drivers/**`, driver tests, memory tests, `tests/fixtures/**`, `docs/drivers.md` | `codex/protocol.rs` test value | | | | X |
+| `drivers/**`, driver tests, memory tests, `tests/fixtures/**`, `docs/drivers.md` | the `tools` table test values of `codex/protocol.rs` and `tests/codex_driver.rs` | | | | X |
 
 ### 1. Contracts: types, store reads, the marker migration, commands, capabilities, tool list
 
@@ -559,7 +586,7 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
   - The removal in the test crates: `tests/hub_members.rs` (the tests of `request_compact` and `ContextManual`), `tests/m3_scenario.rs` (the `request_compact` steps and the `manual` step; issue 4 adds the new step), `tests/live_common/stand_in_bus.rs` (the import and the kept tool; the stand-in keeps the same tools with `request_compact` left out), `tests/live_m5.rs` (`BUS_TOOLS` gets the new list).
   - The three commands in `command_list.rs`, the `agent_window_commands!` list, `commands/agent_window.rs` (new area, stubs), `commands.rs` (two lines), `src/core/commands.ts` (wrappers and `AGENT_WINDOW_COMMANDS`). `build.rs`, the `.gitignore` line of `capabilities/agent-commands.json`, `capabilities/agent.json`, `tauri.conf.json`, `tests/tauri_hardening.rs` and `tests/ipc.rs` **for real**.
   - A plain label for `moderator_control` in `src/features/timeline/describe.ts` and in `export/`. The Codex `tools` table test value in `drivers/codex/protocol.rs`.
-- **Owns.** `src-tauri/migrations/<timestamp>_moderator_control.sql`; `model/**`; `src/bindings/**`; `store/read.rs`, `store/mod.rs` (the re-export); `hub/mod.rs`; `hub/actor.rs` (the dispatch and the removal); `hub/control.rs` (the stub); `hub/members.rs` (the removal and `logged_event`); `error.rs` (the map); `supervisor/mod.rs`; `supervisor/manager.rs` (the field `by`, also in its tests); `supervisor/actor/mod.rs` (the `..` of the two matches only); `bus_mcp/mod.rs`; `bus_mcp/tools.rs`; `bus_mcp/server.rs` (the call line and the tests of `request_compact`); `bus_mcp/server/gate_tests.rs` (the `request_compact` case); `bus_mcp/turns.rs` and `bus_mcp/control.rs` (the stubs); `command_list.rs`; `commands.rs`; `commands/agent_window.rs` (the stubs); `build.rs`; `.gitignore` (one line); `capabilities/agent.json`; `tauri.conf.json`; `src/core/**`; `src/features/timeline/describe.ts` (the label); `export/**` (the event); `drivers/codex/protocol.rs` (the test value); `tests/tauri_hardening.rs`; `tests/ipc.rs`; `tests/hub_members.rs`, `tests/m3_scenario.rs`, `tests/live_common/stand_in_bus.rs`, `tests/live_m5.rs` (the removal only); each other test file that builds one of the two stop commands (the field only); `docs/design-agent-view.md`.
+- **Owns.** `src-tauri/migrations/<timestamp>_moderator_control.sql`; `model/**`; `src/bindings/**`; `store/read.rs`, `store/mod.rs` (the re-export); `hub/mod.rs`; `hub/actor.rs` (the dispatch and the removal); `hub/control.rs` (the stub); `hub/members.rs` (the removal and `logged_event`); `error.rs` (the map); `supervisor/mod.rs`; `supervisor/manager.rs` (the field `by`, also in its tests); `supervisor/actor/mod.rs` (the `..` of the two matches only); `bus_mcp/mod.rs`; `bus_mcp/tools.rs`; `bus_mcp/server.rs` (the call line and the tests of `request_compact`); `bus_mcp/server/gate_tests.rs` (the `request_compact` case); `bus_mcp/turns.rs` and `bus_mcp/control.rs` (the stubs); `hub/validate.rs` (the names of `request_compact` only); `command_list.rs`; `commands.rs`; `commands/agent_window.rs` (the stubs); `commands/transcript.rs` (`turns_from` and `session_start` only); `src/state/testing.ts` (`sessionStart` only); `build.rs`; `.gitignore` (one line); `capabilities/agent.json`; `tauri.conf.json`; `src/core/**`; `src/features/timeline/describe.ts` (the label) and `describe.test.ts` (its test); `export/**` (the event); `drivers/codex/protocol.rs` and `tests/codex_driver.rs` (the test values); `tests/tauri_hardening.rs`; `tests/ipc.rs`; `tests/hub_members.rs`, `tests/m3_scenario.rs`, `tests/live_common/stand_in_bus.rs`, `tests/live_m5.rs` (the removal only); `tests/m1_scenario.rs` (the stub list `STUBS_459_4` of `hub/control.rs`; issue 4 makes it empty); each other test file that builds one of the two stop commands (the field only); `docs/design-agent-view.md`.
 - **Done when.** `pnpm check` and `pnpm bundle` pass; CI passes on Linux; the tree is clean after the build (the generated capability is ignored). `grep` finds no `request_compact`, `RequestCompact`, `REQUEST_COMPACT` or `ContextManual` in `src-tauri/` and `src/`, but in the unknown-tool tests. The bundle starts and the main window works as before. The bindings test sees one file for each new type. The store tests pass. A call of a new tool gives `NotImplemented`; a call of `request_compact` gives the unknown-tool text.
 - **Size M. Live: no.** Needed for each first usable version.
 
@@ -583,7 +610,7 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
 
 - **Goal.** Sections 6 and 8.
 - **Contract.** `bus_mcp/control.rs` and `hub/control.rs` **for real** (the keep check, the checks of 6.3, the guardrail of 6.6, the event and the signal). `check_keep_text` with the body character rules. The supervisor rules of 6.4: the actor reads `by` of `MemberCommand::StopTurn` and gives `Input::StopTurn(StopBy)`, the deny reason, the queue rule of a moderator request, `KeepNote`, the keep text of the moderator only in the `[keep]` block, and the keep line. The card lines of section 8 in the two templates and in the two PRD 8.3 blocks. The timeline texts of 6.7. The hint of `manual` (section 6.5). The scenario tests of section 11.
-- **Owns.** `bus_mcp/control.rs`; `hub/control.rs`; `hub/validate.rs` (`check_keep_text` and the test names of `request_compact`); `supervisor/actor/**`; `supervisor/machine/**`; `supervisor/turn_input.rs`; `supervisor/card.rs` (tests only); `templates/moderator_card.txt`; `templates/protocol_card.txt`; PRD 8.3 (the two blocks); `src/features/timeline/describe.ts` (the texts) and its tests; `src/features/agentForm/context.ts` (the hint of `manual`) and its tests; `tests/hub_control.rs` (new); `tests/control_scenario.rs` (new); `tests/m3_scenario.rs` (the new `manual` step); `tests/supervisor_context.rs` (additions only).
+- **Owns.** `bus_mcp/control.rs`; `hub/control.rs`; `hub/validate.rs` (`check_keep_text`; issue 1 renamed the names of `request_compact`); `supervisor/actor/**`; `supervisor/machine/**`; `supervisor/turn_input.rs`; `supervisor/card.rs` (tests only); `templates/moderator_card.txt`; `templates/protocol_card.txt`; PRD 8.3 (the two blocks); `src/features/timeline/describe.ts` (the texts) and its tests; `src/features/agentForm/context.ts` (the hint of `manual`) and its tests; `tests/hub_control.rs` (new); `tests/control_scenario.rs` (new); `tests/m3_scenario.rs` (the new `manual` step); `tests/supervisor_context.rs` (additions only).
 - **Done when.** The control tests of section 11 pass; `pnpm check` passes. With `FakeProvider`, the moderator stops, compacts and restarts an agent, and the timeline shows each action.
 - **Depends on.** Issue 1. **Size L. Live: no.** Needed for the first usable version of R3.
 

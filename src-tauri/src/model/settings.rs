@@ -136,6 +136,15 @@ pub const COMPACT_THRESHOLD_RANGE: RangeInclusive<u8> = 50..=95;
 /// member row with `compact_threshold` `NULL` reads as this value.
 pub const DEFAULT_COMPACT_THRESHOLD: u8 = 75;
 
+/// #459 (`docs/design-agent-view.md`, section 6.6): the most control
+/// actions of the moderator on one agent in one hour. A fixed limit, not a
+/// room setting. The human has no such limit.
+pub const MAX_CONTROLS_PER_AGENT_HOUR: u32 = 6;
+
+/// #459 (section 6.6): the most control actions of the moderator in one
+/// room in one hour.
+pub const MAX_CONTROLS_PER_ROOM_HOUR: u32 = 30;
+
 /// Rounds a stored threshold to the nearest integer and clamps it to
 /// [`COMPACT_THRESHOLD_RANGE`] (`members.compact_threshold` is `REAL`,
 /// section 4.1). A value that is not a number gives the default.

@@ -4,6 +4,7 @@
 
 import type { CatchUpKind } from "../../bindings/CatchUpKind";
 import type { ContextTrigger } from "../../bindings/ContextTrigger";
+import type { ControlKind } from "../../bindings/ControlKind";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
@@ -396,10 +397,26 @@ export function eventParts(
               ` Its earlier worktree stays at ${shortenHome(kind.worktreePath)}${kind.branch === null ? "" : ` (branch ${kind.branch})`}. The app does not delete it.`,
             ]),
       ];
+    // #459 (docs/design-agent-view.md, section 12, issue 1): a plain label.
+    // Issue 4 writes the texts of section 6.7.
+    case "moderator_control":
+      return [
+        actorPart(members, kind.by, true),
+        ` used ${CONTROL_LABEL[kind.action] ?? "a control action"} on `,
+        actorPart(members, kind.member, false),
+        ".",
+      ];
     default:
       return unknownValue(kind, ["Room event."]);
   }
 }
+
+/** The plain label of each control action of the moderator (#459). */
+const CONTROL_LABEL: Record<ControlKind, string> = {
+  stop_turn: "Stop turn",
+  compact: "Compact",
+  restart: "Restart",
+};
 
 /**
  * The size of a compaction (section 8.3): "was compacted: 182k → 41k
@@ -454,6 +471,8 @@ export function eventMembers(kind: RoomEventKind): string[] {
       return kind.members;
     case "close_proposed":
       return [kind.by];
+    case "moderator_control":
+      return [kind.member, kind.by];
     default:
       return [];
   }

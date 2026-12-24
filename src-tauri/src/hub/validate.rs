@@ -773,8 +773,10 @@ pub fn validate_agent_settings(settings: &AgentSettings) -> Result<(), HubError>
     Ok(())
 }
 
-/// The agent that `request_compact` names (`docs/design-m3.md`, section
-/// 11.3): an active agent of `roster` with the name `target`. The name loses
+/// The agent that a control tool of the moderator names
+/// (`docs/design-agent-view.md`, section 6.3; before #459, the M3 tool of
+/// `docs/design-m3.md`, section 11.3): an active agent of `roster` with the
+/// name `target`. The name loses
 /// one leading `@`, as a name of `send`. The caller can name itself.
 ///
 /// # Errors
@@ -3821,8 +3823,8 @@ mod m2_tests {
 #[cfg(test)]
 mod m3_tests {
     //! The M3 checks: an adopted session, the settings of an Edit, and the
-    //! target of `request_compact` (`docs/design-m3.md`, sections 9.2, 10.1
-    //! and 11.3).
+    //! target of a control tool of the moderator (`docs/design-m3.md`,
+    //! sections 9.2 and 10.1; `docs/design-agent-view.md`, section 6.3).
 
     use super::fixtures::*;
     use super::*;
@@ -3974,7 +3976,7 @@ mod m3_tests {
     }
 
     #[test]
-    fn the_target_of_request_compact_is_an_active_agent() {
+    fn the_target_of_a_control_tool_is_an_active_agent() {
         let mut roster = roster();
         assert_eq!(compact_target("impl", &roster).unwrap().name, "impl");
         assert_eq!(compact_target("@impl", &roster).unwrap().name, "impl");

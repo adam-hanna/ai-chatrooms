@@ -37,7 +37,7 @@ use crate::events::EventSink;
 use crate::hub::{HubHandle, SupervisorLink};
 use crate::model::{
     ApprovalAnswer, ApprovalId, ContextRequest, ContextTrigger, MemberId, ProviderId, RoomId,
-    SessionId, SessionOption,
+    SessionId, SessionOption, StopBy,
 };
 use crate::process::ProcessSpawner;
 use crate::state::CoreToken;
@@ -102,9 +102,11 @@ pub enum SupervisorCommand {
         trigger: ContextTrigger,
         reply: Reply<()>,
     },
-    /// Stop turn (section 10.2).
+    /// Stop turn (section 10.2). #459 (`docs/design-agent-view.md`,
+    /// section 6.4): `by` is the human or the moderator.
     StopTurn {
         member: MemberId,
+        by: StopBy,
         reply: Reply<()>,
     },
     /// Start fresh (section 9.4).
@@ -171,7 +173,10 @@ pub enum MemberCommand {
         trigger: ContextTrigger,
         reply: Reply<()>,
     },
+    /// #459: `by` is the human or the moderator. Issue 4 of #459 makes the
+    /// actor read it.
     StopTurn {
+        by: StopBy,
         reply: Reply<()>,
     },
     StartFresh {
@@ -308,6 +313,20 @@ impl SupervisorLink for SupervisorHandle {
             tracing::debug!("the supervisor stopped; member_replaced is dropped");
         }
     }
+
+    /// #459 (`docs/design-agent-view.md`, section 6.3). Never waits: nobody
+    /// reads the reply, as for `context_request`. A stop that comes after
+    /// the turn ended does nothing.
+    fn stop_turn(&self, member: MemberId, by: StopBy) {
+        let (reply, _answer) = oneshot::channel();
+        if self
+            .tx
+            .send(SupervisorCommand::StopTurn { member, by, reply })
+            .is_err()
+        {
+            tracing::debug!("the supervisor stopped; stop_turn is dropped");
+        }
+    }
 }
 
 impl SupervisorHandle {
@@ -409,14 +428,18 @@ impl SupervisorHandle {
         .await
     }
 
-    /// Stop turn (section 10.2).
+    /// Stop turn of the human (section 10.2): `StopBy::Human`.
     ///
     /// # Errors
     ///
     /// Returns a [`SupervisorError`].
     pub async fn stop_turn(&self, member: MemberId) -> Result<(), SupervisorError> {
-        self.request(|reply| SupervisorCommand::StopTurn { member, reply })
-            .await
+        self.request(|reply| SupervisorCommand::StopTurn {
+            member,
+            by: StopBy::Human,
+            reply,
+        })
+        .await
     }
 
     /// Start fresh (section 9.4).

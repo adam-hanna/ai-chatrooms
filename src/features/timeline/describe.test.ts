@@ -7,6 +7,8 @@ import {
   charCount,
   decisionParts,
   eventMatches,
+  eventMembers,
+  eventParts,
   messageMatches,
   partsText,
   placeEvents,
@@ -182,5 +184,27 @@ describe("decisionParts", () => {
       null,
     );
     expect(partsText(parts)).toBe("unknown member dismissed this");
+  });
+});
+
+// #459 (docs/design-agent-view.md, section 12, issue 1): the plain label of a
+// control action of the moderator. Issue 4 writes the texts of section 6.7.
+describe("moderator_control", () => {
+  const members = byId([HUMAN, A, B]);
+  const time = () => "";
+
+  test("each action has a plain label, and the event names both members", () => {
+    const labels = { stop_turn: "Stop turn", compact: "Compact", restart: "Restart" } as const;
+    for (const [action, label] of Object.entries(labels)) {
+      const kind = {
+        type: "moderator_control",
+        member: B.id,
+        by: A.id,
+        action: action as keyof typeof labels,
+        keep: false,
+      } as const;
+      expect(partsText(eventParts(kind, members, time))).toBe(`a used ${label} on b.`);
+      expect(eventMembers(kind)).toEqual([B.id, A.id]);
+    }
   });
 });

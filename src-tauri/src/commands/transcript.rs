@@ -7,6 +7,7 @@ use super::support::{ready, store_error};
 use crate::error::CommandError;
 use crate::model::{MemberId, TranscriptEvent, TranscriptTurn, TurnId};
 use crate::state::{Core, CoreState};
+use crate::store::{TurnCursor, TurnPage};
 
 /// The most turns of one page.
 pub const TRANSCRIPT_PAGE_LIMIT: u32 = 50;
@@ -43,31 +44,41 @@ pub async fn read_transcript_with(
     let limit = limit
         .unwrap_or(TRANSCRIPT_PAGE_LIMIT)
         .clamp(1, TRANSCRIPT_PAGE_LIMIT);
+    // #459 (`docs/design-agent-view.md`, section 4.1): the page of
+    // `Store::turns_from`, with `session_start`.
+    let cursor = before_turn_id.map_or(TurnCursor::Newest, TurnCursor::Before);
     let turns = core
         .store()
-        .transcript(&member_id, before_turn_id.as_ref(), limit)
+        .turns_from(&member_id, &cursor, limit, 0, None)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
     Ok(turns
         .into_iter()
-        .map(|(turn, events)| TranscriptTurn {
-            id: turn.id,
-            trigger: turn.trigger,
-            state: turn.state,
-            input: turn.input,
-            context_tokens: turn.usage.map(|usage| usage.context_tokens),
-            input_tokens: turn.usage.map(|usage| usage.input_tokens),
-            output_tokens: turn.usage.map(|usage| usage.output_tokens),
-            started_at: turn.started_at,
-            ended_at: turn.ended_at,
-            events: events
-                .into_iter()
-                .map(|event| TranscriptEvent {
-                    idx: event.idx,
-                    kind: event.kind,
-                    payload: event.payload.to_string(),
-                })
-                .collect(),
-        })
+        .map(
+            |TurnPage {
+                 turn,
+                 session_start,
+                 events,
+             }| TranscriptTurn {
+                id: turn.id,
+                trigger: turn.trigger,
+                state: turn.state,
+                input: turn.input,
+                context_tokens: turn.usage.map(|usage| usage.context_tokens),
+                input_tokens: turn.usage.map(|usage| usage.input_tokens),
+                output_tokens: turn.usage.map(|usage| usage.output_tokens),
+                started_at: turn.started_at,
+                ended_at: turn.ended_at,
+                events: events
+                    .into_iter()
+                    .map(|event| TranscriptEvent {
+                        idx: event.idx,
+                        kind: event.kind,
+                        payload: event.payload.to_string(),
+                    })
+                    .collect(),
+                session_start,
+            },
+        )
         .collect())
 }

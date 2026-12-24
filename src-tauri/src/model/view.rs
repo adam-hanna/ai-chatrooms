@@ -514,6 +514,22 @@ pub struct TranscriptTurn {
     pub started_at: UnixMillis,
     pub ended_at: Option<UnixMillis>,
     pub events: Vec<TranscriptEvent>,
+    /// #459 (`docs/design-agent-view.md`, section 4.1): `true` when this
+    /// turn is the first turn of its session row.
+    #[serde(default)]
+    pub session_start: bool,
+}
+
+/// #459 (`docs/design-agent-view.md`, section 4.1): the header of the agent
+/// window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentHeader {
+    pub member: MemberView,
+    pub room_id: RoomId,
+    pub room_name: String,
+    pub room_state: RoomState,
 }
 
 /// One row of a [`TranscriptTurn`].

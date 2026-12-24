@@ -6,6 +6,7 @@
 
 import { type InvokeArgs, invoke } from "@tauri-apps/api/core";
 import type { AgentDefaults } from "../bindings/AgentDefaults";
+import type { AgentHeader } from "../bindings/AgentHeader";
 import type { AgentSettings } from "../bindings/AgentSettings";
 import type { AppInfo } from "../bindings/AppInfo";
 import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
@@ -69,6 +70,7 @@ export const COMMANDS = {
   describeSession: "describe_session",
   editMember: "edit_member",
   exportRoom: "export_room",
+  getAgent: "get_agent",
   getAgentDefaults: "get_agent_defaults",
   getDataInfo: "get_data_info",
   getMemberSettings: "get_member_settings",
@@ -87,10 +89,12 @@ export const COMMANDS = {
   listSessions: "list_sessions",
   listTemplates: "list_templates",
   markRoomRead: "mark_room_read",
+  openAgentWindow: "open_agent_window",
   postMessage: "post_message",
   readMessages: "read_messages",
   readRoomEvents: "read_room_events",
   readTranscript: "read_transcript",
+  readTurn: "read_turn",
   removeMember: "remove_member",
   restartMember: "restart_member",
   retryMember: "retry_member",
@@ -111,6 +115,19 @@ export const COMMANDS = {
   stopTurn: "stop_turn",
   updateRoom: "update_room",
   worktreeStatus: "worktree_status",
+} as const;
+
+/**
+ * #459 (docs/design-agent-view.md, section 3.2): the commands that an agent
+ * window can call. Keep them equal to the `agent_window_commands!` list in
+ * src-tauri/src/command_list.rs. A test checks it. Each one is also in
+ * `COMMANDS`. Keep one entry on each line, in alphabetical order.
+ */
+export const AGENT_WINDOW_COMMANDS = {
+  getAgent: COMMANDS.getAgent,
+  readTranscript: COMMANDS.readTranscript,
+  readTurn: COMMANDS.readTurn,
+  stopTurn: COMMANDS.stopTurn,
 } as const;
 
 type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
@@ -387,6 +404,31 @@ export function readTranscript(
   limit: number | null,
 ): Promise<TranscriptTurn[]> {
   return call<TranscriptTurn[]>(COMMANDS.readTranscript, { memberId, beforeTurnId, limit });
+}
+
+/**
+ * #459: makes the agent window of a member, or focuses it when it exists.
+ * The main window only.
+ */
+export async function openAgentWindow(memberId: MemberId): Promise<void> {
+  await call<null>(COMMANDS.openAgentWindow, { memberId });
+}
+
+/** #459: the header of the agent window, the member and its room. */
+export function getAgent(memberId: MemberId): Promise<AgentHeader> {
+  return call<AgentHeader>(COMMANDS.getAgent, { memberId });
+}
+
+/**
+ * #459: one turn of a member with only the rows with `idx > afterIdx` (each
+ * row when `afterIdx` is `null`).
+ */
+export function readTurn(
+  memberId: MemberId,
+  turnId: TurnId,
+  afterIdx: number | null,
+): Promise<TranscriptTurn> {
+  return call<TranscriptTurn>(COMMANDS.readTurn, { memberId, turnId, afterIdx });
 }
 
 /** Returns the defaults for new agents. */

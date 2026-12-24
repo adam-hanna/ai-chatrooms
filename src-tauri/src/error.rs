@@ -173,7 +173,6 @@ impl From<HubError> for CommandError {
             | HubError::InvalidRoomState { .. }
             | HubError::TurnBudgetReached { .. }
             | HubError::InvalidSettings(_)
-            | HubError::ContextManual(_)
             | HubError::SessionInUse
             // M5 (`docs/design-m5.md`, section 9.4).
             | HubError::ModeratorRequired
@@ -183,7 +182,12 @@ impl From<HubError> for CommandError {
             | HubError::WaitingLimit { .. }
             | HubError::RefusedBefore { .. }
             | HubError::RosterTooLarge { .. }
-            | HubError::SessionReplaced => Self::new(ErrorKind::Invalid, message),
+            | HubError::SessionReplaced
+            // #459 (`docs/design-agent-view.md`, section 7).
+            | HubError::ControlSelf
+            | HubError::ControlUnavailable { .. }
+            | HubError::ControlLimit { .. }
+            | HubError::RoomControlLimit => Self::new(ErrorKind::Invalid, message),
             HubError::NotImplemented(_) => Self::new(ErrorKind::Internal, message),
         }
     }
@@ -234,6 +238,26 @@ mod tests {
             (HubError::EmptyBody, ErrorKind::Invalid),
             (HubError::NoRecipient, ErrorKind::Invalid),
             (HubError::RoomClosed, ErrorKind::Invalid),
+            // #459 (`docs/design-agent-view.md`, section 7).
+            (HubError::ControlSelf, ErrorKind::Invalid),
+            (
+                HubError::ControlUnavailable {
+                    name: "impl".into(),
+                    state: crate::model::MemberState::Error,
+                },
+                ErrorKind::Invalid,
+            ),
+            (
+                HubError::ControlLimit {
+                    name: "impl".into(),
+                },
+                ErrorKind::Invalid,
+            ),
+            (HubError::RoomControlLimit, ErrorKind::Invalid),
+            (
+                HubError::NotImplemented("moderator_control"),
+                ErrorKind::Internal,
+            ),
         ];
         for (error, kind) in cases {
             let text = error.to_string();
@@ -241,6 +265,41 @@ mod tests {
             assert_eq!(command.kind, kind, "{text}");
             assert_eq!(command.message, text);
         }
+    }
+
+    /// #459 (`docs/design-agent-view.md`, section 7): the texts of the
+    /// control errors.
+    #[test]
+    fn the_control_errors_have_the_texts_of_the_design() {
+        assert_eq!(
+            HubError::ControlSelf.to_string(),
+            "you cannot stop your own turn; end your turn instead"
+        );
+        assert_eq!(
+            HubError::ControlUnavailable {
+                name: "impl".into(),
+                state: crate::model::MemberState::Stopped,
+            }
+            .to_string(),
+            "\"impl\" is stopped now; ask the human to retry it"
+        );
+        assert_eq!(
+            HubError::ControlLimit {
+                name: "impl".into()
+            }
+            .to_string(),
+            format!(
+                "you used {} control actions on \"impl\" in the last hour; ask the human",
+                crate::model::MAX_CONTROLS_PER_AGENT_HOUR
+            )
+        );
+        assert_eq!(
+            HubError::RoomControlLimit.to_string(),
+            format!(
+                "you used {} control actions in this room in the last hour; ask the human",
+                crate::model::MAX_CONTROLS_PER_ROOM_HOUR
+            )
+        );
     }
 
     #[test]

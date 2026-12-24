@@ -167,11 +167,73 @@ impl fmt::Debug for ContextRequest {
     }
 }
 
+/// #459 (`docs/design-agent-view.md`, section 7): a control action of the
+/// moderator on an agent. The room event `moderator_control` holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum ControlKind {
+    StopTurn,
+    Compact,
+    Restart,
+}
+text_enum!(ControlKind {
+    StopTurn => "stop_turn",
+    Compact => "compact",
+    Restart => "restart",
+});
+
+/// #459 (section 6.2): the answer of a control tool. The tool answers before
+/// the action runs: the result of the action is the state of the member and
+/// a room event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlStatus {
+    /// The app sent the stop.
+    Asked,
+    /// The request waits until the agent is next idle.
+    Queued,
+    /// A compaction or a restart of the agent waits or runs.
+    AlreadyQueued,
+    /// The agent runs no turn.
+    NotRunning,
+}
+text_enum!(ControlStatus {
+    Asked => "asked",
+    Queued => "queued",
+    AlreadyQueued => "already_queued",
+    NotRunning => "not_running",
+});
+
+/// #459 (section 6.4): who stopped a turn. The deny reason of each open
+/// request depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopBy {
+    Human,
+    Moderator,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn the_control_values_have_their_snake_case_texts() {
+        for kind in ControlKind::ALL {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.as_str()));
+        }
+        assert_eq!(ControlKind::StopTurn.as_str(), "stop_turn");
+        for status in ControlStatus::ALL {
+            assert_eq!(
+                serde_json::to_value(status).unwrap(),
+                json!(status.as_str())
+            );
+        }
+        assert_eq!(ControlStatus::AlreadyQueued.as_str(), "already_queued");
+        assert_eq!(ControlStatus::NotRunning.as_str(), "not_running");
+    }
 
     #[test]
     fn the_default_policy_depends_on_the_moderator_flag() {
