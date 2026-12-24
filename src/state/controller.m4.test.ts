@@ -164,7 +164,7 @@ describe("the reads of the settings groups", () => {
     await flush();
     // The start read answered at once. The settings page and the resync wait.
     expect(core.calls("getRoomDefaults")).toHaveLength(2);
-    const newer = { ...DEFAULT_ROOM_SETTINGS, depthCap: DEFAULT_ROOM_SETTINGS.depthCap + 1 };
+    const newer = { ...DEFAULT_ROOM_SETTINGS, depthCap: (DEFAULT_ROOM_SETTINGS.depthCap ?? 0) + 1 };
     core.resolveAt("getRoomDefaults", 1, newer);
     await flush();
     core.resolve("getRoomDefaults", DEFAULT_ROOM_SETTINGS);
@@ -180,7 +180,7 @@ describe("the saves and the calls of M4", () => {
     await flush();
     const reads = (name: string) => core.log.filter((step) => step === name).length;
 
-    const rooms = { ...DEFAULT_ROOM_SETTINGS, depthCap: DEFAULT_ROOM_SETTINGS.depthCap + 2 };
+    const rooms = { ...DEFAULT_ROOM_SETTINGS, depthCap: (DEFAULT_ROOM_SETTINGS.depthCap ?? 0) + 2 };
     const saveRooms = controller.saveRoomDefaults(rooms);
     expect(core.calls("setRoomDefaults")).toEqual([[rooms]]);
     core.resolve("setRoomDefaults", undefined);

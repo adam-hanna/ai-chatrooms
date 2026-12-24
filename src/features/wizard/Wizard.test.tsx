@@ -688,6 +688,8 @@ describe("a new room from scratch", () => {
     await settle();
     await fillRoom();
     await addAgent("impl");
+    // The default turn budget is "no limit" (issue #447): the box goes off first.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Turn budget: no limit" }));
     fireEvent.change(text("Turn budget"), { target: { value: "5oo" } });
     await start();
     expect(onCreate).not.toHaveBeenCalled();
@@ -1440,6 +1442,19 @@ describe("the defaults for new agents and rooms", () => {
     await addAgent("impl");
     await start();
     expect(lastSpec(view.onCreate).settings).toEqual(ROOM_DEFAULTS);
+  });
+
+  test("issue #447: a room default with no limit and a box of the wizard send null", async () => {
+    const defaults = { ...ROOM_DEFAULTS, turnsPerAgentPerHour: null };
+    const view = renderWizard({ roomDefaults: defaults });
+    await settle();
+    expect(text("Turns for each agent in one hour").value).toBe("Unlimited");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Depth cap: no limit" }));
+    expect(text("Depth cap").value).toBe("Unlimited");
+    await fillRoom();
+    await addAgent("impl");
+    await start();
+    expect(lastSpec(view.onCreate).settings).toEqual({ ...defaults, depthCap: null });
   });
 
   test("the guardrails of a template win over the room defaults", async () => {

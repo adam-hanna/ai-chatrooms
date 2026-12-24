@@ -409,8 +409,8 @@ pub enum RoomEventKind { /* M2 to M4 */
 
 ```rust
 pub struct RoomSettings { /* M2 */
-    pub moderator_turns_per_hour: u32,   // default 120
-    pub waiting_per_agent: u32,          // default 5
+    pub moderator_turns_per_hour: Option<u32>,   // default Some(120); None: no limit (issue #447)
+    pub waiting_per_agent: Option<u32>,          // default Some(5); None: no limit (issue #447)
 }
 pub const SETTINGS_LIMITS: SettingsLimits = SettingsLimits { /* M2 */
     moderator_turns_per_hour: 1..=600, waiting_per_agent: 1..=50 };

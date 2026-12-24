@@ -9,7 +9,15 @@ import type { RoomSettings as Settings } from "../../bindings/RoomSettings";
 import { CoreError } from "../../core/errors";
 import { summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { patchOf, ROOM_SETTING_FIELDS, settingError } from "./form";
+import {
+  isLimitKey,
+  LIMIT_KEYS,
+  NO_LIMIT_HINT,
+  patchOf,
+  ROOM_SETTING_FIELDS,
+  settingError,
+  UNLIMITED_TEXT,
+} from "./form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "./limits";
 import { BRIEF_NOTE, RoomSettings } from "./RoomSettings";
 
@@ -41,6 +49,17 @@ function field(label: string): HTMLInputElement {
 const label = (key: keyof Settings): string =>
   ROOM_SETTING_FIELDS.find((item) => item.key === key)?.label ?? key;
 
+/** The "No limit" box of a limit (issue #447). */
+function noLimitBox(key: keyof Settings): HTMLInputElement {
+  return screen.getByRole<HTMLInputElement>("checkbox", { name: `${label(key)}: no limit` });
+}
+
+/** Types `value` in the field of `key`, after the "No limit" box is off. */
+function typeIn(key: keyof Settings, value: string): void {
+  if (isLimitKey(key) && noLimitBox(key).checked) fireEvent.click(noLimitBox(key));
+  fireEvent.change(field(label(key)), { target: { value } });
+}
+
 describe("the form", () => {
   test("starts with the brief and the settings of the room, and the brief has the focus", () => {
     renderSettings();
@@ -48,7 +67,7 @@ describe("the form", () => {
     expect(document.activeElement).toBe(field("Brief"));
     for (const item of ROOM_SETTING_FIELDS) {
       const value = DEFAULT_ROOM_SETTINGS[item.key];
-      expect(field(item.label).value).toBe(value === null ? "" : String(value));
+      expect(field(item.label).value).toBe(value === null ? UNLIMITED_TEXT : String(value));
     }
   });
 
@@ -69,8 +88,8 @@ describe("the form", () => {
 
   test("Save sends the settings when a setting changed", async () => {
     const { onSave } = renderSettings();
-    fireEvent.change(field(label("depthCap")), { target: { value: "20" } });
-    fireEvent.change(field(label("turnBudget")), { target: { value: "500" } });
+    typeIn("depthCap", "20");
+    typeIn("turnBudget", "500");
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(onSave.mock.calls).toEqual([
       [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, depthCap: 20, turnBudget: 500 } }],
@@ -95,7 +114,7 @@ describe("the form", () => {
     }),
   )("%s = %s is refused before the call", async (key, value) => {
     const { onSave, onClose } = renderSettings();
-    fireEvent.change(field(label(key)), { target: { value } });
+    typeIn(key, value);
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(onSave).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
@@ -119,22 +138,14 @@ describe("the form", () => {
     ).toBeTruthy();
   });
 
-  test("clearing a set turn budget sends no budget", async () => {
+  test("an empty field is refused, also the turn budget", async () => {
     const { onSave } = renderSettings(undefined, { ...DEFAULT_ROOM_SETTINGS, turnBudget: 500 });
     fireEvent.change(field(label("turnBudget")), { target: { value: "" } });
-    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
-    expect(onSave.mock.calls).toEqual([
-      [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, turnBudget: null } }],
-    ]);
-  });
-
-  test("an empty turn budget is off; another empty field is refused", async () => {
-    const { onSave } = renderSettings();
     fireEvent.change(field(label("depthCap")), { target: { value: "" } });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(onSave).not.toHaveBeenCalled();
-    expect(screen.getByText("Enter a number.")).toBeTruthy();
-    expect(settingError("", SETTINGS_LIMITS.turnBudget, true)).toBeNull();
+    expect(screen.getAllByText("Enter a number.")).toHaveLength(2);
+    expect(settingError("", SETTINGS_LIMITS.turnBudget)).toBe("Enter a number.");
   });
 
   test("a refused save shows the message of the core and keeps the form", async () => {
@@ -152,6 +163,101 @@ describe("the form", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.keyDown(field("Brief"), { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(2);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+});
+
+// Issue #447: each count limit can be "no limit".
+describe("No limit", () => {
+  test("each limit has the box, and the two time limits have none", () => {
+    renderSettings();
+    for (const item of ROOM_SETTING_FIELDS) {
+      const box = screen.queryByRole("checkbox", { name: `${item.label}: no limit` });
+      expect(box !== null, item.key).toBe(isLimitKey(item.key));
+    }
+    // The default turn budget is "no limit": the field shows "Unlimited".
+    expect(noLimitBox("turnBudget").checked).toBe(true);
+    expect(field(label("turnBudget")).disabled).toBe(true);
+    expect(field(label("turnBudget")).value).toBe(UNLIMITED_TEXT);
+  });
+
+  test.each(LIMIT_KEYS.filter((key) => key !== "turnBudget"))(
+    "%s: the box sends null, shows Unlimited and the help text",
+    async (key) => {
+      const { onSave } = renderSettings();
+      expect(noLimitBox(key).checked).toBe(false);
+      fireEvent.click(noLimitBox(key));
+      expect(field(label(key)).value).toBe(UNLIMITED_TEXT);
+      expect(field(label(key)).disabled).toBe(true);
+      expect(screen.getAllByText(NO_LIMIT_HINT)).toHaveLength(2);
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+      expect(onSave.mock.calls).toEqual([
+        [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, [key]: null } }],
+      ]);
+    },
+  );
+
+  test("a room with no limits shows Unlimited in each limit, and the box off gives the number back", async () => {
+    const none = Object.fromEntries(LIMIT_KEYS.map((key) => [key, null]));
+    const { onSave } = renderSettings(undefined, { ...DEFAULT_ROOM_SETTINGS, ...none });
+    for (const key of LIMIT_KEYS) {
+      expect(noLimitBox(key).checked, key).toBe(true);
+      expect(field(label(key)).value, key).toBe(UNLIMITED_TEXT);
+    }
+    fireEvent.click(noLimitBox("turnsPerAgentPerHour"));
+    expect(field(label("turnsPerAgentPerHour")).value).toBe(
+      String(DEFAULT_ROOM_SETTINGS.turnsPerAgentPerHour),
+    );
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(onSave.mock.calls).toEqual([
+      [
+        {
+          brief: null,
+          settings: {
+            ...DEFAULT_ROOM_SETTINGS,
+            ...none,
+            turnsPerAgentPerHour: DEFAULT_ROOM_SETTINGS.turnsPerAgentPerHour,
+          },
+        },
+      ],
+    ]);
+  });
+
+  test("the box off gives back the number that the user typed", () => {
+    renderSettings();
+    typeIn("depthCap", "40");
+    fireEvent.click(noLimitBox("depthCap"));
+    fireEvent.click(noLimitBox("depthCap"));
+    expect(field(label("depthCap")).value).toBe("40");
+  });
+
+  test("-1 typed in a limit is no limit", async () => {
+    const { onSave } = renderSettings();
+    field(label("turnsPerAgentPerHour")).focus();
+    fireEvent.change(field(label("turnsPerAgentPerHour")), { target: { value: "-1" } });
+    expect(noLimitBox("turnsPerAgentPerHour").checked).toBe(true);
+    expect(field(label("turnsPerAgentPerHour")).value).toBe(UNLIMITED_TEXT);
+    // The field is disabled now: the focus is on the box, in the form.
+    expect(document.activeElement).toBe(noLimitBox("turnsPerAgentPerHour"));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(onSave.mock.calls).toEqual([
+      [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, turnsPerAgentPerHour: null } }],
+    ]);
+  });
+
+  test("-1 in a time limit is refused", async () => {
+    const { onSave } = renderSettings();
+    fireEvent.change(field(label("duplicateWindowSecs")), { target: { value: "-1" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(field(label("duplicateWindowSecs")).getAttribute("aria-invalid")).toBe("true");
+  });
+
+  test("another negative number in a limit is refused", async () => {
+    const { onSave } = renderSettings();
+    fireEvent.change(field(label("depthCap")), { target: { value: "-2" } });
+    expect(noLimitBox("depthCap").checked).toBe(false);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
     expect(onSave).not.toHaveBeenCalled();
   });
 });

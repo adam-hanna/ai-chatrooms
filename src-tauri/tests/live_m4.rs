@@ -2818,7 +2818,7 @@ impl Run<'_> {
             agents,
             base_branch: None,
             settings: RoomSettings {
-                depth_cap: 1,
+                depth_cap: Some(1),
                 turn_budget: Some(u32::try_from(budget).unwrap()),
                 ..RoomSettings::default()
             },
@@ -3390,7 +3390,7 @@ impl Run<'_> {
             agents: vec![agent],
             base_branch: None,
             settings: RoomSettings {
-                depth_cap: 1,
+                depth_cap: Some(1),
                 turn_budget: Some(2),
                 ..RoomSettings::default()
             },

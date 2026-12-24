@@ -165,8 +165,10 @@ mod tests {
             brief: brief.to_owned(),
             repo_path: "/work/repo".to_owned(),
             base_branch: Some("main".to_owned()),
+            // Issue #447: a template keeps a limit with no value.
             settings: RoomSettings {
-                depth_cap: 7,
+                depth_cap: Some(7),
+                turns_per_agent_per_hour: None,
                 ..RoomSettings::default()
             },
             agents: (0..agents)

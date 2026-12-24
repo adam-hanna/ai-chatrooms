@@ -139,16 +139,20 @@ pub enum CatchUpKind   { None, LastMessages, ModeratorSummary }
 ```rust
 /// The guardrail limits of one room (PRD 7.5). `rooms.settings_json`.
 /// `#[serde(default)]` on the struct: an M1 row `{}` reads as the defaults.
+/// Issue #447: each count limit is an `Option`. `None` (JSON `null`) is "no
+/// limit", and the guardrail never holds. A missing field reads as its
+/// default, so an old row keeps its values.
 pub struct RoomSettings {
-    pub depth_cap: u32,                 // 12. 1..=100. A message with depth > cap is capped.
-    pub turns_per_agent_per_hour: u32,  // 30. 1..=600.
-    pub concurrent_turns: u32,          // 3. 1..=16.
-    pub turn_budget: Option<u32>,       // None (off). 1..=100_000.
+    pub depth_cap: Option<u32>,                // Some(12). 1..=100. A message with depth > cap is capped.
+    pub turns_per_agent_per_hour: Option<u32>, // Some(30). 1..=600.
+    pub concurrent_turns: Option<u32>,         // Some(3). 1..=16.
+    pub turn_budget: Option<u32>,              // None (off). 1..=100_000.
     pub duplicate_window_secs: u32,     // 60. 0 (off)..=3600.
     pub routing_timeout_secs: u32,      // 300. 30..=86_400.
 }
 impl Default for RoomSettings { /* the PRD 7.5 defaults above */ }
-pub const SETTINGS_LIMITS: SettingsLimits;   // the ranges above, one source for the hub and the UI
+pub const SETTINGS_LIMITS: SettingsLimits;   // the ranges above, one source for the hub and the UI;
+                                             // for an Option, the range of a value that is set
 
 /// Why a member does not get its deliveries now (PRD 8.1, `held`).
 pub struct Hold {
@@ -597,7 +601,7 @@ pub fn cap_applies(routing: &Routing) -> bool;               // rules 3 and 4 on
 All limits are in `RoomSettings` (section 3.2) and change with `UpdateRoom`. A change wakes each agent of the room, because a higher limit can free held deliveries. `hub/guardrails.rs` holds pure functions; the actor reads the facts from the store and calls them.
 
 ```rust
-pub fn depth_capped(depth: u32, settings: &RoomSettings) -> bool;            // depth > cap
+pub fn depth_capped(depth: u32, settings: &RoomSettings) -> bool;            // depth > cap; no cap: false
 pub fn check_duplicate(body: &str, to: &[MemberId], recent: &[Message],
                        settings: &RoomSettings, now: UnixMillis) -> Result<(), HubError>;
 pub struct ClaimFacts {
@@ -625,6 +629,8 @@ pub fn is_quiet(room: &Room, members: &[Member], pending: &[(MemberId, u32)],
 | Closing (human confirms) | `ProposeClose`, `AnswerClose` | Section 5.8 | `close_room_posts_a_proposal_and_only_the_human_closes_the_room` |
 
 **The depth cap does not apply at `Decide`** (#219, review of PR #234). A route is not a hop: the depth of the message does not change, so a message of rule 4 over the cap is `capped` at its post and is never undecided. A message of rule 5 is not capped (it starts no turn), so a deep `needs_human` message can be undecided, and a route delivers it over the cap. The next hop is capped, so no loop is possible. For a message of rule 4, only a lower cap after the post can put it over the cap while it is undecided. Then the route delivers it, and the cap holds the next message of each recipient (its depth is one more). Thus a capped message never has a decision, and `release_capped` never meets one. The store accepts `capped` for a route decision; the hub does not use it. `Continue` of a message that is not `capped` (also a second `Continue`) gives `InvalidArguments`.
+
+**No limit** (issue #447). Each count limit of the table (the depth cap, the turns per agent per hour, the concurrent turns, the room turn budget, and the M5 limits `moderator_turns_per_hour` and `waiting_per_agent`) can be `None`, "no limit". Then that guardrail never holds: `depth_capped` gives `false`, `claim_gate` skips the turn rate or the concurrency, and `check_waiting` gives `Ok`. The room state and each limit that is set still apply. The time limits (duplicate send, undecided routing) always have a value. Unit tests: `with_no_turn_limit_an_agent_runs_past_the_old_limit_with_no_hold`, `with_no_depth_cap_a_chain_deeper_than_the_old_cap_is_delivered`, `with_no_concurrency_limit_each_agent_runs_at_once`, and in `hub/guardrails.rs` the tests of issue #447.
 
 The order in `ClaimDeliveries`: the room state (`closed` gives `Nothing`, `paused` gives `Held(RoomPaused)`), the budget, the turn rate, the concurrency, then the claim. A claim that gives `Held` writes nothing but the room events above. Before the gate, the claim of the moderator closes its `needs_routing` deliveries whose message is decided (`close_decided`, section 5.4), so that the pending count of the gate leaves them out. A member with no `pending` delivery is not held, also in a paused room: its claim gives `Nothing` and claims nothing (a re-flagged delivery is not counted, section 5.4), so the room event `TurnLimitHit` and the state `held` come only for deliveries that wait (PRD 8.1, `held`: "Deliveries withheld"). A post to the member wakes it, and its claim then gives the hold. For a `closed` room, `claim_gate` gives `Open` and the store claims nothing, so the claim answers `Nothing`.
 
@@ -1063,7 +1069,7 @@ type ReadName = /* M1 names */ | "templates";
 - **Room header**: Pause or Resume, Close (with a confirmation), Reopen for a closed room, Room settings. A paused room shows the reason ("Paused by you", "Paused: the turn budget is used").
 - **Timeline** (`features/timeline/`, PRD 11.2): the decision under a decided message ("lead routed this to reviewer: you own correctness", "lead dismissed this: …", "lead answered this in #44"). "Needs routing" on a `needs_routing` message ("the moderator has it") and on a `needs_human` message, with Route (a recipient picker and a note) and Dismiss (a reason) for the human. Room events inline after their `atSeq`. `DepthCapped` carries Continue while its message is `capped`. `CloseProposed` carries Accept and Keep open while the proposal is open. `fyi` muted (M1). Filters by member and by kind.
 - **Members panel** (`features/members/`, PRD 11.4): the moderator mark; the state with the hold ("Held: room paused", "Waiting for a turn slot", "Held until 14:05: 30 turns in an hour", "Rate limited, next try at 14:05" with Retry); the branch and the commits ahead; Remove (with a confirmation); Delete worktree for a removed member (a second confirmation when dirty). Panel actions: Add agent (the agent form and the catch-up choice), Save as template.
-- **Room settings** (`features/roomSettings/`): the brief and the guardrails with the ranges of `SETTINGS_LIMITS`. A changed brief shows the note "Agents get the new brief with their next turn."
+- **Room settings** (`features/roomSettings/`): the brief and the guardrails with the ranges of `SETTINGS_LIMITS`. Issue #447: each count limit has a "No limit" box (`GuardrailField`); with the box on, the field shows "Unlimited" and the form sends `null`. The text `-1` in such a field also turns the box on. A changed brief shows the note "Agents get the new brief with their next turn."
 - **Composer** (M1): `@all` in the autocompletion; the human may send with no recipient when the room has a moderator ("goes to the moderator").
 
 ### 11.5 Component contracts

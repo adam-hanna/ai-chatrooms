@@ -3987,6 +3987,48 @@ mod tests {
         assert_eq!(settings, room.settings);
     }
 
+    /// Issue #447: a count limit with no value (no limit) is `null` in
+    /// `settings_json`, and it reads back as no limit.
+    #[tokio::test]
+    async fn a_room_with_no_limits_reads_back_with_no_limits() {
+        let (_dir, store, mut writer) = open().await;
+        let mut room = room("alpha");
+        room.settings = crate::model::RoomSettings {
+            depth_cap: None,
+            turns_per_agent_per_hour: None,
+            concurrent_turns: None,
+            turn_budget: None,
+            moderator_turns_per_hour: None,
+            waiting_per_agent: None,
+            ..crate::model::RoomSettings::default()
+        };
+        writer.create_room(&room, &[]).await.unwrap();
+        let text: String = sqlx::query_scalar("SELECT settings_json FROM rooms WHERE id = ?")
+            .bind(room.id.as_str())
+            .fetch_one(&store.reader)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(json["turnsPerAgentPerHour"].is_null(), "{json}");
+        assert_eq!(
+            store.room(&room.id).await.unwrap().unwrap().settings,
+            room.settings
+        );
+        // A change to one set limit keeps the other limits off.
+        let changed = crate::model::RoomSettings {
+            turns_per_agent_per_hour: Some(40),
+            ..room.settings
+        };
+        writer
+            .update_room(&room.id, None, Some(&changed))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.room(&room.id).await.unwrap().unwrap().settings,
+            changed
+        );
+    }
+
     /// Two rooms, each with a human and an agent, and one message with
     /// `seq` 1 to the agent in each room. The bodies differ.
     async fn two_rooms_with_seq_1() -> (tempfile::TempDir, Store, HubWriter, [(Room, Member); 2]) {
@@ -5843,7 +5885,7 @@ mod tests {
 
         // update_room: a brief adds 1 to brief_rev; settings alone do not.
         let settings = RoomSettings {
-            depth_cap: 4,
+            depth_cap: Some(4),
             ..RoomSettings::default()
         };
         let room = r
@@ -7221,7 +7263,7 @@ mod m5_migration_tests {
             assert_eq!(
                 room.settings,
                 RoomSettings {
-                    depth_cap: 4,
+                    depth_cap: Some(4),
                     ..RoomSettings::default()
                 }
             );

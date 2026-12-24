@@ -651,7 +651,7 @@ async fn rule_6_mixed_recipients_and_a_message_to_nobody_are_one_gate_item() {
 #[tokio::test]
 async fn rule_7_a_message_over_the_depth_cap_is_not_capped() {
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..RoomSettings::default()
     };
     let h = Harness::unmoderated(&["a", "b"], settings).await;
@@ -707,7 +707,7 @@ async fn rule_7_with_no_moderator_a_message_of_an_agent_to_another_agent_needs_t
 #[tokio::test]
 async fn the_receipt_says_moderator_unavailable_from_the_stored_state_of_the_moderator() {
     let settings = RoomSettings {
-        waiting_per_agent: 50,
+        waiting_per_agent: Some(50),
         ..RoomSettings::default()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;
@@ -746,7 +746,7 @@ async fn the_receipt_says_moderator_unavailable_from_the_stored_state_of_the_mod
 #[tokio::test]
 async fn a_message_over_the_cap_gets_no_gate_delivery() {
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..RoomSettings::default()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;
@@ -791,7 +791,7 @@ async fn a_message_over_the_cap_gets_no_gate_delivery() {
 #[tokio::test]
 async fn the_agent_turn_limit_does_not_hold_the_moderator() {
     let h = Harness::moderated(&["a", "b"], RoomSettings::default()).await;
-    let limit = RoomSettings::default().turns_per_agent_per_hour as usize;
+    let limit = RoomSettings::default().turns_per_agent_per_hour.unwrap() as usize;
     h.write_turn_starts(LEAD, 0, limit).await;
     let receipt = h.agent_post("a", &["b"], "please review").await.unwrap();
     assert_gate_item(&h, receipt.seq).await;
@@ -811,7 +811,7 @@ async fn the_agent_turn_limit_does_not_hold_the_moderator() {
 #[tokio::test]
 async fn the_121st_turn_of_the_moderator_in_an_hour_is_held() {
     let h = Harness::moderated(&["a", "b"], RoomSettings::default()).await;
-    let limit = RoomSettings::default().moderator_turns_per_hour;
+    let limit = RoomSettings::default().moderator_turns_per_hour.unwrap();
     assert_eq!(limit, 120);
     let start = h.clock.now();
     // 119 counted turns in the last hour: the 120th turn starts.
@@ -852,7 +852,7 @@ async fn the_121st_turn_of_the_moderator_in_an_hour_is_held() {
 #[tokio::test]
 async fn the_moderator_claims_while_each_slot_is_taken() {
     let settings = RoomSettings {
-        concurrent_turns: 1,
+        concurrent_turns: Some(1),
         ..RoomSettings::default()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;
@@ -909,7 +909,7 @@ async fn a_duplicate_of_a_waiting_message_is_refused() {
 #[tokio::test]
 async fn the_sixth_waiting_message_of_an_agent_is_refused() {
     let h = Harness::moderated(&["a", "b"], RoomSettings::default()).await;
-    let limit = RoomSettings::default().waiting_per_agent;
+    let limit = RoomSettings::default().waiting_per_agent.unwrap();
     assert_eq!(limit, 5);
     for index in 0..limit {
         let receipt = h
@@ -941,10 +941,51 @@ async fn the_sixth_waiting_message_of_an_agent_is_refused() {
     assert_eq!(other.waiting, Some(WaitReason::Moderator));
 }
 
+/// Issue #447: with no waiting limit, an agent sends more gated messages
+/// than the old limit.
+#[tokio::test]
+async fn with_no_waiting_limit_an_agent_sends_past_the_old_limit() {
+    let settings = RoomSettings {
+        waiting_per_agent: None,
+        ..RoomSettings::default()
+    };
+    let h = Harness::moderated(&["a", "b"], settings).await;
+    let old = RoomSettings::default().waiting_per_agent.unwrap();
+    for index in 0..=old * 2 {
+        let receipt = h
+            .agent_post("a", &["b"], &format!("message {index}"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.waiting, Some(WaitReason::Moderator));
+    }
+}
+
+/// Issue #447: with no turn limit of the moderator, its 121st turn in an
+/// hour starts.
+#[tokio::test]
+async fn with_no_moderator_turn_limit_the_121st_turn_starts() {
+    let settings = RoomSettings {
+        moderator_turns_per_hour: None,
+        ..RoomSettings::default()
+    };
+    let h = Harness::moderated(&["a", "b"], settings).await;
+    let old = RoomSettings::default().moderator_turns_per_hour.unwrap() as usize;
+    h.write_turn_starts(LEAD, 0, old).await;
+    let receipt = h.agent_post("a", &["b"], "one").await.unwrap();
+    assert_gate_item(&h, receipt.seq).await;
+    assert!(matches!(h.claim(LEAD, "m1").await, Claim::Batch(_)));
+    assert!(
+        !h.room_events()
+            .await
+            .iter()
+            .any(|kind| matches!(kind, RoomEventKind::TurnLimitHit { .. }))
+    );
+}
+
 #[tokio::test]
 async fn the_waiting_limit_also_holds_a_message_for_the_human() {
     let settings = RoomSettings {
-        waiting_per_agent: 2,
+        waiting_per_agent: Some(2),
         ..RoomSettings::default()
     };
     let h = Harness::unmoderated(&["a", "b"], settings).await;
@@ -1084,7 +1125,7 @@ async fn write_decision(h: &Harness, seq: Seq, by: &MemberId, action: &str, at: 
 async fn refused_of_gives_the_refusals_of_a_sender_since_a_time() {
     let settings = RoomSettings {
         duplicate_window_secs: 0,
-        waiting_per_agent: 50,
+        waiting_per_agent: Some(50),
         ..RoomSettings::default()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;

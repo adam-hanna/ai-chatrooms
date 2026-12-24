@@ -39,9 +39,10 @@ function block(start: string): string {
 test("the defaults equal RoomSettings::default", () => {
   const body = block("fn default() -> Self {\n        Self");
   const fields = Object.fromEntries(
-    [...body.matchAll(/(\w+):\s*(None|[\d_]+)/g)].map(([, name, value]) => [
+    // Issue #447: a count limit is `Some(n)`, or `None` for no limit.
+    [...body.matchAll(/(\w+):\s*(None|Some\(([\d_]+)\)|[\d_]+)/g)].map(([, name, value, inner]) => [
       camel(name ?? ""),
-      value === "None" ? null : number(value ?? ""),
+      value === "None" ? null : number(inner ?? value ?? ""),
     ]),
   );
   expect(fields).toEqual(DEFAULT_ROOM_SETTINGS);

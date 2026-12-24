@@ -1015,7 +1015,7 @@ async fn m4_scenario() {
         .unwrap();
     assert_eq!(get_agent_defaults_with(&core).await.unwrap(), defaults);
     let room_defaults = RoomSettings {
-        depth_cap: 5,
+        depth_cap: Some(5),
         ..RoomSettings::default()
     };
     set_room_defaults_with(&core, room_defaults).await.unwrap();
@@ -1079,7 +1079,7 @@ async fn m4_scenario() {
     };
     set_agent_defaults_with(&core, new_defaults).await.unwrap();
     let new_room_defaults = RoomSettings {
-        depth_cap: 7,
+        depth_cap: Some(7),
         ..RoomSettings::default()
     };
     set_room_defaults_with(&core, new_room_defaults)

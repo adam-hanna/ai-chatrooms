@@ -5,13 +5,50 @@
 import type { RoomPatch } from "../../bindings/RoomPatch";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { SettingRange } from "../../bindings/SettingRange";
-import type { SettingKey, SettingsDraft } from "../wizard/draft";
-import { SETTINGS_LIMITS } from "./limits";
+import type { LimitKey, SettingKey, SettingsDraft } from "../wizard/draft";
+import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "./limits";
 
 export type SettingsErrors = Partial<Record<SettingKey, string>>;
 
 /** One field of the guardrails, in the order of the form. */
 export type SettingField = { key: SettingKey; label: string; hint: string };
+
+/**
+ * Issue #447: the count limits on the work of the agents. Each one can be
+ * "no limit" (`null` in `RoomSettings`). The two time limits cannot.
+ */
+export const LIMIT_KEYS: readonly LimitKey[] = [
+  "depthCap",
+  "turnsPerAgentPerHour",
+  "concurrentTurns",
+  "turnBudget",
+  "moderatorTurnsPerHour",
+  "waitingPerAgent",
+];
+
+/** `true` for a setting that can be "no limit". */
+export function isLimitKey(key: SettingKey): key is LimitKey {
+  return (LIMIT_KEYS as readonly SettingKey[]).includes(key);
+}
+
+/** The text of the check box of a limit. */
+export const NO_LIMIT_LABEL = "No limit";
+/** The value that a field with no limit shows. */
+export const UNLIMITED_TEXT = "Unlimited";
+/** The help text of a limit that is set to no limit. */
+export const NO_LIMIT_HINT =
+  "With no limit, agents can use your subscription with no stop from this guardrail.";
+/**
+ * The text that the user can type for "no limit" (the request of issue
+ * #447). The core never gets it: the form sends `null`.
+ */
+export const NO_LIMIT_TYPED = "-1";
+
+/** The text of the field of `key` when it has no value: the default, else empty. */
+export function defaultText(key: SettingKey): string {
+  const value = DEFAULT_ROOM_SETTINGS[key];
+  return value === null ? "" : String(value);
+}
 
 /** The label of `routingTimeoutSecs` from M5 (design-m5 15.6). */
 export const ROUTING_TIMEOUT_LABEL = "Time until a waiting message asks for you (seconds)";
@@ -61,7 +98,7 @@ export const ROOM_SETTING_FIELDS: readonly SettingField[] = [
   {
     key: "turnBudget",
     label: "Turn budget",
-    hint: "The room pauses after this count of turns. Empty: no budget.",
+    hint: "The room pauses after this count of turns.",
   },
   {
     key: "duplicateWindowSecs",
@@ -72,11 +109,11 @@ export const ROOM_SETTING_FIELDS: readonly SettingField[] = [
   ...M5_SETTING_FIELDS,
 ];
 
-/** The error of the text of one setting, or `null`. An optional setting may be empty (off). */
-export function settingError(text: string, range: SettingRange, optional: boolean): string | null {
+/** The error of the text of one setting, or `null`. */
+export function settingError(text: string, range: SettingRange): string | null {
   const trimmed = text.trim();
   if (trimmed.length === 0) {
-    return optional ? null : "Enter a number.";
+    return "Enter a number.";
   }
   const value = Number(trimmed);
   if (
@@ -92,7 +129,8 @@ export function settingError(text: string, range: SettingRange, optional: boolea
 
 /**
  * Checks the settings draft against `SETTINGS_LIMITS`. Returns the settings
- * when each field is correct, else `null` and the errors.
+ * when each field is correct, else `null` and the errors. A limit with
+ * "No limit" on is `null` and has no error (issue #447).
  */
 export function checkSettings(draft: SettingsDraft): {
   errors: SettingsErrors;
@@ -100,11 +138,8 @@ export function checkSettings(draft: SettingsDraft): {
 } {
   const errors: SettingsErrors = {};
   for (const field of ROOM_SETTING_FIELDS) {
-    const error = settingError(
-      draft[field.key],
-      SETTINGS_LIMITS[field.key],
-      field.key === "turnBudget",
-    );
+    if (isLimitKey(field.key) && draft.noLimit[field.key]) continue;
+    const error = settingError(draft.text[field.key], SETTINGS_LIMITS[field.key]);
     if (error !== null) {
       errors[field.key] = error;
     }
@@ -112,20 +147,59 @@ export function checkSettings(draft: SettingsDraft): {
   if (Object.keys(errors).length > 0) {
     return { errors, settings: null };
   }
-  const budget = draft.turnBudget.trim();
+  const value = (key: SettingKey): number => Number(draft.text[key].trim());
+  const limit = (key: LimitKey): number | null => (draft.noLimit[key] ? null : value(key));
   return {
     errors,
     settings: {
-      depthCap: Number(draft.depthCap.trim()),
-      turnsPerAgentPerHour: Number(draft.turnsPerAgentPerHour.trim()),
-      concurrentTurns: Number(draft.concurrentTurns.trim()),
-      turnBudget: budget.length === 0 ? null : Number(budget),
-      duplicateWindowSecs: Number(draft.duplicateWindowSecs.trim()),
-      routingTimeoutSecs: Number(draft.routingTimeoutSecs.trim()),
-      moderatorTurnsPerHour: Number(draft.moderatorTurnsPerHour.trim()),
-      waitingPerAgent: Number(draft.waitingPerAgent.trim()),
+      depthCap: limit("depthCap"),
+      turnsPerAgentPerHour: limit("turnsPerAgentPerHour"),
+      concurrentTurns: limit("concurrentTurns"),
+      turnBudget: limit("turnBudget"),
+      duplicateWindowSecs: value("duplicateWindowSecs"),
+      routingTimeoutSecs: value("routingTimeoutSecs"),
+      moderatorTurnsPerHour: limit("moderatorTurnsPerHour"),
+      waitingPerAgent: limit("waitingPerAgent"),
     },
   };
+}
+
+/** The draft of `settings`. A limit with no value shows the default number under "No limit". */
+export function settingsDraft(settings: RoomSettings): SettingsDraft {
+  const text = {} as Record<SettingKey, string>;
+  for (const field of ROOM_SETTING_FIELDS) {
+    const value = settings[field.key];
+    text[field.key] = value === null ? defaultText(field.key) : String(value);
+  }
+  const noLimit = {} as Record<LimitKey, boolean>;
+  for (const key of LIMIT_KEYS) {
+    noLimit[key] = settings[key] === null;
+  }
+  return { text, noLimit };
+}
+
+/** `true` when two drafts give the same form: the same text (trimmed) and the same "No limit" boxes. */
+export function sameDraft(a: SettingsDraft, b: SettingsDraft): boolean {
+  return (
+    ROOM_SETTING_FIELDS.every((field) => a.text[field.key].trim() === b.text[field.key].trim()) &&
+    LIMIT_KEYS.every((key) => a.noLimit[key] === b.noLimit[key])
+  );
+}
+
+/**
+ * The draft after the user typed `text` in the field of `key`. For a limit,
+ * the text "-1" sets "No limit" and puts back the default number.
+ */
+export function withText(draft: SettingsDraft, key: SettingKey, text: string): SettingsDraft {
+  if (isLimitKey(key) && text.trim() === NO_LIMIT_TYPED) {
+    return withNoLimit({ ...draft, text: { ...draft.text, [key]: defaultText(key) } }, key, true);
+  }
+  return { ...draft, text: { ...draft.text, [key]: text } };
+}
+
+/** The draft with "No limit" of `key` on or off. The number of the field stays for off. */
+export function withNoLimit(draft: SettingsDraft, key: LimitKey, on: boolean): SettingsDraft {
+  return { ...draft, noLimit: { ...draft.noLimit, [key]: on } };
 }
 
 function sameSettings(a: RoomSettings, b: RoomSettings): boolean {

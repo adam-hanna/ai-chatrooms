@@ -3480,7 +3480,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         )],
         base_branch: None,
         settings: RoomSettings {
-            depth_cap: 1,
+            depth_cap: Some(1),
             turn_budget: Some(u32::try_from(delivery_budget_of(&setup.groups)).unwrap()),
             ..RoomSettings::default()
         },
