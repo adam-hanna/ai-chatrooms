@@ -108,9 +108,18 @@ async fn info_of(
     }
     let files = core.providers().project_files();
     let folder = path.clone();
-    let (root, settings, instructions) = tokio::task::spawn_blocking(move || {
+    let scan = tokio::task::spawn_blocking(move || {
+        // Issue #444: only a folder that does not exist has no root. Each
+        // other failure of the read, for example a folder in Documents that
+        // macOS does not let the app read, is an error. Else the UI shows it
+        // as a missing folder, and the room header shows nothing.
+        if let Err(error) = crate::process::platform::canonicalize(&folder)
+            && !is_missing(&error)
+        {
+            return Err(error);
+        }
         let Some(root) = trust_root(Path::new(&folder)) else {
-            return (None, Vec::new(), Vec::new());
+            return Ok((None, Vec::new(), Vec::new()));
         };
         // `trust_root` found the folder, so it has a real path.
         let real = crate::process::platform::canonicalize(&folder).unwrap_or_else(|_| root.clone());
@@ -127,10 +136,29 @@ async fn info_of(
         }
         // A root that is not text cannot be a key: it is never trusted.
         let root = root.to_str().map(str::to_owned);
-        (root, settings, instructions)
+        Ok((root, settings, instructions))
     })
-    .await
-    .map_err(|_| CommandError::new(ErrorKind::Internal, "the scan of the repository failed"))?;
+    .await;
+    // The log gets no path: it can name the account.
+    let (root, settings, instructions) = match scan {
+        Ok(Ok(found)) => found,
+        Ok(Err(error)) => {
+            tracing::warn!(command, %error, "the command failed: the folder cannot be read");
+            return Err(CommandError::new(
+                ErrorKind::Io,
+                format!(
+                    "the app cannot read the folder ({error}); check that the app has access to it"
+                ),
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(command, %error, "the command failed: the scan of the repository stopped");
+            return Err(CommandError::new(
+                ErrorKind::Internal,
+                "the scan of the repository failed",
+            ));
+        }
+    };
     let trusted = match &root {
         Some(root) => core
             .store()
@@ -146,4 +174,13 @@ async fn info_of(
         settings,
         instructions,
     })
+}
+
+/// `true` for an error that says that the folder does not exist: no entry,
+/// or a part of the path that is a file. Each other error is a failed read.
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }

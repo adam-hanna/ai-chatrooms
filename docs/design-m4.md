@@ -1580,7 +1580,7 @@ impl Store {
 | `get_repo_trust` | `{ path }` (absolute) | `RepoTrustInfo` | trust |
 | `set_repo_trust` | `{ path, trusted }` | `RepoTrustInfo` (the new state) | trust |
 
-A path that is not absolute is `invalid`. `set_repo_trust` with `trusted: true` on a folder that does not exist is `invalid`. The commands log no path. The table `trusted_repos` is not a table of a room: Delete room does not touch it.
+A path that is not absolute is `invalid`. `set_repo_trust` with `trusted: true` on a folder that does not exist is `invalid`. Only a folder that does not exist (no entry, or a part of the path that is a file) gives `root: None`. Each other failure of the read of the folder, for example a folder in Documents that macOS does not let the app read, is `io`, and the log gets a warning (issue #444). The commands log no path. The table `trusted_repos` is not a table of a room: Delete room does not touch it.
 
 ### 20.6 The UI
 
@@ -1590,7 +1590,7 @@ A path that is not absolute is `invalid`. `set_repo_trust` with `trusted: true` 
 - The New room wizard shows the panel after a "Check" of the repository path, for the top-level path of the check. The switch writes the record at once; the panel says that the trust stays when the user cancels the wizard.
 - Room settings shows the panel for the repository of the room and for the folder of each adopted session with no worktree in another folder. It says: "A change applies at the next start of each agent." It offers no restart. A change in one panel sets each other folder of the same root and makes each panel read again (`version`).
 - Add agent, "Existing session", shows the panel for a session in another folder.
-- The room header shows the quiet text "Repository settings not trusted" (muted text, not a warning badge) when a folder of the room is not trusted. After a change in the room it also shows "Trust changed: it applies at the next start of each agent."
+- The room header shows the quiet text "Repository settings not trusted" (muted text, not a warning badge) when a folder of the room is not trusted, also a folder that does not exist (20.2). After a change in the room it also shows "Trust changed: it applies at the next start of each agent." A trusted repository shows no text. Issue #444: when the read of the trust of a folder fails, the header shows the quiet text "Repository trust unknown", and Room settings shows the error with "Read again".
 - A second click on Trust before the answer sends nothing.
 
 ### 20.7 Rooms of an earlier version
