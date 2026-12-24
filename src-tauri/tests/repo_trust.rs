@@ -173,6 +173,59 @@ async fn a_bad_path_is_refused_and_a_missing_folder_cannot_be_trusted() {
     core.store().close().await;
 }
 
+/// Issue #444: a folder that the app cannot read is not a missing folder.
+/// Before the fix, the command gave `root: None` with no log, and the room
+/// header showed nothing. A folder below a folder with no permissions stands
+/// in for a folder that macOS does not let the app read.
+#[tokio::test]
+async fn a_folder_that_the_app_cannot_read_is_an_error_and_not_a_missing_folder() {
+    /// Gives the folder its mode back, also when an assert fails, so that
+    /// the temporary folder can go.
+    struct Unlock<'a>(&'a Path);
+    impl Drop for Unlock<'_> {
+        fn drop(&mut self) {
+            let _ = platform::set_mode(self.0, 0o755);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = platform::canonicalize(dir.path()).unwrap();
+    let core = core(&real.join("data")).await;
+    // A path through a file is a missing folder, as before.
+    std::fs::write(real.join("file"), "").unwrap();
+    let info = get_repo_trust_with(&core, text(&real.join("file/sub")))
+        .await
+        .unwrap();
+    assert_eq!(info.root, None);
+
+    let locked = real.join("locked");
+    std::fs::create_dir_all(locked.join("repo/.git")).unwrap();
+    platform::set_mode(&locked, 0o000).unwrap();
+    let unlock = Unlock(&locked);
+    let inside = text(&locked.join("repo"));
+    if platform::canonicalize(&inside).is_ok() {
+        // Windows keeps the access of the owner, and root passes each mode.
+        drop(unlock);
+        core.store().close().await;
+        eprintln!("skipped: the mode of a folder does not stop this user");
+        return;
+    }
+    let error = get_repo_trust_with(&core, inside.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Io);
+    assert!(
+        error.message.starts_with("the app cannot read the folder"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains(&inside), "{}", error.message);
+    let error = set_repo_trust_with(&core, inside, true).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Io);
+    drop(unlock);
+    core.store().close().await;
+}
+
 /// Review P2-7 and P3: the scan reads each folder from the root down to the
 /// folder of the request. A link to the repository, a trailing slash and a
 /// subfolder give the key of the repository. A nested clone is its own key.

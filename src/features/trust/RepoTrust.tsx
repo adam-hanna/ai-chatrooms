@@ -46,6 +46,16 @@ export const APPLIES_AT_START =
 /** The quiet indicator of a room whose repository is not trusted. */
 export const NOT_TRUSTED_INDICATOR = "Repository settings not trusted";
 
+/**
+ * Issue #444: the header text when the read of the trust failed. Without it,
+ * the header shows nothing, as for a trusted repository.
+ */
+export const TRUST_UNKNOWN = "Repository trust unknown";
+
+/** The explanation of `TRUST_UNKNOWN`. */
+export const TRUST_UNKNOWN_EXPLAINED =
+  "The app could not read the trust of the settings of the repository. Room settings shows the error and can read it again.";
+
 /** Beside the indicator after a change in the room (review recommendation 5). */
 export const TRUST_CHANGED = "Trust changed: it applies at the next start of each agent.";
 

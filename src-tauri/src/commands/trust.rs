@@ -23,7 +23,9 @@ use crate::worktree::trust::{scan_down, trust_root};
 /// # Errors
 ///
 /// Returns a [`CommandError`] of the kind `invalid` for a path that is not
-/// absolute. A folder that does not exist is no error: `root` is `None`.
+/// absolute, and of the kind `io` for a folder that the app cannot read (for
+/// example no permission; issue #444). A folder that does not exist is no
+/// error: `root` is `None`.
 #[tauri::command]
 pub async fn get_repo_trust(
     core: State<'_, CoreState>,
@@ -50,7 +52,8 @@ pub async fn get_repo_trust_with(core: &Core, path: String) -> Result<RepoTrustI
 /// # Errors
 ///
 /// Returns a [`CommandError`] of the kind `invalid` for a path that is not
-/// absolute, and for `trusted: true` on a folder that does not exist.
+/// absolute, and for `trusted: true` on a folder that does not exist. A
+/// folder that the app cannot read gives the kind `io`.
 #[tauri::command]
 pub async fn set_repo_trust(
     core: State<'_, CoreState>,
@@ -108,12 +111,20 @@ async fn info_of(
     }
     let files = core.providers().project_files();
     let folder = path.clone();
-    let (root, settings, instructions) = tokio::task::spawn_blocking(move || {
-        let Some(root) = trust_root(Path::new(&folder)) else {
-            return (None, Vec::new(), Vec::new());
+    let scan = tokio::task::spawn_blocking(move || {
+        // Issue #444: only a folder that does not exist has no root. Each
+        // other failure of the read, for example a folder in Documents that
+        // macOS does not let the app read, is an error. Else the UI shows it
+        // as a missing folder, and the room header shows nothing.
+        let real = match crate::process::platform::canonicalize(&folder) {
+            Ok(real) => real,
+            Err(error) if is_missing(&error) => return Ok((None, Vec::new(), Vec::new())),
+            Err(error) => return Err(error),
         };
-        // `trust_root` found the folder, so it has a real path.
-        let real = crate::process::platform::canonicalize(&folder).unwrap_or_else(|_| root.clone());
+        // `None` here: the path is a file, not a folder.
+        let Some(root) = trust_root(&real) else {
+            return Ok((None, Vec::new(), Vec::new()));
+        };
         let mut settings = Vec::new();
         let mut instructions = Vec::new();
         for (name, list) in files {
@@ -127,10 +138,29 @@ async fn info_of(
         }
         // A root that is not text cannot be a key: it is never trusted.
         let root = root.to_str().map(str::to_owned);
-        (root, settings, instructions)
+        Ok((root, settings, instructions))
     })
-    .await
-    .map_err(|_| CommandError::new(ErrorKind::Internal, "the scan of the repository failed"))?;
+    .await;
+    // The log gets no path: it can name the account.
+    let (root, settings, instructions) = match scan {
+        Ok(Ok(found)) => found,
+        Ok(Err(error)) => {
+            tracing::warn!(command, %error, "the command failed: the folder cannot be read");
+            return Err(CommandError::new(
+                ErrorKind::Io,
+                format!(
+                    "the app cannot read the folder ({error}); check that the app has access to it"
+                ),
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(command, %error, "the command failed: the scan of the repository stopped");
+            return Err(CommandError::new(
+                ErrorKind::Internal,
+                "the scan of the repository failed",
+            ));
+        }
+    };
     let trusted = match &root {
         Some(root) => core
             .store()
@@ -146,4 +176,13 @@ async fn info_of(
         settings,
         instructions,
     })
+}
+
+/// `true` for an error that says that the folder does not exist: no entry,
+/// or a part of the path that is a file. Each other error is a failed read.
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
