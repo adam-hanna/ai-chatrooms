@@ -548,6 +548,7 @@ mod tests {
     use super::*;
     use crate::drivers::{DriverEvent, StopReason};
     use crate::hub::{TurnBatch, TurnItem};
+    use crate::model::StopBy;
     use crate::model::{
         ContextPolicy, FirstTurnKind, Hold, InputId, MemberKind, MessageKind, Route, SessionId,
         TurnId,
@@ -1514,7 +1515,7 @@ mod tests {
         assert_eq!(m.state(), MemberState::NeedsApproval);
         assert!(!has(&release(&mut m), |e| *e == Effect::DropDriver));
         // Stop turn: the turn ends `Interrupted`, then the drop.
-        step(&mut m, Input::StopTurn);
+        step(&mut m, Input::StopTurn(StopBy::Human));
         let effects = main(step(
             &mut m,
             Input::Driver(DriverEvent::TurnCompleted {

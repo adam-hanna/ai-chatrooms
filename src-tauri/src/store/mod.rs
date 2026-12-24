@@ -115,7 +115,7 @@ pub use hub::{
     Decided, DeletedRoom, HubWriter, InputOutcome, NewDelivery, NewMessage, RecoveryReport,
 };
 pub use process::{ChildRow, ProcessLog};
-pub use read::{RoomExport, RoomRows, TurnExport};
+pub use read::{RoomExport, RoomRows, TurnCursor, TurnExport, TurnPage};
 pub use settings::{NOTIFICATION_SETTINGS_KEY, PROVIDER_SETTINGS_KEY, ROOM_DEFAULTS_KEY};
 pub use supervisor::{
     NewTurn, OpenSessionFacts, SessionRow, StartFacts, SupervisorStore, TurnEventRow, TurnRow,

@@ -34,7 +34,9 @@ export const POLICY_TEXT: Record<ContextPolicy, { label: string; hint: string }>
   },
   manual: {
     label: "Manual",
-    hint: "The app does nothing at the threshold. You compact or restart the agent yourself.",
+    // #459 (docs/design-agent-view.md, section 6.5): the moderator compacts
+    // and restarts an agent on each policy.
+    hint: "The app does nothing at the threshold. You or the moderator compact or restart the agent.",
   },
 };
 export const POLICIES = Object.keys(POLICY_TEXT) as ContextPolicy[];

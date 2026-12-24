@@ -3702,6 +3702,7 @@ mod tests {
                             "tools": {
                                 "members": { "output_token_limit": 50_000 },
                                 "read_log": { "output_token_limit": 50_000 },
+                                "read_turns": { "output_token_limit": 50_000 },
                             },
                         },
                         "mail": { "command": OFF_COMMAND, "enabled": false },

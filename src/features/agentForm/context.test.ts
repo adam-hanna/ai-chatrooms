@@ -5,7 +5,7 @@ import { expect, test } from "vitest";
 import type { ContextPolicy } from "../../bindings/ContextPolicy";
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { BUILT_IN_DEFAULTS, THRESHOLD_MAX, THRESHOLD_MIN } from "../members/agentSettings";
-import { POLICIES, PRESETS } from "./context";
+import { POLICIES, POLICY_TEXT, PRESETS } from "./context";
 
 function source(path: string): string {
   const files = import.meta.glob<string>(
@@ -58,3 +58,11 @@ function pascal(value: string): string {
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join("");
 }
+
+// #459 (docs/design-agent-view.md, section 6.5): the policy manual turns off
+// only the threshold. The moderator can still compact or restart the agent.
+test("the hint of manual names the moderator", () => {
+  expect(POLICY_TEXT.manual.hint).toBe(
+    "The app does nothing at the threshold. You or the moderator compact or restart the agent.",
+  );
+});

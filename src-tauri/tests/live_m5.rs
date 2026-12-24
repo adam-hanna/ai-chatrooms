@@ -2977,7 +2977,10 @@ const BUS_TOOLS: &[&str] = &[
     "redirect",
     "refuse",
     "close_room",
-    "request_compact",
+    "read_turns",
+    "stop_turn",
+    "compact",
+    "restart",
 ];
 
 fn is_bus_tool(name: &str) -> bool {

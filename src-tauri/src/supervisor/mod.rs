@@ -37,7 +37,7 @@ use crate::events::EventSink;
 use crate::hub::{HubHandle, SupervisorLink};
 use crate::model::{
     ApprovalAnswer, ApprovalId, ContextRequest, ContextTrigger, MemberId, ProviderId, RoomId,
-    SessionId, SessionOption,
+    SessionId, SessionOption, StopBy,
 };
 use crate::process::ProcessSpawner;
 use crate::state::CoreToken;
@@ -102,9 +102,11 @@ pub enum SupervisorCommand {
         trigger: ContextTrigger,
         reply: Reply<()>,
     },
-    /// Stop turn (section 10.2).
+    /// Stop turn (section 10.2). #459 (`docs/design-agent-view.md`,
+    /// section 6.4): `by` is the human or the moderator.
     StopTurn {
         member: MemberId,
+        by: StopBy,
         reply: Reply<()>,
     },
     /// Start fresh (section 9.4).
@@ -171,7 +173,10 @@ pub enum MemberCommand {
         trigger: ContextTrigger,
         reply: Reply<()>,
     },
+    /// #459: `by` is the human or the moderator. Issue 4 of #459 makes the
+    /// actor read it.
     StopTurn {
+        by: StopBy,
         reply: Reply<()>,
     },
     StartFresh {
@@ -308,6 +313,20 @@ impl SupervisorLink for SupervisorHandle {
             tracing::debug!("the supervisor stopped; member_replaced is dropped");
         }
     }
+
+    /// #459 (`docs/design-agent-view.md`, section 6.3). Never waits: nobody
+    /// reads the reply, as for `context_request`. A stop that comes after
+    /// the turn ended does nothing.
+    fn stop_turn(&self, member: MemberId, by: StopBy) {
+        let (reply, _answer) = oneshot::channel();
+        if self
+            .tx
+            .send(SupervisorCommand::StopTurn { member, by, reply })
+            .is_err()
+        {
+            tracing::debug!("the supervisor stopped; stop_turn is dropped");
+        }
+    }
 }
 
 impl SupervisorHandle {
@@ -409,14 +428,18 @@ impl SupervisorHandle {
         .await
     }
 
-    /// Stop turn (section 10.2).
+    /// Stop turn of the human (section 10.2): `StopBy::Human`.
     ///
     /// # Errors
     ///
     /// Returns a [`SupervisorError`].
     pub async fn stop_turn(&self, member: MemberId) -> Result<(), SupervisorError> {
-        self.request(|reply| SupervisorCommand::StopTurn { member, reply })
-            .await
+        self.request(|reply| SupervisorCommand::StopTurn {
+            member,
+            by: StopBy::Human,
+            reply,
+        })
+        .await
     }
 
     /// Start fresh (section 9.4).
@@ -587,6 +610,36 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(SupervisorCommand::Urgent(m)) if m.as_str() == "e"));
         drop(rx);
         link.urgent(MemberId::from("e"));
+    }
+
+    /// #459 (`docs/design-agent-view.md`, section 6.3): the link sends
+    /// `StopTurn` with `by` and returns at once, also when the manager
+    /// stopped. The handle method of the human gives `StopBy::Human`.
+    #[tokio::test]
+    async fn the_link_sends_stop_turn_with_by_without_a_wait() {
+        let (handle, mut rx) = supervisor_channel();
+        let link: Arc<dyn SupervisorLink> = Arc::new(handle.clone());
+        link.stop_turn(MemberId::from("f"), StopBy::Moderator);
+        let Some(SupervisorCommand::StopTurn { member, by, reply }) = rx.recv().await else {
+            panic!("the link sent no StopTurn");
+        };
+        assert_eq!(member.as_str(), "f");
+        assert_eq!(by, StopBy::Moderator);
+        // Nobody reads the reply of the link.
+        assert!(reply.send(Ok(())).is_err());
+        // The handle method of the human.
+        let answerer = tokio::spawn(async move {
+            let Some(SupervisorCommand::StopTurn { by, reply, .. }) = rx.recv().await else {
+                panic!("the handle sent no StopTurn");
+            };
+            assert_eq!(by, StopBy::Human);
+            reply.send(Ok(())).unwrap();
+            rx
+        });
+        assert_eq!(handle.stop_turn(MemberId::from("g")).await, Ok(()));
+        let rx = answerer.await.unwrap();
+        drop(rx);
+        link.stop_turn(MemberId::from("f"), StopBy::Moderator);
     }
 
     #[tokio::test]

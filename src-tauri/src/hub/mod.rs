@@ -13,21 +13,27 @@
 //! hooks of `docs/design-m2.md`, section 5.2. `members.rs` holds the M3
 //! commands (`docs/design-m3.md`, section 11) and the M4 commands
 //! `ClaimUrgent` and `DeleteRoom` (`docs/design-m4.md`, sections 7.4 and
-//! 8.3). The hub never waits for the supervisor (section 8.3). Provider names
-//! stay out of this module.
+//! 8.3). `control.rs` holds `ModeratorControl`, the control tools of the
+//! moderator (#459, `docs/design-agent-view.md`, section 6.3). The hub never
+//! waits for the supervisor (section 8.3). Provider names stay out of this
+//! module.
+
+use std::fmt;
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    AgentSettings, ContextRequest, ContextRevs, ContextTrigger, DecisionDraft, Hold, InputId,
-    MemberId, MemberKind, MemberStatus, MemberView, MessageDraft, MessageKind, NewMember,
-    NewModerator, NewRoom, PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId, RoomPatch,
-    RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq, TurnId,
+    AgentSettings, ContextRequest, ContextRevs, ContextTrigger, ControlKind, ControlStatus,
+    DecisionDraft, Hold, InputId, MAX_CONTROLS_PER_AGENT_HOUR, MAX_CONTROLS_PER_ROOM_HOUR,
+    MemberId, MemberKind, MemberState, MemberStatus, MemberView, MessageDraft, MessageKind,
+    NewMember, NewModerator, NewRoom, PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId,
+    RoomPatch, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq, StopBy, TurnId,
 };
 use crate::store::{DeletedRoom, InputOutcome, StoreError};
 
 pub mod actor;
 pub mod batch;
+pub mod control;
 pub mod guardrails;
 pub mod lifecycle;
 pub mod members;
@@ -134,12 +140,6 @@ pub enum HubCommand {
         settings: AgentSettings,
         reply: Reply<MemberView>,
     },
-    /// The bus tool `request_compact` of the moderator (section 11.3).
-    RequestCompact {
-        caller: MemberId,
-        target: String,
-        reply: Reply<ContextAction>,
-    },
     /// `seen` := the smaller value of `seen` and `card` (section 8.5).
     ResetSeen {
         member: MemberId,
@@ -195,24 +195,58 @@ pub enum HubCommand {
     Ready {
         reply: Reply<()>,
     },
+    // #459 (`docs/design-agent-view.md`, sections 6.3 and 7): `control.rs`.
+    /// A control tool of the moderator (`stop_turn`, `compact`, `restart`)
+    /// on the agent named `target`. `caller` is the member of the token.
+    ModeratorControl {
+        caller: MemberId,
+        target: String,
+        action: ControlAction,
+        reply: Reply<ControlReceipt>,
+    },
 }
 
-/// What `request_compact` asks for: the action of the context policy of the
-/// agent (`docs/design-m3.md`, section 11.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContextAction {
-    Compact,
+/// #459 (`docs/design-agent-view.md`, section 7): the action of a control
+/// tool of the moderator. `Debug` never prints the keep text: it is text of
+/// the moderator (the redaction rule of `docs/design.md`, section 4.2).
+#[derive(Clone, PartialEq, Eq)]
+pub enum ControlAction {
+    StopTurn,
+    Compact { keep: Option<String> },
     Restart,
 }
 
-impl ContextAction {
-    /// The text of the tool result (`"compact"` or `"restart"`).
-    pub fn as_str(&self) -> &'static str {
+impl ControlAction {
+    /// The kind of the action, for the room event and the tool result.
+    pub fn kind(&self) -> ControlKind {
         match self {
-            Self::Compact => "compact",
-            Self::Restart => "restart",
+            Self::StopTurn => ControlKind::StopTurn,
+            Self::Compact { .. } => ControlKind::Compact,
+            Self::Restart => ControlKind::Restart,
         }
     }
+}
+
+impl fmt::Debug for ControlAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StopTurn => f.write_str("StopTurn"),
+            Self::Compact { keep } => f
+                .debug_struct("Compact")
+                .field("keep", &keep.as_ref().map(String::len))
+                .finish(),
+            Self::Restart => f.write_str("Restart"),
+        }
+    }
+}
+
+/// #459 (section 7): the answer of the hub to a control tool. `member` is
+/// the name of the member row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlReceipt {
+    pub member: String,
+    pub action: ControlKind,
+    pub status: ControlStatus,
 }
 
 /// The parts of the context that one claimed input carried
@@ -404,6 +438,12 @@ pub trait SupervisorLink: Send + Sync {
     fn member_replaced(&self, member: MemberId) {
         let _ = member;
     }
+    /// #459 (`docs/design-agent-view.md`, section 6.3): stop the running
+    /// turn of the member. Never waits. The default does nothing, as
+    /// [`Self::member_edited`].
+    fn stop_turn(&self, member: MemberId, by: StopBy) {
+        let _ = (member, by);
+    }
 }
 
 /// An error of a hub command. The `Display` text is the text that an agent
@@ -490,10 +530,7 @@ pub enum HubError {
     /// `StoreError::NotImplemented`.
     #[error("the hub step {0} is not implemented")]
     NotImplemented(&'static str),
-    // M3 (`docs/design-m3.md`, section 11.3).
-    /// `request_compact` for an agent with the context policy `manual`.
-    #[error("\"{0}\" has the context policy manual; ask the human to compact it")]
-    ContextManual(String),
+    // M3 (`docs/design-m3.md`, section 9.2).
     /// A second adopt of one vendor session (section 9.2).
     #[error("the app already uses this session; choose another session")]
     SessionInUse,
@@ -530,6 +567,23 @@ pub enum HubError {
     /// A bus call of a session that was replaced (section 10.2).
     #[error("this session was replaced; end your turn")]
     SessionReplaced,
+    // #459 (`docs/design-agent-view.md`, section 7).
+    /// `stop_turn` of the moderator on itself.
+    #[error("you cannot stop your own turn; end your turn instead")]
+    ControlSelf,
+    /// The target of a control tool is in `error` or `stopped`.
+    #[error("\"{name}\" is {state} now; ask the human to retry it")]
+    ControlUnavailable { name: String, state: MemberState },
+    /// The guardrail of one agent (section 6.6).
+    #[error(
+        "you used {MAX_CONTROLS_PER_AGENT_HOUR} control actions on \"{name}\" in the last hour; ask the human"
+    )]
+    ControlLimit { name: String },
+    /// The guardrail of the room (section 6.6).
+    #[error(
+        "you used {MAX_CONTROLS_PER_ROOM_HOUR} control actions in this room in the last hour; ask the human"
+    )]
+    RoomControlLimit,
 }
 
 /// The handle of the hub task. Clones send to the same task.
@@ -802,24 +856,6 @@ impl HubHandle {
         .await
     }
 
-    /// The bus tool `request_compact` (section 11.3).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`HubError`].
-    pub async fn request_compact(
-        &self,
-        caller: MemberId,
-        target: String,
-    ) -> Result<ContextAction, HubError> {
-        self.request(|reply| HubCommand::RequestCompact {
-            caller,
-            target,
-            reply,
-        })
-        .await
-    }
-
     /// Resets `seen` of a member to the revisions of its card (section 8.5).
     ///
     /// # Errors
@@ -939,6 +975,28 @@ impl HubHandle {
     /// [`HubError::Stopped`] when the hub task stopped.
     pub async fn ready(&self) -> Result<(), HubError> {
         self.request(|reply| HubCommand::Ready { reply }).await
+    }
+
+    /// #459 (`docs/design-agent-view.md`, section 6.3): a control tool of
+    /// the moderator `caller` on the agent named `target`
+    /// (`HubCommand::ModeratorControl`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`].
+    pub async fn moderator_control(
+        &self,
+        caller: MemberId,
+        target: String,
+        action: ControlAction,
+    ) -> Result<ControlReceipt, HubError> {
+        self.request(|reply| HubCommand::ModeratorControl {
+            caller,
+            target,
+            action,
+            reply,
+        })
+        .await
     }
 
     /// Asks the hub to handle its queue and stop. Returns when it stopped, or
@@ -1371,6 +1429,54 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, HubError::NotImplemented("set_moderator")));
         answerer.await.unwrap();
+    }
+
+    /// #459: `moderator_control` sends its command, and the caller gets the
+    /// reply. `Debug` of the action prints no keep text.
+    #[tokio::test]
+    async fn moderator_control_sends_its_command() {
+        let (hub, mut rx) = HubHandle::channel(4);
+        let answerer = tokio::spawn(async move {
+            let Some(HubCommand::ModeratorControl {
+                caller,
+                target,
+                action,
+                reply,
+            }) = rx.recv().await
+            else {
+                panic!("the first command is not ModeratorControl");
+            };
+            assert_eq!(caller, MemberId::from("lead"));
+            assert_eq!(target, "impl");
+            assert_eq!(action.kind(), ControlKind::Compact);
+            reply
+                .send(Ok(ControlReceipt {
+                    member: target,
+                    action: action.kind(),
+                    status: ControlStatus::Queued,
+                }))
+                .unwrap();
+        });
+        let action = ControlAction::Compact {
+            keep: Some("the secret plan".into()),
+        };
+        let debug = format!("{action:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        let receipt = hub
+            .moderator_control(MemberId::from("lead"), "impl".into(), action)
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt,
+            ControlReceipt {
+                member: "impl".into(),
+                action: ControlKind::Compact,
+                status: ControlStatus::Queued,
+            }
+        );
+        answerer.await.unwrap();
+        assert_eq!(ControlAction::StopTurn.kind(), ControlKind::StopTurn);
+        assert_eq!(ControlAction::Restart.kind(), ControlKind::Restart);
     }
 
     /// Each M2 method sends its command, and the caller gets the reply.

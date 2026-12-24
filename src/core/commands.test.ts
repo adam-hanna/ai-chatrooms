@@ -27,6 +27,7 @@ import {
   describeSession,
   editMember,
   exportRoom,
+  getAgent,
   getAgentDefaults,
   getDataInfo,
   getMemberSettings,
@@ -45,10 +46,12 @@ import {
   listSessions,
   listTemplates,
   markRoomRead,
+  openAgentWindow,
   postMessage,
   readMessages,
   readRoomEvents,
   readTranscript,
+  readTurn,
   removeMember,
   restartMember,
   retryMember,
@@ -260,6 +263,11 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     },
   };
   await setModerator("r1", moderator);
+  // #459 (docs/design-agent-view.md, section 4.1).
+  await openAgentWindow("m1");
+  await getAgent("m1");
+  await readTurn("m1", "t1", null);
+  await readTurn("m1", "t1", 4);
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -319,6 +327,10 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "get_repo_trust", args: { path: "/repo" } },
     { cmd: "set_repo_trust", args: { path: "/repo", trusted: true } },
     { cmd: "set_moderator", args: { roomId: "r1", moderator } },
+    { cmd: "open_agent_window", args: { memberId: "m1" } },
+    { cmd: "get_agent", args: { memberId: "m1" } },
+    { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: null } },
+    { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: 4 } },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

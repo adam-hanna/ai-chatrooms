@@ -39,9 +39,11 @@
 //! 5. **Compact** (step 3): the threshold policy, the measure, the update
 //!    blocks again, the card in each start; Compact with no `compact_keep`
 //!    (the `[keep]` block) and with no `compact` (a restart with handoff).
-//! 6. **Handoff** (step 4): the moderator asks for its own compaction, the
-//!    policy `manual` gives `ContextManual`, and a crash between the note and
-//!    the new session keeps the note for the next start.
+//! 6. **Handoff** (step 4): the moderator compacts the agent on the policy
+//!    `manual` and restarts itself with the control tools of #459
+//!    (`docs/design-agent-view.md`, sections 6.5 and 6.8), and a crash
+//!    between the note and the new session keeps the note for the next
+//!    start.
 //! 7. **Edit and stop** (step 5): `set_model` before the next prompt,
 //!    `RestartNeeded` resumes the same session, Stop turn of a running turn.
 //! 8. **Paused room** (step 6, decision 12): a compaction of the human runs
@@ -82,8 +84,8 @@ use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::HubError;
 use ai_chatrooms::model::{
     AdoptSession, AgentSettings, ApprovalAnswer, ApprovalId, ApprovalState, ApprovalView, CatchUp,
-    CatchUpKind, ContextPolicy, ContextTrigger, DeliveryState, Effort, HoldReason, MemberId,
-    MemberState, MemberView, MessageDraft, NewAgent, NewMember, NewRoom, PermissionId,
+    CatchUpKind, ContextPolicy, ContextTrigger, ControlKind, DeliveryState, Effort, HoldReason,
+    MemberId, MemberState, MemberView, MessageDraft, NewAgent, NewMember, NewRoom, PermissionId,
     PermissionPreset, ProviderId, QueuedContext, RestartReason, RoomAction, RoomEventKind,
     RoomEventView, RoomId, RoomPatch, RoomSettings, Route, SessionId, SessionOrigin, TurnEventKind,
     TurnState,
@@ -216,9 +218,10 @@ fn usage(tokens: u64, window: Option<u64>) -> FakeStep {
     }
 }
 
-fn request_compact(member: &str) -> FakeStep {
+/// #459: a control tool of the moderator on `member`.
+fn control(tool: &str, member: &str) -> FakeStep {
     FakeStep::Tool {
-        tool: "request_compact".to_owned(),
+        tool: tool.to_owned(),
         args: json!({ "member": member }),
     }
 }
@@ -253,7 +256,8 @@ fn scripts() -> Vec<(&'static str, FakeScript)> {
                     FakeStart::Hang,
                 ],
                 turns: vec![
-                    turn(vec![request_compact(MANUAL), request_compact(LEAD)]),
+                    // #459: the control tools of the moderator (part 6).
+                    turn(vec![control("compact", MANUAL), control("restart", LEAD)]),
                     // The handoff request turn.
                     turn(vec![FakeStep::Text(LEAD_NOTE.to_owned())]),
                 ],
@@ -1764,30 +1768,47 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     h.wait_at_rest(&core, &main).await;
 
     // -----------------------------------------------------------------
-    // Part 6: restart with handoff by the moderator (step 4; section 8.6).
+    // Part 6: restart with handoff of the moderator (step 4; section 8.6).
     // -----------------------------------------------------------------
     let lead = ids[LEAD].clone();
     let (old_lead, ..) = open_session(&core, &lead).await.unwrap();
     let lead_task = post(&core, &main, LEAD, "lead: free some context.").await;
     h.wait_done(&core, &main, lead_task, &lead).await;
-    // The tool results: `manual` refuses, and the moderator gets the action
-    // of its own policy.
+    // The tool results (#459, section 6.5): `compact` works on the policy
+    // `manual`, and the restart of the moderator itself waits for the end
+    // of its turn.
     let results: Vec<_> = h
         .bus
         .calls()
         .into_iter()
-        .filter(|(_, tool, _)| tool == "request_compact")
+        .filter(|(_, tool, _)| tool == "compact" || tool == "restart")
         .map(|(_, _, outcome)| outcome)
         .collect();
-    assert_eq!(results.len(), 2, "{results:?}");
-    let manual_error = results[0].as_ref().unwrap_err();
     assert_eq!(
-        manual_error.message,
-        HubError::ContextManual(MANUAL.to_owned()).to_string()
+        results
+            .iter()
+            .map(|outcome| outcome.as_ref().unwrap().clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!({ "member": MANUAL, "action": "compact", "status": "queued" }),
+            json!({ "member": LEAD, "action": "restart", "status": "queued" }),
+        ]
     );
+    let manual = ids[MANUAL].clone();
+    h.until("the compaction of manual", async || {
+        has_event(&core, &main, |kind| {
+            matches!(kind, RoomEventKind::Compacted {
+                member,
+                trigger: Some(ContextTrigger::Moderator),
+                ..
+            } if *member == manual)
+        })
+        .await
+    })
+    .await;
     assert_eq!(
-        results[1].as_ref().unwrap(),
-        &json!({ "member": LEAD, "action": "restart" })
+        compacts(h.main(), &manual),
+        vec![Some(KEEP_LINE.to_owned())]
     );
     // After its turn: the handoff request turn, the note in the old row, and
     // the start of the new session, which never returns.
@@ -1817,8 +1838,25 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
             .iter()
             .any(|text| text.starts_with(HANDOFF_REQUEST))
     );
-    // `manual` queued nothing.
-    assert_eq!(member(&core, &main, MANUAL).await.queued, None);
+    // The timeline rows of the two tools (section 6.7).
+    for (member, action) in [
+        (&manual, ControlKind::Compact),
+        (&lead, ControlKind::Restart),
+    ] {
+        assert!(
+            has_event(&core, &main, |kind| {
+                *kind
+                    == RoomEventKind::ModeratorControl {
+                        member: member.clone(),
+                        by: lead.clone(),
+                        action,
+                        keep: false,
+                    }
+            })
+            .await,
+            "{action:?}"
+        );
+    }
     let since = core.store().last_done_seq(&lead).await.unwrap();
     assert_eq!(since, Some(lead_task));
 

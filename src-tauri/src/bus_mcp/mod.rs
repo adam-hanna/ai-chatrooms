@@ -7,14 +7,18 @@
 //! of the token. Tokens live in memory, as SHA-256 hashes only.
 //!
 //! This file is the contract. Issue #65 writes `tokens.rs`, `tools.rs` and
-//! `server.rs`. Provider names stay out of this module.
+//! `server.rs`. #459 adds `turns.rs` (`read_turns`) and `control.rs` (the
+//! control tools of the moderator; `docs/design-agent-view.md`, section 12).
+//! Provider names stay out of this module.
 
 use crate::drivers::BusUrl;
 use crate::model::{MemberId, RoomId};
 
+mod control;
 pub mod server;
 pub mod tokens;
 pub mod tools;
+mod turns;
 
 pub use server::BusServer;
 

@@ -28,8 +28,8 @@ use std::fmt::Write as _;
 
 use super::{Cursor, EXPORT_WARNING, FORMAT_NAME, FORMAT_VERSION, Header, Item, Names, Writer};
 use crate::model::{
-    DecisionAction, Member, MemberId, MemberKind, Message, MessageKind, RoomEvent, RoomEventKind,
-    RoutingDecision, RoutingState, Seq,
+    ControlKind, DecisionAction, Member, MemberId, MemberKind, Message, MessageKind, RoomEvent,
+    RoomEventKind, RoutingDecision, RoutingState, Seq,
 };
 use crate::store::{RoomExport, TurnExport};
 use crate::supervisor::turn_input::quote;
@@ -172,8 +172,9 @@ impl MarkdownWriter {
     }
 
     /// The meaning of a room event of M5 in words, for a reader with no app
-    /// (`docs/design-m5.md`, sections 8.1, 13.4 and 13.6). `None` for each
-    /// other event: its type and its fields say enough.
+    /// (`docs/design-m5.md`, sections 8.1, 13.4 and 13.6), and of the control
+    /// event of #459 (`docs/design-agent-view.md`, section 6.5). `None` for
+    /// each other event: its type and its fields say enough.
     fn meaning(&self, kind: &RoomEventKind) -> Option<String> {
         match kind {
             RoomEventKind::GateNotice => Some(
@@ -208,6 +209,29 @@ impl MarkdownWriter {
                         " Its earlier worktree and branch stay on disk. The app does not delete \
                          them.",
                     );
+                }
+                Some(text)
+            }
+            RoomEventKind::ModeratorControl {
+                member,
+                by,
+                action,
+                keep,
+            } => {
+                // The words before and after the name of the agent
+                // (`docs/design-agent-view.md`, section 6.7).
+                let (before, after) = match action {
+                    ControlKind::StopTurn => ("stop the turn of", ""),
+                    ControlKind::Compact => ("compact the context of", ""),
+                    ControlKind::Restart => ("restart", " with a handoff note"),
+                };
+                let mut text = format!(
+                    "The moderator {} asked to {before} {}{after}.",
+                    self.name(by),
+                    self.name(member)
+                );
+                if *keep {
+                    text.push_str(" The moderator gave a text to keep.");
                 }
                 Some(text)
             }

@@ -228,6 +228,7 @@ export function turn(id: string, change: Partial<TranscriptTurn> = {}): Transcri
     startedAt: 1,
     endedAt: 2,
     events: [],
+    sessionStart: false,
     ...change,
   };
 }
