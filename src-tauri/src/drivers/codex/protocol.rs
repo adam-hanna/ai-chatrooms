@@ -1718,8 +1718,12 @@ fn read_limit_profile() -> Value {
 /// the configuration, so the driver cannot turn it off by its name: with
 /// codex-cli 0.180.0 and the plugin "computer-use", the server `cua_repl`
 /// started and the isolation check refused the start (`docs/drivers.md`,
-/// "Codex plugins (0.180.0)"). The isolation check still runs after these
-/// keys: a server that starts in spite of them fails the start.
+/// "Codex plugins (0.180.0)"). Both keys are known features of each tested
+/// Codex version, so Codex applies them: `features.plugins` turns off the
+/// skills, the MCP servers and the hooks of each plugin, and
+/// `features.computer_use` turns off the computer-use feature. The isolation
+/// check still runs after these keys: a server that starts in spite of them
+/// fails the start.
 pub const PLUGIN_KEYS: [&str; 2] = ["features.plugins", "features.computer_use"];
 
 /// M5 (`docs/design-m5.md`, section 18; decision 10): the thread `config`
@@ -3893,6 +3897,11 @@ mod tests {
                 for key in HELPER_AGENT_KEYS {
                     assert_eq!(params["config"][key], false, "{key}");
                 }
+                // PRD 12: the plugins are off on each preset, at each start
+                // and each resume.
+                for key in PLUGIN_KEYS {
+                    assert_eq!(params["config"][key], false, "{key}");
+                }
             }
         }
         let mut cfg = config();
@@ -4596,6 +4605,11 @@ mod tests {
                     assert_eq!(config["mcp_servers"][SERVER_NAME]["required"], true);
                     assert_eq!(config["features.apps"], false);
                     for key in HELPER_AGENT_KEYS {
+                        assert_eq!(config[key], false, "{key} {trust:?}");
+                    }
+                    // PRD 12: the plugins are off for each trust, also
+                    // for a folder in no repository (the moderator).
+                    for key in PLUGIN_KEYS {
                         assert_eq!(config[key], false, "{key} {trust:?}");
                     }
                     if trust == RepoTrust::NoRepository {
