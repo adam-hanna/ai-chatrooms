@@ -69,7 +69,7 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `init_unreadable_hold` | `init_unreadable`, and the script ignores `SIGTERM`, so that the process lives until the stop procedure kills it. |
 | `close_stdin` | The script closes its stdin before the `mcp_status` reply, waits 1 s, and exits with code 0. The next write of the driver finds a broken pipe. |
 | `close_stdin_after_turn` | The script runs the turn of the first user message, then closes its stdin, waits 1 s, and exits with code 0. The next prompt of the driver finds a broken pipe. |
-| `orphan_stdout` | In a turn, the script starts `/bin/sleep 2` in the background in a process group of its own (`perl` `setpgrp`), so that it keeps a copy of stdout and stderr also when the group of the CLI is killed. It writes `ORPHAN <pid>` to the record and exits with code 1. |
+| `orphan_stdout` | In a turn, the script starts a `perl` process in the background in a process group of its own (`setpgrp`), so that it keeps a copy of stdout and stderr also when the group of the CLI is killed. The orphan writes `ORPHAN <pid>` to the record, with its pid as the system knows it (on Windows the pid of Windows from `/proc/$$/winpid`, issue #456), and sleeps 3 s. The script waits until that line is in the record, then exits with code 1. |
 | `stray_then_slow_result` | A line that is not JSON early in the turn, the rest of the turn, 1 s of silence, then the `result`. The turn must complete. |
 | `many_deltas_exit` | The turn of `many_deltas` with its `result`, then an exit with code 0 at once. |
 | `stderr_long_line` | One stderr line of 100 000 bytes at the start. |
