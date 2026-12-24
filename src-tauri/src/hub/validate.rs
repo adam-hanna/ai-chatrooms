@@ -1005,13 +1005,20 @@ pub fn check_brief(brief: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The size limit of the "what to keep" text of a compaction
-/// (`docs/design-m4.md`, section 13.3). The command `compact_member`
-/// checks it before the supervisor gets the request.
+/// The checks of the "what to keep" text of a compaction, of the human (the
+/// command `compact_member`) and of the moderator (the bus tool `compact`).
+/// Each caller checks it before the supervisor gets the request.
+///
+/// In this order: the size limit (`docs/design-m4.md`, section 13.3), then
+/// the character rules of a message body (#459, `docs/design-agent-view.md`,
+/// section 6.2; `docs/design.md`, section 5.3): no refused character
+/// (control, bidirectional, tag), and no long row of hidden characters. A
+/// keep text with no visible character passes: it counts as no keep text
+/// ([`keep_text_is_empty`]).
 ///
 /// # Errors
 ///
-/// A text that names the field and the limit.
+/// A text that names the limit, or each refused character, as for `send`.
 pub fn check_keep_text(keep: &str) -> Result<(), String> {
     if keep.len() > MAX_KEEP_BYTES {
         return Err(format!(
@@ -1019,7 +1026,26 @@ pub fn check_keep_text(keep: &str) -> Result<(), String> {
             keep.len()
         ));
     }
+    if let Some(report) = refused_report(keep) {
+        return Err(report);
+    }
+    if keep_text_is_empty(keep) {
+        return Ok(());
+    }
+    if let Some(report) = hidden_run_report(keep) {
+        return Err(report);
+    }
+    if let Some(report) = hidden_total_report(keep) {
+        return Err(report);
+    }
     Ok(())
+}
+
+/// #459 (`docs/design-agent-view.md`, section 6.2): `true` when a keep text
+/// has no visible character, by the rule of an empty body. Such a text
+/// counts as no keep text.
+pub fn keep_text_is_empty(keep: &str) -> bool {
+    keep.chars().all(is_invisible)
 }
 
 fn invalid_room(text: impl Into<String>) -> HubError {
@@ -4459,6 +4485,57 @@ mod m4_tests {
             check_keep_text(&"k".repeat(MAX_KEEP_BYTES + 1)).unwrap_err(),
             "the keep text has 4097 bytes; the limit is 4096 bytes"
         );
+    }
+
+    /// #459 (`docs/design-agent-view.md`, sections 6.2 and 11): the keep
+    /// text has the character rules of a body. The limit counts bytes: 4096
+    /// bytes of multi-byte characters pass, one more byte does not.
+    #[test]
+    fn the_keep_text_has_the_character_rules_of_a_body() {
+        // 1024 characters of 4 bytes each.
+        let wide = "\u{1f600}".repeat(MAX_KEEP_BYTES / 4);
+        assert_eq!(wide.len(), MAX_KEEP_BYTES);
+        check_keep_text(&wide).unwrap();
+        let over = format!("{wide}k");
+        assert_eq!(
+            check_keep_text(&over).unwrap_err(),
+            "the keep text has 4097 bytes; the limit is 4096 bytes"
+        );
+        // Each refused kind gets the text of `send`, which names it.
+        for (text, kind) in [
+            ("keep \u{1b}[31mred", "U+001B (escape"),
+            ("keep \u{202e}this", "U+202E (bidirectional control"),
+            ("keep \u{2066}this", "U+2066 (bidirectional control"),
+            ("keep \u{e0041}\u{e0042}", "U+E0041 (tag character"),
+            ("keep \u{7}", "U+0007 (control character"),
+            ("keep \u{2028}x", "U+2028 (line separator"),
+        ] {
+            let error = check_keep_text(text).unwrap_err();
+            assert_eq!(Some(error.clone()), refused_report(text), "{text:?}");
+            assert!(error.contains(kind), "{error}");
+        }
+        // A long row of hidden characters.
+        let hidden = format!("a{}b", "\u{200b}".repeat(MAX_HIDDEN_RUN + 1));
+        assert_eq!(
+            check_keep_text(&hidden).unwrap_err(),
+            hidden_run_report(&hidden).unwrap()
+        );
+        // Tab, line feed, carriage return and form feed pass, as in a body.
+        check_keep_text("line 1\n\tline 2\r\n\u{c}").unwrap();
+    }
+
+    /// #459 (section 6.2): a keep text with no visible character is no keep
+    /// text. It passes the check, also with many hidden characters.
+    #[test]
+    fn a_keep_text_with_no_visible_character_is_no_keep_text() {
+        for text in ["", "  \n\t", "\u{200b}\u{200b}", &"\u{feff}".repeat(100)] {
+            assert!(keep_text_is_empty(text), "{text:?}");
+            check_keep_text(text).unwrap();
+        }
+        assert!(!keep_text_is_empty(" the plan "));
+        // A refused character is refused also in a text with no visible
+        // character.
+        assert!(check_keep_text("\u{202e}").is_err());
     }
 }
 

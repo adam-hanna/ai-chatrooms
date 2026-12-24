@@ -844,6 +844,7 @@ mod tests {
     use super::*;
     use crate::drivers::{Capabilities, PermissionRequest};
     use crate::hub::TurnItem;
+    use crate::model::StopBy;
     use crate::model::{
         ApprovalId, HoldReason, MemberKind, MessageKind, PermissionId, Route, SessionId,
     };
@@ -1192,7 +1193,10 @@ mod tests {
     fn row_4_a_stop_asked_waits_and_row_9_returns_the_batch() {
         let mut m = running();
         assert_eq!(run(&mut m, Input::Urgent), vec![Effect::ClaimUrgent(id(2))]);
-        assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+        assert_eq!(
+            run(&mut m, Input::StopTurn(StopBy::Human)),
+            vec![Effect::Interrupt]
+        );
         // Row 9: no steer after a stop.
         assert_eq!(
             run(&mut m, Input::UrgentClaimed(id(2), Some(batch(2)))),
@@ -1424,7 +1428,10 @@ mod tests {
         );
         // A Stop turn of the human: the Stop turn rules (design-m3 10.2).
         let mut m = late_turn();
-        assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+        assert_eq!(
+            run(&mut m, Input::StopTurn(StopBy::Human)),
+            vec![Effect::Interrupt]
+        );
         let effects = run(&mut m, completed("t2", StopReason::Failed, vec![id(2)]));
         assert!(
             effects.contains(&Effect::FinishInputs {
@@ -1447,12 +1454,18 @@ mod tests {
                 let mut m = held();
                 if stop_first {
                     // Row 18, then row 21.
-                    assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+                    assert_eq!(
+                        run(&mut m, Input::StopTurn(StopBy::Human)),
+                        vec![Effect::Interrupt]
+                    );
                     run(&mut m, Input::Timer);
                 } else {
                     // Row 21, then row 18.
                     run(&mut m, Input::Timer);
-                    assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+                    assert_eq!(
+                        run(&mut m, Input::StopTurn(StopBy::Human)),
+                        vec![Effect::Interrupt]
+                    );
                 }
                 assert!(m.stop_asked());
                 // Row 16: the stop stays, and the started turn is stopped.
@@ -1667,7 +1680,7 @@ mod tests {
         // A rate limit after Stop turn: `done`, with the row.
         let mut m = steered();
         run(&mut m, rate_limited());
-        run(&mut m, Input::StopTurn);
+        run(&mut m, Input::StopTurn(StopBy::Human));
         let effects = run(
             &mut m,
             completed("t1", StopReason::Failed, vec![id(1), id(2)]),
@@ -1896,7 +1909,10 @@ mod tests {
     #[test]
     fn row_18_stop_turn_cancels_a_held_steer() {
         let mut m = held();
-        assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+        assert_eq!(
+            run(&mut m, Input::StopTurn(StopBy::Human)),
+            vec![Effect::Interrupt]
+        );
         let effects = run(&mut m, cancelled(vec![id(2)]));
         assert_eq!(effects.first(), Some(&back(vec![id(2)])), "{effects:?}");
         assert_eq!(m.state(), MemberState::Idle);
@@ -1906,7 +1922,7 @@ mod tests {
     #[test]
     fn row_18_stop_turn_after_the_held_turn_started_stops_it() {
         let mut m = held();
-        run(&mut m, Input::StopTurn);
+        run(&mut m, Input::StopTurn(StopBy::Human));
         // The CLI started the held turn before the interrupt.
         run(&mut m, started("t2"));
         let effects = run(
@@ -1927,7 +1943,10 @@ mod tests {
     #[test]
     fn row_18_stop_turn_with_a_started_steer_ends_both_inputs_done() {
         let mut m = steered();
-        assert_eq!(run(&mut m, Input::StopTurn), vec![Effect::Interrupt]);
+        assert_eq!(
+            run(&mut m, Input::StopTurn(StopBy::Human)),
+            vec![Effect::Interrupt]
+        );
         // After a stop, no steer goes out until the turn ends.
         assert_eq!(run(&mut m, Input::Urgent), vec![]);
         let effects = run(

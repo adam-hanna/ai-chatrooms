@@ -4,7 +4,6 @@
 
 import type { CatchUpKind } from "../../bindings/CatchUpKind";
 import type { ContextTrigger } from "../../bindings/ContextTrigger";
-import type { ControlKind } from "../../bindings/ControlKind";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import type { MessageView } from "../../bindings/MessageView";
@@ -397,26 +396,32 @@ export function eventParts(
               ` Its earlier worktree stays at ${shortenHome(kind.worktreePath)}${kind.branch === null ? "" : ` (branch ${kind.branch})`}. The app does not delete it.`,
             ]),
       ];
-    // #459 (docs/design-agent-view.md, section 12, issue 1): a plain label.
-    // Issue 4 writes the texts of section 6.7.
+    // #459 (docs/design-agent-view.md, section 6.7): a control action of
+    // the moderator. The keep text is not in the event.
     case "moderator_control":
-      return [
-        actorPart(members, kind.by, true),
-        ` used ${CONTROL_LABEL[kind.action] ?? "a control action"} on `,
-        actorPart(members, kind.member, false),
-        ".",
-      ];
+      return [actorPart(members, kind.by, true), ...controlParts(members, kind)];
     default:
       return unknownValue(kind, ["Room event."]);
   }
 }
 
-/** The plain label of each control action of the moderator (#459). */
-const CONTROL_LABEL: Record<ControlKind, string> = {
-  stop_turn: "Stop turn",
-  compact: "Compact",
-  restart: "Restart",
-};
+/** The text of a control action after the name of the moderator (#459, section 6.7). */
+function controlParts(
+  members: Record<string, MemberView>,
+  kind: Extract<RoomEventKind, { type: "moderator_control" }>,
+): Part[] {
+  const target = actorPart(members, kind.member, false);
+  switch (kind.action) {
+    case "stop_turn":
+      return [" asked to stop the turn of ", target, "."];
+    case "compact":
+      return [" asked to compact ", target, kind.keep ? ", with text to keep." : "."];
+    case "restart":
+      return [" asked to restart ", target, " with a handoff note."];
+    default:
+      return unknownValue(kind.action, [" asked for a control action on ", target, "."]);
+  }
+}
 
 /**
  * The size of a compaction (section 8.3): "was compacted: 182k → 41k

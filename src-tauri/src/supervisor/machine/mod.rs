@@ -139,7 +139,7 @@ use std::fmt;
 use std::time::Duration;
 
 use super::SupervisorError;
-pub use super::turn_input::TurnExtras;
+pub use super::turn_input::{KeepNote, TurnExtras};
 use crate::cli_env::ProviderError;
 use crate::drivers::{
     Capabilities, Decision, DriverError, DriverEvent, DriverResult, ErrorKind, StopReason,
@@ -149,7 +149,7 @@ use crate::model::{
     AgentSettings, ApprovalAnswer, ApprovalId, ApprovalRule, ApprovalState, ContextRequest,
     ContextTrigger, Effort, FirstTurnKind, Hold, HoldReason, InputId, MemberError, MemberErrorKind,
     MemberState, MemberStatus, NewApproval, PermissionId, PermissionLog, PermissionPreset,
-    RoomEventKind, Route, Seq, SessionId, SessionOrigin, TurnId, UnixMillis,
+    RoomEventKind, Route, Seq, SessionId, SessionOrigin, StopBy, TurnId, UnixMillis,
 };
 use crate::store::{InputOutcome, StartFacts, StoreError};
 
@@ -729,8 +729,9 @@ pub enum Input {
     },
     /// The result of `compact`.
     CompactDone(DriverResult<()>),
-    /// `MemberCommand::StopTurn`. The actor keeps the reply.
-    StopTurn,
+    /// `MemberCommand::StopTurn`, with who stopped the turn (#459,
+    /// `docs/design-agent-view.md`, section 6.4). The actor keeps the reply.
+    StopTurn(StopBy),
     /// `MemberCommand::StartFresh`. The actor keeps the reply.
     StartFresh,
     /// `MemberCommand::Edited`, with the settings of the row.
@@ -1466,7 +1467,7 @@ impl fmt::Debug for Input {
                 .debug_tuple("CompactDone")
                 .field(&RedactedResult(result.as_ref().map(|()| None)))
                 .finish(),
-            Input::StopTurn => f.write_str("StopTurn"),
+            Input::StopTurn(by) => f.debug_tuple("StopTurn").field(by).finish(),
             Input::StartFresh => f.write_str("StartFresh"),
             Input::Edited(_) => f.write_str("Edited(..)"),
             Input::Applied(result) => f
@@ -1708,7 +1709,7 @@ impl Machine {
                     None => {}
                 }
             }
-            Input::StopTurn => self.on_stop_turn(out),
+            Input::StopTurn(by) => self.on_stop_turn(by, out),
             Input::StartFresh => self.on_start_fresh(out),
             Input::Edited(settings) => self.on_edited(settings, out),
             Input::Applied(result) => match self.take_call(&Call::Apply, "Applied", out) {
@@ -1739,7 +1740,7 @@ impl Machine {
     fn refuse(input: &Input, out: &mut Vec<Effect>) {
         if matches!(
             input,
-            Input::Answer { .. } | Input::Context { .. } | Input::StopTurn | Input::StartFresh
+            Input::Answer { .. } | Input::Context { .. } | Input::StopTurn(_) | Input::StartFresh
         ) {
             out.push(Effect::Reply(Err(SupervisorError::NotRunning)));
         }
@@ -9930,11 +9931,26 @@ mod tests {
             }
         }
 
+        /// #459: the keep text of the `compact` tool of the moderator in the
+        /// properties. It never reaches a compaction call, and it reaches a
+        /// turn input only as the `[keep]` block of the moderator.
+        const MODERATOR_KEEP: &str = "the keep text of the moderator";
+
+        /// #459: who stops a turn, from a bit of the choice.
+        fn stop_by(choice: u8) -> StopBy {
+            if choice & 0x40 == 0 {
+                StopBy::Human
+            } else {
+                StopBy::Moderator
+            }
+        }
+
         /// An M3 input for the termination property (section 6.4): each one
         /// reaches a hook of section 6.3, or a result with no pending call.
         fn m3_input(choice: u8) -> Input {
             match choice % 10 {
-                0 => Input::StopTurn,
+                // #459: a stop of the human or of the moderator.
+                0 => Input::StopTurn(stop_by(choice)),
                 1 => Input::StartFresh,
                 // #279: a compaction (the policy `compact`) or a restart
                 // with handoff.
@@ -10372,14 +10388,27 @@ mod tests {
             }
 
             /// #286: a command of the human or of the moderator about the
-            /// context (section 8.2), or Start fresh (section 9.4).
+            /// context (section 8.2), or Start fresh (section 9.4). #459: the
+            /// tools `compact` (with and with no keep text) and `restart` of
+            /// the moderator.
             fn context_command(&mut self, choice: u8) {
-                if choice % 6 == 5 {
+                if choice % 8 == 7 {
                     // Start fresh: the machine takes it only in `error`.
                     self.give(Input::StartFresh);
                     return;
                 }
-                let (request, trigger) = match choice % 6 {
+                let (request, trigger) = match choice % 8 {
+                    4 => (
+                        ContextRequest::Compact {
+                            keep: Some(MODERATOR_KEEP.to_owned()),
+                        },
+                        ContextTrigger::Moderator,
+                    ),
+                    5 => (
+                        ContextRequest::Compact { keep: None },
+                        ContextTrigger::Moderator,
+                    ),
+                    6 => (ContextRequest::Restart, ContextTrigger::Moderator),
                     0 => (
                         ContextRequest::Compact {
                             keep: Some("keep the plan".to_owned()),
@@ -10493,7 +10522,7 @@ mod tests {
                         };
                         self.give(Input::Answer { approval, answer });
                     }
-                    _ => self.give(Input::StopTurn),
+                    _ => self.give(Input::StopTurn(stop_by(choice))),
                 }
             }
 
@@ -10968,6 +10997,17 @@ mod tests {
                     assert!(
                         !self.driver_exited,
                         "{effect:?} on a driver that exited (design 2.2)"
+                    );
+                }
+                // #459 (A13): the keep text of the moderator comes only with
+                // the line of the moderator.
+                if let Effect::Prompt(_, _, extras) = effect
+                    && let Some(note) = &extras.keep
+                {
+                    assert_eq!(
+                        note.text == MODERATOR_KEEP,
+                        note.by == ContextTrigger::Moderator,
+                        "{note:?}"
                     );
                 }
                 match effect {
@@ -11560,7 +11600,15 @@ mod tests {
                     Effect::PermissionLog { .. } => {}
                     // #279: the compaction step, the handoff turn and the
                     // write of the note.
-                    Effect::Compact(_) => {
+                    Effect::Compact(keep) => {
+                        // #459 (A13): the keep text of the moderator never
+                        // goes into the compaction call.
+                        assert!(
+                            !keep
+                                .as_deref()
+                                .is_some_and(|text| text.contains(MODERATOR_KEEP)),
+                            "the keep text of the moderator is in the compaction call"
+                        );
                         assert!(self.driver_live && self.driver_ready, "{effect:?}");
                         assert!(self.cli_turn.is_none() && self.waiting.is_none());
                         self.pending = Some(Pending::Compact);
@@ -12020,7 +12068,7 @@ mod tests {
                     // Issue #352: Stop turn more often while a steer is
                     // held (rows 18 and 21, then 16).
                     11 if self.m.steer.steer_held() && choice.is_multiple_of(2) => {
-                        self.give(Input::StopTurn);
+                        self.give(Input::StopTurn(StopBy::Human));
                     }
                     11 => self.give(m3_input(choice)),
                     12 => self.act(21, choice),
@@ -12135,7 +12183,7 @@ mod tests {
                 // Stop turn of the human, before or after the end of the
                 // turn of the CLI.
                 if choice & 0x04 != 0 {
-                    self.give(Input::StopTurn);
+                    self.give(Input::StopTurn(StopBy::Human));
                 }
                 if self.own_turn.as_ref() == Some(&turn_id) {
                     self.own_turn = None;
@@ -12151,7 +12199,7 @@ mod tests {
                     }));
                 }
                 if choice & 0x08 != 0 && !self.stopped {
-                    self.give(Input::StopTurn);
+                    self.give(Input::StopTurn(StopBy::Human));
                 }
                 if !self.stopped
                     && choice & 0x10 != 0

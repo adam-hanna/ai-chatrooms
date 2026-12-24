@@ -39,11 +39,11 @@
 //! 5. **Compact** (step 3): the threshold policy, the measure, the update
 //!    blocks again, the card in each start; Compact with no `compact_keep`
 //!    (the `[keep]` block) and with no `compact` (a restart with handoff).
-//! 6. **Handoff** (step 4): a restart of the moderator, and a crash between
-//!    the note and the new session keeps the note for the next start. #459
-//!    removed the M3 tool of the moderator (`docs/design-agent-view.md`,
-//!    section 6.8): the human asks for the restart, and issue 4 of #459 adds
-//!    the step of the tools `compact` and `restart`.
+//! 6. **Handoff** (step 4): the moderator compacts the agent on the policy
+//!    `manual` and restarts itself with the control tools of #459
+//!    (`docs/design-agent-view.md`, sections 6.5 and 6.8), and a crash
+//!    between the note and the new session keeps the note for the next
+//!    start.
 //! 7. **Edit and stop** (step 5): `set_model` before the next prompt,
 //!    `RestartNeeded` resumes the same session, Stop turn of a running turn.
 //! 8. **Paused room** (step 6, decision 12): a compaction of the human runs
@@ -69,8 +69,8 @@ use ai_chatrooms::commands::{
     add_member_with, answer_approval_with, compact_member_with, create_room_with, edit_member_with,
     get_room_with, list_approval_rules_with, list_approvals_with, list_sessions_with,
     post_message_with, read_messages_with, read_room_events_with, remove_member_with,
-    restart_member_with, retry_member_with, revoke_approval_rule_with, set_room_state_with,
-    start_fresh_with, stop_turn_with, update_room_with,
+    retry_member_with, revoke_approval_rule_with, set_room_state_with, start_fresh_with,
+    stop_turn_with, update_room_with,
 };
 use ai_chatrooms::drivers::fake::{
     FAKE_MODEL, FakeBus, FakeCall, FakeControl, FakeFailure, FakeProvider, FakeResume, FakeScript,
@@ -84,8 +84,8 @@ use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::HubError;
 use ai_chatrooms::model::{
     AdoptSession, AgentSettings, ApprovalAnswer, ApprovalId, ApprovalState, ApprovalView, CatchUp,
-    CatchUpKind, ContextPolicy, ContextTrigger, DeliveryState, Effort, HoldReason, MemberId,
-    MemberState, MemberView, MessageDraft, NewAgent, NewMember, NewRoom, PermissionId,
+    CatchUpKind, ContextPolicy, ContextTrigger, ControlKind, DeliveryState, Effort, HoldReason,
+    MemberId, MemberState, MemberView, MessageDraft, NewAgent, NewMember, NewRoom, PermissionId,
     PermissionPreset, ProviderId, QueuedContext, RestartReason, RoomAction, RoomEventKind,
     RoomEventView, RoomId, RoomPatch, RoomSettings, Route, SessionId, SessionOrigin, TurnEventKind,
     TurnState,
@@ -218,6 +218,14 @@ fn usage(tokens: u64, window: Option<u64>) -> FakeStep {
     }
 }
 
+/// #459: a control tool of the moderator on `member`.
+fn control(tool: &str, member: &str) -> FakeStep {
+    FakeStep::Tool {
+        tool: tool.to_owned(),
+        args: json!({ "member": member }),
+    }
+}
+
 /// A request for the command `command` that the turn waits for. The key is
 /// the canonical JSON of the tool and the input, as a driver gives it.
 fn ask(id: &str, command: &str) -> FakeStep {
@@ -248,7 +256,8 @@ fn scripts() -> Vec<(&'static str, FakeScript)> {
                     FakeStart::Hang,
                 ],
                 turns: vec![
-                    turn(vec![FakeStep::Text("lead: done.".to_owned())]),
+                    // #459: the control tools of the moderator (part 6).
+                    turn(vec![control("compact", MANUAL), control("restart", LEAD)]),
                     // The handoff request turn.
                     turn(vec![FakeStep::Text(LEAD_NOTE.to_owned())]),
                 ],
@@ -358,9 +367,6 @@ struct Harness {
     repo: PathBuf,
     /// In the order of `P_MAIN`, `P_NO_KEEP`, `P_NO_COMPACT`, `P_MOD`.
     fakes: Vec<(&'static str, Fake)>,
-    // #459: no step reads the tool results now; issue 4 of #459 adds the
-    // step of the control tools, which reads them again.
-    #[allow(dead_code)]
     bus: Arc<HttpFakeBus>,
     /// The sink of the core that runs now.
     sink: Mutex<Arc<Sink>>,
@@ -1757,9 +1763,42 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     let (old_lead, ..) = open_session(&core, &lead).await.unwrap();
     let lead_task = post(&core, &main, LEAD, "lead: free some context.").await;
     h.wait_done(&core, &main, lead_task, &lead).await;
-    // The human restarts the moderator with a handoff (#459: the M3 tool
-    // of the moderator is gone).
-    restart_member_with(&core, lead.clone()).await.unwrap();
+    // The tool results (#459, section 6.5): `compact` works on the policy
+    // `manual`, and the restart of the moderator itself waits for the end
+    // of its turn.
+    let results: Vec<_> = h
+        .bus
+        .calls()
+        .into_iter()
+        .filter(|(_, tool, _)| tool == "compact" || tool == "restart")
+        .map(|(_, _, outcome)| outcome)
+        .collect();
+    assert_eq!(
+        results
+            .iter()
+            .map(|outcome| outcome.as_ref().unwrap().clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!({ "member": MANUAL, "action": "compact", "status": "queued" }),
+            json!({ "member": LEAD, "action": "restart", "status": "queued" }),
+        ]
+    );
+    let manual = ids[MANUAL].clone();
+    h.until("the compaction of manual", async || {
+        has_event(&core, &main, |kind| {
+            matches!(kind, RoomEventKind::Compacted {
+                member,
+                trigger: Some(ContextTrigger::Moderator),
+                ..
+            } if *member == manual)
+        })
+        .await
+    })
+    .await;
+    assert_eq!(
+        compacts(h.main(), &manual),
+        vec![Some(KEEP_LINE.to_owned())]
+    );
     // After its turn: the handoff request turn, the note in the old row, and
     // the start of the new session, which never returns.
     h.until("the note of lead is written", async || {
@@ -1777,7 +1816,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
                 == RoomEventKind::Restarted {
                     member: lead.clone(),
                     reason: RestartReason::Handoff,
-                    trigger: Some(ContextTrigger::Human),
+                    trigger: Some(ContextTrigger::Moderator),
                 }
         })
         .await
@@ -1788,6 +1827,25 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
             .iter()
             .any(|text| text.starts_with(HANDOFF_REQUEST))
     );
+    // The timeline rows of the two tools (section 6.7).
+    for (member, action) in [
+        (&manual, ControlKind::Compact),
+        (&lead, ControlKind::Restart),
+    ] {
+        assert!(
+            has_event(&core, &main, |kind| {
+                *kind
+                    == RoomEventKind::ModeratorControl {
+                        member: member.clone(),
+                        by: lead.clone(),
+                        action,
+                        keep: false,
+                    }
+            })
+            .await,
+            "{action:?}"
+        );
+    }
     let since = core.store().last_done_seq(&lead).await.unwrap();
     assert_eq!(since, Some(lead_task));
 
