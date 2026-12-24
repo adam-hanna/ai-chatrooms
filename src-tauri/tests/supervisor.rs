@@ -3801,6 +3801,11 @@ async fn the_limit_of_a_launch_covers_create_and_start_together() {
     h.factory.hold_creates.send_replace(true);
     let (_, ids) = h.room(&["a"]).await;
     let a = &ids["a"];
+    // The moderator starts at the same time as `a`, and its launch has a
+    // limit of 60 s too. Wait until its launch ended, so that the sleep of
+    // 60 s below is the limit of `a` (issue #456). Else the clock can move
+    // before the launch of `a` began, and its limit then starts later.
+    h.wait_state(&ids[MODERATOR], MemberState::Idle).await;
     h.wait_sleep(|left| left == secs(60)).await;
     // `create` takes 30 s of the limit.
     h.clock.advance(secs(30));
