@@ -987,7 +987,11 @@ pub struct ChildSpec {
 pub enum GracefulSignal { Term, Int }
 pub struct ExitInfo { pub code: Option<i32>, pub signal: Option<i32> }
 pub enum ProcessError { Spawn { program: String, source: io::Error }, Io(io::Error), Store(StoreError),
-                        NotImplemented(&'static str) }   // permanent; the wave 0 watchdog returns it
+                        NotImplemented(&'static str),   // permanent; the wave 0 watchdog returns it
+                        WorkingDirectory { folder: String, problem: DirectoryProblem } }   // #471
+pub enum DirectoryProblem { Missing, NotADirectory, NoPermission }
+/// #471: the supervisor calls it before each start and resume. `folder` shows the home as `~`.
+pub async fn check_working_directory(cwd: &Path) -> Result<(), ProcessError>;
 pub const CHILD_MARKER_VAR: &str = "AICHATROOMS_CHILD_MARKER";
 pub struct ManagedChild {
     pub stdin: ChildStdin, pub stdout: ChildStdout, pub stderr: ChildStderr,
@@ -1549,7 +1553,7 @@ Rules:
 | Hub | `HubError` | Yes, by the sender | The bus makes a tool error. A command makes a `CommandError`. |
 | Driver call | `DriverError` | See the table below | The member actor |
 | Driver stream | `DriverEvent::Error`, `DriverEvent::Exited` | See the table below | The member actor |
-| Process | `ProcessError` (`Spawn`, `Io`) | No | The driver returns `DriverError::Process` |
+| Process | `ProcessError` (`Spawn`, `Io`, `WorkingDirectory`) | No | The driver returns `DriverError::Process`. The launch step of the supervisor returns `WorkingDirectory` |
 | Environment | `ProbeError`, `DiscoverError`, `ProviderError` | Yes: the app runs, the provider is not usable | `ProviderStatus`, shown in the UI |
 | Bus | `ToolError` to the agent. `404` for a bad token. | Yes, by the agent | The agent |
 | UI boundary | `CommandError { kind, message }` | By `kind` | The UI |
@@ -1561,6 +1565,7 @@ From a driver error to a member state (PRD 8.1, 8.6):
 | `ProviderService::ready` fails | `error`: `ProviderNotFound`, `LoginNeeded` or `StartCheckFailed` (missing flag) | Stay `pending` | The user corrects it and clicks Retry |
 | `start` or `resume` returns `LoginNeeded`, or `Error { kind: LoginNeeded }` arrives | `error`: `LoginNeeded`, with the login command | `pending`, no attempt counted | Retry runs the credential check again |
 | `start` or `resume` returns `StartCheck` | `error`: `StartCheckFailed` | Stay `pending` | Retry |
+| The launch step finds that the working directory cannot be used (#471): it does not exist, it is not a folder, or the app has no permission to open it (`process::check_working_directory`, before the driver). The OS gives the same error for a missing working directory as for a missing program, so the check comes first. The text names the folder, with the home directory as `~`: "the working directory <folder> does not exist", "the working directory <folder> is not a folder", "cannot open the working directory <folder>: no permission". A member with a worktree does not get here for a deleted worktree: the worktree step makes it again first (`docs/design-m2.md`, section 9) | `error`: `WorkingDirectoryFailed`. A definite error: no automatic restart, also in an automatic restart | Stay `pending` | The user makes the folder again or gives the app access, and clicks Retry, or removes the agent |
 | `resume` returns `UnknownSession` | `starting` | Stay `pending` | The actor ends the session row and calls `start` |
 | `Exited` while the member is not stopping | `starting` | `pending`, one attempt counted when the turn began, else no attempt | One automatic resume. If it fails: `error`: `ProcessExited`, Retry. |
 | `TurnCompleted { Failed }` | `idle` | `pending`, one attempt counted. `failed` at the third. | The actor claims again |

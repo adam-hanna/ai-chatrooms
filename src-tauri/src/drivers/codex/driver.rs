@@ -270,14 +270,28 @@ impl CodexDriver {
         resume: Option<&SessionId>,
     ) -> DriverResult<SessionId> {
         let limit = self.options.start_timeout;
-        match tokio::time::timeout(limit, self.open(server, cfg, resume)).await {
+        let result = match tokio::time::timeout(limit, self.open(server, cfg, resume)).await {
             Ok(result) => result,
             Err(_) => {
                 server.close_thread(self.key);
                 self.thread = None;
                 Err(DriverError::Timeout(limit))
             }
+        };
+        if let Err(error) = &result {
+            // Issue #471: the folder, with the home as `~`, and the kind of
+            // the error. The text of the error can hold the text of the CLI
+            // (`docs/drivers.md`, "Never log"), so only debug gets it.
+            let folder = crate::logging::shown_path(&cfg.cwd);
+            tracing::warn!(
+                member = %self.member,
+                %folder,
+                kind = %error.variant_name(),
+                "codex: the start failed"
+            );
+            tracing::debug!(member = %self.member, %folder, %error, "codex: the start failed");
         }
+        result
     }
 
     /// `start` (`resume` is `None`) or `resume`.

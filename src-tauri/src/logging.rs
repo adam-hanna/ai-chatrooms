@@ -46,7 +46,7 @@ mod rotate;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tracing::Dispatch;
@@ -81,6 +81,23 @@ pub const LOG_DIR: &str = "logs";
 /// The name of the newest log file. The older files have the names
 /// `aichatrooms.log.1` (the newest of them) to `aichatrooms.log.4`.
 pub const LOG_FILE: &str = "aichatrooms.log";
+
+/// A path for a log line or a text that the UI shows: the home directory is
+/// `~`, so that the text does not name the account.
+pub fn shown_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .or_else(|| crate::process::platform::PROFILE_VARIABLE.and_then(std::env::var_os))
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home.parent().is_some());
+    match home
+        .as_deref()
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
 
 /// The filter of the log layer: the filter of `RUST_LOG` (an empty or a bad
 /// value gives the default), and a second filter that hides each `rmcp` line

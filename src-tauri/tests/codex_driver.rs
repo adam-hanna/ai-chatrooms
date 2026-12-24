@@ -1006,6 +1006,56 @@ async fn a_server_error_with_the_bus_url_gives_no_token_in_the_error_or_the_log(
     assert!(!logs.contains(TOKEN_PREFIX), "{logs}");
 }
 
+/// Issue #471 (review of PR #472, P1-1): the WARN line of a failed start
+/// and of a failed resume names the working directory (home as `~`) and the
+/// kind of the error. The text of the CLI goes only to debug
+/// (`docs/drivers.md`, "Never log": each error message about the bus).
+#[tokio::test]
+async fn a_failed_start_or_resume_logs_the_folder_and_the_kind_and_the_cli_text_only_at_debug() {
+    let capture = capture_trace();
+    let harness = Harness::new(&[("FAKE_CODEX_MCP", "busfail")]).await;
+    let config = harness.config();
+    let (mut driver, _events) = harness.driver().await;
+    let start = driver.start(&config).await.unwrap_err();
+    assert!(matches!(start, DriverError::StartCheck { .. }), "{start:?}");
+    driver.shutdown().await.unwrap();
+    let (mut driver, _events) = harness.driver().await;
+    let resume = driver
+        .resume(&config, &SessionId::from("thread-gone"))
+        .await
+        .unwrap_err();
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+    let logs = capture.logs.text();
+    let folder = format!("folder={}", logging::shown_path(&config.cwd));
+    let warn: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains(" WARN ") && line.contains("codex: the start failed"))
+        .collect();
+    assert_eq!(warn.len(), 2, "{logs}");
+    for (line, error) in warn.iter().zip([&start, &resume]) {
+        assert!(line.contains(&folder), "{line}");
+        assert!(
+            line.contains(&format!("kind={}", error.variant_name())),
+            "{line}"
+        );
+    }
+    // The capture works: the debug line holds the text of the CLI.
+    let cli_text = "required MCP servers failed to initialize";
+    assert!(
+        logs.lines().any(|line| line.contains(" DEBUG ")
+            && line.contains("codex: the start failed")
+            && line.contains(cli_text)),
+        "{logs}"
+    );
+    for line in logs.lines().filter(|line| line.contains(cli_text)) {
+        assert!(
+            line.contains(" DEBUG ") || line.contains(" TRACE "),
+            "CLI text above debug: {line}"
+        );
+    }
+}
+
 /// Issue #361 (F19 of the review): a refused handshake logs its kind at
 /// WARN and the text of the CLI (a path, a line of the configuration) only
 /// at debug.
