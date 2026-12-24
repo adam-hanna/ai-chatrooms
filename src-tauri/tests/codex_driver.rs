@@ -623,6 +623,7 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
     for params in [start, resume] {
         let config = &params["config"];
         assert_eq!(config["features.apps"], false, "{params}");
+        assert_plugin_keys_off(config);
         assert_eq!(
             config["mcp_servers"],
             json!({
@@ -3437,6 +3438,7 @@ async fn each_preset_goes_on_each_start_resume_and_turn() {
             let cwd = cfg.cwd.to_str().unwrap();
             assert_eq!(params["config"]["projects"][cwd]["trust_level"], "trusted");
             assert_eq!(params["config"]["features.apps"], false);
+            assert_plugin_keys_off(&params["config"]);
         }
         let turns: Vec<Value> = harness
             .requests("turn/start")
@@ -3500,6 +3502,7 @@ async fn a_folder_in_no_repository_gets_the_read_limit_on_start_resume_and_turn(
         assert_eq!(config["features.view_image"], false);
         assert_eq!(config["web_search"], "disabled");
         assert_eq!(config["features.apps"], false);
+        assert_plugin_keys_off(config);
     }
     let turns = harness.requests("turn/start");
     assert_eq!(turns.len(), 2);
@@ -3795,6 +3798,13 @@ async fn list_and_describe_sessions_read_thread_list_and_thread_read() {
     ));
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
+}
+
+/// PRD 12: each key of `PLUGIN_KEYS` is `false` in the thread `config`.
+fn assert_plugin_keys_off(config: &Value) {
+    for key in ai_chatrooms::drivers::codex::protocol::PLUGIN_KEYS {
+        assert_eq!(config[key], false, "{key} {config}");
+    }
 }
 
 // M5 (`docs/design-m5.md`, section 18): the helper agents of Codex.
