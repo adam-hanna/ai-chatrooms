@@ -164,21 +164,98 @@ pub fn is_reserved_file_name(name: &str) -> bool {
 pub const NULL_DEVICE: &str = r"\\.\NUL";
 
 /// The `core.hooksPath` of one git run (issue #451): a new private folder
-/// in the temporary folder of the system, with a random name. The system
-/// makes it with the private list (`create_private_dir`), and the call fails
-/// when the path exists, so the folder is empty and no other account can
-/// write in it. The drop of the result removes it.
+/// with a random name in `parent`, the private folder of the hooks folders
+/// in the data directory of the app (`platform::HOOKS_DIRS`).
+///
+/// - `parent` is made with the private list when it does not exist, and it
+///   must then be a private folder of the user of the core, not a link
+///   (`is_own_private_dir`). So no other account, and no sandbox that runs
+///   with a restricted token, can delete, add or replace a folder in it.
+/// - The system makes the folder of the run with the private list
+///   (`create_private_dir`), and the call fails when the path exists, so
+///   the folder is empty.
+/// - The result holds the folder open for the whole run, with no delete
+///   sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE`) and with
+///   `FILE_FLAG_BACKUP_SEMANTICS` (needed to open a folder) and
+///   `FILE_FLAG_OPEN_REPARSE_POINT` (a link is not followed). Nobody can
+///   delete or rename the folder while the handle is open. git only reads
+///   the folder, so it needs no delete access.
+///
+/// The drop of the result closes the handle and removes the folder.
 ///
 /// # Errors
 ///
-/// Returns the error of the system when the folder cannot be made.
-pub fn no_hooks_dir() -> std::io::Result<super::NoHooksDir> {
+/// Returns the error of the system, or an error when `parent` is not a
+/// private folder of the user.
+pub fn no_hooks_dir(parent: &Path) -> std::io::Result<super::NoHooksDir> {
+    create_private_dir_all(parent)?;
+    if !is_own_private_dir(parent) {
+        return Err(std::io::Error::other(
+            "the folder of the hooks folders of the git runs is not a private folder of the user",
+        ));
+    }
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
     let name: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let path = std::env::temp_dir().join(format!("aichatrooms-no-hooks-{name}"));
+    let path = parent.join(format!("{}{name}", super::HOOKS_DIR_PREFIX));
     create_private_dir(&path)?;
-    Ok(super::NoHooksDir { path, owned: true })
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path);
+    let hold = match hold {
+        Ok(hold) => hold,
+        Err(error) => {
+            let _ = std::fs::remove_dir(&path);
+            return Err(error);
+        }
+    };
+    // The handle names the folder that this call made: a folder, not a
+    // link.
+    let kind = hold.metadata()?.file_type();
+    if !kind.is_dir() || kind.is_symlink() {
+        return Err(std::io::Error::other(
+            "the hooks folder of a git run is not a folder",
+        ));
+    }
+    Ok(super::NoHooksDir {
+        path,
+        owned: true,
+        hold: Some(hold),
+    })
+}
+
+/// The sweep of the hooks folders of earlier runs at startup (issue #451).
+/// A crash or a kill of the core leaves the folder of each git run that ran
+/// then. The sweep removes, only in `parent` and only when `parent` is a
+/// private folder of the user, each folder with the name of a run
+/// (`platform::is_hooks_dir_name`). It never follows a link and never
+/// removes content: `remove_dir` removes only an empty folder. A folder of a
+/// run that lives is open with no delete sharing, so it stays. A failure is
+/// only logged.
+pub fn sweep_hooks_dirs(parent: &Path) {
+    if !is_own_private_dir(parent) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry
+            .file_type()
+            .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink());
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(super::is_hooks_dir_name);
+        if !(is_dir && named) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir(entry.path()) {
+            tracing::debug!(%error, "a hooks folder of an earlier git run stays");
+        }
+    }
 }
 
 /// The variable that gives the home directory when `HOME` is not set.
@@ -2116,7 +2193,8 @@ mod tests {
             ]
         );
         assert_eq!(uncertain_spelling_letter(r"C:\Users\Jürgen\Ärger"), None);
-        assert_eq!(uncertain_spelling_letter(r"C:\Users\Weiß"), Some('ß'));
+        assert_eq!(uncertain_spelling_letter(r"C:\Users\Weiß"), None);
+        assert_eq!(uncertain_spelling_letter("C:\\\u{1C90}"), Some('\u{1C90}'));
     }
 
     /// The byte of each console event, and the wait: only the events that

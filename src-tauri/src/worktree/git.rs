@@ -28,7 +28,7 @@
 //! | Key or mechanism | Decision |
 //! | --- | --- |
 //! | `core.fsmonitor` | `-c core.fsmonitor=false` on each run. Also the global value of the user. |
-//! | `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=<path>` with the path of `platform::no_hooks_dir`, made for each run: git finds no hook there. Unix: `/dev/null`, which is no folder. Windows (issue #451): a new, empty, private folder of the run in the temporary folder, which the app removes after the run. `/dev/null` is not used there: Git for Windows reads a path that starts with `/` below its own install folder (`<Git>/mingw64/dev/null`, git 2.31.1), which a program of the user can change in an install for one user. |
+//! | `core.hooksPath`, `<git dir>/hooks/` | `-c core.hooksPath=<path>` with the path of `platform::no_hooks_dir`, made for each run: git finds no hook there. Unix: `/dev/null`, which is no folder. Windows (issue #451): a new, empty, private folder of the run in the private folder `git-hooks` of the data directory, held open with no delete sharing during the run and removed after it. `/dev/null` is not used there: Git for Windows reads a path that starts with `/` below its own install folder (`<Git>/mingw64/dev/null`, git 2.31.1), which a program of the user can change in an install for one user. |
 //! | `hook.<name>.command` (configured hooks, git 2.54 and later) | `core.hooksPath` does not stop them. [`scan_config`] lists each name, and the run gets `hook.<name>.enabled=false` and `hook.<name>.event=` (an empty value clears the events). Each run that can fire a hook (all but the ref reads) gets the scan. |
 //! | `filter.<name>.clean`, `.smudge`, `.process` (with `.gitattributes` in the tree, `<git dir>/info/attributes`, `core.attributesFile`, `attr.tree`) | `status` can run a clean filter. [`scan_config`] gives each filter name `clean=`, `smudge=`, `process=` (empty: off) and `required=false`. Exception: at `git worktree add` a filter of the system or global file of the user stays ([`Filters::User`]), because the checkout needs it (git-lfs). A filter of the repository configuration stays off there too; [`status`] names each one that a file uses ([`unconverted_filters`]). With the clean filters off, a filtered file can differ with no change: [`dirty`] then gives "not known". |
 //! | `diff.external`, `diff.<driver>.command`, `diff.<driver>.textconv`, `GIT_EXTERNAL_DIFF` | Not reachable: the app runs no diff, log or show. `status --porcelain` does not use a diff driver. The variable is removed. |
@@ -516,7 +516,7 @@ async fn run_with(git: &Git, run: Run<'_>, overrides: &[String]) -> Result<Outpu
     let read_only = run.read_only();
     // Issue #451: the folder lives until the end of this function, after the
     // end or the stop of git.
-    let hooks = platform::no_hooks_dir().map_err(|error| WorktreeError::Git {
+    let hooks = platform::no_hooks_dir(&git.hooks_dirs).map_err(|error| WorktreeError::Git {
         step: run.step,
         message: format!("cannot make the empty hooks folder of the run: {error}"),
     })?;
@@ -990,6 +990,12 @@ pub(super) struct Entry {
 /// as a message of its language (`_("initializing")` in
 /// `builtin/worktree.c`), so the add run gets `LC_ALL=C` ([`run_with`]):
 /// then the reason is this text in each language of the user (issue #452).
+/// Each run of [`Kind::Add`] gets it, also the add of a branch that exists:
+/// the setting changes only the language and the character set of the
+/// messages of git and of the filter programs of the user at the add (for
+/// example git-lfs). The paths are bytes for git on Unix and UTF-8 for Git
+/// for Windows in each locale. The effect: an error of the add is in
+/// English.
 const ADD_LOCK_REASON: &str = "initializing";
 
 /// The lock file of an admin folder of a worktree

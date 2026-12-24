@@ -140,22 +140,46 @@ pub fn open_file_limit_target(soft: u64, hard: u64) -> Option<u64> {
     (soft < target).then_some(target)
 }
 
+/// The folder of the hooks folders of the git runs in the data directory
+/// of the app (issue #451). Only Windows uses it ([`NoHooksDir`]).
+pub const HOOKS_DIRS: &str = "git-hooks";
+
+/// The start of the name of the hooks folder of one git run in
+/// [`HOOKS_DIRS`]. A random part of 32 hexadecimal digits follows.
+pub const HOOKS_DIR_PREFIX: &str = "run-";
+
+/// Tells if `name` is the name of a hooks folder of a git run: the prefix
+/// [`HOOKS_DIR_PREFIX`] and 32 lower-case hexadecimal digits. The sweep at
+/// startup removes only such folders.
+pub fn is_hooks_dir_name(name: &str) -> bool {
+    name.strip_prefix(HOOKS_DIR_PREFIX).is_some_and(|rest| {
+        rest.len() == 32
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 /// The value of `core.hooksPath` for one git run of the app, at which git
 /// finds no hook (issue #451). Make it with `no_hooks_dir` directly before
 /// the run, and drop it after the end of the run.
 ///
 /// - Unix: `/dev/null`, a device that cannot hold a file.
-/// - Windows: a new, empty, private folder in the temporary folder of the
-///   system, with a random name. The drop removes it. Windows has no path
-///   that can hold no file and that git reads as a folder of hooks: a path
-///   such as `/dev/null` is a folder below the install folder of Git for
-///   Windows, which a program of the user can change in an install for one
-///   user.
+/// - Windows: a new, empty, private folder in the private folder
+///   [`HOOKS_DIRS`] of the app, with a random name. The value holds the
+///   folder open with no delete sharing for the whole run, so nobody can
+///   delete, rename or replace it while git runs. The drop closes the
+///   handle and removes the folder. Windows has no path that can hold no
+///   file and that git reads as a folder of hooks: a path such as
+///   `/dev/null` is a folder below the install folder of Git for Windows,
+///   which a program of the user can change in an install for one user.
 #[derive(Debug)]
 pub struct NoHooksDir {
     path: std::path::PathBuf,
     /// The app made the folder, and the drop removes it.
     owned: bool,
+    /// The open handle of the folder (Windows), with no delete sharing.
+    hold: Option<std::fs::File>,
 }
 
 impl NoHooksDir {
@@ -167,6 +191,8 @@ impl NoHooksDir {
 
 impl Drop for NoHooksDir {
     fn drop(&mut self) {
+        // The handle first: with it open, the folder cannot be removed.
+        drop(self.hold.take());
         if !self.owned {
             return;
         }
@@ -186,20 +212,31 @@ impl Drop for NoHooksDir {
 }
 
 /// The lower-case forms of `text` that a program can make when it compares
-/// paths as text and ignores the letter case (issue #450): the ASCII
-/// lower-case form (`str::to_ascii_lowercase`), the lower-case form of
-/// Unicode (`str::to_lowercase`, with the final form of the Greek sigma),
-/// and the lower-case form of each character alone (`char::to_lowercase`,
-/// the form of the simple case tables, also of the case folding of
-/// Unicode). Each form comes once, in this order.
+/// paths as text and ignores the letter case (issue #450). One form for
+/// each method, so the count never grows with the text:
 ///
-/// For a text in which [`uncertain_case_letter`] finds no letter, a fold of
-/// the letter case to lower case gives one of these forms.
+/// 1. the ASCII lower-case form (`str::to_ascii_lowercase`; codex-cli
+///    0.180.0 uses it);
+/// 2. the full lower-case form of Unicode (`str::to_lowercase`, with the
+///    final `ς`);
+/// 3. the simple lower-case form of each character (`UnicodeData.txt`:
+///    `İ` gives `i`), as in the case functions of many languages;
+/// 4. the full case folding of Unicode ([`full_fold`]: `ß` gives `ss`);
+/// 5. the simple case folding of Unicode ([`simple_fold`]: `ß` stays `ß`,
+///    `ς` gives `σ`);
+/// 6. the lower-case form of the upper-case form (`ı` gives `i`).
+///
+/// Each form comes once, in this order. For a text in which
+/// [`uncertain_case_letter`] finds no character, each of these methods,
+/// also on a newer table of Unicode, gives one of these forms.
 pub fn lower_case_forms(text: &str) -> Vec<String> {
     let forms = [
         text.to_ascii_lowercase(),
         text.to_lowercase(),
-        text.chars().flat_map(char::to_lowercase).collect(),
+        text.chars().map(simple_lower).collect(),
+        text.chars().map(full_fold).collect(),
+        text.chars().map(simple_fold).collect(),
+        text.to_uppercase().to_lowercase(),
     ];
     let mut unique: Vec<String> = Vec::new();
     for form in forms {
@@ -210,28 +247,136 @@ pub fn lower_case_forms(text: &str) -> Vec<String> {
     unique
 }
 
-/// The first character of `text` whose lower-case form depends on the
-/// method of the fold, so that [`lower_case_forms`] can miss the form that
-/// another program makes (issue #450). `None` when each character is
-/// certain:
+/// The first character of `text` for which [`lower_case_forms`] can miss
+/// the form that another program makes (issue #450). `None` when each
+/// character is certain:
 ///
 /// - an ASCII character;
-/// - a character with no letter case (a digit, a sign, a CJK character);
-/// - a lower-case letter of a simple pair: its upper-case form is one
-///   character that is not ASCII, and the lower-case form of that is the
-///   letter again. Cherokee is not certain: the case folding of Unicode
-///   gives its upper-case form;
-/// - an upper-case letter of a simple pair in the Latin, Greek, Cyrillic or
-///   Armenian blocks (U+00C0 to U+058F, U+1E00 to U+1FFF). Their lower-case
-///   forms are in each version of Unicode that a current program uses. An
-///   upper-case letter of a newer block can have no lower-case form in the
-///   tables of an older program.
+/// - a lower-case letter: each method of [`lower_case_forms`] gives one of
+///   its forms, also with a table that does not know the letter (the
+///   letter then stays as it is, which is its lower-case form);
+/// - an upper-case or title-case letter in a block whose lower-case forms
+///   are in Unicode 7.0 (Rust 1.0) and later: Latin, Greek, Cyrillic,
+///   Armenian, Georgian Asomtavruli, the letter-like symbols, the number
+///   forms, the circled letters and the full-width letters
+///   ([`OLD_CASE_BLOCKS`]). An upper-case letter of a newer block can have
+///   no lower-case form in the tables of an older program;
+/// - a character with no case that the tables of the app know: a letter
+///   with no case (CJK), a digit, a space, a control character, or a
+///   character of a block of marks, signs or private use
+///   ([`NO_CASE_BLOCKS`]). Unicode puts no letter with a case in such a
+///   block.
 ///
-/// Examples of letters that are not certain: `ß` (`SS`), `İ` (two
-/// characters), the dotless `ı`, the long `ſ`, the final `ς`, `µ`, the
-/// Kelvin sign (its lower-case form is ASCII), the title-case `ǅ`.
+/// Not certain: an upper-case letter of a newer block (Georgian Mtavruli,
+/// Unicode 11), and a code point that the tables of the app do not know (a
+/// later Codex, with newer tables, can give it a case).
 pub fn uncertain_case_letter(text: &str) -> Option<char> {
     text.chars().find(|letter| !has_certain_case(*letter))
+}
+
+/// The blocks whose upper-case letters have their lower-case forms in
+/// Unicode 7.0 and later (see [`uncertain_case_letter`]).
+const OLD_CASE_BLOCKS: &[(u32, u32)] = &[
+    (0x00C0, 0x058F),
+    (0x10A0, 0x10CF),
+    (0x1E00, 0x1FFF),
+    (0x2100, 0x218F),
+    (0x24B6, 0x24CF),
+    (0xFF21, 0xFF3A),
+];
+
+/// The blocks of marks, signs, punctuation, variation selectors and private
+/// use (see [`uncertain_case_letter`]).
+const NO_CASE_BLOCKS: &[(u32, u32)] = &[
+    (0x00A0, 0x00BF),
+    (0x00D7, 0x00D7),
+    (0x00F7, 0x00F7),
+    (0x02B0, 0x036F),
+    (0x1AB0, 0x1AFF),
+    (0x1DC0, 0x1DFF),
+    (0x2000, 0x20FF),
+    (0x2190, 0x24B5),
+    (0x2500, 0x2BFF),
+    (0x3000, 0x303F),
+    (0xE000, 0xF8FF),
+    (0xFE00, 0xFE0F),
+    (0xFE10, 0xFE1F),
+    (0xFE20, 0xFE6F),
+    (0xFF01, 0xFF20),
+    (0xFF3B, 0xFF40),
+    (0xFF5B, 0xFF65),
+    (0xFFE0, 0xFFEF),
+    (0x1F000, 0x1FAFF),
+    (0xE0100, 0xE01EF),
+    (0xF0000, 0x10FFFF),
+];
+
+/// Tells if `letter` is in one of `blocks`.
+fn in_blocks(letter: char, blocks: &[(u32, u32)]) -> bool {
+    let code = u32::from(letter);
+    blocks
+        .iter()
+        .any(|(first, last)| (*first..=*last).contains(&code))
+}
+
+/// Tells if `letter` is a Cherokee letter. The case folding of Unicode
+/// gives the upper-case form of Cherokee, not the lower-case form.
+fn is_cherokee(letter: char) -> bool {
+    matches!(u32::from(letter), 0x13A0..=0x13FF | 0xAB70..=0xABBF)
+}
+
+/// The simple lower-case form of `letter` (`UnicodeData.txt`). It is the
+/// full form of the standard library for each character but `İ` (U+0130),
+/// whose full form has two characters.
+fn simple_lower(letter: char) -> char {
+    if letter == '\u{130}' {
+        return 'i';
+    }
+    single(letter.to_lowercase()).unwrap_or(letter)
+}
+
+/// The full case folding of `letter` (`CaseFolding.txt`, status C and F).
+/// With the standard library: the lower-case form of the upper-case form of
+/// the lower-case form, for each code point but the dotless `ı` (no
+/// folding) and Cherokee (the upper-case form).
+fn full_fold(letter: char) -> String {
+    if letter == 'ı' {
+        return letter.to_string();
+    }
+    if is_cherokee(letter) {
+        return letter.to_uppercase().collect();
+    }
+    letter
+        .to_lowercase()
+        .collect::<String>()
+        .to_uppercase()
+        .to_lowercase()
+}
+
+/// The simple case folding of `letter` (`CaseFolding.txt`, status C and S):
+/// the full folding when it is one character. Else the simple lower-case
+/// form when it is another character (`ẞ` gives `ß`, a Greek capital with
+/// prosgegrammeni gives the small letter with ypogegrammeni), else the
+/// letter itself (`ß`, `İ`, the ligatures). Four entries of status S map
+/// a lower-case letter to another letter: they are a table here. A check of
+/// each code point against `CaseFolding.txt` of Unicode 18 (the tables of
+/// the toolchain) found no other difference.
+fn simple_fold(letter: char) -> char {
+    match letter {
+        '\u{1FD3}' => return '\u{390}',
+        '\u{1FE3}' => return '\u{3B0}',
+        '\u{FB05}' => return '\u{FB06}',
+        '\u{1DF95}' => return 'ß',
+        _ => {}
+    }
+    let full = full_fold(letter);
+    if let Some(one) = single(full.chars()) {
+        return one;
+    }
+    match single(letter.to_lowercase()) {
+        Some(lower) if lower != letter => lower,
+        _ => letter,
+    }
 }
 
 /// The one character of `chars`, or `None` for none or more than one.
@@ -245,20 +390,16 @@ fn has_certain_case(letter: char) -> bool {
     if letter.is_ascii() {
         return true;
     }
-    let (Some(lower), Some(upper)) = (single(letter.to_lowercase()), single(letter.to_uppercase()))
-    else {
-        return false;
-    };
-    if lower == letter && upper == letter {
-        return true;
+    let cased = !letter.to_lowercase().eq(std::iter::once(letter))
+        || !letter.to_uppercase().eq(std::iter::once(letter));
+    if !cased {
+        return letter.is_alphabetic()
+            || letter.is_numeric()
+            || letter.is_whitespace()
+            || letter.is_control()
+            || in_blocks(letter, NO_CASE_BLOCKS);
     }
-    let pair = !lower.is_ascii()
-        && !upper.is_ascii()
-        && single(lower.to_uppercase()) == Some(upper)
-        && single(upper.to_lowercase()) == Some(lower);
-    let cherokee = matches!(u32::from(letter), 0x13A0..=0x13FF | 0xAB70..=0xABBF);
-    let old_block = matches!(u32::from(letter), 0x00C0..=0x058F | 0x1E00..=0x1FFF);
-    pair && !cherokee && (letter == lower || (letter == upper && old_block))
+    simple_lower(letter) == letter || in_blocks(letter, OLD_CASE_BLOCKS)
 }
 
 /// [`program_command`] with the `PATH` of this process, for a test that
@@ -293,26 +434,42 @@ pub fn symlink_if_possible(
 
 #[cfg(test)]
 mod tests {
-    use super::{NULL_DEVICE, lower_case_forms, no_hooks_dir, uncertain_case_letter};
+    use super::{
+        HOOKS_DIR_PREFIX, NULL_DEVICE, full_fold, is_hooks_dir_name, lower_case_forms,
+        no_hooks_dir, simple_fold, simple_lower, sweep_hooks_dirs, uncertain_case_letter,
+    };
 
     /// Issue #451: the hooks path of a git run can hold no hook. On Unix it
     /// is the null device. On Windows it is a new, empty, private folder for
-    /// each run in the temporary folder, and the drop removes it, also with
-    /// a file in it.
+    /// each run in the private folder of the app. Nobody can delete or
+    /// rename it while the value lives, and the drop removes it, also with a
+    /// file in it.
     #[test]
     fn the_hooks_path_of_a_git_run_holds_no_hook_and_goes_away() {
-        let first = no_hooks_dir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("git-hooks");
+        let first = no_hooks_dir(&parent).unwrap();
         if !first.owned {
             assert_eq!(first.path(), std::path::Path::new(NULL_DEVICE));
             assert!(!first.path().is_dir());
+            assert!(!parent.exists(), "Unix makes no folder");
             return;
         }
+        assert!(super::is_own_private_dir(&parent), "{}", parent.display());
         let path = first.path().to_path_buf();
         assert!(path.is_dir(), "{}", path.display());
         assert!(super::is_own_private_dir(&path), "{}", path.display());
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
-        assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
-        let second = no_hooks_dir().unwrap();
+        assert_eq!(path.parent(), Some(parent.as_path()));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(is_hooks_dir_name(name), "{name}");
+        // The open handle has no delete sharing: no delete, no rename.
+        assert!(std::fs::remove_dir(&path).is_err());
+        assert!(std::fs::rename(&path, parent.join("moved")).is_err());
+        // The sweep removes no folder of a run that lives.
+        sweep_hooks_dirs(&parent);
+        assert!(path.is_dir());
+        let second = no_hooks_dir(&parent).unwrap();
         assert_ne!(second.path(), path.as_path());
         drop(first);
         assert!(!path.exists(), "{}", path.display());
@@ -322,53 +479,134 @@ mod tests {
         assert!(!other.exists(), "{}", other.display());
     }
 
+    /// Issue #451: the sweep at startup removes each empty folder of an
+    /// earlier run, and nothing else: no folder with another name, no file,
+    /// no folder with content.
+    #[test]
+    fn the_sweep_removes_only_the_empty_folders_of_earlier_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("git-hooks");
+        let Ok(made) = no_hooks_dir(&parent) else {
+            panic!("no hooks folder");
+        };
+        if !made.owned {
+            sweep_hooks_dirs(&parent);
+            return;
+        }
+        drop(made);
+        let old = parent.join(format!("{HOOKS_DIR_PREFIX}{}", "0".repeat(32)));
+        let full = parent.join(format!("{HOOKS_DIR_PREFIX}{}", "1".repeat(32)));
+        let other = parent.join("other");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&full).unwrap();
+        std::fs::write(full.join("post-checkout"), "x").unwrap();
+        std::fs::create_dir(&other).unwrap();
+        sweep_hooks_dirs(&parent);
+        assert!(!old.exists());
+        assert!(full.join("post-checkout").is_file());
+        assert!(other.is_dir());
+    }
+
+    #[test]
+    fn the_name_of_a_hooks_folder_has_the_prefix_and_32_hex_digits() {
+        assert!(is_hooks_dir_name(&format!("run-{}", "0a".repeat(16))));
+        for name in [
+            "run-".to_owned(),
+            format!("run-{}", "0".repeat(31)),
+            format!("run-{}", "A".repeat(32)),
+            format!("run-{}x", "0".repeat(32)),
+            format!("other-{}", "0".repeat(32)),
+        ] {
+            assert!(!is_hooks_dir_name(&name), "{name}");
+        }
+    }
+
     /// The forms of a fold of the letter case (issue #450): an ASCII path
-    /// has one form, a path with other letters has the ASCII form and the
-    /// forms of Unicode.
+    /// has one form, a path with other letters has one form for each
+    /// method that gives another text.
     #[test]
     fn each_lower_case_form_of_a_path_comes_once() {
         assert_eq!(lower_case_forms(r"C:\Users\Me\Repo"), [r"c:\users\me\repo"]);
-        assert_eq!(lower_case_forms("c:/repo"), ["c:/repo"]);
         assert_eq!(
             lower_case_forms(r"C:\Users\Ärger\Ölmühle"),
             [r"c:\users\Ärger\Ölmühle", r"c:\users\ärger\ölmühle"]
         );
-        // The final sigma: the lower-case form of Unicode differs from the
-        // form of each character alone.
+        // The final sigma: the full lower-case form differs from the form of
+        // each character alone.
         assert_eq!(
             lower_case_forms(r"C:\ΟΔΟΣ"),
             [r"c:\ΟΔΟΣ", r"c:\οδος", r"c:\οδοσ"]
         );
+        assert_eq!(
+            lower_case_forms(r"C:\Users\Weiß"),
+            [r"c:\users\weiß", r"c:\users\weiss"]
+        );
+        assert_eq!(
+            lower_case_forms(r"C:\İ\ı"),
+            [r"c:\İ\ı", "c:\\i\u{307}\\ı", r"c:\i\ı", "c:\\i\u{307}\\i"]
+        );
+        // At most six forms, also for a long text.
+        let long = "ΣßİıſµK\u{212A}ǅᏸ".repeat(50);
+        assert!(lower_case_forms(&long).len() <= 6);
     }
 
-    /// The letters whose fold is certain, and examples of letters whose fold
-    /// depends on the method.
+    /// The forms of single characters, against the values of
+    /// `UnicodeData.txt` and `CaseFolding.txt`.
+    #[test]
+    fn each_method_gives_the_form_of_the_unicode_tables() {
+        for (letter, lower, full, simple) in [
+            ('ß', 'ß', "ss", 'ß'),
+            ('ẞ', 'ß', "ss", 'ß'),
+            ('İ', 'i', "i\u{307}", 'İ'),
+            ('ı', 'ı', "ı", 'ı'),
+            ('ς', 'ς', "σ", 'σ'),
+            ('Σ', 'σ', "σ", 'σ'),
+            ('ſ', 'ſ', "s", 's'),
+            ('µ', 'µ', "μ", 'μ'),
+            ('\u{212A}', 'k', "k", 'k'),
+            ('ǅ', 'ǆ', "ǆ", 'ǆ'),
+            ('ﬁ', 'ﬁ', "fi", 'ﬁ'),
+            ('ᾈ', 'ᾀ', "ἀι", 'ᾀ'),
+            ('ﬅ', 'ﬅ', "st", 'ﬆ'),
+            ('\u{1FD3}', '\u{1FD3}', "\u{3B9}\u{308}\u{301}", '\u{390}'),
+            ('Ꭰ', 'ꭰ', "Ꭰ", 'Ꭰ'),
+            ('ꭰ', 'ꭰ', "Ꭰ", 'Ꭰ'),
+            ('ᏸ', 'ᏸ', "Ᏸ", 'Ᏸ'),
+            ('Ä', 'ä', "ä", 'ä'),
+            ('张', '张', "张", '张'),
+        ] {
+            assert_eq!(simple_lower(letter), lower, "{letter}");
+            assert_eq!(full_fold(letter), full, "{letter}");
+            assert_eq!(simple_fold(letter), simple, "{letter}");
+        }
+    }
+
+    /// The characters whose fold is certain, and examples of characters
+    /// whose fold is not.
     #[test]
     fn a_letter_whose_fold_depends_on_the_method_is_found() {
         for certain in [
             r"C:\Users\Me\Repo",
             r"C:\Users\Jürgen\Ärger\Ölmühle",
             r"C:\Пользователи\Иван",
-            r"C:\ΟΔΟΣ\οδοσ",
+            r"C:\ΟΔΟΣ\οδος",
             r"C:\Users\张三\项目",
             r"C:\Հայ\Ա",
-            "C:\\x\u{10D0}",
+            r"C:\Users\Weiß\Yıldız\İstanbul",
+            "C:\\x\u{17F}\u{B5}\u{212A}\u{1C5}\u{AB70}\u{10D0}",
+            "C:\\caf\u{65}\u{301} \u{2014} \u{20AC} \u{1F600}\u{FE0F}\u{200D}",
         ] {
             assert_eq!(uncertain_case_letter(certain), None, "{certain}");
         }
         for (text, letter) in [
-            (r"C:\Users\Weiß", 'ß'),
-            (r"C:\İstanbul", 'İ'),
-            (r"C:\ıx", 'ı'),
-            ("C:\\\u{17F}", '\u{17F}'),
-            (r"C:\οδος", 'ς'),
-            ("C:\\\u{B5}", '\u{B5}'),
-            ("C:\\\u{212A}", '\u{212A}'),
-            ("C:\\\u{1C5}", '\u{1C5}'),
-            ("C:\\\u{AB70}", '\u{AB70}'),
             // An upper-case letter of a newer block (Georgian Mtavruli,
-            // Unicode 11).
+            // Unicode 11; Cherokee capitals got their lower-case forms in
+            // Unicode 8).
             ("C:\\\u{1C90}", '\u{1C90}'),
+            ("C:\\\u{13A0}", '\u{13A0}'),
+            // Code points that the tables of the app do not know.
+            ("C:\\\u{378}", '\u{378}'),
+            ("C:\\\u{50000}", '\u{50000}'),
         ] {
             assert_eq!(uncertain_case_letter(text), Some(letter), "{text}");
         }

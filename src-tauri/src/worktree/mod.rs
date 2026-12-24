@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use crate::cli_env::AgentEnv;
 use crate::process::ProcessSpawner;
-use crate::process::platform::GIT_INSTALL_HINT;
+use crate::process::platform::{self, GIT_INSTALL_HINT};
 
 mod git;
 mod plan;
@@ -88,6 +88,12 @@ pub struct Git {
     spawner: Arc<dyn ProcessSpawner>,
     /// 30 s for `worktree add`, 10 s for each other run.
     limits: git::Limits,
+    /// The private folder of the hooks folders of the runs (issue #451;
+    /// `platform::no_hooks_dir`, only used on Windows). The core sets the
+    /// folder [`platform::HOOKS_DIRS`] of its data directory
+    /// ([`Git::with_hooks_dirs`]). Else (tests) a folder of that name in the
+    /// temporary folder of the system.
+    hooks_dirs: PathBuf,
 }
 
 impl fmt::Debug for Git {
@@ -105,7 +111,23 @@ impl Git {
             env: Arc::new(git_env(&env)),
             spawner,
             limits: git::Limits::default(),
+            hooks_dirs: std::env::temp_dir().join(format!("aichatrooms-{}", platform::HOOKS_DIRS)),
         }
+    }
+
+    /// The same runner with the hooks folders of its git runs in
+    /// `hooks_dirs` (issue #451). The core gives the folder
+    /// [`platform::HOOKS_DIRS`] of its data directory.
+    pub fn with_hooks_dirs(mut self, hooks_dirs: PathBuf) -> Self {
+        self.hooks_dirs = hooks_dirs;
+        self
+    }
+
+    /// Removes the hooks folders that the git runs of an earlier core left
+    /// (a crash or a kill; issue #451). Call it once at startup, before the
+    /// first git run.
+    pub fn sweep_hooks_dirs(&self) {
+        platform::sweep_hooks_dirs(&self.hooks_dirs);
     }
     /// The same runner with other time limits, for tests.
     #[cfg(test)]

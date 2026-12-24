@@ -56,16 +56,24 @@ pub fn is_reserved_file_name(name: &str) -> bool {
 pub const NULL_DEVICE: &str = "/dev/null";
 
 /// The `core.hooksPath` of one git run (issue #451): the null device, which
-/// is no folder, so git finds no hook in it.
+/// is no folder, so git finds no hook in it. `parent` is not used on Unix.
 ///
 /// # Errors
 ///
 /// None on Unix: the result is always `Ok`.
-pub fn no_hooks_dir() -> std::io::Result<super::NoHooksDir> {
+pub fn no_hooks_dir(parent: &std::path::Path) -> std::io::Result<super::NoHooksDir> {
+    let _ = parent;
     Ok(super::NoHooksDir {
         path: std::path::PathBuf::from(NULL_DEVICE),
         owned: false,
+        hold: None,
     })
+}
+
+/// The sweep of the hooks folders of earlier runs at startup (issue #451).
+/// Unix makes no such folder, so it does nothing.
+pub fn sweep_hooks_dirs(parent: &std::path::Path) {
+    let _ = parent;
 }
 
 /// This system has a signal that asks a process to end (`SIGTERM`,

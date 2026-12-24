@@ -1929,8 +1929,9 @@ async fn no_run_can_start_a_transport() {
 
 /// Issue #451: each git run gets the hooks path of `platform::no_hooks_dir`.
 /// On Unix that is `/dev/null`. On Windows each run gets its own folder in
-/// the temporary folder (never `/dev/null`, which Git for Windows reads
-/// below its install folder), and the folder is gone after the run.
+/// the private folder of the runner (never `/dev/null`, which Git for
+/// Windows reads below its install folder), and the folder is gone after
+/// the run.
 #[tokio::test]
 async fn each_git_run_gets_a_hooks_path_that_holds_no_hook() {
     let f = Fixture::new().await;
@@ -1942,7 +1943,7 @@ async fn each_git_run_gets_a_hooks_path_that_holds_no_hook() {
     git.status(&plan).await.unwrap();
     git.remove(&plan, false).await.unwrap();
     let log = std::fs::read_to_string(bin.join("git.log")).unwrap();
-    let fixed = platform::no_hooks_dir().unwrap();
+    let fixed = platform::no_hooks_dir(&f.root.join("probe-hooks")).unwrap();
     let mut paths = Vec::new();
     for line in log.lines() {
         let args = line.split('|').next().unwrap();
@@ -1959,10 +1960,16 @@ async fn each_git_run_gets_a_hooks_path_that_holds_no_hook() {
         assert!(paths.iter().all(|path| path == fixed.path()), "{paths:?}");
         return;
     }
-    let temp = std::env::temp_dir();
+    drop(fixed);
+    let parent = std::env::temp_dir().join(format!("aichatrooms-{}", platform::HOOKS_DIRS));
+    assert!(
+        platform::is_own_private_dir(&parent),
+        "{}",
+        parent.display()
+    );
     for path in &paths {
         assert_ne!(path, Path::new("/dev/null"));
-        assert_eq!(path.parent(), Some(temp.as_path()), "{}", path.display());
+        assert_eq!(path.parent(), Some(parent.as_path()), "{}", path.display());
         assert!(!path.exists(), "{} stays after the run", path.display());
     }
     let unique: std::collections::BTreeSet<&PathBuf> = paths.iter().collect();
