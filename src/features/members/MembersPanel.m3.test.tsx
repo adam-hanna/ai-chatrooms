@@ -109,9 +109,32 @@ describe("the context meter", () => {
     expect(within(card("impl")).getByText("Not reported")).toBeTruthy();
   });
 
-  test("stale after a compaction", () => {
-    renderPanel({ members: only({ context: { ...REPORT, stale: true } }) });
-    expect(within(card("impl")).getByText("Stale")).toBeTruthy();
+  test("stale after a compaction: the old value as old, the note, and no bar (#458)", () => {
+    const stale = { ...REPORT, tokens: 164_000, stale: true };
+    const { update } = renderPanel({ members: only({ context: stale }) });
+    let box = card("impl");
+    expect(within(box).getByText("Compacted. Was 82% (164k tokens).")).toBeTruthy();
+    expect(
+      within(box).getByText("The new value comes with the next report of the agent."),
+    ).toBeTruthy();
+    expect(within(box).queryByRole("meter")).toBeNull();
+    expect(within(box).queryByText(/of 200k tokens/)).toBeNull();
+    // Tokens with no window.
+    update({ members: only({ context: { ...stale, window: null } }) });
+    box = card("impl");
+    expect(within(box).getByText("Compacted. Was 164k tokens.")).toBeTruthy();
+    expect(
+      within(box).getByText("The new value comes with the next report of the agent."),
+    ).toBeTruthy();
+    // The new value: the current value, the bar, and no note.
+    update({ members: only({ context: { ...REPORT, tokens: 40_000 } }) });
+    box = card("impl");
+    expect(within(box).getByText("20% (40k of 200k tokens)")).toBeTruthy();
+    expect(within(box).getByRole("meter", { name: "Context of impl" })).toBeTruthy();
+    expect(
+      within(box).queryByText("The new value comes with the next report of the agent."),
+    ).toBeNull();
+    expect(within(box).queryByText(/Compacted/)).toBeNull();
   });
 
   test("a queued compaction, and when it runs", () => {

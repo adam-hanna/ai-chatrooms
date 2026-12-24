@@ -1239,6 +1239,51 @@ mod tests {
         assert!(effects.iter().any(|e| matches!(e, Effect::Compact(_))));
     }
 
+    /// #458: a driver can give the `Usage` of a context request after
+    /// `Compacted` and before `compact` returns, so it can come in the step,
+    /// before `CompactDone`. It measures the compaction, ends `stale`,
+    /// and queues no threshold request, also with a value over the
+    /// threshold.
+    #[test]
+    fn a_usage_in_the_compaction_step_measures_it_and_queues_nothing() {
+        let mut m = quiet();
+        let input = begin_delivery(&mut m, "t1");
+        step(&mut m, usage(50, Some(100)));
+        step(&mut m, completed("t1", StopReason::Completed, vec![input]));
+        let claim = m.claim.clone().expect("a claim");
+        step(&mut m, Input::Claimed(claim, None));
+        assert_eq!(m.status().queued, None);
+        step(&mut m, human_compact(None));
+        assert_eq!(m.state(), MemberState::Compacting);
+        let effects = main(step(
+            &mut m,
+            compacted(CompactionCause::Requested, Some(50)),
+        ));
+        assert_eq!(
+            last_status(&effects).and_then(|status| status.context),
+            Some(report(50, Some(100), true))
+        );
+        let effects = main(step(&mut m, usage(90, Some(100))));
+        assert!(
+            effects.contains(&Effect::MeasureCompaction(90)),
+            "{effects:?}"
+        );
+        assert_eq!(
+            last_status(&effects).and_then(|status| status.context),
+            Some(report(90, Some(100), false))
+        );
+        assert_eq!(m.status().queued, None);
+        step(&mut m, Input::CompactDone(Ok(())));
+        assert_eq!(m.status().queued, None);
+        let claim = m.claim.clone().expect("a claim");
+        let effects = main(step(&mut m, Input::Claimed(claim, None)));
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Compact(_))),
+            "{effects:?}"
+        );
+        assert_eq!(m.state(), MemberState::Idle);
+    }
+
     /// Review of PR #300, P2-1: a delivery turn with no `Usage`, then a
     /// compaction of the human whose measure comes after `CompactDone`. The
     /// `Usage` of the measure is not a late `Usage` of the turn: it queues no

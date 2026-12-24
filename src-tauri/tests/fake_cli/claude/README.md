@@ -34,7 +34,7 @@ The script replays the recorded lines of `tests/fixtures/claude-2.1.335/`, with 
 - `mcp_status`: a line of `bus/control-mcp-status/responses.jsonl`, with the bus URL of the MCP configuration file in `config.url` (the real CLI puts the URL with the token there).
 - A user message: `stdout.jsonl` (one turn with partial messages), or `bus/mcp-echo/stdout.jsonl` for the scenario `tool`. The recording of `stdout.jsonl` ran with no MCP server, so its `system/init` has `"mcp_servers":[]`. The script puts the bus (`room`, `connected`) in it, as the real CLI with `--mcp-config` does (`bus/mcp-echo`).
 - A user message with a `uuid` (each message of the driver): first `command_lifecycle` `queued` and `started` with that `uuid`, as the real CLI sends them (issue #201), then the lines of the scenario. The scenarios `cli_turn`, `prompt_race`, `prompt_race_exit` and `prompt_joined` replay the recorded lifecycle lines, with the `uuid` of the message in place of the recorded one.
-- M3 (#274): `get_context_usage` (`maxTokens` 400000, with a setup list that the driver must not keep), `set_model` (an error for `no-such-model`), `apply_flag_settings`, `get_settings` (with a settings value that the driver must not log), `set_permission_mode` (the reply and a `system/status` line), and `interrupt`. A user message `/compact ...` replays lines 9 to 15 of `context/manual-long-lived/stdout.jsonl` (the `/compact` step of #6).
+- M3 (#274): `get_context_usage` (`maxTokens` 400000 and `totalTokens` 4242, with a setup list that the driver must not keep), `set_model` (an error for `no-such-model`), `apply_flag_settings`, `get_settings` (with a settings value that the driver must not log), `set_permission_mode` (the reply and a `system/status` line), and `interrupt`. A user message `/compact ...` replays lines 9 to 15 of `context/manual-long-lived/stdout.jsonl` (the `/compact` step of #6).
 - End of stdin: exit with code 0.
 
 The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `control_error` are not recorded. The script builds them from the shapes that `docs/drivers.md` gives ("Results that are not a good turn", "Claude Code: no credential", "Control requests on stdin").
@@ -86,6 +86,7 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `stderr_noise` | 3000 stderr lines that hold the bus URL, before the replies. |
 | `permission` | M3. Each user message gets a turn that asks for `Bash` `touch p.txt` with a `can_use_tool` request (`req-p1`) and waits. An `allow` answer completes the turn, a deny gives the reason to the tool result and completes the turn, and a deny with `interrupt: true` ends it with `aborted_streaming`. An `interrupt` while the request waits gives `control_cancel_request`, the reply, and an `aborted_streaming` result, as in C4 of #271. The record gets `ANSWER allow`, `ANSWER deny` or `ANSWER deny-stop`. |
 | `compact_noop` | M3. A `/compact` message gets the "does nothing" lines of `docs/drivers.md` (no `compact_result`, no boundary). |
+| `context_silent` | #458. `get_context_usage` gets no reply. |
 | `effort_ignored` | M3. `apply_flag_settings` answers `success` and changes nothing, as the CLI does for a bad value (#5). |
 
 ## `help-2.1.335.txt`

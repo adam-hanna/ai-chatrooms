@@ -22,7 +22,15 @@ use crate::supervisor::turn_input::{FirstTurn, TurnMarker, redact_marker_with, r
 /// which takes seconds for a small context (`docs/drivers.md`, #6) and
 /// longer for a large one. A call that does not end in it is dropped, and
 /// the driver is poisoned (design 2.2): the member restarts.
-pub const COMPACT_LIMIT: Duration = Duration::from_secs(10 * 60);
+///
+/// It is 30 s longer than the longest wait of a driver for the end of a
+/// compaction step (10 min). After the step a driver can still wait for the
+/// context count with its own short limit (issue #458: 5 s and one stdin
+/// write). The margin lets such a driver return its own result first. This
+/// module cannot read the limits of a driver (no provider name in
+/// `supervisor/`), so the value is a constant: keep it above the step limit
+/// of each driver plus its wait after the step.
+pub const COMPACT_LIMIT: Duration = Duration::from_secs(10 * 60 + 30);
 
 /// The context state of the actor.
 #[derive(Debug, Default)]

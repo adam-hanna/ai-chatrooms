@@ -7,10 +7,12 @@ import type { MemberView } from "../../bindings/MemberView";
 import {
   contextActions,
   KEEP_NOTE,
+  meterStale,
   meterText,
   meterView,
   queuedLabel,
   queuedWhen,
+  STALE_NOTE,
 } from "./contextText";
 import { attempt, Confirm, useBackFocus } from "./MemberActions";
 
@@ -31,9 +33,9 @@ export type MemberM3Calls = {
 
 /**
  * The context meter (section 8.1): percent and tokens, tokens only with no
- * window, "Not reported", "Stale" after a compaction, the queued request and
- * "Compacting". The meter element has the threshold of the member as its
- * `high` mark.
+ * window, "Not reported", the old value as "Compacted. Was ..." with no bar
+ * after a compaction (issue #458), the queued request and "Compacting". The
+ * meter element has the threshold of the member as its `high` mark.
  */
 export function ContextMeter(props: {
   member: MemberView;
@@ -41,27 +43,20 @@ export function ContextMeter(props: {
 }): JSX.Element {
   const { member } = props;
   const view = meterView(member, props.capabilities);
+  const stale = meterStale(view);
   const queued = member.queued;
   const when = queued === null ? null : queuedWhen(member);
   return (
     <div className="member-context">
-      <p className="member-context-line">
+      <p
+        className={stale ? "member-context-line member-context-line-stale" : "member-context-line"}
+      >
         <span className="member-context-label">Context: </span>
         <span className="member-context-value">{meterText(view)}</span>
-        {view.kind !== "not_reported" && view.stale && (
-          <>
-            {" "}
-            <span
-              className="badge member-context-stale"
-              title="A compaction came after this value. The next report gives the new value."
-            >
-              Stale
-            </span>
-            <span className="members-sr-only"> (a compaction came after this value)</span>
-          </>
-        )}
       </p>
-      {view.kind === "percent" && (
+      {stale && <p className="member-context-stale-note">{STALE_NOTE}</p>}
+      {/* A stale value has no bar: a bar of the old value looks current. */}
+      {view.kind === "percent" && !stale && (
         <meter
           className="member-context-meter"
           min={0}

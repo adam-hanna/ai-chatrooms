@@ -374,3 +374,17 @@
 .member-more .member-facts dd {
   flex: 1 1 10rem;
 }
+
+/*
+ * The context meter after a compaction (issue #458). The value is from before
+ * the compaction: it is muted, and the note under it says when the new value
+ * comes. ContextMeter shows no bar for it.
+ */
+.member-context-line-stale .member-context-value {
+  color: var(--color-muted);
+}
+
+.member-context-stale-note {
+  color: var(--color-muted);
+  font-size: 0.87rem;
+}
