@@ -6077,8 +6077,10 @@ Evidence: the public source of openai/codex, `codex-rs/features/src/lib.rs` at t
 
 ### What ran
 
-- **Windows 11, codex-cli 0.180.0** (not a tested version), a dev build of the app with the keys, the room of the owner with four Codex members. This is the only run that measured the keys, and it is not a live test of the repository. The start check passed for each member at `thread/start`, and again at `thread/resume` after a restart of the app (the log has "the Codex thread is ready" four times and no isolation error). The owner then used the room. The log has no count of turns.
-- **macOS, a tested version: not tested.** No run of the keys on macOS or on Linux, and no run with 0.158.0 or 0.177.4. Before a release depends on the keys, run on macOS, with the tested Codex that is installed: `codex_1_start_on_an_empty_directory`, `codex_3_mcp_isolation` and `codex_4_kill_in_a_turn_then_resume` of `live_codex` (4 real turns).
-- **Result of the macOS live check:** _(the orchestrator adds the Codex version, the date and the result here. Until then, this point is "not tested".)_
-- **Not tested:** which key is sufficient alone.
+- **Windows 11, codex-cli 0.180.0** (not a tested version), a dev build of the app with the keys, the room of the owner with four Codex members. It is not a live test of the repository. The start check passed for each member at `thread/start`, and again at `thread/resume` after a restart of the app (the log has "the Codex thread is ready" four times and no isolation error). The owner then used the room. The log has no count of turns.
+- **macOS, codex-cli 0.177.4 (a tested version), 24 December 2026:** the live check of `live_codex` on the head `7e9c0bb`, with the subscription login and a cheap model at the effort `low`.
+  - `codex_1_start_on_an_empty_directory`: passed (0 turns). `thread/start` with the keys gave a result, and the start checks passed, the isolation check too.
+  - `codex_3_mcp_isolation`: passed (1 turn). The test saw 5 processes, and none was left.
+  - `codex_4_kill_in_a_turn_then_resume`: each step passed with the keys: the turn, the kill in a turn, the `thread/resume` in 0.6 s with the start checks, and the turn after it. Then the test failed at its end: one process was left after 15 s. The keys do not cause this failure. The same test failed the same way on `develop` with no keys. The cause is the limit of `docs/design.md`, section 4.5 (issue #454; PR #455 changes the test).
+- **Not tested:** the keys on Linux, the keys with 0.158.0, and which key is sufficient alone.
 - **Before a recording goes into `tests/fixtures/`:** by the source of 0.177.4 (`thread_processor.rs`), with plugins off the results of `thread/start` and `thread/resume` can list the plugin IDs of the user in `disabledPluginIds`. No run has shown it. The scrub of the live records does not know this field: look at it before you commit a recording, because the repository is public.
