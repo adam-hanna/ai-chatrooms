@@ -114,7 +114,7 @@ export type AgentWindowController = {
 };
 
 /** The activity kinds that come after the supervisor wrote a row of the turn. */
-const ROW_SIGNALS = new Set(["tool_call", "tool_result", "error", "turn_completed"]);
+const ROW_SIGNALS = new Set(["tool_call", "tool_result", "error", "turn_completed", "plan"]);
 
 /** The member states in which a turn can run or start. */
 const TURN_STATES: ReadonlySet<MemberState> = new Set<MemberState>([
@@ -204,7 +204,10 @@ export function createAgentWindowController(
           wantNewest = false;
           await readNewest();
         } else if (wantMarks || (wantOlderMarks && wantTurns.size === 0)) {
-          const older = wantOlderMarks;
+          // A read after the newest event also runs the older loop (review
+          // of PR #475, P2-2): a resync and "Load older turns" together read
+          // both.
+          const older = wantOlderMarks && !wantMarks;
           wantMarks = false;
           wantOlderMarks = false;
           await readMarks(older);

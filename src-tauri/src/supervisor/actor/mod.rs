@@ -787,8 +787,8 @@ struct Actor {
     /// The joined text deltas of the transcript.
     text: Option<(TurnId, String)>,
     /// #459, issue 5 (c): the joined text of a subagent: its turn, the ID of
-    /// the tool call that started the subagent, and the text. At most one
-    /// of `text` and `subagent` holds text: each one writes the other first.
+    /// the tool call that started the subagent, and the text. A text of the
+    /// agent writes it first; it keeps `text` open (`flush_text`).
     subagent: Option<(TurnId, String, String)>,
     /// The joined text deltas of the activity, with the time to emit them.
     activity: Option<(TurnId, String, Duration)>,
@@ -2486,9 +2486,12 @@ impl Actor {
                 self.emit(turn, ActivityKind::ToolResult, activity);
             }
             // #459, issue 5 (c): joined as the text of the agent, but with no
-            // activity: it is not a part of the live tail.
+            // activity: it is not a part of the live tail. The open text of
+            // the agent stays open: a `text` row of the agent comes only
+            // before a row with an activity (the rule of the live tail of the
+            // agent window, `docs/design-agent-view.md`, section 4.2). The
+            // window ignores a `text` row with `parent` in that rule.
             DriverEvent::SubagentText { parent, text } => {
-                self.flush_main_text().await;
                 if self
                     .subagent
                     .as_ref()
@@ -2501,13 +2504,16 @@ impl Actor {
                     None => self.subagent = Some((turn, parent, text)),
                 }
             }
-            // #459, issue 5 (b): one row for each plan, with no activity. The
-            // window reads it at the next signal of its turn.
+            // #459, issue 5 (b): one row for each plan, then the activity
+            // `Plan`. The activity seals the live tail of the agent window
+            // (the text before the plan is in the store), and the window
+            // reads the plan row at once.
             DriverEvent::Plan { explanation, steps } => {
                 self.flush_text().await;
                 let payload = plan_payload(explanation.as_deref(), &steps);
                 let event = DriverEvent::Plan { explanation, steps };
                 self.row(&turn, TurnEventKind::Plan, payload, event).await;
+                self.emit(turn, ActivityKind::Plan, Activity::default());
             }
             DriverEvent::Error {
                 message,
@@ -2614,7 +2620,9 @@ impl Actor {
     }
 
     /// Writes the joined text of the transcript: of the agent, and of a
-    /// subagent (#459, issue 5 (c)). At most one of them waits.
+    /// subagent (#459, issue 5 (c)). Both can wait: a text of the agent
+    /// writes the text of a subagent before it, but a text of a subagent
+    /// keeps the text of the agent open.
     async fn flush_text(&mut self) {
         self.flush_main_text().await;
         self.flush_subagent_text().await;

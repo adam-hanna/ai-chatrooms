@@ -4,10 +4,20 @@
 
 import { describe, expect, test } from "vitest";
 import { CoreError } from "../../core/errors";
+import { ROOM_EVENTS_LIMIT } from "../../state/controller";
 import { activity, flushPromises, member, ROOM_ID, summary, turn } from "../../state/testing";
 import { type AgentWindowController, createAgentWindowController, EVENT_PAGE } from "./controller";
 import { FOLLOW_PAGE, PAGE_LIMIT } from "./state";
 import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
+
+const moderationRs: string =
+  Object.values(
+    import.meta.glob<string>("../../../src-tauri/src/commands/moderation.rs", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }),
+  )[0] ?? "";
 
 /** A controller that listens and has its first header and page. */
 async function started(
@@ -88,6 +98,22 @@ describe("the live follow", () => {
     });
     await flushPromises();
     expect(core.waiting).toEqual([{ name: "readTurn", args: [MEMBER_ID, "t1", 1] }]);
+  });
+
+  // #459, issue 5 (b), review P2-1 of PR #475: the activity `plan` comes
+  // after the plan row, so the window reads the plan at once.
+  test("a plan activity reads the rows after the last row", async () => {
+    const { core } = await started([
+      turn("t1", { endedAt: null, state: "running", events: [textRow(0, "a")] }),
+    ]);
+    core.answer("readTurn", turn("t1", { endedAt: null, state: "running", events: [] }));
+    await flushPromises();
+    core.emit({
+      name: "member://activity",
+      payload: activity(MEMBER_ID, "plan", { turnId: "t1" }),
+    });
+    await flushPromises();
+    expect(core.waiting).toEqual([{ name: "readTurn", args: [MEMBER_ID, "t1", 0] }]);
   });
 
   test("one read at a time, and signals during a read give one more read", async () => {
@@ -359,6 +385,15 @@ describe("the actions", () => {
 
 // #459, issue 5 (d): the marks of compaction, restart and moderator control.
 describe("the marks", () => {
+  // Review P3-4 of PR #475: a page of the window has the size of a page of
+  // the core. A shorter page tells the window that it read the first event.
+  test("EVENT_PAGE is READ_ROOM_EVENTS_LIMIT of the core and ROOM_EVENTS_LIMIT of the main window", () => {
+    const found = /pub const READ_ROOM_EVENTS_LIMIT: u32 = ([0-9_]+);/.exec(moderationRs);
+    expect(found?.[1]).toBeDefined();
+    expect(EVENT_PAGE).toBe(Number(found?.[1]?.replaceAll("_", "")));
+    expect(EVENT_PAGE).toBe(ROOM_EVENTS_LIMIT);
+  });
+
   const compacted = (id: number, at: number, member = MEMBER_ID, after: number | null = null) =>
     roomEvent(id, at, {
       type: "compacted",
@@ -455,6 +490,38 @@ describe("the marks", () => {
     await flushPromises();
     expect(core.eventReads.at(-1)).toEqual([ROOM_ID, 2, null, EVENT_PAGE]);
     expect(controller.getState().marks.map((mark) => mark.id)).toEqual([1, 2, 3]);
+  });
+
+  // Review P2-2 of PR #475: a resync while "Load older turns" runs.
+  test("a resync during Load older turns still reads the events after the newest one", async () => {
+    const core = new FakeAgentCore();
+    core.events = [compacted(1, 5)];
+    const many = Array.from({ length: PAGE_LIMIT }, (_, index) => turn(`t${index + 10}`));
+    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    controller.start();
+    core.listen();
+    await flushPromises();
+    core.answer("getAgent", header());
+    await flushPromises();
+    core.answer("readTranscript", many);
+    await flushPromises();
+    expect(controller.getState().marks.map((mark) => mark.id)).toEqual([1]);
+    // An event that the window does not get (a lost event), then the
+    // older page and the resync at the same time.
+    core.events.push(compacted(2, 6));
+    const done = controller.loadOlder();
+    await flushPromises();
+    core.emit({ name: "core://resync", payload: { lost: 1 } });
+    await flushPromises();
+    core.answer("readTranscript", [turn("t8"), turn("t9")]);
+    await done;
+    await flushPromises();
+    core.answer("getAgent", header());
+    await flushPromises();
+    core.answer("readTranscript", many);
+    await flushPromises();
+    expect(core.eventReads.at(-1)).toEqual([ROOM_ID, 1, null, EVENT_PAGE]);
+    expect(controller.getState().marks.map((mark) => mark.id)).toEqual([1, 2]);
   });
 
   test("a failed read of the events shows the error", async () => {

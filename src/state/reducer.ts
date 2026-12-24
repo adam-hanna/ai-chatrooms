@@ -970,6 +970,7 @@ export const ACTIVITY_TEXT_SOURCE: Record<ActivityKind, "agent" | "core" | "none
   tool_result: "none",
   turn_completed: "none",
   error: "core",
+  plan: "none",
 };
 
 /** The text of an activity event, as the UI keeps it. */
@@ -996,6 +997,9 @@ function nextActivity(current: MemberActivity, event: ActivityEvent): MemberActi
     case "tool_result":
     case "turn_completed":
       return { ...base, tool: null };
+    // #459, issue 5 (b): a plan row was written; the activity has no text.
+    case "plan":
+      return base;
     case "error": {
       const text = activityText(event);
       if (text.length === 0) {

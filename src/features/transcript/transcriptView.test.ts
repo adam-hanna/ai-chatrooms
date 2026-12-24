@@ -111,7 +111,7 @@ describe("rowsOf", () => {
 
   // #459, issue 5 (a): the drivers store 16 KiB of a result; all of it shows.
   test("a stored result of 16 KiB shows whole", () => {
-    expect(RESULT_LIMIT).toBe(16 * 1024);
+    expect(RESULT_LIMIT).toBe(16 * 1024 + 64);
     const rows = rowsOf([
       event(0, "tool_call", { id: "c", name: "Bash", input: { command: "cat" } }),
       event(1, "tool_result", { id: "c", ok: true, summary: "r".repeat(16 * 1024) }),
@@ -121,6 +121,18 @@ describe("rowsOf", () => {
       text: "r".repeat(16 * 1024),
       cut: 0,
     });
+  });
+
+  // Review P3-3 of PR #475: the cut mark of the Codex driver after its
+  // 16 384 bytes shows, also for the largest count of bytes.
+  test("the cut mark of a stored result shows", () => {
+    const summary = `${"r".repeat(16 * 1024)}\n[${Number.MAX_SAFE_INTEGER} more bytes]`;
+    const rows = rowsOf([
+      event(0, "tool_call", { id: "c", name: "Bash", input: { command: "cat" } }),
+      event(1, "tool_result", { id: "c", ok: true, summary }),
+    ]);
+    const tool = rows[0];
+    expect(tool?.kind === "tool" && tool.result?.summary).toEqual({ text: summary, cut: 0 });
   });
 
   // #459, issue 5 (b).

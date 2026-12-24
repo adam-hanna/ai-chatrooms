@@ -53,7 +53,10 @@ pub const FORMAT_NAME: &str = "aichatrooms.room-export";
 
 /// The value of the field `version` of an export. Version 2 (M5) adds
 /// `prompt` to each agent row, `noticeSeq` to each decision, and the counts
-/// of turns to the room. The other fields of version 1 stay.
+/// of turns to the room. The other fields of version 1 stay. #459, issue 5
+/// adds the event kinds `plan` and `subagent_text` to version 2 and changes
+/// no field of an earlier kind. A reader skips each event kind that it does
+/// not know.
 pub const FORMAT_VERSION: u32 = 2;
 
 /// The turns of one read of the transcripts (section 8.1).

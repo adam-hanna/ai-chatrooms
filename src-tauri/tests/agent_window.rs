@@ -371,6 +371,37 @@ fn an_agent_window_runs_each_command_for_its_own_member() {
     assert_eq!(kind(&error), "unavailable", "stop_turn: {error}");
 }
 
+/// Review P3-7 of PR #475: the window of a removed agent reads the room
+/// events of its room (design 3.4: the history of a removed agent stays),
+/// and no other room. A window whose member row does not exist (a deleted
+/// room) reads no room.
+#[test]
+fn the_window_of_a_removed_agent_reads_only_the_events_of_its_room() {
+    let harness = Harness::new();
+    let gone = harness.window(&format!("agent-{GONE}"));
+    let events = invoke(&gone, "read_room_events", args("read_room_events", IMPL)).unwrap();
+    assert!(events.is_array(), "{events}");
+    let error = invoke(
+        &gone,
+        "read_room_events",
+        args("read_room_events", REVIEWER),
+    )
+    .unwrap_err();
+    assert_eq!(kind(&error), "invalid", "{error}");
+    assert_eq!(message(&error), OTHER_ROOM, "{error}");
+    let missing = harness.window("agent-m-missing");
+    for member in [IMPL, REVIEWER] {
+        let error = invoke(
+            &missing,
+            "read_room_events",
+            args("read_room_events", member),
+        )
+        .unwrap_err();
+        assert_eq!(kind(&error), "invalid", "{member}: {error}");
+        assert_eq!(message(&error), OTHER_ROOM, "{member}: {error}");
+    }
+}
+
 /// The main window has no limit: it names each member.
 #[test]
 fn the_main_window_runs_each_command_for_each_member() {

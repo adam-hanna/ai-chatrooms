@@ -1091,7 +1091,7 @@ fn the_export_writes_a_plan_and_the_text_of_a_subagent() {
     assert_eq!(
         value["transcripts"][0]["turns"][0]["events"],
         json!([
-            { "kind": "text", "text": "found it", "parent": "toolu_task" },
+            { "kind": "subagent_text", "text": "found it", "parent": "toolu_task" },
             { "kind": "plan", "explanation": "the order", "steps": [
                 { "step": "read", "status": "completed" },
                 { "step": "write `x`", "status": "in_progress" }] },

@@ -1557,19 +1557,29 @@ mod tests {
     async fn a_plan_row_and_the_text_of_a_subagent_have_their_fields() {
         let room = Room::new().await;
         let token = room.live_token();
+        // Review P2-3 of PR #475: a live token in the explanation (with the
+        // path of the bus URL) and in a step (bare). The tool redacts each
+        // text of a plan, also when the stored row has the token.
+        let explanation = format!("the order, see http://127.0.0.1:4100/mcp/{token} now");
+        let write = format!("write {token}");
+        // A long explanation leaves no room in `brief` for the step after
+        // it: `cut` counts the redacted bytes of that step.
+        let long = "e".repeat(1000);
+        let left = format!("w {token}");
         let rows = [
             text("I start a subagent."),
             tool_call("toolu_task", "Task", json!({"prompt": "look"})),
             subagent_text("toolu_task", &format!("found {token}")),
             plan(
-                Some("the order"),
+                Some(&explanation),
                 &[
                     ("read", "completed"),
-                    ("write", "in_progress"),
+                    (&write, "in_progress"),
                     ("ship", "pending"),
                 ],
             ),
             plan(None, &[]),
+            plan(Some(&long), &[(&left, "pending")]),
         ];
         room.turn("the task", &rows, true).await;
         for detail in ["brief", "full"] {
@@ -1584,10 +1594,11 @@ mod tests {
             );
             assert_eq!(
                 rows[3],
-                json!({ "row": 3, "kind": "plan", "explanation": "the order",
+                json!({ "row": 3, "kind": "plan",
+                    "explanation": "the order, see http://127.0.0.1:4100/mcp/<token> now",
                     "steps": [
                         { "step": "read", "status": "completed" },
-                        { "step": "write", "status": "in_progress" },
+                        { "step": "write <token>", "status": "in_progress" },
                         { "step": "ship", "status": "pending" }],
                     "cut": 0 })
             );
@@ -1595,6 +1606,20 @@ mod tests {
                 rows[4],
                 json!({ "row": 4, "kind": "plan", "explanation": null, "steps": [], "cut": 0 })
             );
+            if detail == "brief" {
+                assert_eq!(
+                    rows[5],
+                    json!({ "row": 5, "kind": "plan", "explanation": long, "steps": [],
+                        "cut": "w <token>".len(), "steps_left": 1 })
+                );
+            } else {
+                assert_eq!(
+                    rows[5],
+                    json!({ "row": 5, "kind": "plan", "explanation": long,
+                        "steps": [{ "step": "w <token>", "status": "pending" }], "cut": 0 })
+                );
+            }
+            assert!(!answer.to_string().contains(&token));
         }
     }
 

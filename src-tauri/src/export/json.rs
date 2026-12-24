@@ -153,9 +153,14 @@ struct UsageJson {
 enum EventJson<'a> {
     Text {
         text: &'a str,
-        /// #459, issue 5 (c): only on the text of a subagent.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        parent: Option<&'a str>,
+    },
+    /// #459, issue 5 (c): the text of a subagent, with the ID of the tool
+    /// call that started it. A kind of its own, not `text` with `parent`: a
+    /// reader of version 2 that does not know the kind skips it, and does
+    /// not show it as text of the agent (review P3-2 of PR #475).
+    SubagentText {
+        text: &'a str,
+        parent: &'a str,
     },
     ToolCall {
         name: &'a str,
@@ -192,7 +197,11 @@ struct PlanStepJson<'a> {
 impl<'a> From<Item<'a>> for EventJson<'a> {
     fn from(item: Item<'a>) -> Self {
         match item {
-            Item::Text { text, parent } => Self::Text { text, parent },
+            Item::Text { text, parent: None } => Self::Text { text },
+            Item::Text {
+                text,
+                parent: Some(parent),
+            } => Self::SubagentText { text, parent },
             Item::ToolCall { name, input } => Self::ToolCall { name, input },
             Item::ToolResult { ok, summary } => Self::ToolResult { ok, summary },
             Item::Error { message } => Self::Error { message },

@@ -20,8 +20,10 @@ use crate::state::{Core, CoreState};
 pub const OTHER_ROOM: &str = "this window shows an agent of another room";
 
 /// The most room events that `read_room_events` returns. `ROOM_EVENTS_LIMIT`
-/// in `src/state/controller.ts` must have the same value: the UI takes a
-/// shorter page as the first page of the room (`docs/design-m2.md`, 11.3).
+/// in `src/state/controller.ts` and `EVENT_PAGE` in
+/// `src/features/agentWindow/controller.ts` must have the same value: the UI
+/// takes a shorter page as the first page of the room (`docs/design-m2.md`,
+/// 11.3). A test of `controller.test.ts` of the agent window checks it.
 pub const READ_ROOM_EVENTS_LIMIT: u32 = 200;
 
 /// Routes or dismisses a message that needs routing, as the human.

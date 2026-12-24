@@ -3201,8 +3201,10 @@ async fn the_transcript_writes_the_text_of_a_subagent_and_a_plan() {
         rows.iter()
             .map(|row| (row.kind, row.payload.clone()))
             .collect::<Vec<_>>(),
+        // The text of a subagent keeps the text of the agent open ("A" and
+        // "B" join): a `text` row of the agent comes only before a row with
+        // an activity (the rule of the live tail, review of PR #475, P2-1).
         [
-            (TurnEventKind::Text, json!({"text": "A"})),
             (
                 TurnEventKind::Text,
                 json!({"text": "sub one", "parent": "toolu_task"})
@@ -3211,7 +3213,7 @@ async fn the_transcript_writes_the_text_of_a_subagent_and_a_plan() {
                 TurnEventKind::Text,
                 json!({"text": "two", "parent": "toolu_other"})
             ),
-            (TurnEventKind::Text, json!({"text": "B"})),
+            (TurnEventKind::Text, json!({"text": "AB"})),
             (
                 TurnEventKind::Plan,
                 json!({"explanation": "why", "steps": [
@@ -3221,8 +3223,8 @@ async fn the_transcript_writes_the_text_of_a_subagent_and_a_plan() {
             (TurnEventKind::Text, json!({"text": "C"})),
         ]
     );
-    // The activity has the text of the agent only, and no row of its own
-    // for the plan.
+    // The activity has the text of the agent only. The plan row has the
+    // activity `Plan`, after the text before it: it seals the live tail.
     let activity: Vec<ActivityEvent> = h
         .sink
         .activity(a)
@@ -3235,13 +3237,35 @@ async fn the_transcript_writes_the_text_of_a_subagent_and_a_plan() {
         .filter_map(|event| event.text.clone())
         .collect();
     assert_eq!(text, "ABC");
+    let order: Vec<String> = activity
+        .iter()
+        .filter(|event| event.kind != ActivityKind::Text || event.text.is_some())
+        .map(|event| match event.kind {
+            ActivityKind::Text => event.text.clone().unwrap_or_default(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    let joined = order.join("|");
+    let plan = joined.find("Plan").expect("a Plan activity");
+    assert!(joined[..plan].contains('B'), "{joined}");
+    assert!(joined[plan..].contains('C'), "{joined}");
     assert!(
         activity.iter().all(|event| matches!(
             event.kind,
-            ActivityKind::TurnStarted | ActivityKind::Text | ActivityKind::TurnCompleted
+            ActivityKind::TurnStarted
+                | ActivityKind::Text
+                | ActivityKind::Plan
+                | ActivityKind::TurnCompleted
         )),
         "{:?}",
         kinds(&activity)
+    );
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|event| event.kind == ActivityKind::Plan)
+            .count(),
+        1
     );
     h.finish().await;
 }

@@ -19,6 +19,10 @@
 //   text of the part does not start a tail that repeats the row.
 // - A read that gives a new `text` row before other rows (an older part)
 //   does not clear an open tail: the tail is the text of a later part.
+// - A `text` row with `parent` is the text of a subagent (#459, issue 5
+//   (c)). It has no activity and is not in the tail, so these rules ignore
+//   it. The supervisor writes a `plan` row with the activity `plan`, which
+//   seals the tail as each other kind does (review of PR #475, P2-1).
 //
 // #459, issue 5 (d): the marks. The window keeps the room events of its
 // member that change its session or its turn (`MARK_KINDS`) and shows each
@@ -38,6 +42,7 @@ import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import type { CoreError } from "../../core/errors";
 import { clockTime } from "../members/memberText";
 import { eventParts, type Part } from "../timeline/describe";
+import { isSubagentText } from "../transcript/transcriptView";
 
 export type AgentWindowState = {
   memberId: string;
@@ -332,7 +337,12 @@ function countFresh(merged: Merged, turn: TranscriptTurn, old: TranscriptTurn | 
   const known = new Set(old?.events.map((event) => event.idx) ?? []);
   const fresh = turn.events.filter((event) => !known.has(event.idx));
   merged.added += fresh.length;
-  if (fresh.some((event) => event.kind === "text")) merged.newText.add(turn.id);
+  if (fresh.some(isAgentText)) merged.newText.add(turn.id);
+}
+
+/** Tells if a row is a `text` row of the agent, not the text of a subagent. */
+function isAgentText(event: TranscriptEvent): boolean {
+  return event.kind === "text" && !isSubagentText(event);
 }
 
 /**
@@ -354,7 +364,8 @@ function mergeTurns(list: TranscriptTurn[], incoming: readonly TranscriptTurn[])
       old === undefined
         ? { ...turn, events: mergeEvents([], turn.events) }
         : { ...turn, events: mergeEvents(old.events, turn.events) };
-    const last = next.events.at(-1);
+    // The last row that is not the text of a subagent.
+    const last = next.events.filter((event) => !isSubagentText(event)).at(-1);
     if (
       last !== undefined &&
       last.kind === "text" &&

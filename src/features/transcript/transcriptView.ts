@@ -24,9 +24,11 @@ export const TEXT_LIMIT = 20_000;
 export const TOOL_INPUT_LIMIT = 10_000;
 /**
  * The most characters of the result of a tool call. #459, issue 5 (a): the
- * drivers store 16 KiB of a result, so the full stored result shows.
+ * drivers store 16 KiB of a result, so the full stored result shows. The
+ * 64 more characters keep the cut mark of a driver: the Codex driver adds
+ * `\n[N more bytes]` after its 16 384 bytes (review P3-3 of PR #475).
  */
-export const RESULT_LIMIT = 16_384;
+export const RESULT_LIMIT = 16_384 + 64;
 /** #459, issue 5 (b): the most characters of the explanation and of one step of a plan. */
 export const PLAN_TEXT_LIMIT = 1_024;
 /** The most steps of a plan that show (the drivers keep at most 50). */
@@ -177,6 +179,17 @@ function parse(payload: string): Record<string, unknown> | null {
 function stringField(value: Record<string, unknown>, key: string): string | null {
   const field = value[key];
   return typeof field === "string" ? field : null;
+}
+
+/**
+ * #459, issue 5 (c): tells if a row is the text of a subagent (a `text` row
+ * with `parent`). It is not the text of the agent, and the live tail of the
+ * agent window ignores it.
+ */
+export function isSubagentText(event: TranscriptEvent): boolean {
+  if (event.kind !== "text") return false;
+  const payload = parse(event.payload);
+  return payload !== null && stringField(payload, "parent") !== null;
 }
 
 /** A JSON value as text: a string as it is, any other value formatted. */

@@ -171,6 +171,75 @@ describe("the live tail and the stored text rows", () => {
     expect(reduceAgentWindow(state, text("t2", " more")).liveTail?.text).toBe("two more");
   });
 
+  // Review P2-1 of PR #475, the Codex case: a preamble, then a plan. The
+  // supervisor writes the text row and the plan row, then sends `plan`.
+  test("the activity plan seals the tail, and the next text is not shown two times", () => {
+    let state = run([text("t2", "I make a plan.")], loaded([running]));
+    state = reduceAgentWindow(state, {
+      type: "activity",
+      activity: activity(MEMBER_ID, "plan", { turnId: "t2" }),
+    });
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "I make a plan.", sealed: true });
+    state = reduceAgentWindow(
+      state,
+      read(
+        [textRow(1, "I make a plan."), row(2, "plan", { explanation: null, steps: [] })],
+        state.activitySeq,
+      ),
+    );
+    expect(state.liveTail).toBeNull();
+    state = reduceAgentWindow(state, text("t2", " Now I work."));
+    expect(state.liveTail).toEqual({ turnId: "t2", text: " Now I work.", sealed: false });
+    // A read before the activity `plan` (the last row is the plan): the
+    // tail stays, and `plan` then seals it.
+    let early = run([text("t2", "Before.")], loaded([running]));
+    early = reduceAgentWindow(
+      early,
+      read(
+        [textRow(1, "Before."), row(2, "plan", { explanation: null, steps: [] })],
+        early.activitySeq,
+      ),
+    );
+    expect(early.textStored).toBeNull();
+    early = run(
+      [
+        { type: "activity", activity: activity(MEMBER_ID, "plan", { turnId: "t2" }) },
+        text("t2", "After."),
+      ],
+      early,
+    );
+    expect(early.liveTail).toEqual({ turnId: "t2", text: "After.", sealed: false });
+  });
+
+  // Review P2-1 of PR #475, the Claude case: the text of a subagent is no
+  // text of the agent. It does not clear the tail or drop the next text.
+  test("a text row with parent does not clear the tail or drop the text of the agent", () => {
+    let state = run([text("t2", "A")], loaded([running]));
+    state = reduceAgentWindow(
+      state,
+      read([row(1, "text", { text: "S", parent: "toolu_1" })], state.activitySeq),
+    );
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "A", sealed: false });
+    expect(state.textStored).toBeNull();
+    state = reduceAgentWindow(state, text("t2", " B"));
+    expect(state.liveTail).toEqual({ turnId: "t2", text: "A B", sealed: false });
+    // A sealed tail does not clear at a text row of a subagent either.
+    let sealed = run([text("t2", "one"), other("tool_call")], loaded([running]));
+    sealed = reduceAgentWindow(
+      sealed,
+      read([row(1, "text", { text: "S", parent: "toolu_1" })], sealed.activitySeq),
+    );
+    expect(sealed.liveTail).toEqual({ turnId: "t2", text: "one", sealed: true });
+    // The text row of the agent before a subagent row is the last text row.
+    let stored = run([text("t2", "A")], loaded([running]));
+    stored = reduceAgentWindow(
+      stored,
+      read([textRow(1, "A"), row(2, "text", { text: "S", parent: "toolu_1" })], stored.activitySeq),
+    );
+    expect(stored.liveTail).toBeNull();
+    expect(stored.textStored).toBe("t2");
+  });
+
   test("a sealed tail clears at a new text row also when other rows follow it", () => {
     let state = run([text("t2", "one"), other("tool_call")], loaded([running]));
     state = reduceAgentWindow(
