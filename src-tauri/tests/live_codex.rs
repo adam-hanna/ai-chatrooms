@@ -225,8 +225,26 @@ async fn codex_4_kill_in_a_turn_then_resume() {
     // stop of the child kills it. A command that the recorder did not see
     // stays alive (`docs/design.md`, section 4.5, "Limits"), and a fixed
     // wait of 1 s left it in about half of the runs.
-    rig.wait_for_recorded_tool(|owner| owner == PROCESS_OWNER, &before_tool)
-        .await;
+    //
+    // #454: on macOS the manager records a new descendant at its fork, so the
+    // wait for the recorder is not necessary there. To prove it live, set
+    // `AICHATROOMS_LIVE_CODEX_KILL_FIXED_WAIT_MS` (for example to 1000): the
+    // test then kills after that fixed time, as it did before #454, and does
+    // not wait for the recorder. Run it some times: before #454 about half
+    // of the runs with 1000 left a process.
+    match fixed_kill_wait() {
+        Some(wait) => {
+            println!(
+                "LIVE codex: the kill comes after a fixed wait of {} ms, with no wait for the recorder",
+                wait.as_millis()
+            );
+            tokio::time::sleep(wait).await;
+        }
+        None => {
+            rig.wait_for_recorded_tool(|owner| owner == PROCESS_OWNER, &before_tool)
+                .await;
+        }
+    }
     assert_eq!(rig.kill_children(|owner| owner == PROCESS_OWNER), 1);
     let after = until(&mut events, EVENT_LIMIT, |event| {
         matches!(event, DriverEvent::Exited { .. })
@@ -255,6 +273,16 @@ async fn codex_4_kill_in_a_turn_then_resume() {
     );
     driver.shutdown().await.unwrap();
     rig.finish("codex_4_kill_in_a_turn_then_resume").await;
+}
+
+/// The fixed wait before the kill of `codex_4_kill_in_a_turn_then_resume`,
+/// from `AICHATROOMS_LIVE_CODEX_KILL_FIXED_WAIT_MS`. `None` when the variable
+/// is absent, empty or not a number: the test then waits for the recorder.
+fn fixed_kill_wait() -> Option<std::time::Duration> {
+    std::env::var("AICHATROOMS_LIVE_CODEX_KILL_FIXED_WAIT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
 }
 
 /// 5. A stray API key in the environment of the test: the agent environment
