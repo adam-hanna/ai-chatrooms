@@ -204,14 +204,59 @@ function readLog(path) {
   }
 }
 
-function fieldOf(log, message, field) {
-  const pattern = new RegExp(`${message}\\b.*\\b${field}=(\\S+)`, "m");
-  const match = pattern.exec(log);
-  return match ? match[1] : undefined;
+// The colour codes of a terminal (ESC [ ... letter). The log file has none
+// (`with_ansi(false)` in src-tauri/src/logging.rs); the script removes them
+// all the same.
+const COLOUR_CODE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, "g");
+
+// The lines of the log with no colour codes and no carriage returns.
+function logLines(log) {
+  return log.replace(COLOUR_CODE, "").replace(/\r/g, "").split("\n");
 }
 
-function printLogTail(log) {
-  const lines = log.split(/\r?\n/).filter((line) => line !== "");
+// The first line of the log with this message. A line is
+// `<time> <level> <target>: <message> <fields>`.
+function lineOf(log, message) {
+  return logLines(log).find(
+    (line) => line.includes(`: ${message} `) || line.endsWith(`: ${message}`),
+  );
+}
+
+// The value of a field on the first line with this message, or undefined.
+// The default field format of tracing-subscriber writes a text field as a
+// quoted string with Rust escapes (`version="0.1.0"`), a number and a
+// field with `%` as they are (`pid=4242`, `data_dir=C:\x`). The script
+// removes the quotes and the escapes.
+function fieldOf(log, message, field) {
+  const line = lineOf(log, message);
+  if (line === undefined) {
+    return undefined;
+  }
+  const rest = line.slice(line.indexOf(`: ${message}`) + message.length + 2);
+  const match = new RegExp(`(?:^|\\s)${field}=("(?:[^"\\\\]|\\\\.)*"|\\S+)`).exec(rest);
+  if (!match) {
+    return undefined;
+  }
+  const value = match[1];
+  return value.startsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, "$1") : value;
+}
+
+// Prints the last 40 lines of the app log after each failure. The data
+// directory is a temporary folder of the test, and the app found no CLI, so
+// the log holds no private value.
+function printLogTail(path) {
+  let log;
+  try {
+    log = readLog(path);
+  } catch (error) {
+    console.error(`release-smoke-windows: cannot read the app log ${path}: ${error.message}`);
+    return;
+  }
+  const lines = logLines(log).filter((line) => line !== "");
+  if (lines.length === 0) {
+    console.error(`release-smoke-windows: the app log ${path} is empty or missing`);
+    return;
+  }
   console.error("release-smoke-windows: the last lines of the app log:");
   for (const line of lines.slice(-40)) {
     console.error(`  ${line}`);
@@ -291,6 +336,7 @@ async function main() {
       `release-smoke-windows: FAIL: the test took more than ${OVERALL_LIMIT_MS / 1000} s`,
     );
     cleanUp();
+    printLogTail(logPath);
     console.error(`release-smoke-windows: the temporary folder stays at ${work}`);
     process.exit(1);
   }, OVERALL_LIMIT_MS);
@@ -359,11 +405,6 @@ async function main() {
       await sleep(POLL_MS);
     }
     if (ready === undefined) {
-      if (log !== "") {
-        printLogTail(log);
-      } else {
-        console.error(`release-smoke-windows: no log file at ${logPath}`);
-      }
       if (app.exitCode !== null) {
         fail(`the app ended with the exit code ${app.exitCode} before it was ready`);
       }
@@ -377,14 +418,15 @@ async function main() {
     }
     const coreVersion = fieldOf(log, "the core starts", "version");
     if (coreVersion !== options.version) {
-      fail(`the core has the version ${coreVersion}, not ${options.version}`);
+      fail(`the core has the version ${JSON.stringify(coreVersion)}, not "${options.version}"`);
     }
     console.log(`release-smoke-windows: the core has the version ${coreVersion}`);
     // The variable reached the app: the line "data directory" names it.
-    const lines = log.split(/\r?\n/);
-    if (!lines.some((line) => /\bdata directory\b/.test(line) && line.includes(dataDir))) {
-      printLogTail(log);
-      fail("the line 'data directory' does not name the temporary data directory");
+    const loggedDir = fieldOf(log, "data directory", "data_dir");
+    if (loggedDir !== dataDir) {
+      fail(
+        `the line 'data directory' names ${JSON.stringify(loggedDir)}, not the temporary data directory`,
+      );
     }
 
     children = childrenOf(pid);
@@ -415,7 +457,6 @@ async function main() {
       sleep(STOP_LIMIT_MS).then(() => false),
     ]);
     if (!stopped) {
-      printLogTail(readLog(logPath));
       fail(`pid ${pid} still runs ${STOP_LIMIT_MS / 1000} s after the close message`);
     }
     console.log(`release-smoke-windows: the app ended with the exit code ${app.exitCode}`);
@@ -430,8 +471,7 @@ async function main() {
         `these child pids still run after the app ended: ${left.map((child) => child.pid).join(", ")}`,
       );
     }
-    if (!/\bthe core stops\b/.test(readLog(logPath))) {
-      printLogTail(readLog(logPath));
+    if (lineOf(readLog(logPath), "the core stops") === undefined) {
       fail("the log has no line 'the core stops': the app did not end through its shutdown");
     }
     console.log("release-smoke-windows: the app and its child processes stopped");
@@ -448,6 +488,7 @@ async function main() {
       process.exitCode = 1;
     }
     cleanUp();
+    printLogTail(logPath);
   } finally {
     clearTimeout(overall);
   }
