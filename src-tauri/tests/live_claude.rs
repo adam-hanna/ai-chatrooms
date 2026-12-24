@@ -293,6 +293,7 @@ async fn claude_4_kill_in_a_turn_then_resume() {
     // The second turn runs a long shell command. The kill comes while it
     // runs.
     rig.count_turn();
+    let before_tool = rig.descendants_outside_group(|owner| owner == member.as_str());
     driver
         .prompt(input(
             "i2",
@@ -309,7 +310,14 @@ async fn claude_4_kill_in_a_turn_then_resume() {
         "the turn ended with no tool call: {:?}",
         briefs(&before)
     );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Claude Code starts the shell of the Bash tool in a new session, so the
+    // group kill does not reach it. Kill only after the descendant recorder
+    // saw it: then the stop of the child kills it. A command that the
+    // recorder did not see stays alive (`docs/design.md`, section 4.5,
+    // "Limits"); a fixed wait of 1 s is shorter than the interval of the
+    // recorder (2 s).
+    rig.wait_for_recorded_tool(|owner| owner == member.as_str(), &before_tool)
+        .await;
     let killed = rig.kill_children(|owner| owner == member.as_str());
     assert_eq!(killed, 1);
     let after = until(&mut events, EVENT_LIMIT, |event| {
