@@ -1,6 +1,6 @@
 # Windows
 
-This document describes how the app runs on native Windows. The owner asked for the Windows build on 23 December 2026. Before that date, Windows was deferred (PRD 5, "Deferred: Windows and WSL").
+This document describes how the app runs on native Windows. The owner asked for the Windows build on 23 December 2026. Before that date, Windows was deferred (PRD 5, "Deferred: Windows and WSL"). On 24 December 2026 the owner decided that the first release `v0.1.0` also ships a Windows installer, as a preview ("The release build" below).
 
 The scope is native Windows only: the app and each CLI run as Windows programs. The launch environment `wsl:<distro>` of the PRD is not built.
 
@@ -11,7 +11,18 @@ The scope is native Windows only: the app and each CLI run as Windows programs. 
 - No live test of M1 to M5 ran on Windows. A live test costs real turns, and only the owner approves a run (`AGENTS.md`, "Live tests").
 - Codex on Windows: the owner installed codex-cli 0.180.0 (not a tested version) on 23 December 2026. The core finds it and reads its version and its login. One check ran against the real CLI with no turn and no login: the trust keys ("Codex and the trust of a folder" below). No other part of the Codex driver is tested with the real CLI on Windows.
 - The M0 spikes did not run on Windows. PRD 5 asks for them before a Windows release.
-- Windows is not a release target. The list "Not verified on Windows" below gives what a release needs first.
+- Windows is a preview target of the first release: the release workflow builds, checks and attests a Windows installer ("The release build" below). The release notes and the README label it "Preview: built and tested with simulated CLIs only; not yet run with the real Claude Code and Codex CLIs on Windows; unsigned". The list "Not verified on Windows" below gives the limits of the preview, and what a full Windows release needs first.
+
+## The release build
+
+The job `windows` of `.github/workflows/release.yml` runs on the runner `windows-2025` (x64), with the toolchain steps of the Windows job of `ci.yml` and no cache:
+
+- It runs `pnpm check:ci`, then `pnpm release:windows` (`tauri build --bundles nsis --target x86_64-pc-windows-msvc`).
+- **The installer.** One NSIS setup program of Tauri, `AI-Chatrooms_<version>_x64-setup.exe`. It installs for the current user only (`bundle.windows.nsis.installMode: currentUser` in `src-tauri/tauri.conf.json`), in `%LOCALAPPDATA%\AI Chatrooms\`, and needs no administrator rights.
+- **WebView2.** The mode `downloadBootstrapper` (`bundle.windows.webviewInstallMode`, the default of Tauri, set explicitly). When WebView2 is missing, the installer downloads the bootstrapper of Microsoft and runs it silently. This needs a network connection. Windows 11 has WebView2.
+- **No signature.** No code signing certificate exists, so the installer and the app have no signature. Windows SmartScreen warns at the first start of the installer (README, "Install on Windows (preview)").
+- **The checks.** The job finds exactly one installer. The smoke test (`scripts/release-smoke-windows.mjs`) checks the product version of the installer, installs it silently in a temporary folder (`/S /D=<folder>`), finds the app and the uninstaller there, and checks the product version of the app when its file has one. It starts the app with a temporary data directory, a throwaway `HOME` and no CLI, and waits for the line "the core is ready". The pid of that line and of "the core starts" must be the pid that it started, and the version of the start line must be the release version. Then it closes the window of that pid (`taskkill /PID <pid>`, with no `/F`), checks that the app ends through its shutdown (the line "the core stops") and that each child process ends, and uninstalls the app silently.
+- The checksum line of the installer goes into `SHA256SUMS` with the line of the DMG. The job `attest` attests the DMG and the installer. The job `release` needs both build jobs: a failed Windows build gives no draft release.
 
 ## What you need
 
@@ -169,7 +180,7 @@ The test helpers of the platform files (the facts below, `set_mode`, `mode_of`, 
 
 ### Not verified on Windows
 
-A Windows release needs these first:
+The Windows preview of the first release has none of these. A Windows release that is not a preview needs them first:
 
 - The M0 spikes of PRD 5 (none ran on Windows).
 - A live test of each driver with the real CLIs (real turns: the owner approves each run).
@@ -177,6 +188,7 @@ A Windows release needs these first:
 - The trust rule for Claude Code on Windows (`--setting-sources user` is the same flag on each system; no run checked it there).
 - The points "Not checked" of "Codex and the trust of a folder".
 - A real console event (Ctrl+C, close, logoff) to the core.
+- The smoke test of the installer on the release runner, and an install by hand on a Windows 11 machine: the SmartScreen warning, the Start menu entry, an update over an older version, and the uninstall with and without "Delete the application data".
 
 ### The live tests on Windows
 

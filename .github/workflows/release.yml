@@ -1,26 +1,36 @@
 name: Release
 
-# The release build of macOS (docs/design-m4.md, sections 11.1 and 11.3).
+# The release build of macOS (docs/design-m4.md, sections 11.1 and 11.3) and
+# the preview build of Windows (docs/windows.md, "The release build").
 #
 # A tag `v<version>` starts the workflow, and a person can start it by hand
 # (workflow_dispatch). GitHub shows "Run workflow" only for a workflow file on
-# the default branch. The workflow builds the app for Apple silicon, signs it,
-# checks the DMG, runs the smoke test, attests the build provenance of the
-# DMG, and makes a DRAFT release with the DMG and SHA256SUMS. A person
-# installs the draft, and then publishes it. The workflow never publishes.
+# the default branch; `gh workflow run release.yml --ref <branch>` also starts
+# it for a branch. The workflow builds the app for Apple silicon, signs it,
+# checks the DMG and runs the smoke test. It builds the Windows installer for
+# x64, checks it, installs it and runs the smoke test of Windows. It attests
+# the build provenance of the DMG and of the installer, and makes a DRAFT
+# release with the DMG, the installer and SHA256SUMS. A person installs the
+# draft, and then publishes it. The workflow never publishes. A run by hand
+# with `draft_release` off makes no draft release.
 #
-# Three jobs:
-# - `build` (contents: read) runs each step that runs code of the repository
-#   or of a dependency: the checks, the build, the smoke test. It uploads the
-#   release files as a workflow artifact.
+# Four jobs:
+# - `macos` and `windows` (contents: read) run each step that runs code of
+#   the repository or of a dependency: the checks, the build, the smoke test.
+#   Each one uploads its release files and the part of SHA256SUMS for them
+#   as a workflow artifact.
 # - `attest` (id-token: write, attestations: write) runs no checkout and no
-#   build code. It downloads the artifact, checks SHA256SUMS and makes a
-#   signed build provenance attestation of the DMG (issue #361). A user
-#   checks it with `gh attestation verify` (README, "Install").
+#   build code. It downloads the two artifacts, checks each part of
+#   SHA256SUMS and makes a signed build provenance attestation of the DMG and
+#   of the installer (issue #361). A user checks it with `gh attestation
+#   verify` (README, "Install").
 # - `release` (contents: write) runs no checkout and no build code. It
-#   downloads the artifact, checks SHA256SUMS and makes the draft release.
+#   downloads the two artifacts, checks each part of SHA256SUMS, joins the
+#   parts into SHA256SUMS and makes the draft release.
 # Thus no token that can write is in a job that runs third-party build code,
-# and each job has only the permissions of its own step.
+# and each job has only the permissions of its own step. `attest` and
+# `release` need both build jobs: when one of them fails, no attestation and
+# no draft release come, also not one with the DMG only.
 #
 # Signing (decision 2 of docs/design-m4.md, section 18): ad hoc
 # (`signingIdentity: "-"` in src-tauri/tauri.conf.json). The ad-hoc signature
@@ -28,6 +38,10 @@ name: Release
 # all six APPLE_* secrets are set. No secret is set in v1. Only the Developer
 # ID build step gets the secret values. The workflow never exports an empty
 # secret: an empty APPLE_SIGNING_IDENTITY would replace "-".
+#
+# The Windows installer has no signature: no code signing certificate
+# exists. Windows SmartScreen warns at the first start of the installer
+# (README, "Install on Windows (preview)"). The Windows job gets no secret.
 #
 # Rules for this file:
 # - Do not print the environment, a secret or a variable that holds one.
@@ -40,6 +54,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      draft_release:
+        description: "Make the draft release. Off: build, check and attest only."
+        type: boolean
+        default: true
 
 # No permission for the workflow. Each job gets only what it needs.
 permissions: {}
@@ -52,7 +71,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  macos:
     name: Build and check (macOS, Apple silicon)
     runs-on: macos-15
     timeout-minutes: 60
@@ -215,7 +234,9 @@ jobs:
           echo "Hardened runtime: yes. Entitlements: none."
 
       # GitHub changes a space in the name of a release file, so the DMG gets
-      # a name with no space. SHA256SUMS uses the same name.
+      # a name with no space. SHA256SUMS uses the same name. This job writes
+      # the line of the DMG to SHA256SUMS.macos; the release job joins the
+      # parts.
       - name: Make the release files
         id: files
         shell: bash
@@ -226,8 +247,8 @@ jobs:
           mkdir -p release-files
           name="AI-Chatrooms_${VERSION}_aarch64.dmg"
           cp "$DMG" "release-files/$name"
-          (cd release-files && shasum -a 256 "$name" > SHA256SUMS)
-          cat release-files/SHA256SUMS
+          (cd release-files && shasum -a 256 "$name" > SHA256SUMS.macos)
+          cat release-files/SHA256SUMS.macos
           echo "dmg=release-files/$name" >> "$GITHUB_OUTPUT"
 
       # The DMG that the user downloads: verify the image, then mount it
@@ -260,18 +281,148 @@ jobs:
       - name: Upload the release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-files
+          name: release-macos
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The Windows preview (docs/windows.md, "The release build"): the NSIS
+  # installer of Tauri for x64. It installs for the current user only
+  # (`installMode: currentUser` in src-tauri/tauri.conf.json), so it needs no
+  # administrator rights. WebView2: the mode `downloadBootstrapper`, the
+  # default of Tauri, set in tauri.conf.json. When WebView2 is missing, the
+  # installer downloads the bootstrapper of Microsoft and runs it; Windows 11
+  # has WebView2. The installer has no signature. The toolchain steps are the
+  # steps of the Windows job of ci.yml, with no cache.
+  windows:
+    name: Build and check (Windows, x64, preview)
+    runs-on: windows-2025
+    # The checks and the release build with no cache. The Windows runner
+    # builds slower than the macOS runner.
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config.
+          persist-credentials: false
+
+      # The same rule as the macOS job. The checkout has LF line endings
+      # (.gitattributes), so the sed pattern matches.
+      - name: Read the version and check the tag
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $REF_NAME differs from the version v$version of src-tauri/Cargo.toml"
+            exit 1
+          fi
+          echo "Version $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        shell: bash
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - run: pnpm install --frozen-lockfile
+
+      # The same checks as CI. The tests run the fake CLI scripts with the
+      # sh.exe of Git for Windows (docs/windows.md, "Tests").
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      # No signature: no certificate and no signCommand is set. The Tauri CLI
+      # downloads NSIS and its plugin at the first build and refuses a file
+      # whose hash differs from the value in the CLI.
+      - name: Build the release (NSIS installer, no signature)
+        run: pnpm release:windows
+
+      - name: Find the installer
+        id: bundle
+        shell: bash
+        run: |
+          base=src-tauri/target/x86_64-pc-windows-msvc/release/bundle
+          shopt -s nullglob
+          installers=("$base"/nsis/*.exe)
+          if [ "${#installers[@]}" -ne 1 ]; then
+            echo "::error::Expected one installer in $base/nsis, found ${#installers[@]}"
+            ls -l "$base" "$base/nsis" || true
+            exit 1
+          fi
+          echo "installer=${installers[0]}" >> "$GITHUB_OUTPUT"
+
+      # A name with no space, as for the DMG. This job writes the line of the
+      # installer to SHA256SUMS.windows. node writes the same form as shasum
+      # (`<hash>  <name>`, LF), with no `*` of a binary mode.
+      - name: Make the release files
+        id: files
+        shell: bash
+        env:
+          INSTALLER: ${{ steps.bundle.outputs.installer }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p release-files
+          name="AI-Chatrooms_${VERSION}_x64-setup.exe"
+          cp "$INSTALLER" "release-files/$name"
+          # The single quotes keep the JavaScript text as it is.
+          # shellcheck disable=SC2016
+          (cd release-files && node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const name = process.argv[1];
+            const hash = crypto.createHash("sha256").update(fs.readFileSync(name)).digest("hex");
+            process.stdout.write(`${hash}  ${name}\n`);
+          ' "$name" > SHA256SUMS.windows)
+          cat release-files/SHA256SUMS.windows
+          echo "installer=release-files/$name" >> "$GITHUB_OUTPUT"
+
+      # The installer that the user downloads: check its version, install it
+      # silently in a temporary folder, check the installed app, run the
+      # smoke test on it and uninstall it (scripts/release-smoke-windows.mjs).
+      # The smoke test starts the app with a temporary data directory and no
+      # CLI, waits for the line "the core is ready", closes the window by the
+      # pid that it started, and checks that the app and its child processes
+      # end.
+      - name: Check the installer and run the smoke test on its app
+        timeout-minutes: 10
+        shell: bash
+        env:
+          INSTALLER: ${{ steps.files.outputs.installer }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node scripts/release-smoke-windows.mjs --version "$VERSION" "$INSTALLER"
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows
           path: release-files/
           if-no-files-found: error
           retention-days: 7
 
   # Issue #361: a signed statement of GitHub that this workflow run made the
-  # DMG. The job runs no checkout and no build code. The action is pinned to
-  # the commit of its tag v4.2.2 (checked with the GitHub API: the tag
-  # refers to this commit).
+  # DMG and the installer. The job runs no checkout and no build code. The
+  # action is pinned to the commit of its tag v4.2.2 (checked with the GitHub
+  # API: the tag refers to this commit). It needs both build jobs.
   attest:
     name: Attest the build provenance
-    needs: build
+    needs: [macos, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -283,21 +434,46 @@ jobs:
       - name: Download the release files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-files
+          pattern: release-*
           path: release-files
+          merge-multiple: true
 
-      - name: Check SHA256SUMS
-        run: cd release-files && sha256sum -c SHA256SUMS
+      # Exactly one DMG, one installer and their two parts of SHA256SUMS, and
+      # each part names its file.
+      - name: Check the release files and SHA256SUMS
+        shell: bash
+        run: |
+          cd release-files
+          shopt -s nullglob
+          dmgs=(*.dmg)
+          installers=(*.exe)
+          all=(*)
+          if [ "${#dmgs[@]}" -ne 1 ] || [ "${#installers[@]}" -ne 1 ] || [ "${#all[@]}" -ne 4 ]; then
+            echo "::error::Expected one DMG, one installer, SHA256SUMS.macos and SHA256SUMS.windows"
+            ls -l
+            exit 1
+          fi
+          named=$(cat SHA256SUMS.macos SHA256SUMS.windows | sed 's/^[0-9a-f]\{64\} [ *]//' | sort)
+          expected=$(printf '%s\n' "${dmgs[0]}" "${installers[0]}" | sort)
+          if [ "$named" != "$expected" ]; then
+            echo "::error::The parts of SHA256SUMS do not name the DMG and the installer"
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS.macos SHA256SUMS.windows
 
-      - name: Attest the DMG
+      - name: Attest the DMG and the installer
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: release-files/*.dmg
+          subject-path: |
+            release-files/*.dmg
+            release-files/*.exe
 
   release:
     name: Draft release
-    # The draft comes only after the attestation exists.
-    needs: [build, attest]
+    # The draft comes only after the attestation exists, and only with both
+    # builds. A run by hand with `draft_release` off stops before it.
+    needs: [macos, windows, attest]
+    if: github.event_name == 'push' || inputs.draft_release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -307,32 +483,68 @@ jobs:
       - name: Download the release files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-files
+          pattern: release-*
           path: release-files
+          merge-multiple: true
 
-      - name: Check SHA256SUMS
-        run: cd release-files && sha256sum -c SHA256SUMS
+      # The same check as in the attest job, then the join: the line of the
+      # DMG first, then the line of the installer.
+      - name: Check the release files and make SHA256SUMS
+        shell: bash
+        run: |
+          cd release-files
+          shopt -s nullglob
+          dmgs=(*.dmg)
+          installers=(*.exe)
+          all=(*)
+          if [ "${#dmgs[@]}" -ne 1 ] || [ "${#installers[@]}" -ne 1 ] || [ "${#all[@]}" -ne 4 ]; then
+            echo "::error::Expected one DMG, one installer, SHA256SUMS.macos and SHA256SUMS.windows"
+            ls -l
+            exit 1
+          fi
+          named=$(cat SHA256SUMS.macos SHA256SUMS.windows | sed 's/^[0-9a-f]\{64\} [ *]//' | sort)
+          expected=$(printf '%s\n' "${dmgs[0]}" "${installers[0]}" | sort)
+          if [ "$named" != "$expected" ]; then
+            echo "::error::The parts of SHA256SUMS do not name the DMG and the installer"
+            exit 1
+          fi
+          cat SHA256SUMS.macos SHA256SUMS.windows > SHA256SUMS
+          rm SHA256SUMS.macos SHA256SUMS.windows
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
 
       - name: Make the draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
-          VERSION: ${{ needs.build.outputs.version }}
-          DEVELOPER_ID: ${{ needs.build.outputs.developer_id }}
+          TAG: ${{ needs.macos.outputs.tag }}
+          VERSION: ${{ needs.macos.outputs.version }}
+          WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
+          DEVELOPER_ID: ${{ needs.macos.outputs.developer_id }}
         run: |
+          if [ "$WINDOWS_VERSION" != "$VERSION" ]; then
+            echo "::error::The Windows build has the version $WINDOWS_VERSION, the macOS build $VERSION"
+            exit 1
+          fi
+          dmg=$(basename release-files/*.dmg)
+          installer=$(basename release-files/*.exe)
           if [ "$DEVELOPER_ID" = true ]; then
             signature="a Developer ID signature, notarized"
           else
             signature="an ad-hoc signature. The first start needs \"Open Anyway\" (README, \"Install\")"
           fi
-          notes="AI Chatrooms $VERSION for macOS 15 or later on Apple silicon, with $signature.
+          verify="--repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml"
+          notes="AI Chatrooms $VERSION.
 
-          Built from $GITHUB_SHA. \`shasum -a 256 -c SHA256SUMS\` finds a damaged download only: a person who can replace the DMG can replace SHA256SUMS too. To check that this workflow of $GITHUB_REPOSITORY built the DMG, run \`gh attestation verify <the DMG file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml\` (README, \"Install\")."
+          **macOS:** \`$dmg\`, for macOS 15 or later on Apple silicon, with $signature.
+
+          **Windows (preview):** \`$installer\`, for Windows on x64. Preview: built and tested with simulated CLIs only; not yet run with the real Claude Code and Codex CLIs on Windows; unsigned. Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (README, \"Install on Windows (preview)\").
+
+          Built from $GITHUB_SHA. SHA256SUMS holds the SHA-256 checksum of the DMG and of the installer. A check with it (\`shasum -a 256 -c SHA256SUMS\` on macOS, \`Get-FileHash\` in PowerShell on Windows) finds a damaged download only: a person who can replace a file can replace SHA256SUMS too. To check that this workflow of $GITHUB_REPOSITORY built a file, run \`gh attestation verify $dmg $verify\` for the DMG and \`gh attestation verify $installer $verify\` for the installer (README, \"Install\")."
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             --target "$GITHUB_SHA" \
             --title "AI Chatrooms $VERSION" \
             --notes "$notes" \
-            release-files/*.dmg release-files/SHA256SUMS
+            "release-files/$dmg" "release-files/$installer" release-files/SHA256SUMS

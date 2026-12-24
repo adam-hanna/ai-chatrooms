@@ -27,6 +27,8 @@
     "bundle": "tauri build --debug --bundles app -- --locked",
     "release:mac": "CI=true tauri build --bundles app,dmg --target aarch64-apple-darwin -- --locked",
     "release:smoke": "node scripts/release-smoke.mjs",
+    "release:windows": "tauri build --bundles nsis --target x86_64-pc-windows-msvc -- --locked",
+    "release:smoke:windows": "node scripts/release-smoke-windows.mjs",
     "build:rust": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {
