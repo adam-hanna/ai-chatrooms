@@ -179,6 +179,12 @@ export type CoreApi = {
     beforeTurnId: string | null,
     limit: number | null,
   ): Promise<TranscriptTurn[]>;
+  /**
+   * #459 (docs/design-agent-view.md, section 3.1): makes or focuses the agent
+   * window of a member. Optional: a fake of a test that does not give it
+   * rejects the action.
+   */
+  openAgentWindow?: ((memberId: string) => Promise<void>) | undefined;
   getAgentDefaults(): Promise<AgentDefaults>;
   setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults>;
   // M4 (docs/design-m4.md, section 14.1).
@@ -274,6 +280,11 @@ export type CoreActions = {
   /** Reads the page of turns before the first cached turn. Rejects with a `CoreError`. */
   loadOlderTurns(): Promise<void>;
   closeTranscript(): void;
+  /**
+   * #459: opens the agent window of a member, or focuses it when it is open.
+   * The core makes the window. Rejects with a `CoreError`.
+   */
+  openAgentWindow(memberId: string): Promise<void>;
   /** Shows the settings page and reads the defaults again. */
   openSettings(): void;
   /** Shows the active room again. */
@@ -1481,6 +1492,12 @@ export function createCoreController(
       transcriptTicket += 1;
       dispatch({ type: "closeTranscript" });
     },
+    openAgentWindow: (memberId) =>
+      act(() =>
+        api.openAgentWindow === undefined
+          ? Promise.reject(new CoreError("unavailable", "the app cannot open a window here"))
+          : api.openAgentWindow(memberId),
+      ),
     openSettings: () => dispatch({ type: "view", view: "settings" }),
     closeSettings: () => dispatch({ type: "view", view: "room" }),
     async saveAgentDefaults(defaults) {

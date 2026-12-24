@@ -5,13 +5,13 @@
 import { expect, test } from "vitest";
 import commandList from "../../src-tauri/src/command_list.rs?raw";
 import eventsSource from "../../src-tauri/src/events.rs?raw";
-import { COMMANDS } from "./commands";
+import { AGENT_WINDOW_COMMANDS, COMMANDS } from "./commands";
 import { EVENTS } from "./events";
 
-function rustCommandNames(source: string): string[] {
-  const body = /command_list!\s*\{([^}]*)\}/.exec(source)?.[1];
+function rustCommandNames(source: string, list = "command_list"): string[] {
+  const body = new RegExp(`(?<![a-z_])${list}!\\s*\\{([^}]*)\\}`).exec(source)?.[1];
   if (body === undefined) {
-    throw new Error("command_list.rs has no command_list! { ... } block");
+    throw new Error(`command_list.rs has no ${list}! { ... } block`);
   }
   return body
     .split(",")
@@ -50,4 +50,27 @@ test("the UI knows exactly the events in events.rs", () => {
   const rust = rustEventNames(eventsSource);
   expect(rust.length).toBeGreaterThan(0);
   expect([...Object.values(EVENTS)].sort()).toEqual([...rust].sort());
+});
+
+// #459 (docs/design-agent-view.md, section 3.2): the second list, the
+// commands of an agent window.
+test("the UI knows exactly the agent window commands in command_list.rs", () => {
+  const rust = rustCommandNames(commandList, "agent_window_commands");
+  expect(rust.length).toBeGreaterThan(0);
+  expect([...Object.values(AGENT_WINDOW_COMMANDS)].sort()).toEqual([...rust].sort());
+  const all: readonly string[] = Object.values(COMMANDS);
+  for (const name of rust) {
+    expect(all).toContain(name);
+  }
+});
+
+test("the agent window list has one command on each line, in alphabetical order", () => {
+  const body = /agent_window_commands!\s*\{\n([^}]*)\}/.exec(commandList)?.[1] ?? "";
+  const lines = body.split("\n").filter((line) => line.trim().length > 0);
+  expect(lines.length).toBeGreaterThan(0);
+  for (const line of lines) {
+    expect(line).toMatch(/^ {4}[a-z][a-z0-9_]*,$/);
+  }
+  const names = rustCommandNames(commandList, "agent_window_commands");
+  expect(names).toEqual([...names].sort());
 });

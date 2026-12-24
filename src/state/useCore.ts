@@ -34,6 +34,7 @@ import {
   listSessions,
   listTemplates,
   markRoomRead,
+  openAgentWindow,
   postMessage,
   readMessages,
   readRoomEvents,
@@ -107,6 +108,8 @@ export const coreApi: CoreApi = {
   listSessions,
   describeSession,
   readTranscript,
+  // #459 (docs/design-agent-view.md, section 3.1).
+  openAgentWindow,
   getAgentDefaults,
   setAgentDefaults,
   // M4 (docs/design-m4.md, section 14.1).

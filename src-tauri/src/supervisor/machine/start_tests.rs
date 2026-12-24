@@ -865,7 +865,7 @@ fn the_handoff_text_is_cut_at_its_limit_on_a_char_boundary() {
 fn each_command_with_a_reply_gets_one_reply() {
     let mut m = idle_member();
     for input in [
-        Input::StopTurn,
+        Input::StopTurn(StopBy::Human),
         Input::StartFresh,
         Input::Context {
             request: ContextRequest::ByPolicy,
@@ -885,7 +885,7 @@ fn each_command_with_a_reply_gets_one_reply() {
     // Before `Begin`, a command gets `NotRunning`.
     let mut fresh = machine(StartFacts::default());
     assert_eq!(
-        main_effects(step(&mut fresh, Input::StopTurn)),
+        main_effects(step(&mut fresh, Input::StopTurn(StopBy::Human))),
         vec![Effect::Reply(Err(SupervisorError::NotRunning))]
     );
 }
@@ -960,7 +960,7 @@ fn debug_of_the_new_values_holds_no_text() {
                 },
                 TurnExtras {
                     output_lost: false,
-                    keep: Some(secret.to_owned()),
+                    keep: Some(KeepNote::human(secret)),
                 },
             )
         ),

@@ -7,6 +7,8 @@ import {
   charCount,
   decisionParts,
   eventMatches,
+  eventMembers,
+  eventParts,
   messageMatches,
   partsText,
   placeEvents,
@@ -182,5 +184,60 @@ describe("decisionParts", () => {
       null,
     );
     expect(partsText(parts)).toBe("unknown member dismissed this");
+  });
+});
+
+// #459 (docs/design-agent-view.md, section 6.7): the texts of a control
+// action of the moderator, and the trigger "moderator" of its results.
+describe("moderator_control", () => {
+  const members = byId([HUMAN, A, B]);
+  const time = () => "";
+  const control = (action: "stop_turn" | "compact" | "restart", keep: boolean) =>
+    ({ type: "moderator_control", member: B.id, by: A.id, action, keep }) as const;
+
+  test("each action has the text of section 6.7, and the event names both members", () => {
+    const cases = [
+      [control("stop_turn", false), "a asked to stop the turn of b."],
+      [control("compact", false), "a asked to compact b."],
+      [control("compact", true), "a asked to compact b, with text to keep."],
+      [control("restart", false), "a asked to restart b with a handoff note."],
+    ] as const;
+    for (const [kind, text] of cases) {
+      expect(partsText(eventParts(kind, members, time))).toBe(text);
+      expect(eventMembers(kind)).toEqual([B.id, A.id]);
+    }
+  });
+
+  test("the keep text is never in the text, and the names are member names", () => {
+    const parts = eventParts(control("compact", true), members, time);
+    expect(parts).toContainEqual({ name: "a" });
+    expect(parts).toContainEqual({ name: "b" });
+  });
+
+  test("the results of a request of the moderator say that the moderator asked", () => {
+    const compacted = {
+      type: "compacted",
+      member: B.id,
+      cause: "requested",
+      trigger: "moderator",
+      beforeTokens: null,
+      afterTokens: null,
+    } as const;
+    expect(partsText(eventParts(compacted, members, time))).toBe(
+      "b was compacted (the moderator asked).",
+    );
+    const failed = { type: "compaction_failed", member: B.id, trigger: "moderator" } as const;
+    expect(partsText(eventParts(failed, members, time))).toBe(
+      "b: the compaction failed (the moderator asked). Its context stays as it was.",
+    );
+    const restarted = {
+      type: "restarted",
+      member: B.id,
+      reason: "handoff",
+      trigger: "moderator",
+    } as const;
+    expect(partsText(eventParts(restarted, members, time))).toBe(
+      "b restarted with a handoff note (the moderator asked).",
+    );
   });
 });

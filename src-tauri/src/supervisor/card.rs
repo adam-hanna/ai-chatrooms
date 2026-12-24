@@ -527,7 +527,8 @@ mod tests {
             )
         );
         assert!(placeholders(MODERATOR_TEMPLATE).is_empty());
-        // The tools of the moderator (`docs/design-m5.md`, section 7).
+        // The tools of the moderator (`docs/design-m5.md`, section 7; #459,
+        // `docs/design-agent-view.md`, section 8).
         for tool in [
             "allow(",
             "redirect(",
@@ -535,6 +536,10 @@ mod tests {
             "send",
             "read_log(",
             "close_room",
+            "read_turns(member)",
+            "stop_turn(member)",
+            "compact(member, keep)",
+            "restart(member)",
         ] {
             assert!(MODERATOR_TEMPLATE.contains(tool), "{tool}");
         }
@@ -1324,10 +1329,14 @@ mod tests {
         println!(
             "the largest cards (moderator, ordinary): visible {visible:?}, escaped {escaped:?}"
         );
-        // 132.9 KiB and 89.4 KiB.
-        assert_eq!(visible, (136_060, 91_547), "4-byte visible characters");
-        // 170.9 KiB and 116.6 KiB.
-        assert_eq!(escaped, (174_960, 119_447), "the character {worst:?}");
+        // 133.7 KiB and 89.4 KiB. #459 added the lines of the control tools
+        // (and the line on a request to use them, review of PR #469, P3-5)
+        // to the card of the moderator and changed the `[keep]` sentence of
+        // the card of each agent: 869 bytes more for the moderator, 39 for an
+        // agent.
+        assert_eq!(visible, (136_929, 91_586), "4-byte visible characters");
+        // 171.7 KiB and 116.7 KiB.
+        assert_eq!(escaped, (175_829, 119_486), "the character {worst:?}");
     }
 
     #[test]

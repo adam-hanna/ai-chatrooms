@@ -7,10 +7,11 @@ use serde_json::{Value, json};
 use super::markdown::{fenced, inline};
 use super::*;
 use crate::model::{
-    ContextPolicy, DEFAULT_COMPACT_THRESHOLD, DecisionAction, Effort, LaunchEnv, Member,
-    MemberError, MemberErrorKind, MemberKind, MemberState, MemberStatus, Message, MessageKind,
-    PermissionPreset, ProviderId, Room, RoomEvent, RoomEventKind, RoomState, RoutingDecision,
-    RoutingState, SessionId, SessionRowId, TurnEventKind, TurnId, TurnState, TurnTrigger,
+    ContextPolicy, ControlKind, DEFAULT_COMPACT_THRESHOLD, DecisionAction, Effort, LaunchEnv,
+    Member, MemberError, MemberErrorKind, MemberKind, MemberState, MemberStatus, Message,
+    MessageKind, PermissionPreset, ProviderId, Room, RoomEvent, RoomEventKind, RoomState,
+    RoutingDecision, RoutingState, SessionId, SessionRowId, TurnEventKind, TurnId, TurnState,
+    TurnTrigger,
 };
 use crate::store::{TurnRow, TurnUsage};
 
@@ -994,4 +995,50 @@ fn a_room_of_an_earlier_version_says_where_the_gate_starts() {
     assert!(
         legend.contains("Only the sender, the moderator and the human read a decision notice.")
     );
+}
+
+/// #459 (`docs/design-agent-view.md`, section 12, issue 1): a reader of the
+/// Markdown file sees each control action of the moderator in words. The
+/// keep text itself is never in the event.
+#[test]
+fn the_markdown_says_what_a_control_event_of_the_moderator_did() {
+    let mut export = export();
+    let cases = [
+        (
+            ControlKind::StopTurn,
+            false,
+            "asked to stop the turn of \"impl\".",
+        ),
+        (
+            ControlKind::Compact,
+            true,
+            "asked to compact the context of \"impl\". The moderator gave a text to keep.",
+        ),
+        (
+            ControlKind::Restart,
+            false,
+            "asked to restart \"impl\" with a handoff note.",
+        ),
+    ];
+    for (id, (action, keep, _)) in cases.iter().enumerate() {
+        export.events.push(room_event(
+            10 + i64::try_from(id).unwrap(),
+            2,
+            RoomEventKind::ModeratorControl {
+                member: MemberId::from("m-impl"),
+                by: MemberId::from("m-review"),
+                action: *action,
+                keep: *keep,
+            },
+        ));
+    }
+    let text = render(ExportFormat::Markdown, &export, &[]);
+    for (action, keep, meaning) in cases {
+        // The fields come in the order of the JSON object, by name.
+        let line = format!(
+            "room event: moderator\\_control, action {}, by \"review\", keep {keep}, member \"impl\". The moderator \"review\" {meaning}",
+            inline(&format!("\"{}\"", action.as_str()))
+        );
+        assert!(text.contains(&line), "{line}\n{text}");
+    }
 }
