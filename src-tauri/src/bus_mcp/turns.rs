@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::tokens::TokenTable;
+use super::tokens::{TokenTable, redact_json_texts};
 use super::tools::{
     TURN_BUDGET_BYTES, echo, hub_error, invalid, optional_integer, optional_string, parse_args,
     present, read,
@@ -221,13 +221,20 @@ pub(super) async fn read_turns(
         turns = pages.len(),
         "read_turns read the store"
     );
-    let limits = Limits::of(args.full);
-    let now = now_millis();
-    let built: Vec<Built> = pages
-        .iter()
-        .map(|page| Built::new(page, &limits, tokens, now))
-        .collect();
-    Ok(answer(target, &args, built))
+    let maker = Maker {
+        limits: Limits::of(args.full),
+        tokens,
+        now: now_millis(),
+        made: std::cell::Cell::new(0),
+    };
+    let answer = answer(target, &args, &pages, &maker);
+    tracing::debug!(
+        member = %member.member,
+        rows = pages.iter().map(|page| page.events.len()).sum::<usize>(),
+        made_bytes = maker.made.get(),
+        "read_turns made the answer"
+    );
+    Ok(answer)
 }
 
 /// The time now, in milliseconds since the Unix epoch. A clock before the
@@ -333,9 +340,14 @@ fn row_value(row: &TurnEventRow, limits: &Limits, tokens: &TokenTable) -> Value 
             json!({ "row": row.idx, "kind": kind, "text": text, "cut": cut })
         }
         TurnEventKind::ToolCall => {
-            // A tool input is its JSON text (section 5.2).
-            let input = payload.get("input").unwrap_or(&Value::Null).to_string();
-            let (input, cut) = redact_and_cut(tokens, &input, limits.field);
+            // A tool input is its JSON text (section 5.2). Each string of
+            // the value is redacted first, on a copy: in the JSON text an
+            // escape (`\u0001`) can join a token to a hex run that is too
+            // long for the check of `TokenTable::redact` (P3-1 of the review
+            // of PR #468). The text is redacted again before the cut.
+            let mut input = payload.get("input").cloned().unwrap_or(Value::Null);
+            redact_json_texts(&mut input, &|text| tokens.redact(text));
+            let (input, cut) = redact_and_cut(tokens, &input.to_string(), limits.field);
             json!({
                 "row": row.idx,
                 "kind": kind,
@@ -377,23 +389,26 @@ fn row_value(row: &TurnEventRow, limits: &Limits, tokens: &TokenTable) -> Value 
     }
 }
 
-/// One turn of the read, made into the JSON of the answer, with the size of
-/// its head and of each row.
-struct Built {
-    id: String,
-    /// The turn object with no `rows` (section 5.3).
-    head: Value,
-    head_size: usize,
-    /// The `idx`, the JSON and the size of each row, in row order.
-    rows: Vec<(u32, Value, usize)>,
+/// Makes the JSON of a head or of a row only when the choice of the answer
+/// needs it (P2-1 of the review of PR #468): a row that the answer does not
+/// give gets no redaction, no cut and no JSON.
+struct Maker<'a> {
+    limits: Limits,
+    tokens: &'a TokenTable,
+    now: UnixMillis,
+    /// The bytes of JSON of the rows that got their JSON. The rows of an
+    /// older turn that does not fit whole get their JSON only up to the
+    /// room that is left, so this is at most the budget and one row.
+    made: std::cell::Cell<usize>,
 }
 
-impl Built {
-    fn new(page: &TurnPage, limits: &Limits, tokens: &TokenTable, now: UnixMillis) -> Self {
+impl Maker<'_> {
+    /// The turn object with no `rows` (section 5.3), and its size.
+    fn head(&self, page: &TurnPage) -> (Value, usize) {
         let turn = &page.turn;
-        let end = turn.ended_at.unwrap_or(now);
+        let end = turn.ended_at.unwrap_or(self.now);
         let seconds = end.saturating_sub(turn.started_at).max(0) / 1000;
-        let input = tokens.redact(&turn.input);
+        let input = self.tokens.redact(&turn.input);
         let mut head = json!({
             "turn": turn.id.as_str(),
             "trigger": turn.trigger.as_str(),
@@ -402,42 +417,69 @@ impl Built {
             "new_session": page.session_start,
             "input_bytes": input.len(),
         });
-        if let Some(limit) = limits.input {
+        if let Some(limit) = self.limits.input {
             let (text, left) = cut(&input, limit);
             head["input"] = json!({ "text": text, "cut": left });
         }
-        let head_size = size_of(&head);
-        let rows = page
-            .events
-            .iter()
-            .map(|row| {
-                let value = row_value(row, limits, tokens);
-                let size = size_of(&value);
-                (row.idx, value, size)
-            })
-            .collect();
-        Self {
-            id: turn.id.as_str().to_owned(),
-            head,
-            head_size,
-            rows,
+        let size = size_of(&head);
+        (head, size)
+    }
+
+    /// The rows of `rows`, in the order of the iterator, while they fit in
+    /// `room` bytes. With `force`, the first row is given also when it does
+    /// not fit. The given rows (`idx` and JSON), their size, and `true` when
+    /// each row of `rows` is given. The first row that does not fit is the
+    /// last row that gets its JSON.
+    fn fit<'r>(
+        &self,
+        rows: impl Iterator<Item = &'r TurnEventRow>,
+        room: usize,
+        force: bool,
+    ) -> (Vec<(u32, Value)>, usize, bool) {
+        let mut given = Vec::new();
+        let mut used = 0;
+        for row in rows {
+            let value = row_value(row, &self.limits, self.tokens);
+            let size = size_of(&value);
+            self.made.set(self.made.get() + size);
+            if !(force && given.is_empty()) && used + size > room {
+                return (given, used, false);
+            }
+            used += size;
+            given.push((row.idx, value));
         }
-    }
-
-    /// The size of the head and each row.
-    fn whole(&self) -> usize {
-        self.head_size + self.rows.iter().map(|(_, _, size)| size).sum::<usize>()
-    }
-
-    /// The turn object of the answer with the rows of `range`.
-    fn with_rows(mut self, range: std::ops::Range<usize>) -> Value {
-        let rows: Vec<Value> = self.rows.drain(range).map(|(_, value, _)| value).collect();
-        self.head["rows"] = Value::Array(rows);
-        self.head
+        (given, used, true)
     }
 }
 
-/// A turn of the answer that does not have each of its rows.
+/// A turn of the answer.
+struct Given {
+    id: String,
+    /// The turn has no end yet.
+    running: bool,
+    /// The last row that the answer gives of this turn.
+    last_row: Option<u32>,
+    /// The turn object of the answer, with its rows.
+    value: Value,
+}
+
+impl Given {
+    /// `rows` in row order.
+    fn new(page: &TurnPage, mut head: Value, rows: Vec<(u32, Value)>) -> Self {
+        let last_row = rows.last().map(|(idx, _)| *idx);
+        head["rows"] = Value::Array(rows.into_iter().map(|(_, value)| value).collect());
+        Self {
+            id: page.turn.id.as_str().to_owned(),
+            running: page.turn.ended_at.is_none(),
+            last_row,
+            value: head,
+        }
+    }
+}
+
+/// A turn of the answer that does not have each row of the read. By
+/// construction the answer gives at least one row of it and leaves out at
+/// least one (P3-3 of the review of PR #468).
 struct Cut {
     turn: String,
     /// The rows of the read that the answer gives.
@@ -445,17 +487,15 @@ struct Cut {
     /// The rows of the read.
     rows: usize,
     /// Backward: the first row that the answer gives (the `to_row` of the
-    /// note). Forward: the first row that it does not give (the `from_row`
-    /// of the note).
+    /// note), so at least 1. Forward: the first row that it does not give
+    /// (the `from_row` of the note), after each given row.
     edge: u32,
 }
 
 /// The choice of turns and rows within the budget (section 5.3).
 struct Choice {
-    /// The turn objects, oldest first.
-    turns: Vec<Value>,
-    /// The turn IDs of the answer, oldest first.
-    ids: Vec<String>,
+    /// Oldest first.
+    turns: Vec<Given>,
     /// The turns of the read that the answer does not give.
     left_turns: usize,
     cut: Option<Cut>,
@@ -463,127 +503,96 @@ struct Choice {
 
 /// The newest turns: the newest turn, then each older turn while it fits
 /// whole. When the newest turn alone does not fit, its head and its last
-/// rows.
-fn choose_back(built: Vec<Built>) -> Choice {
-    let total = built.len();
-    let mut kept: Vec<Value> = Vec::new();
-    let mut ids: Vec<String> = Vec::new();
+/// rows. The work stops at the first head or row that does not fit.
+fn choose_back(pages: &[TurnPage], maker: &Maker<'_>) -> Choice {
+    let mut kept = Vec::new();
     let mut cut_of = None;
     let mut used = 0;
-    for (index, turn) in built.into_iter().rev().enumerate() {
-        let whole = turn.whole();
-        if used + whole <= TURN_BUDGET_BYTES {
-            used += whole;
-            ids.push(turn.id.clone());
-            let all = turn.rows.len();
-            kept.push(turn.with_rows(0..all));
-            continue;
+    for (index, page) in pages.iter().rev().enumerate() {
+        let (head, head_size) = maker.head(page);
+        if index > 0 && used + head_size > TURN_BUDGET_BYTES {
+            break;
         }
-        if index == 0 {
-            // The head and at least one row, then each earlier row that
-            // fits.
-            let mut size = turn.head_size;
-            let mut first = turn.rows.len();
-            while first > 0 {
-                let row = turn.rows[first - 1].2;
-                if first < turn.rows.len() && size + row > TURN_BUDGET_BYTES {
-                    break;
-                }
-                size += row;
-                first -= 1;
+        let room = TURN_BUDGET_BYTES.saturating_sub(used + head_size);
+        let (mut rows, size, complete) = maker.fit(page.events.iter().rev(), room, index == 0);
+        rows.reverse();
+        if !complete {
+            // Only the newest turn is cut. A row is left out, so the first
+            // given row is not the first row of the turn: its `idx` is at
+            // least 1.
+            if let (0, Some((edge, _))) = (index, rows.first()) {
+                cut_of = Some(Cut {
+                    turn: page.turn.id.as_str().to_owned(),
+                    given: rows.len(),
+                    rows: page.events.len(),
+                    edge: *edge,
+                });
+                kept.push(Given::new(page, head, rows));
             }
-            let rows = turn.rows.len();
-            let edge = turn.rows.get(first).map_or(0, |(idx, _, _)| *idx);
-            cut_of = Some(Cut {
-                turn: turn.id.clone(),
-                given: rows - first,
-                rows,
-                edge,
-            });
-            ids.push(turn.id.clone());
-            kept.push(turn.with_rows(first..rows));
+            break;
         }
-        break;
+        used += head_size + size;
+        kept.push(Given::new(page, head, rows));
     }
     kept.reverse();
-    ids.reverse();
     Choice {
-        left_turns: total - kept.len(),
+        left_turns: pages.len() - kept.len(),
         turns: kept,
-        ids,
         cut: cut_of,
     }
 }
 
 /// The turns forward in time: each turn while it fits whole. A turn that
-/// does not fit whole gives its head and its first rows, when at least one
-/// row fits (always for the first turn of the answer).
-fn choose_forward(built: Vec<Built>) -> Choice {
-    let total = built.len();
-    let mut kept: Vec<Value> = Vec::new();
-    let mut ids: Vec<String> = Vec::new();
+/// does not fit whole gives its head and its first rows when at least one
+/// row fits (always for the first turn of the answer), else it is left out
+/// whole. The work stops at the first head or row that does not fit.
+fn choose_forward(pages: &[TurnPage], maker: &Maker<'_>) -> Choice {
+    let mut kept = Vec::new();
     let mut cut_of = None;
     let mut used = 0;
-    for (index, turn) in built.into_iter().enumerate() {
-        let whole = turn.whole();
-        if used + whole <= TURN_BUDGET_BYTES {
-            used += whole;
-            ids.push(turn.id.clone());
-            let all = turn.rows.len();
-            kept.push(turn.with_rows(0..all));
-            continue;
+    for (index, page) in pages.iter().enumerate() {
+        let (head, head_size) = maker.head(page);
+        if index > 0 && used + head_size > TURN_BUDGET_BYTES {
+            break;
         }
-        let mut size = used + turn.head_size;
-        let mut end = 0;
-        while end < turn.rows.len() {
-            let row = turn.rows[end].2;
-            if (index > 0 || end > 0) && size + row > TURN_BUDGET_BYTES {
-                break;
+        let room = TURN_BUDGET_BYTES.saturating_sub(used + head_size);
+        let (rows, size, complete) = maker.fit(page.events.iter(), room, index == 0);
+        if !complete {
+            // The row after the given rows is the first row that does not
+            // fit: the next read starts at it.
+            if let (false, Some(next)) = (rows.is_empty(), page.events.get(rows.len())) {
+                cut_of = Some(Cut {
+                    turn: page.turn.id.as_str().to_owned(),
+                    given: rows.len(),
+                    rows: page.events.len(),
+                    edge: next.idx,
+                });
+                kept.push(Given::new(page, head, rows));
             }
-            size += row;
-            end += 1;
+            break;
         }
-        if end > 0 {
-            let rows = turn.rows.len();
-            let edge = turn.rows.get(end).map_or(0, |(idx, _, _)| *idx);
-            cut_of = Some(Cut {
-                turn: turn.id.clone(),
-                given: end,
-                rows,
-                edge,
-            });
-            ids.push(turn.id.clone());
-            kept.push(turn.with_rows(0..end));
-        }
-        break;
+        used += head_size + size;
+        kept.push(Given::new(page, head, rows));
     }
     Choice {
-        left_turns: total - kept.len(),
+        left_turns: pages.len() - kept.len(),
         turns: kept,
-        ids,
         cut: cut_of,
     }
 }
 
-/// The answer of section 5.2: the turns that fit, and `left_out` and a
-/// `note` with the complete next calls when a part is left out.
-fn answer(target: &Member, args: &Args, built: Vec<Built>) -> Value {
-    let asked = built.len();
+/// The answer of section 5.2: the turns that fit, `left_out` when a part is
+/// left out, and a `note` with the complete next calls when a part is left
+/// out or when the newest turn of the answer still runs (P1-1 of the review
+/// of PR #468).
+fn answer(target: &Member, args: &Args, pages: &[TurnPage], maker: &Maker<'_>) -> Value {
+    let read = pages.len();
     let forward = args.forward();
     let choice = if forward {
-        choose_forward(built)
+        choose_forward(pages, maker)
     } else {
-        choose_back(built)
+        choose_back(pages, maker)
     };
-    let mut result = json!({
-        "member": target.name,
-        "state": target.status.state.as_str(),
-        "turns": choice.turns,
-    });
-    let rows_left = choice.cut.as_ref().map_or(0, |cut| cut.rows - cut.given);
-    if choice.left_turns == 0 && rows_left == 0 {
-        return result;
-    }
     let call = |fields: String| {
         format!(
             "read_turns with member: \"{}\", {fields}{}",
@@ -593,10 +602,12 @@ fn answer(target: &Member, args: &Args, built: Vec<Built>) -> Value {
     };
     let given = choice.turns.len();
     let left = choice.left_turns;
+    let rows_left = choice.cut.as_ref().map_or(0, |cut| cut.rows - cut.given);
     let budget = format!("one answer holds at most about {TURN_BUDGET_BYTES} bytes of turns");
-    let note = match (&choice.cut, forward) {
+    let mut parts: Vec<String> = Vec::new();
+    match (&choice.cut, forward) {
         (Some(cut), false) => {
-            let mut note = format!(
+            parts.push(format!(
                 "the newest turn \"{turn}\" does not fit in one answer: the answer has its last \
                  {given_rows} of {rows} rows ({budget}). Call {call} for its earlier rows",
                 turn = cut.turn,
@@ -606,21 +617,20 @@ fn answer(target: &Member, args: &Args, built: Vec<Built>) -> Value {
                     "turn: \"{}\", from_row: 0, to_row: {}",
                     cut.turn, cut.edge
                 )),
-            );
+            ));
             if left > 0 {
-                note.push_str(&format!(
-                    ". Then call {} for the earlier turns",
+                parts.push(format!(
+                    "Then call {} for the earlier turns",
                     call(format!("before_turn: \"{}\", turns: {left}", cut.turn))
                 ));
             }
-            note
         }
         (Some(cut), true) => {
             let to_row = args
                 .to_row
                 .map(|to_row| format!(", to_row: {to_row}"))
                 .unwrap_or_default();
-            let mut note = format!(
+            parts.push(format!(
                 "the turn \"{turn}\" does not fit in one answer: the answer has its first \
                  {given_rows} of {rows} rows ({budget}). Call {call} for its next rows",
                 turn = cut.turn,
@@ -630,34 +640,67 @@ fn answer(target: &Member, args: &Args, built: Vec<Built>) -> Value {
                     "turn: \"{}\", from_row: {}{to_row}",
                     cut.turn, cut.edge
                 )),
-            );
+            ));
             if left > 0 {
-                note.push_str(&format!(
-                    ". Then call {} for the later turns",
+                parts.push(format!(
+                    "Then call {} for the later turns",
                     call(format!("after_turn: \"{}\", turns: {left}", cut.turn))
                 ));
             }
-            note
         }
-        (None, false) => {
-            let oldest = choice.ids.first().map_or("", String::as_str);
-            format!(
-                "the answer has the newest {given} of the {asked} turns that you asked for \
+        (None, false) if left > 0 => {
+            let oldest = choice.turns.first().map_or("", |turn| turn.id.as_str());
+            parts.push(format!(
+                "the answer has the newest {given} of the {read} turns that this call read \
                  ({budget}). Call {} for the earlier turns",
                 call(format!("before_turn: \"{oldest}\", turns: {left}"))
-            )
+            ));
         }
-        (None, true) => {
-            let newest = choice.ids.last().map_or("", String::as_str);
-            format!(
-                "the answer has the first {given} of the {asked} turns that you asked for \
+        (None, true) if left > 0 => {
+            let newest = choice.turns.last().map_or("", |turn| turn.id.as_str());
+            parts.push(format!(
+                "the answer has the first {given} of the {read} turns that this call read \
                  ({budget}). Call {} for the later turns",
                 call(format!("after_turn: \"{newest}\", turns: {left}"))
-            )
+            ));
         }
-    };
-    result["left_out"] = json!({ "turns": left, "rows": rows_left });
-    result["note"] = json!(note);
+        (None, _) => {}
+    }
+    // The newest turn of the answer still runs, and the answer gives each
+    // of its rows up to now (a forward cut and the later turns of a forward
+    // read have their own call, and a call with `to_row` asked for a
+    // closed range). The note gives the call that reads its next rows, so
+    // that `after_turn` never hides them (section 5.3).
+    let newest_open = !forward || (choice.cut.is_none() && left == 0);
+    if let Some(newest) = choice.turns.last()
+        && newest.running
+        && newest_open
+        && args.to_row.is_none()
+    {
+        let from_row = newest
+            .last_row
+            .map_or(if forward { args.from_row } else { 0 }, |row| {
+                row.saturating_add(1)
+            });
+        parts.push(format!(
+            "the turn \"{turn}\" still runs: its state is running. Call {next} for its next rows. \
+             When an answer shows that this turn has ended, call {later} for the later turns",
+            turn = newest.id,
+            next = call(format!("turn: \"{}\", from_row: {from_row}", newest.id)),
+            later = call(format!("after_turn: \"{}\"", newest.id)),
+        ));
+    }
+    let mut result = json!({
+        "member": target.name,
+        "state": target.status.state.as_str(),
+        "turns": choice.turns.into_iter().map(|turn| turn.value).collect::<Vec<_>>(),
+    });
+    if left > 0 || rows_left > 0 {
+        result["left_out"] = json!({ "turns": left, "rows": rows_left });
+    }
+    if !parts.is_empty() {
+        result["note"] = json!(parts.join(". "));
+    }
     result
 }
 
@@ -712,10 +755,10 @@ mod tests {
         )
     }
 
-    fn permission(tool: &str) -> Row {
+    fn permission(tool: &str, decision: &str, by: &str) -> Row {
         (
             TurnEventKind::Permission,
-            json!({ "approval": "a-1", "tool": tool, "decision": "denied", "by": "app" }),
+            json!({ "approval": "a-1", "tool": tool, "decision": decision, "by": by }),
         )
     }
 
@@ -778,6 +821,24 @@ mod tests {
                     .unwrap();
             }
             id
+        }
+
+        /// Adds a row to a turn.
+        async fn append(&self, turn: &TurnId, idx: u32, (kind, payload): Row) {
+            self.store()
+                .supervisor()
+                .append_turn_event(turn, idx, kind, &payload)
+                .await
+                .unwrap();
+        }
+
+        /// Ends a turn as `completed`.
+        async fn end(&self, turn: &TurnId) {
+            self.store()
+                .supervisor()
+                .end_turn(turn, StopReason::Completed, None)
+                .await
+                .unwrap();
         }
 
         /// `read_turns` as the moderator `lead`.
@@ -857,9 +918,34 @@ mod tests {
         ids.iter().map(|id| id.as_str().to_owned()).collect()
     }
 
-    /// The calls of a note: each `read_turns with <fields> for`, as JSON
-    /// arguments.
+    /// The note without its part for a turn that still runs, and that
+    /// part.
+    fn split_running(note: &str) -> (&str, Option<&str>) {
+        match note.find(" still runs: ") {
+            None => (note, None),
+            Some(at) => {
+                let start = note[..at].rfind("the turn \"").unwrap();
+                (&note[..start], Some(&note[start..]))
+            }
+        }
+    }
+
+    /// The calls of a note, but the part for a turn that still runs: each
+    /// `read_turns with <fields> for`, as JSON arguments.
     fn note_calls(note: &str) -> Vec<Value> {
+        calls_of(split_running(note).0)
+    }
+
+    /// The two calls of the part of a note for a turn that still runs: the
+    /// call for its next rows, and the call for the later turns.
+    fn running_calls(note: &str) -> Option<(Value, Value)> {
+        let mut calls = calls_of(split_running(note).1?);
+        assert_eq!(calls.len(), 2, "{note}");
+        let later = calls.pop().unwrap();
+        Some((calls.pop().unwrap(), later))
+    }
+
+    fn calls_of(note: &str) -> Vec<Value> {
         let mut calls = Vec::new();
         let mut rest = note;
         while let Some(start) = rest.find("read_turns with ") {
@@ -899,6 +985,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .clone();
+            assert!(size_of(&head) <= MAX_HEAD_BYTES, "{}", size_of(&head));
             used += size_of(&head);
             count += 1 + turn_rows.len();
             assert_eq!(head.get("input").is_some(), full, "{head}");
@@ -906,6 +993,7 @@ mod tests {
                 assert!(json_len(input["text"].as_str().unwrap()) <= FULL_FIELD_BYTES);
             }
             for row in &turn_rows {
+                assert!(size_of(row) <= MAX_ROW_BYTES, "{}", size_of(row));
                 used += size_of(row);
                 let limit = match (row["kind"].as_str().unwrap(), full) {
                     (_, true) => FULL_FIELD_BYTES,
@@ -952,8 +1040,18 @@ mod tests {
             match answer.get("note") {
                 None => assert!(answer.get("left_out").is_none(), "{answer}"),
                 Some(note) => {
-                    let next = note_calls(note.as_str().unwrap());
-                    assert!(!next.is_empty(), "{note}");
+                    let note = note.as_str().unwrap();
+                    let next = note_calls(note);
+                    // `left_out` comes with each call for a part that is
+                    // left out.
+                    assert_eq!(answer.get("left_out").is_some(), !next.is_empty(), "{note}");
+                    // The call for the next rows of a turn that still runs
+                    // is checked, not followed: the turn does not grow here.
+                    if let Some((running, _)) = running_calls(note) {
+                        check_running(&answer, &running);
+                    } else {
+                        assert!(!next.is_empty(), "{note}");
+                    }
                     for call in next {
                         assert_eq!(call.get("detail").is_some(), full, "{note}");
                         calls.push_back(call);
@@ -964,6 +1062,18 @@ mod tests {
         let unique: HashSet<&(String, u64)> = seen.iter().collect();
         assert_eq!(unique.len(), seen.len(), "no row comes two times");
         (seen, largest)
+    }
+
+    /// The call for the next rows of a turn that still runs names the
+    /// newest turn of the answer, which is running, and the row after its
+    /// last given row.
+    fn check_running(answer: &Value, running: &Value) {
+        let newest = answer["turns"].as_array().unwrap().last().unwrap();
+        assert_eq!(newest["state"], "running", "{answer}");
+        assert_eq!(running["turn"], newest["turn"], "{answer}");
+        if let Some(last) = row_numbers(newest).last() {
+            assert_eq!(running["from_row"], last + 1, "{answer}");
+        }
     }
 
     /// Each (turn, row) of `turns`, which have `rows` rows each.
@@ -1286,7 +1396,7 @@ mod tests {
             text("I run the tests."),
             tool_call("toolu_1", "Bash", json!({"command": "cargo test"})),
             tool_result("toolu_1", false, "1 failed"),
-            permission("Bash"),
+            permission("Bash", "denied", "app"),
             steered("stop and report"),
             error("the CLI said no"),
         ];
@@ -1471,6 +1581,18 @@ mod tests {
             given[0],
             20 - given.len()
         )));
+        // The note counts the turns that the call read, not its `turns`.
+        let answer = room
+            .ok(json!({"member": "impl", "before_turn": turns[5].0.as_str(), "turns": 20, "detail": "full"}))
+            .await;
+        let given = turn_ids(&answer).len();
+        assert!(given < 5);
+        assert!(
+            answer["note"].as_str().unwrap().starts_with(&format!(
+                "the answer has the newest {given} of the 5 turns that this call read"
+            )),
+            "{answer}"
+        );
     }
 
     /// A newest turn that does not fit gives its head and its last rows,
@@ -1504,6 +1626,14 @@ mod tests {
                 json!({"member": "impl", "before_turn": id.as_str(), "turns": 1, "detail": "full"}),
             ]
         );
+        // The long turn still runs: the note also gives its next rows.
+        assert_eq!(
+            running_calls(answer["note"].as_str().unwrap()),
+            Some((
+                json!({"member": "impl", "turn": id.as_str(), "from_row": 12, "detail": "full"}),
+                json!({"member": "impl", "after_turn": id.as_str(), "detail": "full"}),
+            ))
+        );
         let (seen, _) = follow(&room, json!({"member": "impl", "detail": "full"}), true).await;
         assert_eq!(seen.into_iter().collect::<HashSet<_>>(), each_row(&all));
 
@@ -1531,6 +1661,158 @@ mod tests {
             seen.into_iter().collect::<HashSet<_>>(),
             each_row(&all[1..])
         );
+    }
+
+    /// P1-1 of the review of PR #468: a turn that still runs. The answer
+    /// gives its state and a note with the call for its next rows. The
+    /// turn gets rows 2 to 4 and ends; the call of the note gives each new
+    /// row once and the end, and `after_turn` then gives the later turns.
+    #[tokio::test]
+    async fn the_note_of_a_turn_that_still_runs_reads_its_next_rows() {
+        let room = Room::new().await;
+        let older = room.turn("older", &[text("done")], true).await;
+        let id = room.turn("now", &[text("r0"), text("r1")], false).await;
+        for detail in ["brief", "full"] {
+            let answer = room.ok(json!({"member": "impl", "detail": detail})).await;
+            assert_eq!(turn_ids(&answer), strings(&[older.clone(), id.clone()]));
+            let newest = &answer["turns"][1];
+            assert_eq!(newest["state"], "running");
+            assert_eq!(row_numbers(newest), [0, 1]);
+            assert!(answer.get("left_out").is_none(), "{answer}");
+            let note = answer["note"].as_str().unwrap();
+            assert!(note_calls(note).is_empty(), "{note}");
+            let detail_field = if detail == "full" {
+                json!("full")
+            } else {
+                Value::Null
+            };
+            let with_detail = |mut call: Value| {
+                if !detail_field.is_null() {
+                    call["detail"] = detail_field.clone();
+                }
+                call
+            };
+            assert_eq!(
+                running_calls(note),
+                Some((
+                    with_detail(json!({"member": "impl", "turn": id.as_str(), "from_row": 2})),
+                    with_detail(json!({"member": "impl", "after_turn": id.as_str()})),
+                )),
+                "{note}"
+            );
+        }
+        let note = room.ok(json!({"member": "impl"})).await["note"].clone();
+        let (next, later) = running_calls(note.as_str().unwrap()).unwrap();
+        for idx in 2..5 {
+            room.append(&id, idx, text(&format!("r{idx}"))).await;
+        }
+        room.end(&id).await;
+        let answer = room.ok(next).await;
+        assert_eq!(turn_ids(&answer), [id.as_str()]);
+        assert_eq!(answer["turns"][0]["state"], "completed");
+        assert_eq!(row_numbers(&answer["turns"][0]), [2, 3, 4]);
+        assert!(answer.get("note").is_none() && answer.get("left_out").is_none());
+        let newer = room.turn("newer", &[text("n0")], true).await;
+        let answer = room.ok(later).await;
+        assert_eq!(turn_ids(&answer), [newer.as_str()]);
+        assert!(answer.get("note").is_none());
+    }
+
+    /// A turn that still runs and gets no new row: each answer gives the
+    /// same valid call, and after the end of the turn the answer has no
+    /// note. A turn with no row at all gets `from_row: 0`.
+    #[tokio::test]
+    async fn a_turn_that_still_runs_with_no_new_row_gives_the_same_valid_call() {
+        let room = Room::new().await;
+        let empty = room.turn("no rows yet", &[], false).await;
+        let answer = room.ok(json!({"member": "impl"})).await;
+        let (next, _) = running_calls(answer["note"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            next,
+            json!({"member": "impl", "turn": empty.as_str(), "from_row": 0})
+        );
+        room.end(&empty).await;
+
+        let id = room.turn("now", &[text("r0"), text("r1")], false).await;
+        let answer = room
+            .ok(json!({"member": "impl", "after_turn": empty.as_str()}))
+            .await;
+        let (mut next, _) = running_calls(answer["note"].as_str().unwrap()).unwrap();
+        assert_eq!(next["from_row"], 2);
+        for _ in 0..3 {
+            let answer = room.ok(next.clone()).await;
+            assert_eq!(answer["turns"][0]["state"], "running");
+            assert_eq!(row_numbers(&answer["turns"][0]), Vec::<u64>::new());
+            let (again, _) = running_calls(answer["note"].as_str().unwrap()).unwrap();
+            assert_eq!(again, next);
+            next = again;
+        }
+        room.end(&id).await;
+        let answer = room.ok(next).await;
+        assert_eq!(answer["turns"][0]["state"], "completed");
+        assert_eq!(row_numbers(&answer["turns"][0]), Vec::<u64>::new());
+        assert!(answer.get("note").is_none(), "{answer}");
+        // A call with `to_row` asks for a closed range: no note.
+        let other = room.turn("again", &[text("r0")], false).await;
+        let answer = room
+            .ok(json!({"member": "impl", "turn": other.as_str(), "to_row": 1}))
+            .await;
+        assert!(answer.get("note").is_none(), "{answer}");
+    }
+
+    /// P2-1 of the review of PR #468: the rows that the answer cannot give
+    /// get no JSON. 20 turns of 50 tool calls with inputs of 20 KB (about
+    /// 20 MB): the rows that get their JSON have at most the budget and one
+    /// row of JSON, not the JSON of each row of the read.
+    #[tokio::test]
+    async fn the_work_stops_at_the_budget() {
+        let room = Room::new().await;
+        let rows: Vec<Row> = (0..50)
+            .map(|index| {
+                tool_call(
+                    &format!("c{index}"),
+                    "Write",
+                    json!({ "x": "v".repeat(20_000) }),
+                )
+            })
+            .collect();
+        for _ in 0..20 {
+            room.turn("input", &rows, true).await;
+        }
+        let target = &room.fixture.implementer;
+        for (args, cursor) in [
+            (json!({"member": "impl", "turns": 20}), TurnCursor::Newest),
+            (
+                json!({"member": "impl", "turns": 20, "detail": "full"}),
+                TurnCursor::Newest,
+            ),
+        ] {
+            let args = Args::parse(args).unwrap();
+            let pages = room
+                .store()
+                .turns_from(&target.id, &cursor, 20, 0, None)
+                .await
+                .unwrap();
+            let maker = Maker {
+                limits: Limits::of(args.full),
+                tokens: &room.fixture.tokens,
+                now: now_millis(),
+                made: std::cell::Cell::new(0),
+            };
+            let answer = answer(target, &args, &pages, &maker);
+            let given: usize = answer["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|turn| row_numbers(turn).len())
+                .sum();
+            assert!(given > 0 && given < 1000);
+            assert!(
+                maker.made.get() <= TURN_BUDGET_BYTES + MAX_ROW_BYTES,
+                "{} bytes made, {given} rows given",
+                maker.made.get()
+            );
+        }
     }
 
     /// The property of section 5.3 over many sizes, texts and turn counts,
@@ -1640,7 +1922,10 @@ mod tests {
             tool_result("c", true, &at_cut(BRIEF_FIELD_BYTES)),
             error(&path),
             error(&at_cut(FULL_FIELD_BYTES)),
-            permission(&format!("tool {token}")),
+            permission(&format!("tool {token}"), &token, &format!("by {token}")),
+            // In JSON text the control character is `\u0001`: four more hex
+            // characters before the token (P3-1 of the review of PR #468).
+            tool_call("c", "Write", json!({ "k": format!("\u{1}{token}abcde") })),
         ];
         // The turn input: the two forms, then a token at the cut of the
         // input (with no redaction first).
@@ -1669,6 +1954,9 @@ mod tests {
             assert_eq!(rows[6]["id"], "<token>");
             assert_eq!(rows[6]["name"], "tool <token>");
             assert_eq!(rows[12]["tool"], "tool <token>");
+            assert_eq!(rows[12]["decision"], "<token>");
+            assert_eq!(rows[12]["by"], "by <token>");
+            assert_eq!(rows[13]["input"], "{\"k\":\"\\u0001<token>abcde\"}");
             if detail == "full" {
                 let given = answer["turns"][0]["input"]["text"].as_str().unwrap();
                 assert!(given.starts_with("bare <token> end url "), "{given}");
