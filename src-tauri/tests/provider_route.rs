@@ -1072,8 +1072,19 @@ async fn turning_the_opt_in_off_ends_the_key_route_after_the_running_turn() {
     let (room, member) = h.room(&core).await;
     assert_eq!(h.fake.creates(&member).last().unwrap().route, Route::ApiKey);
     assert_eq!(route_changes(&h.sink, &member), [Route::ApiKey]);
-    // A turn runs on the key.
+    // A turn runs on the key. The state `running` is written before the
+    // actor calls `prompt` of the driver: wait also for the prompt of this
+    // message, so that `before` counts it (issue #456). Else `prompt` can
+    // come after `before`, and the count looks like a turn after the
+    // command.
     post(&core, &room, "the long task").await;
+    eventually(&h.sink, "the prompt of the long task", async || {
+        h.fake
+            .calls(&member)
+            .iter()
+            .any(|call| matches!(call, FakeCall::Prompt(text) if text.contains("the long task")))
+    })
+    .await;
     wait_state(&h.sink, &core, &room, MemberState::Running).await;
     let before = prompts(&h.fake, &member);
 

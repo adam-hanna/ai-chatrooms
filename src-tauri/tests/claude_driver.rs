@@ -2147,7 +2147,10 @@ async fn a_broken_stdin_at_a_prompt_gives_exited() {
 
 /// The session ends at the exit of the process, not at the end of stdout: a
 /// process that the CLI started keeps a copy of stdout and stderr (review of
-/// PR #125, P2-1). The orphan sleeps 2 s; the events come well before.
+/// PR #125, P2-1). The orphan sleeps 3 s; the events come well before. The
+/// fake records the pid of the orphan as the system knows it: on Windows a
+/// pid of the shell of Git for Windows can be the pid of another process
+/// (issue #456).
 #[tokio::test]
 async fn the_exit_ends_the_session_also_when_an_orphan_holds_stdout() {
     let rig = Rig::new().await;
