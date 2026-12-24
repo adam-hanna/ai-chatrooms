@@ -147,8 +147,12 @@ pub struct ExitInfo {
 /// An error of the process module.
 #[derive(Debug, thiserror::Error)]
 pub enum ProcessError {
-    /// The child did not start.
-    #[error("cannot start {program}: {source}")]
+    /// The child did not start. The text shows the home directory as `~`
+    /// ([`crate::logging::shown_path`]).
+    #[error(
+        "cannot start {}: {source}",
+        crate::logging::shown_path(std::path::Path::new(program))
+    )]
     Spawn {
         program: String,
         #[source]
@@ -165,8 +169,178 @@ pub enum ProcessError {
     /// issue #68 finishes in the files that it owns.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
+    /// The working directory of a member cannot be used (issue #471). The
+    /// supervisor checks it before each start and resume
+    /// ([`check_working_directory`]). `folder` shows the home directory as
+    /// `~` ([`crate::logging::shown_path`]).
+    #[error("{}", problem.text(folder))]
+    WorkingDirectory {
+        folder: String,
+        problem: DirectoryProblem,
+    },
+}
+
+/// Why a working directory cannot be used ([`ProcessError::WorkingDirectory`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryProblem {
+    /// No file or folder has the path.
+    Missing,
+    /// The path is a file, not a folder.
+    NotADirectory,
+    /// The app has no permission to open the folder, or a folder above it.
+    NoPermission,
+}
+
+impl DirectoryProblem {
+    fn text(self, folder: &str) -> String {
+        match self {
+            Self::Missing => format!("the working directory {folder} does not exist"),
+            Self::NotADirectory => format!("the working directory {folder} is not a folder"),
+            Self::NoPermission => {
+                format!("cannot open the working directory {folder}: no permission")
+            }
+        }
+    }
+}
+
+/// Checks that `cwd` is a folder that the app can open (issue #471).
+///
+/// When the working directory is missing, the OS gives "No such file or
+/// directory" for the start of the CLI, as for a missing program, and the
+/// text then names the CLI. This check comes first, so that the error names
+/// the folder. Another error of the check goes on to the start, which
+/// reports it. A folder that goes away after the check gives the error of
+/// the start.
+///
+/// # Errors
+///
+/// Returns [`ProcessError::WorkingDirectory`].
+pub async fn check_working_directory(cwd: &std::path::Path) -> Result<(), ProcessError> {
+    use std::io::ErrorKind;
+    let problem = match tokio::fs::metadata(cwd).await {
+        Ok(metadata) if !metadata.is_dir() => Some(DirectoryProblem::NotADirectory),
+        // The CLI reads its working directory, so the folder must open.
+        Ok(_) => match tokio::fs::read_dir(cwd).await {
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                Some(DirectoryProblem::NoPermission)
+            }
+            _ => None,
+        },
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => Some(DirectoryProblem::Missing),
+            ErrorKind::PermissionDenied => Some(DirectoryProblem::NoPermission),
+            _ => None,
+        },
+    };
+    match problem {
+        Some(problem) => Err(ProcessError::WorkingDirectory {
+            folder: crate::logging::shown_path(cwd),
+            problem,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// The time that `stop` waits after the graceful signal, for a normal quit and
 /// for the signal handlers (`docs/design.md`, section 4.5).
 pub const QUIT_GRACE: Duration = Duration::from_secs(3);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn problem_of(cwd: &std::path::Path) -> Option<DirectoryProblem> {
+        match check_working_directory(cwd).await {
+            Ok(()) => None,
+            Err(ProcessError::WorkingDirectory { folder, problem }) => {
+                assert_eq!(folder, crate::logging::shown_path(cwd));
+                Some(problem)
+            }
+            Err(error) => panic!("another error: {error:?}"),
+        }
+    }
+
+    /// Issue #471: each problem of a working directory gives its own error,
+    /// and the text names the folder.
+    #[tokio::test]
+    async fn the_check_of_the_working_directory_names_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(problem_of(dir.path()).await, None);
+        let gone = dir.path().join("gone-folder");
+        assert_eq!(problem_of(&gone).await, Some(DirectoryProblem::Missing));
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            problem_of(&file).await,
+            Some(DirectoryProblem::NotADirectory)
+        );
+        assert_eq!(
+            problem_of(&file.join("below")).await,
+            Some(DirectoryProblem::Missing)
+        );
+        let folder = |path: &std::path::Path| crate::logging::shown_path(path);
+        let text = |cwd: &std::path::Path, problem| {
+            ProcessError::WorkingDirectory {
+                folder: folder(cwd),
+                problem,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            text(&gone, DirectoryProblem::Missing),
+            format!("the working directory {} does not exist", folder(&gone))
+        );
+        assert_eq!(
+            text(&file, DirectoryProblem::NotADirectory),
+            format!("the working directory {} is not a folder", folder(&file))
+        );
+        assert_eq!(
+            text(&gone, DirectoryProblem::NoPermission),
+            format!(
+                "cannot open the working directory {}: no permission",
+                folder(&gone)
+            )
+        );
+    }
+
+    /// Issue #471: a folder that the app cannot open gives `NoPermission`,
+    /// not the error of the start of the CLI.
+    #[tokio::test]
+    async fn a_folder_with_no_permission_gives_no_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        if platform::set_mode(&locked, 0o000).is_err() || std::fs::read_dir(&locked).is_ok() {
+            // No such mode on this system, or the user of the test can open
+            // each folder (root).
+            let _ = platform::set_mode(&locked, 0o700);
+            eprintln!("skipped: the folder still opens");
+            return;
+        }
+        let below = locked.join("below");
+        let got = (problem_of(&locked).await, problem_of(&below).await);
+        platform::set_mode(&locked, 0o700).unwrap();
+        assert_eq!(
+            got,
+            (
+                Some(DirectoryProblem::NoPermission),
+                Some(DirectoryProblem::NoPermission)
+            )
+        );
+    }
+
+    #[test]
+    fn the_spawn_error_shows_the_home_as_a_tilde() {
+        let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+            return;
+        };
+        let program = std::path::Path::new(&home).join("bin").join("cli");
+        let error = ProcessError::Spawn {
+            program: program.display().to_string(),
+            source: std::io::Error::from(std::io::ErrorKind::NotFound),
+        };
+        let text = error.to_string();
+        assert!(text.starts_with("cannot start ~/"), "{text}");
+        assert!(!text.contains(&*home.to_string_lossy()), "{text}");
+    }
+}
