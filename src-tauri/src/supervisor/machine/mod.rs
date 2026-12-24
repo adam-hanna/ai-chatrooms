@@ -1004,22 +1004,7 @@ impl fmt::Debug for SafeIds<'_> {
 
 /// The name of a `DriverError` variant, with no text of the error.
 pub fn driver_error_name(error: &DriverError) -> &'static str {
-    match error {
-        DriverError::Unsupported(_) => "Unsupported",
-        DriverError::LoginNeeded(_) => "LoginNeeded",
-        DriverError::StartCheck { .. } => "StartCheck",
-        DriverError::InvalidConfig(_) => "InvalidConfig",
-        DriverError::NoSession => "NoSession",
-        DriverError::UnknownSession(_) => "UnknownSession",
-        DriverError::TurnRunning => "TurnRunning",
-        DriverError::Protocol(_) => "Protocol",
-        DriverError::Timeout(_) => "Timeout",
-        DriverError::Exited { .. } => "Exited",
-        DriverError::Process(_) => "Process",
-        DriverError::RestartNeeded(_) => "RestartNeeded",
-        DriverError::SessionBusy(_) => "SessionBusy",
-        DriverError::NotSteerable(_) => "NotSteerable",
-    }
+    error.variant_name()
 }
 
 /// A `DriverError` for `Debug` and `Log` texts: the variant and the values
@@ -1519,10 +1504,10 @@ fn definite_launch_error(error: &DriverError) -> Option<MemberErrorKind> {
         // crash, so no automatic restart uses an attempt on it. Retry
         // resumes the same session again (`docs/design-m3.md`, section 9.3).
         DriverError::SessionBusy(_) => Some(MemberErrorKind::SessionBusy),
-        // #471: the working folder of the member does not exist. A restart
-        // cannot help, so no automatic restart uses an attempt on it.
-        DriverError::Process(crate::process::ProcessError::NoWorkingFolder { .. }) => {
-            Some(MemberErrorKind::FolderMissing)
+        // #471: the working directory of the member cannot be used. A
+        // restart cannot help, so no automatic restart uses an attempt on it.
+        DriverError::Process(crate::process::ProcessError::WorkingDirectory { .. }) => {
+            Some(MemberErrorKind::WorkingDirectoryFailed)
         }
         DriverError::NoSession
         | DriverError::UnknownSession(_)
@@ -6587,8 +6572,9 @@ mod tests {
                 }),
                 DriverError::Process(ProcessError::Io(std::io::Error::other(token))),
                 DriverError::Process(ProcessError::NotImplemented(leak(token))),
-                DriverError::Process(ProcessError::NoWorkingFolder {
+                DriverError::Process(ProcessError::WorkingDirectory {
                     folder: token.to_owned(),
+                    problem: crate::process::DirectoryProblem::Missing,
                 }),
             ]
         }

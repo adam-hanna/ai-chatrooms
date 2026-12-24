@@ -156,7 +156,7 @@ use crate::model::{
     Effort, InputId, MemberId, MessageKind, PermissionId, PermissionPreset, ProjectFile,
     ProviderId, Route, Seq, SessionId, TurnId,
 };
-use crate::process::{ProcessError, ProcessSpawner};
+use crate::process::ProcessSpawner;
 use crate::state::{CoreToken, WeakCoreToken};
 
 /// The one model of the fake driver. `start` and `resume` refuse any other
@@ -175,9 +175,6 @@ pub enum FakeStart {
     StartCheck(StartCheck),
     /// Never returns. The supervisor must drop the future (its time limit).
     Hang,
-    /// Returns `ProcessError::NoWorkingFolder` for the working folder of the
-    /// launch, as a real driver does when the folder does not exist (#471).
-    FolderMissing,
 }
 
 /// What `resume` does.
@@ -2020,9 +2017,6 @@ impl FakeDriver {
                 message: "the fake start check failed".to_owned(),
             }),
             FakeStart::Hang => std::future::pending().await,
-            FakeStart::FolderMissing => Err(DriverError::Process(ProcessError::NoWorkingFolder {
-                folder: crate::logging::shown_path(&cfg.cwd),
-            })),
         }
     }
 

@@ -1188,6 +1188,43 @@ async fn a_slow_answer_inside_the_limit_works_and_stderr_noise_does_not_block() 
     assert!(!text.contains(TOKEN), "the token is in the log");
 }
 
+/// Issue #471: the WARN line of a failed start names the working directory
+/// (home as `~`) and the kind of the error. The text of the error (here the
+/// error of the spawn, with the path of the CLI) goes only to debug.
+#[tokio::test]
+async fn a_failed_start_logs_the_folder_and_the_kind_and_the_text_only_at_debug() {
+    let rig = Rig::new().await;
+    let logs = ai_chatrooms::logging::capture(tracing::Level::DEBUG);
+    let (mut driver, _events) = rig.driver("normal").await;
+    let gone = rig.dir.path().join("gone-folder");
+    let error = driver.start(&cfg(&gone)).await.unwrap_err();
+    assert!(error.to_string().contains("cannot start"), "{error}");
+    let text = logs.text();
+    let folder = format!("folder={}", ai_chatrooms::logging::shown_path(&gone));
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("claude: the start failed"))
+        .collect();
+    assert!(
+        lines.iter().any(|line| line.contains(" WARN ")
+            && line.contains(&folder)
+            && line.contains("kind=Process")),
+        "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains(" DEBUG ") && line.contains("cannot start")),
+        "{text}"
+    );
+    for line in text.lines().filter(|line| line.contains("cannot start")) {
+        assert!(
+            line.contains(" DEBUG "),
+            "the error text above debug: {line}"
+        );
+    }
+}
+
 /// A CLI that never answers: the wait has a limit. The limit is short and
 /// real: the process layer writes its record to SQLite at a spawn, and a
 /// paused clock would end the waits of the database pool. The test checks

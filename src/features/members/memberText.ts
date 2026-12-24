@@ -254,9 +254,9 @@ export function errorHint(kind: MemberErrorKind): string {
       // #371: the message of the core says the cause (no credit, or a key
       // that the provider refused) and names the provider.
       return "Add credit at the provider, store a valid key, or log in with your subscription. Then click Retry. To stop using the key, turn off Use my API key in Settings, Providers.";
-    case "folder_missing":
-      // #471: the message of the core names the folder.
-      return "The working folder of the agent does not exist. Make the folder again, then click Retry. Or remove the agent and add it again with a folder that exists.";
+    case "working_directory_failed":
+      // #471: the message of the core names the folder and the cause.
+      return "Make the working directory again, or give the app access to it. Then click Retry. Or remove the agent.";
     case "other":
       return "Click Retry to try again.";
     default:

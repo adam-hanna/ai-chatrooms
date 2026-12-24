@@ -814,6 +814,9 @@ struct Config {
     wall: Option<Arc<WallManual>>,
     /// The worktree step of the start. `None`: git.
     workspace: Option<Arc<dyn Workspace>>,
+    /// Do not make the folder of the repository (#471: a missing working
+    /// directory at the start of the core).
+    no_repo: bool,
 }
 
 struct Harness {
@@ -849,7 +852,9 @@ impl Harness {
     async fn start(config: Config) -> Self {
         let dir = config.dir.unwrap_or_else(|| tempfile::tempdir().unwrap());
         let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
+        if !config.no_repo {
+            std::fs::create_dir_all(&repo).unwrap();
+        }
         // The store stamps its rows with the wall clock of the hub: one time
         // source for the hub and the rows.
         let path = dir.path().join(DATABASE_FILE);
@@ -2190,31 +2195,13 @@ async fn each_start_error_gives_its_member_error() {
             },
             MemberErrorKind::LoginNeeded,
         ),
-        (
-            // #471: the working folder of the member does not exist.
-            "folder",
-            FakeScript {
-                starts: vec![FakeStart::FolderMissing],
-                ..FakeScript::default()
-            },
-            MemberErrorKind::FolderMissing,
-        ),
     ];
     for (name, script, kind) in cases {
         let h = Harness::start(config_for(name, script)).await;
         let (_, ids) = h.room(&[name]).await;
         let member = &ids[name];
         h.wait_state(member, MemberState::Error).await;
-        let error = h.status(member).await.error.unwrap();
-        assert_eq!(error.kind, kind, "{name}");
-        if kind == MemberErrorKind::FolderMissing {
-            assert!(
-                error.message.contains("the working folder")
-                    && error.message.contains("does not exist"),
-                "{}",
-                error.message
-            );
-        }
+        assert_eq!(h.status(member).await.error.unwrap().kind, kind, "{name}");
         // The driver is shut down and the token revoked.
         h.eventually("the revoke", async || h.bus.revoked(member) == 1)
             .await;
@@ -2407,6 +2394,55 @@ async fn resume_that_returns_unknown_session_ends_the_row_and_starts() {
     let seq = h.post(&room.id, "a", "after").await;
     h.wait_delivery(&room.id, seq, &a, DeliveryState::Done)
         .await;
+    h.finish().await;
+}
+
+/// Issue #471 (the case of the owner): at the start of the app, the
+/// working directory of a member with a session is gone. The resume stops
+/// with `WorkingDirectoryFailed` and a text that names the folder, before a
+/// driver exists. The messages wait. After the folder is made again, Retry
+/// resumes the same session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_at_the_start_in_a_missing_folder_gives_working_directory_failed() {
+    let h = Harness::new().await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = ids["a"].clone();
+    h.wait_state(&a, MemberState::Idle).await;
+    let old = h
+        .store
+        .supervisor()
+        .open_session_of(&a)
+        .await
+        .unwrap()
+        .unwrap();
+    let repo = h.repo.clone();
+    let dir = h.finish().await;
+    std::fs::remove_dir_all(&repo).unwrap();
+    let h = Harness::start(Config {
+        dir: Some(dir),
+        no_repo: true,
+        ..Config::default()
+    })
+    .await;
+    h.wait_state(&a, MemberState::Error).await;
+    let error = h.status(&a).await.error.unwrap();
+    assert_eq!(error.kind, MemberErrorKind::WorkingDirectoryFailed);
+    assert_eq!(
+        error.message,
+        format!(
+            "process error: the working directory {} does not exist",
+            ai_chatrooms::logging::shown_path(&repo)
+        )
+    );
+    // The check comes before the driver: no call, and no automatic restart.
+    assert!(h.calls(&a).is_empty(), "{:?}", h.calls(&a));
+    let seq = h.post(&room.id, "a", "after").await;
+    assert_eq!(h.status(&a).await.state, MemberState::Error);
+    std::fs::create_dir_all(&repo).unwrap();
+    h.supervisor.retry(a.clone()).await.unwrap();
+    h.wait_delivery(&room.id, seq, &a, DeliveryState::Done)
+        .await;
+    assert_eq!(h.calls(&a)[0], FakeCall::Resume(old.vendor.clone()));
     h.finish().await;
 }
 

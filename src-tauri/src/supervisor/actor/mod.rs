@@ -2929,6 +2929,12 @@ impl LaunchJob {
             };
             PathBuf::from(cwd)
         };
+        // Issue #471: a missing working directory gives an error that names
+        // the folder, not the CLI, for each provider. The machine stops the
+        // member with `WorkingDirectoryFailed`.
+        if let Err(error) = crate::process::check_working_directory(&cwd).await {
+            return fail(DriverError::Process(error));
+        }
         let member_ref = MemberRef {
             member: self.member.id.clone(),
             room: room.id.clone(),
