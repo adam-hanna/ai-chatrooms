@@ -640,6 +640,17 @@ async fn create_room(
     repo: &Path,
     agents: Vec<NewAgent>,
 ) -> (RoomId, HashMap<String, MemberId>) {
+    create_room_with_settings(core, name, repo, agents, RoomSettings::default()).await
+}
+
+/// As [`create_room`], with the room settings `settings`.
+async fn create_room_with_settings(
+    core: &Core,
+    name: &str,
+    repo: &Path,
+    agents: Vec<NewAgent>,
+    settings: RoomSettings,
+) -> (RoomId, HashMap<String, MemberId>) {
     // M5: the marked agent moves to `moderator`. A room with no marked agent
     // gets a moderator of `P_MOD`.
     let mut spec = NewRoom {
@@ -648,7 +659,7 @@ async fn create_room(
         repo_path: repo.to_string_lossy().into_owned(),
         agents,
         base_branch: None,
-        settings: RoomSettings::default(),
+        settings,
         moderator: None,
     }
     .upgraded();
@@ -2239,15 +2250,24 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
 /// round a message commits directly before the Edit, so that window is
 /// open, and a second message comes after the Edit returned: its prompt
 /// comes after the new preset, and the first message is delivered too.
+///
+/// The rounds post two messages each, more than the default turn limit of
+/// an agent in one hour. The count of turns depends on the time: two
+/// messages can go in one batch or in two turns. The room thus has no turn
+/// limit, so that the guardrail never holds the agent (issue #456).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_after_an_edit_runs_with_the_new_preset() {
     let h = Harness::new();
     let core = h.start().await;
-    let (room, ids) = create_room(
+    let (room, ids) = create_room_with_settings(
         &core,
         "edit-window",
         &h.repo,
         vec![agent("w", PermissionPreset::EditWorktree)],
+        RoomSettings {
+            turns_per_agent_per_hour: None,
+            ..RoomSettings::default()
+        },
     )
     .await;
     h.wait_at_rest(&core, &room).await;
