@@ -3000,6 +3000,12 @@ impl LaunchJob {
             };
             PathBuf::from(cwd)
         };
+        // Issue #471: a missing working directory gives an error that names
+        // the folder, not the CLI, for each provider. The machine stops the
+        // member with `WorkingDirectoryFailed`.
+        if let Err(error) = crate::process::check_working_directory(&cwd).await {
+            return fail(DriverError::Process(error));
+        }
         let member_ref = MemberRef {
             member: self.member.id.clone(),
             room: room.id.clone(),
@@ -3320,11 +3326,15 @@ pub(crate) mod tests {
         let store = ctx.store.clone();
         let providers = Arc::clone(&ctx.providers);
         let spawner = Arc::clone(&ctx.spawner);
+        // #471: the launch checks that the working directory is a folder.
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.to_string_lossy().into_owned();
         let room = Room {
             id: crate::model::RoomId::from("room"),
             name: "room".into(),
             brief: String::new(),
-            repo_path: Some("/repo".into()),
+            repo_path: Some(repo.clone()),
             state: crate::model::RoomState::Running,
             next_seq: 1,
             created_at: 0,
@@ -3353,7 +3363,7 @@ pub(crate) mod tests {
             prompt: String::new(),
             permission_preset: Some(PermissionPreset::FullAuto),
             launch_env: crate::model::LaunchEnv::Native,
-            cwd: Some("/repo".into()),
+            cwd: Some(repo),
             status: MemberStatus::new(MemberState::Idle),
             joined_seq: 0,
             removed_at: None,

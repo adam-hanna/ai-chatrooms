@@ -557,6 +557,30 @@ pub enum DriverError {
     NotSteerable(&'static str),
 }
 
+impl DriverError {
+    /// The name of the variant, with no text of the error. A log line above
+    /// debug uses it: the text of an error can hold the text of a CLI
+    /// (`docs/drivers.md`, "Never log").
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Self::Unsupported(_) => "Unsupported",
+            Self::LoginNeeded(_) => "LoginNeeded",
+            Self::StartCheck { .. } => "StartCheck",
+            Self::InvalidConfig(_) => "InvalidConfig",
+            Self::NoSession => "NoSession",
+            Self::UnknownSession(_) => "UnknownSession",
+            Self::TurnRunning => "TurnRunning",
+            Self::Protocol(_) => "Protocol",
+            Self::Timeout(_) => "Timeout",
+            Self::Exited { .. } => "Exited",
+            Self::Process(_) => "Process",
+            Self::RestartNeeded(_) => "RestartNeeded",
+            Self::SessionBusy(_) => "SessionBusy",
+            Self::NotSteerable(_) => "NotSteerable",
+        }
+    }
+}
+
 /// The checks that `start` and `resume` do before `SessionReady` (PRD 6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartCheck {

@@ -394,6 +394,59 @@ fn a_busy_session_to_adopt_gives_session_busy_and_retry_adopts_it() {
     );
 }
 
+fn missing_folder() -> DriverError {
+    DriverError::Process(crate::process::ProcessError::WorkingDirectory {
+        folder: "~/gone".to_owned(),
+        problem: crate::process::DirectoryProblem::Missing,
+    })
+}
+
+/// #471: a missing working directory is not a crash. In an automatic
+/// restart (after an exit) it gives `error` (`WorkingDirectoryFailed`), not
+/// `ProcessExited`, and no further restart.
+#[test]
+fn a_missing_folder_in_an_automatic_restart_gives_working_directory_failed() {
+    let mut m = machine(StartFacts {
+        open_session: open("v5", SessionOrigin::Started, true),
+        ..StartFacts::default()
+    });
+    step(&mut m, Input::Begin);
+    resume_ok(&mut m, "v5");
+    step(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
+    let effects = main_effects(step(&mut m, Input::Resumed(Err(missing_folder()))));
+    assert_eq!(m.state(), MemberState::Error);
+    let error = m.status().error.unwrap();
+    assert_eq!(error.kind, MemberErrorKind::WorkingDirectoryFailed);
+    assert!(error.message.contains("~/gone"), "{}", error.message);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Start | Effect::Resume(_))),
+        "{effects:?}"
+    );
+}
+
+/// #471: the first start of a member in a missing working directory gives
+/// `error` (`WorkingDirectoryFailed`), and no automatic restart.
+#[test]
+fn a_missing_folder_at_the_first_start_gives_working_directory_failed() {
+    let mut m = machine(StartFacts::default());
+    let effects = main_effects(step(&mut m, Input::Begin));
+    assert!(effects.contains(&Effect::Start), "{effects:?}");
+    let effects = main_effects(step(&mut m, Input::Started(Err(missing_folder()))));
+    assert_eq!(m.state(), MemberState::Error);
+    assert_eq!(
+        m.status().error.map(|error| error.kind),
+        Some(MemberErrorKind::WorkingDirectoryFailed)
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Start | Effect::Resume(_))),
+        "{effects:?}"
+    );
+}
+
 /// #308: a busy session is not a crash. In an automatic restart (after an
 /// exit) it gives `error` (`SessionBusy`), not `ProcessExited`, and no
 /// further restart.
