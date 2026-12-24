@@ -585,8 +585,12 @@ cur_model="default"
 cur_effort="medium"
 pending=""
 
-# The reply of `get_context_usage`: the real reply has setup lists too.
+# The reply of `get_context_usage`: the real reply has setup lists too. The
+# scenario `context_silent` gives no reply (#458).
 on_context_usage() {
+    if [ "$scenario" = context_silent ]; then
+        return
+    fi
     success "$(request_id "$1")" '{"maxTokens":400000,"totalTokens":4242,"memoryFiles":[{"path":"/HOME/SETUP-LIST-SECRET"}]}'
 }
 

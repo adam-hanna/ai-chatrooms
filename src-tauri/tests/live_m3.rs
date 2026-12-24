@@ -1770,10 +1770,12 @@ impl Run<'_> {
     ///
     /// The order (run 2 of 12 December 2026): the core writes the
     /// `Compacted` room event at the end of the step with no `after_tokens`.
-    /// `after_tokens` comes with the first usage of the next turn of the
-    /// member (design-m3 5.2 and 8.3), for Claude and for Codex. So the test
-    /// waits for the event, sends the question turn, and only then reads
-    /// `after_tokens`.
+    /// `after_tokens` comes with the first `Usage` after the compaction
+    /// (design-m3 8.3, step 5). On Codex that is the first usage of the next
+    /// turn. On Claude, from issue #458, it is the `get_context_usage` reply
+    /// at the end of the step, or the next turn when that reply does not
+    /// come. So the test waits for the event, sends the question turn, and
+    /// only then reads `after_tokens`: that order works for both.
     async fn group_context(&mut self) {
         let (claude_name, codex_name) = if self.adopted {
             (ADA, CODY)
@@ -1843,8 +1845,9 @@ impl Run<'_> {
             );
             return;
         }
-        // The questions: one turn of each agent that compacted. Its first
-        // usage gives `after_tokens`.
+        // The questions: one turn of each agent that compacted. After it,
+        // `after_tokens` is written on each CLI (on Claude it can come
+        // earlier, at the end of the step, issue #458).
         let names: Vec<&str> = compacted.iter().map(|(name, _)| *name).collect();
         let replies = self
             .ask_each(&names, RULES_QUESTION, "the rule questions")

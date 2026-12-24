@@ -2870,14 +2870,48 @@ async fn an_effort_that_the_cli_does_not_apply_fails() {
 }
 
 /// `/compact` on the fake: the recorded step of #6 gives `Compacted
-/// { Requested }` before the return, and no turn. A `/compact` that does
-/// nothing is an error.
+/// { Requested }` before the return, and no turn. #458: one
+/// `get_context_usage` request follows the step, and its `Usage` (the
+/// `totalTokens` of the reply, no spend) comes after `Compacted` and before
+/// the return. A missing reply (`context_silent`) does not fail the
+/// compaction. A `/compact` that does nothing is an error, and sends no
+/// request.
 #[tokio::test]
 async fn compact_on_the_fake() {
-    for (scenario, compacts) in [("normal", true), ("compact_noop", false)] {
+    for (scenario, compacts) in [
+        ("normal", true),
+        ("context_silent", true),
+        ("compact_noop", false),
+    ] {
         let rig = Rig::new().await;
-        let (mut driver, mut events) =
-            started_with(&rig, scenario, PermissionPreset::EditWorktree).await;
+        let limits = if scenario == "context_silent" {
+            Limits {
+                context_after_compact: Duration::from_millis(300),
+                ..Limits::default()
+            }
+        } else {
+            Limits::default()
+        };
+        let (mut driver, mut events) = rig
+            .driver_with(
+                new_factory_with_limits(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                    limits,
+                ),
+                scenario,
+                EVENT_CHANNEL_CAPACITY,
+            )
+            .await;
+        let mut config = cfg(&rig.work());
+        config.permission_preset = PermissionPreset::EditWorktree;
+        driver.start(&config).await.unwrap();
+        assert!(matches!(
+            next(&mut events).await,
+            DriverEvent::SessionReady { .. }
+        ));
         let result = driver.compact(Some("Keep the port.".to_owned())).await;
         let mut got = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -2885,16 +2919,28 @@ async fn compact_on_the_fake() {
         }
         if compacts {
             result.unwrap();
-            assert!(
-                matches!(
-                    got.as_slice(),
-                    [DriverEvent::Compacted {
-                        cause: ai_chatrooms::drivers::CompactionCause::Requested,
-                        before_tokens: Some(_)
-                    }]
-                ),
-                "{got:?}"
-            );
+            let [
+                DriverEvent::Compacted {
+                    cause: ai_chatrooms::drivers::CompactionCause::Requested,
+                    before_tokens: Some(_),
+                },
+                rest @ ..,
+            ] = got.as_slice()
+            else {
+                panic!("{scenario}: {got:?}");
+            };
+            let measured = DriverEvent::Usage {
+                context_tokens: 4242,
+                // No turn ran in this process: no window yet.
+                context_window: None,
+                input: 0,
+                output: 0,
+            };
+            if scenario == "context_silent" {
+                assert!(rest.is_empty(), "{scenario}: {got:?}");
+            } else {
+                assert_eq!(rest, [measured], "{scenario}");
+            }
         } else {
             assert!(
                 matches!(result, Err(DriverError::Protocol(_))),
@@ -2905,18 +2951,33 @@ async fn compact_on_the_fake() {
         // The process stays usable: a turn after the step.
         driver.prompt(input("i1", "hello")).await.unwrap();
         let got = until(&mut events, is_turn_end).await;
-        assert_eq!(turn_stop(&got), Some(StopReason::Completed));
+        assert_eq!(turn_stop(&got), Some(StopReason::Completed), "{scenario}");
         driver.shutdown().await.unwrap();
         assert_eq!(rig.fake_failures(), Vec::<String>::new());
-        let compact = rig
-            .stdin_lines()
-            .into_iter()
-            .find(|line| line.contains("/compact"))
+        let stdin = rig.stdin_lines();
+        let compact = stdin
+            .iter()
+            .position(|line| line.contains("/compact"))
             .unwrap();
         assert!(
-            compact.contains(r#""content":"/compact Keep the port.""#),
-            "{compact}"
+            stdin[compact].contains(r#""content":"/compact Keep the port.""#),
+            "{}",
+            stdin[compact]
         );
+        // One request, after the `/compact` line, and none for the turn
+        // after it (no turn ended before that turn).
+        let asks: Vec<usize> = stdin
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(r#""subtype":"get_context_usage""#))
+            .map(|(index, _)| index)
+            .collect();
+        if compacts {
+            assert_eq!(asks.len(), 1, "{scenario}: {stdin:?}");
+            assert!(asks[0] > compact, "{scenario}: {stdin:?}");
+        } else {
+            assert!(asks.is_empty(), "{scenario}: {stdin:?}");
+        }
     }
 }
 
