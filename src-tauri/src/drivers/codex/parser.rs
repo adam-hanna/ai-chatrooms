@@ -4004,6 +4004,96 @@ mod tests {
         }
     }
 
+    /// #466 (b), the second live recording of 24 December 2026 (codex-cli
+    /// 0.177.4, the lines of `codex-0.177.4/app-server-plan/lines.jsonl`, IDs
+    /// zeroed, times 0): with `tools.update_plan.enabled`, the agent calls
+    /// `update_plan`. The CLI sends one `turn/plan/updated` and no item for the
+    /// call. The replay goes through `parse_line` (the pruned parse of
+    /// `PARAMS`) and gives one `Plan` with the three steps, no explanation,
+    /// then the text and one `TurnCompleted`. Each method of the lines is a
+    /// known method.
+    #[test]
+    fn the_recorded_plan_update_gives_one_plan_event() {
+        let path = fixtures_root().join("codex-0.177.4/app-server-plan/lines.jsonl");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(personal_data_in(&text), None);
+        for (item, joined) in joined_deltas(&text) {
+            assert_eq!(personal_data_in(&joined), None, "{item}");
+        }
+        let mut parser = counter_parser();
+        let mut events = Vec::new();
+        for line in text.lines() {
+            match parse_line(line).unwrap() {
+                Incoming::Response {
+                    result: Ok(result), ..
+                } => {
+                    parser
+                        .on_turn_start_result(&input("in-1"), &result)
+                        .unwrap();
+                }
+                Incoming::Notification { method, params } => {
+                    assert!(
+                        matches!(
+                            method.as_str(),
+                            "turn/started"
+                                | "turn/completed"
+                                | "item/agentMessage/delta"
+                                | "item/started"
+                                | "item/completed"
+                                | "thread/tokenUsage/updated"
+                                | "turn/plan/updated"
+                        ) || is_known_without_event(&method),
+                        "{method}"
+                    );
+                    events.extend(parser.on_notification(&method, &params).unwrap());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let plans: Vec<&DriverEvent> = events
+            .iter()
+            .filter(|event| matches!(event, DriverEvent::Plan { .. }))
+            .collect();
+        let [DriverEvent::Plan { explanation, steps }] = &plans[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(*explanation, None);
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| (step.step.as_str(), step.status))
+                .collect::<Vec<_>>(),
+            [
+                ("Choose a haiku theme", PlanStatus::Completed),
+                ("Draft three lines", PlanStatus::InProgress),
+                ("Check the syllables", PlanStatus::Pending),
+            ]
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, DriverEvent::ToolCall { .. })),
+            "{events:?}"
+        );
+        assert!(events.contains(&DriverEvent::TextDelta {
+            text: "done".into()
+        }));
+        let completed: Vec<&DriverEvent> = events
+            .iter()
+            .filter(|event| matches!(event, DriverEvent::TurnCompleted { .. }))
+            .collect();
+        assert!(
+            matches!(
+                completed[..],
+                [DriverEvent::TurnCompleted {
+                    stop: StopReason::Completed,
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
+    }
+
     /// M4, the L5 run of 15 December 2026 (codex-cli 0.177.4, the recorded
     /// lines of `codex-0.177.4/api-key-refused/lines.jsonl`, IDs zeroed): an
     /// API key whose account has no quota gives `usageLimitExceeded` with

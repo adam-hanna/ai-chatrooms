@@ -2610,6 +2610,107 @@ mod tests {
         )));
     }
 
+    /// #466 (c), the second live recording of 24 December 2026 (Claude Code
+    /// 2.1.356 with `--forward-subagent-text`, the lines of
+    /// `claude-2.1.356/subagent-text/lines.jsonl`, IDs zeroed, times fixed):
+    /// a foreground `Agent` call. The subagent text comes as one `assistant`
+    /// line with one `text` block and `parent_tool_use_id`, with no stream
+    /// deltas. The `user` line of the subagent with `parent_tool_use_id`
+    /// holds the prompt of the subagent as a `text` block and gives no event.
+    /// The replay gives one `SubagentText` with the ID of the `Agent` call as
+    /// its parent, the `ToolResult` of the call, the text of the agent and
+    /// one `TurnCompleted`. The usage of the turn comes only from the lines
+    /// of the agent. Each line is a known type.
+    #[test]
+    fn the_recorded_subagent_text_gives_one_subagent_text_event() {
+        const TOOL: &str = "toolu_000000000000000000000001";
+        const SEA: &str = "The sea is vast and restless, holding both the deepest trenches \
+                           on Earth and the light that reaches the shore.";
+        let path = fixtures_root().join("claude-2.1.356/subagent-text/lines.jsonl");
+        let lines = read_lines(&path);
+        for line in &lines {
+            match parse_line(line) {
+                Ok(Inbound::Unknown { kind }) => panic!("unknown type {kind:?}"),
+                Ok(_) => {}
+                Err(error) => panic!("{error}: {}", &line[..line.len().min(200)]),
+            }
+        }
+        let subagent_users = lines
+            .iter()
+            .filter(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                value["type"] == "user" && value["parent_tool_use_id"] == TOOL
+            })
+            .count();
+        assert_eq!(subagent_users, 1);
+        let mut parser = StreamParser::new();
+        parser.on_prompt_started(&InputId::from("in-1")).unwrap();
+        let parsed: Vec<Parsed> = lines.iter().flat_map(|line| parser.on_line(line)).collect();
+        assert!(
+            !parsed.iter().any(|item| matches!(
+                item,
+                Parsed::Invalid(_) | Parsed::Event(DriverEvent::Error { .. })
+            )),
+            "{parsed:?}"
+        );
+        let events: Vec<&DriverEvent> = parsed
+            .iter()
+            .filter_map(|item| match item {
+                Parsed::Event(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        let subagent: Vec<(&String, &String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::SubagentText { parent, text } => Some((parent, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(subagent, [(&TOOL.to_owned(), &SEA.to_owned())]);
+        let calls: Vec<(&String, &String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::ToolCall { id, name, .. } => Some((id, name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [(&TOOL.to_owned(), &"Agent".to_owned())]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DriverEvent::ToolResult { id, ok: true, summary }
+                if id == TOOL && summary.contains(SEA)
+        )));
+        assert!(events.contains(&&DriverEvent::TextDelta {
+            text: "done".into()
+        }));
+        // The context of the last `assistant` line of the agent (2 + 451 +
+        // 47627), not of the line of the subagent (32 777).
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::Usage {
+                    context_tokens: 48_080,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        let completed = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    DriverEvent::TurnCompleted {
+                        stop: StopReason::Completed,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(completed, 1, "{events:?}");
+    }
+
     /// M4 (#371): a key that the API refused, on the API-key route (the
     /// lines of spike #32 with a bogus `ANTHROPIC_API_KEY`): `ApiKeyRefused`
     /// with the text of the app. On the subscription route it stays `Other`.
@@ -5013,6 +5114,29 @@ mod tests {
             "message": {"id": "s", "model": SYNTHETIC_MODEL,
             "content": [{"type": "text", "text": "old"}]}});
         assert_eq!(subagent_texts(&feed(&mut parser, synthetic)), []);
+        // A thinking block of a subagent (`--forward-subagent-text` forwards
+        // text and thinking) gives no event: the design stores no thinking.
+        let mut line = assistant_line(
+            "msg_4",
+            json!([{"type": "thinking", "thinking": "private", "signature": "s"},
+                {"type": "redacted_thinking", "data": "x"}]),
+            None,
+        );
+        line["parent_tool_use_id"] = json!("toolu_task");
+        let out = feed(&mut parser, line);
+        assert!(
+            !out.iter().any(|parsed| matches!(parsed, Parsed::Event(_))),
+            "{out:?}"
+        );
+        // The prompt of the subagent: a `user` line with the ID of the call
+        // and a `text` block, as in the recording of 2.1.356. No event.
+        let prompt = json!({"type": "user", "parent_tool_use_id": "toolu_task",
+            "message": {"role": "user", "content": [{"type": "text", "text": "the task"}]}});
+        let out = feed(&mut parser, prompt);
+        assert!(
+            !out.iter().any(|parsed| matches!(parsed, Parsed::Event(_))),
+            "{out:?}"
+        );
     }
 
     #[test]
