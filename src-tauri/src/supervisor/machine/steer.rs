@@ -1906,16 +1906,55 @@ mod tests {
         );
     }
 
+    /// #459 (review of PR #469, P3-9): the rows of a stop are the same for
+    /// a stop of the human and of the moderator.
     #[test]
     fn row_18_stop_turn_cancels_a_held_steer() {
-        let mut m = held();
+        for by in [StopBy::Human, StopBy::Moderator] {
+            let mut m = held();
+            assert_eq!(run(&mut m, Input::StopTurn(by)), vec![Effect::Interrupt]);
+            let effects = run(&mut m, cancelled(vec![id(2)]));
+            assert_eq!(effects.first(), Some(&back(vec![id(2)])), "{effects:?}");
+            assert_eq!(m.state(), MemberState::Idle);
+            assert!(!m.stop_asked());
+        }
+    }
+
+    /// #459 (review of PR #469, P3-9; AGENTS.md: a stop of a turn also
+    /// cancels each steered message that has not started): a stop of the
+    /// moderator in a turn with a steered message that the CLI did not
+    /// start. The CLI cancels it, and it goes back with no attempt; the
+    /// message of the turn ends `done`.
+    #[test]
+    fn row_18_a_stop_of_the_moderator_cancels_a_steer_that_did_not_start() {
+        let mut m = steered();
         assert_eq!(
-            run(&mut m, Input::StopTurn(StopBy::Human)),
+            run(&mut m, Input::StopTurn(StopBy::Moderator)),
             vec![Effect::Interrupt]
         );
-        let effects = run(&mut m, cancelled(vec![id(2)]));
-        assert_eq!(effects.first(), Some(&back(vec![id(2)])), "{effects:?}");
-        assert_eq!(m.state(), MemberState::Idle);
+        assert_eq!(
+            m.stop_deny_reason(),
+            super::super::approval::MODERATOR_STOP_REASON
+        );
+        assert_eq!(run(&mut m, cancelled(vec![id(2)])), vec![back(vec![id(2)])]);
+        let effects = run(
+            &mut m,
+            completed("t1", StopReason::Interrupted, vec![id(1)]),
+        );
+        assert!(
+            effects.contains(&Effect::FinishInputs {
+                inputs: vec![id(1)],
+                turn: Some(turn("t1")),
+                outcome: InputOutcome::Done,
+            }),
+            "{effects:?}"
+        );
+        for effect in &effects {
+            if let Effect::FinishInputs { inputs, .. } = effect {
+                assert!(!inputs.contains(&id(2)), "{effects:?}");
+            }
+        }
+        assert!(!m.steer.steer_held());
         assert!(!m.stop_asked());
     }
 

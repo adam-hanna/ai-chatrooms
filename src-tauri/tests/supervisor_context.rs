@@ -1069,3 +1069,54 @@ async fn the_requests_of_the_moderator_run_on_the_policy_manual() {
     wait_state(&h.sink, &core, &room, "a", MemberState::Idle).await;
     h.shut_down(&core).await;
 }
+
+/// Review of PR #469, P2-1: on a driver with no `compact_keep`, the keep
+/// text of the human waits for the next turn. A compaction of the moderator
+/// with a keep text then keeps it: the next turn input has both blocks, the
+/// block of the human first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keep_text_of_the_moderator_keeps_the_keep_text_of_the_human() {
+    let h = Harness::new();
+    h.fake.set_capabilities(capabilities(true, false));
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["a"]).await;
+    let a = &ids["a"];
+
+    compact_member_with(&core, a.clone(), Some("the plan of the human".to_owned()))
+        .await
+        .unwrap();
+    eventually(&h.sink, "the first compaction", async || {
+        compacts(&h.fake, a).len() == 1
+    })
+    .await;
+    wait_state(&h.sink, &core, &room, "a", MemberState::Idle).await;
+    moderator_request(
+        &core,
+        a,
+        ContextRequest::Compact {
+            keep: Some("the note of the moderator".to_owned()),
+        },
+    )
+    .await;
+    eventually(&h.sink, "the second compaction", async || {
+        compacts(&h.fake, a).len() == 2
+    })
+    .await;
+    assert_eq!(compacts(&h.fake, a), vec![None, None]);
+    wait_state(&h.sink, &core, &room, "a", MemberState::Idle).await;
+    let next = delivery_turn(&h, &core, &room, "a", a, "Go on.").await;
+    let human = next
+        .find("the plan of the human")
+        .expect("the block of the human");
+    let moderator = next
+        .find("the note of the moderator")
+        .expect("the block of the moderator");
+    assert!(human < moderator, "{next}");
+    assert_eq!(
+        next.matches("[keep] Before your context").count(),
+        1,
+        "{next}"
+    );
+    assert_eq!(next.matches(MODERATOR_KEEP_LINE).count(), 1, "{next}");
+    h.shut_down(&core).await;
+}

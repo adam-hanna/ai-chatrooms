@@ -53,7 +53,9 @@
 //!   keep text is data (A13): it never goes into the compaction call, on
 //!   each driver. The call gets only [`DEFAULT_KEEP_LINE`] (with
 //!   `compact_keep`), and the text goes into the labelled `[keep]` block of
-//!   the next delivery turn input ([`KeepNote`]).
+//!   the next delivery turn input ([`KeepNote`]). A note of the moderator
+//!   never replaces or erases a note of the human that waits, and the
+//!   reverse: the turn input then has both blocks, the human one first.
 //! - **The steps (8.3, 8.6).** A compaction step ends at `CompactDone`. A
 //!   handoff step ends at the end of its turn (a failure), at
 //!   `on_handoff_done` or at `on_handoff_end_failed`.
@@ -63,6 +65,7 @@ use std::fmt;
 use super::{Effect, KeepNote, Machine, MachineSetup, RedactedDriverError};
 use crate::clock::{SystemClock, WallClock};
 use crate::drivers::{DriverEvent, DriverResult, StopReason};
+use crate::hub::validate::keep_text_is_empty;
 use crate::model::{
     CompactionCause, ContextPolicy, ContextReport, ContextRequest, ContextTrigger, HoldReason,
     MemberId, MemberState, QueuedContext, RestartReason, RoomEventKind, TurnId, UnixMillis,
@@ -114,9 +117,11 @@ pub struct ContextPart {
     step: Option<Step>,
     /// A compaction came: the next `Usage` gives `MeasureCompaction`.
     measure_due: bool,
-    /// The keep text for the next delivery turn (section 11.5), of the human
-    /// or of the moderator (#459). It lives only in memory: a restart of the
-    /// app before that turn loses it (review of PR #300, P3-4).
+    /// The keep texts for the next delivery turn (section 11.5), of the
+    /// human and of the moderator (#459). A note of one never replaces the
+    /// note of the other ([`KeepNote::with`]). It lives only in memory: a
+    /// restart of the app before that turn loses it (review of PR #300,
+    /// P3-4).
     keep: Option<KeepNote>,
     /// The last `Usage` of the turn that runs: the turn, the tokens, the
     /// window.
@@ -199,9 +204,12 @@ fn visible(text: &str) -> bool {
     text.chars().any(|c| !c.is_whitespace() && !c.is_control())
 }
 
-/// The keep text, or `None` when it has no visible character.
+/// The keep text, or `None` when it has no visible character. A text of
+/// only hidden characters (U+200B, U+FEFF and the like) also has none
+/// (`keep_text_is_empty`, the rule of an empty body): no empty `[keep]`
+/// block (review of PR #469, P3-6).
 fn visible_keep(keep: Option<String>) -> Option<String> {
-    keep.filter(|text| visible(text))
+    keep.filter(|text| visible(text) && !keep_text_is_empty(text))
 }
 
 /// The keep text of a compaction step (section 8.3, step 2; #459, section
@@ -566,9 +574,16 @@ impl Machine {
     ) {
         match result {
             Ok(()) => {
-                if keep.is_some() {
-                    // Section 11.5: the next delivery turn carries it.
-                    self.context.keep = keep;
+                if let Some(keep) = keep {
+                    // Section 11.5: the next delivery turn carries it. #459
+                    // (section 6.4): a note of the moderator never replaces
+                    // or erases a note of the human that waits, and the
+                    // reverse: each one replaces only an earlier note of the
+                    // same member.
+                    self.context.keep = Some(match self.context.keep.take() {
+                        Some(older) => older.with(keep),
+                        None => keep,
+                    });
                 }
             }
             Err(error) => {
@@ -1237,6 +1252,95 @@ mod tests {
                     .any(|e| matches!(e, Effect::PromptHandoff(_))),
                 "{policy:?} {effects:?}"
             );
+        }
+    }
+
+    /// A compaction from `idle` to its end, with the claim after it that
+    /// finds no work.
+    fn compact_to_idle(m: &mut Machine, request: Input) {
+        let effects = main(step(m, request));
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::Compact(_))),
+            "{effects:?}"
+        );
+        step(m, Input::CompactDone(Ok(())));
+        let claim = m.claim.clone().expect("the claim after the step");
+        step(m, Input::Claimed(claim, None));
+        assert_eq!(m.state(), MemberState::Idle);
+    }
+
+    /// #459 (section 6.4; review of PR #469, P2-1): a keep note of the
+    /// moderator never replaces or erases a keep note of the human that
+    /// waits, and the reverse. The next turn input carries both, the block
+    /// of the human first. A second note of the same member replaces its
+    /// earlier note. On a driver with no `compact_keep`, so that the note of
+    /// the human waits too.
+    #[test]
+    fn the_keep_notes_of_the_human_and_of_the_moderator_do_not_replace_each_other() {
+        let both = KeepNote {
+            human: Some("human text".to_owned()),
+            moderator: Some("moderator text".to_owned()),
+        };
+        // The human, then the moderator.
+        let mut m = quiet_with(caps(true, false), ContextPolicy::Compact);
+        compact_to_idle(&mut m, human_compact(Some("human text")));
+        compact_to_idle(&mut m, moderator_compact(Some("moderator text")));
+        assert_eq!(m.keep_text(), Some(both.clone()));
+        assert_eq!(next_prompt_keep(&mut m), Some(both.clone()));
+
+        // The moderator, then the human.
+        let mut m = quiet_with(caps(true, false), ContextPolicy::Compact);
+        compact_to_idle(&mut m, moderator_compact(Some("moderator text")));
+        compact_to_idle(&mut m, human_compact(Some("human text")));
+        assert_eq!(next_prompt_keep(&mut m), Some(both));
+
+        // The moderator twice: the second note replaces the first.
+        let mut m = quiet_with(caps(true, false), ContextPolicy::Compact);
+        compact_to_idle(&mut m, moderator_compact(Some("first")));
+        compact_to_idle(&mut m, moderator_compact(Some("second")));
+        assert_eq!(
+            next_prompt_keep(&mut m),
+            Some(KeepNote::moderator("second"))
+        );
+
+        // The human twice: the second note replaces the first.
+        let mut m = quiet_with(caps(true, false), ContextPolicy::Compact);
+        compact_to_idle(&mut m, human_compact(Some("first")));
+        compact_to_idle(&mut m, human_compact(Some("second")));
+        assert_eq!(next_prompt_keep(&mut m), Some(KeepNote::human("second")));
+
+        // A compaction with no keep text erases no note.
+        let mut m = quiet_with(caps(true, false), ContextPolicy::Compact);
+        compact_to_idle(&mut m, human_compact(Some("human text")));
+        compact_to_idle(&mut m, moderator_compact(None));
+        compact_to_idle(&mut m, human_compact(None));
+        assert_eq!(
+            next_prompt_keep(&mut m),
+            Some(KeepNote::human("human text"))
+        );
+
+        // With `compact_keep` the text of the human goes into the call, and
+        // the note of the moderator that waits stays.
+        let mut m = quiet();
+        compact_to_idle(&mut m, moderator_compact(Some("moderator text")));
+        compact_to_idle(&mut m, human_compact(Some("human text")));
+        assert_eq!(
+            next_prompt_keep(&mut m),
+            Some(KeepNote::moderator("moderator text"))
+        );
+    }
+
+    /// Review of PR #469, P3-6: a keep text of only hidden characters is no
+    /// keep text, for the human and for the moderator: no empty `[keep]`
+    /// block.
+    #[test]
+    fn a_keep_text_of_only_hidden_characters_gives_no_block() {
+        for keep in ["\u{200b}\u{200b}", "\u{feff}", "  \n\t", "\u{2060}\u{200d}"] {
+            for request in [human_compact(Some(keep)), moderator_compact(Some(keep))] {
+                let mut m = quiet_with(caps(true, false), ContextPolicy::Compact);
+                compact_to_idle(&mut m, request);
+                assert_eq!(m.keep_text(), None, "{keep:?}");
+            }
         }
     }
 

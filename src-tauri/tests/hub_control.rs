@@ -833,3 +833,35 @@ async fn the_limit_of_the_room_counts_each_agent() {
         MAX_CONTROLS_PER_ROOM_HOUR as usize
     );
 }
+
+/// Review of PR #469, P3-9: two calls at the same time at the count of 5
+/// on one agent. The hub task runs one command at a time, so exactly one
+/// passes and the other gets `ControlLimit`.
+#[tokio::test]
+async fn two_calls_at_once_at_the_limit_pass_only_one() {
+    let h = Harness::new(&["a"]).await;
+    h.set_status("a", status(MemberState::Running)).await;
+    for _ in 1..MAX_CONTROLS_PER_AGENT_HOUR {
+        h.control("a", stop()).await.unwrap();
+    }
+    h.log.take();
+    let (first, second) = tokio::join!(h.control("a", stop()), h.control("a", compact(Some("k"))));
+    let passed = [&first, &second]
+        .iter()
+        .filter(|result| result.is_ok())
+        .count();
+    assert_eq!(passed, 1, "{first:?} {second:?}");
+    assert!(
+        [&first, &second]
+            .iter()
+            .any(|result| matches!(result, Err(HubError::ControlLimit { name }) if name == "a")),
+        "{first:?} {second:?}"
+    );
+    assert_eq!(
+        h.control_events().await.len(),
+        MAX_CONTROLS_PER_AGENT_HOUR as usize
+    );
+    // One event and one signal.
+    let entries = h.log.take();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+}

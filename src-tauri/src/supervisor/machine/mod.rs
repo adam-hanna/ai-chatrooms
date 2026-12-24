@@ -11004,9 +11004,19 @@ mod tests {
                 if let Effect::Prompt(_, _, extras) = effect
                     && let Some(note) = &extras.keep
                 {
-                    assert_eq!(
-                        note.text == MODERATOR_KEEP,
-                        note.by == ContextTrigger::Moderator,
+                    // A note of the human is never the text of the
+                    // moderator, and the part of the moderator is only its
+                    // text.
+                    assert!(
+                        note.human
+                            .as_deref()
+                            .is_none_or(|text| text == "keep the plan"),
+                        "{note:?}"
+                    );
+                    assert!(
+                        note.moderator
+                            .as_deref()
+                            .is_none_or(|text| text == MODERATOR_KEEP),
                         "{note:?}"
                     );
                 }
@@ -12068,7 +12078,8 @@ mod tests {
                     // Issue #352: Stop turn more often while a steer is
                     // held (rows 18 and 21, then 16).
                     11 if self.m.steer.steer_held() && choice.is_multiple_of(2) => {
-                        self.give(Input::StopTurn(StopBy::Human));
+                        // #459: a stop of the human or of the moderator.
+                        self.give(Input::StopTurn(stop_by(choice)));
                     }
                     11 => self.give(m3_input(choice)),
                     12 => self.act(21, choice),
@@ -12180,10 +12191,11 @@ mod tests {
                 if self.stopped || self.pending != Some(Pending::Prompt(input.clone())) {
                     return;
                 }
-                // Stop turn of the human, before or after the end of the
-                // turn of the CLI.
+                // Stop turn of the human or of the moderator (#459, from
+                // bit 0x80: bits 5 and 6 choose the end of the turn),
+                // before or after the end of the turn of the CLI.
                 if choice & 0x04 != 0 {
-                    self.give(Input::StopTurn(StopBy::Human));
+                    self.give(Input::StopTurn(stop_by(choice >> 1)));
                 }
                 if self.own_turn.as_ref() == Some(&turn_id) {
                     self.own_turn = None;
@@ -12199,7 +12211,7 @@ mod tests {
                     }));
                 }
                 if choice & 0x08 != 0 && !self.stopped {
-                    self.give(Input::StopTurn(StopBy::Human));
+                    self.give(Input::StopTurn(stop_by(choice >> 1)));
                 }
                 if !self.stopped
                     && choice & 0x10 != 0
