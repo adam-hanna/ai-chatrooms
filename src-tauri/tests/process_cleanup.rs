@@ -12,7 +12,8 @@
 //!   child in a new session (a descendant that starts during a turn). The
 //!   line `spawn-orphan` starts a shell in a new session that starts a
 //!   `sleep` in the background and exits after 100 ms (a tool command
-//!   `cmd &` of a CLI): the `sleep` then leaves the tree and the group.
+//!   `cmd &` of a CLI): the `sleep` then leaves the tree and the group. The
+//!   line `spawn-daemon` does the same with a double fork (a daemon).
 //! - `--role parent`: a small core on a tokio runtime. It starts the process
 //!   manager (with the watchdog, which is the real app binary) and two
 //!   stand-in agents, prints `READY` with each identity, and then reads
@@ -229,6 +230,10 @@ const TESTS: &[Test] = &[
     (
         "the_watchdog_stops_a_tool_command_that_left_the_tree_before_the_poll",
         the_watchdog_stops_a_tool_command_that_left_the_tree_before_the_poll,
+    ),
+    (
+        "a_daemon_that_the_agent_starts_ends_with_the_agent",
+        a_daemon_that_the_agent_starts_ends_with_the_agent,
     ),
     (
         "a_sweep_never_touches_the_children_of_a_live_core",
@@ -757,17 +762,23 @@ fn start_sleep(isolation: Isolation) -> (tokio::process::Child, ProcessIdentity)
     (child, id)
 }
 
+/// A tool command `cmd &`: the shell starts a `sleep` and exits after
+/// 100 ms.
+const ORPHAN_TOOL: &str = "/bin/sleep 300 & echo $!; /bin/sleep 0.1";
+
+/// A tool command that starts a daemon with a double fork: a subshell starts
+/// the `sleep` and exits after 100 ms (it waits for its daemon to be ready),
+/// then the shell exits after 100 ms more.
+const DAEMON_TOOL: &str = "(/bin/sleep 300 & echo $!; /bin/sleep 0.1); /bin/sleep 0.1";
+
 /// A tool command of a CLI that starts a process in the background and
-/// ends: a shell in a new session starts a `sleep` and exits after 100 ms.
-/// The `sleep` then has no parent in the tree and is in the group of the
-/// shell, not of the agent. Returns the shell and the `sleep`.
-async fn start_orphan_tool() -> (tokio::process::Child, ProcessIdentity) {
+/// ends (`script`, `ORPHAN_TOOL` or `DAEMON_TOOL`), in a shell in a new
+/// session. The `sleep` then has no parent in the tree and is in the group
+/// of the shell, not of the agent. Returns the shell and the `sleep`.
+async fn start_orphan_tool(script: &str) -> (tokio::process::Child, ProcessIdentity) {
     let mut command = tokio::process::Command::new(tool("sh"));
     command
-        .args([
-            "-c",
-            &format!("/bin/sleep {SLEEP_SECONDS} & echo $!; /bin/sleep 0.1"),
-        ])
+        .args(["-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -867,7 +878,12 @@ fn standin(args: &[String]) -> ExitCode {
                         println!("{}", json!({ "late": id }));
                     }
                     Some(line) if line == "spawn-orphan" => {
-                        let (shell, id) = start_orphan_tool().await;
+                        let (shell, id) = start_orphan_tool(ORPHAN_TOOL).await;
+                        shells.push(shell);
+                        println!("{}", json!({ "late": id }));
+                    }
+                    Some(line) if line == "spawn-daemon" => {
+                        let (shell, id) = start_orphan_tool(DAEMON_TOOL).await;
                         shells.push(shell);
                         println!("{}", json!({ "late": id }));
                     }
@@ -1907,14 +1923,29 @@ fn wait_left_the_tree(leader: &ProcessIdentity, process: &ProcessIdentity) {
     }
 }
 
+/// Ends a test of the fork recorder early on a system with no fork watch
+/// (Linux): there only the poll records, and the gap of the poll stays
+/// (`docs/design.md`, section 4.5, "Limits"). Returns `true` there.
+fn no_fork_watch() -> bool {
+    if platform::ForkWatch::new().is_some() {
+        return false;
+    }
+    println!("skipped: this system has no fork watch, only the poll records");
+    true
+}
+
 /// Issue #454: a tool command in a new session starts, and 100 ms later the
 /// agent is killed from outside (the case of the live test `codex_4`). The
 /// command is not in the group, and the kill takes it out of the tree. The
 /// poll did not run, so only the fork recorder links it to the agent.
+///
+/// On a system with no fork watch (Linux) the test shows the stated limit of
+/// the poll instead: the processes outside the group stay alive.
 fn a_group_kill_from_outside_before_the_poll_leaves_no_tool_command() {
     if no_signals("sessions") {
         return;
     }
+    let fork_watch = platform::ForkWatch::new().is_some();
     let mut tracked = Tracked::default();
     block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -1944,7 +1975,19 @@ fn a_group_kill_from_outside_before_the_poll_leaves_no_tool_command() {
         assert_eq!((info.code, info.signal), platform::KILLED_EXIT);
         let mut all = report.all();
         all.push(tool);
-        assert_gone(&all, Duration::from_millis(500));
+        if fork_watch {
+            assert_gone(&all, Duration::from_millis(500));
+        } else {
+            // The limit of `docs/design.md`, section 4.5: only the group
+            // and the record reach a process, and the poll did not run.
+            println!("no fork watch: the test checks the limit of the poll");
+            assert_gone(
+                &[report.pid, report.children[0]],
+                Duration::from_millis(500),
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            assert_alive(&[report.children[1], report.children[2], tool]);
+        }
         assert!(manager.live_children().is_empty());
     });
 }
@@ -1953,7 +1996,7 @@ fn a_group_kill_from_outside_before_the_poll_leaves_no_tool_command() {
 /// the group of its agent when its shell ends. Then the agent stops, before
 /// the poll ran: the stop procedure does not find it in the tree.
 fn a_stop_before_the_poll_leaves_no_tool_command_that_left_the_tree() {
-    if no_signals("sessions") {
+    if no_signals("sessions") || no_fork_watch() {
         return;
     }
     let mut tracked = Tracked::default();
@@ -1981,10 +2024,45 @@ fn a_stop_before_the_poll_leaves_no_tool_command_that_left_the_tree() {
     });
 }
 
+/// Issue #454, the rule for a daemon (owner decision of 24 December 2026): a
+/// daemon that an agent starts is a process of the agent, and it ends with
+/// the agent. Here a CLI starts a daemon with a double fork (each parent
+/// lives 100 ms after its fork) and then ends by itself, as a CLI run of a
+/// refresh does. A process that ran before the agent is never touched.
+fn a_daemon_that_the_agent_starts_ends_with_the_agent() {
+    if no_signals("sessions") || no_fork_watch() {
+        return;
+    }
+    let mut tracked = Tracked::default();
+    block_on(async {
+        let (mut before, before_id) = start_sleep(Isolation::OwnSession);
+        tracked.add([before_id]);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DATABASE_FILE);
+        let store = Store::open(&db).await.unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let child = manager.spawn(standin_spec("member-a", &[])).await.unwrap();
+        let (report, mut lines) = first_report(child.stdout).await;
+        tracked.add(report.all());
+        let (mut stdin, mut control) = (child.stdin, child.control);
+        let daemon = late_child(&mut stdin, &mut lines, "spawn-daemon").await;
+        tracked.add([daemon]);
+        wait_left_the_tree(&report.pid, &daemon);
+        stdin.write_all(b"exit\n").await.unwrap();
+        let info = control.wait().await;
+        assert_eq!(info.code, Some(7));
+        let mut all = report.all();
+        all.push(daemon);
+        assert_gone(&all, Duration::from_millis(500));
+        assert_alive(&[before_id]);
+        before.kill().await.unwrap();
+    });
+}
+
 /// Issue #454: the same tool command, and then the core dies (`SIGKILL`).
 /// The watchdog has only the record: the fork recorder sent it.
 fn the_watchdog_stops_a_tool_command_that_left_the_tree_before_the_poll() {
-    if no_signals("sessions") {
+    if no_signals("sessions") || no_fork_watch() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

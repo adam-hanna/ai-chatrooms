@@ -518,7 +518,7 @@ pub fn all_processes() -> Vec<ProcessFacts> {
 pub fn children_of(parent: &ProcessIdentity) -> Vec<ProcessIdentity> {
     let children: Vec<ProcessIdentity> = all_processes()
         .into_iter()
-        .filter(|child| child.ppid == parent.pid && child.pid != parent.pid)
+        .filter(|child| super::is_child_of(child, parent))
         .map(|child| child.identity())
         .collect();
     if super::check(parent) == IdentityCheck::Same {
@@ -527,6 +527,9 @@ pub fn children_of(parent: &ProcessIdentity) -> Vec<ProcessIdentity> {
         Vec::new()
     }
 }
+
+/// This system has no fork watch: [`ForkWatch::new`] always gives `None`.
+pub const HAS_FORK_WATCH: bool = false;
 
 /// A watch of forks (issue #454). Windows needs none: the job object of a
 /// child holds each of its descendants, and a descendant cannot leave the
@@ -551,9 +554,12 @@ impl ForkWatch {
         let _ = pid;
     }
 
-    /// Waits `timeout` and gives no event on Windows.
-    pub fn wait(&self, timeout: std::time::Duration) -> super::ForkEvents {
-        std::thread::sleep(timeout);
+    /// Does nothing on Windows.
+    pub fn wake(&self) {}
+
+    /// Waits `timeout` (or 1 s for `None`) and gives no event on Windows.
+    pub fn wait(&self, timeout: Option<std::time::Duration>) -> super::ForkEvents {
+        std::thread::sleep(timeout.unwrap_or(std::time::Duration::from_secs(1)));
         super::ForkEvents::default()
     }
 }

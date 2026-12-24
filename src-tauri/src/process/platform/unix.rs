@@ -425,7 +425,7 @@ fn children_with_parent(
     let children: Vec<ProcessIdentity> = pids
         .into_iter()
         .filter_map(facts)
-        .filter(|child| child.ppid == parent.pid && child.pid != parent.pid)
+        .filter(|child| super::is_child_of(child, parent))
         .map(|child| child.identity())
         .collect();
     if check(parent) == IdentityCheck::Same {
@@ -435,12 +435,23 @@ fn children_with_parent(
     }
 }
 
+/// This system has a fork watch: [`ForkWatch::new`] gives a watch unless the
+/// kqueue does not open.
+#[cfg(target_os = "macos")]
+pub const HAS_FORK_WATCH: bool = true;
+
+/// This system has no fork watch: [`ForkWatch::new`] always gives `None`.
+#[cfg(target_os = "linux")]
+pub const HAS_FORK_WATCH: bool = false;
+
 /// A watch of the forks and the exits of processes (issue #454): a kqueue
-/// with `EVFILT_PROC`, `NOTE_FORK` and `NOTE_EXIT`. The kernel sends the event
-/// of a fork at once, so the descendant recorder of the manager can read the
-/// new child while its parent lives, before the child can leave the tree. A
-/// kqueue is not inherited by a child (`fork` does not copy it), so no agent
-/// holds it.
+/// with `EVFILT_PROC`, `NOTE_FORK` and `NOTE_EXIT`, and one `EVFILT_USER`
+/// event that [`ForkWatch::wake`] triggers. The kernel sends the event of a
+/// fork at once, so the descendant recorder of the manager can read the new
+/// child while its parent lives, before the child can leave the tree. A
+/// kqueue is not inherited by a child (`fork` and `posix_spawn` do not copy
+/// it), so no agent holds it. `kevent` is safe to call from more than one
+/// thread on the same kqueue.
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub struct ForkWatch {
@@ -451,10 +462,13 @@ pub struct ForkWatch {
 #[cfg(target_os = "macos")]
 const FORK_EVENTS: usize = 64;
 
+/// The identifier of the `EVFILT_USER` event of [`ForkWatch::wake`].
+#[cfg(target_os = "macos")]
+const WAKE_IDENT: libc::uintptr_t = 0;
+
 #[cfg(target_os = "macos")]
 impl ForkWatch {
-    /// A new watch. `None` when the system has no such watch, or the kqueue
-    /// does not open.
+    /// A new watch. `None` when the kqueue does not open.
     #[allow(unsafe_code)]
     pub fn new() -> Option<Self> {
         // SAFETY: `kqueue` has no precondition.
@@ -463,31 +477,29 @@ impl ForkWatch {
             return None;
         }
         // SAFETY: `raw` is a new descriptor that nothing else owns.
-        Some(Self {
+        let watch = Self {
             queue: unsafe { OwnedFd::from_raw_fd(raw) },
-        })
-    }
-
-    /// One change of the kqueue for `pid`. Returns `true` on success.
-    #[allow(unsafe_code)]
-    fn change(&self, pid: u32, flags: u16) -> bool {
-        let Ok(ident) = libc::uintptr_t::try_from(pid) else {
-            return false;
         };
-        let change = libc::kevent {
-            ident,
-            filter: libc::EVFILT_PROC,
-            flags,
-            fflags: libc::NOTE_FORK | libc::NOTE_EXIT,
+        let wake = libc::kevent {
+            ident: WAKE_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_FFNOP,
             data: 0,
             udata: std::ptr::null_mut(),
         };
+        watch.apply(&wake).then_some(watch)
+    }
+
+    /// One change of the kqueue. Returns `true` on success.
+    #[allow(unsafe_code)]
+    fn apply(&self, change: &libc::kevent) -> bool {
         // SAFETY: one valid change and no event list. `kevent` reads only
         // the change.
         let code = unsafe {
             libc::kevent(
                 self.queue.as_raw_fd(),
-                &raw const change,
+                change,
                 1,
                 std::ptr::null_mut(),
                 0,
@@ -495,6 +507,21 @@ impl ForkWatch {
             )
         };
         code >= 0
+    }
+
+    /// One change of the watch of `pid`. Returns `true` on success.
+    fn change(&self, pid: u32, flags: u16) -> bool {
+        let Ok(ident) = libc::uintptr_t::try_from(pid) else {
+            return false;
+        };
+        self.apply(&libc::kevent {
+            ident,
+            filter: libc::EVFILT_PROC,
+            flags,
+            fflags: libc::NOTE_FORK | libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        })
     }
 
     /// Watches `process`. Returns `false` when the add fails (the process is
@@ -520,21 +547,37 @@ impl ForkWatch {
         self.change(pid, libc::EV_DELETE);
     }
 
-    /// Waits at most `timeout` for events.
+    /// Ends the current or the next [`ForkWatch::wait`] at once, from any
+    /// thread.
+    pub fn wake(&self) {
+        self.apply(&libc::kevent {
+            ident: WAKE_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: 0,
+            fflags: libc::NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        });
+    }
+
+    /// Waits for events: at most `timeout`, or with no limit for `None`
+    /// (until an event or [`ForkWatch::wake`]).
     #[allow(unsafe_code)]
-    pub fn wait(&self, timeout: std::time::Duration) -> super::ForkEvents {
+    pub fn wait(&self, timeout: Option<std::time::Duration>) -> super::ForkEvents {
         let mut result = super::ForkEvents::default();
         // SAFETY: `kevent` is plain data, so all zero bytes are a valid value.
         let mut events: [libc::kevent; FORK_EVENTS] = unsafe { std::mem::zeroed() };
-        let limit = libc::timespec {
+        let limit = timeout.map(|timeout| libc::timespec {
             tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
             tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
-        };
+        });
+        let limit_ptr = limit.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
         let Ok(capacity) = libc::c_int::try_from(FORK_EVENTS) else {
             return result;
         };
-        // SAFETY: no change list, and an event list of `capacity` valid
-        // entries. `kevent` writes at most that many.
+        // SAFETY: no change list, an event list of `capacity` valid entries
+        // (`kevent` writes at most that many), and a valid time limit or
+        // null.
         let count = unsafe {
             libc::kevent(
                 self.queue.as_raw_fd(),
@@ -542,13 +585,13 @@ impl ForkWatch {
                 0,
                 events.as_mut_ptr(),
                 capacity,
-                &raw const limit,
+                limit_ptr,
             )
         };
         let Ok(count) = usize::try_from(count) else {
             // An error other than a signal would repeat at once: wait here.
             if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                std::thread::sleep(timeout);
+                std::thread::sleep(timeout.unwrap_or(std::time::Duration::from_millis(100)));
             }
             return result;
         };
@@ -595,9 +638,12 @@ impl ForkWatch {
         let _ = pid;
     }
 
-    /// Waits `timeout` and gives no event on Linux.
-    pub fn wait(&self, timeout: std::time::Duration) -> super::ForkEvents {
-        std::thread::sleep(timeout);
+    /// Does nothing on Linux.
+    pub fn wake(&self) {}
+
+    /// Waits `timeout` (or 1 s for `None`) and gives no event on Linux.
+    pub fn wait(&self, timeout: Option<std::time::Duration>) -> super::ForkEvents {
+        std::thread::sleep(timeout.unwrap_or(std::time::Duration::from_secs(1)));
         super::ForkEvents::default()
     }
 }
@@ -1274,6 +1320,79 @@ mod tests {
         assert_eq!(me.pid, std::process::id());
         assert!(me.started_at_us > 0);
         assert!(all_processes().iter().any(|p| p.pid == me.pid));
+    }
+
+    /// A shell with a `sleep` child, both killed on drop also when the test
+    /// fails.
+    struct ShellWithChild {
+        shell: std::process::Child,
+        identity: ProcessIdentity,
+        child: ProcessIdentity,
+    }
+
+    impl ShellWithChild {
+        fn start() -> Self {
+            let mut shell = std::process::Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 30 & echo $!; read line"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let identity = facts(shell.id()).unwrap().identity();
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(shell.stdout.take().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            let child = facts(line.trim().parse().unwrap()).unwrap().identity();
+            Self {
+                shell,
+                identity,
+                child,
+            }
+        }
+
+        /// The identity of the shell with a start time 1 µs later: the pid
+        /// as if another process had it now.
+        fn reused(&self) -> ProcessIdentity {
+            ProcessIdentity {
+                started_at_us: self.identity.started_at_us + 1,
+                ..self.identity
+            }
+        }
+    }
+
+    impl Drop for ShellWithChild {
+        fn drop(&mut self) {
+            signal(&self.child, Signal::Kill);
+            signal(&self.identity, Signal::Kill);
+            let _ = self.shell.wait();
+        }
+    }
+
+    /// #454: the children of a pid whose process is not the recorded one
+    /// are never read as children of the recorded process.
+    #[test]
+    fn children_of_gives_nothing_for_a_parent_that_is_not_the_recorded_process() {
+        let shell = ShellWithChild::start();
+        assert_eq!(children_of(&shell.identity), vec![shell.child]);
+        assert!(children_of(&shell.reused()).is_empty());
+    }
+
+    /// #454: the fork watch refuses a pid whose process is not the recorded
+    /// one, and watches the recorded one.
+    #[test]
+    fn the_fork_watch_refuses_a_process_that_is_not_the_recorded_one() {
+        if !HAS_FORK_WATCH {
+            println!("skipped: this system has no fork watch");
+            return;
+        }
+        let shell = ShellWithChild::start();
+        let watch = ForkWatch::new().unwrap();
+        assert!(!watch.add(&shell.reused()));
+        assert!(watch.add(&shell.identity));
+        assert!(!watch.add(&own_identity()));
     }
 
     #[test]

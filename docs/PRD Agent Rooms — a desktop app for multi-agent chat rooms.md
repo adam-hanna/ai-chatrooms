@@ -250,7 +250,8 @@ Facts that decide the design (#18):
 
 Limits and points that are not tested (#18):
 
-- When an agent dies by itself in a tool call, only the recorded descendants link a tool command to that agent. On macOS the record has a tool command less than a few milliseconds after its start (issue #454): a command is missed only when its parent ends in that time. On Linux the record comes from the poll, each 2 s. A tool command that starts a daemon leaves the tree. The marker in the environment does not find each process on macOS.
+- When an agent dies by itself in a tool call, only the recorded descendants link a tool command to that agent. On macOS the record has a tool command while its parent lives: 0.2 to 0.3 ms after its start (median), 1.6 to 2.4 ms at the 99th percentile, up to 94 ms in a fork storm (issue #454). A command is missed only when its parent ends in that time, for example in a fast double fork. On Linux the record comes from the poll, each 2 s. After a crash of the core with no watchdog, the sweep has only the row, which the poll writes each 2 s.
+- A daemon that an agent starts is a process of the agent and ends with it, for example an ssh control master or the server of a build tool (owner decision of 24 December 2026, #454). The core finds it when the record has it: on macOS when each of its parents lives some tenths of a millisecond after its fork, on Linux when the poll saw it. A daemon that ran before the agent is never touched. The marker in the environment does not find each process on macOS.
 - The spike used threads and a record file. Not tested: the panic hook and the signal handlers on a tokio runtime, a core that is a Tauri app, more than one agent at the same time, the record in SQLite, the entries on the pipe, and the heartbeat. M1 tests them.
 - Linux: the pipe trigger and the stop procedure are portable. The code for the process facts on Linux was not built or run.
 

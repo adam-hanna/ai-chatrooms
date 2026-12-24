@@ -105,9 +105,22 @@ pub fn check(identity: &ProcessIdentity) -> IdentityCheck {
     }
 }
 
+/// Tells if `child` is a child of `parent`: its parent pid is the pid of
+/// `parent`, and it did not start before `parent`. A parent pid alone is not
+/// proof of descent: a debugger that attaches to a running process becomes
+/// its parent (`ptrace`), and that process is older than the debugger. A
+/// real child is never older than its parent. A step back of the clock can
+/// thus hide a real child, but a foreign process is never a child (#454).
+pub fn is_child_of(child: &ProcessFacts, parent: &ProcessIdentity) -> bool {
+    child.ppid == parent.pid
+        && child.pid != parent.pid
+        && child.started_at_us >= parent.started_at_us
+}
+
 /// Each live process below `root` in the process tree, without `root`. Empty
 /// when `root` does not pass `check`. The walk follows the parent pid, so it
 /// finds a process only while each process between it and `root` is alive.
+/// Each step follows [`is_child_of`].
 pub fn descendants(root: &ProcessIdentity) -> Vec<ProcessIdentity> {
     descendants_in(&all_processes(), root)
 }
@@ -119,19 +132,20 @@ pub fn descendants_in(all: &[ProcessFacts], root: &ProcessIdentity) -> Vec<Proce
     if !all.iter().any(|process| process.identity() == *root) {
         return Vec::new();
     }
-    let mut parents = vec![root.pid];
-    let mut found = Vec::new();
+    let mut parents = vec![*root];
     let mut index = 0;
     while let Some(parent) = parents.get(index).copied() {
         for process in all {
-            if process.ppid == parent && !parents.contains(&process.pid) {
-                parents.push(process.pid);
-                found.push(process.identity());
+            if is_child_of(process, &parent)
+                && !parents.iter().any(|known| known.pid == process.pid)
+            {
+                parents.push(process.identity());
             }
         }
         index += 1;
     }
-    found
+    parents.remove(0);
+    parents
 }
 
 /// The soft limit of open files that the core asks for at startup. An app
@@ -175,5 +189,39 @@ pub fn symlink_if_possible(
         Ok(()) => Ok(true),
         Err(_) if !UNIX_PATHS => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(pid: u32, ppid: u32, started_at_us: i64) -> ProcessFacts {
+        ProcessFacts {
+            pid,
+            ppid,
+            pgid: pid,
+            started_at_us,
+        }
+    }
+
+    /// #454: a process whose parent pid points into the tree, but that is
+    /// older than that parent (a debugger attached to it), is not a
+    /// descendant, and neither are its children.
+    #[test]
+    fn a_process_older_than_its_parent_is_not_a_descendant() {
+        let root = process(100, 1, 1_000);
+        let child = process(101, 100, 1_000);
+        let grandchild = process(102, 101, 2_000);
+        let attached = process(50, 101, 500);
+        let below_attached = process(103, 50, 3_000);
+        let all = [root, child, grandchild, attached, below_attached];
+        assert_eq!(
+            descendants_in(&all, &root.identity()),
+            vec![child.identity(), grandchild.identity()]
+        );
+        assert!(is_child_of(&child, &root.identity()));
+        assert!(!is_child_of(&attached, &child.identity()));
+        assert!(!is_child_of(&root, &root.identity()));
     }
 }

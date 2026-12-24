@@ -27,8 +27,9 @@
 //!    watchdog. A descendant stays in the list while it lives, also when it
 //!    leaves the tree (its parent died). On a system with a fork watch
 //!    (macOS), the fork recorder (`forks.rs`) also adds each new descendant
-//!    some microseconds after its fork, to the live entry and to the
-//!    watchdog; the next poll writes the row (issue #454).
+//!    while its parent lives (a median of 0.2 to 0.3 ms after its start), to
+//!    the live entry and to the watchdog; the next poll writes the row
+//!    (issue #454).
 //! 4. When the child ends: the stop of its recorded descendants (I1), then the
 //!    `Ended` entry to the watchdog and the end in the queue of the rows.
 //!
@@ -151,6 +152,8 @@ struct Inner {
     /// The keys of the live children whose descendants the fork recorder
     /// changed after the last write of their row.
     unwritten: Mutex<HashSet<u64>>,
+    /// The watch of the fork recorder, when it runs (macOS).
+    fork_watch: Option<Arc<platform::ForkWatch>>,
     /// One writer of `ends` at a time.
     flush_lock: tokio::sync::Mutex<()>,
 }
@@ -162,6 +165,14 @@ impl Inner {
 
     fn ends(&self) -> MutexGuard<'_, Vec<(String, EndReason)>> {
         self.ends.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes the fork recorder: a child started or ended, or the manager
+    /// goes. Its thread waits with no time limit otherwise.
+    fn wake_fork_recorder(&self) {
+        if let Some(watch) = &self.fork_watch {
+            watch.wake();
+        }
     }
 
     fn unwritten(&self) -> MutexGuard<'_, HashSet<u64>> {
@@ -199,6 +210,7 @@ impl Inner {
         if let Some(key) = key {
             self.live().remove(&key);
             self.unwritten().remove(&key);
+            self.wake_fork_recorder();
         }
         self.send(&WatchdogEntry::Ended { id: row.to_owned() });
         self.ends().push((row.to_owned(), reason));
@@ -335,6 +347,13 @@ impl Inner {
     }
 }
 
+impl Drop for Inner {
+    /// The thread of the fork recorder ends at its next wake.
+    fn drop(&mut self) {
+        self.wake_fork_recorder();
+    }
+}
+
 impl forks::Record for Inner {
     fn leaders(&self) -> Vec<(u64, ProcessIdentity)> {
         self.live()
@@ -411,6 +430,9 @@ impl ProcessManager {
 
     fn build(log: ProcessLog, watchdog: Option<WatchdogLink>) -> Arc<Self> {
         let runtime = tokio::runtime::Handle::try_current().ok();
+        // The fork part of the recorder runs only with the poll, on a
+        // system with a fork watch.
+        let fork_watch = runtime.as_ref().and_then(|_| forks::open());
         let inner = Arc::new(Inner {
             log,
             live: Mutex::default(),
@@ -420,13 +442,15 @@ impl ProcessManager {
             runtime: runtime.clone(),
             ends: Mutex::default(),
             unwritten: Mutex::default(),
+            fork_watch: fork_watch.clone(),
             flush_lock: tokio::sync::Mutex::new(()),
         });
         if let Some(runtime) = runtime {
             runtime.spawn(heartbeat_task(Arc::downgrade(&inner)));
             runtime.spawn(recorder_task(Arc::downgrade(&inner)));
-            // The fork part of the recorder, on a system with a fork watch.
-            forks::start(Arc::downgrade(&inner));
+            if let Some(watch) = fork_watch {
+                forks::start(Arc::downgrade(&inner), watch);
+            }
         } else {
             tracing::warn!("no runtime: no heartbeat and no descendant recorder");
         }
@@ -788,6 +812,8 @@ impl ProcessSpawner for ProcessManager {
                 descendants: Vec::new(),
             },
         );
+        // The fork recorder watches the new leader at once (#454).
+        inner.wake_fork_recorder();
         let stdio = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let mut control = ChildControl {
             child: Some(child),
