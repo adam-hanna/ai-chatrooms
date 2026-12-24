@@ -1382,6 +1382,21 @@ mod tests {
             }
         }
 
+        /// A fixture whose manager has no descendant recorder (no poll and
+        /// no fork recorder): the manager starts on a thread with no tokio
+        /// runtime. For a test of a process that the record does not have.
+        /// On macOS the fork recorder records a process whose parents live
+        /// for some milliseconds (issue #454), so a test cannot make such a
+        /// process in another way.
+        async fn without_recorder() -> Self {
+            let mut fixture = Self::new().await;
+            let log = fixture.store.process_log();
+            fixture.manager = std::thread::spawn(move || ProcessManager::without_watchdog(log))
+                .join()
+                .unwrap();
+            fixture
+        }
+
         /// The descriptor of a fake CLI. The fixture keeps its catalog
         /// entry: the name "Fake CLI", the executable name and the login
         /// command "fake-cli login".
@@ -3017,8 +3032,10 @@ mod tests {
         }
         // A daemon in a session of its own (two forks and `setsid`) is not
         // in the group of the CLI, and it is not a descendant after the
-        // forks. The run waits `PIPE_GRACE`, not the full limit.
-        let fixture = Fixture::new().await;
+        // forks. The run waits `PIPE_GRACE`, not the full limit. The manager
+        // has no recorder, so the daemon has no record (on macOS the fork
+        // recorder would record it while its first parent waits, #454).
+        let fixture = Fixture::without_recorder().await;
         let env = Arc::new(AgentEnv::from_vars(fixture.env(&[], &[])));
         let pid_file = fixture.path("daemon.pid");
         // The first process waits until the daemon wrote its pid, so that

@@ -25,7 +25,10 @@
 //!    pid, the process group and the start time in the row.
 //! 3. Each 2 s while the child lives: its descendants, to the row and to the
 //!    watchdog. A descendant stays in the list while it lives, also when it
-//!    leaves the tree (its parent died).
+//!    leaves the tree (its parent died). On a system with a fork watch
+//!    (macOS), the fork recorder (`forks.rs`) also adds each new descendant
+//!    some microseconds after its fork, to the live entry and to the
+//!    watchdog; the next poll writes the row (issue #454).
 //! 4. When the child ends: the stop of its recorded descendants (I1), then the
 //!    `Ended` entry to the watchdog and the end in the queue of the rows.
 //!
@@ -35,7 +38,7 @@
 //! panic in a tokio task or on another thread does not end the process, so
 //! the hook does not stop the agents for it (`docs/design.md`, section 4.5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
@@ -45,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
+use super::forks;
 use super::group;
 use super::platform::{self, IdentityCheck, ProcessIdentity, Signal};
 use super::stop::{Graceful, StopTarget, stop_tree};
@@ -144,6 +148,9 @@ struct Inner {
     runtime: Option<tokio::runtime::Handle>,
     /// The ends that are not written to the rows yet, in order (I2).
     ends: Mutex<Vec<(String, EndReason)>>,
+    /// The keys of the live children whose descendants the fork recorder
+    /// changed after the last write of their row.
+    unwritten: Mutex<HashSet<u64>>,
     /// One writer of `ends` at a time.
     flush_lock: tokio::sync::Mutex<()>,
 }
@@ -155,6 +162,12 @@ impl Inner {
 
     fn ends(&self) -> MutexGuard<'_, Vec<(String, EndReason)>> {
         self.ends.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn unwritten(&self) -> MutexGuard<'_, HashSet<u64>> {
+        self.unwritten
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The lock for an exit hook: it never waits for ever, also when the
@@ -185,6 +198,7 @@ impl Inner {
     fn end(self: &Arc<Self>, key: Option<u64>, row: &str, reason: EndReason) {
         if let Some(key) = key {
             self.live().remove(&key);
+            self.unwritten().remove(&key);
         }
         self.send(&WatchdogEntry::Ended { id: row.to_owned() });
         self.ends().push((row.to_owned(), reason));
@@ -250,7 +264,8 @@ impl Inner {
     }
 
     /// One run of the descendant recorder. It reads the process list one
-    /// time for each run.
+    /// time for each run. It writes the row of a child when its list changed,
+    /// also by the fork recorder.
     async fn record_descendants(&self) {
         let snapshot: Vec<(u64, ProcessIdentity, Vec<ProcessIdentity>)> = self
             .live()
@@ -260,6 +275,7 @@ impl Inner {
         if snapshot.is_empty() {
             return;
         }
+        let unwritten = self.unwritten().clone();
         let changed = tokio::task::spawn_blocking(move || {
             let all = platform::all_processes();
             snapshot
@@ -276,7 +292,7 @@ impl Inner {
                         .collect();
                     list.extend(still_alive);
                     list.sort_by_key(|identity| (identity.pid, identity.started_at_us));
-                    (list != old).then_some((key, list))
+                    (list != old || unwritten.contains(&key)).then_some((key, old, list))
                 })
                 .collect::<Vec<_>>()
         })
@@ -288,13 +304,24 @@ impl Inner {
                 return;
             }
         };
-        for (key, list) in changed {
+        for (key, old, mut list) in changed {
             let row = {
                 let mut live = self.live();
                 let Some(entry) = live.get_mut(&key) else {
                     continue;
                 };
+                // The fork recorder can add a descendant after the snapshot:
+                // keep it.
+                let added: Vec<ProcessIdentity> = entry
+                    .descendants
+                    .iter()
+                    .filter(|identity| !old.contains(identity) && !list.contains(identity))
+                    .copied()
+                    .collect();
+                list.extend(added);
+                list.sort_by_key(|identity| (identity.pid, identity.started_at_us));
                 entry.descendants.clone_from(&list);
+                self.unwritten().remove(&key);
                 entry.row.clone()
             };
             self.send(&WatchdogEntry::Descendants {
@@ -305,6 +332,44 @@ impl Inner {
                 tracing::warn!(%error, row = %row, "cannot record the descendants");
             }
         }
+    }
+}
+
+impl forks::Record for Inner {
+    fn leaders(&self) -> Vec<(u64, ProcessIdentity)> {
+        self.live()
+            .iter()
+            .map(|(key, entry)| (*key, entry.child.leader))
+            .collect()
+    }
+
+    /// Adds the descendants to the live entry and sends the list to the
+    /// watchdog at once. The next poll writes the row.
+    fn add_descendants(&self, key: u64, found: &[ProcessIdentity]) {
+        let (row, list) = {
+            let mut live = self.live();
+            let Some(entry) = live.get_mut(&key) else {
+                return;
+            };
+            let before = entry.descendants.len();
+            for identity in found {
+                if !entry.descendants.contains(identity) {
+                    entry.descendants.push(*identity);
+                }
+            }
+            if entry.descendants.len() == before {
+                return;
+            }
+            entry
+                .descendants
+                .sort_by_key(|identity| (identity.pid, identity.started_at_us));
+            (entry.row.clone(), entry.descendants.clone())
+        };
+        self.unwritten().insert(key);
+        self.send(&WatchdogEntry::Descendants {
+            id: row,
+            descendants: list,
+        });
     }
 }
 
@@ -323,9 +388,10 @@ impl std::fmt::Debug for ProcessManager {
 }
 
 impl ProcessManager {
-    /// Starts the watchdog, the heartbeat task and the descendant recorder.
-    /// `app_executable` is the app binary: it runs as the watchdog with the
-    /// hidden argument `--watchdog`.
+    /// Starts the watchdog, the heartbeat task and the descendant recorder
+    /// (the poll, and on macOS the fork recorder). `app_executable` is the
+    /// app binary: it runs as the watchdog with the hidden argument
+    /// `--watchdog`.
     ///
     /// # Errors
     ///
@@ -353,11 +419,14 @@ impl ProcessManager {
             core: platform::facts(std::process::id()).map(|facts| facts.identity()),
             runtime: runtime.clone(),
             ends: Mutex::default(),
+            unwritten: Mutex::default(),
             flush_lock: tokio::sync::Mutex::new(()),
         });
         if let Some(runtime) = runtime {
             runtime.spawn(heartbeat_task(Arc::downgrade(&inner)));
             runtime.spawn(recorder_task(Arc::downgrade(&inner)));
+            // The fork part of the recorder, on a system with a fork watch.
+            forks::start(Arc::downgrade(&inner));
         } else {
             tracing::warn!("no runtime: no heartbeat and no descendant recorder");
         }

@@ -87,6 +87,14 @@ pub enum Signal {
     Kill,
 }
 
+/// What one wait of a [`ForkWatch`] gave: the pids of the watched processes
+/// that forked, and of those that exited (issue #454).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForkEvents {
+    pub forked: Vec<u32>,
+    pub exited: Vec<u32>,
+}
+
 /// Compares the live process with the recorded identity. Equality of the start
 /// time, with no tolerance.
 pub fn check(identity: &ProcessIdentity) -> IdentityCheck {

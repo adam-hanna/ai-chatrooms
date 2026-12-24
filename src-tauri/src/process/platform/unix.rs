@@ -370,6 +370,238 @@ pub fn all_processes() -> Vec<ProcessFacts> {
     all_pids().into_iter().filter_map(facts).collect()
 }
 
+/// The live children of `parent`, with their identities. Empty when `parent`
+/// does not pass `check` after the read: then the pid can belong to another
+/// process, and so can its children.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn children_of(parent: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    let Some(raw) = libc::pid_t::try_from(parent.pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+    else {
+        return Vec::new();
+    };
+    let mut capacity = 64usize;
+    let pids = loop {
+        let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+        let Ok(bytes) = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())) else {
+            return Vec::new();
+        };
+        // SAFETY: the buffer has `bytes` bytes. The call writes at most that
+        // many and returns the count of pids.
+        let count = unsafe {
+            libc::proc_listchildpids(raw, pids.as_mut_ptr().cast::<libc::c_void>(), bytes)
+        };
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        // A full buffer can hide more children: read again with more room.
+        if count < capacity || capacity >= 65_536 {
+            pids.truncate(count.min(capacity));
+            break pids;
+        }
+        capacity *= 4;
+    };
+    children_with_parent(
+        parent,
+        pids.into_iter().filter_map(|pid| u32::try_from(pid).ok()),
+    )
+}
+
+/// The live children of `parent`, with their identities. Empty when `parent`
+/// does not pass `check` after the read.
+#[cfg(target_os = "linux")]
+pub fn children_of(parent: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    children_with_parent(parent, all_pids())
+}
+
+/// The processes of `pids` whose parent is `parent`, when `parent` still
+/// passes `check` after their facts were read.
+fn children_with_parent(
+    parent: &ProcessIdentity,
+    pids: impl IntoIterator<Item = u32>,
+) -> Vec<ProcessIdentity> {
+    let children: Vec<ProcessIdentity> = pids
+        .into_iter()
+        .filter_map(facts)
+        .filter(|child| child.ppid == parent.pid && child.pid != parent.pid)
+        .map(|child| child.identity())
+        .collect();
+    if check(parent) == IdentityCheck::Same {
+        children
+    } else {
+        Vec::new()
+    }
+}
+
+/// A watch of the forks and the exits of processes (issue #454): a kqueue
+/// with `EVFILT_PROC`, `NOTE_FORK` and `NOTE_EXIT`. The kernel sends the event
+/// of a fork at once, so the descendant recorder of the manager can read the
+/// new child while its parent lives, before the child can leave the tree. A
+/// kqueue is not inherited by a child (`fork` does not copy it), so no agent
+/// holds it.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct ForkWatch {
+    queue: OwnedFd,
+}
+
+/// The most events of one wait. More events come at the next wait.
+#[cfg(target_os = "macos")]
+const FORK_EVENTS: usize = 64;
+
+#[cfg(target_os = "macos")]
+impl ForkWatch {
+    /// A new watch. `None` when the system has no such watch, or the kqueue
+    /// does not open.
+    #[allow(unsafe_code)]
+    pub fn new() -> Option<Self> {
+        // SAFETY: `kqueue` has no precondition.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a new descriptor that nothing else owns.
+        Some(Self {
+            queue: unsafe { OwnedFd::from_raw_fd(raw) },
+        })
+    }
+
+    /// One change of the kqueue for `pid`. Returns `true` on success.
+    #[allow(unsafe_code)]
+    fn change(&self, pid: u32, flags: u16) -> bool {
+        let Ok(ident) = libc::uintptr_t::try_from(pid) else {
+            return false;
+        };
+        let change = libc::kevent {
+            ident,
+            filter: libc::EVFILT_PROC,
+            flags,
+            fflags: libc::NOTE_FORK | libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one valid change and no event list. `kevent` reads only
+        // the change.
+        let code = unsafe {
+            libc::kevent(
+                self.queue.as_raw_fd(),
+                &raw const change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        code >= 0
+    }
+
+    /// Watches `process`. Returns `false` when the add fails (the process is
+    /// gone) or when the process does not pass `check` after the add: the
+    /// pid then belongs to another process, and the watch is removed. Never
+    /// pid 0, pid 1 or the core itself.
+    pub fn add(&self, process: &ProcessIdentity) -> bool {
+        if process.pid <= 1 || process.pid == std::process::id() {
+            return false;
+        }
+        if !self.change(process.pid, libc::EV_ADD | libc::EV_CLEAR) {
+            return false;
+        }
+        if check(process) == IdentityCheck::Same {
+            return true;
+        }
+        self.remove(process.pid);
+        false
+    }
+
+    /// Ends the watch of `pid`. The kernel ends it by itself at the exit.
+    pub fn remove(&self, pid: u32) {
+        self.change(pid, libc::EV_DELETE);
+    }
+
+    /// Waits at most `timeout` for events.
+    #[allow(unsafe_code)]
+    pub fn wait(&self, timeout: std::time::Duration) -> super::ForkEvents {
+        let mut result = super::ForkEvents::default();
+        // SAFETY: `kevent` is plain data, so all zero bytes are a valid value.
+        let mut events: [libc::kevent; FORK_EVENTS] = unsafe { std::mem::zeroed() };
+        let limit = libc::timespec {
+            tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
+        };
+        let Ok(capacity) = libc::c_int::try_from(FORK_EVENTS) else {
+            return result;
+        };
+        // SAFETY: no change list, and an event list of `capacity` valid
+        // entries. `kevent` writes at most that many.
+        let count = unsafe {
+            libc::kevent(
+                self.queue.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                capacity,
+                &raw const limit,
+            )
+        };
+        let Ok(count) = usize::try_from(count) else {
+            // An error other than a signal would repeat at once: wait here.
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                std::thread::sleep(timeout);
+            }
+            return result;
+        };
+        for event in events.iter().take(count) {
+            if event.filter != libc::EVFILT_PROC || event.flags & libc::EV_ERROR != 0 {
+                continue;
+            }
+            let Ok(pid) = u32::try_from(event.ident) else {
+                continue;
+            };
+            if event.fflags & libc::NOTE_FORK != 0 {
+                result.forked.push(pid);
+            }
+            if event.fflags & libc::NOTE_EXIT != 0 {
+                result.exited.push(pid);
+            }
+        }
+        result
+    }
+}
+
+/// A watch of forks. Linux has none that a normal user can use (the proc
+/// connector needs `CAP_NET_ADMIN`): [`ForkWatch::new`] gives `None`, and the
+/// descendant recorder only polls.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct ForkWatch(());
+
+#[cfg(target_os = "linux")]
+impl ForkWatch {
+    /// Always `None` on Linux.
+    pub fn new() -> Option<Self> {
+        None
+    }
+
+    /// Watches nothing on Linux.
+    pub fn add(&self, process: &ProcessIdentity) -> bool {
+        let _ = process;
+        false
+    }
+
+    /// Does nothing on Linux.
+    pub fn remove(&self, pid: u32) {
+        let _ = pid;
+    }
+
+    /// Waits `timeout` and gives no event on Linux.
+    pub fn wait(&self, timeout: std::time::Duration) -> super::ForkEvents {
+        std::thread::sleep(timeout);
+        super::ForkEvents::default()
+    }
+}
+
 /// The pid and the process group of the core itself.
 #[allow(unsafe_code)]
 fn own_pid_and_group() -> (u32, u32) {
