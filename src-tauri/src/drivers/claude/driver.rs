@@ -37,7 +37,9 @@
 //! denies by itself a request that it cannot read whole (#263). The driver
 //! writes `interrupt`, the answers, `/compact`, `set_model`,
 //! `set_permission_mode` and one `get_context_usage` request for each
-//! process (and after `set_model`) to stdin.
+//! process (and after `set_model`) to stdin. #458: one more
+//! `get_context_usage` request goes out after each compaction with no turn,
+//! and its reply gives the `Usage` after the compaction.
 //!
 //! The IDs that go to the CLI are UUIDv4, as in each spike: the session ID
 //! and the `uuid` of each user message. The driver maps the `uuid` of a
@@ -162,6 +164,11 @@ pub struct Limits {
     /// M3: the wait for the end of a `/compact` step. The spikes measured
     /// 4 s to 6 s for a context of 11 000 tokens (#6).
     pub compact: Duration,
+    /// M3, #458: after a requested compaction, the wait of `compact` for
+    /// the reply to its `get_context_usage` request. The spikes measured
+    /// 14 ms to 300 ms (#6). A late reply is not a failure of the
+    /// compaction.
+    pub context_after_compact: Duration,
 }
 
 impl Default for Limits {
@@ -180,6 +187,7 @@ impl Default for Limits {
             stop_grace: Duration::from_secs(3),
             stop_limit: Duration::from_secs(8),
             compact: Duration::from_secs(10 * 60),
+            context_after_compact: Duration::from_secs(5),
         }
     }
 }
@@ -281,8 +289,9 @@ struct State {
     /// M3: `maxTokens` of the last `get_context_usage` reply: the window
     /// that the CLI fills before it compacts (`docs/design-m3.md`, 5.2).
     window: Option<u64>,
-    /// The ID of the `get_context_usage` request that waits for its reply.
-    window_request: Option<String>,
+    /// The `get_context_usage` request that waits for its reply. At most one
+    /// waits: each reply goes to [`on_context_usage`].
+    window_request: Option<ContextRequest>,
     /// A `get_context_usage` request is due after the next turn: the first
     /// turn of the process, and the first turn after `set_model`.
     window_due: bool,
@@ -356,6 +365,7 @@ impl State {
         self.flushed = self.pushed;
         self.pending.clear();
         self.compact = None;
+        self.window_request = None;
         self.writer = None;
     }
 
@@ -589,6 +599,20 @@ struct OpenRequest {
     input: Value,
     /// The `tool_use_id` of the call: its `ToolResult` closes the request.
     tool_use_id: Option<String>,
+}
+
+/// A `get_context_usage` request that waits for its reply (C6 of #271,
+/// #458).
+struct ContextRequest {
+    /// The `request_id` of the request.
+    id: String,
+    /// The request follows a compaction: the reply gives a `Usage` with
+    /// `totalTokens` when no turn runs. The `result` of a turn gives the
+    /// `Usage` of that turn.
+    measure: bool,
+    /// `compact` waits for the reply. A drop of the sender (a newer request,
+    /// the exit, the close) also ends the wait.
+    done: Option<oneshot::Sender<()>>,
 }
 
 /// The private directory of the launch files. A drop removes it.
@@ -915,6 +939,53 @@ impl Session {
                 );
                 Err(DriverError::Timeout(limit))
             }
+        }
+    }
+
+    /// #458: after a requested compaction, one `get_context_usage` request.
+    /// The reader gives the reply to [`on_context_usage`], which pushes the
+    /// `Usage` with `totalTokens`. The wait has its own time limit
+    /// (`context_after_compact`). A failed write, a failed reply or a late
+    /// reply is not a failure of the compaction: the `result` of the next
+    /// turn then measures it. A late reply still gives the `Usage` when no
+    /// turn comes.
+    async fn measure_compaction(&self, limits: &Limits, member: &MemberId) {
+        let id = match new_v4() {
+            Ok(uuid) => format!("get_context_usage-{uuid}"),
+            Err(_) => {
+                tracing::debug!(member = %member, "claude: no ID for the context request after the compaction");
+                return;
+            }
+        };
+        let (done, replied) = oneshot::channel();
+        let written = {
+            let mut state = self.shared.lock();
+            if state.closed || state.exited.is_some() || state.stop_requested {
+                return;
+            }
+            state.window_request = Some(ContextRequest {
+                id: id.clone(),
+                measure: true,
+                done: Some(done),
+            });
+            self.queue_line(control_request(&id, ControlBody::GetContextUsage))
+        };
+        if self.wait_written(written, limits.write).await.is_err() {
+            tracing::debug!(member = %member, "claude: the context request after the compaction is not written");
+            return;
+        }
+        match tokio::time::timeout(limits.context_after_compact, replied).await {
+            Ok(Ok(())) => {
+                tracing::debug!(member = %member, "claude: the context after the compaction is read");
+            }
+            Ok(Err(_)) => {
+                tracing::debug!(member = %member, "claude: the context request after the compaction got no reply");
+            }
+            Err(_) => tracing::debug!(
+                member = %member,
+                limit = %show(limits.context_after_compact),
+                "claude: the context reply after the compaction did not come in time"
+            ),
         }
     }
 
@@ -1380,6 +1451,13 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
                     output,
                 });
             }
+            // #458: the meter after a compaction that the CLI did with no
+            // turn (the idle compaction of the CLI; `docs/drivers.md`, #6).
+            Parsed::Event(event @ DriverEvent::Compacted { .. }) => {
+                state.line_dropped = false;
+                state.push(event);
+                ask_context_after_idle_compaction(state);
+            }
             Parsed::Event(event) => {
                 // A later event of the turn shows that the lost line was not
                 // the `result` (review round 2 of PR #125). A
@@ -1402,10 +1480,17 @@ fn on_parsed(state: &mut State, parsed: Vec<Parsed>) {
             }
             Parsed::Init(info) => check_init(state, &info),
             Parsed::Control(reply)
-                if state.window_request.as_deref() == Some(reply.request_id.as_str()) =>
+                if state
+                    .window_request
+                    .as_ref()
+                    .is_some_and(|request| request.id == reply.request_id) =>
             {
-                state.window_request = None;
-                on_context_usage(state, reply.outcome);
+                if let Some(request) = state.window_request.take() {
+                    on_context_usage(state, reply.outcome, request.measure);
+                    if let Some(done) = request.done {
+                        let _ = done.send(());
+                    }
+                }
             }
             Parsed::Control(reply) => match state.pending.remove(&reply.request_id) {
                 Some(waiter) => {
@@ -1531,20 +1616,99 @@ fn on_permission_request(state: &mut State, request: ControlRequest) {
     )));
 }
 
-/// The reply of `get_context_usage`: the window is `maxTokens` (C6 of
-/// #271). The reply holds the setup lists of the session: the parse keeps
-/// none of them, and no log line holds the payload.
-fn on_context_usage(state: &mut State, outcome: Result<Value, ControlFailure>) {
-    match outcome {
-        Ok(payload) => match payload.get("maxTokens").and_then(Value::as_u64) {
-            Some(max) if max > 0 => state.window = Some(max),
-            _ => tracing::debug!("claude: the get_context_usage reply has no window"),
-        },
-        Err(failure) => tracing::debug!(
-            code = failure.code.as_deref().unwrap_or("none"),
-            "claude: the get_context_usage request failed"
-        ),
+/// A turn runs, or the CLI will start one: a written prompt waits for its
+/// turn, or a held steer waits (M4). The `result` of that turn gives its
+/// `Usage`.
+fn turn_comes(state: &State) -> bool {
+    state.parser.running_turn().is_some()
+        || state.parser.written_prompt().is_some()
+        || !state.parser.queued_inputs().is_empty()
+}
+
+/// #458: a `Compacted` event with no turn and no step of the driver. Only
+/// the idle compaction of the CLI gives it (`docs/drivers.md`, #6: "docs,
+/// not tested"). The reader sends one `get_context_usage` request, so that
+/// the meter does not keep the value from before the compaction. A
+/// compaction in a turn gets the `Usage` of the `result` of the turn, and
+/// `compact` sends its own request after its step.
+fn ask_context_after_idle_compaction(state: &mut State) {
+    if turn_comes(state)
+        || state.parser.command_pending()
+        || state.compact.is_some()
+        || state.stop_requested
+        || state.closed
+    {
+        return;
     }
+    state.reader_requests += 1;
+    let id = format!("get_context_usage-idle-{}", state.reader_requests);
+    tracing::debug!("claude: a compaction with no turn; the context usage is asked");
+    // A request that waits gets no reply handler any more: its reply has
+    // the state from before the compaction.
+    state.window_request = Some(ContextRequest {
+        id: id.clone(),
+        measure: true,
+        done: None,
+    });
+    state.send_line(control_request(&id, ControlBody::GetContextUsage));
+}
+
+/// The reply of `get_context_usage` (C6 of #271, #458). Each request goes
+/// through this handler.
+///
+/// - The window is `maxTokens`. The driver keeps it only when a turn ended
+///   since the request became due: before the first reply of the model the
+///   CLI gives the model window (#6).
+/// - After a compaction (`measure`), with no turn, the reply gives a
+///   `Usage` with `totalTokens`: the context after the compaction. This
+///   `Usage` has no spend (`input` and `output` are 0). The store keeps the
+///   spend of a turn only from the `Usage` of that turn, and a `Usage` after
+///   the end of its turn is not stored.
+///
+/// The reply holds the setup lists of the session: the parse keeps only
+/// `maxTokens` and `totalTokens`, and no log line holds the payload.
+fn on_context_usage(state: &mut State, outcome: ControlOutcome, measure: bool) {
+    let payload = match outcome {
+        Ok(payload) => payload,
+        Err(failure) => {
+            tracing::debug!(
+                code = failure.code.as_deref().unwrap_or("none"),
+                "claude: the get_context_usage request failed"
+            );
+            return;
+        }
+    };
+    match payload
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .filter(|max| *max > 0)
+    {
+        Some(max) if state.turn_since_due => {
+            state.window = Some(max);
+            state.window_due = false;
+        }
+        Some(_) => {
+            tracing::debug!("claude: the get_context_usage reply came before a turn; no window");
+        }
+        None => tracing::debug!("claude: the get_context_usage reply has no window"),
+    }
+    if !measure {
+        return;
+    }
+    let Some(total) = payload.get("totalTokens").and_then(Value::as_u64) else {
+        tracing::debug!("claude: the get_context_usage reply has no token count");
+        return;
+    };
+    if turn_comes(state) {
+        tracing::debug!("claude: a turn runs; the Usage of its result measures the compaction");
+        return;
+    }
+    state.push(DriverEvent::Usage {
+        context_tokens: total,
+        context_window: state.window,
+        input: 0,
+        output: 0,
+    });
 }
 
 /// The checks of each `system/init` (PR #91, notes for #66): the session ID,
@@ -1697,6 +1861,7 @@ fn on_exit(shared: &Shared, code: Option<i32>) {
     // Each call that waits for a control reply gets the exit.
     state.pending.clear();
     state.compact = None;
+    state.window_request = None;
     state.writer = None;
     state.stop_pending = false;
     state.stop = None;
@@ -2292,7 +2457,10 @@ impl ClaudeDriver {
     /// `compact`: the user message `/compact <keep>` while the process is
     /// idle (#6). Success only with `compact_result: "success"` or
     /// `system/compact_boundary` before the `result` of the step. The
-    /// `Compacted { Requested }` event goes out before the return.
+    /// `Compacted { Requested }` event goes out before the return. #458:
+    /// after a good step, one `get_context_usage` request, and its `Usage`
+    /// goes out after the `Compacted` event and before the return
+    /// ([`Session::measure_compaction`]).
     async fn compact_checked(&mut self, keep: Option<String>) -> DriverResult<()> {
         let limits = self.limits.clone();
         // The keep text is one line: a line break in a slash command is not
@@ -2325,7 +2493,10 @@ impl ClaudeDriver {
         }
         tracing::debug!(member = %member, "claude: the compact command is written");
         let result = match tokio::time::timeout(limits.compact, outcome).await {
-            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(true)) => {
+                session.measure_compaction(&limits, &member).await;
+                Ok(())
+            }
             Ok(Ok(false)) => Err(DriverError::Protocol(
                 "the CLI did not compact the session".to_owned(),
             )),
@@ -2629,9 +2800,22 @@ impl ClaudeDriver {
                     // the first turn after `set_model`. The reply comes
                     // while this turn runs, and the `Usage` of a later
                     // turn has the window.
-                    if state.window_due && state.turn_since_due && state.window_request.is_none() {
+                    // A request after a compaction that waits gives no
+                    // `Usage` in this turn (`on_context_usage`): this request
+                    // replaces it, and its reply gives the window.
+                    if state.window_due
+                        && state.turn_since_due
+                        && state
+                            .window_request
+                            .as_ref()
+                            .is_none_or(|request| request.measure)
+                    {
                         state.window_due = false;
-                        state.window_request = Some(window_id.clone());
+                        state.window_request = Some(ContextRequest {
+                            id: window_id.clone(),
+                            measure: false,
+                            done: None,
+                        });
                         window_line =
                             Some(control_request(&window_id, ControlBody::GetContextUsage));
                     }
@@ -5040,6 +5224,12 @@ mod tests {
                         r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","local_command":"compact","session_id":"{SID}"}}"#
                     ),
                 );
+                if compacts {
+                    // #458: the context request after the step.
+                    let request = rig.stdin.recv().await.unwrap();
+                    let _ = request.done.send(Ok(()));
+                    on_stdout_line(&shared, &context_reply(&request.line, 4748));
+                }
             };
             let (result, ()) = tokio::join!(
                 rig.driver.compact(Some("Keep\nthe port.".to_owned())),
@@ -5051,10 +5241,19 @@ mod tests {
                 result.unwrap();
                 assert_eq!(
                     events,
-                    [DriverEvent::Compacted {
-                        cause: crate::drivers::CompactionCause::Requested,
-                        before_tokens: boundary.then_some(11049)
-                    }]
+                    [
+                        DriverEvent::Compacted {
+                            cause: crate::drivers::CompactionCause::Requested,
+                            before_tokens: boundary.then_some(11049)
+                        },
+                        // No turn ran in this process: no window yet.
+                        DriverEvent::Usage {
+                            context_tokens: 4748,
+                            context_window: None,
+                            input: 0,
+                            output: 0,
+                        }
+                    ]
                 );
             } else {
                 assert!(
@@ -5064,7 +5263,207 @@ mod tests {
                 assert!(events.is_empty(), "{events:?}");
             }
             assert!(rig.shared.lock().parser.running_turn().is_none());
+            // One request for the step, also with no boundary (#458).
+            assert!(rig.written().is_empty(), "{compacts} {boundary}");
         }
+    }
+
+    /// The reply of the CLI to the `get_context_usage` request `line`, with
+    /// a setup list that the driver must not keep.
+    fn context_reply(line: &str, total: u64) -> String {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["type"], "control_request", "{line}");
+        assert_eq!(value["request"]["subtype"], "get_context_usage", "{line}");
+        format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":{},"response":{{"maxTokens":400000,"totalTokens":{total},"memoryFiles":[{{"path":"/HOME/SECRET"}}]}}}}}}"#,
+            value["request_id"]
+        )
+    }
+
+    fn compact_lines(trigger: &str) -> [String; 2] {
+        [
+            format!(
+                r#"{{"type":"system","subtype":"status","status":"compacting","session_id":"{SID}"}}"#
+            ),
+            format!(
+                r#"{{"type":"system","subtype":"compact_boundary","session_id":"{SID}","compact_metadata":{{"trigger":"{trigger}","pre_tokens":11100}}}}"#
+            ),
+        ]
+    }
+
+    /// The `/compact` step of the recording, with its `result`.
+    fn compact_step(shared: &Shared) {
+        for line in compact_lines("manual") {
+            on_stdout_line(shared, &line);
+        }
+        on_stdout_line(
+            shared,
+            &format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","local_command":"compact","session_id":"{SID}"}}"#
+            ),
+        );
+    }
+
+    /// #458: after a requested compaction, one `get_context_usage` request
+    /// goes out after the `result` of the step. Its `Usage` (the
+    /// `totalTokens`, the window of the reply after a turn, no spend) comes
+    /// after `Compacted` and before `compact` returns. A reply with no wait
+    /// for it gives nothing.
+    #[tokio::test(start_paused = true)]
+    async fn compact_asks_the_context_after_its_step_and_gives_a_usage() {
+        let mut rig = m3_rig(false);
+        // A turn of this process ended: the reply gives the window.
+        rig.shared.lock().turn_since_due = true;
+        let shared = Arc::clone(&rig.shared);
+        let feeder = async {
+            let request = rig.stdin.recv().await.unwrap();
+            let _ = request.done.send(Ok(()));
+            compact_step(&shared);
+            let request = rig.stdin.recv().await.unwrap();
+            let _ = request.done.send(Ok(()));
+            // The request goes out after the `result` of the step.
+            assert!(!shared.lock().parser.command_pending());
+            assert!(
+                shared
+                    .lock()
+                    .outbox
+                    .iter()
+                    .any(|(_, event)| matches!(event, DriverEvent::Compacted { .. }))
+            );
+            on_stdout_line(&shared, &context_reply(&request.line, 4748));
+            request.line
+        };
+        let (result, line) = tokio::join!(rig.driver.compact(None), feeder);
+        result.unwrap();
+        let events: Vec<DriverEvent> = std::iter::from_fn(|| rig.events.try_recv().ok()).collect();
+        assert_eq!(
+            events,
+            [
+                DriverEvent::Compacted {
+                    cause: crate::drivers::CompactionCause::Requested,
+                    before_tokens: Some(11100)
+                },
+                DriverEvent::Usage {
+                    context_tokens: 4748,
+                    context_window: Some(400_000),
+                    input: 0,
+                    output: 0,
+                }
+            ]
+        );
+        assert!(rig.written().is_empty(), "one request for the compaction");
+        {
+            let state = rig.shared.lock();
+            assert_eq!(state.window, Some(400_000));
+            assert!(state.window_request.is_none());
+        }
+        // A second reply to the same request gives no event.
+        rig.line(&context_reply(&line, 4748));
+        assert!(rig.drain().is_empty());
+    }
+
+    /// #458: a missing reply does not fail the compaction: `compact` returns
+    /// `Ok` after its own time limit, with only `Compacted`. A late reply
+    /// still gives the `Usage` while no turn comes, and a reply in a turn
+    /// gives none (the `result` of the turn measures).
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_context_reply_does_not_fail_the_compaction() {
+        for late_in_turn in [false, true] {
+            let mut rig = m3_rig(false);
+            let shared = Arc::clone(&rig.shared);
+            let feeder = async {
+                let request = rig.stdin.recv().await.unwrap();
+                let _ = request.done.send(Ok(()));
+                compact_step(&shared);
+                let request = rig.stdin.recv().await.unwrap();
+                let _ = request.done.send(Ok(()));
+                request.line
+            };
+            let started = Instant::now();
+            let (result, line) = tokio::join!(rig.driver.compact(None), feeder);
+            result.unwrap();
+            assert!(started.elapsed() >= Limits::default().context_after_compact);
+            let events: Vec<DriverEvent> =
+                std::iter::from_fn(|| rig.events.try_recv().ok()).collect();
+            assert!(
+                matches!(events.as_slice(), [DriverEvent::Compacted { .. }]),
+                "{events:?}"
+            );
+            if late_in_turn {
+                start_prompted_turn(&mut rig.shared.lock(), "input-1", "wire-1");
+                rig.drain();
+            }
+            rig.line(&context_reply(&line, 4748));
+            let events = rig.drain();
+            if late_in_turn {
+                assert!(events.is_empty(), "{events:?}");
+            } else {
+                assert_eq!(
+                    events,
+                    [DriverEvent::Usage {
+                        context_tokens: 4748,
+                        context_window: None,
+                        input: 0,
+                        output: 0,
+                    }]
+                );
+            }
+            assert!(rig.written().is_empty());
+        }
+    }
+
+    /// #458: a compaction of the CLI in a running turn sends no request: the
+    /// `result` of the turn gives the `Usage`. A compaction with no turn
+    /// (the idle compaction of the CLI) sends one request, and its reply
+    /// gives the `Usage`.
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_compaction_asks_the_context_only_with_no_turn() {
+        let mut rig = m3_rig(true);
+        rig.drain();
+        for line in compact_lines("auto") {
+            rig.line(&line);
+        }
+        assert_eq!(
+            rig.drain(),
+            [DriverEvent::Compacted {
+                cause: crate::drivers::CompactionCause::Provider,
+                before_tokens: Some(11100)
+            }]
+        );
+        assert!(rig.written().is_empty(), "no request in a turn");
+        rig.line(&result_line());
+        let events = rig.drain();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, DriverEvent::TurnCompleted { .. })),
+            "{events:?}"
+        );
+        assert!(rig.written().is_empty());
+
+        // No turn runs now: the idle compaction.
+        for line in compact_lines("auto") {
+            rig.line(&line);
+        }
+        assert_eq!(rig.drain().len(), 1);
+        let lines = rig.written();
+        let [line] = lines.as_slice() else {
+            panic!("{lines:?}")
+        };
+        rig.line(&context_reply(line, 5014));
+        assert_eq!(
+            rig.drain(),
+            [DriverEvent::Usage {
+                context_tokens: 5014,
+                context_window: Some(400_000),
+                input: 0,
+                output: 0,
+            }]
+        );
+        // One request for each compaction.
+        rig.line(&context_reply(line, 5014));
+        assert!(rig.drain().is_empty());
+        assert!(rig.written().is_empty());
     }
 
     /// `set_model` and `set_permission_preset` need no turn; the default of

@@ -7,10 +7,12 @@ import type { MemberState } from "../../bindings/MemberState";
 import { HUMAN, member, provider } from "../../state/testing";
 import {
   contextActions,
+  meterStale,
   meterText,
   meterView,
   queuedLabel,
   queuedWhen,
+  STALE_NOTE,
   tokensText,
 } from "./contextText";
 
@@ -89,9 +91,23 @@ describe("the meter", () => {
     expect(meterView(member("impl", { context: report }), null).kind).toBe("percent");
   });
 
-  test("stale after a compaction", () => {
-    const view = meterView(member("impl", { context: { ...report, stale: true } }), ALL_ON);
-    expect(view).toMatchObject({ stale: true });
+  test("stale after a compaction: the old value, marked as old (#458)", () => {
+    const stale = { ...report, tokens: 164_000, stale: true };
+    const view = meterView(member("impl", { context: stale }), ALL_ON);
+    expect(view).toMatchObject({ kind: "percent", percent: 82, stale: true });
+    expect(meterStale(view)).toBe(true);
+    expect(meterText(view)).toBe("Compacted. Was 82% (164k tokens).");
+    const tokens = meterView(member("impl", { context: { ...stale, window: null } }), ALL_ON);
+    expect(tokens.kind).toBe("tokens");
+    expect(meterStale(tokens)).toBe(true);
+    expect(meterText(tokens)).toBe("Compacted. Was 164k tokens.");
+    expect(STALE_NOTE).toBe("The new value comes with the next turn.");
+  });
+
+  test("a value that is not stale is the current value", () => {
+    const view = meterView(member("impl", { context: report }), ALL_ON);
+    expect(meterStale(view)).toBe(false);
+    expect(meterStale(meterView(member("impl"), ALL_ON))).toBe(false);
   });
 
   test("more tokens than the window give a percent above 100", () => {

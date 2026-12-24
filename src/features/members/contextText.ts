@@ -67,18 +67,38 @@ export function meterView(member: MemberView, capabilities: CapabilityView | nul
   };
 }
 
-/** The main line of the meter. */
+/**
+ * The main line of the meter. A stale value (a compaction came after it,
+ * section 8.1) is the value from before the compaction: the text says so,
+ * so that it does not look like the current value (issue #458).
+ */
 export function meterText(view: MeterView): string {
   switch (view.kind) {
     case "not_reported":
       return "Not reported";
     case "tokens":
-      return `${tokensText(view.tokens)} tokens`;
+      return view.stale
+        ? `Compacted. Was ${tokensText(view.tokens)} tokens.`
+        : `${tokensText(view.tokens)} tokens`;
     case "percent":
-      return `${view.percent}% (${tokensText(view.tokens)} of ${tokensText(view.window)} tokens)`;
+      return view.stale
+        ? `Compacted. Was ${view.percent}% (${tokensText(view.tokens)} tokens).`
+        : `${view.percent}% (${tokensText(view.tokens)} of ${tokensText(view.window)} tokens)`;
     default:
       return notInBindings(view, "Not reported");
   }
+}
+
+/**
+ * The second line of a stale meter. The new value comes with the next
+ * report of the provider: some drivers give it at once after the
+ * compaction, the others with the next turn (PRD 8.4).
+ */
+export const STALE_NOTE = "The new value comes with the next turn.";
+
+/** The meter shows a value from before a compaction. */
+export function meterStale(view: MeterView): boolean {
+  return view.kind !== "not_reported" && view.stale;
 }
 
 /** The label of a queued request. */
