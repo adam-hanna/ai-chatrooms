@@ -5,8 +5,9 @@
 //! that takes the [`Core`]. Tests with no Tauri runtime (issue #75) call that
 //! function.
 
-use tauri::State;
+use tauri::{Runtime, State, Webview};
 
+use super::agent_window::check_caller;
 use super::support::{hub_error, ready, store_error, supervisor_error};
 use crate::error::CommandError;
 use crate::hub::HubError;
@@ -93,15 +94,22 @@ pub async fn retry_member_with(core: &Core, member_id: MemberId) -> Result<(), C
 
 /// Stop the running turn of an agent (`docs/design-m3.md`, section 10.2).
 ///
+/// #459 (`docs/design-agent-view.md`, section 3.2): an agent window stops
+/// only the turn of its own member (`check_window`).
+///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
 #[tauri::command]
-pub async fn stop_turn(
+pub async fn stop_turn<R: Runtime>(
+    webview: Webview<R>,
     core: State<'_, CoreState>,
     member_id: MemberId,
 ) -> Result<(), CommandError> {
-    stop_turn_with(&*ready(&core, "stop_turn").await?, member_id).await
+    const COMMAND: &str = "stop_turn";
+    let core = ready(&core, COMMAND).await?;
+    check_caller(&webview, COMMAND, &member_id)?;
+    stop_turn_with(&core, member_id).await
 }
 
 /// The body of [`stop_turn`]. A member with no turn gives `invalid`.

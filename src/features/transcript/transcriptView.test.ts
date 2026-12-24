@@ -6,12 +6,16 @@ import { turn } from "../../state/testing";
 import {
   clip,
   clipEnd,
+  headLines,
   MAX_SHOWN_TURNS,
   permissionText,
+  RESULT_HEAD_CHARS,
   RESULT_LIMIT,
   rowsOf,
+  SUMMARY_LIMIT,
   TEXT_LIMIT,
   TOOL_INPUT_LIMIT,
+  toolSummary,
   turnWindow,
   usageText,
 } from "./transcriptView";
@@ -142,5 +146,76 @@ describe("turnWindow", () => {
     expect(turnWindow(max + 30, -5)).toEqual({ start: 0, olderHidden: 0, newerHidden: 30 });
     expect(turnWindow(max + 30, 999)).toEqual({ start: 30, olderHidden: 30, newerHidden: 0 });
     expect(turnWindow(max + 30, 10)).toEqual({ start: 10, olderHidden: 10, newerHidden: 20 });
+  });
+});
+
+// #459 (docs/design-agent-view.md, section 4.3).
+describe("the summary of a tool call", () => {
+  test("takes the first named field that is a string, in the order of the rule", () => {
+    expect(toolSummary({ description: "d", path: "/a", command: "ls -la" })).toBe("ls -la");
+    expect(toolSummary({ pattern: "TODO", file_path: "/src/a.rs" })).toBe("/src/a.rs");
+    expect(toolSummary({ query: "q", url: "https://example.test" })).toBe("https://example.test");
+    // A named field that is not a string does not count.
+    expect(toolSummary({ command: ["ls"], path: "/b" })).toBe("/b");
+  });
+
+  test("else takes the first string field", () => {
+    expect(toolSummary({ count: 3, to: ["impl"], body: "Hello there" })).toBe("Hello there");
+  });
+
+  test("an input with no string field, or no object, gives an empty summary", () => {
+    expect(toolSummary({ count: 3 })).toBe("");
+    expect(toolSummary("text")).toBe("");
+    expect(toolSummary(null)).toBe("");
+    expect(toolSummary(undefined)).toBe("");
+  });
+
+  test("is one line of at most 120 characters, with a mark when it is cut", () => {
+    expect(toolSummary({ command: "cargo test\n--all" })).toBe("cargo test…");
+    const long = "x".repeat(SUMMARY_LIMIT + 10);
+    expect(toolSummary({ command: long })).toBe(`${"x".repeat(SUMMARY_LIMIT)}…`);
+    expect(toolSummary({ command: "x".repeat(SUMMARY_LIMIT) })).toBe("x".repeat(SUMMARY_LIMIT));
+  });
+
+  test("shows a hidden character as [U+XXXX]", () => {
+    expect(toolSummary({ command: "ls\u202e" })).toContain("[U+202E]");
+  });
+
+  test("the row of a tool call has its summary", () => {
+    const rows = rowsOf([
+      event(0, "tool_call", { id: "c", name: "Read", input: { file_path: "/a" } }),
+    ]);
+    expect(rows[0]).toMatchObject({ kind: "tool", summary: "/a" });
+  });
+});
+
+describe("the first lines of a result", () => {
+  test("gives at most the count, and the count of the other lines", () => {
+    expect(headLines("a\nb", 5)).toEqual({ head: "a\nb", more: 0, rest: 0 });
+    expect(headLines("1\n2\n3\n4\n5\n6\n7", 5)).toEqual({
+      head: "1\n2\n3\n4\n5",
+      more: 2,
+      rest: 4,
+    });
+    // A last line break is no line.
+    expect(headLines("1\n2\n3\n4\n5\n", 5)).toEqual({
+      head: "1\n2\n3\n4\n5\n",
+      more: 0,
+      rest: 0,
+    });
+  });
+
+  // Review P3-5 of PR #470.
+  test("one long line also folds, at RESULT_HEAD_CHARS, and a surrogate pair is not cut", () => {
+    const long = "x".repeat(RESULT_HEAD_CHARS + 50);
+    expect(headLines(long, 5)).toEqual({
+      head: "x".repeat(RESULT_HEAD_CHARS),
+      more: 0,
+      rest: 50,
+    });
+    const emoji = `${"x".repeat(RESULT_HEAD_CHARS - 1)}\u{1F600}tail`;
+    const { head } = headLines(emoji, 5);
+    expect(head).toBe("x".repeat(RESULT_HEAD_CHARS - 1));
+    expect(headLines("x".repeat(RESULT_HEAD_CHARS), 5).rest).toBe(0);
   });
 });
