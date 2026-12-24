@@ -155,6 +155,13 @@ AICHATROOMS_LIVE_TESTS=1 \
   pnpm --dir <worktree> test:rust --test live_m5 m5_1_the_done_when -- --nocapture --test-threads=1
 ```
 
+The group `control` of `live_m5` (#459, `src-tauri/tests/live_m5_control/mod.rs`) is the live test of the moderator control tools `read_turns`, `stop_turn`, `compact(keep)` and `restart`. It has its own rooms, so it runs alone (`AICHATROOMS_LIVE_M5_TEST_GROUPS=control`), and `AICHATROOMS_LIVE_M5_CAP` does not apply to it. Each case is one room with a moderator on one CLI and one agent on the other CLI: `claude-moderator` and `codex-moderator`. `AICHATROOMS_LIVE_M5_CONTROL_CASES` selects the cases (an absent variable runs both). One case plans 10 turn rows (4 of the moderator, 6 of the agent) and 1 compaction step of the agent, with a cap of 11 turn rows. The moderator and the agent use the model of the model variable of their CLI, else the cheap model of `moderatorDefault`, with the effort low. Run one case first:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_M5_TEST_GROUPS=control AICHATROOMS_LIVE_M5_CONTROL_CASES=claude-moderator \
+  pnpm --dir <worktree> test:rust --test live_m5 m5_1_the_done_when -- --nocapture --test-threads=1
+```
+
 The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm --dir <worktree> dev:app`. The default is `info`.
 
 ### Data directory
