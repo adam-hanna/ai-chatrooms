@@ -1321,9 +1321,11 @@ impl Actor {
                 self.command_replies.push_back(reply);
                 self.ready.push_back(Input::Context { request, trigger });
             }
-            MemberCommand::StopTurn { reply, .. } => {
+            // #459 (`docs/design-agent-view.md`, section 6.4): the human or
+            // the moderator. The machine has the same rows for both.
+            MemberCommand::StopTurn { by, reply } => {
                 self.command_replies.push_back(reply);
-                self.ready.push_back(Input::StopTurn);
+                self.ready.push_back(Input::StopTurn(by));
             }
             MemberCommand::StartFresh { reply } => {
                 self.command_replies.push_back(reply);
@@ -1371,7 +1373,7 @@ impl Actor {
     async fn step(&mut self, input: Input) {
         let reply = matches!(
             input,
-            Input::Answer { .. } | Input::Context { .. } | Input::StopTurn | Input::StartFresh
+            Input::Answer { .. } | Input::Context { .. } | Input::StopTurn(_) | Input::StartFresh
         )
         .then(|| self.command_replies.pop_front())
         .flatten();

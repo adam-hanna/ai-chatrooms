@@ -54,6 +54,10 @@ pub const RECORD_FAILED_TEXT: &str = "The app could not record this request.";
 /// The reason in the row of a request that Stop turn denied (section 10.2).
 pub const STOP_REASON: &str = "stopped by the human";
 
+/// #459 (`docs/design-agent-view.md`, section 6.4): the reason in the row of
+/// a request that a stop of the moderator denied.
+pub const MODERATOR_STOP_REASON: &str = "stopped by the moderator";
+
 /// M5 (`docs/design-m5.md`, section 10.1): the deny reason of each
 /// permission request of the moderator.
 pub const MODERATOR_DENY_REASON: &str = "The moderator does not edit files and does not run \
@@ -411,11 +415,13 @@ impl Machine {
                 decision: Decision::DenyAndStop,
                 record,
             });
+            // #459: the human, or the app for a stop of the moderator.
+            let by = self.stop_permission_by();
             self.permission_log(
                 &request,
                 request.approval.clone(),
                 ApprovalState::Denied,
-                PermissionBy::Human,
+                by,
                 out,
             );
             self.approval.answered.push(request);
@@ -660,6 +666,7 @@ mod tests {
     use super::*;
     use crate::drivers::{Capabilities, StopReason};
     use crate::hub::{TurnBatch, TurnItem};
+    use crate::model::StopBy;
     use crate::model::{InputId, MemberKind, MessageKind, Route, SessionId};
 
     fn counter() -> InputIdSource {
@@ -1213,7 +1220,7 @@ mod tests {
     #[test]
     fn a_request_after_stop_turn_is_denied_by_the_app() {
         let mut m = running(Vec::new());
-        step(&mut m, Input::StopTurn);
+        step(&mut m, Input::StopTurn(StopBy::Human));
         let effects = main(step(&mut m, request("p1", "ls")));
         assert_eq!(
             effects,
@@ -1302,7 +1309,7 @@ mod tests {
     #[test]
     fn row_the_handoff_and_stop_turn_checks_come_before_the_deny_of_the_moderator() {
         let mut m = running_moderator(Vec::new());
-        step(&mut m, Input::StopTurn);
+        step(&mut m, Input::StopTurn(StopBy::Human));
         let effects = main(step(&mut m, request("p1", "ls")));
         assert_eq!(
             effects,

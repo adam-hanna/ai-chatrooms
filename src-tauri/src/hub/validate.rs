@@ -1005,13 +1005,22 @@ pub fn check_brief(brief: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The size limit of the "what to keep" text of a compaction
-/// (`docs/design-m4.md`, section 13.3). The command `compact_member`
-/// checks it before the supervisor gets the request.
+/// The checks of the "what to keep" text of a compaction, of the human (the
+/// command `compact_member`) and of the moderator (the bus tool `compact`).
+/// Each caller checks it before the supervisor gets the request.
+///
+/// In this order: the size limit (`docs/design-m4.md`, section 13.3), then
+/// the character rules of a message body (#459, `docs/design-agent-view.md`,
+/// section 6.2; `docs/design.md`, section 5.3): no refused character
+/// (control, bidirectional, tag), and no long row of hidden characters. A
+/// keep text with no visible character passes: it counts as no keep text
+/// ([`keep_text_is_empty`]).
 ///
 /// # Errors
 ///
-/// A text that names the field and the limit.
+/// A text that names the limit, or each refused character, with the words
+/// of a keep text ("the keep text has ..."; "try again"), not the words of a
+/// message body.
 pub fn check_keep_text(keep: &str) -> Result<(), String> {
     if keep.len() > MAX_KEEP_BYTES {
         return Err(format!(
@@ -1019,7 +1028,26 @@ pub fn check_keep_text(keep: &str) -> Result<(), String> {
             keep.len()
         ));
     }
+    if let Some(report) = refused_report(keep, KEEP_TEXT) {
+        return Err(report);
+    }
+    if keep_text_is_empty(keep) {
+        return Ok(());
+    }
+    if let Some(report) = hidden_run_report(keep, KEEP_TEXT) {
+        return Err(report);
+    }
+    if let Some(report) = hidden_total_report(keep, KEEP_TEXT) {
+        return Err(report);
+    }
     Ok(())
+}
+
+/// #459 (`docs/design-agent-view.md`, section 6.2): `true` when a keep text
+/// has no visible character, by the rule of an empty body. Such a text
+/// counts as no keep text.
+pub fn keep_text_is_empty(keep: &str) -> bool {
+    keep.chars().all(is_invisible)
 }
 
 fn invalid_room(text: impl Into<String>) -> HubError {
@@ -1234,16 +1262,16 @@ fn check_body(body: &str) -> Result<(), HubError> {
             limit: MAX_BODY_BYTES,
         });
     }
-    if let Some(report) = refused_report(body) {
+    if let Some(report) = refused_report(body, BODY) {
         return Err(HubError::InvalidArguments(report));
     }
     if body.chars().all(is_invisible) {
         return Err(HubError::EmptyBody);
     }
-    if let Some(report) = hidden_run_report(body) {
+    if let Some(report) = hidden_run_report(body, BODY) {
         return Err(HubError::InvalidArguments(report));
     }
-    if let Some(report) = hidden_total_report(body) {
+    if let Some(report) = hidden_total_report(body, BODY) {
         return Err(HubError::InvalidArguments(report));
     }
     Ok(())
@@ -1498,7 +1526,43 @@ fn with_lines(body: &str) -> impl Iterator<Item = (char, usize)> + '_ {
 /// one retry. It names at most [`MAX_LISTED_CHARACTERS`] characters and
 /// counts the others, so that a hostile body cannot make a long error. The
 /// text repeats no character of the body.
-fn refused_report(body: &str) -> Option<String> {
+/// #459 (`docs/design-agent-view.md`, section 6.2): the words of the field
+/// that an error text of the character rules names: a message body, or a
+/// keep text. A keep text error never tells the caller to send a message.
+#[derive(Clone, Copy)]
+struct Field {
+    /// "the body".
+    the: &'static str,
+    /// "The body".
+    the_start: &'static str,
+    /// "a message".
+    holder: &'static str,
+    /// "A message".
+    holder_start: &'static str,
+    /// "send the message again".
+    again: &'static str,
+}
+
+/// The body of a message (`send`, the human, an edit).
+const BODY: Field = Field {
+    the: "the body",
+    the_start: "The body",
+    holder: "a message",
+    holder_start: "A message",
+    again: "send the message again",
+};
+
+/// The keep text of a compaction (`compact` of the moderator, Compact of the
+/// human).
+const KEEP_TEXT: Field = Field {
+    the: "the keep text",
+    the_start: "The keep text",
+    holder: "a keep text",
+    holder_start: "A keep text",
+    again: "try again",
+};
+
+fn refused_report(body: &str, field: Field) -> Option<String> {
     let found = tally(
         with_lines(body).filter_map(|(c, line)| refused(c).map(|kind| (c, kind.describe(), line))),
     );
@@ -1518,9 +1582,12 @@ fn refused_report(body: &str) -> Option<String> {
     } else {
         "characters"
     };
+    let Field {
+        the, holder, again, ..
+    } = field;
     Some(format!(
-        "the body has {total} {noun} that a message cannot have: {}. \
-         Remove each of them and send the message again.{ansi} \
+        "{the} has {total} {noun} that {holder} cannot have: {}. \
+         Remove each of them and {again}.{ansi} \
          Tab, line feed, carriage return and form feed are permitted.",
         list_entries(&found)
     ))
@@ -1535,7 +1602,7 @@ const MAX_EXTRA_HIDDEN: usize = 64;
 
 /// The error text when the body has more than [`MAX_EXTRA_HIDDEN`] hidden
 /// characters more than its visible characters, or `None`.
-fn hidden_total_report(body: &str) -> Option<String> {
+fn hidden_total_report(body: &str, field: Field) -> Option<String> {
     let hidden = body.chars().filter(|c| is_hidden(*c)).count();
     let visible = body.chars().filter(|c| !is_invisible(*c)).count();
     if hidden <= visible + MAX_EXTRA_HIDDEN {
@@ -1551,10 +1618,16 @@ fn hidden_total_report(body: &str) -> Option<String> {
     } else {
         ""
     };
+    let Field {
+        the,
+        holder_start,
+        again,
+        ..
+    } = field;
     Some(format!(
-        "the body has {hidden} hidden characters and {visible} visible characters: {}. \
-         A message can have at most {MAX_EXTRA_HIDDEN} more hidden characters than visible \
-         characters.{bom} Remove the hidden characters, and send the message again.",
+        "{the} has {hidden} hidden characters and {visible} visible characters: {}. \
+         {holder_start} can have at most {MAX_EXTRA_HIDDEN} more hidden characters than visible \
+         characters.{bom} Remove the hidden characters, and {again}.",
         list_entries(&found)
     ))
 }
@@ -1576,7 +1649,7 @@ struct LongRow {
 /// number of other long rows, and what to do: remove the characters, or put
 /// visible text between them. For U+FEFF it also names the byte order mark
 /// of a pasted file.
-fn hidden_run_report(body: &str) -> Option<String> {
+fn hidden_run_report(body: &str, field: Field) -> Option<String> {
     let mut long_rows: Vec<LongRow> = Vec::new();
     let mut row = LongRow {
         start: 0,
@@ -1615,10 +1688,17 @@ fn hidden_run_report(body: &str) -> Option<String> {
         1 => " and 1 line feed".to_owned(),
         n => format!(" and {n} line feeds"),
     };
+    let Field {
+        the,
+        the_start,
+        holder_start,
+        again,
+        ..
+    } = field;
     let more = match long_rows.len() {
         1 => String::new(),
-        2 => " The body has 1 more such row.".to_owned(),
-        n => format!(" The body has {} more such rows.", n - 1),
+        2 => format!(" {the_start} has 1 more such row."),
+        n => format!(" {the_start} has {} more such rows.", n - 1),
     };
     let bom = if found.iter().any(|each| each.c == '\u{feff}') {
         " U+FEFF is the byte order mark at the start of a pasted file."
@@ -1626,10 +1706,10 @@ fn hidden_run_report(body: &str) -> Option<String> {
         ""
     };
     Some(format!(
-        "the body has {} hidden characters{line_feeds} with no visible character between \
-         them: {}. A message can have at most {MAX_HIDDEN_RUN} hidden characters in a row, \
+        "{the} has {} hidden characters{line_feeds} with no visible character between \
+         them: {}. {holder_start} can have at most {MAX_HIDDEN_RUN} hidden characters in a row, \
          and 1 more for each line feed in the row.{more}{bom} Remove them, or put visible \
-         text between them, and send the message again.",
+         text between them, and {again}.",
         first.hidden,
         list_entries(&found)
     ))
@@ -4459,6 +4539,118 @@ mod m4_tests {
             check_keep_text(&"k".repeat(MAX_KEEP_BYTES + 1)).unwrap_err(),
             "the keep text has 4097 bytes; the limit is 4096 bytes"
         );
+    }
+
+    /// #459 (`docs/design-agent-view.md`, sections 6.2 and 11): the keep
+    /// text has the character rules of a body. The limit counts bytes: 4096
+    /// bytes of multi-byte characters pass, one more byte does not.
+    #[test]
+    fn the_keep_text_has_the_character_rules_of_a_body() {
+        // 1024 characters of 4 bytes each.
+        let wide = "\u{1f600}".repeat(MAX_KEEP_BYTES / 4);
+        assert_eq!(wide.len(), MAX_KEEP_BYTES);
+        check_keep_text(&wide).unwrap();
+        let over = format!("{wide}k");
+        assert_eq!(
+            check_keep_text(&over).unwrap_err(),
+            "the keep text has 4097 bytes; the limit is 4096 bytes"
+        );
+        // Each refused kind gets the list of `send`, which names it, with
+        // the words of a keep text (review of PR #469, P2-2): never "send
+        // the message again".
+        for (text, kind) in [
+            ("keep \u{1b}[31mred", "U+001B (escape"),
+            ("keep \u{202e}this", "U+202E (bidirectional control"),
+            ("keep \u{2066}this", "U+2066 (bidirectional control"),
+            ("keep \u{e0041}\u{e0042}", "U+E0041 (tag character"),
+            ("keep \u{7}", "U+0007 (control character"),
+            ("keep \u{2028}x", "U+2028 (line separator"),
+        ] {
+            let error = check_keep_text(text).unwrap_err();
+            assert_eq!(
+                Some(error.clone()),
+                refused_report(text, KEEP_TEXT),
+                "{text:?}"
+            );
+            assert!(error.contains(kind), "{error}");
+            assert!(error.starts_with("the keep text has "), "{error}");
+            assert!(error.contains(" that a keep text cannot have: "), "{error}");
+            assert!(
+                error.contains("Remove each of them and try again."),
+                "{error}"
+            );
+            assert!(
+                !error.contains("message") && !error.contains("body"),
+                "{error}"
+            );
+            // The list is the list of a body.
+            let body = refused_report(text, BODY).unwrap();
+            assert_eq!(
+                error
+                    .split_once(": ")
+                    .map(|(_, list)| list.split_once(". ").map(|(l, _)| l)),
+                body.split_once(": ")
+                    .map(|(_, list)| list.split_once(". ").map(|(l, _)| l)),
+            );
+        }
+        assert_eq!(
+            check_keep_text("keep \u{7}").unwrap_err(),
+            "the keep text has 1 character that a keep text cannot have: U+0007 (control \
+             character) 1 time, on line 1. Remove each of them and try again. Tab, line feed, \
+             carriage return and form feed are permitted."
+        );
+        // A long row of hidden characters, and two of them.
+        let hidden = format!("a{}b", "\u{200b}".repeat(MAX_HIDDEN_RUN + 1));
+        let error = check_keep_text(&hidden).unwrap_err();
+        assert_eq!(error, hidden_run_report(&hidden, KEEP_TEXT).unwrap());
+        assert!(error.starts_with("the keep text has "), "{error}");
+        assert!(error.contains("A keep text can have at most"), "{error}");
+        assert!(error.ends_with("and try again."), "{error}");
+        let two = format!("{hidden}{hidden}");
+        let error = check_keep_text(&two).unwrap_err();
+        assert!(
+            error.contains(" The keep text has 1 more such row."),
+            "{error}"
+        );
+        assert!(
+            !error.contains("message") && !error.contains("body"),
+            "{error}"
+        );
+        // Too many hidden characters in all.
+        let spread = format!(
+            "a{}",
+            format!("{}b", "\u{200b}".repeat(MAX_HIDDEN_RUN)).repeat(MAX_EXTRA_HIDDEN)
+        );
+        assert!(spread.len() <= MAX_KEEP_BYTES);
+        let error = check_keep_text(&spread).unwrap_err();
+        assert_eq!(error, hidden_total_report(&spread, KEEP_TEXT).unwrap());
+        assert!(error.contains("A keep text can have at most"), "{error}");
+        assert!(
+            !error.contains("message") && !error.contains("body"),
+            "{error}"
+        );
+        // The texts of a body do not change.
+        assert!(
+            refused_report("x\u{7}", BODY)
+                .unwrap()
+                .contains("that a message cannot have")
+        );
+        // Tab, line feed, carriage return and form feed pass, as in a body.
+        check_keep_text("line 1\n\tline 2\r\n\u{c}").unwrap();
+    }
+
+    /// #459 (section 6.2): a keep text with no visible character is no keep
+    /// text. It passes the check, also with many hidden characters.
+    #[test]
+    fn a_keep_text_with_no_visible_character_is_no_keep_text() {
+        for text in ["", "  \n\t", "\u{200b}\u{200b}", &"\u{feff}".repeat(100)] {
+            assert!(keep_text_is_empty(text), "{text:?}");
+            check_keep_text(text).unwrap();
+        }
+        assert!(!keep_text_is_empty(" the plan "));
+        // A refused character is refused also in a text with no visible
+        // character.
+        assert!(check_keep_text("\u{202e}").is_err());
     }
 }
 

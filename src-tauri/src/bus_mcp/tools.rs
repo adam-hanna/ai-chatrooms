@@ -324,8 +324,8 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: COMPACT,
             description: "Moderator only. Compact the context of an agent when it is next idle, \
-                on each context policy. The agent gets the `keep` text with its next input, with \
-                your name. The result is `queued`, or `already_queued` when a compaction or a \
+                on each context policy. The agent gets the `keep` text with its next input, marked \
+                as text from the moderator. The result is `queued`, or `already_queued` when a compaction or a \
                 restart of the agent waits or runs.",
             input_schema: json!({
                 "type": "object", "required": ["member"], "additionalProperties": false,
