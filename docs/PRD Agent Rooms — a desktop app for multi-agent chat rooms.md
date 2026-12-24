@@ -242,7 +242,7 @@ Facts that decide the design (#18):
 
 **Process group.** The core starts each agent as the leader of a process group of its own. This removes what stays in the group, such as the stdio MCP servers of Claude Code. It is not sufficient alone.
 
-**The record.** The core records each agent process in the table `child_processes` (section 10): a random marker before the start, which is also in the environment of the child. Directly after the start: the process ID, the process group ID and the start time. During a turn: the process ID and the start time of each descendant. At a controlled end: the end time. A row with no end time at the next start shows a crash. The core also writes a heartbeat time.
+**The record.** The core records each agent process in the table `child_processes` (section 10): a random marker before the start, which is also in the environment of the child. Directly after the start: the process ID, the process group ID and the start time. During a turn: the process ID and the start time of each descendant. On macOS the core records a new descendant when its parent forks it (a kqueue watch, issue #454), and a poll each 2 s reads the tree too. On Linux only the poll records. At a controlled end: the end time. A row with no end time at the next start shows a crash. The core also writes a heartbeat time.
 
 **The watchdog.** A helper process holds the read end of a pipe from the core. It is the app binary with a hidden argument. The core starts it before the first agent, in a session of its own, and sends it each record entry on the pipe (proposed: the spike read a file). When the read returns end of file, the core is dead, and the watchdog runs the stop procedure for each open entry. The write end of the pipe must have close-on-exec, so that no agent holds a copy. With the exit code of the core and the watchdog together, each process of a real `claude` and of a real `codex app-server` was gone less than 0.1 s after each of the four exit paths.
 
@@ -250,7 +250,8 @@ Facts that decide the design (#18):
 
 Limits and points that are not tested (#18):
 
-- When an agent dies by itself in a tool call, only the recorded descendants link a tool command to that agent. A tool command that starts a daemon leaves the tree. The marker in the environment does not find each process on macOS.
+- When an agent dies by itself in a tool call, only the recorded descendants link a tool command to that agent. On macOS the record has a tool command while its parent lives: 0.2 to 0.3 ms after its start (median), 1.6 to 2.4 ms at the 99th percentile, up to 94 ms in a fork storm (issue #454). A command is missed only when its parent ends in that time, for example in a fast double fork. On Linux the record comes from the poll, each 2 s. After a crash of the core with no watchdog, the sweep has only the row, which the poll writes each 2 s.
+- A daemon that an agent starts is a process of the agent and ends with it, for example an ssh control master or the server of a build tool (owner decision of 24 December 2026, #454). The core finds it when the record has it: on macOS when each of its parents lives some tenths of a millisecond after its fork, on Linux when the poll saw it. A daemon that ran before the agent is never touched. The marker in the environment does not find each process on macOS.
 - The spike used threads and a record file. Not tested: the panic hook and the signal handlers on a tokio runtime, a core that is a Tauri app, more than one agent at the same time, the record in SQLite, the entries on the pipe, and the heartbeat. M1 tests them.
 - Linux: the pipe trigger and the stop procedure are portable. The code for the process facts on Linux was not built or run.
 
