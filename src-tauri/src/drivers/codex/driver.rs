@@ -270,14 +270,23 @@ impl CodexDriver {
         resume: Option<&SessionId>,
     ) -> DriverResult<SessionId> {
         let limit = self.options.start_timeout;
-        match tokio::time::timeout(limit, self.open(server, cfg, resume)).await {
+        let result = match tokio::time::timeout(limit, self.open(server, cfg, resume)).await {
             Ok(result) => result,
             Err(_) => {
                 server.close_thread(self.key);
                 self.thread = None;
                 Err(DriverError::Timeout(limit))
             }
+        };
+        if let Err(error) = &result {
+            tracing::warn!(
+                member = %self.member,
+                folder = %crate::logging::shown_path(&cfg.cwd),
+                %error,
+                "codex: the start failed"
+            );
         }
+        result
     }
 
     /// `start` (`resume` is `None`) or `resume`.

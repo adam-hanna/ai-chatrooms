@@ -1530,7 +1530,7 @@ Rules:
 | Hub | `HubError` | Yes, by the sender | The bus makes a tool error. A command makes a `CommandError`. |
 | Driver call | `DriverError` | See the table below | The member actor |
 | Driver stream | `DriverEvent::Error`, `DriverEvent::Exited` | See the table below | The member actor |
-| Process | `ProcessError` (`Spawn`, `Io`) | No | The driver returns `DriverError::Process` |
+| Process | `ProcessError` (`Spawn`, `Io`, `NoWorkingFolder`) | No | The driver returns `DriverError::Process` |
 | Environment | `ProbeError`, `DiscoverError`, `ProviderError` | Yes: the app runs, the provider is not usable | `ProviderStatus`, shown in the UI |
 | Bus | `ToolError` to the agent. `404` for a bad token. | Yes, by the agent | The agent |
 | UI boundary | `CommandError { kind, message }` | By `kind` | The UI |
@@ -1542,6 +1542,7 @@ From a driver error to a member state (PRD 8.1, 8.6):
 | `ProviderService::ready` fails | `error`: `ProviderNotFound`, `LoginNeeded` or `StartCheckFailed` (missing flag) | Stay `pending` | The user corrects it and clicks Retry |
 | `start` or `resume` returns `LoginNeeded`, or `Error { kind: LoginNeeded }` arrives | `error`: `LoginNeeded`, with the login command | `pending`, no attempt counted | Retry runs the credential check again |
 | `start` or `resume` returns `StartCheck` | `error`: `StartCheckFailed` | Stay `pending` | Retry |
+| `start` or `resume` returns `Process(NoWorkingFolder)` (#471): the working folder does not exist, so the CLI did not start. The spawn checks the folder before the start, because the OS gives the same error for a missing folder as for a missing program. The text names the folder, with the home directory as `~` | `error`: `FolderMissing`. A definite error: no automatic restart, also when the start was an automatic restart | Stay `pending` | The user makes the folder again and clicks Retry, or removes the agent |
 | `resume` returns `UnknownSession` | `starting` | Stay `pending` | The actor ends the session row and calls `start` |
 | `Exited` while the member is not stopping | `starting` | `pending`, one attempt counted when the turn began, else no attempt | One automatic resume. If it fails: `error`: `ProcessExited`, Retry. |
 | `TurnCompleted { Failed }` | `idle` | `pending`, one attempt counted. `failed` at the third. | The actor claims again |

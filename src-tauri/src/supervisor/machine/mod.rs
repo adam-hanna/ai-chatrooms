@@ -1519,6 +1519,11 @@ fn definite_launch_error(error: &DriverError) -> Option<MemberErrorKind> {
         // crash, so no automatic restart uses an attempt on it. Retry
         // resumes the same session again (`docs/design-m3.md`, section 9.3).
         DriverError::SessionBusy(_) => Some(MemberErrorKind::SessionBusy),
+        // #471: the working folder of the member does not exist. A restart
+        // cannot help, so no automatic restart uses an attempt on it.
+        DriverError::Process(crate::process::ProcessError::NoWorkingFolder { .. }) => {
+            Some(MemberErrorKind::FolderMissing)
+        }
         DriverError::NoSession
         | DriverError::UnknownSession(_)
         | DriverError::TurnRunning
@@ -6582,6 +6587,9 @@ mod tests {
                 }),
                 DriverError::Process(ProcessError::Io(std::io::Error::other(token))),
                 DriverError::Process(ProcessError::NotImplemented(leak(token))),
+                DriverError::Process(ProcessError::NoWorkingFolder {
+                    folder: token.to_owned(),
+                }),
             ]
         }
 

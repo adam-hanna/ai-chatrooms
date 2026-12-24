@@ -634,6 +634,23 @@ fn new_marker(core: Option<&ProcessIdentity>) -> Result<String, ProcessError> {
 #[async_trait]
 impl ProcessSpawner for ProcessManager {
     async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
+        // Issue #471: with a missing working folder, the OS gives "No such
+        // file or directory" for the start, as for a missing program. Check
+        // the folder first, so that the error names the folder. Another
+        // error of the check (for example no permission) goes on to the
+        // spawn, which reports it.
+        let folder_missing = match tokio::fs::metadata(&spec.cwd).await {
+            Ok(metadata) => !metadata.is_dir(),
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        };
+        if folder_missing {
+            return Err(ProcessError::NoWorkingFolder {
+                folder: crate::logging::shown_path(&spec.cwd),
+            });
+        }
         let inner = &self.inner;
         let marker = new_marker(inner.core.as_ref())?;
         let row = inner.log.record_spawning(&spec.owner, &marker).await?;
@@ -1082,6 +1099,40 @@ mod tests {
             cwd: dir.to_path_buf(),
             graceful: GracefulSignal::Term,
         }
+    }
+
+    /// Issue #471: a missing working folder gives an error that names the
+    /// folder, not the program. A file in place of the folder gives the same
+    /// error.
+    #[tokio::test]
+    async fn spawn_in_a_missing_working_folder_names_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        for folder in [dir.path().join("gone-folder"), file] {
+            let mut spec = spec(dir.path(), "exit 0");
+            spec.cwd = folder.clone();
+            let program = spec.program.display().to_string();
+            let Err(error) = manager.spawn(spec).await else {
+                panic!("a child started in {}", folder.display());
+            };
+            assert!(
+                matches!(&error, ProcessError::NoWorkingFolder { folder: shown }
+                    if *shown == crate::logging::shown_path(&folder)),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.contains(&crate::logging::shown_path(&folder))
+                    && text.contains("does not exist"),
+                "{text}"
+            );
+            assert!(!text.contains(&program), "{text}");
+        }
+        // The folder of the test exists: the same spec starts.
+        let mut child = manager.spawn(spec(dir.path(), "exit 0")).await.unwrap();
+        assert_eq!(child.control.wait().await.code, Some(0));
     }
 
     #[tokio::test]

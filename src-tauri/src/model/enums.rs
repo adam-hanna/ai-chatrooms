@@ -273,6 +273,10 @@ pub enum MemberErrorKind {
     /// its account has no credit. The message of the driver says which. The
     /// messages wait; Retry tries again after the user acted.
     ApiKeyRefused,
+    /// #471: the working folder of the member does not exist. The CLI did
+    /// not start. The messages wait; Retry tries again after the user made
+    /// the folder again.
+    FolderMissing,
 }
 text_enum!(MemberErrorKind {
     LoginNeeded => "login_needed",
@@ -285,6 +289,7 @@ text_enum!(MemberErrorKind {
     SessionNotFound => "session_not_found",
     SessionBusy => "session_busy",
     ApiKeyRefused => "api_key_refused",
+    FolderMissing => "folder_missing",
 });
 
 /// Why a turn ended (PRD 6.1). The UI shows it, so it lives here and

@@ -2203,7 +2203,12 @@ impl ClaudeDriver {
         let deadline = Instant::now() + self.limits.open;
         let result = self.open_checked(cfg, session, deadline).await;
         if let Err(error) = &result {
-            tracing::warn!(member = %self.member, %error, "claude: the start failed");
+            tracing::warn!(
+                member = %self.member,
+                folder = %crate::logging::shown_path(&cfg.cwd),
+                %error,
+                "claude: the start failed"
+            );
             self.closed = true;
             if let Some(session) = self.session.take() {
                 session.shutdown(&self.limits).await;

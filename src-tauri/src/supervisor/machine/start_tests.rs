@@ -394,6 +394,38 @@ fn a_busy_session_to_adopt_gives_session_busy_and_retry_adopts_it() {
     );
 }
 
+/// #471: a missing working folder is not a crash. In an automatic restart
+/// (after an exit) it gives `error` (`FolderMissing`), not `ProcessExited`,
+/// and no further restart.
+#[test]
+fn a_missing_folder_in_an_automatic_restart_gives_folder_missing() {
+    let mut m = machine(StartFacts {
+        open_session: open("v5", SessionOrigin::Started, true),
+        ..StartFacts::default()
+    });
+    step(&mut m, Input::Begin);
+    resume_ok(&mut m, "v5");
+    step(&mut m, Input::Driver(DriverEvent::Exited { code: Some(1) }));
+    let effects = main_effects(step(
+        &mut m,
+        Input::Resumed(Err(DriverError::Process(
+            crate::process::ProcessError::NoWorkingFolder {
+                folder: "~/gone".to_owned(),
+            },
+        ))),
+    ));
+    assert_eq!(m.state(), MemberState::Error);
+    let error = m.status().error.unwrap();
+    assert_eq!(error.kind, MemberErrorKind::FolderMissing);
+    assert!(error.message.contains("~/gone"), "{}", error.message);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Start | Effect::Resume(_))),
+        "{effects:?}"
+    );
+}
+
 /// #308: a busy session is not a crash. In an automatic restart (after an
 /// exit) it gives `error` (`SessionBusy`), not `ProcessExited`, and no
 /// further restart.

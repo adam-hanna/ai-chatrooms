@@ -64,6 +64,8 @@ const ERROR_HINTS = {
     "The CLI still has this session open. Close it there, wait some minutes, then click Retry.",
   api_key_refused:
     "Add credit at the provider, store a valid key, or log in with your subscription. Then click Retry. To stop using the key, turn off Use my API key in Settings, Providers.",
+  folder_missing:
+    "The working folder of the agent does not exist. Make the folder again, then click Retry. Or remove the agent and add it again with a folder that exists.",
   other: "Click Retry to try again.",
 } satisfies Record<MemberErrorKind, string>;
 

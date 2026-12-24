@@ -2190,13 +2190,31 @@ async fn each_start_error_gives_its_member_error() {
             },
             MemberErrorKind::LoginNeeded,
         ),
+        (
+            // #471: the working folder of the member does not exist.
+            "folder",
+            FakeScript {
+                starts: vec![FakeStart::FolderMissing],
+                ..FakeScript::default()
+            },
+            MemberErrorKind::FolderMissing,
+        ),
     ];
     for (name, script, kind) in cases {
         let h = Harness::start(config_for(name, script)).await;
         let (_, ids) = h.room(&[name]).await;
         let member = &ids[name];
         h.wait_state(member, MemberState::Error).await;
-        assert_eq!(h.status(member).await.error.unwrap().kind, kind, "{name}");
+        let error = h.status(member).await.error.unwrap();
+        assert_eq!(error.kind, kind, "{name}");
+        if kind == MemberErrorKind::FolderMissing {
+            assert!(
+                error.message.contains("the working folder")
+                    && error.message.contains("does not exist"),
+                "{}",
+                error.message
+            );
+        }
         // The driver is shut down and the token revoked.
         h.eventually("the revoke", async || h.bus.revoked(member) == 1)
             .await;

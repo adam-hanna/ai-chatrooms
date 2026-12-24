@@ -165,6 +165,13 @@ pub enum ProcessError {
     /// issue #68 finishes in the files that it owns.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
+    /// The working folder of the child does not exist, or it is not a
+    /// folder (issue #471). The child did not start. For a missing folder the
+    /// OS gives the same error as for a missing program, so the spawn checks
+    /// the folder first. `folder` shows the home directory as `~`
+    /// ([`crate::logging::shown_path`]).
+    #[error("the working folder {folder} does not exist")]
+    NoWorkingFolder { folder: String },
 }
 
 /// The time that `stop` waits after the graceful signal, for a normal quit and
