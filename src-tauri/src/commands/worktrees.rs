@@ -121,13 +121,47 @@ pub async fn delete_worktree_with(
         .map_err(|error| worktree_error(COMMAND, error))
 }
 
+/// The error for a repository path that is not a folder that exists.
+fn not_a_folder(command: &'static str) -> CommandError {
+    tracing::debug!(command, "the repository of a worktree is not a folder");
+    CommandError::new(
+        ErrorKind::Invalid,
+        "the repository path is not a folder that exists; choose the folder of a git \
+         repository",
+    )
+}
+
+/// [`check_worktree_repo`] for the stored repository path of a room
+/// (`add_member`). The hub checks that path only at the create of the room,
+/// so a stored path that is not absolute on this system is refused here: it
+/// is no folder of this system (for example the path `/repo` of a database
+/// from another system on Windows). Without this, the agent would take its
+/// name and fail at its start.
+///
+/// # Errors
+///
+/// As [`check_worktree_repo`], and the kind `invalid` for a path that is
+/// not absolute.
+pub(super) async fn check_stored_worktree_repo(
+    core: &Core,
+    command: &'static str,
+    repo_path: &str,
+) -> Result<(), CommandError> {
+    if !Path::new(repo_path).is_absolute() {
+        return Err(not_a_folder(command));
+    }
+    check_worktree_repo(core, command, repo_path).await
+}
+
 /// Checks the repository of an agent with a worktree before the hub gets
 /// the agent (`docs/design-m2.md`, sections 9 and 10): `repo_path` must be
 /// the top-level folder of a git repository. `create_room` and `add_member`
 /// call it, so that a bad folder fails at once, not at the start of the
 /// agent (`NotARepo`), and so that a refused Add agent does not take the
 /// name. A path that is not absolute is left to the hub, which refuses it
-/// with its own text. A path that is not a folder that exists gets its own
+/// with its own text at the create of a room. The hub does not check the
+/// stored path of a room again: `add_member` uses
+/// [`check_stored_worktree_repo`]. A path that is not a folder that exists gets its own
 /// text, not "not a git repository". The check runs one git command
 /// ([`Git::toplevel`], review of PR #251).
 ///
@@ -146,12 +180,7 @@ pub(super) async fn check_worktree_repo(
         return Ok(());
     }
     if !path.is_dir() {
-        tracing::debug!(command, "the repository of a worktree is not a folder");
-        return Err(CommandError::new(
-            ErrorKind::Invalid,
-            "the repository path is not a folder that exists; choose the folder of a git \
-             repository",
-        ));
+        return Err(not_a_folder(command));
     }
     let toplevel = git_of(core)?.toplevel(path).await;
     match worktree_repo_error(&toplevel, path) {
@@ -187,7 +216,9 @@ fn worktree_repo_error(
         Ok(_) => return Some(not_git(None)),
         Err(error) => return Some(not_git(Some(error.to_string()))),
     };
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = |path: &Path| {
+        crate::process::platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
     if real(toplevel) == real(repo_path) {
         return None;
     }
@@ -242,6 +273,7 @@ fn worktree_error(command: &'static str, error: WorktreeError) -> CommandError {
         | WorktreeError::Dirty
         | WorktreeError::ChangesNotKnown
         | WorktreeError::InUse
+        | WorktreeError::ReservedName(_)
         | WorktreeError::UnsafeGitLink { .. } => ErrorKind::Invalid,
         WorktreeError::GitNotFound | WorktreeError::Timeout(_) => ErrorKind::Unavailable,
         WorktreeError::Git { .. } => ErrorKind::Internal,
@@ -269,7 +301,7 @@ mod tests {
 
         // The top-level folder, also by another spelling of the same folder.
         assert_eq!(worktree_repo_error(&found(top), top), None);
-        let real_top = std::fs::canonicalize(top).unwrap();
+        let real_top = crate::process::platform::canonicalize(top).unwrap();
         assert_eq!(worktree_repo_error(&found(&real_top), top), None);
 
         // A folder inside the repository.

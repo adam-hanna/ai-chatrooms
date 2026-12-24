@@ -11,7 +11,6 @@
 //! test itself. No test runs a real agent CLI.
 
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -286,15 +285,19 @@ async fn shut_down(core: &Core, harness: &Harness) {
     assert_eq!(harness.fake.violations(), Vec::<String>::new());
 }
 
-/// A stand-in child process in a process group of its own: `/bin/sleep`.
-fn stand_in() -> (std::process::Child, ProcessIdentity) {
-    use std::os::unix::process::CommandExt;
-    let child = std::process::Command::new("/bin/sleep")
-        .arg("60")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let identity = platform::facts(child.id()).unwrap().identity();
+/// The `sleep` program of the system: `/bin/sleep` on Unix.
+fn sleep_program() -> PathBuf {
+    platform::posix_tool("sleep").expect("the system has a sleep program")
+}
+
+/// A stand-in child process in a process group of its own: `/bin/sleep`. It
+/// needs a tokio runtime.
+fn stand_in() -> (tokio::process::Child, ProcessIdentity) {
+    let mut command = tokio::process::Command::new(sleep_program());
+    command.arg("60");
+    platform::new_process_group(&mut command);
+    let child = command.spawn().unwrap();
+    let identity = platform::facts(child.id().unwrap()).unwrap().identity();
     (child, identity)
 }
 
@@ -331,7 +334,7 @@ async fn a_first_start_makes_the_database_the_bus_and_a_private_empty_scratch_ro
     tokio::net::TcpStream::connect(addr).await.unwrap();
     // The scratch root: mode 0700, and empty but for its marker.
     let scratch = dir.path().join(SCRATCH_DIR);
-    let mode = std::fs::metadata(&scratch).unwrap().permissions().mode() & 0o777;
+    let mode = platform::mode_of(&scratch).unwrap() & 0o777;
     assert_eq!(mode, 0o700);
     let entries: Vec<_> = std::fs::read_dir(&scratch)
         .unwrap()
@@ -559,10 +562,7 @@ async fn the_startup_sweep_kills_a_child_of_a_dead_core() {
     let h = Harness::new(dir.path());
     let core = h.start().await;
     // The sweep ran in the start: the stand-in is gone.
-    let status = tokio::task::spawn_blocking(move || child.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    let status = child.wait().await.unwrap();
     assert!(!status.success(), "{status:?}");
     let rows = core.store().process_log().open_children().await.unwrap();
     assert!(rows.is_empty(), "the swept row has ended_at");
@@ -605,7 +605,7 @@ async fn shutdown_in_a_turn_is_quick_returns_the_deliveries_and_the_room_continu
         .unwrap()
         .spawn(ChildSpec {
             owner: a.to_string(),
-            program: "/bin/sleep".into(),
+            program: sleep_program(),
             args: vec!["60".into()],
             env: Arc::new(AgentEnv::default()),
             extra_env: Vec::new(),
@@ -1209,6 +1209,10 @@ fn an_exit_signal_runs_the_shutdown_of_the_core() {
         signal_child(dir, mode);
         return;
     }
+    if !platform::UNIX_PROCESSES {
+        eprintln!("skipped: Windows has no SIGTERM");
+        return;
+    }
     let mut child = SignalChild::start(
         "an_exit_signal_runs_the_shutdown_of_the_core",
         SignalMode::Graceful,
@@ -1247,6 +1251,10 @@ fn a_hung_app_ends_after_the_limit_of_the_graceful_end() {
         signal_child(dir, mode);
         return;
     }
+    if !platform::UNIX_PROCESSES {
+        eprintln!("skipped: Windows has no SIGTERM");
+        return;
+    }
     let mut child = SignalChild::start(
         "a_hung_app_ends_after_the_limit_of_the_graceful_end",
         SignalMode::Hung,
@@ -1271,6 +1279,10 @@ fn a_hung_app_ends_after_the_limit_of_the_graceful_end() {
 fn a_second_signal_ends_a_hung_app_at_once() {
     if let Some((dir, mode)) = signal_child_env() {
         signal_child(dir, mode);
+        return;
+    }
+    if !platform::UNIX_PROCESSES {
+        eprintln!("skipped: Windows has no SIGTERM");
         return;
     }
     let mut child = SignalChild::start("a_second_signal_ends_a_hung_app_at_once", SignalMode::Hung);
@@ -1333,7 +1345,7 @@ fn signal_child(dir: PathBuf, mode: SignalMode) {
             .unwrap()
             .spawn(ChildSpec {
                 owner: a.to_string(),
-                program: "/bin/sleep".into(),
+                program: sleep_program(),
                 args: vec!["60".into()],
                 env: Arc::new(AgentEnv::default()),
                 extra_env: Vec::new(),
@@ -1383,11 +1395,11 @@ async fn a_marked_root_that_cannot_be_deleted_is_moved_aside_and_deleted_later()
     std::fs::create_dir_all(&locked).unwrap();
     std::fs::write(locked.join("launch.json"), "old").unwrap();
     std::fs::write(root.join(SCRATCH_MARKER), "").unwrap();
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    platform::set_mode(&locked, 0o500).unwrap();
     // A user that can delete in a 0500 folder (root) cannot test this.
     if std::fs::write(locked.join("probe"), "").is_ok() {
         eprintln!("this user can write in a 0500 folder: the test does not apply");
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        platform::set_mode(&locked, 0o700).unwrap();
         return;
     }
     let old_folders = |dir: &Path| -> Vec<PathBuf> {
@@ -1417,11 +1429,7 @@ async fn a_marked_root_that_cannot_be_deleted_is_moved_aside_and_deleted_later()
     drop(core);
 
     // The folder can be deleted now: the next start deletes it.
-    std::fs::set_permissions(
-        aside[0].join("locked"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    platform::set_mode(&aside[0].join("locked"), 0o700).unwrap();
     let h = Harness::new(dir.path());
     let core = h.start().await;
     assert!(old_folders(dir.path()).is_empty());
@@ -1462,7 +1470,10 @@ async fn an_unmarked_or_linked_old_scratch_folder_stays() {
     std::fs::write(target.join(SCRATCH_MARKER), "").unwrap();
     std::fs::write(target.join("keep.txt"), "user data").unwrap();
     let link = dir.path().join(format!("{SCRATCH_DIR}.old-y"));
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    if !platform::symlink_if_possible(&target, &link).unwrap() {
+        eprintln!("skipped: this Windows cannot make a symbolic link");
+        return;
+    }
 
     let h = Harness::new(dir.path());
     let core = h.start().await;

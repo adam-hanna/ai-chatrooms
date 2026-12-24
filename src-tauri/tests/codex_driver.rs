@@ -37,6 +37,111 @@ const EMAIL: &str = "fake.person@example.com";
 const PROMPT_SECRET: &str = "PROMPT-SECRET-TEXT";
 const LIMIT: Duration = Duration::from_secs(10);
 
+/// A time limit of a test with the fake CLI. On Windows the shell of Git for
+/// Windows starts each tool of the script much more slowly (Windows has no
+/// `fork`). A limit that must be longer than some steps of the fake is
+/// `factor` times longer there.
+fn fake_time(unix: Duration, factor: u32) -> Duration {
+    if platform::UNIX_PROCESSES {
+        unix
+    } else {
+        unix * factor
+    }
+}
+
+/// The factor of [`fake_time`] for the time limit of each request, in the
+/// tests with a short limit and a late answer of the fake.
+const SLOW_FAKE: u32 = 4;
+
+/// The value of `FAKE_CODEX_SLOW` for `unix` seconds. On Windows it is longer
+/// with the factor of the request limits, so that the late answer comes at
+/// the same point between the limits.
+fn slow_seconds(unix: u32) -> String {
+    if platform::UNIX_PROCESSES {
+        unix.to_string()
+    } else {
+        (unix * SLOW_FAKE).to_string()
+    }
+}
+
+/// The most tests that run a fake CLI at the same time on Windows. The shell
+/// of Git for Windows is much slower when many shells run at the same time,
+/// and the time limits of the tests then end too early.
+const FAKE_SLOTS: usize = 6;
+
+/// One of the [`FAKE_SLOTS`] places. Each harness of one test thread shares
+/// one place, so a test with two harnesses does not wait for itself.
+struct FakeSlot;
+
+static USED_SLOTS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static SLOT_FREE: std::sync::Condvar = std::sync::Condvar::new();
+
+thread_local! {
+    static THREAD_SLOT: std::cell::RefCell<std::sync::Weak<FakeSlot>> =
+        const { std::cell::RefCell::new(std::sync::Weak::new()) };
+}
+
+impl FakeSlot {
+    /// The place of this test thread, on Windows only. It waits for a free
+    /// place.
+    fn take() -> Option<Arc<Self>> {
+        if platform::UNIX_PROCESSES {
+            return None;
+        }
+        THREAD_SLOT.with(|slot| {
+            if let Some(held) = slot.borrow().upgrade() {
+                return Some(held);
+            }
+            let mut used = USED_SLOTS.lock().unwrap();
+            while *used >= FAKE_SLOTS {
+                used = SLOT_FREE.wait(used).unwrap();
+            }
+            *used += 1;
+            let new = Arc::new(Self);
+            *slot.borrow_mut() = Arc::downgrade(&new);
+            Some(new)
+        })
+    }
+}
+
+impl Drop for FakeSlot {
+    fn drop(&mut self) {
+        *USED_SLOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        SLOT_FREE.notify_one();
+    }
+}
+
+/// The command line of the process `pid`.
+fn command_line_of(pid: u32) -> String {
+    let output = if platform::UNIX_PROCESSES {
+        std::process::Command::new("/bin/ps")
+            .args(["-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .unwrap()
+    } else {
+        // Windows has no `ps`: PowerShell reads the command line.
+        let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is set"));
+        std::process::Command::new(
+            system
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        )
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"),
+        ])
+        .output()
+        .unwrap()
+    };
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 fn fake_cli() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -79,6 +184,11 @@ struct Harness {
     /// The program of the shared process: the fake CLI, or the stand-in of
     /// [`Harness::with_helper_items`].
     executable: PathBuf,
+    /// Windows: the pid of the process that the process manager started, for
+    /// each pid that a fake recorded ([`Harness::manager_pids`]).
+    leaders: std::sync::Mutex<BTreeMap<u32, u32>>,
+    /// Windows: the place of this test in the limit of [`FAKE_SLOTS`].
+    _slot: Option<Arc<FakeSlot>>,
 }
 
 impl Harness {
@@ -87,6 +197,7 @@ impl Harness {
     }
 
     async fn with_options(vars: &[(&str, &str)], options: CodexOptions) -> Self {
+        let slot = FakeSlot::take();
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
         let manager = ProcessManager::without_watchdog(store.process_log());
@@ -112,6 +223,8 @@ impl Harness {
             ),
             env: Arc::new(AgentEnv::from_vars(env)),
             executable: fake_cli(),
+            leaders: std::sync::Mutex::new(BTreeMap::new()),
+            _slot: slot,
         }
     }
 
@@ -132,7 +245,9 @@ impl Harness {
         let text = format!(
             r#"#!/bin/sh
 dir=${{FAKE_CODEX_DIR:?}}
-printf '%s\n' "$$" >>"$dir/pids"
+pid=$$
+if [ -r "/proc/$$/winpid" ]; then read -r pid <"/proc/$$/winpid"; fi
+printf '%s\n' "$pid" >>"$dir/pids"
 '{fake}' "$@" | while IFS= read -r line; do
 	case "$line" in
 	*'"delta":"working"'*)
@@ -159,12 +274,15 @@ printf '%s\n' "$$" >>"$dir/pids"
 	printf '%s\n' "$line"
 done
 "#,
-            fake = fake.display()
+            // A path of Windows in a shell script has `/`.
+            fake = if platform::UNIX_PATHS {
+                fake.display().to_string()
+            } else {
+                fake.display().to_string().replace('\\', "/")
+            }
         );
         std::fs::write(&script, text).unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
+        platform::set_mode(&script, 0o755).unwrap();
         harness.executable = script;
         harness
     }
@@ -221,7 +339,8 @@ done
     }
 
     async fn wait_interrupted(&self, count: usize) {
-        let deadline = Instant::now() + LIMIT;
+        // A late turn of the fake starts later on Windows (`slow_seconds`).
+        let deadline = Instant::now() + fake_time(LIMIT, SLOW_FAKE);
         while self.interrupted().len() < count {
             assert!(
                 Instant::now() < deadline,
@@ -273,6 +392,38 @@ done
             .unwrap_or_default()
             .lines()
             .map(|line| line.parse().unwrap())
+            .collect()
+    }
+
+    /// The pids of [`Harness::pids`] as the process manager knows them. On
+    /// Windows the process manager starts the shell of the script through a
+    /// wrapper program of Git for Windows, and the script records the pid of
+    /// the shell. The pid of the process manager is then the pid of the
+    /// parent of the shell, when that parent leads a job. The harness keeps
+    /// each pair, because the parent of a process that ended is not known.
+    fn manager_pids(&self) -> Vec<u32> {
+        let recorded = self.pids();
+        if platform::UNIX_PROCESSES {
+            return recorded;
+        }
+        let mut leaders = self.leaders.lock().unwrap();
+        recorded
+            .into_iter()
+            .map(|pid| {
+                if let Some(leader) = leaders.get(&pid) {
+                    return *leader;
+                }
+                let leader = platform::facts(pid)
+                    .and_then(|shell| platform::facts(shell.ppid))
+                    .filter(|parent| parent.pgid == parent.pid);
+                match leader {
+                    Some(leader) => {
+                        leaders.insert(pid, leader.pid);
+                        leader.pid
+                    }
+                    None => pid,
+                }
+            })
             .collect()
     }
 
@@ -413,7 +564,7 @@ async fn two_drivers_share_one_process_and_one_handshake_and_start_sends_the_req
     assert_eq!(harness.pids().len(), 1);
     assert_eq!(
         harness.factory.server_pid().await,
-        harness.pids().first().copied()
+        harness.manager_pids().first().copied()
     );
 
     let methods = harness.methods();
@@ -481,8 +632,8 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
                     "default_tools_approval_mode": "approve",
                     "tools": large_result_tools(),
                 },
-                "mail": { "command": "/dev/null", "enabled": false },
-                "github": { "command": "/dev/null", "enabled": false },
+                "mail": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "github": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
             })
         );
         assert_eq!(params["developerInstructions"], cfg.instructions);
@@ -502,11 +653,7 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
     }
     // The bus URL is on stdin only, never in the arguments of the process.
     let pid = harness.pids()[1];
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    let args = String::from_utf8_lossy(&output.stdout);
+    let args = command_line_of(pid);
     assert!(args.contains("app-server"), "{args}");
     assert!(!args.contains(TOKEN), "{args}");
 
@@ -1282,10 +1429,10 @@ async fn each_server_of_each_project_layer_is_off_before_the_thread_starts() {
                     "default_tools_approval_mode": "approve",
                     "tools": large_result_tools(),
                 },
-                "github": { "command": "/dev/null", "enabled": false },
-                "mail": { "command": "/dev/null", "enabled": false },
-                "parent_tool": { "command": "/dev/null", "enabled": false },
-                "repo_tool": { "command": "/dev/null", "enabled": false },
+                "github": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "mail": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "parent_tool": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "repo_tool": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
             }),
             "{params}"
         );
@@ -1360,15 +1507,17 @@ async fn an_untrusted_repository_opens_each_thread_with_no_project_layer() {
                     "default_tools_approval_mode": "approve",
                     "tools": large_result_tools(),
                 },
-                "github": { "command": "/dev/null", "enabled": false },
-                "mail": { "command": "/dev/null", "enabled": false },
-                "parent_tool": { "command": "/dev/null", "enabled": false },
-                "repo_tool": { "command": "/dev/null", "enabled": false },
+                "github": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "mail": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "parent_tool": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
+                "repo_tool": { "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false },
             }),
             "{params}"
         );
         let projects = config["projects"].as_object().unwrap();
-        for folder in [cwd, parent, "/"] {
+        // The root: `/` on Unix.
+        let root = cfg.cwd.ancestors().last().unwrap().to_str().unwrap();
+        for folder in [cwd, parent, root] {
             assert_eq!(
                 projects[folder],
                 json!({ "trust_level": "untrusted" }),
@@ -1422,7 +1571,7 @@ async fn a_server_removed_before_the_start_does_not_stop_the_start() {
     assert_eq!(start.len(), 1);
     assert_eq!(
         start[0]["params"]["config"]["mcp_servers"]["ghost"],
-        json!({ "command": "/dev/null", "enabled": false })
+        json!({ "command": ai_chatrooms::process::platform::NULL_DEVICE, "enabled": false })
     );
     driver.shutdown().await.unwrap();
     harness.assert_clean().await;
@@ -1518,7 +1667,7 @@ async fn after_a_login_error_the_next_start_gets_a_new_process() {
         let (mut failed, mut failed_events) = start().await;
         let (mut other, mut other_events) = start().await;
         let first = harness.factory.server_pid().await.unwrap();
-        assert_eq!(harness.pids(), [first]);
+        assert_eq!(harness.manager_pids(), [first]);
 
         let (_, _, got) = turn(&mut failed, &mut failed_events, word).await;
         assert!(
@@ -1535,7 +1684,7 @@ async fn after_a_login_error_the_next_start_gets_a_new_process() {
         let (mut retried, mut retried_events) = start().await;
         let second = harness.factory.server_pid().await.unwrap();
         assert_ne!(second, first);
-        assert_eq!(harness.pids(), [first, second]);
+        assert_eq!(harness.manager_pids(), [first, second]);
         let (_, _, got) = turn(&mut retried, &mut retried_events, "hello").await;
         assert_eq!(completed_of(&got).1, StopReason::Completed);
 
@@ -1791,8 +1940,8 @@ async fn a_server_request_gets_an_error_answer() {
 #[tokio::test]
 async fn a_silent_server_gives_a_timeout_for_each_request() {
     let short = CodexOptions {
-        request_timeout: Duration::from_secs(1),
-        thread_timeout: Duration::from_secs(1),
+        request_timeout: fake_time(Duration::from_secs(1), SLOW_FAKE),
+        thread_timeout: fake_time(Duration::from_secs(1), SLOW_FAKE),
         ..options()
     };
     // No answer to `initialize`: `create` fails, and the process stops.
@@ -1928,7 +2077,7 @@ async fn no_event_goes_out_after_the_drop_of_a_driver_returns() {
 #[tokio::test]
 async fn a_resume_sees_the_start_statuses_that_come_before_its_result() {
     let short = CodexOptions {
-        request_timeout: Duration::from_secs(5),
+        request_timeout: fake_time(Duration::from_secs(5), SLOW_FAKE),
         ..options()
     };
     let harness = Harness::with_options(&[], short.clone()).await;
@@ -1942,7 +2091,7 @@ async fn a_resume_sees_the_start_statuses_that_come_before_its_result() {
     driver.resume(&harness.config(), &session).await.unwrap();
     // With a lost `ready`, the resume waits the full limit of 5 s.
     assert!(
-        begin.elapsed() < Duration::from_secs(4),
+        begin.elapsed() < fake_time(Duration::from_secs(4), SLOW_FAKE),
         "{:?}",
         begin.elapsed()
     );
@@ -2070,10 +2219,10 @@ async fn a_drop_interrupts_the_turn_of_the_driver_started_or_not() {
 async fn a_turn_whose_result_comes_after_the_limit_is_interrupted_after_a_drop() {
     // The fake answers `slow` after 3 s.
     let short = CodexOptions {
-        request_timeout: Duration::from_millis(1500),
+        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
         ..options()
     };
-    let harness = Harness::with_options(&[], short).await;
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(3))], short).await;
     let (mut keeper, _keeper_events, _) = started(&harness).await;
     let (mut driver, _events, _) = started(&harness).await;
     assert!(matches!(
@@ -2213,9 +2362,13 @@ async fn the_shared_process_runs_in_the_scratch_root() {
     let harness = Harness::new(&[]).await;
     let (mut driver, _events, _) = started(&harness).await;
     let pid = harness.pids()[0];
-    // Linux has `/proc`; macOS has `lsof`.
-    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+    // Linux has `/proc`; macOS has `lsof`. On Windows the fake writes its
+    // working directory to the file `cwd`.
+    let cwd = std::fs::read_to_string(harness.dir.path().join("cwd"))
         .ok()
+        .filter(|_| !platform::UNIX_PROCESSES)
+        .map(|text| PathBuf::from(text.trim()))
+        .or_else(|| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
         .or_else(|| {
             let output = std::process::Command::new("/usr/sbin/lsof")
                 .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
@@ -2282,10 +2435,10 @@ async fn a_late_turn_after_a_prompt_timeout_is_interrupted_and_not_delivered() {
     // The fake answers `slow` after 2 s: in the guard, which ends 1.5 s
     // after the `Timeout`.
     let short = CodexOptions {
-        request_timeout: Duration::from_millis(1500),
+        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
         ..options()
     };
-    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", "2")], short).await;
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(2))], short).await;
     let (mut driver, mut events, _) = started(&harness).await;
     assert!(matches!(
         driver.prompt(input("slow")).await,
@@ -2328,11 +2481,11 @@ async fn a_late_turn_after_a_prompt_timeout_is_interrupted_and_not_delivered() {
 async fn a_prompt_waits_for_the_late_guard_at_most_late_wait() {
     // The late result comes 4 s after the request; the wait is 500 ms.
     let short = CodexOptions {
-        request_timeout: Duration::from_millis(1500),
+        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
         late_wait: Duration::from_millis(500),
         ..options()
     };
-    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", "4")], short).await;
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(4))], short).await;
     let (mut driver, _events, _) = started(&harness).await;
     assert!(matches!(
         driver.prompt(input("slow")).await,
@@ -2363,19 +2516,21 @@ async fn a_late_turn_in_each_order_is_interrupted_and_never_delivered() {
     // 3 s. `startlate`: after 3 s, `turn/started` and a delta, then the
     // result. The limit of `prompt` is 1.5 s.
     let short = CodexOptions {
-        request_timeout: Duration::from_millis(1500),
+        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
         ..options()
     };
+    let slow = slow_seconds(3);
+    let vars = [("FAKE_CODEX_SLOW", slow.as_str())];
     for scenario in ["startfirst", "startlate"] {
         // The driver stays.
-        let harness = Harness::with_options(&[], short.clone()).await;
+        let harness = Harness::with_options(&vars, short.clone()).await;
         let (mut driver, mut events, _) = started(&harness).await;
         assert!(matches!(
             driver.prompt(input(scenario)).await,
             Err(DriverError::Timeout(_))
         ));
         harness.wait_interrupted(1).await;
-        let deadline = Instant::now() + LIMIT;
+        let deadline = Instant::now() + fake_time(LIMIT, SLOW_FAKE);
         let (late_input, turn_id) = loop {
             let next_input = input("hello");
             let id = next_input.id.clone();
@@ -2408,7 +2563,7 @@ async fn a_late_turn_in_each_order_is_interrupted_and_never_delivered() {
         harness.assert_clean().await;
 
         // The supervisor drops the call, then the driver.
-        let harness = Harness::with_options(&[], short.clone()).await;
+        let harness = Harness::with_options(&vars, short.clone()).await;
         let (mut keeper, _keeper_events, _) = started(&harness).await;
         let (mut driver, _events, _) = started(&harness).await;
         assert!(
@@ -2467,10 +2622,10 @@ async fn the_guard_of_a_late_turn_ends_with_the_turn() {
     // `prompt`. Its turn is interrupted at once; a guard that waited for its
     // limit would hold 2 s more.
     let short = CodexOptions {
-        request_timeout: Duration::from_secs(2),
+        request_timeout: fake_time(Duration::from_secs(2), SLOW_FAKE),
         ..options()
     };
-    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", "4")], short).await;
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(4))], short).await;
     let (mut driver, _events, _) = started(&harness).await;
     assert!(matches!(
         driver.prompt(input("slow")).await,
@@ -2483,7 +2638,7 @@ async fn the_guard_of_a_late_turn_ends_with_the_turn() {
             Ok(_) => break,
             Err(DriverError::TurnRunning) => {
                 assert!(
-                    after.elapsed() < Duration::from_millis(1500),
+                    after.elapsed() < fake_time(Duration::from_millis(1500), SLOW_FAKE),
                     "the guard waited for its limit"
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2543,10 +2698,10 @@ async fn a_late_turn_reaches_no_new_driver_that_resumed_its_thread() {
     // later check of the unload can end it. The limit of each request is 1.5 s, so the requests of the new
     // driver that wait behind the late result end in time.
     let short = CodexOptions {
-        request_timeout: Duration::from_millis(1500),
+        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
         ..options()
     };
-    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", "2")], short).await;
+    let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(2))], short).await;
     let (mut keeper, _keeper_events, _) = started(&harness).await;
     let (mut old, _old_events, thread) = started(&harness).await;
     assert!(matches!(
@@ -2634,10 +2789,12 @@ async fn a_server_request_gets_its_answer_after_a_mebibyte_of_writes() {
 /// driver resumes the same thread on the same process.
 #[tokio::test]
 async fn a_resume_ends_at_its_start_limit_and_closes_its_thread() {
+    // 1.5 s on Unix. The keeper must start in this time.
+    let start_timeout = fake_time(Duration::from_millis(1500), 4);
     let limits = CodexOptions {
         request_timeout: Duration::from_secs(10),
         thread_timeout: Duration::from_secs(10),
-        start_timeout: Duration::from_millis(1500),
+        start_timeout,
         ..options()
     };
     let harness =
@@ -2648,11 +2805,12 @@ async fn a_resume_ends_at_its_start_limit_and_closes_its_thread() {
     let begin = Instant::now();
     let error = a.resume(&harness.config(), &thread).await.unwrap_err();
     assert!(
-        matches!(error, DriverError::Timeout(limit) if limit == Duration::from_millis(1500)),
+        matches!(error, DriverError::Timeout(limit) if limit == start_timeout),
         "{error:?}"
     );
+    // Before the limit of one request (10 s): 5 s on Unix.
     assert!(
-        begin.elapsed() < Duration::from_secs(5),
+        begin.elapsed() < start_timeout + Duration::from_millis(3500),
         "{:?}",
         begin.elapsed()
     );
@@ -2832,7 +2990,7 @@ async fn an_open_that_fails_leaves_no_binding_and_no_stale_status() {
 #[tokio::test]
 async fn a_detached_interrupt_ends_at_its_limit_and_a_drop_needs_no_runtime() {
     let short = CodexOptions {
-        request_timeout: Duration::from_secs(2),
+        request_timeout: fake_time(Duration::from_secs(2), SLOW_FAKE),
         ..options()
     };
     let harness = Harness::with_options(&[("FAKE_CODEX_SILENT", "turn/interrupt")], short).await;
@@ -2846,7 +3004,7 @@ async fn a_detached_interrupt_ends_at_its_limit_and_a_drop_needs_no_runtime() {
     let base = harness.factory.live_tasks();
     drop(driver);
     // The forwarder ends, and the interrupt waits for its answer.
-    let deadline = Instant::now() + LIMIT;
+    let deadline = Instant::now() + fake_time(LIMIT, 2);
     while harness.requests("turn/interrupt").is_empty() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2926,7 +3084,7 @@ async fn credential_state_reads_each_output_of_login_status() {
 #[tokio::test]
 async fn the_credential_check_is_a_recorded_child_of_the_spawner() {
     let options = CodexOptions {
-        credential_timeout: Duration::from_millis(300),
+        credential_timeout: fake_time(Duration::from_millis(300), 10),
         ..options()
     };
     for (login, expected) in [
@@ -3049,7 +3207,12 @@ fn loaded_resumes(harness: &Harness) -> Vec<String> {
 /// bus start status that never comes.
 #[tokio::test]
 async fn a_resume_on_the_same_process_loads_the_thread_with_the_new_settings() {
-    let harness = Harness::new(&[]).await;
+    // The limit of each request: 10 s on Unix, as `options` gives it.
+    let limits = CodexOptions {
+        request_timeout: fake_time(LIMIT, SLOW_FAKE),
+        ..options()
+    };
+    let harness = Harness::with_options(&[], limits).await;
     let (mut keeper, _keeper_events, _) = started(&harness).await;
     let (mut old, mut old_events, thread) = started(&harness).await;
     let (_, _, got) = turn(&mut old, &mut old_events, "plain one").await;
@@ -3069,7 +3232,7 @@ async fn a_resume_on_the_same_process_loads_the_thread_with_the_new_settings() {
     // Without the unload, the resume waits `request_timeout` (10 s) for a bus
     // start status.
     assert!(
-        begin.elapsed() < Duration::from_secs(5),
+        begin.elapsed() < fake_time(Duration::from_secs(5), SLOW_FAKE),
         "{:?}",
         begin.elapsed()
     );

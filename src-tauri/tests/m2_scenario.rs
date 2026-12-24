@@ -753,7 +753,7 @@ async fn two_rooms_with_moderation_guardrails_late_join_and_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     // The real path: `rev-parse --show-toplevel` gives it, and the worktree
     // manager compares the repository path with it.
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
     let h = Harness::new(&root);
     let repo = make_repo(&h.git_env, &root);
     let core = h.start().await;
@@ -1399,9 +1399,10 @@ async fn assert_worktrees(h: &Harness, core: &Core, room: &RoomId, repo: &Path, 
         assert_eq!(view.cwd.as_deref(), Some(path.to_str().unwrap()), "{name}");
         // git sees a worktree at the path, on the branch.
         assert!(path.is_dir(), "{name}: {}", path.display());
+        // A compare of paths: git prints `/` on each system.
         assert_eq!(
-            git(&h.git_env, &path, &["rev-parse", "--show-toplevel"]),
-            path.to_str().unwrap()
+            PathBuf::from(git(&h.git_env, &path, &["rev-parse", "--show-toplevel"])),
+            path
         );
         assert_eq!(
             git(&h.git_env, &path, &["rev-parse", "--abbrev-ref", "HEAD"]),

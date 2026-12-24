@@ -24,7 +24,7 @@ use crate::model::{ProjectFile, ProjectFileKind};
 /// their own `.git` file. The supervisor thus gives the repository path of
 /// the room for an agent with a worktree, never the worktree.
 pub fn trust_root(path: &Path) -> Option<PathBuf> {
-    let real = std::fs::canonicalize(path).ok()?;
+    let real = crate::process::platform::canonicalize(path).ok()?;
     if !real.is_dir() {
         return None;
     }
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn the_root_is_the_nearest_folder_with_a_git_entry() {
         let dir = tempfile::tempdir().unwrap();
-        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let real = crate::process::platform::canonicalize(dir.path()).unwrap();
         let repo = real.join("repo");
         let deep = repo.join("a/b");
         std::fs::create_dir_all(&deep).unwrap();
@@ -156,11 +156,11 @@ mod tests {
     #[test]
     fn the_root_is_the_real_path_of_a_link() {
         let dir = tempfile::tempdir().unwrap();
-        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let real = crate::process::platform::canonicalize(dir.path()).unwrap();
         let repo = real.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let link = real.join("link");
-        crate::process::platform::symlink(&repo, &link).unwrap();
+        crate::process::platform::dir_link(&repo, &link).unwrap();
         assert_eq!(trust_root(&link), Some(repo));
     }
 
@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn the_scan_also_reads_each_folder_down_to_the_request() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::process::platform::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("a/b/.x")).unwrap();
         std::fs::write(root.join("NOTES.md"), "").unwrap();
         std::fs::write(root.join("a/NOTES.md"), "").unwrap();
@@ -218,11 +218,15 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         // `.x` links out of the repository to an empty folder: the files
         // behind it count, and the scan does not look there.
-        crate::process::platform::symlink(&outside, &root.join(".x")).unwrap();
+        crate::process::platform::dir_link(&outside, &root.join(".x")).unwrap();
         let (settings, _) = scan(&root, FILES);
         assert_eq!(settings, [".x/settings.json", ".x/skills/"]);
         // A broken link counts too.
-        crate::process::platform::symlink(&root.join("gone"), &root.join("NOTES.md")).unwrap();
-        assert_eq!(scan(&root, FILES).1, ["NOTES.md"]);
+        // A Windows with no developer mode cannot make a link to a file.
+        if crate::process::platform::symlink_if_possible(&root.join("gone"), &root.join("NOTES.md"))
+            .unwrap()
+        {
+            assert_eq!(scan(&root, FILES).1, ["NOTES.md"]);
+        }
     }
 }

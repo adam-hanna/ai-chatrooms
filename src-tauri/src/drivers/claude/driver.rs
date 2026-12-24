@@ -365,7 +365,9 @@ impl State {
         if let Some(stop) = &self.stop {
             // A full or closed channel: a stop runs already, or the process
             // task ended.
-            let _ = stop.try_send(StopRequest);
+            let _ = stop.try_send(StopRequest {
+                ends_itself: self.closed && self.parser.running_turn().is_none(),
+            });
         }
     }
 
@@ -564,7 +566,14 @@ impl Shared {
 // ---------------------------------------------------------------------------
 
 /// A request to the process task: run the stop procedure.
-struct StopRequest;
+struct StopRequest {
+    /// The driver closed stdin before the request ([`State::close`]: the
+    /// stop of a session), and no turn runs: the CLI ends itself at the end
+    /// of its input. Each other stop must end the process at once: a fault,
+    /// a turn on a wrong route, and a stop while a turn runs (the CLI ends
+    /// its turn first, which can take long).
+    ends_itself: bool,
+}
 
 /// One line for stdin, and the channel of its result.
 struct WriteRequest {
@@ -980,7 +989,16 @@ async fn watch_process(
 ) {
     let info = tokio::select! {
         info = control.wait() => info,
-        _ = stop.recv() => control.stop(grace).await,
+        request = stop.recv() => match request {
+            // The stop of a session with no turn: the CLI ends itself at the
+            // end of its input. On Windows, which has no graceful signal, the CLI gets
+            // `grace` for that before the stop procedure.
+            Some(StopRequest { ends_itself: true }) => {
+                control.stop_after_end_request(grace).await
+            }
+            // Each other stop, and a driver that is gone: at once.
+            _ => control.stop(grace).await,
+        },
     };
     tracing::debug!(code = ?info.code, signal = ?info.signal, "claude: the process exited");
     exit.send_replace(Some(info));

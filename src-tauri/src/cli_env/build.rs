@@ -12,6 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use super::AgentEnv;
+use crate::process::platform;
 
 /// The variables that belong to the probe shell itself. No agent gets them.
 const SHELL_VARIABLES: &[&str] = &["_", "SHLVL", "PWD", "OLDPWD"];
@@ -20,11 +21,19 @@ const SHELL_VARIABLES: &[&str] = &["_", "SHLVL", "PWD", "OLDPWD"];
 /// the environment of the app when the probe failed. `route_variables` holds
 /// the route variables of each provider. `shell` is the shell of the probe:
 /// it becomes `SHELL` when `base` has no `SHELL` (zsh does not set it).
+///
+/// On a system that ignores the case of a variable name (Windows), each name
+/// first gets its normal form (`platform::normalize_env_name`), so that the
+/// removal of a route variable finds each spelling of it.
 pub fn build_agent_env(
-    mut base: BTreeMap<OsString, OsString>,
+    base: BTreeMap<OsString, OsString>,
     route_variables: &[&str],
     shell: Option<&Path>,
 ) -> AgentEnv {
+    let mut base: BTreeMap<OsString, OsString> = base
+        .into_iter()
+        .map(|(name, value)| (platform::normalize_env_name(name), value))
+        .collect();
     for name in SHELL_VARIABLES.iter().chain(route_variables) {
         base.remove(OsStr::new(name));
     }
@@ -136,6 +145,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_key_that_an_rc_file_exports_does_not_reach_the_agent_environment() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let (provider, _control) = FakeProvider::new("fake");
         let routes = provider.descriptor().route_variables;
         assert!(!routes.is_empty());

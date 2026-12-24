@@ -106,11 +106,7 @@ pub fn stop_tree(target: &StopTarget, graceful: Graceful) -> StopReport {
     // leader, so these are the members of the group of the agent.
     let mut killed: HashSet<ProcessIdentity> = HashSet::new();
     if platform::check(&target.leader) == IdentityCheck::Same {
-        let members: Vec<ProcessIdentity> = platform::all_processes()
-            .into_iter()
-            .filter(|process| process.pgid == target.pgid)
-            .map(|process| process.identity())
-            .collect();
+        let members = platform::group_members(&target.leader, target.pgid);
         if platform::signal_group(&target.leader, target.pgid, Signal::Kill) {
             killed.extend(members);
         }

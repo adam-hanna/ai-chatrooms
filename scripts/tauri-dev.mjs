@@ -8,6 +8,7 @@
 
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 
 const FIRST_PORT = 1420;
@@ -52,9 +53,13 @@ const patch = {
 };
 
 console.log(`dev:app: the UI uses port ${port}`);
+// The Tauri CLI starts with Node.js itself, not through `pnpm`: on Windows
+// `pnpm` is a command script, which needs a shell, and a shell changes the
+// quotes of the JSON argument.
+const tauri = createRequire(import.meta.url).resolve("@tauri-apps/cli/tauri.js");
 const child = spawn(
-  "pnpm",
-  ["tauri", "dev", "--config", JSON.stringify(patch), ...process.argv.slice(2)],
+  process.execPath,
+  [tauri, "dev", "--config", JSON.stringify(patch), ...process.argv.slice(2)],
   {
     stdio: "inherit",
     env: { ...process.env, AICHATROOMS_DEV_PORT: String(port) },

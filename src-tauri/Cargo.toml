@@ -27,6 +27,11 @@ harness = false
 # `cargo run` and `tauri dev` build it again. A crate that depends on this one
 # does not get the feature in its tests.
 no-login-shell = []
+# The helpers of the tests in `process/platform.rs` and its system files (a
+# fake CLI, a link, a pause of a process, facts of the system). Only the self
+# dev-dependency below turns it on, as for `no-login-shell`: `cargo build`,
+# `tauri dev` and the bundle do not have these functions.
+test-support = []
 
 [build-dependencies]
 # Keep the Tauri crates and `@tauri-apps/api` in package.json on the same minor
@@ -48,8 +53,6 @@ http = "1.6.0"
 # (issue #65). `axum` already uses these two versions.
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-# Process facts and signals. Only `process/platform.rs` calls it.
-libc = "0.2.191"
 # The bus MCP server: rmcp's Streamable HTTP transport, mounted in axum.
 # `spikes/mcp-test-server` tested this pair.
 rmcp = { version = "3.12.1", default-features = false, features = [
@@ -97,11 +100,30 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 # IDs that the core makes are UUID v7 text (docs/design.md, section 2.1).
 uuid = { version = "1.29.3", features = ["v7"] }
 
+# Process facts and signals of macOS and Linux. Only
+# `process/platform/unix.rs` calls it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+# Job objects, process facts and access control lists of Windows. Only
+# `process/platform/windows.rs` calls it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 # The crate itself with the feature `no-login-shell`, for each test build
 # (issue #139). `tests/no_login_shell.rs` checks that a normal build does not
 # get the feature.
-ai-chatrooms = { path = ".", features = ["no-login-shell"] }
+ai-chatrooms = { path = ".", features = ["no-login-shell", "test-support"] }
 proptest = "1.12.0"
 # The source rules of tests/architecture.rs.
 regex = "1.13.2"

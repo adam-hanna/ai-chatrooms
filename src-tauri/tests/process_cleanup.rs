@@ -65,6 +65,52 @@ const ROLE: &str = "--role";
 /// by itself after it.
 const SLEEP_SECONDS: &str = "300";
 
+/// The number of `SIGTERM` on macOS and Linux.
+const SIGTERM: i32 = 15;
+
+/// A tool of the system: `/bin/<name>` on Unix, and the tool of Git for
+/// Windows on Windows.
+fn tool(name: &str) -> PathBuf {
+    platform::posix_tool(name).unwrap_or_else(|| panic!("the system has no {name}"))
+}
+
+/// The shell text that prints the pid of the last background `sleep`, as the
+/// system knows it. The shell of Git for Windows has pids of its own. It
+/// gives the pid of Windows in `/proc`, after the `sleep` program started.
+fn print_last_pid() -> &'static str {
+    if platform::UNIX_PROCESSES {
+        "echo $!"
+    } else {
+        "p=$!; while :; do read -r e </proc/$p/exename; case $e in *sleep*) break;; esac; done; \
+         read -r w </proc/$p/winpid; echo $w"
+    }
+}
+
+/// Checks a count of processes. On Windows a program that starts with no
+/// console window gets a console host process of its own (`conhost.exe`),
+/// as its child and in its job. The count there is thus `expected` plus at
+/// most one console host for each process.
+fn assert_count(found: usize, expected: usize, what: &dyn std::fmt::Debug) {
+    if platform::UNIX_PROCESSES {
+        assert_eq!(found, expected, "{what:?}");
+    } else {
+        assert!(
+            (expected..=2 * expected).contains(&found),
+            "{found} is not {expected} to {}: {what:?}",
+            2 * expected
+        );
+    }
+}
+
+/// Ends the test early on a system with no signals. Returns `true` there.
+fn no_signals(what: &str) -> bool {
+    if platform::UNIX_PROCESSES {
+        return false;
+    }
+    println!("skipped: Windows has no {what}");
+    true
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.split_first() {
@@ -480,21 +526,19 @@ async fn start_standin(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
-    platform::new_process_group(&mut command);
-    let mut child = command.spawn().unwrap();
+    let mut child = platform::spawn_group_leader(&mut command).unwrap();
     let (report, lines) = first_report(child.stdout.take().unwrap()).await;
     (child, report, lines)
 }
 
 /// A `sleep` that leads a new process group, started by the test.
 fn start_group_sleep() -> (tokio::process::Child, ProcessIdentity) {
-    let mut command = tokio::process::Command::new("/bin/sleep");
+    let mut command = tokio::process::Command::new(tool("sleep"));
     command
         .arg(SLEEP_SECONDS)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    platform::new_process_group(&mut command);
-    let child = command.spawn().unwrap();
+    let child = platform::spawn_group_leader(&mut command).unwrap();
     let id = identity_of(child.id().unwrap());
     (child, id)
 }
@@ -677,7 +721,7 @@ enum Isolation {
 }
 
 fn start_sleep(isolation: Isolation) -> (tokio::process::Child, ProcessIdentity) {
-    let mut command = tokio::process::Command::new("/bin/sleep");
+    let mut command = tokio::process::Command::new(tool("sleep"));
     command
         .arg(SLEEP_SECONDS)
         .stdin(Stdio::null())
@@ -719,7 +763,7 @@ fn stdin_lines() -> tokio::sync::mpsc::UnboundedReceiver<String> {
     receiver
 }
 
-async fn next_term(term: &mut Option<tokio::signal::unix::Signal>) {
+async fn next_term(term: &mut Option<platform::TermSignals>) {
     if let Some(term) = term
         && term.recv().await.is_some()
     {
@@ -739,9 +783,7 @@ fn standin(args: &[String]) -> ExitCode {
     runtime.block_on(async move {
         // The handler exists before the report, so a test cannot send the
         // signal too early.
-        let mut term = (on_term != "die").then(|| {
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap()
-        });
+        let mut term = (on_term != "die").then(|| platform::TermSignals::new().unwrap());
         let marker = std::env::var(CHILD_MARKER_VAR).ok();
         let row_before_start = match (&check_db, &marker) {
             (Some(db), Some(marker)) => Some(row_with_marker_exists(db, marker).await),
@@ -991,18 +1033,16 @@ fn stop_tree_with_no_grace_kills_the_standin_and_its_three_children() {
         let stopped = tokio::task::spawn_blocking(move || stop_tree(&target, Graceful::No))
             .await
             .unwrap();
-        assert_eq!(
-            stopped,
-            StopReport {
-                graceful_exit: false,
-                killed: 4
-            }
-        );
+        assert!(!stopped.graceful_exit, "{stopped:?}");
+        assert_count(stopped.killed as usize, 4, &stopped);
         assert_gone(&report.all(), Duration::from_secs(2));
     });
 }
 
 fn stop_tree_reports_a_graceful_exit_of_a_standin_that_handles_term() {
+    if no_signals("SIGTERM") {
+        return;
+    }
     let mut tracked = Tracked::default();
     block_on(async {
         let (_child, report, _lines) = start_standin(&["--on-term", "clean"]).await;
@@ -1027,6 +1067,9 @@ fn stop_tree_reports_a_graceful_exit_of_a_standin_that_handles_term() {
 }
 
 fn stop_tree_kills_a_standin_that_ignores_term_after_the_wait() {
+    if no_signals("SIGTERM") {
+        return;
+    }
     let mut tracked = Tracked::default();
     block_on(async {
         let (_child, report, _lines) = start_standin(&["--on-term", "ignore"]).await;
@@ -1139,7 +1182,7 @@ fn the_recorder_writes_each_descendant_also_one_that_starts_later() {
             }
         };
         let first = recorded(report.children.clone()).await;
-        assert_eq!(first.len(), 3, "{first:?}");
+        assert_count(first.len(), 3, &first);
 
         // A descendant that starts later, in a new session.
         stdin.write_all(b"spawn\n").await.unwrap();
@@ -1154,7 +1197,7 @@ fn the_recorder_writes_each_descendant_also_one_that_starts_later() {
         .unwrap();
         tracked.add([late]);
         let second = recorded(vec![late]).await;
-        assert_eq!(second.len(), 4, "{second:?}");
+        assert_count(second.len(), 4, &second);
 
         control.stop(Duration::from_secs(1)).await;
         let mut all = report.all();
@@ -1176,19 +1219,20 @@ fn stop_writes_stopped_and_an_exit_writes_exited_with_no_stale_kill() {
         tracked.add(report.all());
         let mut control = child.control;
         let info = control.stop(Duration::from_secs(2)).await;
-        // The stand-in ends on SIGTERM, the graceful signal.
-        assert_eq!(info.signal, Some(libc::SIGTERM));
+        if platform::UNIX_PROCESSES {
+            // The stand-in ends on SIGTERM, the graceful signal.
+            assert_eq!(info.signal, Some(SIGTERM));
+        } else {
+            // Windows has no graceful signal: the stop kills the stand-in.
+            assert_eq!((info.code, info.signal), platform::KILLED_EXIT);
+        }
         assert_gone(&report.all(), Duration::from_secs(2));
         assert_eq!(
             end_of(&db, report.pid.pid).await.as_deref(),
             Some("stopped")
         );
 
-        let exits = spec(
-            "member-b",
-            PathBuf::from("/bin/sh"),
-            vec!["-c".into(), "exit 3".into()],
-        );
+        let exits = spec("member-b", tool("sh"), vec!["-c".into(), "exit 3".into()]);
         let child = manager.spawn(exits).await.unwrap();
         let mut control = child.control;
         let pid = control.pid();
@@ -1241,7 +1285,7 @@ fn exit_path(exit: &Exit, extra: &[&str], limit: Duration) -> ExitStatus {
         Exit::Signal(signal) => parent.signal(*signal),
         Exit::Hangup => {
             assert_eq!(platform::check(&parent.identity), IdentityCheck::Same);
-            let sent = std::process::Command::new("/bin/kill")
+            let sent = std::process::Command::new(tool("kill"))
                 .args(["-HUP", &parent.identity.pid.to_string()])
                 .status()
                 .unwrap();
@@ -1291,6 +1335,9 @@ fn exit_path_panic_on_the_main_thread() {
 }
 
 fn exit_path_sigterm() {
+    if no_signals("SIGTERM") {
+        return;
+    }
     let status = exit_path(
         &Exit::Signal(Signal::Term),
         HOOKS_ONLY,
@@ -1301,6 +1348,9 @@ fn exit_path_sigterm() {
 }
 
 fn exit_path_sigint_and_sighup() {
+    if no_signals("SIGINT and no SIGHUP") {
+        return;
+    }
     let status = exit_path(
         &Exit::Signal(Signal::Int),
         HOOKS_ONLY,
@@ -1315,7 +1365,10 @@ fn exit_path_sigkill_the_watchdog_acts_in_less_than_1_s() {
     // No agent holds the write end of the watchdog pipe: else the watchdog
     // gets no end of file while the agents live, and they stay alive.
     let status = exit_path(&Exit::Signal(Signal::Kill), &[], Duration::from_secs(1));
-    assert_eq!(platform::exit_signal(&status), Some(libc::SIGKILL));
+    assert_eq!(
+        (status.code(), platform::exit_signal(&status)),
+        platform::KILLED_EXIT
+    );
 }
 
 fn a_panic_in_a_tokio_task_does_not_stop_the_agents() {
@@ -1426,9 +1479,17 @@ fn sweep_after_sigkill_with_no_watchdog_kills_each_survivor() {
     let agents = ready.agent_processes();
     parent.signal(Signal::Kill);
     parent.wait_exit(Duration::from_secs(10));
-    // Nothing else stops them.
-    std::thread::sleep(Duration::from_millis(500));
-    assert_alive(&agents);
+    let (killed, gone) = if platform::UNIX_PROCESSES {
+        // Nothing else stops them.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_alive(&agents);
+        (8, 0)
+    } else {
+        // Windows ends each job of the core with the core: the sweep finds
+        // no process.
+        assert_gone(&agents, Duration::from_secs(2));
+        (0, 2)
+    };
 
     block_on(async {
         let store = Store::open(&db).await.unwrap();
@@ -1437,8 +1498,8 @@ fn sweep_after_sigkill_with_no_watchdog_kills_each_survivor() {
         assert_eq!(
             report,
             SweepReport {
-                killed: 8,
-                gone: 0,
+                killed,
+                gone,
                 reused_pid: 0,
                 alive_core: 0,
             }
@@ -1503,8 +1564,16 @@ fn sweep_kills_the_recorded_descendants_of_an_agent_that_is_gone() {
     parent.signal(Signal::Kill);
     parent.wait_exit(Duration::from_secs(10));
     assert_gone(&leaders, Duration::from_secs(5));
-    std::thread::sleep(Duration::from_millis(200));
-    assert_alive(&children);
+    let killed = if platform::UNIX_PROCESSES {
+        std::thread::sleep(Duration::from_millis(200));
+        assert_alive(&children);
+        6
+    } else {
+        // Windows ends each job of the core with the core. The children of
+        // the stand-ins are members of those jobs: the sweep finds none.
+        assert_gone(&children, Duration::from_secs(2));
+        0
+    };
 
     block_on(async {
         let store = Store::open(&db).await.unwrap();
@@ -1513,7 +1582,7 @@ fn sweep_kills_the_recorded_descendants_of_an_agent_that_is_gone() {
         assert_eq!(
             report,
             SweepReport {
-                killed: 6,
+                killed,
                 gone: 2,
                 reused_pid: 0,
                 alive_core: 0,
@@ -1537,17 +1606,19 @@ async fn dead_core_marker() -> String {
 async fn start_orphan_group(
     tracked: &mut Tracked,
 ) -> (tokio::process::Child, ProcessIdentity, [ProcessIdentity; 2]) {
-    let mut command = tokio::process::Command::new("/bin/sh");
+    let mut command = tokio::process::Command::new(tool("sh"));
     command
         .args([
             "-c",
-            "/bin/sleep 300 & echo $!; /bin/sleep 300 & echo $!; read line",
+            &format!(
+                "/bin/sleep 300 & {pid}; /bin/sleep 300 & {pid}; read line",
+                pid = print_last_pid()
+            ),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
-    platform::new_process_group(&mut command);
-    let mut shell = command.spawn().unwrap();
+    let mut shell = platform::spawn_group_leader(&mut command).unwrap();
     let shell_id = identity_of(shell.id().unwrap());
     tracked.add([shell_id]);
     let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
@@ -1555,7 +1626,7 @@ async fn start_orphan_group(
     for _ in 0..2 {
         let pid: u32 = lines.next_line().await.unwrap().unwrap().parse().unwrap();
         let member = platform::facts(pid).unwrap();
-        assert_eq!(member.pgid, shell_id.pid);
+        assert!(group_members(&shell_id).contains(&member.identity()));
         tracked.add([member.identity()]);
         members.push(member.identity());
     }
@@ -1752,13 +1823,7 @@ fn the_end_is_recorded_when_wait_is_cancelled_or_dropped_without_a_runtime() {
         let db = dir.path().join(DATABASE_FILE);
         let store = Store::open(&db).await.unwrap();
         let manager = ProcessManager::without_watchdog(store.process_log());
-        let exits = || {
-            spec(
-                "member-x",
-                PathBuf::from("/bin/sh"),
-                vec!["-c".into(), "exit 0".into()],
-            )
-        };
+        let exits = || spec("member-x", tool("sh"), vec!["-c".into(), "exit 0".into()]);
         for _ in 0..40 {
             let child = manager.spawn(exits()).await.unwrap();
             let mut control = child.control;
@@ -1804,14 +1869,13 @@ async fn start_shell_group(
     script: &str,
     arg: &str,
 ) -> (tokio::process::Child, ProcessIdentity, String) {
-    let mut command = tokio::process::Command::new("/bin/sh");
+    let mut command = tokio::process::Command::new(tool("sh"));
     command
         .args(["-c", script, arg])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
-    platform::new_process_group(&mut command);
-    let mut shell = command.spawn().unwrap();
+    let mut shell = platform::spawn_group_leader(&mut command).unwrap();
     let id = identity_of(shell.id().unwrap());
     let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
     let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
@@ -1822,13 +1886,10 @@ async fn start_shell_group(
     (shell, id, line)
 }
 
-/// Each live process of the group `pgid`.
-fn group_members(pgid: u32) -> Vec<ProcessIdentity> {
-    platform::all_processes()
-        .into_iter()
-        .filter(|process| process.pgid == pgid)
-        .map(|process| process.identity())
-        .collect()
+/// Each live process of the group that `leader` leads: its process group on
+/// Unix, its job on Windows. `leader` can be gone.
+fn group_members(leader: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    platform::group_members(leader, leader.pid)
 }
 
 /// P2-5: only the group signal of step 3 reaches a member that left the
@@ -1839,13 +1900,16 @@ fn stop_tree_kills_a_group_member_that_left_the_tree() {
         // The subshell starts the `sleep` and exits: the parent of the
         // `sleep` is then pid 1 (or a subreaper), and its group is the group
         // of the shell.
-        let (mut shell, leader, line) =
-            start_shell_group("(/bin/sleep 300 & echo $!); read line", "").await;
+        let (mut shell, leader, line) = start_shell_group(
+            &format!("(/bin/sleep 300 & {}); read line", print_last_pid()),
+            "",
+        )
+        .await;
         tracked.add([leader]);
         let member = identity_of(line.parse().unwrap());
         tracked.add([member]);
         let facts = platform::facts(member.pid).unwrap();
-        assert_eq!(facts.pgid, leader.pid);
+        assert!(group_members(&leader).contains(&member));
         assert_ne!(facts.ppid, leader.pid);
         // The subshell prints the pid before it exits: wait until the
         // `sleep` left the tree.
@@ -1863,7 +1927,7 @@ fn stop_tree_kills_a_group_member_that_left_the_tree() {
         let stopped = tokio::task::spawn_blocking(move || stop_tree(&target, Graceful::No))
             .await
             .unwrap();
-        assert_eq!(stopped.killed, 2, "{stopped:?}");
+        assert_count(stopped.killed as usize, 2, &stopped);
         assert_gone(&[leader, member], Duration::from_secs(2));
         shell.wait().await.unwrap();
     });
@@ -1873,6 +1937,9 @@ fn stop_tree_kills_a_group_member_that_left_the_tree() {
 /// group that is not in the tree. `ChildControl::stop` did not reap the
 /// leader yet, so the group still has its ID: the handle stops the member.
 fn stop_tree_kills_a_group_member_that_starts_while_the_leader_ends() {
+    if no_signals("SIGTERM") {
+        return;
+    }
     let mut tracked = Tracked::default();
     block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -1885,7 +1952,7 @@ fn stop_tree_kills_a_group_member_that_starts_while_the_leader_ends() {
         let child = manager
             .spawn(spec(
                 "member-a",
-                PathBuf::from("/bin/sh"),
+                tool("sh"),
                 vec!["-c".into(), script.into(), file.display().to_string()],
             ))
             .await
@@ -1908,11 +1975,11 @@ fn stop_tree_kills_a_group_member_that_starts_while_the_leader_ends() {
         assert_eq!(info.code, Some(0), "{info:?}");
         assert!(std::fs::read_to_string(&file).is_ok(), "the trap ran");
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !group_members(leader.pid).is_empty() {
+        while !group_members(&leader).is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "alive in the group: {:?}",
-                group_members(leader.pid)
+                group_members(&leader)
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1931,15 +1998,14 @@ fn a_watchdog_that_does_not_read_does_not_block_the_core() {
         let link = WatchdogLink::start(Path::new(APP)).unwrap();
         let watchdog = identity_of(link.pid().unwrap());
         tracked.add([watchdog]);
-        let unix_signal = |name: &str| {
-            assert_eq!(platform::check(&watchdog), IdentityCheck::Same);
-            let sent = std::process::Command::new("/bin/kill")
-                .args([name, &watchdog.pid.to_string()])
-                .status()
-                .unwrap();
-            assert!(sent.success());
+        // `SIGSTOP` and `SIGCONT` on Unix. Windows suspends each thread.
+        let pause = |paused: bool| {
+            assert!(
+                platform::set_paused(&watchdog, paused),
+                "the watchdog did not get the pause or the continue"
+            );
         };
-        unix_signal("-STOP");
+        pause(true);
         // About 4 MB of entries: much more than the pipe holds (64 KiB).
         let descendants: Vec<ProcessIdentity> = (1..=2_000)
             .map(|step| ProcessIdentity {
@@ -1968,7 +2034,7 @@ fn a_watchdog_that_does_not_read_does_not_block_the_core() {
             elapsed < Duration::from_secs(1),
             "send blocked: {elapsed:?}"
         );
-        unix_signal("-CONT");
+        pause(false);
         drop(link);
         // The writer writes the rest and closes the pipe: the watchdog ends.
         assert_gone(&[watchdog], Duration::from_secs(20));
@@ -1981,16 +2047,24 @@ fn a_watchdog_that_does_not_read_does_not_block_the_core() {
 
 /// Waits until no process of the group `pgid` is alive. On a time-out, the
 /// cleanup of the test gets each member, and the test fails.
-fn assert_group_empty(pgid: u32, within: Duration, tracked: &mut Tracked, what: &str) {
+fn assert_group_empty(
+    leader: &ProcessIdentity,
+    within: Duration,
+    tracked: &mut Tracked,
+    what: &str,
+) {
     let deadline = Instant::now() + within;
     loop {
-        let members = group_members(pgid);
+        let members = group_members(leader);
         if members.is_empty() {
             return;
         }
         if Instant::now() >= deadline {
             tracked.add(members.iter().copied());
-            panic!("{what}: alive in group {pgid} after {within:?}: {members:?}");
+            panic!(
+                "{what}: alive in group {} after {within:?}: {members:?}",
+                leader.pid
+            );
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -2000,27 +2074,32 @@ fn assert_group_empty(pgid: u32, within: Duration, tracked: &mut Tracked, what: 
 /// child that leads `pgid`, then checks that the group is empty, and again
 /// some milliseconds later (a fork that the leader did during the kill must
 /// not appear late).
-fn assert_drop_cleaned(manager: &ProcessManager, pgid: u32, tracked: &mut Tracked, what: &str) {
+fn assert_drop_cleaned(
+    manager: &ProcessManager,
+    leader: &ProcessIdentity,
+    tracked: &mut Tracked,
+    what: &str,
+) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while manager
         .live_children()
         .iter()
-        .any(|child| child.leader.pid == pgid)
+        .any(|child| child.leader.pid == leader.pid)
     {
         assert!(Instant::now() < deadline, "{what}: the cleanup did not end");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_group_stays_empty(pgid, tracked, what);
+    assert_group_stays_empty(leader, tracked, what);
 }
 
 /// The group is empty within 500 ms (a process that got `SIGKILL` goes in
 /// milliseconds), and still empty 20 ms later. The window is shorter than the
 /// 2 s of the `sleep` of [`FORK_LOOP`], so a survivor cannot end by itself in
 /// it.
-fn assert_group_stays_empty(pgid: u32, tracked: &mut Tracked, what: &str) {
-    assert_group_empty(pgid, Duration::from_millis(500), tracked, what);
+fn assert_group_stays_empty(leader: &ProcessIdentity, tracked: &mut Tracked, what: &str) {
+    assert_group_empty(leader, Duration::from_millis(500), tracked, what);
     std::thread::sleep(Duration::from_millis(20));
-    assert_group_empty(pgid, Duration::ZERO, tracked, what);
+    assert_group_empty(leader, Duration::ZERO, tracked, what);
 }
 
 /// An agent (a shell) whose subshell starts a `sleep` in the group of the
@@ -2037,10 +2116,10 @@ async fn start_agent_with_a_detached_member(
     let mut child = manager
         .spawn(spec(
             "member-a",
-            PathBuf::from("/bin/sh"),
+            tool("sh"),
             vec![
                 "-c".into(),
-                "(/bin/sleep 300 & echo $!); read line; exit 0".into(),
+                format!("(/bin/sleep 300 & {}); read line; exit 0", print_last_pid()),
             ],
         ))
         .await
@@ -2056,7 +2135,7 @@ async fn start_agent_with_a_detached_member(
     let member = identity_of(line.trim().parse().unwrap());
     tracked.add([member]);
     let facts = platform::facts(member.pid).unwrap();
-    assert_eq!(facts.pgid, leader.pid);
+    assert!(group_members(&leader).contains(&member));
     assert_ne!(facts.ppid, leader.pid);
     (child, leader, member)
 }
@@ -2105,7 +2184,8 @@ fn wait_stops_an_unrecorded_group_member_of_an_agent_that_exits_by_itself() {
             !row_of(&db, leader.pid).await.descendants.contains(&member),
             "the member was recorded: the test does not show the group signal"
         );
-        assert_group_empty(leader.pid, Duration::from_millis(500), &mut tracked, "wait");
+        assert_group_empty(&leader, Duration::from_millis(500), &mut tracked, "wait");
+        assert_gone(&[member], Duration::from_millis(500));
     });
 }
 
@@ -2122,7 +2202,8 @@ fn a_drop_stops_an_unrecorded_group_member_of_an_agent_that_exited() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(child.control);
-        assert_drop_cleaned(&manager, leader.pid, &mut tracked, "drop");
+        assert_drop_cleaned(&manager, &leader, &mut tracked, "drop");
+        assert_gone(&[member], Duration::from_millis(500));
         assert!(
             !row_of(&db, leader.pid).await.descendants.contains(&member),
             "the member was recorded: the test does not show the group signal"
@@ -2154,19 +2235,19 @@ fn drops_while_the_agent_forks_leave_no_process_in_its_group() {
             let mut child = manager
                 .spawn(spec(
                     "member-f",
-                    PathBuf::from("/bin/sh"),
+                    tool("sh"),
                     vec!["-c".into(), FORK_LOOP.into()],
                 ))
                 .await
                 .unwrap();
-            let pgid = child.control.pid();
-            tracked.add([identity_of(pgid)]);
+            let leader = identity_of(child.control.pid());
+            tracked.add([leader]);
             let mut stdout = BufReader::new(&mut child.stdout);
             let mut line = String::new();
             stdout.read_line(&mut line).await.unwrap();
             assert_eq!(line.trim(), "ready");
             drop(child);
-            assert_drop_cleaned(&manager, pgid, &mut tracked, &format!("round {round}"));
+            assert_drop_cleaned(&manager, &leader, &mut tracked, &format!("round {round}"));
         }
         assert!(manager.live_children().is_empty());
     });
@@ -2199,7 +2280,7 @@ fn a_row_that_does_not_decode_does_not_stop_the_sweep() {
 
         let manager = ProcessManager::without_watchdog(store.process_log());
         let report = manager.sweep().await;
-        assert_eq!(report.killed, 1, "{report:?}");
+        assert_count(report.killed as usize, 1, &report);
         assert_gone(&[id], Duration::from_secs(2));
     });
 }
@@ -2229,7 +2310,7 @@ fn a_member_that_forks_while_the_agent_exits_leaves_nothing() {
             let mut child = manager
                 .spawn(spec(
                     "member-m",
-                    PathBuf::from("/bin/sh"),
+                    tool("sh"),
                     vec!["-c".into(), script.into()],
                 ))
                 .await
@@ -2249,10 +2330,10 @@ fn a_member_that_forks_while_the_agent_exits_leaves_nothing() {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 drop(child);
-                assert_drop_cleaned(&manager, leader.pid, &mut tracked, &what);
+                assert_drop_cleaned(&manager, &leader, &mut tracked, &what);
             } else {
                 child.control.wait().await;
-                assert_group_stays_empty(leader.pid, &mut tracked, &what);
+                assert_group_stays_empty(&leader, &mut tracked, &what);
             }
         }
     });
@@ -2262,6 +2343,9 @@ fn a_member_that_forks_while_the_agent_exits_leaves_nothing() {
 /// the core counts as alive and the sweep leaves the row. After the reap no
 /// process has the pid, and the sweep acts.
 fn a_sweep_leaves_the_rows_of_a_zombie_core() {
+    if no_signals("zombie process: a process that exited counts as gone") {
+        return;
+    }
     let mut tracked = Tracked::default();
     block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -2270,7 +2354,7 @@ fn a_sweep_leaves_the_rows_of_a_zombie_core() {
         let log = store.process_log();
         // The core: a shell that exits when it reads a line. The test does
         // not reap it at first.
-        let mut core = tokio::process::Command::new("/bin/sh")
+        let mut core = tokio::process::Command::new(tool("sh"))
             .args(["-c", "read line"])
             .stdin(Stdio::piped())
             .kill_on_drop(true)
@@ -2328,7 +2412,7 @@ fn wait_returns_when_the_database_is_locked_and_the_row_ends_later() {
         let mut child = manager
             .spawn(spec(
                 "member-l",
-                PathBuf::from("/bin/sh"),
+                tool("sh"),
                 vec!["-c".into(), "read line; exit 0".into()],
             ))
             .await

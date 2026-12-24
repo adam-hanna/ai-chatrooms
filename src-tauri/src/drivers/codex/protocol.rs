@@ -1838,20 +1838,34 @@ fn project_trust(cwd: &str, trust: RepoTrust) -> Value {
 /// function calls `canonicalize` once for each folder above the working
 /// directory, in the build of the thread parameters; on a slow mount this
 /// blocks the task for these few calls (review round 2, accepted).
+///
+/// Windows (`docs/windows.md`, "Codex and the trust of a folder"): each
+/// folder also has the spellings of `platform::other_spellings`. Codex
+/// compares the keys of `projects` as text. It looks up the lower-case form
+/// of the real path first, with and without the prefix of a verbatim path,
+/// and takes a key that differs only in the case of its letters when no key
+/// is equal. An entry of the user in such a spelling (Codex itself writes
+/// the lower-case form) would win over an entry of the driver in another
+/// spelling. With each spelling that Codex looks up in the list, the entry of
+/// the driver is the equal key, which Codex takes first (the runs of 23
+/// December 2026 with codex-cli 0.180.0).
 fn untrusted_folders(cwd: &Path) -> Vec<String> {
     let mut folders: Vec<String> = Vec::new();
     let mut add = |folder: &Path| {
-        if let Some(text) = folder.to_str()
-            && !text.is_empty()
-            && !folders.iter().any(|known| known == text)
-        {
-            folders.push(text.to_owned());
+        let Some(text) = folder.to_str().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        let others = crate::process::platform::other_spellings(text);
+        for spelling in std::iter::once(text.to_owned()).chain(others) {
+            if !folders.contains(&spelling) {
+                folders.push(spelling);
+            }
         }
     };
     let mut reals = Vec::new();
     for folder in cwd.ancestors() {
         add(folder);
-        if let Ok(real) = std::fs::canonicalize(folder) {
+        if let Ok(real) = crate::process::platform::canonicalize(folder) {
             reals.push(real);
         }
     }
@@ -1865,9 +1879,9 @@ fn untrusted_folders(cwd: &Path) -> Vec<String> {
 
 /// The `command` of a turned-off stdio entry ([`off_entry`]). Codex never
 /// starts a server that is off. If a later Codex did, it could not run this
-/// path: `/dev/null` is not a program, and only an administrator can change
-/// it.
-pub const OFF_COMMAND: &str = "/dev/null";
+/// path: the null device of the system (`/dev/null`; on Windows its device
+/// path) is not a program, and only the system can change it.
+pub const OFF_COMMAND: &str = crate::process::platform::NULL_DEVICE;
 
 /// The `url` of a turned-off HTTP entry ([`off_entry`]). Codex never connects
 /// to a server that is off. The top-level domain `.invalid` never resolves
@@ -3254,10 +3268,36 @@ mod tests {
         format!("http://127.0.0.1:54810/mcp/{TOKEN}")
     }
 
+    /// The Unix path text `path` as an absolute path of this system. On
+    /// Windows the drive `C:` comes first: `/work/repo` is not absolute there.
+    fn abs(path: &str) -> String {
+        if crate::process::platform::UNIX_PATHS {
+            path.to_owned()
+        } else {
+            format!("C:{}", path.replace('/', "\\"))
+        }
+    }
+
+    /// The `projects` table with `untrusted` for each folder of `paths`
+    /// (Unix path texts, [`abs`]), in each spelling of the folder on this
+    /// system (`platform::other_spellings`: on Windows the lower-case form
+    /// and the verbatim forms).
+    fn untrusted_table(paths: &[&str]) -> Value {
+        let mut table = Map::new();
+        for path in paths {
+            let path = abs(path);
+            let others = crate::process::platform::other_spellings(&path);
+            for spelling in std::iter::once(path).chain(others) {
+                table.insert(spelling, json!({ "trust_level": "untrusted" }));
+            }
+        }
+        Value::Object(table)
+    }
+
     fn config() -> LaunchConfig {
         LaunchConfig {
             launch_env: LaunchEnv::Native,
-            cwd: PathBuf::from("/work/repo"),
+            cwd: PathBuf::from(abs("/work/repo")),
             model: Some("model-from-the-list".into()),
             effort: Some(Effort::Low),
             instructions: "the protocol card".into(),
@@ -3601,7 +3641,9 @@ mod tests {
         // The recording (0.158.0) sent only `cwd`. #368 adds `includeLayers`
         // (the app-server protocol of 0.177.4, `ConfigReadParams`).
         let mut config_read = recorded_params("app-server-mcp-approval", method::CONFIG_READ);
-        let cwd = PathBuf::from(config_read["cwd"].as_str().unwrap());
+        let cwd_text = abs(config_read["cwd"].as_str().unwrap());
+        config_read["cwd"] = json!(cwd_text);
+        let cwd = PathBuf::from(cwd_text);
         config_read["includeLayers"] = json!(true);
         assert_eq!(config_read_params(&cwd).unwrap(), config_read);
         assert_eq!(
@@ -3618,7 +3660,7 @@ mod tests {
         assert_eq!(
             params,
             json!({
-                "cwd": "/work/repo",
+                "cwd": abs("/work/repo"),
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
                 "approvalsReviewer": "user",
@@ -3642,11 +3684,11 @@ mod tests {
                                 "read_log": { "output_token_limit": 50_000 },
                             },
                         },
-                        "mail": { "command": "/dev/null", "enabled": false },
+                        "mail": { "command": OFF_COMMAND, "enabled": false },
                         "github": { "url": "http://disabled.invalid/", "enabled": false },
                     },
                     "projects": {
-                        "/work/repo": { "trust_level": "trusted" },
+                        abs("/work/repo"): { "trust_level": "trusted" },
                     },
                 },
             })
@@ -3715,7 +3757,7 @@ mod tests {
         // the user's `config.toml`. The key is the whole path, one map key,
         // also when the path has dots or quotes (not a dotted TOML path).
         let mut cfg = config();
-        cfg.cwd = PathBuf::from("/work/a.b/\"q\" dir");
+        cfg.cwd = PathBuf::from(abs("/work/a.b/\"q\" dir"));
         let thread = SessionId::from("t");
         for params in [
             thread_start_params(&cfg, &McpIsolation::default()).unwrap(),
@@ -3723,9 +3765,9 @@ mod tests {
         ] {
             assert_eq!(
                 params["config"]["projects"],
-                json!({ "/work/a.b/\"q\" dir": { "trust_level": "trusted" } })
+                json!({ abs("/work/a.b/\"q\" dir"): { "trust_level": "trusted" } })
             );
-            assert_eq!(params["cwd"], "/work/a.b/\"q\" dir");
+            assert_eq!(params["cwd"], abs("/work/a.b/\"q\" dir"));
         }
     }
 
@@ -3826,7 +3868,7 @@ mod tests {
                 assert_eq!(params["approvalPolicy"], policy);
                 assert_eq!(params["sandbox"], sandbox);
                 assert_eq!(
-                    params["config"]["projects"]["/work/repo"]["trust_level"],
+                    params["config"]["projects"][abs("/work/repo")]["trust_level"],
                     "trusted"
                 );
                 assert_eq!(params["config"]["features.apps"], false);
@@ -3857,7 +3899,7 @@ mod tests {
         // `approvalPolicy: "never"`.
         let recorded = recorded_params("app-server-auto-compact", method::THREAD_START);
         let cfg = LaunchConfig {
-            cwd: PathBuf::from(recorded["cwd"].as_str().unwrap()),
+            cwd: PathBuf::from(abs(recorded["cwd"].as_str().unwrap())),
             model: recorded["model"].as_str().map(str::to_owned),
             effort: Some(Effort::Low),
             instructions: recorded["developerInstructions"]
@@ -3867,7 +3909,8 @@ mod tests {
             ..config()
         };
         let built = thread_start_params(&cfg, &McpIsolation::default()).unwrap();
-        for key in ["cwd", "model", "developerInstructions", "approvalPolicy"] {
+        assert_eq!(built["cwd"], abs(recorded["cwd"].as_str().unwrap()));
+        for key in ["model", "developerInstructions", "approvalPolicy"] {
             assert_eq!(built[key], recorded[key], "{key}");
         }
         assert_eq!(
@@ -4195,8 +4238,11 @@ mod tests {
     /// C9 of #271: `thread/list` and `thread/read` of the recorded run.
     #[test]
     fn the_recorded_thread_list_and_thread_read_give_the_session() {
-        let list = recorded_params("app-server-m3-ask", method::THREAD_LIST);
-        let cwd = PathBuf::from(list["cwd"].as_str().unwrap());
+        let mut list = recorded_params("app-server-m3-ask", method::THREAD_LIST);
+        let recorded_cwd = PathBuf::from(list["cwd"].as_str().unwrap());
+        let cwd_text = abs(list["cwd"].as_str().unwrap());
+        list["cwd"] = json!(cwd_text);
+        let cwd = PathBuf::from(cwd_text);
         assert_eq!(thread_list_params(&cwd).unwrap(), list);
         let read = recorded_params("app-server-m3-ask", method::THREAD_READ);
         let thread = SessionId::from(read["threadId"].as_str().unwrap());
@@ -4208,7 +4254,7 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         let session = &sessions[0];
         assert_eq!(session.id, thread);
-        assert_eq!(session.cwd, cwd);
+        assert_eq!(session.cwd, recorded_cwd);
         assert!(session.first_prompt.starts_with("Do these four steps"));
         assert_eq!(session.last_active, 1_797_005_449_000);
         let read =
@@ -4406,7 +4452,7 @@ mod tests {
     /// entry is valid also when no loaded layer defines the name.
     #[test]
     fn an_untrusted_repository_loads_no_project_layer() {
-        let cwd = Path::new("/work/repo/sub");
+        let cwd = PathBuf::from(abs("/work/repo/sub"));
         let result = read_result(
             &["mail"],
             vec![
@@ -4418,7 +4464,7 @@ mod tests {
         let isolation = mcp_isolation_from_config_read(&result).unwrap();
         assert_eq!(names(&isolation), ["mail", "root_tool", "sub_tool"]);
         let mut cfg = config();
-        cfg.cwd = cwd.to_path_buf();
+        cfg.cwd = cwd;
         cfg.repo_trust = RepoTrust::NotTrusted;
         let thread = SessionId::from("t");
         for preset in [
@@ -4435,12 +4481,7 @@ mod tests {
                 // of the request is in the table.
                 assert_eq!(
                     params["config"]["projects"],
-                    json!({
-                        "/work/repo/sub": { "trust_level": "untrusted" },
-                        "/work/repo": { "trust_level": "untrusted" },
-                        "/work": { "trust_level": "untrusted" },
-                        "/": { "trust_level": "untrusted" },
-                    }),
+                    untrusted_table(&["/work/repo/sub", "/work/repo", "/work", "/"]),
                     "{preset:?}"
                 );
                 let servers = params["config"]["mcp_servers"].as_object().unwrap();
@@ -4467,7 +4508,7 @@ mod tests {
     #[test]
     fn a_folder_in_no_repository_is_untrusted_and_gets_no_note() {
         let mut cfg = config();
-        cfg.cwd = std::path::PathBuf::from("/work/scratch/m1/moderator");
+        cfg.cwd = std::path::PathBuf::from(abs("/work/scratch/m1/moderator"));
         cfg.repo_trust = RepoTrust::NoRepository;
         cfg.permission_preset = PermissionPreset::Ask;
         assert_eq!(instructions_text(&cfg), "the protocol card");
@@ -4479,13 +4520,13 @@ mod tests {
         ] {
             assert_eq!(
                 params["config"]["projects"],
-                json!({
-                    "/work/scratch/m1/moderator": { "trust_level": "untrusted" },
-                    "/work/scratch/m1": { "trust_level": "untrusted" },
-                    "/work/scratch": { "trust_level": "untrusted" },
-                    "/work": { "trust_level": "untrusted" },
-                    "/": { "trust_level": "untrusted" },
-                })
+                untrusted_table(&[
+                    "/work/scratch/m1/moderator",
+                    "/work/scratch/m1",
+                    "/work/scratch",
+                    "/work",
+                    "/"
+                ])
             );
             assert_eq!(params["config"][SKILLS_CATALOG_KEY], false);
             assert_eq!(params["developerInstructions"], "the protocol card");
@@ -4519,7 +4560,7 @@ mod tests {
                 RepoTrust::Trusted,
             ] {
                 let mut cfg = config();
-                cfg.cwd = std::path::PathBuf::from("/work/scratch/m1/moderator");
+                cfg.cwd = std::path::PathBuf::from(abs("/work/scratch/m1/moderator"));
                 cfg.repo_trust = trust;
                 cfg.permission_preset = preset;
                 let (policy, sandbox) = preset_settings(preset);
@@ -4688,14 +4729,14 @@ mod tests {
     #[test]
     fn an_untrusted_repository_sends_untrusted_for_each_spelling_of_each_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let real = crate::process::platform::canonicalize(dir.path()).unwrap();
         let repo = real.join("repo");
         std::fs::create_dir_all(repo.join("sub")).unwrap();
         let mut cfg = config();
         cfg.repo_trust = RepoTrust::NotTrusted;
         let cwd = {
             let link = real.join("link");
-            crate::process::platform::symlink(&repo, &link).unwrap();
+            crate::process::platform::dir_link(&repo, &link).unwrap();
             link.join("sub")
         };
         cfg.cwd = cwd.clone();
@@ -4714,16 +4755,16 @@ mod tests {
         // table too.
         std::fs::create_dir_all(real.join("a/b")).unwrap();
         std::fs::create_dir_all(real.join("z/w")).unwrap();
-        crate::process::platform::symlink(&real.join("a"), &real.join("outer")).unwrap();
-        crate::process::platform::symlink(&real.join("z"), &real.join("a/b/link")).unwrap();
+        crate::process::platform::dir_link(&real.join("a"), &real.join("outer")).unwrap();
+        crate::process::platform::dir_link(&real.join("z"), &real.join("a/b/link")).unwrap();
         cfg.cwd = real.join("outer/b/link/w");
         let params = thread_start_params(&cfg, &McpIsolation::default()).unwrap();
         let projects = params["config"]["projects"].as_object().unwrap();
         for folder in [
             real.join("outer/b/link/w"),
             real.join("outer/b"),
-            real.join("a/b"),
-            real.join("z/w"),
+            real.join("a").join("b"),
+            real.join("z").join("w"),
             real.join("z"),
         ] {
             let key = folder.to_str().unwrap();
@@ -4789,7 +4830,7 @@ mod tests {
         assert!(isolation.turns_off("outer_tool"));
         assert!(!isolation.turns_off("room"));
         let mut cfg = config();
-        cfg.cwd = PathBuf::from("/work/repo/sub");
+        cfg.cwd = PathBuf::from(abs("/work/repo/sub"));
         let thread = SessionId::from("t");
         for params in [
             thread_start_params(&cfg, &isolation).unwrap(),
@@ -4805,7 +4846,7 @@ mod tests {
             }
             assert_eq!(
                 params["config"]["projects"],
-                json!({ "/work/repo/sub": { "trust_level": "trusted" } })
+                json!({ abs("/work/repo/sub"): { "trust_level": "trusted" } })
             );
         }
         // A name that only `config.mcp_servers` has, and the same names as
@@ -5025,7 +5066,11 @@ mod tests {
             .collect();
         assert_eq!(transports, [OffTransport::Url, OffTransport::Url]);
         // The two values cannot start or reach anything.
-        assert_eq!(OFF_COMMAND, "/dev/null");
+        assert_eq!(OFF_COMMAND, crate::process::platform::NULL_DEVICE);
+        // An absolute path of the system, never a name that a search of the
+        // `PATH` or a folder of the user can give.
+        assert!(std::path::Path::new(OFF_COMMAND).is_absolute());
+        assert!(!std::path::Path::new(OFF_COMMAND).is_file());
         assert!(OFF_URL.starts_with("http://") && OFF_URL.contains(".invalid/"));
     }
 

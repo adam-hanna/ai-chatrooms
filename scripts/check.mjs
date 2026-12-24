@@ -35,7 +35,14 @@ const MAX_BUFFER = 1024 * 1024 * 1024;
 
 function step(script) {
   console.log(`\n== check: ${script}`);
-  const result = spawnSync("pnpm", ["run", script], { cwd: root, stdio: "inherit", env });
+  // On Windows `pnpm` is a command script, which only a shell can start.
+  // The arguments are fixed names of scripts, so a shell changes nothing.
+  const result = spawnSync("pnpm", ["run", script], {
+    cwd: root,
+    stdio: "inherit",
+    env,
+    shell: process.platform === "win32",
+  });
   if (result.error) {
     console.error(`check: cannot run pnpm: ${result.error.message}`);
   }

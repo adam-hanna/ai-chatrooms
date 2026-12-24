@@ -300,7 +300,12 @@ fn git_env() -> Vec<(String, String)> {
             .iter()
             .map(|dir| dir.to_string_lossy().into_owned())
             .collect();
-        env.push(("GIT_CEILING_DIRECTORIES".to_owned(), dirs.join(":")));
+        // The separator of a path list of the system (`:` on Unix).
+        let list = std::env::join_paths(&dirs).map_or_else(
+            |_| dirs.join(":"),
+            |list| list.to_string_lossy().into_owned(),
+        );
+        env.push(("GIT_CEILING_DIRECTORIES".to_owned(), list));
     }
     env
 }
@@ -1180,7 +1185,7 @@ impl Ctx {
         let dir = self.temp.join(format!("{name}-{n}"));
         ai_chatrooms::process::platform::create_private_dir_all(&dir)
             .map_err(|error| format!("cannot make a folder: {error}"))?;
-        dir.canonicalize()
+        ai_chatrooms::process::platform::canonicalize(dir)
             .map_err(|error| format!("cannot read a folder: {error}"))
     }
 
@@ -2691,8 +2696,12 @@ fn l5_codex_logout(
     env: impl IntoIterator<Item = (OsString, OsString)>,
     limit: Duration,
 ) -> String {
-    let mut command = std::process::Command::new(cli);
+    // The program and the first arguments of the CLI file: on Windows the
+    // CLI can be a script.
+    let (program, first) = ai_chatrooms::process::platform::test_program_command(cli);
+    let mut command = std::process::Command::new(program);
     command
+        .args(first)
         .arg("logout")
         .env_clear()
         .envs(env)
@@ -2832,7 +2841,7 @@ fn text_shape(text: &str) -> String {
 /// its metadata only (the file is never opened). `None` when it is not
 /// there.
 fn l5_claude_json_stamp() -> Option<(u64, std::time::SystemTime)> {
-    let home = std::env::var_os("HOME")?;
+    let home = live_common::user_home()?;
     let meta = std::fs::metadata(Path::new(&home).join(".claude.json")).ok()?;
     Some((meta.len(), meta.modified().ok()?))
 }
@@ -2968,7 +2977,8 @@ fn files_with_keys(root: &Path, keys: &Keys) -> Vec<String> {
                         path.strip_prefix(root)
                             .unwrap_or(&path)
                             .display()
-                            .to_string(),
+                            .to_string()
+                            .replace(std::path::MAIN_SEPARATOR, "/"),
                     );
                 }
             }
@@ -3257,16 +3267,24 @@ impl L5 {
     async fn new(ctx: &Ctx) -> Result<Self, String> {
         use ai_chatrooms::cli_env::{Probe, ProviderOptions, ProviderService, test_catalog};
         use ai_chatrooms::model::{NewAgent, NewRoom, ProviderId};
-        use std::os::unix::fs::PermissionsExt as _;
-        let login = tempfile::Builder::new()
-            .prefix("aichatrooms-l5-login-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
+        // The folder is private from its creation where the system has
+        // permission bits. On each other system the access control list
+        // makes it private directly after its creation.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("aichatrooms-l5-login-");
+        let permissions = ai_chatrooms::process::platform::private_dir_permissions();
+        let late = permissions.is_none();
+        if let Some(permissions) = permissions {
+            builder.permissions(permissions);
+        }
+        let login = builder
             .tempdir()
             .map_err(|error| format!("cannot make the login folder: {error}"))?;
-        let mode = std::fs::metadata(login.path())
-            .map_err(|error| format!("cannot read the login folder: {error}"))?
-            .permissions()
-            .mode();
+        if late {
+            ai_chatrooms::process::platform::restrict_own_dir(login.path());
+        }
+        let mode = ai_chatrooms::process::platform::mode_of(login.path())
+            .map_err(|error| format!("cannot read the login folder: {error}"))?;
         if mode & 0o077 != 0 {
             return Err(format!(
                 "the login folder has the mode {:o}, not 700",
@@ -4141,7 +4159,6 @@ fn fixture_lines(path: &str) -> Vec<Value> {
 /// `~/.claude.json`.
 #[test]
 fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("codex-home");
     std::fs::create_dir_all(&home).unwrap();
@@ -4160,10 +4177,20 @@ fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
     assert!(l5_codex_login_is_a_file(&home).is_err());
     std::fs::remove_file(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
     std::fs::write(dir.path().join("elsewhere"), "{}").unwrap();
-    std::os::unix::fs::symlink(dir.path().join("elsewhere"), home.join(L5_CODEX_LOGIN_FILE))
-        .unwrap();
-    assert!(l5_codex_login_is_a_file(&home).is_err());
-    std::fs::remove_file(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
+    // Windows makes a symbolic link only in the developer mode.
+    match ai_chatrooms::process::platform::symlink(
+        &dir.path().join("elsewhere"),
+        &home.join(L5_CODEX_LOGIN_FILE),
+    ) {
+        Ok(()) => {
+            assert!(l5_codex_login_is_a_file(&home).is_err());
+            std::fs::remove_file(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
+        }
+        Err(error) if !ai_chatrooms::process::platform::UNIX_PATHS => {
+            eprintln!("skipped: the system cannot make a symbolic link ({error})");
+        }
+        Err(error) => panic!("cannot make a symbolic link: {error}"),
+    }
     std::fs::create_dir(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
     assert!(l5_codex_login_is_a_file(&home).is_err());
     std::fs::remove_dir(home.join(L5_CODEX_LOGIN_FILE)).unwrap();
@@ -4183,7 +4210,7 @@ fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&fake, 0o700).unwrap();
     let env = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
     let outcome = l5_codex_logout(&fake, &home, env.clone(), Duration::from_secs(10));
     assert_eq!(outcome, "codex logout: exit code Some(0)");
@@ -4194,7 +4221,7 @@ fn m4_checks_0_the_l5_guards_with_a_fake_codex() {
     // A stand-in that hangs is stopped at the limit.
     let hang = dir.path().join("codex-hang");
     std::fs::write(&hang, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&hang, 0o700).unwrap();
     let start = Instant::now();
     let outcome = l5_codex_logout(&hang, &home, env.clone(), Duration::from_millis(300));
     assert!(outcome.contains("did not end"), "{outcome}");
@@ -4717,10 +4744,10 @@ async fn m4_checks_l1_l2() {
         .prefix("aichatrooms-live-m4-")
         .tempdir()
         .unwrap();
-    let temp_path = temp.path().canonicalize().unwrap();
+    let temp_path = ai_chatrooms::process::platform::canonicalize(temp.path()).unwrap();
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     assert!(
-        !temp_path.starts_with(repo_root.canonicalize().unwrap()),
+        !temp_path.starts_with(ai_chatrooms::process::platform::canonicalize(repo_root).unwrap()),
         "the check directories must be outside the repository"
     );
     let _ = CEILING.set(vec![temp.path().to_path_buf(), temp_path.clone()]);

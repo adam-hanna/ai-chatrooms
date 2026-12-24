@@ -14,7 +14,7 @@ use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{EventSink, RecordingSink};
 use ai_chatrooms::hub::{SupervisorLink, spawn_hub};
 use ai_chatrooms::model::MemberId;
-use ai_chatrooms::process::ProcessManager;
+use ai_chatrooms::process::{ProcessManager, platform};
 use ai_chatrooms::state::{Core, CoreParts, app_factories};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use ai_chatrooms::supervisor::supervisor_channel;
@@ -63,7 +63,7 @@ fn text(path: &Path) -> String {
 #[tokio::test]
 async fn a_new_repository_is_not_trusted_and_lists_the_files_of_each_cli() {
     let dir = tempfile::tempdir().unwrap();
-    let real = std::fs::canonicalize(dir.path()).unwrap();
+    let real = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
     let core = core(&real.join("data")).await;
     let repo = real.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -101,7 +101,7 @@ async fn a_new_repository_is_not_trusted_and_lists_the_files_of_each_cli() {
 #[tokio::test]
 async fn set_writes_the_record_of_the_root_and_each_folder_of_the_repository_sees_it() {
     let dir = tempfile::tempdir().unwrap();
-    let real = std::fs::canonicalize(dir.path()).unwrap();
+    let real = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
     let core = core(&real.join("data")).await;
     let repo = real.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -145,7 +145,7 @@ async fn set_writes_the_record_of_the_root_and_each_folder_of_the_repository_see
 #[tokio::test]
 async fn a_bad_path_is_refused_and_a_missing_folder_cannot_be_trusted() {
     let dir = tempfile::tempdir().unwrap();
-    let real = std::fs::canonicalize(dir.path()).unwrap();
+    let real = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
     let core = core(&real.join("data")).await;
     for bad in ["", "relative/path"] {
         let error = get_repo_trust_with(&core, bad.into()).await.unwrap_err();
@@ -179,7 +179,7 @@ async fn a_bad_path_is_refused_and_a_missing_folder_cannot_be_trusted() {
 #[tokio::test]
 async fn the_key_and_the_scan_of_links_subfolders_and_nested_clones() {
     let dir = tempfile::tempdir().unwrap();
-    let real = std::fs::canonicalize(dir.path()).unwrap();
+    let real = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
     let core = core(&real.join("data")).await;
     let repo = real.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -194,18 +194,20 @@ async fn the_key_and_the_scan_of_links_subfolders_and_nested_clones() {
 
     set_repo_trust_with(&core, text(&repo), true).await.unwrap();
     let link = real.join("link");
-    std::os::unix::fs::symlink(&repo, &link).unwrap();
-    for spelling in [
-        text(&link),
-        format!("{}/", text(&repo)),
-        text(&link.join("sub")),
-    ] {
+    let mut spellings = vec![format!("{}/", text(&repo))];
+    // A link to a folder: on Windows a junction, which each user can make.
+    platform::dir_link(&repo, &link).unwrap();
+    {
+        spellings.push(text(&link));
+        spellings.push(text(&link.join("sub")));
+    }
+    for spelling in spellings {
         let info = get_repo_trust_with(&core, spelling.clone()).await.unwrap();
         assert_eq!(info.root, Some(text(&repo)), "{spelling}");
         assert!(info.trusted, "{spelling}");
     }
     // A nested clone in a trusted repository is its own repository.
-    let nested = repo.join("vendor/lib");
+    let nested = repo.join("vendor").join("lib");
     std::fs::create_dir_all(nested.join(".git")).unwrap();
     let info = get_repo_trust_with(&core, text(&nested)).await.unwrap();
     assert_eq!(info.root, Some(text(&nested)));
@@ -233,12 +235,14 @@ fn only_the_command_writes_the_trust_record() {
             let source = std::fs::read_to_string(&path).unwrap();
             // The code before the test module.
             let code = source.split("#[cfg(test)]").next().unwrap_or("");
+            // The path with `/` on each system.
             let file = path
                 .strip_prefix(&src)
                 .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned();
+                .iter()
+                .map(|part| part.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("/");
             let writes = code.contains(".set_repo_trust(")
                 || code.contains("INTO trusted_repos")
                 || code.contains("DELETE FROM trusted_repos");

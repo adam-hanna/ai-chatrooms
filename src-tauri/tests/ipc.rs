@@ -49,6 +49,7 @@ use ai_chatrooms::model::{
     CatchUp, CatchUpKind, DecisionDraft, NewAgent, NewMember, PauseReason, RoomAction, RoomPatch,
     TemplateId,
 };
+use ai_chatrooms::process::platform;
 use ai_chatrooms::state::{self, Core, CoreParts, CoreState};
 use ai_chatrooms::store::{self, HubWriter, InputOutcome, NewMessage, Store, StoreError};
 use ai_chatrooms::supervisor::{SupervisorCommand, SupervisorError, supervisor_channel};
@@ -1540,6 +1541,9 @@ fn a_worktree_needs_a_git_repository_before_the_hub_gets_the_agent() {
             catch_up: CatchUp::default(),
             adopt: None,
         };
+        // On Windows `/repo` is not an absolute path. The hub does not
+        // check the stored path of a room again, so the command refuses it
+        // with the same text.
         let error = commands::add_member_with(core, RoomId::from(ROOM), member(true))
             .await
             .unwrap_err();
@@ -1584,7 +1588,7 @@ fn isolated_git_vars(root: &Path) -> BTreeMap<std::ffi::OsString, std::ffi::OsSt
 #[test]
 fn a_worktree_is_accepted_only_in_the_top_level_folder_of_a_real_repository() {
     let scratch = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(scratch.path()).unwrap();
+    let root = ai_chatrooms::process::platform::canonicalize(scratch.path()).unwrap();
     let vars = isolated_git_vars(&root);
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -1611,10 +1615,10 @@ fn a_worktree_is_accepted_only_in_the_top_level_folder_of_a_real_repository() {
         commands::create_room_with(core, spec_at(&repo, "top"))
             .await
             .unwrap();
-        #[cfg(unix)]
+        let link = root.join("link");
+        // A link to a folder: on Windows a junction, which each user can make.
+        platform::dir_link(&repo, &link).unwrap();
         {
-            let link = root.join("link");
-            std::os::unix::fs::symlink(&repo, &link).unwrap();
             commands::create_room_with(core, spec_at(&link, "link"))
                 .await
                 .unwrap();

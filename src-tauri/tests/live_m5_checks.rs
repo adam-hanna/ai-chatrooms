@@ -111,7 +111,6 @@ mod live_common;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt as _;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1093,7 +1092,7 @@ fn keys_cli(dir: &Path, inner: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let script = dir.join("add-keys-codex");
     std::fs::write(&script, keys_script(inner)).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&script, 0o700).unwrap();
     script
 }
 
@@ -1602,7 +1601,7 @@ impl Ctx {
         let dir = self.temp.join(format!("{name}-{n}"));
         platform::create_private_dir_all(&dir)
             .map_err(|error| format!("cannot make a folder: {error}"))?;
-        dir.canonicalize()
+        ai_chatrooms::process::platform::canonicalize(dir)
             .map_err(|error| format!("cannot read a folder: {error}"))
     }
 
@@ -3120,10 +3119,10 @@ async fn run_all(ctx: &Ctx, groups: &[&str], settings: &SettingsFiles) -> Option
 /// A new temporary folder of a run, outside the repository.
 fn run_temp(prefix: &str) -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
-    let path = temp.path().canonicalize().unwrap();
+    let path = ai_chatrooms::process::platform::canonicalize(temp.path()).unwrap();
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     assert!(
-        !path.starts_with(repo_root.canonicalize().unwrap()),
+        !path.starts_with(ai_chatrooms::process::platform::canonicalize(repo_root).unwrap()),
         "the check folders must be outside the repository"
     );
     (temp, path)
@@ -3373,7 +3372,7 @@ async fn run_dry(case: DryCase) -> DryRun {
     let (temp, temp_path) = run_temp("aichatrooms-dry-m5-");
     let stand_in = temp_path.join("stand-in-codex");
     std::fs::write(&stand_in, STAND_IN_CODEX).unwrap();
-    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&stand_in, 0o700).unwrap();
     let bus = StandInBus::start().await;
     let ctx = Ctx {
         dry: Some(case),
@@ -3643,7 +3642,11 @@ fn m5_checks_0_the_keys_script() {
         codex_proto::thread_start_params(&cfg, &codex_proto::McpIsolation::default()).unwrap();
     let start = codex_proto::request(7, "thread/start", params.clone());
     let other = codex_proto::request(8, "turn/start", json!({ "config": { "y": 2 } }));
-    let output = std::process::Command::new(&script)
+    // The program and the first arguments of the script file: Windows
+    // does not read a `#!` line.
+    let (program, first) = platform::test_program_command(&script);
+    let output = std::process::Command::new(program)
+        .args(first)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()

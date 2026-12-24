@@ -441,7 +441,7 @@ impl Harness {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         // The real path, so that each path that the core compares is equal.
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
         let data = root.join("data");
         std::fs::create_dir_all(&data).unwrap();
         let git_env = git_env(&root);

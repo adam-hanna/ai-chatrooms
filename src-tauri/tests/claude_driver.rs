@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +52,18 @@ const EMAIL: &str = "fake.user@example.com";
 /// The longest wait of a test for one event or one exit. A test with this
 /// wait fails instead of hanging.
 const WAIT: Duration = Duration::from_secs(20);
+
+/// A time limit of a test with the fake CLI. On Windows the shell of Git for
+/// Windows starts each tool of the script much more slowly (Windows has no
+/// `fork`). A limit that must be longer than some steps of the fake is
+/// `factor` times longer there.
+fn fake_time(unix: Duration, factor: u32) -> Duration {
+    if platform::UNIX_PROCESSES {
+        unix
+    } else {
+        unix * factor
+    }
+}
 
 fn bus_url() -> String {
     format!("http://127.0.0.1:4100/mcp/{TOKEN}")
@@ -112,7 +123,7 @@ impl Rig {
         let manager = ProcessManager::without_watchdog(store.process_log());
         let scratch = dir.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
-        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        platform::set_mode(&scratch, 0o700).unwrap();
         std::fs::create_dir(dir.path().join("work")).unwrap();
         Self {
             dir,
@@ -630,7 +641,7 @@ fn the_launch_files_are_private_and_hold_the_content_of_design_5_4() {
     let launch_dir = dir.path().join("launch");
     let config = cfg(Path::new("/repo"));
     let files = write_launch_files(&launch_dir, &config).unwrap();
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let mode = |path: &Path| platform::mode_of(path).unwrap() & 0o777;
     assert_eq!(mode(&launch_dir), 0o700);
     assert_eq!(mode(&files.mcp_config), 0o600);
     assert_eq!(mode(&files.instructions), 0o600);
@@ -1186,7 +1197,7 @@ async fn a_silent_cli_gives_timeout_and_is_stopped() {
     // Long enough for the `initialize` reply of the fake on a loaded
     // machine, so that `silent_mcp` waits at `mcp_status`.
     let limits = Limits {
-        control: Duration::from_secs(2),
+        control: fake_time(Duration::from_secs(2), 4),
         ..Limits::default()
     };
     for scenario in ["silent_init", "silent_mcp"] {
@@ -1265,7 +1276,7 @@ async fn the_deadline_of_start_keeps_the_specific_error() {
     // The deadline is far shorter than the step limits (30 s), and long
     // enough for the first replies of the fake on a loaded machine.
     let limits = Limits {
-        open: Duration::from_secs(2),
+        open: fake_time(Duration::from_secs(2), 4),
         bus_poll: Duration::from_millis(50),
         ..Limits::default()
     };
@@ -1707,7 +1718,7 @@ async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
     // `lost_line` is short too: a timer that stops a turn with no lost line
     // fails this test (review round 2 of PR #125, P1-1).
     let limits = Limits {
-        silence_warning: Duration::from_millis(300),
+        silence_warning: fake_time(Duration::from_millis(300), 10),
         lost_line: Duration::from_millis(100),
         ..Limits::default()
     };
@@ -2111,6 +2122,12 @@ async fn a_prompt_after_a_stop_request_gets_exited_and_no_turn() {
 /// the exit has no code.
 #[tokio::test]
 async fn a_broken_stdin_at_a_prompt_gives_exited() {
+    if !platform::UNIX_PROCESSES {
+        // The shell of Git for Windows starts through a wrapper process
+        // that keeps the stdin pipe open, and the stop sends no `SIGTERM`.
+        eprintln!("skipped: the fake CLI cannot close its stdin on Windows");
+        return;
+    }
     let rig = Rig::new().await;
     let (mut driver, mut events, _id) = started(&rig, "close_stdin").await;
     let child = rig.live_child();
@@ -2912,7 +2929,7 @@ async fn the_session_scan_reads_a_temporary_config_folder() {
     let rig = Rig::new().await;
     let logs = ai_chatrooms::logging::capture(tracing::Level::TRACE);
     let config = rig.dir.path().join("config");
-    let work = std::fs::canonicalize(rig.work()).unwrap();
+    let work = ai_chatrooms::process::platform::canonicalize(rig.work()).unwrap();
     let name: String = work
         .to_string_lossy()
         .chars()

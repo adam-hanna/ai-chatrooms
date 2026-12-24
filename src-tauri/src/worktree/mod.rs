@@ -64,6 +64,13 @@ pub enum WorktreeError {
     Git { step: &'static str, message: String },
     #[error("git did not end in time at {0}")]
     Timeout(&'static str),
+    /// The name of the agent is the name of a device of this system
+    /// (Windows: `con`, `nul`, `com1`, ..). No folder and no branch file
+    /// can have it.
+    #[error(
+        "this system keeps the name \"{0}\" for a device, so no worktree folder can have it; give the agent another name"
+    )]
+    ReservedName(String),
     /// Issue #360: the `.git` entry of the worktree is not the link file
     /// that git made for it. The app runs no git command in that worktree.
     #[error("{} has {reason}; the app runs no git command in this worktree", .path.display())]

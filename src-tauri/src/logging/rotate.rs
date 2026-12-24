@@ -239,11 +239,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         std::fs::write(&target, "").unwrap();
-        platform::symlink(&target, &dir.path().join("a.log")).unwrap();
-        assert!(RotatingFile::open(dir.path(), "a.log", 4, 5).is_err());
+        // A Windows with no developer mode cannot make a link to a file.
+        if platform::symlink_if_possible(&target, &dir.path().join("a.log")).unwrap() {
+            assert!(RotatingFile::open(dir.path(), "a.log", 4, 5).is_err());
+        }
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
-        platform::symlink(&folder, &dir.path().join("logs")).unwrap();
+        platform::dir_link(&folder, &dir.path().join("logs")).unwrap();
         assert!(RotatingFile::open(&dir.path().join("logs"), "a.log", 4, 5).is_err());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     }

@@ -26,9 +26,16 @@ pub fn clean_path(path: &str) -> Option<String> {
     Some(text.trim_end_matches('/').to_owned())
 }
 
+/// The text of a path of the test with `/` between its parts on each
+/// system. On Unix it is the same text.
+fn slash_text(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 /// `path` is the path `want`.
 pub fn same_path(path: &str, want: &Path) -> bool {
-    match (clean_path(path), clean_path(&want.to_string_lossy())) {
+    match (clean_path(path), clean_path(&slash_text(want))) {
         (Some(path), Some(want)) => path == want,
         _ => false,
     }
@@ -36,7 +43,7 @@ pub fn same_path(path: &str, want: &Path) -> bool {
 
 /// `path` is `root` or below it.
 pub fn inside(path: &str, root: &Path) -> bool {
-    match (clean_path(path), clean_path(&root.to_string_lossy())) {
+    match (clean_path(path), clean_path(&slash_text(root))) {
         (Some(path), Some(root)) => path == root || path.starts_with(&format!("{root}/")),
         _ => false,
     }

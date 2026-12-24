@@ -106,7 +106,7 @@ impl Harness {
     /// as `.dev-data/` of a debug build is inside the repository of the app.
     fn with_data(in_repo: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let real = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
         let repo = real.join("repo");
         let data = if in_repo {
             repo.join(".dev-data")
@@ -731,7 +731,7 @@ async fn with_the_data_directory_in_a_repository_the_moderator_works_outside_it(
     assert_eq!(cfg.cwd, folder);
     assert!(!cfg.cwd.starts_with(&h.repo));
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
-    let real = std::fs::canonicalize(&folder).unwrap();
+    let real = ai_chatrooms::process::platform::canonicalize(&folder).unwrap();
     assert!(
         real.ancestors().all(|dir| !dir.join(".git").exists()),
         "{real:?} is in a git repository"

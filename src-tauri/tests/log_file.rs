@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +22,7 @@ use ai_chatrooms::logging::{self, Attach, FileLimits, FileLog, LOG_DIR, LOG_FILE
 use ai_chatrooms::model::{
     DeliveryState, MemberState, MessageDraft, NewAgent, NewRoom, PermissionPreset, ProviderId,
 };
+use ai_chatrooms::process::platform;
 use ai_chatrooms::state::{Core, CoreConfig};
 use tracing::dispatcher::DefaultGuard;
 
@@ -126,7 +126,7 @@ fn the_folder_and_the_files_are_private() {
     event(&file, "0123456789\n");
     event(&file, "0123456789\n");
     let folder = logs(dir.path());
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let mode = |path: &Path| platform::mode_of(path).unwrap() & 0o777;
     assert_eq!(mode(&folder), 0o700);
     assert_eq!(names(&folder), ["aichatrooms.log", "aichatrooms.log.1"]);
     for name in names(&folder) {
@@ -142,14 +142,11 @@ fn an_older_file_with_a_wider_mode_becomes_private() {
     std::fs::create_dir(&folder).unwrap();
     let path = folder.join(LOG_FILE);
     std::fs::write(&path, "old line\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    platform::set_mode(&path, 0o644).unwrap();
     let file = FileLog::new();
     assert_eq!(file.attach(dir.path()), Attach::Attached);
     event(&file, "new line\n");
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert_eq!(platform::mode_of(&path).unwrap() & 0o777, 0o600);
     assert_eq!(file_text(dir.path()), "old line\nnew line\n");
 }
 
@@ -159,12 +156,9 @@ fn a_folder_with_a_wider_mode_becomes_private() {
     let dir = tempfile::tempdir().unwrap();
     let folder = logs(dir.path());
     std::fs::create_dir(&folder).unwrap();
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    platform::set_mode(&folder, 0o755).unwrap();
     assert_eq!(FileLog::new().attach(dir.path()), Attach::Attached);
-    assert_eq!(
-        std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    assert_eq!(platform::mode_of(&folder).unwrap() & 0o777, 0o700);
 }
 
 /// The lines before `attach` stay in memory, and reach the file at

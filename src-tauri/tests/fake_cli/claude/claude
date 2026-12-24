@@ -164,7 +164,12 @@ if [ -n "$session" ]; then
 fi
 
 # A file with the member token must be private, in a private directory.
+# The shell of Git for Windows does not show the access control list of a
+# file: on Windows the tests check it with `platform::mode_of`.
+on_windows=0
+[ -r "/proc/$$/winpid" ] && on_windows=1
 private_file() {
+    [ "$on_windows" = 1 ] && return 0
     perm=$(ls -l "$1" | cut -c1-10)
     [ "$perm" = "-rw-------" ] || fail "the file $2 has the mode $perm"
     perm=$(ls -ld "$(dirname "$1")" | cut -c1-10)
@@ -476,11 +481,16 @@ on_user() {
                 "$here/../../fixtures/claude-2.1.341/api-key-refused/lines.jsonl"
             ;;
         stray_then_slow_result)
-            replay | sed -n '1,2p'
+            # Make each part before the first line. A slow start of a tool
+            # then adds no silence between two lines.
+            stray_first=$(replay | sed -n '1,2p')
+            stray_rest=$(replay | sed '$d' | sed -n '3,$p')
+            stray_last=$(replay | sed -n '$p')
+            printf '%s\n' "$stray_first"
             printf 'a stray line that is not JSON\n'
-            replay | sed '$d' | sed -n '3,$p'
+            printf '%s\n' "$stray_rest"
             sleep 1
-            replay | sed -n '$p'
+            printf '%s\n' "$stray_last"
             ;;
         many_deltas_exit)
             replay | sed -n '1,4p'

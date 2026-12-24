@@ -3230,6 +3230,17 @@ mod tests {
         hub.deadlines.insert((500, room.id.clone(), 1));
         let (handle, rx) = HubHandle::channel(8);
         let task = tokio::spawn(hub.run(rx));
+        // The hub reads the database before its loop. On a slow system that
+        // takes more than 100 ms, so wait for the first wait of the loop,
+        // and then give the loop the time to spin.
+        let started = std::time::Instant::now();
+        while clock.due_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the loop did not wait for the due deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(
             clock.due_waits.load(std::sync::atomic::Ordering::SeqCst),
