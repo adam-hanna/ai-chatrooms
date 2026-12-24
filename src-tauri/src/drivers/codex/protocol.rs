@@ -1547,6 +1547,7 @@ fn thread_params(cfg: &LaunchConfig, isolation: &McpIsolation) -> DriverResult<M
     for key in HELPER_AGENT_KEYS {
         config.insert(key.into(), json!(false));
     }
+    config.insert(UPDATE_PLAN_KEY.into(), json!(true));
     config.insert("mcp_servers".into(), Value::Object(servers));
     if let Some(effort) = cfg.effort {
         config.insert("model_reasoning_effort".into(), json!(effort_value(effort)));
@@ -1747,6 +1748,16 @@ pub const HELPER_AGENT_KEYS: [&str; 3] = [
     "features.multi_agent",
     "features.multi_agent_v2",
 ];
+
+/// #459, issue 5 (b) (proposed): the thread `config` key that registers the
+/// tool `update_plan`, `true` on each `thread/start` and `thread/resume`.
+/// codex-cli 0.158.0 and 0.177.4 register the tool only when the
+/// configuration sets it (`resolve_update_plan_enabled` in
+/// `core/src/config/mod.rs`: `tools.update_plan.enabled`, default `false`),
+/// so with no key no `turn/plan/updated` comes (the recording of 24 December
+/// 2026). The tool only sends the plan to the client (`PlanHandler` in
+/// `core/src/tools/handlers/plan.rs`): it reads and changes nothing.
+pub const UPDATE_PLAN_KEY: &str = "tools.update_plan.enabled";
 
 /// The item kinds of the helper agents (`docs/drivers.md`, "Codex item kinds
 /// (#374)"): a helper-agent tool call (each tool: `spawnAgent`,
@@ -3700,6 +3711,8 @@ mod tests {
                     "agents.enabled": false,
                     "features.multi_agent": false,
                     "features.multi_agent_v2": false,
+                    // #459, issue 5 (b): the tool `update_plan`.
+                    "tools.update_plan.enabled": true,
                     "model_reasoning_effort": "low",
                     "mcp_servers": {
                         "room": {
@@ -4617,6 +4630,8 @@ mod tests {
                     for key in HELPER_AGENT_KEYS {
                         assert_eq!(config[key], false, "{key} {trust:?}");
                     }
+                    // #459, issue 5 (b): the plan tool on each path.
+                    assert_eq!(config[UPDATE_PLAN_KEY], true, "{preset:?} {trust:?}");
                     // PRD 12: the plugins are off for each trust, also
                     // for a folder in no repository (the moderator).
                     for key in PLUGIN_KEYS {

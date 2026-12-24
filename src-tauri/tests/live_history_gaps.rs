@@ -5,9 +5,16 @@
 //!   records `turn/plan/updated` and checks that the driver gives
 //!   `DriverEvent::Plan`.
 //! - `gaps_2_claude_subagent`: a Claude Code turn with a subagent (the tool
-//!   `Agent`, also named `Task`). It records the `assistant` lines with a
-//!   `parent_tool_use_id` and checks that the driver gives
+//!   `Agent`, also named `Task`) in the foreground. It records the
+//!   `assistant` lines with a `parent_tool_use_id` (the driver starts the CLI
+//!   with `--forward-subagent-text`) and checks that the driver gives
 //!   `DriverEvent::SubagentText` with the ID of the tool call.
+//!
+//! The first run (24 December 2026, Claude Code 2.1.356 and codex-cli
+//! 0.177.4) had no plan and no subagent text: Codex had no `update_plan`
+//! tool (the driver did not send `tools.update_plan.enabled`), and Claude
+//! Code had no `--forward-subagent-text` and ran the subagent in the
+//! background. `docs/drivers.md`, "History gaps (#466)", gives the facts.
 //!
 //! They run only when `AICHATROOMS_LIVE_TESTS=1`, on a machine where the CLI
 //! is installed and logged in with the subscription. Each test spends one
@@ -165,8 +172,9 @@ async fn gaps_2_claude_subagent() {
         &mut events,
         "i1",
         "Start exactly one subagent with your Agent tool (also named Task), of the type \
-         general-purpose. Its prompt: \"Reply with one short sentence about the sea. Use no \
-         tool.\" Do not run any other tool. Then reply with the word done.",
+         general-purpose, in the foreground: set run_in_background to false, and wait for its \
+         answer. Its prompt: \"Reply with one short sentence about the sea. Use no tool.\" Do \
+         not run any other tool. When the subagent has answered, reply with the word done.",
     )
     .await;
     driver.shutdown().await.unwrap();
@@ -175,6 +183,20 @@ async fn gaps_2_claude_subagent() {
         .iter()
         .filter(|line| line["type"] == "assistant" && line["parent_tool_use_id"].is_string())
         .count();
+    // The run of 24 December 2026 (2.1.356, no `--forward-subagent-text`):
+    // the CLI started the subagent in the background (`is_backgrounded`), and
+    // the tool result said "Async agent launched".
+    let backgrounded = lines.iter().any(|line| {
+        line["type"] == "system"
+            && line["subtype"] == "task_started"
+            && line["is_backgrounded"] == true
+    });
+    let version = lines
+        .iter()
+        .find(|line| line["type"] == "system" && line["subtype"] == "init")
+        .and_then(|line| line["claude_code_version"].as_str())
+        .unwrap_or("unknown")
+        .to_owned();
     let calls: Vec<(String, String)> = out
         .iter()
         .filter_map(|event| match event {
@@ -195,8 +217,9 @@ async fn gaps_2_claude_subagent() {
     result(
         "gaps_2_claude_subagent",
         &format!(
-            "assistant lines of a subagent {subagent_lines}; tool calls {:?}; SubagentText \
-             (bytes) {:?}; each parent is a tool call of the turn: {parents_known}",
+            "assistant lines of a subagent {subagent_lines}; the subagent ran in the background: \
+             {backgrounded}; version {version}; tool calls {:?}; SubagentText (bytes) {:?}; \
+             each parent is a tool call of the turn: {parents_known}",
             calls.iter().map(|(_, name)| name).collect::<Vec<_>>(),
             texts.iter().map(|(_, len)| len).collect::<Vec<_>>()
         ),

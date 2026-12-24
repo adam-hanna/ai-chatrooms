@@ -161,6 +161,7 @@ pub const FLAGS: &[&str] = &[
     "--output-format",
     "--verbose",
     "--include-partial-messages",
+    "--forward-subagent-text",
     "--session-id",
     "--resume",
     "--strict-mcp-config",
@@ -240,6 +241,11 @@ pub fn launch(
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // #459, issue 5 (c): the text of a subagent comes as `assistant`
+        // events with `parent_tool_use_id` only with this flag (`claude
+        // --help` of 2.1.335; the recording of 24 December 2026 on 2.1.356
+        // with no flag had none).
+        "--forward-subagent-text",
     ]
     .into_iter()
     .map(OsString::from)

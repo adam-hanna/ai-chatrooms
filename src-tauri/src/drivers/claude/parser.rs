@@ -40,7 +40,9 @@
 //!   `text` block of an `assistant` event of a subagent is a `SubagentText`,
 //!   cut to `MAX_SUBAGENT_TEXT_BYTES`. A text delta of a subagent is never an
 //!   event: the `assistant` event is the one source of that text, so a CLI
-//!   that also streams the deltas of a subagent gives no text twice.
+//!   that also streams the deltas of a subagent gives no text twice. The CLI
+//!   forwards the lines of a subagent only with `--forward-subagent-text`
+//!   (`launch.rs`); the first recording of #466 (2.1.356, no flag) had none.
 //! - A steered input that waits blocks the next prompt (see
 //!   [`StreamParser::on_prompt`]).
 //! - An unknown line is [`Parsed::Ignore`] with a debug log line that holds no
