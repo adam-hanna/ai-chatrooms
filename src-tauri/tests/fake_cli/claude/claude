@@ -446,9 +446,33 @@ on_user() {
         orphan_stdout)
             replay | sed -n '1,5p'
             # A process group of its own, so that a kill of the group of the
-            # CLI at its exit does not end it (PR #105).
-            perl -e 'setpgrp(0, 0); exec @ARGV' /bin/sleep 2 &
-            note "ORPHAN $!"
+            # CLI at its exit does not end it (PR #105). The orphan writes
+            # its own pid, as the system knows it, and then sleeps. The
+            # shell of Git for Windows has pids of its own, and gives a new
+            # Windows process to each exec: `$!` is not a pid of Windows
+            # (issue #456). Perl reads the pid of Windows of its own process
+            # in `/proc/$$/winpid`, and does not exec after it.
+            perl -e '
+                setpgrp(0, 0);
+                my $pid = $$;
+                if (open(my $in, "<", "/proc/$$/winpid")) {
+                    $pid = <$in>;
+                    chomp $pid;
+                    close $in;
+                }
+                open(my $out, ">>", $ARGV[0]) or exit 1;
+                print $out "ORPHAN $pid\n";
+                close $out;
+                sleep 3;
+            ' "$record" &
+            # Wait until the orphan wrote its pid: on Windows the job of the
+            # CLI can end the orphan at the exit of the CLI.
+            tries=0
+            until grep -q '^ORPHAN ' "$record"; do
+                tries=$((tries + 1))
+                [ "$tries" -lt 500 ] || fail "the orphan did not write its pid"
+                sleep 0.01
+            done
             printf 'Error: fake crash with an orphan\n' >&2
             exit 1
             ;;

@@ -623,6 +623,17 @@ async fn three_review_and_fix_round_trips_complete_with_no_further_input() {
     // agent to the other agent (#2 to #6) waits at the gate and comes two
     // times: at the post, and again at the gate decision `allow` of the
     // moderator.
+    //
+    // `wait_at_rest` reads the state of the room, not the sink. The event
+    // of the last `idle` can come to the sink a short time after the state:
+    // wait for it (issue #456).
+    h.eventually("the sink shows each agent idle", async || {
+        let events = h.sink.events();
+        [&impl_id, &reviewer_id]
+            .iter()
+            .all(|id| states_of(&events, id).last() == Some(&MemberState::Idle))
+    })
+    .await;
     let events = h.sink.events();
     assert_eq!(
         appended(&events, &room),
