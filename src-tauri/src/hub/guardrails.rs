@@ -14,9 +14,12 @@ use crate::model::{
 /// # Errors
 ///
 /// [`HubError::WaitingLimit`] when the sender has `waiting_per_agent`
-/// undecided messages (or more: a lowered limit).
+/// undecided messages (or more: a lowered limit). With no limit (`None`,
+/// issue #447), never.
 pub fn check_waiting(waiting: usize, settings: &RoomSettings) -> Result<(), HubError> {
-    let limit = settings.waiting_per_agent;
+    let Some(limit) = settings.waiting_per_agent else {
+        return Ok(());
+    };
     if waiting >= usize::try_from(limit).unwrap_or(usize::MAX) {
         return Err(HubError::WaitingLimit { limit });
     }
@@ -60,9 +63,10 @@ pub fn check_refused_resend(
 pub const TURN_RATE_WINDOW: UnixMillis = 3_600_000;
 
 /// `true` when a message of this depth is over the depth cap and is stored
-/// `capped`, with no delivery. A message at the cap passes.
+/// `capped`, with no delivery. A message at the cap passes. With no cap
+/// (`None`, issue #447), no message is capped.
 pub fn depth_capped(depth: u32, settings: &RoomSettings) -> bool {
-    depth > settings.depth_cap
+    settings.depth_cap.is_some_and(|cap| depth > cap)
 }
 
 /// The duplicate send check: the same sender, the same body (byte for byte),
@@ -172,6 +176,9 @@ pub enum ClaimGate {
 /// The room can thus run one turn more than `concurrent_turns` while the
 /// moderator runs. The room state and the budget hold the moderator as each
 /// member.
+///
+/// Issue #447: a limit that is `None` (no limit) never holds. The room state
+/// and the other limits still apply.
 pub fn claim_gate(
     member: &MemberId,
     facts: &ClaimFacts,
@@ -207,8 +214,10 @@ pub fn claim_gate(
     } else {
         settings.turns_per_agent_per_hour
     };
-    let limit = usize::try_from(per_hour).unwrap_or(usize::MAX);
-    if starts.len() >= limit {
+    let limit = per_hour.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+    if let Some(limit) = limit
+        && starts.len() >= limit
+    {
         // `limit` is at least 1 (`SETTINGS_LIMITS`). A limit of 0 holds
         // until the newest start is one hour old.
         let index = starts.len().saturating_sub(limit.max(1));
@@ -225,8 +234,9 @@ pub fn claim_gate(
         .iter()
         .filter(|taken| *taken != member && Some(*taken) != facts.moderator.as_ref())
         .count();
-    let concurrent = usize::try_from(settings.concurrent_turns).unwrap_or(usize::MAX);
-    if others >= concurrent {
+    if let Some(concurrent) = settings.concurrent_turns
+        && others >= usize::try_from(concurrent).unwrap_or(usize::MAX)
+    {
         return ClaimGate::Hold(hold(HoldReason::RoomBusy, None));
     }
     ClaimGate::Open
@@ -319,7 +329,7 @@ mod tests {
     #[test]
     fn a_depth_over_the_cap_is_capped_and_a_depth_at_the_cap_is_not() {
         let settings = RoomSettings {
-            depth_cap: 4,
+            depth_cap: Some(4),
             ..RoomSettings::default()
         };
         assert!(!depth_capped(0, &settings));
@@ -415,8 +425,8 @@ mod tests {
     fn a_member_with_nothing_pending_is_never_held_by_a_limit() {
         let settings = RoomSettings {
             turn_budget: Some(1),
-            turns_per_agent_per_hour: 1,
-            concurrent_turns: 1,
+            turns_per_agent_per_hour: Some(1),
+            concurrent_turns: Some(1),
             ..RoomSettings::default()
         };
         let mut nothing = facts(0);
@@ -453,8 +463,8 @@ mod tests {
     fn the_budget_comes_before_the_turn_rate_and_the_turn_rate_before_the_concurrency() {
         let settings = RoomSettings {
             turn_budget: Some(3),
-            turns_per_agent_per_hour: 1,
-            concurrent_turns: 1,
+            turns_per_agent_per_hour: Some(1),
+            concurrent_turns: Some(1),
             ..RoomSettings::default()
         };
         let mut f = facts(1);
@@ -501,7 +511,7 @@ mod tests {
     #[test]
     fn a_lowered_turn_limit_holds_until_the_count_falls_below_it() {
         let settings = RoomSettings {
-            turns_per_agent_per_hour: 2,
+            turns_per_agent_per_hour: Some(2),
             ..RoomSettings::default()
         };
         let mut f = facts(1);
@@ -539,7 +549,7 @@ mod tests {
     #[test]
     fn check_waiting_refuses_at_the_limit_and_passes_below_it() {
         let settings = RoomSettings::default();
-        assert_eq!(settings.waiting_per_agent, 5);
+        assert_eq!(settings.waiting_per_agent, Some(5));
         for waiting in 0..5 {
             assert!(check_waiting(waiting, &settings).is_ok(), "{waiting}");
         }
@@ -550,7 +560,7 @@ mod tests {
             ));
         }
         let low = RoomSettings {
-            waiting_per_agent: 1,
+            waiting_per_agent: Some(1),
             ..RoomSettings::default()
         };
         assert!(check_waiting(0, &low).is_ok());
@@ -655,7 +665,7 @@ mod tests {
     #[test]
     fn the_moderator_waits_for_no_slot_and_its_slot_holds_no_other_member() {
         let settings = RoomSettings {
-            concurrent_turns: 1,
+            concurrent_turns: Some(1),
             ..RoomSettings::default()
         };
         // Each slot is taken: the moderator claims.
@@ -701,6 +711,99 @@ mod tests {
             ..moderator_facts(0)
         };
         assert_eq!(gate(&nothing, &budget), ClaimGate::Open);
+    }
+
+    // ----- Issue #447: a limit with no value is no limit -----
+
+    /// The settings with each count limit off (`None`).
+    fn no_limits() -> RoomSettings {
+        RoomSettings {
+            depth_cap: None,
+            turns_per_agent_per_hour: None,
+            concurrent_turns: None,
+            turn_budget: None,
+            moderator_turns_per_hour: None,
+            waiting_per_agent: None,
+            ..RoomSettings::default()
+        }
+    }
+
+    #[test]
+    fn no_depth_cap_caps_no_message() {
+        let settings = no_limits();
+        for depth in [0, 12, 13, 100, 101, u32::MAX] {
+            assert!(!depth_capped(depth, &settings), "{depth}");
+        }
+        // Each other limit is off, and the default cap still holds.
+        assert!(depth_capped(
+            13,
+            &RoomSettings {
+                depth_cap: Some(12),
+                ..settings
+            }
+        ));
+    }
+
+    #[test]
+    fn no_waiting_limit_refuses_no_message() {
+        let settings = no_limits();
+        for waiting in [0, 5, 50, 51, usize::MAX] {
+            assert!(check_waiting(waiting, &settings).is_ok(), "{waiting}");
+        }
+    }
+
+    #[test]
+    fn no_turn_limit_lets_an_agent_and_the_moderator_run_past_the_old_limit() {
+        let settings = RoomSettings {
+            turns_per_agent_per_hour: None,
+            moderator_turns_per_hour: None,
+            ..RoomSettings::default()
+        };
+        // 601 starts in the last hour: more than the highest limit.
+        let starts: Vec<UnixMillis> = (0..601).map(|index| NOW - 30 * MINUTE + index).collect();
+        let mut agent = facts(1);
+        agent.member_turn_starts.clone_from(&starts);
+        assert_eq!(gate(&agent, &settings), ClaimGate::Open);
+        let mut moderator = moderator_facts(1);
+        moderator.member_turn_starts = starts;
+        assert_eq!(gate(&moderator, &settings), ClaimGate::Open);
+        // Only the limit of the agents is off: the moderator is held.
+        let only_agents = RoomSettings {
+            turns_per_agent_per_hour: None,
+            ..RoomSettings::default()
+        };
+        assert_eq!(gate(&agent, &only_agents), ClaimGate::Open);
+        assert!(matches!(gate(&moderator, &only_agents), ClaimGate::Hold(_)));
+    }
+
+    #[test]
+    fn no_concurrency_limit_holds_no_claim_for_a_slot() {
+        let settings = RoomSettings {
+            concurrent_turns: None,
+            ..RoomSettings::default()
+        };
+        let mut f = facts(1);
+        f.slots_taken = (0..20).map(|index| id(&format!("agent-{index}"))).collect();
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+        // The budget still holds when it is set.
+        let budget = RoomSettings {
+            turn_budget: Some(25),
+            ..settings
+        };
+        f.turns_used = 5;
+        assert_eq!(gate(&f, &budget), held(HoldReason::RoomBusy, None));
+    }
+
+    #[test]
+    fn with_no_limits_only_the_room_state_holds_a_claim() {
+        let settings = no_limits();
+        let mut f = facts(1);
+        f.turns_used = u32::MAX;
+        f.member_turn_starts = (0..1_000).map(|index| NOW - index).collect();
+        f.slots_taken = (0..50).map(|index| id(&format!("agent-{index}"))).collect();
+        assert_eq!(gate(&f, &settings), ClaimGate::Open);
+        f.room_state = RoomState::Paused;
+        assert_eq!(gate(&f, &settings), held(HoldReason::RoomPaused, None));
     }
 
     fn quiet_room() -> (Room, Vec<Member>) {

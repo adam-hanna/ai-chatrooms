@@ -431,8 +431,13 @@ pub fn setup_leaks_in(root: &Path) -> Vec<String> {
         .filter_map(|file| {
             let leaks = setup_leaks(&std::fs::read_to_string(file).unwrap_or_default());
             (!leaks.is_empty()).then(|| {
+                // The name has `/` between its parts on each system.
                 let name = file.strip_prefix(root).unwrap_or(file);
-                format!("{}: {leaks:?}", name.display())
+                let name = name
+                    .display()
+                    .to_string()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                format!("{name}: {leaks:?}")
             })
         })
         .collect()

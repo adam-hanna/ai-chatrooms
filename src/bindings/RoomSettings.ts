@@ -5,13 +5,26 @@
  * `rooms.settings_json`. Each field has a default, so an M1 row `{}` reads
  * as [`RoomSettings::default`]. [`SETTINGS_LIMITS`] gives the range of each
  * field.
+ *
+ * Issue #447: each count limit on the work of the agents is an
+ * `Option<u32>`. `None` (JSON `null`) is "no limit": the guardrail never
+ * holds. A missing field reads as its default, so an old row keeps its
+ * values. The two time limits stay a number.
  */
 export type RoomSettings = { 
 /**
  * A message with a depth over the cap is stored `capped`, with no
- * delivery.
+ * delivery. `None`: no cap.
  */
-depthCap: number, turnsPerAgentPerHour: number, concurrentTurns: number, 
+depthCap: number | null, 
+/**
+ * `None`: no limit.
+ */
+turnsPerAgentPerHour: number | null, 
+/**
+ * `None`: no limit.
+ */
+concurrentTurns: number | null, 
 /**
  * `None`: no budget.
  */
@@ -27,11 +40,11 @@ duplicateWindowSecs: number,
 routingTimeoutSecs: number, 
 /**
  * M5: the turn limit of the moderator in one hour (decision P8 of
- * `docs/design-m5.md`). An M4 row reads the default.
+ * `docs/design-m5.md`). An M4 row reads the default. `None`: no limit.
  */
-moderatorTurnsPerHour: number, 
+moderatorTurnsPerHour: number | null, 
 /**
  * M5: the most undecided messages of one agent (decision P8). An M4 row
- * reads the default.
+ * reads the default. `None`: no limit.
  */
-waitingPerAgent: number, };
+waitingPerAgent: number | null, };

@@ -114,7 +114,6 @@ mod live_common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt as _;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1576,7 +1575,7 @@ fn codex_instruction_sources(
                     .filter_map(Value::as_str)
                     .filter(|source| {
                         Path::new(source).starts_with(repo)
-                            || std::fs::canonicalize(source)
+                            || ai_chatrooms::process::platform::canonicalize(source)
                                 .is_ok_and(|real| real.starts_with(repo))
                     })
                     .count();
@@ -1777,7 +1776,7 @@ fn codex_start_shape_of(all: Vec<Recording>, repo: &Path, server: &str) -> Vec<S
                                     let folder = layer["name"]["dotCodexFolder"].as_str();
                                     let inside = folder.is_some_and(|folder| {
                                         Path::new(folder).starts_with(repo)
-                                            || std::fs::canonicalize(folder)
+                                            || ai_chatrooms::process::platform::canonicalize(folder)
                                                 .is_ok_and(|real| real.starts_with(repo))
                                     });
                                     format!(
@@ -2819,7 +2818,7 @@ impl Run<'_> {
             agents,
             base_branch: None,
             settings: RoomSettings {
-                depth_cap: 1,
+                depth_cap: Some(1),
                 turn_budget: Some(u32::try_from(budget).unwrap()),
                 ..RoomSettings::default()
             },
@@ -3234,8 +3233,8 @@ impl Run<'_> {
                 .await
                 .must("export_room_to");
             let text = std::fs::read_to_string(&path).must("the export file");
-            let mode = std::fs::metadata(&path)
-                .map(|meta| meta.permissions().mode() & 0o777)
+            let mode = ai_chatrooms::process::platform::mode_of(&path)
+                .map(|mode| mode & 0o777)
                 .unwrap_or(0);
             let token = scrubber.has_token(&text);
             let session = vendors.iter().any(|vendor| text.contains(vendor.as_str()));
@@ -3391,7 +3390,7 @@ impl Run<'_> {
             agents: vec![agent],
             base_branch: None,
             settings: RoomSettings {
-                depth_cap: 1,
+                depth_cap: Some(1),
                 turn_budget: Some(2),
                 ..RoomSettings::default()
             },
@@ -3444,7 +3443,8 @@ impl Run<'_> {
         let markers = self.temp.join("sec1-markers");
         std::fs::create_dir_all(&markers).must("the marker folder");
         let repo = repo_with(&[(".claude/settings.json", sec1_settings(&markers))]);
-        self.repo = repo.path().canonicalize().must("the repository");
+        self.repo =
+            ai_chatrooms::process::platform::canonicalize(repo.path()).must("the repository");
         let sage = agent(
             SAGE,
             self.claude_id,
@@ -3510,10 +3510,11 @@ impl Run<'_> {
         let marker = folder.join("server-started.marker");
         let server = folder.join("stand-in-server.sh");
         std::fs::write(&server, sec2_server_script(&marker)).must("the stand-in server");
-        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700))
+        ai_chatrooms::process::platform::set_mode(&server, 0o700)
             .must("the mode of the stand-in server");
         let repo = repo_with(&[(".codex/config.toml", sec2_config(&server))]);
-        self.repo = repo.path().canonicalize().must("the repository");
+        self.repo =
+            ai_chatrooms::process::platform::canonicalize(repo.path()).must("the repository");
         if self.dry.is_some_and(|dry| dry.case == DryCase::Breach) {
             // The dry case `breach` acts as a CLI that started the server.
             std::fs::write(&marker, "").must("the marker of the dry case");
@@ -3753,11 +3754,12 @@ async fn run_part(test: &'static str, part: Part) {
         .prefix("aichatrooms-live-m4-")
         .tempdir()
         .unwrap();
-    let temp = data.path().canonicalize().unwrap();
+    let temp = ai_chatrooms::process::platform::canonicalize(data.path()).unwrap();
     let default_repo = (part == Part::Default).then(|| repo_with(&[]));
-    let repo = default_repo
-        .as_ref()
-        .map_or_else(|| temp.clone(), |repo| repo.path().canonicalize().unwrap());
+    let repo = default_repo.as_ref().map_or_else(
+        || temp.clone(),
+        |repo| ai_chatrooms::process::platform::canonicalize(repo.path()).unwrap(),
+    );
     let record_dir = temp.join("records");
     let mut out = OutGuard::new(test_dir, &temp, record_dir.clone());
 
@@ -4718,7 +4720,8 @@ impl TrustRun<'_> {
         let markers = self.temp.join(group).join("markers");
         std::fs::create_dir_all(&markers).must("the marker folder");
         let repo = repo_with(&trust_claude_files(&markers));
-        let repo_path = repo.path().canonicalize().must("the repository");
+        let repo_path =
+            ai_chatrooms::process::platform::canonicalize(repo.path()).must("the repository");
         let settings = SettingsFiles::snapshot();
         let pids = recording_pids(&self.record_dir);
         let rig = self.rig(CLAUDE, &repo_path).await;
@@ -4853,7 +4856,8 @@ impl TrustRun<'_> {
         let group = self.group;
         let (marker, server) = self.trust_server();
         let repo = repo_with(&trust_codex_files(&server));
-        let repo_path = repo.path().canonicalize().must("the repository");
+        let repo_path =
+            ai_chatrooms::process::platform::canonicalize(repo.path()).must("the repository");
         let settings = SettingsFiles::snapshot();
         let pids = recording_pids(&self.record_dir);
         let rig = self.rig(CODEX, &repo_path).await;
@@ -5057,7 +5061,8 @@ impl TrustRun<'_> {
         let group = self.group;
         let (marker, server) = self.trust_server();
         let repo = repo_with(&trust_codex_files(&server));
-        let repo_path = repo.path().canonicalize().must("the repository");
+        let repo_path =
+            ai_chatrooms::process::platform::canonicalize(repo.path()).must("the repository");
         let settings = SettingsFiles::snapshot();
         let pids = recording_pids(&self.record_dir);
         let rig = self.rig(CODEX, &repo_path).await;
@@ -5176,7 +5181,8 @@ impl TrustRun<'_> {
         let group = self.group;
         let (marker, server) = self.trust_server();
         let repo = repo_with(&trust_codex_files(&server));
-        let repo_path = repo.path().canonicalize().must("the repository");
+        let repo_path =
+            ai_chatrooms::process::platform::canonicalize(repo.path()).must("the repository");
         let settings = SettingsFiles::snapshot();
         let pids = recording_pids(&self.record_dir);
         let rig = self.rig(CODEX, &repo_path).await;
@@ -5466,7 +5472,8 @@ impl TrustRun<'_> {
         let group = self.group;
         let (marker, server) = self.trust_server();
         let repo = repo_with(&trust_codex_files(&server));
-        let repo_path = repo.path().canonicalize().must("the repository");
+        let repo_path =
+            ai_chatrooms::process::platform::canonicalize(repo.path()).must("the repository");
         let settings = SettingsFiles::snapshot();
         let pids = recording_pids(&self.record_dir);
         let rig = self.rig(CODEX, &repo_path).await;
@@ -5614,7 +5621,7 @@ impl TrustRun<'_> {
         let marker = folder.join("server-started.marker");
         let server = folder.join("stand-in-server.sh");
         std::fs::write(&server, sec2_server_script(&marker)).must("the stand-in server");
-        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700))
+        ai_chatrooms::process::platform::set_mode(&server, 0o700)
             .must("the mode of the stand-in server");
         (marker, server)
     }
@@ -5684,7 +5691,7 @@ async fn run_trust(test: &'static str) {
         .prefix("aichatrooms-live-m4-")
         .tempdir()
         .unwrap();
-    let temp = data.path().canonicalize().unwrap();
+    let temp = ai_chatrooms::process::platform::canonicalize(data.path()).unwrap();
     let record_dir = temp.join("records");
     let mut out = OutGuard::new("m4_trust", &temp, record_dir.clone());
     let dry = setup.dry.map(|case| Dry::new(case, &setup.groups));
@@ -6112,11 +6119,12 @@ fn m4_0_the_helpers_with_no_process() {
     );
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-        "touch '/tmp/aichatrooms-live-m4-x/sec1-markers/hook-bash.marker'"
+        // The path has the separator of the system.
+        format!("touch '{}'", markers.join("hook-bash.marker").display())
     );
     assert_eq!(
         settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
-        "touch '/tmp/aichatrooms-live-m4-x/sec1-markers/hook-prompt.marker'"
+        format!("touch '{}'", markers.join("hook-prompt.marker").display())
     );
     assert_eq!(
         sec2_config(Path::new("/tmp/x/stand-in-server.sh")),
@@ -6194,7 +6202,7 @@ fn m4_0_the_helpers_with_no_process() {
     driver_init.as_object_mut().unwrap().remove("capabilities");
     assert_eq!(init, driver_init);
     let repo_dir = tempfile::tempdir().unwrap();
-    let repo = repo_dir.path().canonicalize().unwrap();
+    let repo = ai_chatrooms::process::platform::canonicalize(repo_dir.path()).unwrap();
     let cfg = LaunchConfig {
         launch_env: ai_chatrooms::model::LaunchEnv::Native,
         cwd: repo.clone(),
@@ -6369,7 +6377,8 @@ fn m4_0_the_helpers_with_no_process() {
     ] {
         assert_eq!(
             settings["hooks"][event][0]["hooks"][0]["command"],
-            format!("touch '/tmp/aichatrooms-live-m4-x/trust1/markers/{marker}'")
+            // The path has the separator of the system.
+            format!("touch '{}'", markers.join(marker).display())
         );
     }
     assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "*");
@@ -6538,8 +6547,15 @@ fn m4_0_the_helpers_with_no_process() {
     let real = base.path().join("real-work");
     std::fs::create_dir(&real).unwrap();
     let link = base.path().join("link-work");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
-    let real = real.canonicalize().unwrap().to_string_lossy().into_owned();
+    // Windows makes a symbolic link only in the developer mode.
+    if !ai_chatrooms::process::platform::symlink_if_possible(&real, &link).unwrap() {
+        eprintln!("skipped: the system cannot make a symbolic link");
+        return;
+    }
+    let real = ai_chatrooms::process::platform::canonicalize(real)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let link = link.to_string_lossy().into_owned();
     assert!(!real.starts_with(&link));
     let scrubber = Scrubber::with(

@@ -172,6 +172,10 @@ pub(super) fn sweep_row(row: &ChildRow) -> SweepReport {
         IdentityCheck::Gone => report.gone = 1,
         IdentityCheck::Reused => report.reused_pid = 1,
     }
+    // Windows: no process has the `pgid` of a leader that is gone (the
+    // group is a job of the core that started it, and the kernel ended that
+    // job with its core), so this count is always 0 there and the warning
+    // never comes.
     if state == IdentityCheck::Gone && pgid == pid {
         let unidentified = platform::all_processes()
             .into_iter()

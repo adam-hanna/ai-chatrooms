@@ -403,7 +403,7 @@ function MemberRow(
     provider: ProviderStatus | undefined;
     activity: MemberActivity | undefined;
     onRetry: (memberId: string) => Promise<boolean>;
-    turnLimit: number;
+    turnLimit: number | null;
     worktree: WorktreeRead | undefined;
     roomClosed: boolean;
     onRemove: (memberId: string) => Promise<void>;

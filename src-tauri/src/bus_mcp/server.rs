@@ -1817,10 +1817,13 @@ mod tests {
         let stream = connect_raw(bus.local_addr()).await;
         assert!(write_until_refused(stream, bad.repeat(100), Duration::from_secs(5)).await);
         // With a valid token: the answers fill the socket, and the idle
-        // limit closes the connection.
+        // limit closes the connection. The limit of the test is long: the
+        // loopback socket of Windows takes megabytes before a write waits,
+        // and each answer needs a read of the database, which is slow while
+        // each other test runs.
         let members = tool_request(&bus, &url, "members", json!({}));
         let stream = connect_raw(bus.local_addr()).await;
-        assert!(write_until_refused(stream, members.repeat(50), Duration::from_secs(20)).await);
+        assert!(write_until_refused(stream, members.repeat(50), Duration::from_secs(90)).await);
         bus.stop().await;
     }
 

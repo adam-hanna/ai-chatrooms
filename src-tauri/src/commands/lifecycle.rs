@@ -10,7 +10,7 @@ use std::path::Path;
 use tauri::State;
 
 use super::support::{hub_error, ready, store_error, supervisor_error};
-use super::worktrees::check_worktree_repo;
+use super::worktrees::check_stored_worktree_repo;
 use crate::error::{CommandError, ErrorKind};
 use crate::model::{
     AdoptSession, MemberId, MemberView, NewMember, ProviderId, RoomAction, RoomId, RoomPatch,
@@ -135,7 +135,7 @@ pub async fn add_member_with(
             .await
             .map_err(|error| store_error(COMMAND, error))?;
         if let Some(repo_path) = room.and_then(|room| room.repo_path) {
-            check_worktree_repo(core, COMMAND, &repo_path).await?;
+            check_stored_worktree_repo(core, COMMAND, &repo_path).await?;
         }
     }
     core.hub()

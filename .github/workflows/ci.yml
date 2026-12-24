@@ -27,7 +27,7 @@ env:
 # The Rust toolchain comes from rust-toolchain.toml. `rustup toolchain install`
 # with no argument installs the toolchain and the components in that file.
 #
-# Both jobs run `pnpm check:ci`: the same sequence as `pnpm check` on a
+# Each job runs `pnpm check:ci`: the same sequence as `pnpm check` on a
 # developer machine (scripts/check.mjs). It writes the bindings and compares
 # them with the commit, then runs each verification on that tree, then fails
 # when a step changed the tree. pnpm runs a script in the root of the tree.
@@ -66,6 +66,43 @@ jobs:
 
       - name: Build the app bundle
         run: pnpm bundle
+
+  # Windows (docs/windows.md). The runner image has Git for Windows, whose
+  # sh.exe runs the fake CLI scripts of the tests, and WebView2. The
+  # checkout has LF line endings (.gitattributes).
+  windows:
+    name: Windows (all checks and builds)
+    runs-on: windows-2025
+    # A step that hangs ends the job, not after the default of 6 hours. The
+    # Windows runner builds slower than the two others.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+        shell: bash
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      - name: Frontend build
+        run: pnpm build
+      - name: Rust build
+        run: pnpm build:rust
 
   linux:
     name: Linux (all checks and builds)

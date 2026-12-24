@@ -62,7 +62,7 @@ impl Fixture {
     /// A fixture whose git runner also gets these variables.
     async fn with_vars(extra: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::process::platform::canonicalize(dir.path()).unwrap();
         let home = root.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let global = root.join("gitconfig");
@@ -82,6 +82,14 @@ impl Fixture {
         .into_iter()
         .map(|(name, value)| (OsString::from(name), value))
         .collect();
+        let mut vars = vars;
+        if !platform::UNIX_PATHS {
+            // A `git` script of a test runs with the shell of Git for
+            // Windows. That shell expands braces and wildcards in the
+            // arguments that a Windows program gives it (`HEAD^{commit}`
+            // becomes `HEAD^commit`). This setting turns that off.
+            vars.insert("MSYS".into(), "noglob".into());
+        }
         let store = Store::open(&root.join(DATABASE_FILE)).await.unwrap();
         let manager = ProcessManager::without_watchdog(store.process_log());
         let git = runner(&vars, &manager, extra, None);
@@ -105,7 +113,7 @@ impl Fixture {
     fn real_git(&self) -> PathBuf {
         find_git(
             self.vars.get(OsStr::new("PATH")).map(OsString::as_os_str),
-            Path::new("/usr/bin/git"),
+            &platform::system_git(),
         )
         .expect("git for the tests")
     }
@@ -584,9 +592,12 @@ fn git_is_found_on_the_path_then_at_the_fallback() {
     platform::set_mode(&fallback, 0o755).unwrap();
     assert_eq!(find_git(None, &fallback), Some(fallback.clone()));
     let on_path = bin.join("git");
-    std::fs::write(&on_path, "#!/bin/sh\n").unwrap();
+    // No `#!` line yet: Windows has no permission bits, and a file with a
+    // `#!` line can start there.
+    std::fs::write(&on_path, "\n").unwrap();
     // A file that is not executable is skipped.
     assert_eq!(find_git(Some(&path_var), &fallback), Some(fallback.clone()));
+    std::fs::write(&on_path, "#!/bin/sh\n").unwrap();
     platform::set_mode(&on_path, 0o755).unwrap();
     assert_eq!(find_git(Some(&path_var), &fallback), Some(on_path));
 }
@@ -615,14 +626,39 @@ fn the_worktree_list_is_parsed() {
     assert_eq!(entries[2].branch, None);
     assert!(entries[2].prunable);
     assert!(!entries[1].prunable);
+    assert!(entries.iter().all(|entry| entry.locked.is_none()));
+}
+
+/// The lock of an entry and its reason: only the lock of an add that did not
+/// end has the reason "initializing".
+#[test]
+fn the_lock_of_a_worktree_entry_is_parsed() {
+    let text = "worktree /r\nHEAD abc\nbranch refs/heads/main\n\n\
+                worktree /r/a\nHEAD def\nbranch refs/heads/a\nlocked initializing\n\n\
+                worktree /r/b\nHEAD def\nbranch refs/heads/b\nlocked\n\n\
+                worktree /r/c\nHEAD def\nbranch refs/heads/c\nlocked a disk of the user\n";
+    let locks: Vec<Option<String>> = parse_worktree_list(text)
+        .into_iter()
+        .map(|entry| entry.locked)
+        .collect();
+    assert_eq!(
+        locks,
+        [
+            None,
+            Some("initializing".to_owned()),
+            Some(String::new()),
+            Some("a disk of the user".to_owned()),
+        ]
+    );
 }
 
 /// The paths of `git worktree list` of a repository.
-fn listed(f: &Fixture, repo: &Path) -> Vec<String> {
+fn listed(f: &Fixture, repo: &Path) -> Vec<PathBuf> {
+    // Paths, not texts: Git for Windows prints `/` between the parts.
     f.sh(repo, &["worktree", "list", "--porcelain"])
         .lines()
         .filter_map(|line| line.strip_prefix("worktree "))
-        .map(str::to_owned)
+        .map(PathBuf::from)
         .collect()
 }
 
@@ -652,19 +688,13 @@ async fn a_missing_worktree_of_the_user_stays_listed() {
     std::fs::remove_dir_all(&plan.path).unwrap();
     f.git.ensure(&plan, false).await.unwrap();
     assert_eq!(f.current_branch(&plan.path), plan.branch);
-    assert!(listed(&f, &repo).contains(&user_wt.to_string_lossy().into_owned()));
+    assert!(listed(&f, &repo).contains(&user_wt));
     // `remove` of a worktree whose folder is gone.
     std::fs::remove_dir_all(&plan.path).unwrap();
     f.git.remove(&plan, false).await.unwrap();
     let paths = listed(&f, &repo);
-    assert!(
-        paths.contains(&user_wt.to_string_lossy().into_owned()),
-        "{paths:?}"
-    );
-    assert!(
-        !paths.contains(&plan.path.to_string_lossy().into_owned()),
-        "{paths:?}"
-    );
+    assert!(paths.contains(&user_wt), "{paths:?}");
+    assert!(!paths.contains(&plan.path), "{paths:?}");
     assert!(f.branches(&repo).contains(&plan.branch));
 }
 
@@ -693,13 +723,7 @@ async fn a_link_in_the_folder_of_the_app_is_refused() {
     let repo = f.repo("repo");
     let outside = f.root.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    let status = std::process::Command::new("ln")
-        .arg("-s")
-        .arg(&outside)
-        .arg(repo.join(".aichatrooms"))
-        .status()
-        .unwrap();
-    assert!(status.success());
+    platform::dir_link(&outside, &repo.join(".aichatrooms")).unwrap();
     let plan = f.plan(&repo, "impl", None);
     assert_eq!(
         f.git.ensure(&plan, true).await,
@@ -828,7 +852,7 @@ async fn a_failed_add_leaves_no_branch_and_the_retry_works() {
         "{error:?}"
     );
     assert!(!f.branches(&repo).contains(&plan.branch));
-    assert!(!listed(&f, &repo).contains(&plan.path.to_string_lossy().into_owned()));
+    assert!(!listed(&f, &repo).contains(&plan.path));
     smudge(&f, &repo, "cat", true);
     // The retry is again a first start: the member has no session row.
     f.git.ensure(&plan, true).await.unwrap();
@@ -850,12 +874,54 @@ async fn an_add_over_its_limit_is_stopped_and_leaves_no_branch() {
         Err(WorktreeError::Timeout("worktree add"))
     );
     f.assert_each_run_ended().await;
+    // On Windows the stop ends git at once, with no time to clean up: git
+    // leaves its half-made worktree with a lock, and `undo_add` removes it.
     assert!(!f.branches(&repo).contains(&plan.branch));
-    assert!(!listed(&f, &repo).contains(&plan.path.to_string_lossy().into_owned()));
+    assert!(!listed(&f, &repo).contains(&plan.path));
     smudge(&f, &repo, "cat", true);
     // A half-made folder that git did not remove would give `PathTaken`.
     f.git.ensure(&plan, true).await.unwrap();
     assert_eq!(f.current_branch(&plan.path), plan.branch);
+}
+
+/// A name that the system keeps for a device gets a clear error before any
+/// git run (Windows; Unix has no such name).
+#[tokio::test]
+async fn a_device_name_of_the_system_is_refused_with_a_clear_text() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "nul", None);
+    let result = f.git.ensure(&plan, true).await;
+    if platform::is_reserved_file_name("nul") {
+        assert_eq!(result, Err(WorktreeError::ReservedName("nul".to_owned())));
+        assert!(!f.branches(&repo).contains(&plan.branch));
+        assert_eq!(f.assert_each_run_ended().await, 0);
+    } else {
+        result.unwrap();
+    }
+}
+
+/// A lock of the branch that another git holds stays. The add fails on it
+/// at once, and the undo of the add removes no lock that its own stopped
+/// git did not make.
+#[tokio::test]
+async fn a_branch_lock_of_another_git_stays() {
+    let f = Fixture::new().await;
+    let repo = f.repo("repo");
+    let plan = f.plan(&repo, "impl", None);
+    let mut lock = repo.join(".git").join("refs").join("heads");
+    lock.extend(plan.branch.split('/'));
+    let mut name = lock.into_os_string();
+    name.push(".lock");
+    let lock = PathBuf::from(name);
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    assert!(matches!(
+        f.git.ensure(&plan, true).await,
+        Err(WorktreeError::Git { .. })
+    ));
+    assert!(lock.is_file(), "the lock of another git is gone");
+    f.assert_each_run_ended().await;
 }
 
 #[tokio::test]
@@ -1017,9 +1083,10 @@ fn the_stub_git_of_macos_counts_as_no_git() {
 }
 
 /// Waits until the folder of the plan exists: `git worktree add` makes it
-/// before the checkout.
+/// before the checkout. The limit is long: on Windows the start of a process
+/// is slow when many tests start processes at the same time.
 async fn wait_for_folder(plan: &WorktreePlan) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
     while !plan.path.exists() {
         assert!(std::time::Instant::now() < deadline, "no worktree add");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1138,7 +1205,9 @@ impl Markers {
         )
         .unwrap();
         platform::set_mode(&path, 0o755).unwrap();
-        path.to_string_lossy().into_owned()
+        // git starts the program with a shell, which reads `\` as an escape
+        // character: a Windows path gets `/` between its parts.
+        path.to_string_lossy().replace('\\', "/")
     }
 
     /// A folder of hooks: each hook in `names` runs the marker `name`.
@@ -1193,13 +1262,29 @@ const HOOKS: &[&str] = &[
 /// `git status` must read the content of each file again (and runs the clean
 /// filter of each file whose attributes name one).
 fn touch_old(dir: &Path) {
-    let status = std::process::Command::new("find")
-        .arg(dir)
-        .args(["-path", "*/.git", "-prune", "-o", "-type", "f", "-exec"])
-        .args(["touch", "-t", "200001010000", "{}", "+"])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    // In Rust, not with `find` and `touch`: Windows has other programs with
+    // these names. A `.git` entry is not entered, and a link is not followed.
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(946_684_800);
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+        }
+    }
 }
 
 /// The probe of F1 of the review of #333: an agent replaces the `.git` file
@@ -1243,8 +1328,10 @@ async fn a_dot_git_folder_in_place_of_the_link_runs_nothing() {
     f.assert_each_run_ended().await;
 }
 
-/// A step that plants a hostile `.git` entry.
-type Plant = Box<dyn Fn()>;
+/// A step that plants a hostile `.git` entry. It returns `false` when the
+/// system cannot make that entry (Windows: no FIFO, and a symbolic link only
+/// with the developer mode).
+type Plant = Box<dyn Fn() -> bool>;
 
 /// A symbolic link at `.git`, a FIFO, and a `.git` file that points to the
 /// git folder of another worktree, of another repository, or to a folder
@@ -1264,37 +1351,67 @@ async fn a_dot_git_link_that_points_elsewhere_fails_closed() {
     let cases: Vec<(&str, Plant)> = vec![
         ("symbolic link", {
             let (dot_git, target) = (dot_git.clone(), other.path.join(".git"));
-            Box::new(move || platform::symlink(&target, &dot_git).unwrap())
+            Box::new(move || match platform::symlink(&target, &dot_git) {
+                Ok(()) => true,
+                Err(error) => {
+                    if platform::UNIX_PATHS {
+                        panic!("cannot make the link: {error}");
+                    }
+                    false
+                }
+            })
+        }),
+        // A link to a folder, in the form that each user can make (on
+        // Windows a junction).
+        ("symbolic link", {
+            let (dot_git, target) = (dot_git.clone(), repo.join(".git"));
+            Box::new(move || {
+                platform::dir_link(&target, &dot_git).unwrap();
+                true
+            })
         }),
         ("not a file", {
             let dot_git = dot_git.clone();
             Box::new(move || {
+                // Windows has no FIFO in a folder.
+                if !platform::UNIX_PROCESSES {
+                    return false;
+                }
                 let status = std::process::Command::new("mkfifo")
                     .arg(&dot_git)
                     .status()
                     .unwrap();
                 assert!(status.success());
+                true
             })
         }),
         ("does not point to its own git folder", {
             let dot_git = dot_git.clone();
-            Box::new(move || std::fs::write(&dot_git, &other_link).unwrap())
+            Box::new(move || {
+                std::fs::write(&dot_git, &other_link).unwrap();
+                true
+            })
         }),
         ("does not point to its own git folder", {
             let (dot_git, target) = (dot_git.clone(), elsewhere.join(".git"));
             Box::new(move || {
                 std::fs::write(&dot_git, format!("gitdir: {}\n", target.display())).unwrap();
+                true
             })
         }),
         ("does not point to its own git folder", {
             let (dot_git, target) = (dot_git.clone(), repo.join(".git/worktrees"));
             Box::new(move || {
                 std::fs::write(&dot_git, format!("gitdir: {}\n", target.display())).unwrap();
+                true
             })
         }),
         ("does not point to its own git folder", {
             let dot_git = dot_git.clone();
-            Box::new(move || std::fs::write(&dot_git, "not a link\n").unwrap())
+            Box::new(move || {
+                std::fs::write(&dot_git, "not a link\n").unwrap();
+                true
+            })
         }),
         // A git folder that is not in `<common dir>/worktrees/`, with a
         // `gitdir` file that points back to the `.git` file.
@@ -1304,12 +1421,26 @@ async fn a_dot_git_link_that_points_elsewhere_fails_closed() {
                 std::fs::create_dir_all(&fake).unwrap();
                 std::fs::write(fake.join("gitdir"), format!("{}\n", dot_git.display())).unwrap();
                 std::fs::write(&dot_git, format!("gitdir: {}\n", fake.display())).unwrap();
+                true
             })
         }),
     ];
+    // Windows removes a link to a folder as a folder.
+    let clear = |path: &Path| {
+        std::fs::remove_file(path)
+            .or_else(|_| std::fs::remove_dir(path))
+            .unwrap();
+    };
     for (reason, plant) in cases {
-        std::fs::remove_file(&dot_git).unwrap();
-        plant();
+        clear(&dot_git);
+        if !plant() {
+            if platform::UNIX_PATHS {
+                panic!("{reason}: not planted");
+            }
+            eprintln!("skipped on Windows: {reason}");
+            std::fs::write(&dot_git, &own).unwrap();
+            continue;
+        }
         for result in [
             f.git.status(&plan).await.map(|_| ()),
             f.git.ensure(&plan, false).await,
@@ -1325,7 +1456,7 @@ async fn a_dot_git_link_that_points_elsewhere_fails_closed() {
         assert!(plan.path.is_dir());
     }
     // The link of git again: each call works.
-    std::fs::remove_file(&dot_git).unwrap();
+    clear(&dot_git);
     std::fs::write(&dot_git, own).unwrap();
     assert_eq!(f.git.status(&plan).await.unwrap().dirty, Some(false));
     f.git.ensure(&plan, false).await.unwrap();
@@ -1478,9 +1609,12 @@ async fn no_call_fires_a_hook_or_the_fsmonitor_of_any_configuration() {
     let global = format!(
         "[core]\n\tfsmonitor = {}\n\thooksPath = {}\n[hook \"global\"]\n\tcommand = {}\n\tevent = post-checkout\n\tevent = reference-transaction\n",
         markers.program("global-fsmonitor", false),
+        // A configuration file reads `\` as an escape character: a Windows
+        // path gets `/` between its parts, as in `Markers::program`.
         markers
             .hooks("global-hooks", HOOKS, "global-hook")
-            .display(),
+            .to_string_lossy()
+            .replace('\\', "/"),
         markers.program("global-config-hook", false),
     );
     std::fs::write(f.root.join("gitconfig"), global).unwrap();
@@ -1793,10 +1927,14 @@ async fn a_git_run_gets_no_inherited_git_variable_and_no_relative_path() {
             .filter(|name| *name != "GIT_OPTIONAL_LOCKS")
             .collect();
         assert_eq!(names, expected, "{line}");
-        assert!(
-            std::env::split_paths(path).all(|dir| dir.is_absolute()),
-            "{path}"
-        );
+        // On Windows the shell of the script shows its `PATH` in its own
+        // form: folders that start with `/`, with `:` between them.
+        let absolute = if platform::UNIX_PATHS {
+            std::env::split_paths(path).all(|dir| dir.is_absolute())
+        } else {
+            path.split(':').all(|dir| dir.starts_with('/'))
+        };
+        assert!(absolute, "{path}");
     }
     assert!(lines > 8, "{log}");
     markers.assert_none_ran("an inherited variable ran a program");

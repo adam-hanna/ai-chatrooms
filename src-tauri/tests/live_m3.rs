@@ -379,18 +379,18 @@ const CODEX_TEXT: &str = "green lamp";
 /// file can hold allow rules that apply to the agents (decision 10).
 /// Returns the canonical path.
 fn check_owner_files(dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
-    let canonical = dir
-        .canonicalize()
+    let canonical = ai_chatrooms::process::platform::canonicalize(dir)
         .map_err(|_| format!("{ADOPT_DIR_VAR} names no folder"))?;
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .and_then(|root| root.canonicalize().ok());
+        .and_then(|root| ai_chatrooms::process::platform::canonicalize(root).ok());
     if repo_root.is_some_and(|root| canonical.starts_with(&root)) {
         return Err(format!(
             "{ADOPT_DIR_VAR} is inside the repository of the app"
         ));
     }
-    if let Some(home) = home.and_then(|home| home.canonicalize().ok())
+    if let Some(home) =
+        home.and_then(|home| ai_chatrooms::process::platform::canonicalize(home).ok())
         && home.starts_with(&canonical)
     {
         return Err(format!(
@@ -2742,8 +2742,6 @@ fn group_future<'a, 'b>(run: &'a mut Run<'b>, group: &str) -> GroupFuture<'a> {
 /// uses no scrubber of the machine (`Scrubber::get` runs `hostname`).
 #[test]
 fn m3_0_the_helpers_with_no_process() {
-    use std::os::unix::ffi::OsStringExt as _;
-
     // The plan and the cap.
     let full = plan_of(GROUPS);
     assert_eq!(
@@ -2800,7 +2798,15 @@ fn m3_0_the_helpers_with_no_process() {
         (EDIT_MODEL_VAR, os("c-model-2")),
     ];
     let owner = [
-        (ADOPT_DIR_VAR, os("/private/tmp/aichatrooms-adopt.abc")),
+        // An absolute path of the system.
+        (
+            ADOPT_DIR_VAR,
+            os(if ai_chatrooms::process::platform::UNIX_PATHS {
+                "/private/tmp/aichatrooms-adopt.abc"
+            } else {
+                r"C:\private\tmp\aichatrooms-adopt.abc"
+            }),
+        ),
         (ADOPT_CLAUDE_VAR, os("11111111-2222-3333-4444-555555555555")),
         (ADOPT_CODEX_VAR, os("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")),
     ];
@@ -2817,7 +2823,10 @@ fn m3_0_the_helpers_with_no_process() {
         assert!(setup_of(&env(&pairs)).is_err(), "{bad:?} is an error");
     }
     let mut pairs = all.clone();
-    pairs.push((GROUPS_VAR, OsString::from_vec(vec![b'a', 0xff])));
+    pairs.push((
+        GROUPS_VAR,
+        ai_chatrooms::process::platform::not_unicode_os_string(),
+    ));
     assert!(
         setup_of(&env(&pairs)).unwrap_err().contains("not Unicode"),
         "a value that is not Unicode is an error (#293)"
@@ -2883,7 +2892,10 @@ fn m3_0_the_helpers_with_no_process() {
     std::fs::write(folder.join(CLAUDE_FILE), format!("{CLAUDE_TEXT}\n")).unwrap();
     std::fs::write(folder.join(CODEX_FILE), CODEX_TEXT).unwrap();
     let canonical = check_owner_files(&folder, None).unwrap();
-    assert_eq!(canonical, folder.canonicalize().unwrap());
+    assert_eq!(
+        canonical,
+        ai_chatrooms::process::platform::canonicalize(&folder).unwrap()
+    );
     assert!(
         check_owner_files(&folder, Some(&folder)).is_err(),
         "not the home folder"
@@ -3277,7 +3289,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
     // The settings first: an error starts no process.
     let setup = setup_of(&|var| std::env::var_os(var)).unwrap_or_else(|error| fail(&error));
     let owner = setup.owner.clone().map(|owner| {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = live_common::user_home();
         let dir = check_owner_files(&owner.dir, home.as_deref()).unwrap_or_else(|e| fail(&e));
         if git(&dir, &["rev-parse", "--verify", "HEAD"]).is_none() {
             fail(&format!(
@@ -3326,7 +3338,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         .or_else(|| {
             own_repo
                 .as_ref()
-                .map(|repo| repo.path().canonicalize().unwrap())
+                .map(|repo| ai_chatrooms::process::platform::canonicalize(repo.path()).unwrap())
         })
         .unwrap();
     let record_dir = data.path().join("records");
@@ -3468,7 +3480,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
         )],
         base_branch: None,
         settings: RoomSettings {
-            depth_cap: 1,
+            depth_cap: Some(1),
             turn_budget: Some(u32::try_from(delivery_budget_of(&setup.groups)).unwrap()),
             ..RoomSettings::default()
         },

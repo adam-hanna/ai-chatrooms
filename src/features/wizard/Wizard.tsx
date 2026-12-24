@@ -34,7 +34,7 @@ import { BUILT_IN_DEFAULTS, withPolicy } from "../members/agentSettings";
 import { effortLabel } from "../members/memberText";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import { ROOM_SETTING_FIELDS } from "../roomSettings/form";
-import { SETTINGS_LIMITS } from "../roomSettings/limits";
+import { GuardrailField } from "../roomSettings/GuardrailField";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
 import { TemplateList } from "../templates/TemplateList";
 import { RepoTrustPanel } from "../trust/RepoTrust";
@@ -905,44 +905,20 @@ export function Wizard(props: WizardProps): JSX.Element {
                 Change them for this room here, or later in the room settings.
               </p>
               <div className="wizard-grid">
-                {ROOM_SETTING_FIELDS.map((field) => {
-                  const error = errors.settings[field.key];
-                  const range = SETTINGS_LIMITS[field.key];
-                  const fieldId = `${id}-setting-${field.key}`;
-                  return (
-                    <div className="wizard-field" key={field.key}>
-                      <label htmlFor={fieldId}>{field.label}</label>
-                      <input
-                        id={fieldId}
-                        // Text, not a number field: a number field gives an
-                        // empty value for a typo ("5oo"), and an empty turn
-                        // budget means "off". The check refuses the text.
-                        type="text"
-                        inputMode="numeric"
-                        autoComplete="off"
-                        value={draft.settings[field.key]}
-                        aria-invalid={error !== undefined}
-                        aria-describedby={`${fieldId}-hint${error !== undefined ? ` ${fieldId}-error` : ""}`}
-                        onChange={(event) => {
-                          const value = event.target.value;
-                          guardrailsChosen.current = true;
-                          setDraft((current) => ({
-                            ...current,
-                            settings: { ...current.settings, [field.key]: value },
-                          }));
-                        }}
-                      />
-                      <p className="hint" id={`${fieldId}-hint`}>
-                        {field.hint} {range.min} to {range.max}.
-                      </p>
-                      {error !== undefined && (
-                        <p className="field-error" id={`${fieldId}-error`}>
-                          {error}
-                        </p>
-                      )}
-                    </div>
-                  );
-                })}
+                {ROOM_SETTING_FIELDS.map((field) => (
+                  <GuardrailField
+                    key={field.key}
+                    field={field}
+                    fieldId={`${id}-setting-${field.key}`}
+                    className="wizard-field"
+                    draft={draft.settings}
+                    error={errors.settings[field.key]}
+                    onChange={(next) => {
+                      guardrailsChosen.current = true;
+                      setDraft((current) => ({ ...current, settings: next(current.settings) }));
+                    }}
+                  />
+                ))}
               </div>
             </details>
           </section>

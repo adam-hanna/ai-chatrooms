@@ -10,8 +10,8 @@
 //! - It reaches the real bus over HTTP with its own token, as a CLI does, and
 //!   allows each gate item (the default decision of the fake). A message of
 //!   an agent to another agent thus gets its delivery after one fake turn.
-//! - The CLI check of the provider runs the stand-in [`MODERATOR_CLI`]
-//!   (`/usr/bin/true`), never a real CLI. The fake has no required flag, so
+//! - The CLI check of the provider runs the stand-in [`moderator_cli`]
+//!   (`/usr/bin/true` on Unix), never a real CLI. The fake has no required flag, so
 //!   the check passes with no output.
 //!
 //! The live test of M5 (`live_m5`, issue 6.1) runs real moderators through
@@ -38,8 +38,11 @@ pub const LIVE_MODERATOR: &str = "live-moderator";
 pub const MODERATOR_NAME: &str = "moderator";
 
 /// The stand-in executable for the CLI check of [`LIVE_MODERATOR`] when the
-/// options check each CLI: it exits 0 and writes nothing.
-pub const MODERATOR_CLI: &str = "/usr/bin/true";
+/// options check each CLI: it exits 0 and writes nothing (`/usr/bin/true`
+/// on Unix, `true.exe` of Git for Windows on Windows).
+pub fn moderator_cli() -> PathBuf {
+    ai_chatrooms::process::platform::true_program()
+}
 
 /// The factory of the moderator provider, with its bus over HTTP. Keep the
 /// control until the core stops, or drop it: the fake works with no control.
@@ -68,15 +71,14 @@ pub fn moderator() -> NewModerator {
 
 /// `options` with the moderator provider: a catalog entry for it and for each
 /// provider of `fakes` (the fake providers of a dry run), and the path of its
-/// CLI ([`MODERATOR_CLI`]).
+/// CLI ([`moderator_cli`]).
 pub fn with_moderator(mut options: ProviderOptions, fakes: &[ProviderId]) -> ProviderOptions {
     let mut ids = fakes.to_vec();
     ids.push(ProviderId::from(LIVE_MODERATOR));
     options.catalog = ai_chatrooms::cli_env::test_catalog(&ids);
-    options.cli_paths.insert(
-        ProviderId::from(LIVE_MODERATOR),
-        PathBuf::from(MODERATOR_CLI),
-    );
+    options
+        .cli_paths
+        .insert(ProviderId::from(LIVE_MODERATOR), moderator_cli());
     options
 }
 

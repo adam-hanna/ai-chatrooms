@@ -8,7 +8,6 @@
 //! its own child process.
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -334,10 +333,7 @@ async fn a_second_start_asks_the_first_copy_for_the_focus() {
     })
     .await
     .unwrap();
-    let mode = std::fs::metadata(dir.path().join(FOCUS_FILE))
-        .unwrap()
-        .permissions()
-        .mode();
+    let mode = platform::mode_of(&dir.path().join(FOCUS_FILE)).unwrap();
     assert_eq!(mode & 0o777, 0o600);
     assert!(ask_focus(dir.path()).await);
     assert!(ask_focus(dir.path()).await);
@@ -352,11 +348,11 @@ async fn a_second_start_asks_the_first_copy_for_the_focus() {
 fn the_lock_file_is_private() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(LOCK_FILE);
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let mode = |path: &Path| platform::mode_of(path).unwrap() & 0o777;
     let lock = InstanceLock::acquire(dir.path()).unwrap();
     assert_eq!(mode(&path), 0o600);
     drop(lock);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    platform::set_mode(&path, 0o644).unwrap();
     let _lock = InstanceLock::acquire(dir.path()).unwrap();
     assert_eq!(mode(&path), 0o600);
 }
@@ -385,21 +381,24 @@ fn a_symbolic_link_in_place_of_the_lock_file_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("target");
     std::fs::write(&target, b"keep").unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    platform::set_mode(&target, 0o644).unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir(&data).unwrap();
-    std::os::unix::fs::symlink(&target, data.join(LOCK_FILE)).unwrap();
+    if !platform::symlink_if_possible(&target, &data.join(LOCK_FILE)).unwrap() {
+        eprintln!("skipped: this Windows cannot make a symbolic link");
+        return;
+    }
     assert!(matches!(
         InstanceLock::acquire(&data),
         Err(InstanceError::Io(_))
     ));
-    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    let mode = platform::mode_of(&target).unwrap();
     assert_eq!(mode & 0o777, 0o644);
     assert_eq!(std::fs::read(&target).unwrap(), b"keep");
 
     let missing = dir.path().join("missing");
     std::fs::remove_file(data.join(LOCK_FILE)).unwrap();
-    std::os::unix::fs::symlink(&missing, data.join(LOCK_FILE)).unwrap();
+    platform::symlink(&missing, &data.join(LOCK_FILE)).unwrap();
     assert!(matches!(
         InstanceLock::acquire(&data),
         Err(InstanceError::Io(_))
@@ -412,7 +411,7 @@ fn a_symbolic_link_in_place_of_the_lock_file_is_refused() {
 #[test]
 fn a_new_data_directory_is_private() {
     let dir = tempfile::tempdir().unwrap();
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let mode = |path: &Path| platform::mode_of(path).unwrap() & 0o777;
     let nested = dir.path().join("a").join("b");
     let lock = InstanceLock::acquire(&nested).unwrap();
     assert_eq!(mode(&nested), 0o700);
@@ -420,7 +419,7 @@ fn a_new_data_directory_is_private() {
     drop(lock);
     let shared = dir.path().join("shared");
     std::fs::create_dir(&shared).unwrap();
-    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    platform::set_mode(&shared, 0o755).unwrap();
     let _lock = InstanceLock::acquire(&shared).unwrap();
     assert_eq!(mode(&shared), 0o755);
 }

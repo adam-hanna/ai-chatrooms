@@ -841,7 +841,7 @@ impl ProviderService {
         executable_name: &str,
     ) -> (Result<Discovered, DiscoverError>, bool, Option<FoundBy>) {
         let path_var = self.env.get("PATH");
-        let home = self.env.get("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = self.env.home().map(PathBuf::from).unwrap_or_default();
         if let Some(path) = self.cli_paths.get(provider) {
             if !self.check_cli {
                 let found = Discovered {
@@ -1175,6 +1175,12 @@ async fn read_limited<R: tokio::io::AsyncRead + Unpin>(pipe: R) -> Result<Vec<u8
 async fn base_environment(probe: Probe) -> (BTreeMap<OsString, OsString>, Option<PathBuf>, bool) {
     match probe {
         Probe::Given(vars) => (vars, None, false),
+        // A system with no login shell (Windows): a program that the desktop
+        // starts has the environment of the user. This is not a failure.
+        Probe::LoginShell(_) if !platform::HAS_LOGIN_SHELL => {
+            tracing::info!("this system has no login shell: agents get the environment of the app");
+            (std::env::vars_os().collect(), None, false)
+        }
         Probe::LoginShell(options) => match probe_login_shell_with(&options).await {
             Ok((vars, report)) => {
                 tracing::info!(
@@ -1429,8 +1435,13 @@ mod tests {
             }
         }
 
+        /// The path of `relative` in the fixture. Each part of `relative`
+        /// (between `/`) is one component, so that the path has only the
+        /// separators of the system.
         fn path(&self, relative: &str) -> PathBuf {
-            self.dir.path().join(relative)
+            relative
+                .split('/')
+                .fold(self.dir.path().to_path_buf(), |path, part| path.join(part))
         }
 
         /// A shell script that stands in for a CLI. `--version` writes the
@@ -1799,7 +1810,17 @@ mod tests {
         assert!(seen.contains("AICHATROOMS_KEPT=1"), "{seen}");
         assert!(!seen.contains("AICHATROOMS_FAKE_API_KEY"), "{seen}");
         assert!(!seen.contains("SHLVL=3"), "{seen}");
-        assert_eq!(seen.lines().last(), Some("/"), "{seen}");
+        let cwd = seen.lines().last().unwrap_or_default();
+        if platform::UNIX_PATHS {
+            assert_eq!(cwd, "/", "{seen}");
+        } else {
+            // The root of a drive, as the shell of the script prints it: `/c`.
+            let mut letters = cwd.strip_prefix('/').unwrap_or_default().chars();
+            assert!(
+                letters.next().is_some_and(|c| c.is_ascii_alphabetic()) && letters.next().is_none(),
+                "{seen}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2620,7 +2641,9 @@ mod tests {
         let fixture = Fixture::new().await;
         let cli = fixture.fake_cli("chosen/any-name", FAKE_HELP);
         let plain = fixture.path("chosen/plain");
-        std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+        // No `#!` line: a system with no permission bits also sees that the
+        // file is not a program.
+        std::fs::write(&plain, "plain text\n").unwrap();
         let (provider, _) = fake(fixture.descriptor("p", "aichatrooms-absent-cli-325", &[], &[]));
         let id = ProviderId::from("p");
         let options = ProviderOptions {
@@ -2688,6 +2711,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_probe_sets_probe_failed_and_the_service_uses_the_environment_of_the_app() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let fixture = Fixture::new().await;
         let quiet = fixture.path("quiet-shell");
         std::fs::write(&quiet, "#!/bin/sh\nexit 0\n").unwrap();
@@ -2755,6 +2782,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_service_uses_the_login_shell_and_logs_no_value_of_the_environment() {
+        if !platform::HAS_LOGIN_SHELL {
+            eprintln!("skipped: Windows has no login shell");
+            return;
+        }
         let secret = "sk-INVALID-test";
         let fixture = Fixture::new().await;
         let home = RcHome::new(&format!(
@@ -2810,15 +2841,13 @@ mod tests {
         // that it can check that the stop ended it.
         let pid_file = fixture.path("yes.pid");
         let endless = fixture.path("bin/endless");
-        std::fs::write(
+        script(
             &endless,
-            format!(
-                "#!/bin/sh\n(/bin/sleep 1; exec /usr/bin/yes) &\necho $! > '{}'\nwait\n",
+            &format!(
+                "(/bin/sleep 1; exec /usr/bin/yes) &\npid_of $! > '{}'\nwait\n",
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        platform::set_mode(&endless, 0o755).unwrap();
+        );
         let begin = std::time::Instant::now();
         let run = fixture.run(&endless, &["--version"], &env, Duration::from_secs(10));
         let (result, (child, _started)) = tokio::join!(run, record_when_written(&pid_file));
@@ -2840,10 +2869,30 @@ mod tests {
         (started.record(pid), started)
     }
 
-    /// Writes an executable shell script.
+    /// Shell functions that print the pid that the system gives to the
+    /// process `$1` of the shell. On Unix that is `$1`. The shell of Git for
+    /// Windows has pids of its own, and `/proc/<pid>/winpid` holds the pid of
+    /// Windows.
+    ///
+    /// `program_pid_of` is for a background command (`$!`). The shell of Git
+    /// for Windows gives a new Windows process to each `exec`, so the
+    /// function first waits until the process runs its program and not the
+    /// shell any more. On Unix (no `exename` and no `winpid` file) it waits
+    /// for nothing.
+    const PID_FUNCTIONS: &str = concat!(
+        "pid_of() { cat \"/proc/$1/winpid\" 2>/dev/null || echo \"$1\"; }\n",
+        "program_pid_of() {\n",
+        "  while [ -e \"/proc/$1/winpid\" ] && ",
+        "[ \"$(cat \"/proc/$1/exename\" 2>/dev/null)\" = \"$(cat \"/proc/$$/exename\" 2>/dev/null)\" ]; ",
+        "do /bin/sleep 0.02; done\n",
+        "  pid_of \"$1\"\n",
+        "}\n",
+    );
+
+    /// Writes an executable shell script. It can use [`PID_FUNCTIONS`].
     fn script(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{PID_FUNCTIONS}{body}")).unwrap();
         platform::set_mode(path, 0o755).unwrap();
     }
 
@@ -2857,7 +2906,7 @@ mod tests {
         script(
             &cli,
             &format!(
-                "echo $$ > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'recorded 1.0'\n",
+                "pid_of $$ > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'recorded 1.0'\n",
                 pid_file.display(),
                 go.display()
             ),
@@ -2867,10 +2916,29 @@ mod tests {
             // The script writes its pid file before the spawner writes the pid
             // into the row, so wait for the row (with a time limit).
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            let (open, index) = loop {
+            let (open, index, leader) = loop {
                 let open = fixture.store.process_log().open_children().await.unwrap();
-                if let Some(index) = open.iter().position(|row| row.pid == Some(cli_process.pid)) {
-                    break (open, index);
+                // On Unix the recorded child is the script. On Windows the
+                // shell of Git starts through a wrapper program: the
+                // recorded child is the wrapper, and the script is a member
+                // of its group.
+                let leader = if platform::UNIX_PROCESSES {
+                    Some(cli_process)
+                } else {
+                    fixture
+                        .manager
+                        .live_children()
+                        .into_iter()
+                        .find(|child| {
+                            platform::group_members(&child.leader, child.pgid)
+                                .contains(&cli_process)
+                        })
+                        .map(|child| child.leader)
+                };
+                if let Some(leader) = leader
+                    && let Some(index) = open.iter().position(|row| row.pid == Some(leader.pid))
+                {
+                    break (open, index, leader);
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -2880,11 +2948,11 @@ mod tests {
             };
             let row = &open[index];
             assert_eq!(row.owner, "provider:p");
-            assert_eq!(row.started_at_us, Some(cli_process.started_at_us));
+            assert_eq!(row.started_at_us, Some(leader.started_at_us));
             let live = fixture.manager.live_children();
             assert!(
                 live.iter()
-                    .any(|child| child.owner == "provider:p" && child.leader == cli_process),
+                    .any(|child| child.owner == "provider:p" && child.leader == leader),
                 "{live:?}"
             );
             std::fs::write(&go, "").unwrap();
@@ -2912,7 +2980,7 @@ mod tests {
         script(
             &cli,
             &format!(
-                "/bin/sleep 45 &\necho $! > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'exits 1.0'\nexit 0\n",
+                "/bin/sleep 45 &\nprogram_pid_of $! > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'exits 1.0'\nexit 0\n",
                 pid_file.display(),
                 go.display()
             ),
@@ -2942,6 +3010,11 @@ mod tests {
     #[tokio::test]
     async fn a_cli_that_exits_while_a_process_outside_its_group_keeps_the_output_open_is_stopped_at_once()
      {
+        if !platform::UNIX_PROCESSES {
+            // The group is a job object, and no process can leave it.
+            eprintln!("skipped: Windows has no session, and no process leaves its group");
+            return;
+        }
         // A daemon in a session of its own (two forks and `setsid`) is not
         // in the group of the CLI, and it is not a descendant after the
         // forks. The run waits `PIPE_GRACE`, not the full limit.
@@ -3001,7 +3074,7 @@ mod tests {
             script(
                 &wrapper,
                 &format!(
-                    "/bin/sleep 600 &\necho $! > '{}'\nwait\n",
+                    "/bin/sleep 600 &\nprogram_pid_of $! > '{}'\nwait\n",
                     pid_file.display()
                 ),
             );
@@ -3094,7 +3167,7 @@ mod tests {
         script(
             &cli,
             &format!(
-                "/bin/sleep 30 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'helper 1.0'\n",
+                "/bin/sleep 30 </dev/null >/dev/null 2>&1 &\nprogram_pid_of $! > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\necho 'helper 1.0'\n",
                 pid_file.display(),
                 go.display()
             ),

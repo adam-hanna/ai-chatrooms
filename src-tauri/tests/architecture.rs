@@ -16,7 +16,8 @@
 //!    so prose such as "cannot insert into rooms" is not a hit.
 //!    To keep prose out, it also needs the word that SQL puts after the table
 //!    (`docs/design.md`, section 3.2, lists the forms and the known hits).
-//! 3. Platform-specific code occurs only in `process/platform.rs`: the keyword
+//! 3. Platform-specific code occurs only in `process/platform.rs` and in the
+//!    system files in `process/platform/` (`unix.rs`, `windows.rs`): the keyword
 //!    `unsafe`, the words `target_os`, `target_family` and `target_vendor`, a
 //!    `#[cfg]`, `#![cfg]`, `#[cfg_attr]` or `cfg!` with `unix` or `windows`
 //!    up to its closing bracket, a `cfg_select!` with `unix` or `windows` in
@@ -99,8 +100,18 @@ fn supervisor_deletes(source: &str, allowed: Option<&str>) -> Vec<usize> {
         .collect()
 }
 
-/// The only file with platform-specific process code.
+/// The file with the shared platform types. It selects the system file.
 const PLATFORM_FILE: &str = "process/platform.rs";
+
+/// The directory of the system files (`unix.rs`, `windows.rs`). Only
+/// [`PLATFORM_FILE`] and the files in this directory have platform-specific
+/// code.
+const PLATFORM_DIR: &str = "process/platform/";
+
+/// Tells if `file` may have platform-specific code.
+fn is_platform_file(file: &str) -> bool {
+    file == PLATFORM_FILE || file.starts_with(PLATFORM_DIR)
+}
 
 /// The only directory that may use the test seams of rule 4 outside tests.
 const SEAM_DIR: &str = "cli_env/";
@@ -933,9 +944,22 @@ fn only_process_platform_rs_has_platform_code() {
         !platform_code(&platform.1).is_empty(),
         "the check finds the platform code in {PLATFORM_FILE}"
     );
+    // Each system file exists and has platform code: a system file with no
+    // such code is in the wrong place.
+    for system in ["unix.rs", "windows.rs"] {
+        let name = format!("{PLATFORM_DIR}{system}");
+        let (_, source) = files
+            .iter()
+            .find(|(file, _)| *file == name)
+            .unwrap_or_else(|| panic!("{name} exists"));
+        assert!(
+            !platform_code(source).is_empty(),
+            "the check finds the platform code in {name}"
+        );
+    }
     let mut errors = Vec::new();
     for (file, source) in &files {
-        if file == PLATFORM_FILE {
+        if is_platform_file(file) {
             continue;
         }
         for line in platform_code(source) {
@@ -944,7 +968,7 @@ fn only_process_platform_rs_has_platform_code() {
     }
     assert!(
         errors.is_empty(),
-        "platform-specific code outside {PLATFORM_FILE} (docs/design.md, section 1):\n{}",
+        "platform-specific code outside {PLATFORM_FILE} and {PLATFORM_DIR} (docs/design.md, section 1):\n{}",
         errors.join("\n")
     );
 }

@@ -22,7 +22,6 @@ mod common;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +48,7 @@ use ai_chatrooms::model::{
     NewRoom, PermissionPreset, ProviderId, ProviderSettings, RoomEventKind, RoomId, RoomSettings,
     Route,
 };
-use ai_chatrooms::process::{ProcessManager, ProcessSpawner};
+use ai_chatrooms::process::{ProcessManager, ProcessSpawner, platform};
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use common::{Sink, WAIT, eventually};
@@ -102,7 +101,7 @@ fn fake_codex() -> PathBuf {
 
 fn write_script(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    platform::set_mode(path, 0o755).unwrap();
 }
 
 /// A provider service with the real Claude and Codex factories and the

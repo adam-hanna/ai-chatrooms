@@ -964,7 +964,13 @@ impl Hub {
         let depth = self.sender_depth(&sender).await?;
         // The depth cap (PRD 7.5), after rules 3 and 4: the message is
         // stored with no delivery.
-        let capped = cap_applies(&routing) && guardrails::depth_capped(depth, &room.settings);
+        // `Some(cap)` only for a capped message: with no cap (issue #447),
+        // no message is capped.
+        let cap = room
+            .settings
+            .depth_cap
+            .filter(|_| cap_applies(&routing) && guardrails::depth_capped(depth, &room.settings));
+        let capped = cap.is_some();
         if capped {
             routing.recipients.clear();
             routing.routing_state = RoutingState::Capped;
@@ -1024,11 +1030,11 @@ impl Hub {
                 &message,
                 Vec::new(),
             )));
-        if capped {
+        if let Some(cap) = cap {
             let kind = RoomEventKind::DepthCapped {
                 seq: message.seq,
                 depth,
-                cap: room.settings.depth_cap,
+                cap,
             };
             if let Err(error) = self.room_event(&room.id, kind, &mut after).await {
                 tracing::warn!(room = %room.id, seq = message.seq, %error, "cannot write the room event of the depth cap");
@@ -1310,14 +1316,15 @@ impl Hub {
                     .status
                     .hold
                     .is_none_or(|old| old.reason != HoldReason::TurnLimit);
-                if first {
-                    // M5 (`docs/design-m5.md`, section 16): the moderator has
-                    // its own limit.
-                    let limit = if member.is_moderator {
-                        room.settings.moderator_turns_per_hour
-                    } else {
-                        room.settings.turns_per_agent_per_hour
-                    };
+                // M5 (`docs/design-m5.md`, section 16): the moderator has
+                // its own limit. Issue #447: the gate gives no `TurnLimit`
+                // hold with no limit, so `None` adds no event.
+                let limit = if member.is_moderator {
+                    room.settings.moderator_turns_per_hour
+                } else {
+                    room.settings.turns_per_agent_per_hour
+                };
+                if first && let Some(limit) = limit {
                     let kind = RoomEventKind::TurnLimitHit {
                         member: member.id.clone(),
                         limit,
@@ -3223,6 +3230,17 @@ mod tests {
         hub.deadlines.insert((500, room.id.clone(), 1));
         let (handle, rx) = HubHandle::channel(8);
         let task = tokio::spawn(hub.run(rx));
+        // The hub reads the database before its loop. On a slow system that
+        // takes more than 100 ms, so wait for the first wait of the loop,
+        // and then give the loop the time to spin.
+        let started = std::time::Instant::now();
+        while clock.due_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the loop did not wait for the due deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(
             clock.due_waits.load(std::sync::atomic::Ordering::SeqCst),

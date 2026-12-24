@@ -49,6 +49,7 @@ use ai_chatrooms::model::{
     CatchUp, CatchUpKind, DecisionDraft, NewAgent, NewMember, PauseReason, RoomAction, RoomPatch,
     TemplateId,
 };
+use ai_chatrooms::process::platform;
 use ai_chatrooms::state::{self, Core, CoreParts, CoreState};
 use ai_chatrooms::store::{self, HubWriter, InputOutcome, NewMessage, Store, StoreError};
 use ai_chatrooms::supervisor::{SupervisorCommand, SupervisorError, supervisor_channel};
@@ -1540,6 +1541,9 @@ fn a_worktree_needs_a_git_repository_before_the_hub_gets_the_agent() {
             catch_up: CatchUp::default(),
             adopt: None,
         };
+        // On Windows `/repo` is not an absolute path. The hub does not
+        // check the stored path of a room again, so the command refuses it
+        // with the same text.
         let error = commands::add_member_with(core, RoomId::from(ROOM), member(true))
             .await
             .unwrap_err();
@@ -1584,7 +1588,7 @@ fn isolated_git_vars(root: &Path) -> BTreeMap<std::ffi::OsString, std::ffi::OsSt
 #[test]
 fn a_worktree_is_accepted_only_in_the_top_level_folder_of_a_real_repository() {
     let scratch = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(scratch.path()).unwrap();
+    let root = ai_chatrooms::process::platform::canonicalize(scratch.path()).unwrap();
     let vars = isolated_git_vars(&root);
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -1611,10 +1615,10 @@ fn a_worktree_is_accepted_only_in_the_top_level_folder_of_a_real_repository() {
         commands::create_room_with(core, spec_at(&repo, "top"))
             .await
             .unwrap();
-        #[cfg(unix)]
+        let link = root.join("link");
+        // A link to a folder: on Windows a junction, which each user can make.
+        platform::dir_link(&repo, &link).unwrap();
         {
-            let link = root.join("link");
-            std::os::unix::fs::symlink(&repo, &link).unwrap();
             commands::create_room_with(core, spec_at(&link, "link"))
                 .await
                 .unwrap();
@@ -1721,6 +1725,46 @@ fn the_m4_settings_commands_read_back_what_they_write() {
         harness.invoke("get_room_defaults", json!({})).unwrap(),
         written
     );
+    // Issue #447: `null` is no limit, for each count limit, and it reads
+    // back. A negative number (also -1) is no value of the type: Tauri
+    // refuses the arguments before the command runs, and nothing is written.
+    let mut unlimited = written.clone();
+    for key in [
+        "depthCap",
+        "turnsPerAgentPerHour",
+        "concurrentTurns",
+        "turnBudget",
+        "moderatorTurnsPerHour",
+        "waitingPerAgent",
+    ] {
+        unlimited[key] = serde_json::Value::Null;
+        for negative in [-1, -2] {
+            let mut bad = written.clone();
+            bad[key] = json!(negative);
+            let error = harness
+                .invoke("set_room_defaults", json!({ "settings": bad }))
+                .unwrap_err();
+            let text = error.as_str().unwrap_or_default();
+            assert!(
+                text.starts_with("invalid args `settings`"),
+                "{key} {negative}: {error}"
+            );
+            assert_eq!(
+                harness.invoke("get_room_defaults", json!({})).unwrap(),
+                written
+            );
+        }
+    }
+    harness
+        .invoke("set_room_defaults", json!({ "settings": unlimited }))
+        .unwrap();
+    assert_eq!(
+        harness.invoke("get_room_defaults", json!({})).unwrap(),
+        unlimited
+    );
+    harness
+        .invoke("set_room_defaults", valid_args("set_room_defaults"))
+        .unwrap();
     let mut bad = written.clone();
     bad["depthCap"] = json!(0);
     let error = harness
@@ -1739,7 +1783,7 @@ fn the_m4_settings_commands_read_back_what_they_write() {
                 .core
                 .store()
                 .set_room_defaults(&ai_chatrooms::model::RoomSettings {
-                    depth_cap: 0,
+                    depth_cap: Some(0),
                     ..Default::default()
                 }),
         )

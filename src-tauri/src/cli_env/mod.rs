@@ -186,6 +186,14 @@ impl AgentEnv {
         self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
     }
 
+    /// The home directory of the user: `HOME`, else the variable of the
+    /// system for it (`platform::PROFILE_VARIABLE`). `None` when neither is
+    /// set, or the value is empty.
+    pub fn home(&self) -> Option<&OsStr> {
+        let non_empty = |name: &str| self.get(name).filter(|value| !value.is_empty());
+        non_empty("HOME").or_else(|| crate::process::platform::PROFILE_VARIABLE.and_then(non_empty))
+    }
+
     /// Each variable, in the order of the names.
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
         self.vars

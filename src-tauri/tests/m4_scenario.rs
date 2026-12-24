@@ -441,7 +441,7 @@ impl Harness {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         // The real path, so that each path that the core compares is equal.
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
         let data = root.join("data");
         std::fs::create_dir_all(&data).unwrap();
         let git_env = git_env(&root);
@@ -1015,7 +1015,7 @@ async fn m4_scenario() {
         .unwrap();
     assert_eq!(get_agent_defaults_with(&core).await.unwrap(), defaults);
     let room_defaults = RoomSettings {
-        depth_cap: 5,
+        depth_cap: Some(5),
         ..RoomSettings::default()
     };
     set_room_defaults_with(&core, room_defaults).await.unwrap();
@@ -1079,7 +1079,7 @@ async fn m4_scenario() {
     };
     set_agent_defaults_with(&core, new_defaults).await.unwrap();
     let new_room_defaults = RoomSettings {
-        depth_cap: 7,
+        depth_cap: Some(7),
         ..RoomSettings::default()
     };
     set_room_defaults_with(&core, new_room_defaults)

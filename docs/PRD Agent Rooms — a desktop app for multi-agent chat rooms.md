@@ -302,6 +302,8 @@ Gemini CLI and the generic ACP driver are not part of the current scope. The own
 
 Windows is not part of v1. These notes keep the design work done so far. They are not v1 requirements, and no milestone in section 13 tests them.
 
+**Change of 23 December 2026 (owner request).** Native Windows is built: the app, the process cleanup with job objects, the CLI discovery and the private files (`docs/windows.md`). It is not a release target of v1, and no milestone in section 13 tests it. The points below stay open where `docs/windows.md` does not close them: the launch environment `wsl:<distro>`, the path translation, the bus networking for WSL, the adopted sessions of WSL, the spikes on Windows, and a tested graceful stop (the app ends a CLI on Windows with no graceful signal).
+
 - **Launch environments.** Coding CLIs on Windows often live in WSL, so on Windows an agent runs natively or inside a WSL distro. `launch_env` gets a second form, `wsl:<distro>`. It spawns `wsl.exe -d <distro> --cd <path> -- <cli> <args>` and talks to it over the same stdio pipes. The agent form (section 11.6), the settings defaults (section 11.8) and flow F1 get a Launch environment select: Native, or one entry per installed WSL distro.
 - **Path translation.** The core translates paths between Windows and WSL forms when it passes a working directory or a worktree path.
 - **Process cleanup.** Use a job object so that orphans cannot survive a crash of the core. Keep the startup sweep.
@@ -747,6 +749,8 @@ Reply with the send tool. If no reply is needed, end your turn without sending.
 ### 7.5 Guardrails
 
 All limits are per room, editable in room settings, with these defaults.
+
+The user can set each count limit to "No limit" (issue #447): the depth cap, the turns per agent per hour, the moderator turns per hour, the concurrent turns per room, the room turn budget and the waiting messages per agent. With no limit, the guardrail never holds, and agents can use the subscription with no stop from that guardrail. The UI shows "Unlimited" for such a limit. The defaults of a new room do not change. The time limits (the duplicate send window and the gate wait) and the size limits of the app always have a value.
 
 | Guardrail | Default | Effect when hit |
 | --- | --- | --- |

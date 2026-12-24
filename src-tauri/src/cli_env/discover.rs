@@ -14,9 +14,6 @@ use std::path::{Path, PathBuf};
 use super::{DiscoverError, Discovered, FoundBy};
 use crate::process::platform;
 
-/// The directories of the fallback list after `~/.local/bin`.
-const SYSTEM_FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
-
 /// The prefix of the override variable.
 const OVERRIDE_PREFIX: &str = "AICHATROOMS_CLI_";
 
@@ -100,24 +97,24 @@ fn expand_home(path: &Path, home: &Path) -> PathBuf {
 /// The first executable file with this name in the absolute directories of
 /// `path_var`.
 fn on_path(executable_name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let names = platform::executable_names(executable_name);
     std::env::split_paths(path_var?)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(executable_name))
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| platform::is_executable_file(candidate))
 }
 
 /// The fallback list for a CLI, in order.
 fn fallback_paths(executable_name: &str, home: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
+    let mut dirs = Vec::new();
     if home.is_absolute() {
-        paths.push(home.join(".local/bin").join(executable_name));
+        dirs.push(home.join(".local").join("bin"));
     }
-    paths.extend(
-        SYSTEM_FALLBACK_DIRS
-            .iter()
-            .map(|dir| Path::new(dir).join(executable_name)),
-    );
-    paths
+    dirs.extend(platform::cli_fallback_dirs());
+    let names = platform::executable_names(executable_name);
+    dirs.iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -239,14 +236,28 @@ mod tests {
                 found(&fallback, FoundBy::Fallback)
             );
         }
-        assert_eq!(
-            fallback_paths(NAME, &home),
-            [
-                home.join(".local/bin").join(NAME),
-                Path::new("/opt/homebrew/bin").join(NAME),
-                Path::new("/usr/local/bin").join(NAME),
-            ]
-        );
+        let paths = fallback_paths(NAME, &home);
+        if platform::UNIX_PATHS {
+            assert_eq!(
+                paths,
+                [
+                    home.join(".local/bin").join(NAME),
+                    Path::new("/opt/homebrew/bin").join(NAME),
+                    Path::new("/usr/local/bin").join(NAME),
+                ]
+            );
+        }
+        // On each system: `~/.local/bin` first, with each executable name,
+        // then the directories of the system, in order.
+        let names = platform::executable_names(NAME);
+        let dirs = std::iter::once(home.join(".local").join("bin"))
+            .chain(platform::cli_fallback_dirs())
+            .collect::<Vec<_>>();
+        let expected: Vec<PathBuf> = dirs
+            .iter()
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .collect();
+        assert_eq!(paths, expected);
     }
 
     #[test]
@@ -278,7 +289,10 @@ mod tests {
     #[test]
     fn a_directory_and_a_file_that_is_not_executable_are_not_hits() {
         let tree = Tree::new();
-        tree.file(&format!("plain/{NAME}"), 0o644);
+        // No `#!` line: a system with no permission bits also sees that the
+        // file is not a program.
+        let plain = tree.file(&format!("plain/{NAME}"), 0o644);
+        std::fs::write(&plain, "plain text\n").unwrap();
         std::fs::create_dir_all(tree.root().join("dirs").join(NAME)).unwrap();
         let home = tree.root().join("home");
         std::fs::create_dir_all(home.join(".local/bin").join(NAME)).unwrap();
@@ -321,7 +335,10 @@ mod tests {
         let target = tree.exe("versions/1.0.0");
         std::fs::create_dir_all(tree.root().join("bin")).unwrap();
         let link = tree.root().join("bin").join(NAME);
-        platform::symlink(&target, &link).unwrap();
+        if !platform::symlink_if_possible(&target, &link).unwrap() {
+            eprintln!("skipped: this Windows cannot make a symbolic link to a file");
+            return;
+        }
         assert_eq!(
             discover(
                 NAME,
@@ -341,12 +358,17 @@ mod tests {
                 NAME,
                 None,
                 None,
-                Some(OsStr::new(".:bin")),
+                Some(&std::env::join_paths([".", "bin"]).unwrap()),
                 Path::new("home")
             ),
             Err(DiscoverError::NotFound)
         );
-        assert_eq!(fallback_paths(NAME, Path::new("")).len(), 2);
+        // Only the directories of the system are left.
+        let system = platform::cli_fallback_dirs().len() * platform::executable_names(NAME).len();
+        if platform::UNIX_PATHS {
+            assert_eq!(system, 2);
+        }
+        assert_eq!(fallback_paths(NAME, Path::new("")).len(), system);
     }
 
     #[test]
@@ -373,6 +395,10 @@ mod tests {
         let owner_only = tree.file(&format!("owner/{NAME}"), 0o700);
         assert!(platform::is_executable_file(&owner_only));
         let group_only = tree.file(&format!("group/{NAME}"), 0o670);
+        if platform::mode_of(&group_only).unwrap() != 0o670 {
+            eprintln!("skipped: this system has no permission bits");
+            return;
+        }
         assert!(!platform::is_executable_file(&group_only));
     }
 

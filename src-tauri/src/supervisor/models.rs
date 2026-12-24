@@ -291,6 +291,7 @@ mod tests {
     use crate::events::{EventSink, RecordingSink};
     use crate::hub::HubHandle;
     use crate::model::{Effort, PermissionId, PermissionPreset, SessionId, TurnId};
+    use crate::process::platform;
     use crate::process::{ChildSpec, GracefulSignal, ManagedChild, ProcessManager, ProcessSpawner};
     use crate::store::Store;
     use crate::supervisor::actor::{Limits, ManualClock};
@@ -410,12 +411,22 @@ mod tests {
         }
 
         async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
+            // A system with no `/bin/sleep` (Windows) runs the `sleep` of
+            // its POSIX shell.
+            let (program, args) = if platform::UNIX_PATHS {
+                ("/bin/sleep".into(), vec!["600".into()])
+            } else {
+                (
+                    platform::posix_shell().expect("a POSIX shell"),
+                    vec!["-c".into(), "/bin/sleep 600".into()],
+                )
+            };
             let child = ctx
                 .spawner
                 .spawn(ChildSpec {
                     owner: ctx.member.to_string(),
-                    program: "/bin/sleep".into(),
-                    args: vec!["600".into()],
+                    program,
+                    args,
                     env: ctx.env,
                     extra_env: Vec::new(),
                     cwd: ctx.scratch_dir,
@@ -784,6 +795,10 @@ mod tests {
     /// `true` when the process runs. `ps` reads it, so that the test needs
     /// no `unsafe`.
     fn process_runs(pid: u32) -> bool {
+        if !platform::UNIX_PROCESSES {
+            // Windows has no `ps`. A process that exited has no facts.
+            return platform::facts(pid).is_some();
+        }
         let output = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
             .output()

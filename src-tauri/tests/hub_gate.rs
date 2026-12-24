@@ -163,7 +163,7 @@ fn new_agent(name: &str) -> NewAgent {
 fn open_settings() -> RoomSettings {
     RoomSettings {
         duplicate_window_secs: 0,
-        waiting_per_agent: 50,
+        waiting_per_agent: Some(50),
         ..RoomSettings::default()
     }
 }
@@ -1023,7 +1023,7 @@ async fn the_moderator_is_a_target_of_the_human_and_not_of_its_own_allow() {
 #[tokio::test]
 async fn a_decision_notice_is_one_deeper_and_is_not_capped() {
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..open_settings()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;
@@ -1416,7 +1416,7 @@ async fn reopen_arms_the_deadline_of_each_waiting_message() {
 #[tokio::test]
 async fn continue_of_a_message_to_nobody_restarts_the_time_limit() {
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..open_settings()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;
@@ -1761,7 +1761,7 @@ async fn capped(h: &Harness, to: &[&str]) -> Seq {
 #[tokio::test]
 async fn continue_of_a_gated_message_delivers_it_as_a_decision_of_the_human() {
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..open_settings()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;
@@ -1797,7 +1797,7 @@ async fn continue_of_a_gated_message_delivers_it_as_a_decision_of_the_human() {
 #[tokio::test]
 async fn continue_is_refused_while_an_earlier_message_of_the_sender_waits() {
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..open_settings()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;
@@ -1832,7 +1832,7 @@ async fn continue_is_refused_while_an_earlier_message_of_the_sender_waits() {
 #[tokio::test]
 async fn continue_of_a_capped_message_of_rule_7_is_the_allow_of_the_human() {
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..open_settings()
     };
     let h = Harness::unmoderated(&["a", "b"], settings).await;
@@ -1890,7 +1890,7 @@ async fn continue_of_a_capped_message_of_rule_7_is_the_allow_of_the_human() {
 #[tokio::test]
 async fn continue_of_a_message_to_nobody_puts_it_at_the_gate() {
     let settings = RoomSettings {
-        depth_cap: 1,
+        depth_cap: Some(1),
         ..open_settings()
     };
     let h = Harness::moderated(&["a", "b"], settings).await;

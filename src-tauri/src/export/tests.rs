@@ -729,6 +729,31 @@ fn block_of(text: &str, seq: i64) -> &str {
     &text[start..end]
 }
 
+/// Issue #447: the export keeps a limit with no value. The JSON has `null`,
+/// and the Markdown says "unlimited".
+#[test]
+fn the_export_keeps_a_limit_with_no_value() {
+    let mut export = export();
+    export.room.settings = crate::model::RoomSettings {
+        depth_cap: None,
+        turns_per_agent_per_hour: None,
+        ..crate::model::RoomSettings::default()
+    };
+    let pages = vec![vec![turn_with_each_kind("t1", "m-impl")]];
+    let json: Value = serde_json::from_str(&render(ExportFormat::Json, &export, &pages)).unwrap();
+    assert!(json["room"]["settings"]["depthCap"].is_null());
+    assert!(json["room"]["settings"]["turnsPerAgentPerHour"].is_null());
+    assert_eq!(json["room"]["settings"]["concurrentTurns"], 3);
+    let text = render(ExportFormat::Markdown, &export, &pages);
+    assert!(
+        text.contains(
+            "- Guardrails: depth cap unlimited, unlimited turns for each agent in an hour, 3 \
+             concurrent turns, turn budget unlimited,"
+        ),
+        "{text}"
+    );
+}
+
 /// `docs/design-m5.md`, section 12.1: a reader of the Markdown file follows
 /// each gate decision with no app. The decision line is in the block of its
 /// message, with the decider, the action, the targets, the reason and the

@@ -43,6 +43,13 @@ describe("holdText", () => {
     );
   });
 
+  test("issue #447: a hold with no limit now names no count", () => {
+    expect(holdText({ reason: "turn_limit", until: AT_1405 }, null, NOW)).toBe(
+      "Held until 14:05: the turn limit",
+    );
+    expect(holdText({ reason: "turn_limit", until: null }, null, NOW)).toBe("Held: the turn limit");
+  });
+
   test("a time on another day also gives the date", () => {
     expect(holdText({ reason: "rate_limited", until: NEXT_DAY }, 30, NOW)).toBe(
       "Rate limited, next try at Dec 11, 09:00",

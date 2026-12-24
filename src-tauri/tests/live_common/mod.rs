@@ -29,7 +29,6 @@ pub mod stand_in_bus;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,6 +137,35 @@ pub fn provider_options(extra: &[(&str, &str)]) -> ProviderOptions {
     }
 }
 
+/// The value of the variable `name` of `env`. On a system whose variable
+/// names ignore the case (Windows: `Path`), each case of the name matches.
+pub fn env_value<'a>(env: &'a BTreeMap<OsString, OsString>, name: &str) -> Option<&'a OsString> {
+    env.get(&OsString::from(name)).or_else(|| {
+        let wanted = platform::normalize_env_name(OsString::from(name));
+        env.iter()
+            .find(|(key, _)| platform::normalize_env_name((*key).clone()) == wanted)
+            .map(|(_, value)| value)
+    })
+}
+
+/// A command that starts the executable file `path`. The system starts the
+/// file itself on Unix. On Windows the file can be a script, which needs its
+/// interpreter as the program.
+pub fn cli_command(path: &Path) -> std::process::Command {
+    let (program, first) = platform::test_program_command(path);
+    let mut command = std::process::Command::new(program);
+    command.args(first);
+    command
+}
+
+/// The home folder of the user of the test process: `HOME`, else the
+/// profile variable of the system (Windows: `USERPROFILE`).
+pub fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| platform::PROFILE_VARIABLE.and_then(std::env::var_os))
+        .map(PathBuf::from)
+}
+
 /// The path of the real CLI of a provider, found in the same way as
 /// `cli_env` finds it: the override variable, then `PATH` of the probe
 /// result, then the fallback paths. A test that wraps the CLI (for example
@@ -154,15 +182,15 @@ pub fn real_cli(factory: &Arc<dyn DriverFactory>) -> PathBuf {
         ))
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let home = env
-        .get(&OsString::from("HOME"))
+    let home = env_value(&env, "HOME")
+        .or_else(|| platform::PROFILE_VARIABLE.and_then(|profile| env_value(&env, profile)))
         .map(PathBuf::from)
         .unwrap_or_default();
     ai_chatrooms::cli_env::discover(
         name,
         override_path.as_deref(),
         None,
-        env.get(&OsString::from("PATH")).map(OsString::as_os_str),
+        env_value(&env, "PATH").map(OsString::as_os_str),
         &home,
     )
     .unwrap_or_else(|error| {
@@ -178,9 +206,9 @@ pub fn work_dir() -> tempfile::TempDir {
         .tempdir()
         .unwrap();
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let canonical = dir.path().canonicalize().unwrap();
+    let canonical = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
     assert!(
-        !canonical.starts_with(repo_root.canonicalize().unwrap()),
+        !canonical.starts_with(ai_chatrooms::process::platform::canonicalize(repo_root).unwrap()),
         "the working directory must be outside the repository"
     );
     // No API key of a live run reaches a helper process.
@@ -218,11 +246,12 @@ impl FileStamp {
     /// The stamp of a file from its metadata. It never opens the file.
     pub fn of(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
+        let (changed, inode) = platform::change_stamp(&meta);
         Some(Self {
             len: meta.len(),
             modified: meta.modified().ok()?,
-            changed: (meta.ctime(), meta.ctime_nsec()),
-            inode: meta.ino(),
+            changed,
+            inode,
         })
     }
 }
@@ -257,7 +286,7 @@ impl SettingsFiles {
     }
 
     fn snapshot_of_list(files: &[&'static str]) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = user_home();
         Self(
             files
                 .iter()
@@ -388,7 +417,7 @@ pub fn recorder(dir: &Path, real: &Path) -> (PathBuf, PathBuf) {
         quote(real)
     );
     std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ai_chatrooms::process::platform::set_mode(&script, 0o700).unwrap();
     (script, record)
 }
 
@@ -701,7 +730,7 @@ impl Rig {
         let sink = Arc::new(Sink::default());
         let scratch = data.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
-        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ai_chatrooms::process::platform::set_mode(&scratch, 0o700).unwrap();
 
         let service = ProviderService::start_with(
             vec![Arc::clone(&factory)],
@@ -893,7 +922,7 @@ impl Rig {
         let n = self.scratch_count.fetch_add(1, Ordering::Relaxed);
         let scratch_dir = self.data.path().join("scratch").join(format!("m{n}"));
         std::fs::create_dir(&scratch_dir).unwrap();
-        std::fs::set_permissions(&scratch_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ai_chatrooms::process::platform::set_mode(&scratch_dir, 0o700).unwrap();
         let driver = self
             .factory
             .create(DriverContext {

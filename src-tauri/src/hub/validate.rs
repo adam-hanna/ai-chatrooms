@@ -529,13 +529,18 @@ pub const MAX_AGENTS: usize = 12;
 /// Checks each field of the room settings against [`SETTINGS_LIMITS`]
 /// (PRD 7.5; `docs/design-m2.md`, section 3.2).
 ///
+/// Issue #447: a count limit that is `None` is "no limit" and always
+/// passes. A negative number is no value of the type, so the IPC layer
+/// refuses it before the hub.
+///
 /// # Errors
 ///
 /// [`HubError::InvalidSettings`] for the first field out of its range. The
 /// text names the field as the UI names it, and its range.
 pub fn validate_settings(settings: &RoomSettings) -> Result<(), HubError> {
     let limits = SETTINGS_LIMITS;
-    let fields = [
+    // The count limits: `None` is no limit.
+    let counts = [
         ("depthCap", settings.depth_cap, limits.depth_cap),
         (
             "turnsPerAgentPerHour",
@@ -547,16 +552,7 @@ pub fn validate_settings(settings: &RoomSettings) -> Result<(), HubError> {
             settings.concurrent_turns,
             limits.concurrent_turns,
         ),
-        (
-            "duplicateWindowSecs",
-            settings.duplicate_window_secs,
-            limits.duplicate_window_secs,
-        ),
-        (
-            "routingTimeoutSecs",
-            settings.routing_timeout_secs,
-            limits.routing_timeout_secs,
-        ),
+        ("turnBudget", settings.turn_budget, limits.turn_budget),
         // M5 (`docs/design-m5.md`, section 6.2).
         (
             "moderatorTurnsPerHour",
@@ -569,21 +565,36 @@ pub fn validate_settings(settings: &RoomSettings) -> Result<(), HubError> {
             limits.waiting_per_agent,
         ),
     ];
-    for (name, value, range) in fields {
+    for (name, value, range) in counts {
+        if let Some(value) = value
+            && !range.contains(value)
+        {
+            return Err(HubError::InvalidSettings(format!(
+                "{name} must be {} to {}, or no limit; it is {value}",
+                range.min, range.max
+            )));
+        }
+    }
+    // The time limits: always a number.
+    let times = [
+        (
+            "duplicateWindowSecs",
+            settings.duplicate_window_secs,
+            limits.duplicate_window_secs,
+        ),
+        (
+            "routingTimeoutSecs",
+            settings.routing_timeout_secs,
+            limits.routing_timeout_secs,
+        ),
+    ];
+    for (name, value, range) in times {
         if !range.contains(value) {
             return Err(HubError::InvalidSettings(format!(
                 "{name} must be {} to {}; it is {value}",
                 range.min, range.max
             )));
         }
-    }
-    if let Some(budget) = settings.turn_budget
-        && !limits.turn_budget.contains(budget)
-    {
-        return Err(HubError::InvalidSettings(format!(
-            "turnBudget must be {} to {}, or off; it is {budget}",
-            limits.turn_budget.min, limits.turn_budget.max
-        )));
     }
     Ok(())
 }
@@ -3547,64 +3558,94 @@ mod m2_tests {
     fn each_settings_field_is_checked_at_both_ends_of_its_range() {
         validate_settings(&RoomSettings::default()).unwrap();
         let l = SETTINGS_LIMITS;
-        type Set = fn(&mut RoomSettings, u32);
-        let fields: [(&str, crate::model::SettingRange, Set); 8] = [
-            ("depthCap", l.depth_cap, |s, v| s.depth_cap = v),
+        type Set = fn(&mut RoomSettings, Option<u32>);
+        // The count limits, which can be `None` (no limit, issue #447), and
+        // the time limits, which cannot.
+        let fields: [(&str, crate::model::SettingRange, Set, bool); 8] = [
+            ("depthCap", l.depth_cap, |s, v| s.depth_cap = v, true),
             (
                 "turnsPerAgentPerHour",
                 l.turns_per_agent_per_hour,
-                |s, v| {
-                    s.turns_per_agent_per_hour = v;
-                },
+                |s, v| s.turns_per_agent_per_hour = v,
+                true,
             ),
-            ("concurrentTurns", l.concurrent_turns, |s, v| {
-                s.concurrent_turns = v;
-            }),
-            ("duplicateWindowSecs", l.duplicate_window_secs, |s, v| {
-                s.duplicate_window_secs = v;
-            }),
-            ("routingTimeoutSecs", l.routing_timeout_secs, |s, v| {
-                s.routing_timeout_secs = v;
-            }),
-            ("turnBudget", l.turn_budget, |s, v| s.turn_budget = Some(v)),
+            (
+                "concurrentTurns",
+                l.concurrent_turns,
+                |s, v| s.concurrent_turns = v,
+                true,
+            ),
+            (
+                "duplicateWindowSecs",
+                l.duplicate_window_secs,
+                |s, v| s.duplicate_window_secs = v.unwrap(),
+                false,
+            ),
+            (
+                "routingTimeoutSecs",
+                l.routing_timeout_secs,
+                |s, v| s.routing_timeout_secs = v.unwrap(),
+                false,
+            ),
+            ("turnBudget", l.turn_budget, |s, v| s.turn_budget = v, true),
             // M5 (`docs/design-m5.md`, section 6.2).
             (
                 "moderatorTurnsPerHour",
                 l.moderator_turns_per_hour,
-                |s, v| {
-                    s.moderator_turns_per_hour = v;
-                },
+                |s, v| s.moderator_turns_per_hour = v,
+                true,
             ),
-            ("waitingPerAgent", l.waiting_per_agent, |s, v| {
-                s.waiting_per_agent = v;
-            }),
+            (
+                "waitingPerAgent",
+                l.waiting_per_agent,
+                |s, v| s.waiting_per_agent = v,
+                true,
+            ),
         ];
-        for (name, range, set) in fields {
+        for (name, range, set, can_be_off) in fields {
             for good in [range.min, range.max] {
                 let mut settings = RoomSettings::default();
-                set(&mut settings, good);
+                set(&mut settings, Some(good));
                 validate_settings(&settings).unwrap();
             }
-            let mut bad = vec![range.max + 1];
+            if can_be_off {
+                let mut settings = RoomSettings::default();
+                set(&mut settings, None);
+                validate_settings(&settings).unwrap();
+            }
+            let mut bad = vec![range.max + 1, u32::MAX];
             if range.min > 0 {
                 bad.push(range.min - 1);
             }
+            let or_off = if can_be_off { ", or no limit" } else { "" };
             for value in bad {
                 let mut settings = RoomSettings::default();
-                set(&mut settings, value);
+                set(&mut settings, Some(value));
                 let error = validate_settings(&settings).unwrap_err();
                 assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
                 let text = error.to_string();
                 assert!(
-                    text.starts_with(&format!("{name} must be {} to {}", range.min, range.max)),
+                    text.starts_with(&format!(
+                        "{name} must be {} to {}{or_off}; it is",
+                        range.min, range.max
+                    )),
                     "{text}"
                 );
                 assert!(text.ends_with(&format!("it is {value}")), "{text}");
             }
         }
-        // No budget is always permitted.
+    }
+
+    #[test]
+    fn each_count_limit_can_be_no_limit_at_once() {
+        // Issue #447: a room with no count limit at all is valid.
         validate_settings(&RoomSettings {
+            depth_cap: None,
+            turns_per_agent_per_hour: None,
+            concurrent_turns: None,
             turn_budget: None,
+            moderator_turns_per_hour: None,
+            waiting_per_agent: None,
             ..RoomSettings::default()
         })
         .unwrap();
@@ -3634,7 +3675,7 @@ mod m2_tests {
     fn a_new_room_with_a_setting_out_of_range_gives_invalid_settings() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = spec(dir.path(), &["impl"]);
-        s.settings.depth_cap = 0;
+        s.settings.depth_cap = Some(0);
         let error = validate_new_room(&s, &[]).unwrap_err();
         assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
     }
@@ -3811,7 +3852,13 @@ mod m3_tests {
     fn adopt() -> AdoptSession {
         AdoptSession {
             session_id: SessionId::from("vendor-1"),
-            cwd: "/repo".into(),
+            // An absolute path of the system: `/repo` is not absolute on
+            // Windows.
+            cwd: if crate::process::platform::UNIX_PATHS {
+                "/repo".into()
+            } else {
+                r"C:\repo".into()
+            },
             terminal_closed: true,
         }
     }

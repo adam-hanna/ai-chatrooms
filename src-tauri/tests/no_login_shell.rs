@@ -58,12 +58,7 @@ fn an_integration_test_gets_disabled_with_no_guard_variable() {
         format!("#!/bin/sh\necho started >> '{}'\n", record.display()),
     )
     .unwrap();
-    let status = Command::new("/bin/chmod")
-        .arg("755")
-        .arg(&shell)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    ai_chatrooms::process::platform::set_mode(&shell, 0o755).unwrap();
     std::fs::write(dir.path().join(PARENT_MARK), "").unwrap();
 
     // The child runs the inner test of this binary with no guard variable,

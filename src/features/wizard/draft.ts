@@ -27,8 +27,10 @@ import {
   trimAbout,
 } from "../agentForm/validate";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
-import { ROOM_SETTING_FIELDS, settingError } from "../roomSettings/form";
-import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
+import { checkSettings, ROOM_SETTING_FIELDS, settingsDraft } from "../roomSettings/form";
+import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
+
+export { settingsDraft };
 
 /**
  * The most agents in one room, with the moderator (`MAX_ROOM_AGENTS` in
@@ -45,8 +47,18 @@ export const AGENT_LIMIT_TEXT = `A room has at most ${MAX_OTHER_AGENTS} agents a
 
 export type SettingKey = keyof RoomSettings;
 
-/** The settings as the text of their fields. */
-export type SettingsDraft = Record<SettingKey, string>;
+/** Issue #447: the settings that can be "no limit" (`LIMIT_KEYS`). */
+export type LimitKey = Exclude<SettingKey, "duplicateWindowSecs" | "routingTimeoutSecs">;
+
+/**
+ * The settings as the text of their fields, and the "No limit" box of each
+ * limit. The text of a limit stays while its box is on, so that the box off
+ * gives the number back.
+ */
+export type SettingsDraft = {
+  text: Record<SettingKey, string>;
+  noLimit: Record<LimitKey, boolean>;
+};
 
 export type AgentDraft = {
   /** A key for React. It is not sent to the core. */
@@ -231,19 +243,6 @@ export type DraftErrors = {
   agent: Record<number, AgentErrors>;
 };
 
-export function settingsDraft(settings: RoomSettings): SettingsDraft {
-  return {
-    depthCap: String(settings.depthCap),
-    turnsPerAgentPerHour: String(settings.turnsPerAgentPerHour),
-    concurrentTurns: String(settings.concurrentTurns),
-    turnBudget: settings.turnBudget === null ? "" : String(settings.turnBudget),
-    duplicateWindowSecs: String(settings.duplicateWindowSecs),
-    routingTimeoutSecs: String(settings.routingTimeoutSecs),
-    moderatorTurnsPerHour: String(settings.moderatorTurnsPerHour),
-    waitingPerAgent: String(settings.waitingPerAgent),
-  };
-}
-
 /**
  * A new agent with the defaults for new agents (docs/design-m3.md, section
  * 12): the preset, the threshold, and the worktree toggle. The policy stays
@@ -309,20 +308,6 @@ export function emptyDraft(
  */
 export function isAbsolutePath(path: string): boolean {
   return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
-}
-
-function settingsOf(draft: SettingsDraft): RoomSettings {
-  const budget = draft.turnBudget.trim();
-  return {
-    depthCap: Number(draft.depthCap.trim()),
-    turnsPerAgentPerHour: Number(draft.turnsPerAgentPerHour.trim()),
-    concurrentTurns: Number(draft.concurrentTurns.trim()),
-    turnBudget: budget.length === 0 ? null : Number(budget),
-    duplicateWindowSecs: Number(draft.duplicateWindowSecs.trim()),
-    routingTimeoutSecs: Number(draft.routingTimeoutSecs.trim()),
-    moderatorTurnsPerHour: Number(draft.moderatorTurnsPerHour.trim()),
-    waitingPerAgent: Number(draft.waitingPerAgent.trim()),
-  };
 }
 
 /** A model as the core gets it: `null`, never an empty text (design-m5 13.4). */
@@ -480,18 +465,10 @@ export function checkDraft(
   const prompts = promptsError(promptBytes(draft));
   if (prompts !== null) errors.prompts = prompts;
 
-  for (const field of ROOM_SETTING_FIELDS) {
-    const error = settingError(
-      draft.settings[field.key],
-      SETTINGS_LIMITS[field.key],
-      field.key === "turnBudget",
-    );
-    if (error !== null) {
-      errors.settings[field.key] = error;
-    }
-  }
+  const settings = checkSettings(draft.settings);
+  errors.settings = settings.errors;
 
-  if (draftHasErrors(errors)) {
+  if (draftHasErrors(errors) || settings.settings === null) {
     return { errors, spec: null };
   }
   return {
@@ -501,7 +478,7 @@ export function checkDraft(
       brief: draft.brief.trim(),
       repoPath,
       baseBranch: draft.baseBranch,
-      settings: settingsOf(draft.settings),
+      settings: settings.settings,
       agents: draft.agents.map((item) => agentOf(item.agent)),
       moderator: moderatorOf(draft.moderator.value),
     },

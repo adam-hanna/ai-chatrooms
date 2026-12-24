@@ -17,7 +17,6 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,6 +38,7 @@ use ai_chatrooms::model::{
     DeliveryState, ExportFormat, MemberId, MemberState, MessageDraft, NewAgent, NewRoom,
     PermissionPreset, ProviderId, RoomAction, RoomId,
 };
+use ai_chatrooms::process::platform;
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use ai_chatrooms::supervisor::actor::{Limits, TokioClock};
@@ -76,7 +76,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
         let data = root.join("data");
         let worktree = root.join("worktree-of-impl");
         std::fs::create_dir_all(&data).unwrap();
@@ -442,7 +442,7 @@ async fn each_format_holds_the_full_transcripts_and_no_secret() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(receipt.path, path.to_string_lossy());
     assert_eq!(receipt.bytes, text.len() as u64);
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    let mode = platform::mode_of(&path).unwrap() & 0o777;
     assert_eq!(mode, 0o600);
     assert_eq!(listing(path.parent().unwrap()), ["billing.md"]);
     assert!(text.starts_with("# Room \"Billing room\"\n"));
@@ -496,10 +496,7 @@ async fn each_format_holds_the_full_transcripts_and_no_secret() {
         .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(receipt.bytes, text.len() as u64);
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert_eq!(platform::mode_of(&path).unwrap() & 0o777, 0o600);
     let json: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(json["format"], "aichatrooms.room-export");
     assert_eq!(json["appVersion"], "9.8.7");
@@ -593,14 +590,18 @@ async fn a_failed_export_leaves_no_file_and_no_link_is_followed() {
     let victim = out.join("victim.txt");
     std::fs::write(&victim, "keep").unwrap();
     let link = out.join("linked.md");
-    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    if !platform::symlink_if_possible(&victim, &link).unwrap() {
+        eprintln!("skipped: this Windows cannot make a symbolic link");
+        shut_down(&core).await;
+        return;
+    }
     export_room_to(&core, room, ExportFormat::Markdown, &link)
         .await
         .unwrap();
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     let meta = std::fs::symlink_metadata(&link).unwrap();
     assert!(meta.is_file());
-    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(platform::mode_of(&link).unwrap() & 0o777, 0o600);
     assert_eq!(listing(&out), ["linked.md", "taken.md", "victim.txt"]);
     shut_down(&core).await;
 }
@@ -913,7 +914,7 @@ async fn delete_room_waits_for_a_child_process_of_a_member() {
     let child = processes
         .spawn(ChildSpec {
             owner: member.as_str().to_owned(),
-            program: PathBuf::from("/bin/sleep"),
+            program: platform::posix_tool("sleep").expect("the system has a sleep program"),
             args: vec![OsString::from("30")],
             env: Arc::new(AgentEnv::from_vars(vars)),
             extra_env: Vec::new(),
@@ -1016,7 +1017,7 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
     use ai_chatrooms::drivers::claude::factory::{PROVIDER_ID, new_factory_with_limits};
 
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let record = root.join("record.txt");
@@ -1286,9 +1287,9 @@ mod m5 {
             // A depth cap of 1: a message of a turn with a decision notice
             // (depth 1) as input is capped.
             settings: RoomSettings {
-                depth_cap: 1,
+                depth_cap: Some(1),
                 duplicate_window_secs: 0,
-                waiting_per_agent: 50,
+                waiting_per_agent: Some(50),
                 ..RoomSettings::default()
             },
             agents,
@@ -1896,7 +1897,7 @@ mod m5 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_export_of_a_room_that_used_the_bus_holds_no_token() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = ai_chatrooms::process::platform::canonicalize(dir.path()).unwrap();
         let data = root.join("data");
         let repo = root.join("repo");
         std::fs::create_dir_all(&data).unwrap();
