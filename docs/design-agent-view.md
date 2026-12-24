@@ -255,7 +255,7 @@ At most one of `before_turn`, `after_turn` and `turn`. `from_row` and `to_row` o
 
 ### 5.4 Who and what
 
-- The caller must be the active moderator (`NotModerator`), and the bus refuses a session that was replaced (`SessionReplaced`, `docs/design-m5.md`, section 7.5). The target is an active agent of the room of the token, found with the rule of `compact_target` (`UnknownMember` with the list). The moderator can read itself.
+- The caller must be the active moderator (`NotModerator`), and the bus refuses a session that was replaced (`SessionReplaced`, `docs/design-m5.md`, section 7.5). `tools::call` makes both checks (issue 1) before it calls `turns.rs`, so `turns.rs` does not check them again. The target is an active agent of the room of the token, found with the rule of `compact_target` (`UnknownMember` with the list). The moderator can read itself.
 - The tool reads the store, not the hub (`Store::turns_from`, section 7). It writes nothing.
 - **Redaction.** The stored text, tool and error rows have each live member token replaced (#361). The turn input and a steered row do not (PRD 12 names this limit). So the tool runs the live-token redaction of the bus, `TokenTable::redact` (`bus_mcp/tokens.rs`: each live token, also with no path, and each token path in the token format), on each text that it gives: the turn input, each row and each name. Contract change: `tools::call` takes the token table of the bus (section 7). The outputs of "What a driver never logs" and the compaction summary are never rows (section 4.5).
 
@@ -314,7 +314,7 @@ Descriptions:
 
 The bus sends `HubCommand::ModeratorControl` with the caller of the token. The checks, in this order:
 
-1. The caller is the active moderator (`NotModerator`), and its session was not replaced (`SessionReplaced`).
+1. The caller is the active moderator (`NotModerator`), and its session was not replaced (`SessionReplaced`). `tools::call` makes the same two checks first (issue 1), before it calls `control.rs`, as for the other moderator tools. The hub checks again, because the state can change between the two reads.
 2. The room is not `closed` (`InvalidRoomState`).
 3. The name is an active agent of the room (`compact_target`, `UnknownMember` with the list).
 4. `stop_turn` of the caller itself: `ControlSelf`.
@@ -445,6 +445,12 @@ Store reads (`store/read.rs`; `store/mod.rs` re-exports `TurnCursor` and `TurnPa
 ```rust
 pub enum TurnCursor { Newest, Before(TurnId), After(TurnId), At(TurnId) }
 
+/// `session_start`: the turn before this turn (of the same member, in the order of
+/// `TRANSCRIPT_TURNS`) has another session row, or no turn comes before it. A member
+/// has one session row at a time, so the turns of a session row are contiguous. The
+/// read compares each turn of the page with the turn before it, and reads the turn
+/// before the oldest turn of the page with one seek in `turns_by_member`: the cost
+/// does not grow with the history of the member.
 pub struct TurnPage { pub turn: TurnRow, pub session_start: bool, pub events: Vec<TurnEventRow> }
 
 impl Store {
@@ -481,7 +487,7 @@ impl Hub {
 }
 ```
 
-Until issues 3 and 4, each new tool answers the tool error `the tool <name> is not implemented yet`, and `HubCommand::ModeratorControl` answers `HubError::NotImplemented("moderator_control")`. The helpers of `bus_mcp/tools.rs` that the two new files need are `pub(super)`: `check_moderator`, `check_caller`, `is_active_moderator`, `active_roster`, `member_by_name`, `moderator_answer`, `read`, `present`, `optional_integer`, `optional_string`, `parse_args`, `invalid` and `echo`.
+Until issues 3 and 4, each new tool answers the tool error `the tool <name> is not implemented yet` to the moderator, and `HubCommand::ModeratorControl` answers `HubError::NotImplemented("moderator_control")`. Each stub file has its own private `stub_error` and its own test of the stub (`turns.rs` for `read_turns`, `control.rs` for the three control tools), so that issue 3 and issue 4 each replace only their own file. `tools.rs` and `server.rs` test only what stays true after issues 3 and 4: the tool list, the specs of sections 5.1 and 6.2, `NotModerator` for an agent that is not the moderator (before a stub runs), the unknown-tool text of `request_compact`, and `SessionReplaced` (`server/gate_tests.rs`). The helpers of `bus_mcp/tools.rs` that the two new files need are `pub(super)`: `check_moderator`, `check_caller`, `is_active_moderator`, `active_roster`, `member_by_name`, `moderator_answer`, `read`, `present`, `optional_integer`, `optional_string`, `parse_args`, `invalid` and `echo`.
 
 ## 8. Invariants and the protocol card
 
@@ -573,6 +579,8 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
 | `src/features/agentForm/context.ts` | | | | X (hint) | |
 | `export/**` | event | | | | plan row |
 | `drivers/**`, driver tests, memory tests, `tests/fixtures/**`, `docs/drivers.md` | the `tools` table test values of `codex/protocol.rs` and `tests/codex_driver.rs` | | | | X |
+| `tests/m1_scenario.rs` | adds the list `STUBS_459_4` | | | X (`STUBS_459_4` becomes `&[]`) | |
+| `tests/tauri_hardening.rs`, `tests/ipc.rs` | X | | | | the `AGENT_WINDOW_GRANTS` line of `tauri_hardening.rs` |
 
 ### 1. Contracts: types, store reads, the marker migration, commands, capabilities, tool list
 
@@ -602,7 +610,7 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
 
 - **Goal.** Section 5.
 - **Contract.** `bus_mcp/turns.rs` **for real**: the arguments, the cuts, the budget with the turn heads, the last rows of a newest turn, the notes, and the redaction with the token table.
-- **Owns.** `bus_mcp/turns.rs` and its tests.
+- **Owns.** `bus_mcp/turns.rs` and its tests (they replace the stub test of issue 1). Issue 3 needs no `NotImplemented` list in `tests/m1_scenario.rs`: its stub gives a tool error, not `NotImplemented`.
 - **Done when.** The `read_turns` tests of section 11 pass, also the test of 20 `full` turns with 32 KiB inputs; `pnpm check` passes.
 - **Depends on.** Issue 1. **Size M. Live: no.** Needed for the first usable version of R2.
 
@@ -610,7 +618,7 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
 
 - **Goal.** Sections 6 and 8.
 - **Contract.** `bus_mcp/control.rs` and `hub/control.rs` **for real** (the keep check, the checks of 6.3, the guardrail of 6.6, the event and the signal). `check_keep_text` with the body character rules. The supervisor rules of 6.4: the actor reads `by` of `MemberCommand::StopTurn` and gives `Input::StopTurn(StopBy)`, the deny reason, the queue rule of a moderator request, `KeepNote`, the keep text of the moderator only in the `[keep]` block, and the keep line. The card lines of section 8 in the two templates and in the two PRD 8.3 blocks. The timeline texts of 6.7. The hint of `manual` (section 6.5). The scenario tests of section 11.
-- **Owns.** `bus_mcp/control.rs`; `hub/control.rs`; `hub/validate.rs` (`check_keep_text`; issue 1 renamed the names of `request_compact`); `supervisor/actor/**`; `supervisor/machine/**`; `supervisor/turn_input.rs`; `supervisor/card.rs` (tests only); `templates/moderator_card.txt`; `templates/protocol_card.txt`; PRD 8.3 (the two blocks); `src/features/timeline/describe.ts` (the texts) and its tests; `src/features/agentForm/context.ts` (the hint of `manual`) and its tests; `tests/hub_control.rs` (new); `tests/control_scenario.rs` (new); `tests/m3_scenario.rs` (the new `manual` step); `tests/supervisor_context.rs` (additions only).
+- **Owns.** `bus_mcp/control.rs`; `hub/control.rs`; `hub/validate.rs` (`check_keep_text`; issue 1 renamed the names of `request_compact`); `supervisor/actor/**`; `supervisor/machine/**`; `supervisor/turn_input.rs`; `supervisor/card.rs` (tests only); `templates/moderator_card.txt`; `templates/protocol_card.txt`; PRD 8.3 (the two blocks); `src/features/timeline/describe.ts` (the texts) and its tests; `src/features/agentForm/context.ts` (the hint of `manual`) and its tests; `tests/hub_control.rs` (new); `tests/control_scenario.rs` (new); `tests/m3_scenario.rs` (the new `manual` step); `tests/supervisor_context.rs` (additions only); `tests/m1_scenario.rs` (`STUBS_459_4` becomes `&[]` only).
 - **Done when.** The control tests of section 11 pass; `pnpm check` passes. With `FakeProvider`, the moderator stops, compacts and restarts an agent, and the timeline shows each action.
 - **Depends on.** Issue 1. **Size L. Live: no.** Needed for the first usable version of R3.
 
@@ -622,7 +630,7 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
   - **(b) The Codex plan as a row.** A new `DriverEvent::Plan { explanation: Option<String>, steps: Vec<PlanStep> }` with `PlanStep { step: String, status: PlanStatus }` (`pending`, `in_progress`, `completed`), at most 50 steps of 1 KiB each. The Codex parser gives it for each `turn/plan/updated` (each update is the whole plan). The actor writes one row of the new kind `TurnEventKind::Plan` with the payload `{ "explanation", "steps": [{ "step", "status" }] }`, with the token redaction of each row. The window shows the newest plan of a turn as a list with a mark for each status, and folds the earlier ones. `read_turns` gives a `plan` row with the same fields. The export writes it. Its own marker migration (section 9).
   - **(c) The text of a Claude Code subagent.** A new `DriverEvent::SubagentText { parent: String, text: String }`: the Claude parser gives it for the text of an event with `parent_tool_use_id` set, with the limits of a text event. The actor joins it as it joins text and writes a `text` row with the payload `{ "text", "parent": "<tool call ID>" }`. It is not live activity, not a part of the live tail and never a part of a handoff note. The window shows it under the tool call with that ID, labelled "Subagent", folded. `read_turns` gives `"parent"` on such a row.
   - **(d) Compaction and restart marks in the window.** The agent window list gets `read_room_events`, with the window check (the room of member X only). The window reads the room events of its room and keeps those of its member (`compacted`, `compaction_failed`, `restarted`, `restart_failed`, `moderator_control`), and shows each one as a mark line at its time between the turns, with the timeline text. It listens to `room://event` for new ones (the permission of `agent.json` covers it).
-- **Owns.** `drivers/mod.rs` (the two events); `drivers/claude/parser.rs`; `drivers/codex/parser.rs`; `drivers/fake.rs` and `drivers/fake/tests.rs` (two steps); `tests/claude_driver.rs`, `tests/codex_driver.rs`, `tests/claude_line_memory.rs`, `tests/codex_line_memory.rs`; `tests/fixtures/**` (new recordings); `model/enums.rs` (`TurnEventKind::Plan`) and `src/bindings/**`; its marker migration; `supervisor/actor/mod.rs` (the rows of the two events); `supervisor/machine/**` (the exhaustive matches only); `bus_mcp/turns.rs` (the `plan` row and `parent`); `export/**` (the `plan` row); `command_list.rs` (the agent list line); `src/core/commands.ts` (`AGENT_WINDOW_COMMANDS`); `commands/moderation.rs` (the window check of `read_room_events`); `src/features/agentWindow/**`; `src/features/transcript/**` (the rows and `RESULT_LIMIT`); `docs/drivers.md` (the recordings and the new limit).
+- **Owns.** `drivers/mod.rs` (the two events); `drivers/claude/parser.rs`; `drivers/codex/parser.rs`; `drivers/fake.rs` and `drivers/fake/tests.rs` (two steps); `tests/claude_driver.rs`, `tests/codex_driver.rs`, `tests/claude_line_memory.rs`, `tests/codex_line_memory.rs`; `tests/fixtures/**` (new recordings); `model/enums.rs` (`TurnEventKind::Plan`) and `src/bindings/**`; its marker migration; `supervisor/actor/mod.rs` (the rows of the two events); `supervisor/machine/**` (the exhaustive matches only); `bus_mcp/turns.rs` (the `plan` row and `parent`); `export/**` (the `plan` row); `command_list.rs` (the agent list line); `src/core/commands.ts` (`AGENT_WINDOW_COMMANDS`); `commands/moderation.rs` (the window check of `read_room_events`); `src/features/agentWindow/**`; `src/features/transcript/**` (the rows and `RESULT_LIMIT`); `tests/tauri_hardening.rs` (the `read-room-events` entry of `AGENT_WINDOW_GRANTS`); `docs/drivers.md` (the recordings and the new limit).
 - **Done when.** `pnpm check` and `pnpm bundle` pass. The parser tests replay a recorded Codex turn with a plan and a recorded Claude turn with a subagent. The window shows a plan, the text of a subagent under its tool call, a result of 16 KiB, and a compaction mark. `read_turns` gives the `plan` row and `parent`.
 - **Depends on.** Issues 2, 3 and 4 (it edits their files). **Size L. Live: yes, a recording of 2 real turns (one Codex turn with a plan, one Claude turn with a subagent), with the approval of the owner.** Not needed for a first usable version.
 

@@ -414,10 +414,10 @@ pub async fn call(
         REDIRECT => redirect(hub, store, member, args).await,
         REFUSE => refuse(hub, store, member, args).await,
         CLOSE_ROOM => close_room(hub, store, member, args).await,
-        READ_TURNS => turns::read_turns(store, tokens, member, args).await,
-        STOP_TURN => control::control(hub, store, member, ControlKind::StopTurn, args).await,
-        COMPACT => control::control(hub, store, member, ControlKind::Compact, args).await,
-        RESTART => control::control(hub, store, member, ControlKind::Restart, args).await,
+        READ_TURNS => read_turns(store, tokens, member, args).await,
+        STOP_TURN => control_tool(hub, store, member, ControlKind::StopTurn, args).await,
+        COMPACT => control_tool(hub, store, member, ControlKind::Compact, args).await,
+        RESTART => control_tool(hub, store, member, ControlKind::Restart, args).await,
         _ => Err(ToolError::new(format!(
             "unknown tool \"{}\"; the tools are: {}",
             echo(tool),
@@ -431,6 +431,33 @@ pub async fn call(
         "bus tool result"
     );
     outcome
+}
+
+/// #459 (`docs/design-agent-view.md`, section 5.4): `read_turns` of
+/// `turns.rs`, after the check of the moderator. The bus checks the
+/// moderator here, as for the other moderator tools, so that `turns.rs`
+/// needs no such check.
+async fn read_turns(
+    store: &Store,
+    tokens: &TokenTable,
+    member: &MemberRef,
+    args: Value,
+) -> ToolOutcome {
+    check_moderator(store, member).await?;
+    turns::read_turns(store, tokens, member, args).await
+}
+
+/// #459 (section 6.3, step 1): a control tool of `control.rs`, after the
+/// check of the moderator. The hub checks it again.
+async fn control_tool(
+    hub: &HubHandle,
+    store: &Store,
+    member: &MemberRef,
+    kind: ControlKind,
+    args: Value,
+) -> ToolOutcome {
+    check_moderator(store, member).await?;
+    control::control(hub, store, member, kind, args).await
 }
 
 /// Refuses each tool of a session that was replaced (`docs/design-m5.md`,
@@ -2606,38 +2633,6 @@ mod tests {
         }
     }
 
-    /// #459 (issue 1): the stubs of `read_turns` and of the control tools
-    /// answer the stub error of issue 1, and send no hub command.
-    #[tokio::test]
-    async fn the_new_moderator_tools_answer_not_implemented() {
-        let fixture = Fixture::with_moderator().await;
-        let (hub, mut rx) = hub();
-        let moderator = fixture.member_ref(fixture.moderator.as_ref().unwrap());
-        for (tool, args) in [
-            (READ_TURNS, json!({"member": "impl"})),
-            (STOP_TURN, json!({"member": "impl"})),
-            (COMPACT, json!({"member": "impl", "keep": "the task"})),
-            (RESTART, json!({"member": "impl"})),
-        ] {
-            let error = call(
-                &hub,
-                &fixture.store,
-                &fixture.tokens,
-                &moderator,
-                tool,
-                args,
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                error.message,
-                super::control::stub_error(tool).message,
-                "{tool}"
-            );
-        }
-        assert!(rx.try_recv().is_err(), "no call reached the hub");
-    }
-
     #[tokio::test]
     async fn tools_list_gives_eleven_tools_to_the_moderator_and_three_to_each_other_agent() {
         let fixture = Fixture::with_moderator().await;
@@ -2907,6 +2902,14 @@ mod tests {
             ),
             (REFUSE, json!({"seq": 1, "reason": "no"})),
             (CLOSE_ROOM, json!({"summary": "done"})),
+            // #459: the four tools of the agent view. The bus checks the
+            // moderator before `turns.rs` and `control.rs` run.
+            (READ_TURNS, json!({"member": "impl"})),
+            (STOP_TURN, json!({"member": "reviewer"})),
+            (COMPACT, json!({"member": "impl", "keep": "the task"})),
+            (RESTART, json!({"member": "impl"})),
+            (READ_TURNS, json!({})),
+            (COMPACT, json!({"keep": 7})),
             // The check comes before the check of the arguments.
             (REDIRECT, json!({"from": "lead"})),
             (REFUSE, json!({})),
@@ -3433,6 +3436,44 @@ mod tests {
             .into_iter::<Value>()
             .map(Result::unwrap)
             .collect()
+    }
+
+    /// The text of `docs/design-agent-view.md` from `start` up to `end`.
+    fn design_agent_view_section(start: &str, end: &str) -> &'static str {
+        let design = include_str!("../../../docs/design-agent-view.md");
+        let from = design.find(start).unwrap();
+        let to = from + design[from..].find(end).unwrap();
+        &design[from..to]
+    }
+
+    /// #459 (P3-2 of the review of PR #467): the schemas and the
+    /// descriptions of the four new tools are the texts of
+    /// `docs/design-agent-view.md`, sections 5.1 and 6.2. Issues 3 and 4
+    /// keep them.
+    #[test]
+    fn the_agent_view_schemas_and_descriptions_are_the_texts_of_the_design() {
+        let specs = tool_specs();
+        let spec = |name: &str| specs.iter().find(|spec| spec.name == name).unwrap();
+        let read_section = design_agent_view_section("### 5.1 Schema", "### 5.2 ");
+        assert_eq!(
+            json_values(read_section),
+            [spec(READ_TURNS).input_schema.clone()]
+        );
+        assert_eq!(
+            spec(READ_TURNS).description,
+            quoted_after(read_section, "Description:")
+        );
+        let control_section = design_agent_view_section("### 6.2 Schemas", "### 6.3 ");
+        let schemas = json_values(control_section);
+        assert_eq!(schemas.len(), 3);
+        for (name, schema) in [STOP_TURN, COMPACT, RESTART].into_iter().zip(&schemas) {
+            assert_eq!(&spec(name).input_schema, schema, "{name}");
+            assert_eq!(
+                spec(name).description,
+                quoted_after(control_section, &format!("- `{name}`:")),
+                "{name}"
+            );
+        }
     }
 
     /// The text between the first two quotes after `mark` in `section`.

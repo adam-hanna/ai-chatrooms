@@ -1017,7 +1017,7 @@ fn the_markdown_says_what_a_control_event_of_the_moderator_did() {
         (
             ControlKind::Restart,
             false,
-            "asked to restart with a handoff note \"impl\".",
+            "asked to restart \"impl\" with a handoff note.",
         ),
     ];
     for (id, (action, keep, _)) in cases.iter().enumerate() {

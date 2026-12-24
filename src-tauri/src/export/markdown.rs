@@ -218,13 +218,15 @@ impl MarkdownWriter {
                 action,
                 keep,
             } => {
-                let action = match action {
-                    ControlKind::StopTurn => "stop the turn of",
-                    ControlKind::Compact => "compact the context of",
-                    ControlKind::Restart => "restart with a handoff note",
+                // The words before and after the name of the agent
+                // (`docs/design-agent-view.md`, section 6.7).
+                let (before, after) = match action {
+                    ControlKind::StopTurn => ("stop the turn of", ""),
+                    ControlKind::Compact => ("compact the context of", ""),
+                    ControlKind::Restart => ("restart", " with a handoff note"),
                 };
                 let mut text = format!(
-                    "The moderator {} asked to {action} {}.",
+                    "The moderator {} asked to {before} {}{after}.",
                     self.name(by),
                     self.name(member)
                 );

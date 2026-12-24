@@ -788,18 +788,23 @@ const TURN_OF_MEMBER: &str = concat!(
     " FROM turns WHERE id = ?1 AND member_id = ?2"
 );
 
-/// The sort position of one turn of a member.
-const TURN_POSITION: &str = "SELECT started_at, rowid FROM turns WHERE id = ?1 AND member_id = ?2";
+/// The sort position of one turn of a member. It uses the primary key of
+/// `turns`.
+pub(super) const TURN_POSITION: &str =
+    "SELECT started_at, rowid FROM turns WHERE id = ?1 AND member_id = ?2";
 
 /// The rows of one turn with `?2 <= idx` and, when `?3` is not `NULL`,
 /// `idx < ?3`. It uses the primary key of `turn_events`.
 pub(super) const TURN_ROWS: &str = "SELECT turn_id, idx, type, payload_json FROM turn_events \
      WHERE turn_id = ?1 AND idx >= ?2 AND (?3 IS NULL OR idx < ?3) ORDER BY idx";
 
-/// The ID of the first turn of a session row of a member, in the order of
-/// [`TRANSCRIPT_TURNS`]. It uses `turns_by_member`.
-pub(super) const SESSION_FIRST_TURN: &str = "SELECT id FROM turns \
-     WHERE member_id = ?1 AND session_id = ?2 ORDER BY started_at, rowid LIMIT 1";
+/// The session row of the turn of a member just before a position
+/// (`started_at`, `rowid`), in the order of [`TRANSCRIPT_TURNS`]. One seek in
+/// `turns_by_member`: the cost does not grow with the history of the member
+/// (P2-1 of the review of PR #467).
+pub(super) const SESSION_BEFORE: &str = "SELECT session_id FROM turns \
+     WHERE member_id = ?1 AND (started_at, rowid) < (?2, ?3) \
+     ORDER BY started_at DESC, rowid DESC LIMIT 1";
 
 /// The count of `moderator_control` room events of a room since a time, of
 /// one target member when `?4` is not `NULL`. It uses `room_events_by_room`.
@@ -880,27 +885,32 @@ impl Store {
         if matches!(cursor, TurnCursor::Newest | TurnCursor::Before(_)) {
             turns.reverse();
         }
-        // The first turn of each session row of the page: one read for each
-        // session row, not for each turn.
-        let mut first_turns: Vec<(String, TurnId)> = Vec::new();
+        // A turn starts its session row when the turn before it has another
+        // session row, or when no turn comes before it. A member has one
+        // session row at a time, so the turns of a session row are
+        // contiguous. The turn before the oldest turn of the page is one
+        // indexed seek; each other turn compares with the turn before it in
+        // the page.
+        let mut before: Option<String> = match turns.first() {
+            None => None,
+            Some(oldest) => {
+                let (started_at, rowid): (UnixMillis, i64) = sqlx::query_as(TURN_POSITION)
+                    .bind(oldest.id.as_str())
+                    .bind(member.as_str())
+                    .fetch_one(&mut *tx)
+                    .await?;
+                sqlx::query_scalar(SESSION_BEFORE)
+                    .bind(member.as_str())
+                    .bind(started_at)
+                    .bind(rowid)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+        };
         let mut pages = Vec::with_capacity(turns.len());
         for turn in turns {
-            let first = match first_turns
-                .iter()
-                .find(|(session, _)| *session == turn.session.0)
-            {
-                Some((_, first)) => first.clone(),
-                None => {
-                    let first: String = sqlx::query_scalar(SESSION_FIRST_TURN)
-                        .bind(member.as_str())
-                        .bind(turn.session.0.as_str())
-                        .fetch_one(&mut *tx)
-                        .await?;
-                    let first = TurnId(first);
-                    first_turns.push((turn.session.0.clone(), first.clone()));
-                    first
-                }
-            };
+            let session_start = before.as_deref() != Some(turn.session.0.as_str());
+            before = Some(turn.session.0.clone());
             let rows = sqlx::query(TURN_ROWS)
                 .bind(turn.id.as_str())
                 .bind(i64::from(from_idx))
@@ -912,7 +922,7 @@ impl Store {
                 .map(super::supervisor::turn_event_from_row)
                 .collect::<StoreResult<Vec<_>>>()?;
             pages.push(TurnPage {
-                session_start: first == turn.id,
+                session_start,
                 turn,
                 events,
             });
@@ -3610,6 +3620,8 @@ mod agent_view_tests {
         ids: Vec<TurnId>,
         /// The turn of `b`.
         of_b: TurnId,
+        /// The open session row of `a`.
+        open: SessionRowId,
     }
 
     async fn two_sessions() -> Turns {
@@ -3640,6 +3652,7 @@ mod agent_view_tests {
             a: a.id,
             ids,
             of_b,
+            open: second,
         }
     }
 
@@ -3901,9 +3914,16 @@ mod agent_view_tests {
                 &["turns_by_member"][..],
             ),
             (
-                SESSION_FIRST_TURN,
-                &["m", "s"][..],
-                &["turns_by_member"][..],
+                SESSION_BEFORE,
+                &["m", "1", "1"][..],
+                // A seek on the member and the position, not a walk of the
+                // history of the member from its first turn.
+                &["turns_by_member (member_id=? AND started_at<"][..],
+            ),
+            (
+                TURN_POSITION,
+                &["t", "m"][..],
+                &["sqlite_autoindex_turns_1"][..],
             ),
             (TURN_ROWS, &["t", "0", "4"][..], &["turn_events"][..]),
             (
@@ -3934,6 +3954,77 @@ mod agent_view_tests {
                 !plan.iter().any(|step| step.starts_with("SCAN")),
                 "{query}: {text}"
             );
+            // The order comes from the index, with no sort step.
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{query}: {text}"
+            );
+        }
+    }
+
+    /// P2-1 of the review of PR #467: `session_start` of each turn of a
+    /// member with four session rows (3, 2, 1 and 2 turns) is the same for
+    /// each cursor and each page size, also at the edge of a page.
+    #[tokio::test]
+    async fn session_start_is_the_same_on_each_page_of_four_session_rows() {
+        let t = two_sessions().await;
+        let mut ids = t.ids.clone();
+        let mut open = t.open.clone();
+        for count in [1, 2] {
+            t.store.supervisor().end_session(&open).await.unwrap();
+            open = session(&t.store, &t.a).await;
+            ids.extend(turns(&t.store, &t.a, &open, count).await);
+        }
+        let expected = [true, false, false, true, false, true, true, false];
+        assert_eq!(ids.len(), expected.len());
+        for limit in 1..=8u32 {
+            let size = usize::try_from(limit).unwrap();
+            // Newest, then Before, page by page back to the oldest turn.
+            let mut seen: Vec<(TurnId, bool)> = Vec::new();
+            let mut cursor = TurnCursor::Newest;
+            loop {
+                let page = t
+                    .store
+                    .turns_from(&t.a, &cursor, limit, 0, None)
+                    .await
+                    .unwrap();
+                let Some(first) = page.first() else { break };
+                cursor = TurnCursor::Before(first.turn.id.clone());
+                let mut part: Vec<(TurnId, bool)> = page
+                    .iter()
+                    .map(|page| (page.turn.id.clone(), page.session_start))
+                    .collect();
+                part.extend(seen);
+                seen = part;
+            }
+            assert_eq!(
+                seen.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(
+                seen.iter().map(|(_, start)| *start).collect::<Vec<_>>(),
+                expected,
+                "Before, {limit}"
+            );
+            // After, page by page forward from each turn.
+            for (at, id) in ids.iter().enumerate() {
+                let page = t
+                    .store
+                    .turns_from(&t.a, &TurnCursor::After(id.clone()), limit, 0, None)
+                    .await
+                    .unwrap();
+                let end = (at + 1 + size).min(ids.len());
+                assert_eq!(starts(&page), expected[at + 1..end], "After {at}, {limit}");
+            }
+        }
+        // At: one turn alone.
+        for (at, id) in ids.iter().enumerate() {
+            let page = t
+                .store
+                .turns_from(&t.a, &TurnCursor::At(id.clone()), 1, 0, None)
+                .await
+                .unwrap();
+            assert_eq!(starts(&page), [expected[at]], "At {at}");
         }
     }
 }

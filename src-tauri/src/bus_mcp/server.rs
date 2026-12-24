@@ -2887,8 +2887,7 @@ mod tests {
 
             // #459 (`docs/design-agent-view.md`, section 6.8): the M3 tool
             // `request_compact` is gone. A call gets the text of an unknown
-            // tool with the tools of the member. The new tools answer that
-            // the stub error until issues 3 and 4 of #459.
+            // tool with the tools of the member.
             let tools = tools::MODERATOR_TOOL_NAMES.join(", ");
             let unknown =
                 timed_call(&moderator, "request_compact", json!({"member": "impl"})).await;
@@ -2897,13 +2896,12 @@ mod tests {
                 text(&unknown),
                 format!("unknown tool \"request_compact\"; the tools are: {tools}")
             );
+            // The four tools of #459 refuse an agent that is not the
+            // moderator, before `turns.rs` and `control.rs` run.
             for tool in ["read_turns", "stop_turn", "compact", "restart"] {
-                let stub = timed_call(&moderator, tool, json!({"member": "impl"})).await;
-                assert_eq!(stub.is_error, Some(true), "{tool}");
-                assert_eq!(
-                    text(&stub),
-                    crate::bus_mcp::control::stub_error(tool).message
-                );
+                let refused = timed_call(&agent, tool, json!({"member": "impl"})).await;
+                assert_eq!(refused.is_error, Some(true), "{tool}");
+                assert_eq!(text(&refused), HubError::NotModerator.to_string(), "{tool}");
             }
 
             // The unknown-tool text names the tools of the member.

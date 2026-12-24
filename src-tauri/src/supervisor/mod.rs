@@ -612,6 +612,36 @@ mod tests {
         link.urgent(MemberId::from("e"));
     }
 
+    /// #459 (`docs/design-agent-view.md`, section 6.3): the link sends
+    /// `StopTurn` with `by` and returns at once, also when the manager
+    /// stopped. The handle method of the human gives `StopBy::Human`.
+    #[tokio::test]
+    async fn the_link_sends_stop_turn_with_by_without_a_wait() {
+        let (handle, mut rx) = supervisor_channel();
+        let link: Arc<dyn SupervisorLink> = Arc::new(handle.clone());
+        link.stop_turn(MemberId::from("f"), StopBy::Moderator);
+        let Some(SupervisorCommand::StopTurn { member, by, reply }) = rx.recv().await else {
+            panic!("the link sent no StopTurn");
+        };
+        assert_eq!(member.as_str(), "f");
+        assert_eq!(by, StopBy::Moderator);
+        // Nobody reads the reply of the link.
+        assert!(reply.send(Ok(())).is_err());
+        // The handle method of the human.
+        let answerer = tokio::spawn(async move {
+            let Some(SupervisorCommand::StopTurn { by, reply, .. }) = rx.recv().await else {
+                panic!("the handle sent no StopTurn");
+            };
+            assert_eq!(by, StopBy::Human);
+            reply.send(Ok(())).unwrap();
+            rx
+        });
+        assert_eq!(handle.stop_turn(MemberId::from("g")).await, Ok(()));
+        let rx = answerer.await.unwrap();
+        drop(rx);
+        link.stop_turn(MemberId::from("f"), StopBy::Moderator);
+    }
+
     #[tokio::test]
     async fn retry_gets_the_answer_of_the_manager() {
         let (handle, mut rx) = supervisor_channel();
