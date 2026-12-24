@@ -619,6 +619,11 @@ fn m2_0_the_scrub_makes_the_rate_limit_state_neutral() {
             one_window,
             r#"{"rate_limit_info":{"status":"allowed","unifiedWindows":{"<window>":{"resetsAt":0,"utilization":0.0}}}}"#,
         ),
+        // The snake case of a Codex session file.
+        (
+            r#"{"payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":3.5,"window_minutes":300,"resets_at":1800000000},"credits":{"has_credits":true,"balance":"9"},"plan_type":"pro","rate_limit_reached_type":null}}}"#,
+            r#"{"payload":{"type":"token_count","rate_limits":{"credits":{"balance":"0","has_credits":false},"limit_id":"codex","plan_type":"PLAN","primary":{"resets_at":0,"used_percent":0,"window_minutes":0},"rate_limit_reached_type":null}}}"#,
+        ),
         // The group of the scopes keeps its key; the scope IDs go.
         (
             scopes,
@@ -648,9 +653,10 @@ fn m2_0_the_scrub_makes_the_rate_limit_state_neutral() {
 
 /// #479: no committed fixture holds the rate limit state of the account. Each
 /// value of an account state key (`live_common::record::ACCOUNT_STATE_KEYS`)
-/// in each file below `tests/fixtures/` (each CLI and each version) must be
-/// in its neutral form. Run the scrub of the live tests on a new recording
-/// before you commit it.
+/// in each file below `src-tauri/tests/fixtures/` and `spikes/fixtures/`
+/// (each CLI and each version) must be in its neutral form, and each
+/// `planType` and `plan_type` is `PLAN`. Run the scrub of the live tests on a
+/// new recording before you commit it.
 #[test]
 fn m2_0_each_fixture_has_a_neutral_rate_limit_state() {
     use live_common::record::{ACCOUNT_STATE_KEYS, neutral_account_state_in};
@@ -665,39 +671,49 @@ fn m2_0_each_fixture_has_a_neutral_rate_limit_state() {
             }
         }
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut files = Vec::new();
-    files_below(&root, &mut files);
-    files.sort();
-    let (mut faults, mut seen) = (Vec::new(), 0);
-    for file in &files {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        let before = faults.len();
-        for (number, line) in text.lines().enumerate() {
-            seen += ACCOUNT_STATE_KEYS
-                .iter()
-                .map(|key| line.matches(&format!("\"{key}\":")).count())
-                .sum::<usize>();
-            if neutral_account_state_in(line) != line {
-                let at = file.strip_prefix(&root).unwrap_or(file);
-                faults.push(format!("{}:{}", at.display(), number + 1));
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plan = regex::Regex::new(r#""(planType|plan_type)"\s*:\s*"([^"]*)""#).unwrap();
+    let (mut faults, mut seen) = (Vec::new(), BTreeMap::new());
+    for root in [
+        manifest.join("tests/fixtures"),
+        manifest.join("../spikes/fixtures"),
+    ] {
+        let mut files = Vec::new();
+        files_below(&root, &mut files);
+        files.sort();
+        let name = root.parent().map(Path::to_path_buf).unwrap_or_default();
+        let count = seen.entry(name.display().to_string()).or_insert(0usize);
+        for file in &files {
+            let Ok(text) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            let at = file.strip_prefix(manifest).unwrap_or(file).display();
+            let before = faults.len();
+            for (number, line) in text.lines().enumerate() {
+                *count += ACCOUNT_STATE_KEYS
+                    .iter()
+                    .map(|key| line.matches(&format!("\"{key}\":")).count())
+                    .sum::<usize>();
+                if neutral_account_state_in(line) != line {
+                    faults.push(format!("{at}:{}: account state", number + 1));
+                }
+                if plan.captures_iter(line).any(|found| &found[2] != "PLAN") {
+                    faults.push(format!("{at}:{}: a plan name", number + 1));
+                }
             }
-        }
-        // A JSON file over several lines.
-        if faults.len() == before && neutral_account_state_in(&text) != text {
-            let at = file.strip_prefix(&root).unwrap_or(file);
-            faults.push(at.display().to_string());
+            // A JSON file over several lines.
+            if faults.len() == before && neutral_account_state_in(&text) != text {
+                faults.push(format!("{at}: account state"));
+            }
         }
     }
     assert!(
         faults.is_empty(),
-        "account state that is not neutral (run the scrub of \
+        "values that are not neutral (run the scrub of \
          `tests/live_common/record.rs` on the file): {faults:?}"
     );
-    // The check found the values: the fixtures of both CLIs hold them.
-    assert!(seen > 0, "{seen} account state values");
+    // The check found the values: the fixtures of both folders hold them.
+    assert!(seen.values().all(|count| *count > 0), "{seen:?}");
 }
 
 // ---------------------------------------------------------------------------

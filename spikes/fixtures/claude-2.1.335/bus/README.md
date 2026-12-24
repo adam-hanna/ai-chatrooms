@@ -18,6 +18,7 @@ Each `stdout.jsonl` holds the stdout lines of one process, byte for byte as the 
 - The token in each bus URL is `TOKEN`. The tokens were random and were valid only for one run of the test MCP server.
 - `credential_expires_at` on each `result` event is a fixed time.
 - The path of the `--mcp-config` file in `meta.json` is `<private dir>/mcp.json`.
+- The rate limit state of the account is neutral (#479): each value of `rate_limit_info` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). Numbers are 0, `true` is `false`, `rateLimitType` and the keys of `unifiedWindows` are `<window>`, and the overage texts are `<overage>`. `status` keeps its value. The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file.
 
 The files contained no e-mail address, account ID, organization ID or host name. The IDs that remain (`session_id`, `uuid`, message ID, request ID, tool-use ID) name throwaway sessions.
 

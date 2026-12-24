@@ -379,7 +379,7 @@ const REMOVED_KEYS: &[&str] = &[
 /// `rate_limit_info` of a Claude Code `rate_limit_event`, and `rateLimits`,
 /// `rateLimitsByLimitId` and `rateLimitResetCredits` of the Codex
 /// `account/rateLimits/updated` notification and `account/rateLimits/read`
-/// reply. Their window kinds, usage, reset times, overage and credit state
+/// reply, and `rate_limits` of a Codex session file. Their window kinds, usage, reset times, overage and credit state
 /// are facts of the account. [`neutral_account_state`] gives each value its
 /// neutral form.
 pub const ACCOUNT_STATE_KEYS: &[&str] = &[
@@ -387,19 +387,24 @@ pub const ACCOUNT_STATE_KEYS: &[&str] = &[
     "rateLimitResetCredits",
     "rateLimits",
     "rateLimitsByLimitId",
+    "rate_limits",
 ];
 
 /// The members of an [`ACCOUNT_STATE_KEYS`] value that keep their values:
 /// the protocol state that the drivers read (`status`, `errorCode`), the
 /// names of the vendor (`limitId`, `limitName`, `normalModelSlug`,
-/// `resetType`, `title`, `description`), and `rateLimitReachedType`.
+/// `resetType`, `title`, `description`), and `rateLimitReachedType`, also
+/// in the snake case of a Codex session file.
 const ACCOUNT_STATE_KEPT: &[&str] = &[
     "description",
     "errorCode",
     "limitId",
     "limitName",
+    "limit_id",
+    "limit_name",
     "normalModelSlug",
     "rateLimitReachedType",
+    "rate_limit_reached_type",
     "resetType",
     "status",
     "title",
