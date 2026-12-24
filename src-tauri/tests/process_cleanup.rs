@@ -211,6 +211,10 @@ const TESTS: &[Test] = &[
         an_agent_that_exits_by_itself_leaves_no_recorded_descendant,
     ),
     (
+        "a_group_kill_from_outside_after_the_record_leaves_no_descendant",
+        a_group_kill_from_outside_after_the_record_leaves_no_descendant,
+    ),
+    (
         "a_sweep_never_touches_the_children_of_a_live_core",
         a_sweep_never_touches_the_children_of_a_live_core,
     ),
@@ -1765,6 +1769,42 @@ fn an_agent_that_exits_by_itself_leaves_no_recorded_descendant() {
         // The tool processes of the agent are gone when `wait` returns.
         assert_gone(&report.children, Duration::from_millis(500));
         assert_eq!(end_of(&db, report.pid.pid).await.as_deref(), Some("exited"));
+        assert!(manager.live_children().is_empty());
+    });
+}
+
+/// I1 for a kill from outside, as a crash of the CLI in a tool call: a
+/// `SIGKILL` of the group of the agent by another process. The children in a
+/// new group and in a new session survive the group kill. After the kill,
+/// only their record links them to the agent, and `wait` and `stop` of the
+/// owner kill them. The live kill tests of the two drivers wait for the
+/// record before the kill (`Rig::wait_for_recorded_tool`): a child that the
+/// recorder did not see stays alive (`docs/design.md`, section 4.5,
+/// "Limits").
+fn a_group_kill_from_outside_after_the_record_leaves_no_descendant() {
+    let mut tracked = Tracked::default();
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(DATABASE_FILE);
+        let store = Store::open(&db).await.unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let child = manager.spawn(standin_spec("member-a", &[])).await.unwrap();
+        let (report, _lines) = first_report(child.stdout).await;
+        tracked.add(report.all());
+        wait_recorded(&db, report.pid.pid, &report.children).await;
+        let live = manager.live_children();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert!(platform::signal_group(
+            &live[0].leader,
+            live[0].pgid,
+            Signal::Kill
+        ));
+        let mut control = child.control;
+        let info = control.wait().await;
+        assert_eq!((info.code, info.signal), platform::KILLED_EXIT);
+        // The shutdown of a driver stops the control after its wait.
+        assert_eq!(control.stop(Duration::from_secs(1)).await, info);
+        assert_gone(&report.all(), Duration::from_millis(500));
         assert!(manager.live_children().is_empty());
     });
 }
