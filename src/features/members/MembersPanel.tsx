@@ -112,6 +112,8 @@ export function MembersPanel(
     /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
     readSettings?: ((memberId: string) => Promise<AgentSettings>) | undefined;
     onOpenTranscript?: ((memberId: string) => void) | undefined;
+    /** #459: opens the agent window of a member. `undefined`: no "Open in window". */
+    onOpenWindow?: ((memberId: string) => Promise<void>) | undefined;
     /** The defaults for new agents, or `undefined` before the first read. */
     defaults?: AgentDefaults | undefined;
     /** The last read of the defaults failed. */
@@ -335,6 +337,7 @@ export function MembersPanel(
                   onReplace={
                     canEdit && props.onSetModerator !== undefined ? openReplace : undefined
                   }
+                  onOpenWindow={props.onOpenWindow}
                   {...m3}
                 />
               </li>
@@ -412,6 +415,7 @@ function MemberRow(
     onFocusLost: () => void;
     waiting: number | undefined;
     onReplace: ((memberId: string) => void) | undefined;
+    onOpenWindow?: ((memberId: string) => Promise<void>) | undefined;
   } & MemberM3Calls,
 ): JSX.Element {
   const { member } = props;
@@ -451,6 +455,7 @@ function MemberRow(
           onStartFresh={props.onStartFresh}
           onOpenTranscript={props.onOpenTranscript}
           onOpenEdit={props.onOpenEdit}
+          onOpenWindow={props.onOpenWindow}
         />
       );
     case "you":

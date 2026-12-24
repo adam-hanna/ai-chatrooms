@@ -6,6 +6,13 @@
 // handler and `COMMAND_NAMES`. Each of them defines its own `command_list!`
 // macro. Do not grant a command anywhere else.
 //
+// #459 (`docs/design-agent-view.md`, section 3.2): the second list,
+// `agent_window_commands!`, names the commands that an agent window can
+// call. Each name must also be in `command_list!`. `build.rs` grants them to
+// each window with a label `agent-*` in the generated
+// `capabilities/agent-commands.json`, and fails the build for a name that is
+// not in `command_list!`. `commands.rs` makes `AGENT_WINDOW_COMMAND_NAMES`.
+//
 // Keep one command on each line, in alphabetical order, with a comma after each.
 // Then git can merge two branches that each add a command, except when both
 // lines land in the same place. A frontend test checks the format and that
@@ -27,6 +34,7 @@ command_list! {
     describe_session,
     edit_member,
     export_room,
+    get_agent,
     get_agent_defaults,
     get_data_info,
     get_member_settings,
@@ -45,10 +53,12 @@ command_list! {
     list_sessions,
     list_templates,
     mark_room_read,
+    open_agent_window,
     post_message,
     read_messages,
     read_room_events,
     read_transcript,
+    read_turn,
     remove_member,
     restart_member,
     retry_member,
@@ -69,4 +79,13 @@ command_list! {
     stop_turn,
     update_room,
     worktree_status,
+}
+
+// The commands of an agent window. The same rules: one command on each line,
+// in alphabetical order, with a comma after each.
+agent_window_commands! {
+    get_agent,
+    read_transcript,
+    read_turn,
+    stop_turn,
 }

@@ -101,7 +101,7 @@ fn refuse(command: MemberCommand, error: SupervisorError) {
     match command {
         MemberCommand::Answer { reply, .. }
         | MemberCommand::Context { reply, .. }
-        | MemberCommand::StopTurn { reply }
+        | MemberCommand::StopTurn { reply, .. }
         | MemberCommand::StartFresh { reply } => {
             let _ = reply.send(Err(error));
         }
@@ -655,8 +655,8 @@ impl Manager {
                     reply,
                 },
             ),
-            SupervisorCommand::StopTurn { member, reply } => {
-                self.send_to_actor(member, MemberCommand::StopTurn { reply });
+            SupervisorCommand::StopTurn { member, by, reply } => {
+                self.send_to_actor(member, MemberCommand::StopTurn { by, reply });
             }
             SupervisorCommand::StartFresh { member, reply } => {
                 self.send_to_actor(member, MemberCommand::StartFresh { reply });
@@ -1402,7 +1402,10 @@ mod tests {
         manager.send_to_actor(member.clone(), MemberCommand::RulesChanged);
         manager.send_to_actor(
             member.clone(),
-            MemberCommand::StopTurn { reply: stop_reply },
+            MemberCommand::StopTurn {
+                by: crate::model::StopBy::Human,
+                reply: stop_reply,
+            },
         );
         manager.send_to_actor(
             member.clone(),

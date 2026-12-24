@@ -59,6 +59,7 @@ impl Gate {
             old: _,
             moderator,
             tester,
+            tokens: _,
         } = fixture;
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let (hub, task) = spawn_hub_with(
@@ -611,14 +612,24 @@ async fn the_gate_tools_work_over_http_with_the_real_hub() {
         ("refuse", json!({"seq": 13, "reason": "x"})),
         ("send", json!({"to": ["impl"], "body": "still here"})),
         ("close_room", json!({"summary": "done"})),
-        // The bus refuses the tools that only read too, and
-        // `request_compact` (section 7.5).
+        // The bus refuses the tools that only read too (section 7.5), and
+        // the tools of #459 (`docs/design-agent-view.md`, section 5.4).
         ("read_log", json!({"since_seq": 0})),
         ("members", json!({"prompts": true})),
-        ("request_compact", json!({"member": "impl"})),
+        ("read_turns", json!({"member": "impl"})),
+        ("stop_turn", json!({"member": "impl"})),
+        ("compact", json!({"member": "impl"})),
+        ("restart", json!({"member": "impl"})),
     ] {
         assert_eq!(refused(&moderator, tool, args).await, replaced, "{tool}");
     }
+    // An unknown tool gets no check of the session
+    // (`docs/design-agent-view.md`, section 6.8).
+    assert!(
+        refused(&moderator, "request_compact", json!({"member": "impl"}))
+            .await
+            .starts_with("unknown tool \"request_compact\"; the tools are: "),
+    );
     // Another member is not refused.
     assert_eq!(
         seqs(&log(&tester, json!({"since_seq": 12})).await),

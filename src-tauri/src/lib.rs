@@ -25,7 +25,7 @@ pub mod store;
 pub mod supervisor;
 pub mod worktree;
 
-use tauri::{App, AppHandle, Manager, RunEvent, Runtime};
+use tauri::{App, AppHandle, Manager, RunEvent, Runtime, WindowEvent};
 
 pub use error::{Error, Result};
 
@@ -70,19 +70,62 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
-        // `ExitRequested` comes first. `Exit` also comes after an exit that
-        // was not requested; the second call of `Core::shutdown` returns at
-        // once.
         Ok(app) => app.run(|app, event| {
-            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-                shutdown(app);
-            }
+            on_run_event(&event, || app.exit(0), || shutdown(app));
         }),
         Err(error) => {
             tracing::error!(%error, "the app did not start");
             std::process::exit(1);
         }
     }
+}
+
+/// What the run loop of the app does for one event (#459,
+/// `docs/design-agent-view.md`, section 3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAction {
+    /// Nothing.
+    Nothing,
+    /// Ask for the exit of the app (`AppHandle::exit`). `ExitRequested`
+    /// and `Exit` follow.
+    ExitApp,
+    /// Stop the core (`Core::shutdown`).
+    Shutdown,
+}
+
+/// The action of the run loop for `event`.
+///
+/// - A close of the main window ends the app. Tauri ends the app only when
+///   its last window closes, so with an agent window open the agents would
+///   run on with no main window. The agent windows close with the app.
+/// - A close of an agent window changes nothing in the core.
+/// - `ExitRequested` comes first. `Exit` also comes after an exit that was
+///   not requested; the second call of `Core::shutdown` returns at once.
+#[must_use]
+pub fn run_action(event: &RunEvent) -> RunAction {
+    match event {
+        RunEvent::ExitRequested { .. } | RunEvent::Exit => RunAction::Shutdown,
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::CloseRequested { .. },
+            ..
+        } if label == MAIN_WINDOW => RunAction::ExitApp,
+        _ => RunAction::Nothing,
+    }
+}
+
+/// The handler of the run loop of the app: runs `exit` for
+/// [`RunAction::ExitApp`] and `shutdown` for [`RunAction::Shutdown`]. `run`
+/// gives `AppHandle::exit(0)` and the shutdown of the core; a test gives
+/// its own functions, because the mock runtime has no exit.
+pub fn on_run_event(event: &RunEvent, exit: impl FnOnce(), shutdown: impl FnOnce()) -> RunAction {
+    let action = run_action(event);
+    match action {
+        RunAction::ExitApp => exit(),
+        RunAction::Shutdown => shutdown(),
+        RunAction::Nothing => {}
+    }
+    action
 }
 
 fn setup<R: Runtime>(app: &App<R>) {

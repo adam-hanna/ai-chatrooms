@@ -32,6 +32,8 @@
 use tauri::{Runtime, ipc::Invoke};
 
 // The areas. Two lines for each area, in alphabetical order.
+mod agent_window;
+pub use agent_window::*;
 mod app;
 pub use app::*;
 mod approvals;
@@ -79,6 +81,17 @@ macro_rules! command_list {
         pub fn handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send + Sync + 'static {
             tauri::generate_handler![$($name),*]
         }
+    };
+}
+
+/// #459 (`docs/design-agent-view.md`, section 3.2): makes
+/// [`AGENT_WINDOW_COMMAND_NAMES`] from the second list in `command_list.rs`.
+macro_rules! agent_window_commands {
+    ($($name:ident),* $(,)?) => {
+        /// The commands that an agent window can call, from
+        /// `src/command_list.rs`. `build.rs` grants them to each window with
+        /// a label `agent-*`. Each one is also in [`COMMAND_NAMES`].
+        pub const AGENT_WINDOW_COMMAND_NAMES: &[&str] = &[$(stringify!($name)),*];
     };
 }
 

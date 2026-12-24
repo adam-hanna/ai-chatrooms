@@ -161,6 +161,7 @@ fn large_result_tools() -> Value {
     json!({
         "members": { "output_token_limit": limit },
         "read_log": { "output_token_limit": limit },
+        "read_turns": { "output_token_limit": limit },
     })
 }
 
