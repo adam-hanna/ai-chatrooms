@@ -620,6 +620,57 @@ pub fn all_processes() -> Vec<ProcessFacts> {
     all_pids().into_iter().filter_map(facts).collect()
 }
 
+/// The live children of `parent`, with their identities. Empty when `parent`
+/// does not pass `check` after the read.
+pub fn children_of(parent: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    let children: Vec<ProcessIdentity> = all_processes()
+        .into_iter()
+        .filter(|child| super::is_child_of(child, parent))
+        .map(|child| child.identity())
+        .collect();
+    if super::check(parent) == IdentityCheck::Same {
+        children
+    } else {
+        Vec::new()
+    }
+}
+
+/// This system has no fork watch: [`ForkWatch::new`] always gives `None`.
+pub const HAS_FORK_WATCH: bool = false;
+
+/// A watch of forks (issue #454). Windows needs none: the job object of a
+/// child holds each of its descendants, and a descendant cannot leave the
+/// job (the job permits no breakaway). [`ForkWatch::new`] gives `None`.
+#[derive(Debug)]
+pub struct ForkWatch(());
+
+impl ForkWatch {
+    /// Always `None` on Windows.
+    pub fn new() -> Option<Self> {
+        None
+    }
+
+    /// Watches nothing on Windows.
+    pub fn add(&self, process: &ProcessIdentity) -> bool {
+        let _ = process;
+        false
+    }
+
+    /// Does nothing on Windows.
+    pub fn remove(&self, pid: u32) {
+        let _ = pid;
+    }
+
+    /// Does nothing on Windows.
+    pub fn wake(&self) {}
+
+    /// Waits `timeout` (or 1 s for `None`) and gives no event on Windows.
+    pub fn wait(&self, timeout: Option<std::time::Duration>) -> super::ForkEvents {
+        std::thread::sleep(timeout.unwrap_or(std::time::Duration::from_secs(1)));
+        super::ForkEvents::default()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The jobs: the Windows form of a process group.
 
