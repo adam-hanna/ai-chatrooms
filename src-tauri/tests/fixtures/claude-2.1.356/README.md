@@ -4,6 +4,8 @@ The second run of the live test of issue #466 (`src-tauri/tests/live_history_gap
 
 The version 2.1.356 is not in `testedVersions` of the Claude entry of `src-tauri/providers.json`. Thus the folder has no `stdout.jsonl`, and the replay tests of the tested versions skip it. The test `the_recorded_subagent_text_gives_one_subagent_text_event` (`src/drivers/claude/parser.rs`) replays `subagent-text/lines.jsonl`, and the test `the_fixtures_hold_no_personal_data` checks each file.
 
+The rate limit state of the account is neutral (#479): each value of `rate_limit_info` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file.
+
 Before you add or change a file here, read it. The repository is public.
 
 ## Contents

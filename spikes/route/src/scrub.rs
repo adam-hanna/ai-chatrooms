@@ -130,7 +130,7 @@ mod tests {
             "orgId": "abc",
             "session_id": "s1",
             "apiKeySource": "none",
-            "planType": "plus",
+            "planType": "example-plan",
             "account": { "type": "chatgpt", "email": "person@example.com" },
         });
         let out = value(&input, None, 8, 200);
@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(out["orgId"], "<orgId>");
         assert_eq!(out["session_id"], "<session_id>");
         assert_eq!(out["apiKeySource"], "none");
-        assert_eq!(out["planType"], "plus");
+        assert_eq!(out["planType"], "example-plan");
         assert_eq!(out["account"]["type"], "chatgpt");
         assert_eq!(out["account"]["email"], "<email>");
     }
