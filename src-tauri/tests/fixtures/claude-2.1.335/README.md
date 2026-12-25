@@ -7,7 +7,8 @@ These files are copies of the recorded runs in `spikes/fixtures/claude-2.1.335/`
 ## Changes to the copies
 
 - The home directory is `<home>`. The source files have the home directory of a placeholder user `USER`.
-- Nothing else is changed. Each line has the bytes of the source file.
+- The rate limit state of the account is neutral (#479): each value of `rate_limit_info`, `rateLimits`, `rateLimitsByLimitId` and `rateLimitResetCredits` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). Numbers are 0, `true` is `false`, lists are empty, `rateLimitType` and the keys of `unifiedWindows` are `<window>`, the overage texts are `<overage>`, and `planType` is `PLAN`. `status`, `errorCode` and the names of the vendor keep their values. The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file below `tests/fixtures/`. The source files in `spikes/` keep the recorded values.
+- Nothing else is changed. Each other part of a line has the bytes of the source file.
 
 Before you add or change a file here, read it. The repository is public. A file must hold no e-mail address, no account or organization ID, no home directory, no host name, no token and no plan name. The test `the_fixtures_hold_no_personal_data` searches each file for an e-mail address and for a home directory.
 

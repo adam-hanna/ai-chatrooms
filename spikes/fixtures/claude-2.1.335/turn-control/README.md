@@ -32,4 +32,6 @@ The lines come from the harness log, which keeps each stdout line as the CLI pri
 - In each `get_settings` reply, `effective` is `{}` and `sources` is `[]`. The real values are the settings files of the user. These lines were parsed and written again, so their spacing can differ from the CLI output. Their key order is intact.
 - The path of the MCP configuration file in `meta.json` has no random part. The file held the token of the test MCP server. The token is not in a fixture.
 
-The IDs that remain (`session_id`, `uuid`, message IDs, tool use IDs, `pid`) name throwaway sessions. `rate_limit_event` holds the usage of the weekly window at the time of the run.
+The IDs that remain (`session_id`, `uuid`, message IDs, tool use IDs, `pid`) name throwaway sessions.
+
+The rate limit state of the account is neutral (#479): each value of `rate_limit_info`, `rateLimits`, `rateLimitsByLimitId`, `rateLimitResetCredits` and `rate_limits` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). Numbers are 0, `true` is `false`, lists are empty, `rateLimitType` and the keys of `unifiedWindows` are `<window>`, and the overage texts are `<overage>`. `status` and the names of the vendor keep their values. The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file.
