@@ -21,6 +21,9 @@
 // writes. Only the turn of the live tail renders again: `TurnBlock` is a
 // `memo`, its rows parse once for each change of the rows, and the clock of
 // the turn lines changes once a minute.
+//
+// #459, issue 5 (d): a compaction, a restart and a control of the moderator
+// show as a mark line after the turn that ran before it (`placeMarks`).
 
 import {
   type JSX,
@@ -34,12 +37,15 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import type { MemberView } from "../../bindings/MemberView";
+import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { RoomState } from "../../bindings/RoomState";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import { boxText } from "../approvals/inputView";
 import { clockTime, ERROR_TEXT_LIMIT, firstChars, stateLabel } from "../members/memberText";
+import type { Part } from "../timeline/describe";
 import { ClipBox, Fold, RowItem, sizeText } from "../transcript/rows";
 import {
   clip,
@@ -59,7 +65,7 @@ import {
   type AgentWindowController,
   createAgentWindowController,
 } from "./controller";
-import type { AgentWindowState } from "./state";
+import { type AgentWindowState, markLook, markParts, placeMarks } from "./state";
 import "../transcript/transcript.css";
 import "./agentWindow.css";
 
@@ -233,6 +239,10 @@ function AgentWindowView(props: {
   const now = useClock();
   const header = state.header;
   const said = useStatusText(state);
+  const placed = useMemo(
+    () => placeMarks(state.turns, state.marks, state.fromStart),
+    [state.turns, state.marks, state.fromStart],
+  );
 
   return (
     <div className="agent-window">
@@ -306,6 +316,9 @@ function AgentWindowView(props: {
             {state.fromStart && olderHidden === 0 && (
               <p className="muted agent-window-start">{TEXTS.firstTurn}</p>
             )}
+            {olderHidden === 0 && header !== null && (
+              <Marks marks={placed.before} member={header.member} now={now} />
+            )}
             <ol className="agent-window-turns">
               {shown.map((turn) => (
                 <li key={turn.id} data-turn={turn.id}>
@@ -316,6 +329,13 @@ function AgentWindowView(props: {
                     follow={state.follow}
                     tail={tail !== null && tail.turnId === turn.id ? tail.text : null}
                   />
+                  {header !== null && (
+                    <Marks
+                      marks={placed.after.get(turn.id) ?? []}
+                      member={header.member}
+                      now={now}
+                    />
+                  )}
                 </li>
               ))}
             </ol>
@@ -431,6 +451,51 @@ function WindowHeader(props: {
         </div>
       )}
     </header>
+  );
+}
+
+/** A text of parts: each member name in a `bdi`. */
+function PartsText(props: { parts: readonly Part[] }): JSX.Element {
+  return (
+    <>
+      {props.parts.map((part, index) =>
+        typeof part === "string" ? (
+          part
+        ) : (
+          // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one fixed line
+          <bdi key={index} className="transcript-untrusted">
+            {part.name}
+          </bdi>
+        ),
+      )}
+    </>
+  );
+}
+
+/** #459, issue 5 (d): the mark lines of a compaction, a restart or a control of the moderator. */
+function Marks(props: {
+  marks: readonly RoomEventView[];
+  member: MemberView;
+  now: Date;
+}): JSX.Element | null {
+  if (props.marks.length === 0) return null;
+  return (
+    <>
+      {props.marks.map((mark) => {
+        const look = markLook(mark);
+        return (
+          <p
+            key={mark.id}
+            className={`agent-window-mark${look === "plain" ? "" : ` agent-window-mark-${look}`}`}
+            data-mark={mark.kind.type}
+          >
+            <span aria-hidden="true">— </span>
+            <PartsText parts={markParts(mark, props.member)} />
+            <span className="muted"> · {clockTime(mark.createdAt, props.now)}</span>
+          </p>
+        );
+      })}
+    </>
   );
 }
 

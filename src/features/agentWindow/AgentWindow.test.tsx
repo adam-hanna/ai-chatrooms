@@ -8,7 +8,7 @@ import { activity, member, ROOM_ID, summary, turn } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { AgentWindow, newRowsText, TEXTS } from "./AgentWindow";
 import { PAGE_LIMIT } from "./state";
-import { FakeAgentCore, header, MEMBER_ID, row, textRow } from "./testing";
+import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
 import { UNKNOWN_WINDOW_TEXT, WindowRoot } from "./WindowRoot";
 
 failOnConsoleErrors();
@@ -394,5 +394,146 @@ describe("access", () => {
       core.answer("readTurn", { ...running, state: "completed", endedAt: 9, events: [] }),
     );
     expect(status()?.textContent).toBe(TEXTS.turnEnded);
+  });
+});
+
+// #459, issue 5: the gaps of the history (docs/design-agent-view.md, section 12).
+describe("the history gaps", () => {
+  test("a plan: the newest one is a list with a mark for each status, an earlier one is folded", async () => {
+    await open([
+      turn("t1", {
+        events: [
+          row(0, "plan", { explanation: null, steps: [{ step: "old step", status: "pending" }] }),
+          row(1, "plan", {
+            explanation: "the order",
+            steps: [
+              { step: "read the code", status: "completed" },
+              { step: "write the fix", status: "in_progress" },
+              { step: "run the tests", status: "pending" },
+            ],
+          }),
+        ],
+      }),
+    ]);
+    const plans = body().querySelectorAll(".transcript-plan");
+    expect(plans).toHaveLength(2);
+    const [older, newest] = [...plans];
+    expect(older?.textContent).not.toContain("old step");
+    expect(newest?.textContent).toContain("the order");
+    const steps = [...(newest?.querySelectorAll("li") ?? [])].map((item) => item.textContent);
+    expect(steps).toEqual([
+      "✓ completed: read the code",
+      "◐ in progress: write the fix",
+      "○ pending: run the tests",
+    ]);
+    fireEvent.click(within(older as HTMLElement).getByRole("button", { name: /Show plan/ }));
+    expect(older?.textContent).toContain("old step");
+  });
+
+  test("the text of a subagent is folded under its tool call", async () => {
+    await open([
+      turn("t1", {
+        events: [
+          row(0, "tool_call", { id: "toolu_task", name: "Task", input: { prompt: "look" } }),
+          row(1, "text", { text: "the subagent found it", parent: "toolu_task" }),
+          row(2, "tool_result", { id: "toolu_task", ok: true, summary: "done" }),
+          textRow(3, "The agent again."),
+        ],
+      }),
+    ]);
+    const call = body().querySelector(".transcript-term-tool");
+    expect(call?.textContent).toContain("Task(look)");
+    expect(call?.textContent).not.toContain("the subagent found it");
+    fireEvent.click(
+      within(call as HTMLElement).getByRole("button", { name: /Show subagent text/ }),
+    );
+    expect(call?.textContent).toContain("the subagent found it");
+    expect(body().querySelectorAll(".transcript-term-text")).toHaveLength(1);
+  });
+
+  test("a tool result of 16 KiB shows whole when it is unfolded", async () => {
+    const text = `${"r".repeat(16 * 1024 - 3)}end`;
+    await open([
+      turn("t1", {
+        events: [
+          row(0, "tool_call", { id: "c1", name: "Bash", input: { command: "cat big" } }),
+          row(1, "tool_result", { id: "c1", ok: true, summary: text }),
+        ],
+      }),
+    ]);
+    const result = body().querySelector(".transcript-term-result");
+    expect(result?.textContent).not.toContain("end");
+    fireEvent.click(within(result as HTMLElement).getByRole("button", { name: /^\+/ }));
+    expect(result?.textContent).toContain(text);
+    expect(result?.textContent).not.toContain("are not shown");
+  });
+
+  test("a compaction, a failed restart and a control of the moderator show as marks between the turns", async () => {
+    const core = new FakeAgentCore();
+    core.events = [
+      roomEvent(1, 15, {
+        type: "moderator_control",
+        member: MEMBER_ID,
+        by: "m-mod",
+        action: "compact",
+        keep: true,
+      }),
+      roomEvent(2, 16, {
+        type: "compacted",
+        member: MEMBER_ID,
+        cause: "requested",
+        trigger: "moderator",
+        beforeTokens: 182_000,
+        afterTokens: 41_000,
+      }),
+      roomEvent(3, 25, { type: "restart_failed", member: MEMBER_ID }),
+      roomEvent(4, 26, {
+        type: "compacted",
+        member: "m2",
+        cause: "provider",
+        trigger: null,
+        beforeTokens: null,
+        afterTokens: null,
+      }),
+    ];
+    render(<AgentWindow memberId={MEMBER_ID} api={core.api} />);
+    await settle(() => core.listen());
+    await settle(() => core.answer("getAgent", header()));
+    await settle(() =>
+      core.answer("readTranscript", [
+        turn("t1", { startedAt: 10, events: [textRow(0, "one")] }),
+        turn("t2", { startedAt: 20, events: [textRow(0, "two")] }),
+      ]),
+    );
+    const turnsList = screen.getAllByRole("article");
+    expect(turnsList).toHaveLength(2);
+    const marks = [...body().querySelectorAll<HTMLElement>(".agent-window-mark")];
+    expect(marks.map((mark) => mark.dataset.mark)).toEqual([
+      "moderator_control",
+      "compacted",
+      "restart_failed",
+    ]);
+    expect(marks[0]?.textContent).toContain(
+      "The moderator asked to compact impl, with text to keep.",
+    );
+    expect(marks[1]?.textContent).toContain("impl was compacted: 182k → 41k tokens");
+    expect(marks[2]?.classList.contains("agent-window-mark-failed")).toBe(true);
+    // The first two marks come after turn 1, the third after turn 2.
+    const items = body().querySelectorAll(".agent-window-turns > li");
+    expect(items[0]?.querySelectorAll(".agent-window-mark")).toHaveLength(2);
+    expect(items[1]?.querySelectorAll(".agent-window-mark")).toHaveLength(1);
+    // A new event of the member comes with room://event.
+    await settle(() =>
+      core.emit({
+        name: "room://event",
+        payload: roomEvent(5, 30, {
+          type: "restarted",
+          member: MEMBER_ID,
+          reason: "handoff",
+          trigger: "human",
+        }),
+      }),
+    );
+    expect(items[1]?.querySelectorAll(".agent-window-mark")).toHaveLength(2);
   });
 });

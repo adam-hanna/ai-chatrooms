@@ -494,6 +494,8 @@ pub fn brief(event: &DriverEvent) -> String {
         DriverEvent::Exited { code } => format!("Exited({code:?})"),
         DriverEvent::StoppedByApp => "StoppedByApp".to_owned(),
         DriverEvent::InputsCancelled { inputs } => format!("InputsCancelled({})", inputs.len()),
+        DriverEvent::Plan { steps, .. } => format!("Plan({} steps)", steps.len()),
+        DriverEvent::SubagentText { .. } => "SubagentText".to_owned(),
     }
 }
 

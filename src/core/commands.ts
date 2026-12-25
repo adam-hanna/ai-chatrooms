@@ -125,6 +125,7 @@ export const COMMANDS = {
  */
 export const AGENT_WINDOW_COMMANDS = {
   getAgent: COMMANDS.getAgent,
+  readRoomEvents: COMMANDS.readRoomEvents,
   readTranscript: COMMANDS.readTranscript,
   readTurn: COMMANDS.readTurn,
   stopTurn: COMMANDS.stopTurn,

@@ -22,8 +22,17 @@ export const INPUT_LIMIT = 20_000;
 export const TEXT_LIMIT = 20_000;
 /** The most characters of the input of a tool call, as JSON. */
 export const TOOL_INPUT_LIMIT = 10_000;
-/** The most characters of the result of a tool call. */
-export const RESULT_LIMIT = 10_000;
+/**
+ * The most characters of the result of a tool call. #459, issue 5 (a): the
+ * drivers store 16 KiB of a result, so the full stored result shows. The
+ * 64 more characters keep the cut mark of a driver: the Codex driver adds
+ * `\n[N more bytes]` after its 16 384 bytes (review P3-3 of PR #475).
+ */
+export const RESULT_LIMIT = 16_384 + 64;
+/** #459, issue 5 (b): the most characters of the explanation and of one step of a plan. */
+export const PLAN_TEXT_LIMIT = 1_024;
+/** The most steps of a plan that show (the drivers keep at most 50). */
+export const PLAN_STEP_LIMIT = 50;
 /** The most characters of an error, a tool name or an unknown row. */
 export const SHORT_LIMIT = 1_000;
 /** The most characters of the live text of the running turn. The newest stay. */
@@ -93,6 +102,15 @@ export function clipEnd(text: string, limit: number): Clip {
 /** The result of a tool call. `ok` is `null` when the payload does not say. */
 export type ToolResult = { ok: boolean | null; summary: Clip };
 
+/** #459, issue 5 (b): the status of a step of a plan. `other` for a status that this version does not know. */
+export type PlanMark = "pending" | "in_progress" | "completed" | "other";
+
+/** One step of a plan: its text as it shows, and its status. */
+export type PlanItem = { step: Clip; status: PlanMark };
+
+/** #459, issue 5 (c): the text of a subagent. */
+export type SubagentClip = { idx: number; text: Clip };
+
 /** One row of a turn. */
 export type Row =
   | { kind: "text"; idx: number; text: Clip }
@@ -110,6 +128,11 @@ export type Row =
       input: Clip;
       /** The result with the same call ID, or `null`. */
       result: ToolResult | null;
+      /**
+       * #459, issue 5 (c): the text rows of the subagent of this call (the
+       * rows with `parent` = the call ID), in order.
+       */
+      subagent: SubagentClip[];
     }
   /** A result with no call before it in the turn. */
   | { kind: "result"; idx: number; result: ToolResult }
@@ -121,6 +144,22 @@ export type Row =
    * comes at the end of the turn that took it, not at the time of the steer.
    */
   | { kind: "steered"; idx: number; text: Clip }
+  /**
+   * #459, issue 5 (b): a plan of the agent. Each update is the whole plan.
+   * `latest` is true for the last plan of the turn: the window shows it as a
+   * list, and folds the earlier ones.
+   */
+  | {
+      kind: "plan";
+      idx: number;
+      explanation: Clip | null;
+      steps: PlanItem[];
+      /** The count of steps that do not show. */
+      stepsCut: number;
+      latest: boolean;
+    }
+  /** #459, issue 5 (c): the text of a subagent whose tool call is not in the turn. */
+  | { kind: "subagent"; idx: number; parent: string; text: Clip }
   /** A row that this version cannot read: its payload as text. */
   | { kind: "other"; idx: number; label: string; text: Clip };
 
@@ -140,6 +179,17 @@ function parse(payload: string): Record<string, unknown> | null {
 function stringField(value: Record<string, unknown>, key: string): string | null {
   const field = value[key];
   return typeof field === "string" ? field : null;
+}
+
+/**
+ * #459, issue 5 (c): tells if a row is the text of a subagent (a `text` row
+ * with `parent`). It is not the text of the agent, and the live tail of the
+ * agent window ignores it.
+ */
+export function isSubagentText(event: TranscriptEvent): boolean {
+  if (event.kind !== "text") return false;
+  const payload = parse(event.payload);
+  return payload !== null && stringField(payload, "parent") !== null;
 }
 
 /** A JSON value as text: a string as it is, any other value formatted. */
@@ -255,10 +305,40 @@ export function permissionText(decision: string, by: string): string {
   }
 }
 
+const PLAN_MARKS: readonly PlanMark[] = ["pending", "in_progress", "completed"];
+
+/** The status of a step as this version knows it. */
+function planMark(status: unknown): PlanMark {
+  return PLAN_MARKS.find((mark) => mark === status) ?? "other";
+}
+
+/** The plan row of a `plan` payload (issue 5 (b)). `latest` is set after all rows are read. */
+function planRow(idx: number, payload: Record<string, unknown>): Extract<Row, { kind: "plan" }> {
+  const explanation = stringField(payload, "explanation");
+  const raw = Array.isArray(payload.steps) ? payload.steps : [];
+  const steps: PlanItem[] = raw.slice(0, PLAN_STEP_LIMIT).map((item) => {
+    const step = isObject(item) ? (stringField(item, "step") ?? "") : jsonText(item);
+    return {
+      step: clip(step, PLAN_TEXT_LIMIT),
+      status: isObject(item) ? planMark(item.status) : "other",
+    };
+  });
+  return {
+    kind: "plan",
+    idx,
+    explanation: explanation === null ? null : clip(explanation, PLAN_TEXT_LIMIT),
+    steps,
+    stepsCut: raw.length - steps.length,
+    latest: false,
+  };
+}
+
 /**
  * The rows of a turn, in `idx` order. A `tool_result` goes into the row of
  * the `tool_call` with the same `id`; a result with no such call is a row
- * of its own.
+ * of its own. #459, issue 5: the text of a subagent goes into the row of its
+ * tool call (a row of its own when the call is not in the turn), and the last
+ * plan of the turn is `latest`.
  */
 export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
   const rows: Row[] = [];
@@ -277,12 +357,23 @@ export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
       continue;
     }
     switch (event.kind) {
-      case "text":
-        rows.push({
-          kind: "text",
-          idx,
-          text: clip(stringField(payload, "text") ?? "", TEXT_LIMIT),
-        });
+      case "text": {
+        const text = clip(stringField(payload, "text") ?? "", TEXT_LIMIT);
+        const parent = stringField(payload, "parent");
+        if (parent === null) {
+          rows.push({ kind: "text", idx, text });
+          break;
+        }
+        const call = calls.get(parent);
+        if (call !== undefined) {
+          call.subagent.push({ idx, text });
+        } else {
+          rows.push({ kind: "subagent", idx, parent: toolName(parent), text });
+        }
+        break;
+      }
+      case "plan":
+        rows.push(planRow(idx, payload));
         break;
       case "tool_call": {
         const name = stringField(payload, "name") ?? "unknown tool";
@@ -294,6 +385,7 @@ export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
           summary: toolSummary(payload.input),
           input: clip(jsonText(payload.input), TOOL_INPUT_LIMIT),
           result: null,
+          subagent: [],
         };
         const id = stringField(payload, "id");
         if (id !== null) {
@@ -352,6 +444,13 @@ export function rowsOf(events: readonly TranscriptEvent[]): Row[] {
           label: toolName(String(event.kind)),
           text: clip(event.payload, SHORT_LIMIT),
         });
+    }
+  }
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index];
+    if (row?.kind === "plan") {
+      row.latest = true;
+      break;
     }
   }
   return rows;

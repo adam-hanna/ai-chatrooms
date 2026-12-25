@@ -66,7 +66,7 @@ pub const MAX_ERROR_BYTES: usize = 1024;
 /// recorded line keeps at most a few dozen values.
 ///
 /// The memory of one line is measured by `tests/claude_line_memory.rs` (a
-/// counting allocator, 29 hostile shapes, each with its own bound near its
+/// counting allocator, 31 hostile shapes, each with its own bound near its
 /// measured value). The doc of
 /// [`StreamParser::on_line`](super::parser::StreamParser::on_line) gives the
 /// numbers. In short: each string that the parse reads can take up to 3 times
@@ -81,6 +81,13 @@ pub const MAX_LINE_VALUES: usize = 8192;
 /// text and each tool result text. It is longer than `MAX_SUMMARY_BYTES` and
 /// [`MAX_ERROR_BYTES`], so each cut still shows its mark.
 pub const MAX_KEPT_TEXT_BYTES: usize = 8192;
+
+/// #459, issue 5 (`docs/design-agent-view.md`, section 12): the longest part
+/// of a long text that the parse keeps: each tool result text, and the text
+/// of each `text` block of an `assistant` line (the parser reads it only for
+/// a subagent). It is longer than `MAX_SUMMARY_BYTES` and
+/// `MAX_SUBAGENT_TEXT_BYTES`, so each cut still shows its mark.
+pub const MAX_KEPT_LONG_TEXT_BYTES: usize = 32 * 1024;
 
 /// The bytes that the tool inputs of one line can take together, counted as
 /// the parsed value holds them in memory: 32 bytes for each value (also each
@@ -283,11 +290,13 @@ impl Assistant {
     }
 }
 
-/// One content block of an `assistant` line. The parser keeps no text: the
-/// text of a reply comes from the deltas.
+/// One content block of an `assistant` line. The text of a reply of the
+/// agent comes from the deltas: a `text` block holds its text only for a
+/// subagent (#459, issue 5 (c)), at most [`MAX_KEPT_LONG_TEXT_BYTES`], and
+/// an empty text for the agent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssistantBlock {
-    Text,
+    Text(String),
     Thinking,
     ToolUse {
         id: String,
@@ -733,7 +742,8 @@ const USAGE: Keep = Keep::Object(&[
     ("cache_read_input_tokens", S),
     ("cache_creation_input_tokens", S),
 ]);
-const RESULT_PART: Keep = Keep::Object(&[("type", S), ("text", KEPT_TEXT), ("tool_name", S)]);
+const KEPT_LONG_TEXT: Keep = Keep::Scalar(Text::Prefix(MAX_KEPT_LONG_TEXT_BYTES));
+const RESULT_PART: Keep = Keep::Object(&[("type", S), ("text", KEPT_LONG_TEXT), ("tool_name", S)]);
 const BLOCK: Keep = Keep::Object(&[
     ("type", S),
     ("id", S),
@@ -743,8 +753,12 @@ const BLOCK: Keep = Keep::Object(&[
     ("is_error", S),
     (
         "content",
-        Keep::TextOrList(Text::Prefix(MAX_KEPT_TEXT_BYTES), &RESULT_PART),
+        Keep::TextOrList(Text::Prefix(MAX_KEPT_LONG_TEXT_BYTES), &RESULT_PART),
     ),
+    // #459, issue 5 (c): the text of a `text` block of an `assistant` line.
+    // The parser reads it only for a subagent: the text of the agent comes
+    // from the deltas.
+    ("text", KEPT_LONG_TEXT),
 ]);
 const MESSAGE: Keep = Keep::Object(&[
     ("id", S),
@@ -1652,13 +1666,22 @@ fn parse_assistant(
     problems: &mut Problems,
 ) -> Result<Assistant, ProtocolError> {
     // Move each tool input out of the parsed line, in the order of the
-    // blocks: an input is never copied.
+    // blocks: an input is never copied. #459, issue 5 (c): the same for the
+    // text of each block of a subagent. The text of the agent comes from the
+    // deltas, so its blocks give no text.
+    let subagent = matches!(map.get("parent_tool_use_id"), Some(Value::String(_)));
     let mut inputs = Vec::new();
+    let mut texts = Vec::new();
     if let Some(Value::Array(blocks)) = map
         .get_mut("message")
         .and_then(|message| message.get_mut("content"))
     {
         for block in blocks.iter_mut() {
+            texts.push(if subagent {
+                take_string(block, "text")
+            } else {
+                None
+            });
             inputs.push(
                 block
                     .as_object_mut()
@@ -1667,6 +1690,7 @@ fn parse_assistant(
         }
     }
     let mut inputs = inputs.into_iter();
+    let mut texts = texts.into_iter();
     let line = Fields::new(map, ASSISTANT);
     let message = line.obj("message")?;
     // `model` and `parent_tool_use_id` are strict: they tell a replayed or a
@@ -1674,7 +1698,12 @@ fn parse_assistant(
     let model = message.opt_str("model")?.map(str::to_owned);
     let parent_tool_use_id = line.opt_str("parent_tool_use_id")?.map(str::to_owned);
     let content = each(message.arr("content")?, problems, |item, problems| {
-        read_assistant_block(item, inputs.next().flatten(), problems)
+        read_assistant_block(
+            item,
+            inputs.next().flatten(),
+            texts.next().flatten(),
+            problems,
+        )
     });
     let usage = soft(message.opt_obj("usage"), problems).and_then(|usage| {
         let read = || -> Result<MessageUsage, ProtocolError> {
@@ -1697,14 +1726,17 @@ fn parse_assistant(
     })
 }
 
+/// `text`: the text that [`parse_assistant`] moved out of the block (only
+/// for a subagent), or `None`.
 fn read_assistant_block(
     item: &Value,
     input: Option<Value>,
+    text: Option<String>,
     problems: &mut Problems,
 ) -> Result<AssistantBlock, ProtocolError> {
     let block = Fields::of(item, ASSISTANT, "message.content")?;
     Ok(match block.str("type")? {
-        "text" => AssistantBlock::Text,
+        "text" => AssistantBlock::Text(text.unwrap_or_default()),
         "thinking" | "redacted_thinking" => AssistantBlock::Thinking,
         "tool_use" => AssistantBlock::ToolUse {
             id: non_empty(&block, "id")?.to_owned(),
@@ -2510,7 +2542,7 @@ mod tests {
         assert_eq!(
             value,
             json!({"type": "assistant", "message": {"id": "m", "model": "x",
-                "content": [{"type": "text"},
+                "content": [{"type": "text", "text": "the reply"},
                     {"type": "tool_use", "id": "t", "name": "B",
                         "input": {"a": [1, {"b": "c"}]}}]}})
         );
@@ -2528,6 +2560,17 @@ mod tests {
         let value = pruned(&json!({"result": long}).to_string()).unwrap();
         let kept = value["result"].as_str().unwrap();
         assert!(kept.len() <= MAX_KEPT_TEXT_BYTES && long.starts_with(kept));
+        // #459, issue 5 (c): the text of a text block keeps its first
+        // `MAX_KEPT_LONG_TEXT_BYTES`.
+        let long = "é".repeat(MAX_KEPT_LONG_TEXT_BYTES);
+        let value =
+            pruned(&json!({"message": {"content": [{"type": "text", "text": long}]}}).to_string())
+                .unwrap();
+        let kept = value["message"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            kept.len() <= MAX_KEPT_LONG_TEXT_BYTES && kept.len() + 2 > MAX_KEPT_LONG_TEXT_BYTES
+        );
+        assert!(long.starts_with(kept));
         // A user message text is not kept.
         let value = pruned(r#"{"message":{"content":"a long prompt text"}}"#).unwrap();
         assert_eq!(value, json!({"message": {"content": ""}}));
@@ -2998,8 +3041,10 @@ mod tests {
     /// start of the character, at each limit.
     #[test]
     fn a_cut_inside_a_character_keeps_whole_characters() {
-        // `€` has 3 bytes: neither 8 192 nor the budget is a multiple of 3.
-        let euros = "€".repeat(MAX_KEPT_TEXT_BYTES);
+        // `€` has 3 bytes: neither 32 768 nor the budget is a multiple of 3.
+        // #459, issue 5 (a): a tool result text keeps
+        // `MAX_KEPT_LONG_TEXT_BYTES`.
+        let euros = "€".repeat(MAX_KEPT_LONG_TEXT_BYTES);
         let line = json!({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "t", "content": euros}]}});
         let (inbound, _) = read_line(&line.to_string()).unwrap();
@@ -3013,7 +3058,9 @@ mod tests {
         else {
             panic!("{user:?}");
         };
-        assert!(kept.len() <= MAX_KEPT_TEXT_BYTES && kept.len() > MAX_KEPT_TEXT_BYTES - 3);
+        assert!(
+            kept.len() <= MAX_KEPT_LONG_TEXT_BYTES && kept.len() > MAX_KEPT_LONG_TEXT_BYTES - 3
+        );
         assert!(euros.starts_with(kept.as_str()));
         let big = "€".repeat(MAX_KEPT_VALUE_BYTES);
         let line = json!({"type": "assistant", "message": {"id": "m", "content": [

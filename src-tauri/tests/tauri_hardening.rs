@@ -46,6 +46,8 @@ const AGENT_PERMISSIONS: &[&str] = &["core:event:allow-listen", "core:event:allo
 /// `src/command_list.rs` fails this test until it is also added here.
 const AGENT_WINDOW_GRANTS: &[&str] = &[
     "allow-get-agent",
+    // #459, issue 5 (d): the room events of the room of its own member.
+    "allow-read-room-events",
     "allow-read-transcript",
     "allow-read-turn",
     "allow-stop-turn",

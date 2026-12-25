@@ -146,8 +146,8 @@ use tokio::task::AbortHandle;
 use super::{
     AgentDriver, BusUrl, Capabilities, CompactionCause, CredentialState, Decision, DriverContext,
     DriverError, DriverEvent, DriverFactory, DriverResult, ErrorKind, LaunchConfig, ModelInfo,
-    ModelList, PermissionRequest, ProviderDescriptor, SessionSummary, StartCheck, StopReason,
-    TurnInput,
+    ModelList, PermissionRequest, PlanStep, ProviderDescriptor, SessionSummary, StartCheck,
+    StopReason, TurnInput,
 };
 use crate::bus_mcp::{SERVER_NAME, ToolOutcome};
 use crate::catalog::ProviderEntry;
@@ -353,6 +353,14 @@ impl FakeTurn {
 pub enum FakeStep {
     /// Sends `TextDelta`.
     Text(String),
+    /// #459, issue 5 (b): sends `Plan`, the whole plan of the agent.
+    Plan {
+        explanation: Option<String>,
+        steps: Vec<PlanStep>,
+    },
+    /// #459, issue 5 (c): sends `SubagentText`: text of the subagent that
+    /// the tool call `parent` started.
+    SubagentText { parent: String, text: String },
     /// Calls the bus tool `send` through the [`FakeBus`], with `ToolCall` and
     /// `ToolResult` events. The tool call ID is `<turn id>-<step index>`.
     Send {
@@ -2606,6 +2614,14 @@ async fn run_turn_steps(
     for (index, step) in steps.by_ref() {
         let sent = match step {
             FakeStep::Text(text) => live.send(gate, DriverEvent::TextDelta { text }).await,
+            FakeStep::Plan { explanation, steps } => {
+                live.send(gate, DriverEvent::Plan { explanation, steps })
+                    .await
+            }
+            FakeStep::SubagentText { parent, text } => {
+                live.send(gate, DriverEvent::SubagentText { parent, text })
+                    .await
+            }
             FakeStep::Send { to, body, kind } => {
                 let mut args = json!({ "to": to, "body": body });
                 if let Some(kind) = kind {
