@@ -194,6 +194,26 @@ const NOTHING: Loaded = Loaded {
 
 #[test]
 fn an_untrusted_repository_loads_nothing_for_each_spelling_of_a_user_entry() {
+    // Upper-case and lower-case letters, so that each spelling differs.
+    check_each_spelling("RepoMixedCase");
+}
+
+/// Issue #450: a folder name with upper-case letters that are not ASCII.
+/// The source of codex-cli 0.180.0 folds only ASCII letters. The table of
+/// the driver has the ASCII lower-case form and the lower-case forms of
+/// Unicode, so it must win for each fold. A letter whose fold is not
+/// certain (`platform::uncertain_spelling_letter`) is refused by the driver
+/// and is not in this test.
+#[test]
+fn an_untrusted_repository_with_letters_that_are_not_ascii_loads_nothing() {
+    let name = "RepoÄrgerÖlÜber";
+    assert_eq!(platform::uncertain_spelling_letter(name), None);
+    check_each_spelling(name);
+}
+
+/// Gives Codex a user entry that trusts the repository `name` in each
+/// spelling, and checks that the table of the driver wins.
+fn check_each_spelling(name: &str) {
     if std::env::var(LIVE_VAR).as_deref() != Ok("1") {
         eprintln!("skipped: set {LIVE_VAR}=1 to run the real codex (no turn, no login)");
         return;
@@ -201,8 +221,7 @@ fn an_untrusted_repository_loads_nothing_for_each_spelling_of_a_user_entry() {
     let codex = find_codex().expect("codex is on the PATH");
     let dir = tempfile::tempdir().unwrap();
     let root = platform::canonicalize(dir.path()).unwrap();
-    // Upper-case and lower-case letters, so that each spelling differs.
-    let repo = root.join("RepoMixedCase");
+    let repo = root.join(name);
     std::fs::create_dir_all(repo.join(".codex")).unwrap();
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::write(
@@ -234,12 +253,20 @@ fn an_untrusted_repository_loads_nothing_for_each_spelling_of_a_user_entry() {
         ("as given", given.clone()),
         ("lower case", given.to_ascii_lowercase()),
         ("upper case", given.to_ascii_uppercase()),
+        ("Unicode lower case", given.to_lowercase()),
+        ("Unicode upper case", given.to_uppercase()),
     ];
     for other in platform::other_spellings(&given) {
         spellings.push(("other spelling", other.clone()));
         spellings.push(("other spelling, upper case", other.to_ascii_uppercase()));
+        spellings.push(("other spelling, Unicode upper case", other.to_uppercase()));
     }
-    spellings.dedup_by(|a, b| a.1 == b.1);
+    let mut seen = Vec::new();
+    spellings.retain(|(_, key)| {
+        let new = !seen.contains(key);
+        seen.push(key.clone());
+        new
+    });
 
     let mut control_loaded = 0;
     let mut failures = Vec::new();

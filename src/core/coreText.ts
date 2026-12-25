@@ -55,6 +55,10 @@ export function shortenHome(path: string): string {
 // `/Users/Shared-zed` is one. The list belongs to the form of the path, so it
 // needs no guess of the platform (issue #168).
 //
+// Windows ignores the letter case of a path. The Windows form thus ignores
+// the case of `Users` and of each folder of its list: `c:\users\public` is
+// not a home, and `C:\USERS\name` is one (issue #191).
+//
 // Not found (rare): a home path right after a letter (`-C/Users/name` in an
 // argument of git), other cases of `/Users` (`/users`, `/USERS`: `/users/42`
 // is also a web route), slashes with a backslash before them (JSON), and a
@@ -83,7 +87,7 @@ const HOME_IN_TEXT = [
     "g",
   ),
   new RegExp(String.raw`(^|[^\w.~-])\/home\/(${name(NOT_A_HOME.linux)})`, "g"),
-  new RegExp(String.raw`(^|[^\w.~-])[A-Za-z]:\\Users\\(${name(NOT_A_HOME.windows)})`, "g"),
+  new RegExp(String.raw`(^|[^\w.~-])[A-Za-z]:\\Users\\(${name(NOT_A_HOME.windows)})`, "gi"),
 ];
 
 /**

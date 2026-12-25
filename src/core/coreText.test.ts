@@ -79,6 +79,25 @@ describe("home directories", () => {
     expect(shortenHomePaths("C:\\Users\\All Users\\x")).toBe("C:\\Users\\All Users\\x");
     expect(shortenHomePaths("C:\\Users\\Publican\\x")).toBe("~\\x");
     expect(shortenHomePaths("C:\\Users\\All\\x")).toBe("~\\x");
+    // Windows ignores the letter case of a path (issue #191): each folder of
+    // the list in another case is not a home either, and `Users` in another
+    // case still names the folder of the homes.
+    for (const folder of [
+      "public",
+      "PUBLIC",
+      "default",
+      "DEFAULT USER",
+      "all users",
+      "All USERS",
+    ]) {
+      expect(shortenHomePaths(`C:\\Users\\${folder}\\x`)).toBe(`C:\\Users\\${folder}\\x`);
+      expect(shortenHomePaths(`c:\\users\\${folder}\\x`)).toBe(`c:\\users\\${folder}\\x`);
+    }
+    expect(shortenHomePaths("at C:\\Users\\public.")).toBe("at C:\\Users\\public.");
+    expect(shortenHomePaths("c:\\users\\someone\\x")).toBe("~\\x");
+    expect(shortenHomePaths("C:\\USERS\\someone\\x")).toBe("~\\x");
+    expect(shortenHomePaths("C:\\Users\\publican\\x")).toBe("~\\x");
+    expect(shortenHomePaths("d:\\users\\all\\x")).toBe("~\\x");
     // Each list belongs to its form: `Public` under `/home` is a home.
     expect(shortenHomePaths("/home/Public/x /Users/linuxbrew/y")).toBe("~/x ~/y");
     // A web route is not a home: only `/Users` with a capital letter is one.
