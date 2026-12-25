@@ -10,6 +10,8 @@ Each directory holds:
 
 The spikes scrubbed the files. The copy step scrubbed them again: `planType` is `"PLAN"`, the e-mail is `EMAIL`, the home directory is `/HOME`, and the host name is `HOST`. The event structure is unchanged. A test (`the_fixtures_hold_no_personal_data`) checks each file.
 
+The rate limit state of the account is neutral (#479): each value of `rate_limit_info`, `rateLimits`, `rateLimitsByLimitId` and `rateLimitResetCredits` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). Numbers are 0, `true` is `false`, lists are empty, `rateLimitType` and the keys of `unifiedWindows` are `<window>`, the overage texts are `<overage>`, and `planType` is `PLAN`. `status`, `errorCode` and the names of the vendor keep their values. The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file below `tests/fixtures/`. The source files in `spikes/` keep the recorded values.
+
 | Directory | What the tests use it for |
 | --- | --- |
 | `app-server/` | Two plain turns: text deltas, usage, completion. `account/read` with a login. |

@@ -385,7 +385,7 @@ fn m2_0_the_record_helpers_scrub_and_sort_with_no_process() {
         vec!["someone".to_owned(), "someone".to_owned(), "ab".to_owned()],
     );
     let raw = format!(
-        r#"{{"url":"http://127.0.0.1:4000/mcp/{token}","cwd":"/Users/someone/x","email":"a.b@example.com","planType":"pro","accountId":"acc-1","serverName":"someones-laptop","note":"on someones-laptop","bare":"{token}","d":"cf-ray: 9abc-XYZ, more"}}"#
+        r#"{{"url":"http://127.0.0.1:4000/mcp/{token}","cwd":"/Users/someone/x","email":"a.b@example.com","planType":"example-plan","accountId":"acc-1","serverName":"someones-laptop","note":"on someones-laptop","bare":"{token}","d":"cf-ray: 9abc-XYZ, more"}}"#
     );
     assert_eq!(
         scrubber.leaks(&raw),
@@ -586,6 +586,134 @@ fn m2_0_the_log_copy_and_the_folder_check_with_no_process() {
         leaks_in(&scrubber, &out),
         ["records/x.jsonl: [\"the home directory\", \"the user name\"]"]
     );
+}
+
+/// #479: the scrub gives the rate limit state of the account its neutral
+/// form, in the lines of both CLIs. The values are fake. This test starts no
+/// process.
+#[test]
+fn m2_0_the_scrub_makes_the_rate_limit_state_neutral() {
+    use live_common::record::Scrubber;
+
+    let scrubber = Scrubber::with(Vec::new(), Vec::new(), Vec::new());
+    let claude = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1800000000,"rateLimitType":"five_hour","utilization":0.9,"overageStatus":"allowed","overageDisabledReason":"out_of_credits","isUsingOverage":true,"surpassedThreshold":0.75,"errorCode":"e","unifiedWindows":{"seven_day":{"utilization":0.5,"resetsAt":1800500000,"status":"allowed"},"five_hour":{"utilization":0.9,"resetsAt":1800000000,"status":"allowed_warning"}}},"uuid":"u"}"#;
+    let codex = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":42.5,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"12.50"},"spendControlReached":true,"planType":"example-plan","rateLimitReachedType":null}}}"#;
+    let read = r#"{"id":1,"result":{"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":7,"resetsAt":1800000000}}},"rateLimitResetCredits":{"availableCount":2,"credits":[{"id":"c-1","grantedAt":1,"expiresAt":2}]},"rateLimitUpsell":null}}"#;
+    let one_window = r#"{"rate_limit_info":{"status":"allowed","unifiedWindows":{"seven_day":{"utilization":0.0,"resetsAt":1800000000}}}}"#;
+    let scopes = r#"{"rate_limit_info":{"status":"allowed","usageScopes":{"others":{"scope-b":{"utilization":0.4,"resets_at":1800000000,"at_limit":true},"scope-a":{"utilization":0,"resets_at":0,"at_limit":false}}}}}"#;
+    for (input, expected) in [
+        (
+            claude,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"errorCode":"e","isUsingOverage":false,"overageDisabledReason":"<overage>","overageStatus":"<overage>","rateLimitType":"<window>","resetsAt":0,"status":"allowed_warning","surpassedThreshold":0,"unifiedWindows":{"<window-1>":{"resetsAt":0,"status":"allowed_warning","utilization":0},"<window-2>":{"resetsAt":0,"status":"allowed","utilization":0}},"utilization":0},"uuid":"u"}"#,
+        ),
+        (
+            codex,
+            r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"credits":{"balance":"0","hasCredits":false,"unlimited":false},"limitId":"codex","planType":"PLAN","primary":{"resetsAt":0,"usedPercent":0,"windowDurationMins":0},"rateLimitReachedType":null,"secondary":null,"spendControlReached":false}}}"#,
+        ),
+        (
+            read,
+            r#"{"id":1,"result":{"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"resetsAt":0,"usedPercent":0}}},"rateLimitResetCredits":{"availableCount":0,"credits":[]},"rateLimitUpsell":null}}"#,
+        ),
+        // A number that is 0 keeps its form.
+        (
+            one_window,
+            r#"{"rate_limit_info":{"status":"allowed","unifiedWindows":{"<window>":{"resetsAt":0,"utilization":0.0}}}}"#,
+        ),
+        // The snake case of a Codex session file.
+        (
+            r#"{"payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":3.5,"window_minutes":300,"resets_at":1800000000},"credits":{"has_credits":true,"balance":"9"},"plan_type":"example-plan","rate_limit_reached_type":null}}}"#,
+            r#"{"payload":{"type":"token_count","rate_limits":{"credits":{"balance":"0","has_credits":false},"limit_id":"codex","plan_type":"PLAN","primary":{"resets_at":0,"used_percent":0,"window_minutes":0},"rate_limit_reached_type":null}}}"#,
+        ),
+        // The group of the scopes keeps its key; the scope IDs go.
+        (
+            scopes,
+            r#"{"rate_limit_info":{"status":"allowed","usageScopes":{"others":{"<scope-1>":{"at_limit":false,"resets_at":0,"utilization":0},"<scope-2>":{"at_limit":false,"resets_at":0,"utilization":0}}}}}"#,
+        ),
+    ] {
+        assert_eq!(
+            scrubber.leaks(input),
+            ["the rate limit state of the account"],
+            "{input}"
+        );
+        let output = scrubber.scrub(input);
+        assert_eq!(output, expected);
+        assert_eq!(scrubber.leaks(&output), Vec::<&str>::new(), "{output}");
+        // A neutral line does not change.
+        assert_eq!(scrubber.scrub(&output), output);
+    }
+    // A key in a text value, and a value that is not JSON, stay.
+    for text in [
+        r#"{"text":"the key \"rateLimits\": {\"usedPercent\": 5} is text"}"#,
+        r#"rateLimits: {usedPercent: 5}"#,
+    ] {
+        assert_eq!(scrubber.scrub(text), text);
+        assert_eq!(scrubber.leaks(text), Vec::<&str>::new(), "{text}");
+    }
+}
+
+/// #479: no committed fixture holds the rate limit state of the account. Each
+/// value of an account state key (`live_common::record::ACCOUNT_STATE_KEYS`)
+/// in each file below `src-tauri/tests/fixtures/` and `spikes/fixtures/`
+/// (each CLI and each version) must be in its neutral form, and each
+/// `planType` and `plan_type` is `PLAN`. Run the scrub of the live tests on a
+/// new recording before you commit it.
+#[test]
+fn m2_0_each_fixture_has_a_neutral_rate_limit_state() {
+    use live_common::record::{ACCOUNT_STATE_KEYS, neutral_account_state_in};
+
+    fn files_below(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files_below(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plan = regex::Regex::new(r#""(planType|plan_type)"\s*:\s*"([^"]*)""#).unwrap();
+    let (mut faults, mut seen) = (Vec::new(), BTreeMap::new());
+    for root in [
+        manifest.join("tests/fixtures"),
+        manifest.join("../spikes/fixtures"),
+    ] {
+        let mut files = Vec::new();
+        files_below(&root, &mut files);
+        files.sort();
+        let name = root.parent().map(Path::to_path_buf).unwrap_or_default();
+        let count = seen.entry(name.display().to_string()).or_insert(0usize);
+        for file in &files {
+            let Ok(text) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            let at = file.strip_prefix(manifest).unwrap_or(file).display();
+            let before = faults.len();
+            for (number, line) in text.lines().enumerate() {
+                *count += ACCOUNT_STATE_KEYS
+                    .iter()
+                    .map(|key| line.matches(&format!("\"{key}\":")).count())
+                    .sum::<usize>();
+                if neutral_account_state_in(line) != line {
+                    faults.push(format!("{at}:{}: account state", number + 1));
+                }
+                if plan.captures_iter(line).any(|found| &found[2] != "PLAN") {
+                    faults.push(format!("{at}:{}: a plan name", number + 1));
+                }
+            }
+            // A JSON file over several lines.
+            if faults.len() == before && neutral_account_state_in(&text) != text {
+                faults.push(format!("{at}: account state"));
+            }
+        }
+    }
+    assert!(
+        faults.is_empty(),
+        "values that are not neutral (run the scrub of \
+         `tests/live_common/record.rs` on the file): {faults:?}"
+    );
+    // The check found the values: the fixtures of both folders hold them.
+    assert!(seen.values().all(|count| *count > 0), "{seen:?}");
 }
 
 // ---------------------------------------------------------------------------

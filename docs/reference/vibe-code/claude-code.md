@@ -204,12 +204,12 @@ Never. Stdin is closed right after the prompt is written (`src/proc.ts:488-489`)
 
 **Not done / no evidence**
 - No login check. Auth is not probed; a logged-out CLI surfaces as a failed first turn. `init.apiKeySource` (fixture value `"none"`) is not read.
-- `rate_limit_event` is in every recorded stream and is not parsed. Its shape in the fixture:
+- `rate_limit_event` is in every recorded stream and is not parsed. Its shape in the fixture (the account state values are neutral, #479):
   ```
-  {"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1792802400,
-   "rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false,
-   "unifiedWindows":{"five_hour":{"utilization":0.02,"resetsAt":1792802400},
-                     "seven_day":{"utilization":0.5,"resetsAt":1793034000}}}}
+  {"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":0,
+   "rateLimitType":"<window>","overageStatus":"<overage>","isUsingOverage":false,
+   "unifiedWindows":{"<window-1>":{"utilization":0,"resetsAt":0},
+                     "<window-2>":{"utilization":0,"resetsAt":0}}}}
   ```
   It looks like a better source than regex, but vibe gives no evidence of its behaviour at or near the limit.
 - No `--bare`, no `--setting-sources`, and no `CLAUDE_CODE_*` variables set or stripped (grep). Nested-session variables are not handled.
@@ -253,7 +253,7 @@ The owner's requirement for Agent Rooms is that agents run on the user's subscri
 - vibe reads none. `init.apiKeySource` is not parsed anywhere in `src/` (grep).
 - The fixtures, which were recorded on a subscription login, do show candidate signals. They are observations from three recorded turns, not behaviour the repo documents:
   - `system/init` has `"apiKeySource":"none"` in all three (`tests/fixtures/cli/claude-2.1.294|303|307/stdout.jsonl`).
-  - A `rate_limit_event` is present with `rateLimitType: "five_hour"`, `unifiedWindows.five_hour` and `seven_day`, `overageStatus: "rejected"`, `isUsingOverage: false`.
+  - A `rate_limit_event` is present with a `rateLimitType`, two windows in `unifiedWindows`, and the overage fields (`overageStatus`, `isUsingOverage`).
   - `modelUsage.<model>` has `provider: "firstParty"` and `costBasis: "list"`.
 - `total_cost_usd` is not a route signal. It is non-zero on subscription turns (0.0277 to 0.0318 in the fixtures), and the docs call it "API-equivalent dollars ... On a subscription this is not a bill; it is a measure of work volume" (`docs/configuration.md:252`; `docs/design-notes.md:13`). The pilot therefore refuses to show a money figure on subscription (`src/pilotchat.ts:79-84`, `170-176`).
 - There is no fixture of an API-key turn, so what `apiKeySource` reads on that route is not in the repo.
