@@ -18,8 +18,9 @@ The session found #439, #440 and #441. PR #443 fixed #439, and PR #445 fixed #44
 What is left for the first release are the steps of the owner:
 
 1. Look by eye at a new draft release build: the fixes of #439, #440 and #441, and the steps of PR #453 for the trust state in the room header.
-2. Merge `develop` into `main`.
-3. Publish the release.
+2. Install the Windows preview by hand on a Windows 11 machine (added on 24 December 2026; `docs/windows.md`, "Not verified on Windows").
+3. Merge `develop` into `main`.
+4. Publish the release.
 
 The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (not `permission_prompt`: `docs/design-m3.md`, decision 2), routing and guardrails, worktrees, process cleanup, adopted sessions, the permission presets and the approvals tray, compaction, restart with handoff, Edit and Stop turn. The React UI has the New room wizard, templates, the members panel, the transcript drawer, the approvals tray and the settings group "Defaults for new agents".
 
@@ -206,7 +207,7 @@ The providers are Claude Code and Codex only. Gemini CLI and the generic ACP dri
 
 Tauri 2, Rust core on tokio, SQLite via `sqlx` (WAL mode), `axum`, `rmcp` for the MCP server, React and TypeScript frontend. Verify current crate versions before pinning.
 
-macOS is the first release target. Linux must build but is not a release target. Native Windows builds and runs from 23 December 2026 (owner request, PR #446); `docs/windows.md` gives its design, its limits and its test status. It is not a release target: no M0 spike and no live test of M1 to M5 ran on Windows, and `docs/windows.md`, "Not verified on Windows", lists what a release needs first. The open follow-ups of PR #446 are #450, #451, #452 and #456. The launch environment `wsl:<distro>` stays deferred (PRD 5, "Deferred: Windows and WSL"). v1 uses only the `native` launch environment. Do not write platform-specific code where a portable option exists. Where paths, signals or process handling must be platform-specific, keep that code in `process/platform.rs` and its system files `process/platform/unix.rs` and `process/platform/windows.rs`: each system file gives the same public functions.
+macOS is the first release target. Linux must build but is not a release target. Native Windows builds and runs from 23 December 2026 (owner request, PR #446); `docs/windows.md` gives its design, its limits and its test status. The first release ships for macOS and, as a preview, for Windows on x64 (owner decision of 24 December 2026): the release workflow builds an unsigned NSIS installer (`docs/windows.md`, "The release build"). No M0 spike and no live test of M1 to M5 ran on Windows, and `docs/windows.md`, "Not verified on Windows", lists the limits of the preview. The open follow-ups of PR #446 are #450, #451, #452 and #456. The launch environment `wsl:<distro>` stays deferred (PRD 5, "Deferred: Windows and WSL"). v1 uses only the `native` launch environment. Do not write platform-specific code where a portable option exists. Where paths, signals or process handling must be platform-specific, keep that code in `process/platform.rs` and its system files `process/platform/unix.rs` and `process/platform/windows.rs`: each system file gives the same public functions.
 
 Layout (PRD 5; the M4 modules from `docs/design-m4.md`, section 2):
 
