@@ -385,7 +385,7 @@ fn m2_0_the_record_helpers_scrub_and_sort_with_no_process() {
         vec!["someone".to_owned(), "someone".to_owned(), "ab".to_owned()],
     );
     let raw = format!(
-        r#"{{"url":"http://127.0.0.1:4000/mcp/{token}","cwd":"/Users/someone/x","email":"a.b@example.com","planType":"pro","accountId":"acc-1","serverName":"someones-laptop","note":"on someones-laptop","bare":"{token}","d":"cf-ray: 9abc-XYZ, more"}}"#
+        r#"{{"url":"http://127.0.0.1:4000/mcp/{token}","cwd":"/Users/someone/x","email":"a.b@example.com","planType":"example-plan","accountId":"acc-1","serverName":"someones-laptop","note":"on someones-laptop","bare":"{token}","d":"cf-ray: 9abc-XYZ, more"}}"#
     );
     assert_eq!(
         scrubber.leaks(&raw),
@@ -597,7 +597,7 @@ fn m2_0_the_scrub_makes_the_rate_limit_state_neutral() {
 
     let scrubber = Scrubber::with(Vec::new(), Vec::new(), Vec::new());
     let claude = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1800000000,"rateLimitType":"five_hour","utilization":0.9,"overageStatus":"allowed","overageDisabledReason":"out_of_credits","isUsingOverage":true,"surpassedThreshold":0.75,"errorCode":"e","unifiedWindows":{"seven_day":{"utilization":0.5,"resetsAt":1800500000,"status":"allowed"},"five_hour":{"utilization":0.9,"resetsAt":1800000000,"status":"allowed_warning"}}},"uuid":"u"}"#;
-    let codex = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":42.5,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"12.50"},"spendControlReached":true,"planType":"pro","rateLimitReachedType":null}}}"#;
+    let codex = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":42.5,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null,"credits":{"hasCredits":true,"unlimited":false,"balance":"12.50"},"spendControlReached":true,"planType":"example-plan","rateLimitReachedType":null}}}"#;
     let read = r#"{"id":1,"result":{"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":7,"resetsAt":1800000000}}},"rateLimitResetCredits":{"availableCount":2,"credits":[{"id":"c-1","grantedAt":1,"expiresAt":2}]},"rateLimitUpsell":null}}"#;
     let one_window = r#"{"rate_limit_info":{"status":"allowed","unifiedWindows":{"seven_day":{"utilization":0.0,"resetsAt":1800000000}}}}"#;
     let scopes = r#"{"rate_limit_info":{"status":"allowed","usageScopes":{"others":{"scope-b":{"utilization":0.4,"resets_at":1800000000,"at_limit":true},"scope-a":{"utilization":0,"resets_at":0,"at_limit":false}}}}}"#;
@@ -621,7 +621,7 @@ fn m2_0_the_scrub_makes_the_rate_limit_state_neutral() {
         ),
         // The snake case of a Codex session file.
         (
-            r#"{"payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":3.5,"window_minutes":300,"resets_at":1800000000},"credits":{"has_credits":true,"balance":"9"},"plan_type":"pro","rate_limit_reached_type":null}}}"#,
+            r#"{"payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":3.5,"window_minutes":300,"resets_at":1800000000},"credits":{"has_credits":true,"balance":"9"},"plan_type":"example-plan","rate_limit_reached_type":null}}}"#,
             r#"{"payload":{"type":"token_count","rate_limits":{"credits":{"balance":"0","has_credits":false},"limit_id":"codex","plan_type":"PLAN","primary":{"resets_at":0,"used_percent":0,"window_minutes":0},"rate_limit_reached_type":null}}}"#,
         ),
         // The group of the scopes keeps its key; the scope IDs go.

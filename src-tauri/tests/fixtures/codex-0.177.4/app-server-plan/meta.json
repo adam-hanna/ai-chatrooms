@@ -12,7 +12,7 @@
   "launch": "The launch settings of the driver, with `\"tools.update_plan.enabled\": true` in the thread `config`, model gpt-5.6-luna, effort low. The test filtered and scrubbed the stdout (`live_history_gaps.rs`, `live_common/record.rs`).",
   "changes": [
     "The copy holds the lines from the `turn/start` reply to `turn/completed`. The handshake, the account, model list, `config/read` and thread lines before it are left out.",
-    "Each thread, turn and item ID is a zero ID with a counter, and each time (`emittedAtMs`, `startedAtMs`, `completedAtMs`, `startedAt`, `completedAt`, `durationMs`, `resetsAt`) is 0. `usedPercent` is 0, and `planType` is `PLAN`.",
+    "Each thread, turn and item ID is a zero ID with a counter, and each time (`emittedAtMs`, `startedAtMs`, `completedAtMs`, `startedAt`, `completedAt`, `durationMs`, `resetsAt`) is 0. `usedPercent` and `windowDurationMins` are 0, and `planType` is `PLAN`: the rate limit state of the account is neutral (#479, `neutral_account_state` in `live_common/record.rs`).",
     "The temporary folder is `/TMP/aichatrooms-live-XXXXXX`."
   ],
   "stdout_lines": 17

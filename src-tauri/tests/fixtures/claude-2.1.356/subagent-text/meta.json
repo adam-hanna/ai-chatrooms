@@ -8,7 +8,7 @@
   "changes": [
     "The copy holds the lines from `system/init` to the `result`. The two `control_response` lines and the `command_lifecycle` lines before and after them are left out.",
     "The session ID and each `uuid` are zero UUIDs with a counter. Each `msg_`, `req_` and `toolu_` ID is zeros with a counter. The task and agent ID is `00000000000000001`, and `run_id` and `harnessSectionHash` are zeros.",
-    "`written_at` and `timestamp` are `2026-12-24T00:00:00.000Z`, `credential_expires_at` is `2027-01-01T00:00:00.000Z`, and `request_sent_wall_ms`, `end_time`, `resetsAt` and `resets_at` are 0. Each `utilization` is 0, and the key of the usage scope is `000000000000`.",
+    "`written_at` and `timestamp` are `2026-12-24T00:00:00.000Z`, `credential_expires_at` is `2027-01-01T00:00:00.000Z`, and `request_sent_wall_ms`, `end_time`, `resetsAt` and `resets_at` are 0. Each `utilization` is 0. The rate limit state of the account is neutral (#479, `neutral_account_state` in `live_common/record.rs`): `rateLimitType` and the key of `unifiedWindows` are `<window>`, the overage texts are `<overage>`, and the key of the usage scope is `<scope>`.",
     "The temporary folder is `/TMP/aichatrooms-live-XXXXXX`, the home directory is `/HOME`, the `output_file` of the task is `/TMP/claude/tasks/00000000000000001.output`, and `messaging_socket_path` is `/TMP/cc-socks/00000.sock`.",
     "The setup lists of `system/init` (`slash_commands`, `terminal_slash_commands`, `agents`, `skills`, `plugins`) are `REMOVED`."
   ],

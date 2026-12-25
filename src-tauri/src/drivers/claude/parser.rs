@@ -4081,7 +4081,7 @@ mod tests {
             assert_eq!(
                 events(&feed(
                     &mut parser,
-                    rate_limit_event(status, Some(1_796_662_800))
+                    rate_limit_event(status, Some(1_800_000_000))
                 )),
                 []
             );
@@ -4089,7 +4089,7 @@ mod tests {
             assert_eq!(
                 failed_with(&parsed, &turn),
                 ErrorKind::RateLimited {
-                    resets_at: Some(1_796_662_800_000)
+                    resets_at: Some(1_800_000_000_000)
                 },
                 "{status}"
             );
@@ -4213,8 +4213,8 @@ mod tests {
                 None,
             ),
             (
-                json!({"result": "Claude AI usage limit reached|1796662800"}),
-                Some(1_796_662_800_000),
+                json!({"result": "Claude AI usage limit reached|1800000000"}),
+                Some(1_800_000_000_000),
             ),
             (
                 json!({"result": "You've hit your limit · resets 3pm"}),
@@ -4274,7 +4274,7 @@ mod tests {
         let parsed = feed(
             &mut parser,
             result_line(json!({"is_error": true, "terminal_reason": "api_error",
-                "result": "Claude AI usage limit reached|1796662800"})),
+                "result": "Claude AI usage limit reached|1800000000"})),
         );
         assert_eq!(
             failed_with(&parsed, &turn),
@@ -4450,7 +4450,7 @@ mod tests {
     fn a_limit_logs_no_value_of_its_lines() {
         let logs = crate::logging::capture(tracing::Level::TRACE);
         let (mut parser, turn) = running();
-        let mut event = rate_limit_event("rejected", Some(1_796_662_800));
+        let mut event = rate_limit_event("rejected", Some(1_800_000_000));
         event["rate_limit_info"]["rateLimitType"] = json!("PLAN-SECRET-TYPE");
         event["session_id"] = json!("SESSION-SECRET");
         feed(&mut parser, event);
@@ -4466,7 +4466,7 @@ mod tests {
         ));
         let text = logs.text();
         assert!(text.contains("refused a request"), "{text}");
-        for secret in ["PLAN-SECRET", "SESSION-SECRET", "1796662800"] {
+        for secret in ["PLAN-SECRET", "SESSION-SECRET", "1800000000"] {
             assert!(!text.contains(secret), "{secret} in the log:\n{text}");
         }
     }
