@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::bus_mcp::ToolError;
+use crate::drivers::PlanStatus;
 use crate::model::LaunchEnv;
 use crate::process::{ChildSpec, ManagedChild, ProcessError, ProcessSpawner};
 
@@ -303,6 +304,55 @@ async fn a_rate_limit_step_comes_before_the_failed_end_of_its_turn() {
             ..
         })
     ));
+    assert!(h.control.violations().is_empty());
+}
+
+/// #459, issue 5 (b) and (c): the steps `Plan` and `SubagentText` send their
+/// events in the order of the script.
+#[tokio::test]
+async fn the_plan_and_subagent_text_steps_send_their_events() {
+    let steps = vec![
+        FakeStep::SubagentText {
+            parent: "toolu_task".into(),
+            text: "found".into(),
+        },
+        FakeStep::Plan {
+            explanation: None,
+            steps: vec![PlanStep {
+                step: "read".into(),
+                status: PlanStatus::Pending,
+            }],
+        },
+        FakeStep::End(StopReason::Completed),
+    ];
+    let mut h = harness(turn(steps)).await;
+    started(&mut h).await;
+    let first = input("first turn");
+    let turn = h.driver.prompt(first.clone()).await.unwrap();
+    assert_eq!(
+        until_end(&mut h.events).await,
+        vec![
+            DriverEvent::TurnStarted {
+                turn_id: turn.clone()
+            },
+            DriverEvent::SubagentText {
+                parent: "toolu_task".into(),
+                text: "found".into(),
+            },
+            DriverEvent::Plan {
+                explanation: None,
+                steps: vec![PlanStep {
+                    step: "read".into(),
+                    status: PlanStatus::Pending,
+                }],
+            },
+            DriverEvent::TurnCompleted {
+                turn_id: turn,
+                stop: StopReason::Completed,
+                inputs: vec![first.id],
+            },
+        ]
+    );
     assert!(h.control.violations().is_empty());
 }
 

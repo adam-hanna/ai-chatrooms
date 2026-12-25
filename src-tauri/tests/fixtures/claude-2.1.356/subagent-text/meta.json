@@ -1,0 +1,16 @@
+{
+  "cli": "claude",
+  "version": "2.1.356",
+  "recorded": "2026-12-24",
+  "what": "Issue #466 (c), the second run of `live_history_gaps.rs` (`gaps_2_claude_subagent`): one turn on Full auto in which the agent calls `Agent` with `run_in_background: false`. With `--forward-subagent-text`, the CLI sends a `user` line (the prompt of the subagent) and one `assistant` line with one `text` block, both with `parent_tool_use_id` set to the ID of the call; then `system/task_updated`, `system/task_notification`, the `tool_result` of the call, the reply `done` and the `result`.",
+  "program": "claude",
+  "launch": "The launch arguments of the driver (`drivers/claude/launch.rs`, with `--include-partial-messages` and `--forward-subagent-text`), model haiku, effort low. The test filtered and scrubbed the stdout (`live_history_gaps.rs`, `live_common/record.rs`).",
+  "changes": [
+    "The copy holds the lines from `system/init` to the `result`. The two `control_response` lines and the `command_lifecycle` lines before and after them are left out.",
+    "The session ID and each `uuid` are zero UUIDs with a counter. Each `msg_`, `req_` and `toolu_` ID is zeros with a counter. The task and agent ID is `00000000000000001`, and `run_id` and `harnessSectionHash` are zeros.",
+    "`written_at` and `timestamp` are `2026-12-24T00:00:00.000Z`, `credential_expires_at` is `2027-01-01T00:00:00.000Z`, and `request_sent_wall_ms`, `end_time`, `resetsAt` and `resets_at` are 0. Each `utilization` is 0, and the key of the usage scope is `000000000000`.",
+    "The temporary folder is `/TMP/aichatrooms-live-XXXXXX`, the home directory is `/HOME`, the `output_file` of the task is `/TMP/claude/tasks/00000000000000001.output`, and `messaging_socket_path` is `/TMP/cc-socks/00000.sock`.",
+    "The setup lists of `system/init` (`slash_commands`, `terminal_slash_commands`, `agents`, `skills`, `plugins`) are `REMOVED`."
+  ],
+  "stdout_lines": 36
+}

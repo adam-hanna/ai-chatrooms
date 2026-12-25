@@ -90,6 +90,8 @@ const PAIRS: readonly [string, string, string, number, number][] = [
   ["Jump to newest", "--agent-accent", "--agent-surface", 1, 4.5],
   ["tool mark", "--agent-ok", "--agent-bg", 1, 4.5],
   ["failed result, error row", "--agent-error", "--agent-bg", 1, 4.5],
+  ["mark line of a compaction or a restart (#459, issue 5)", "--agent-muted", "--agent-bg", 1, 4.5],
+  ["mark of a plan step, mark line of the moderator", "--agent-accent", "--agent-bg", 1, 4.5],
   ["field error in the history", "--color-error", "--agent-bg", 1, 4.5],
   ["field error in the header (Stop turn)", "--color-error", "--agent-surface", 1, 4.5],
   ["read error (alert) in the error notice", "--color-error", "--color-error-bg", 1, 4.5],

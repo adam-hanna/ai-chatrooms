@@ -235,6 +235,10 @@ fn shapes() -> Vec<Shape> {
         r#"{{"type":"tool_result","tool_use_id":"r","content":"{}"}}"#,
         "z".repeat(MAX_LINE_BYTES / (MAX_LINE_VALUES / 4) - 64)
     );
+    let long_block = format!(
+        r#"{{"type":"text","text":"{}"}}"#,
+        "y".repeat(MAX_LINE_BYTES / (MAX_LINE_VALUES / 4) - 64)
+    );
     let big_parts = format!(
         r#"{{"type":"tool_result","tool_use_id":"r","content":[{}]}}"#,
         vec![format!(r#"{{"type":"text","text":"{}"}}"#, "p".repeat(8000)); 2700].join(",")
@@ -398,15 +402,37 @@ fn shapes() -> Vec<Shape> {
             2.4,
             0.45,
         ),
-        // Tool results: the texts are cut to their summaries.
+        // Tool results: the texts are cut to their summaries (#459, issue 5
+        // (a): 16 KiB each).
         shape(
             "tool results with long texts",
             format!(
                 "{USER_HEAD}{}]}}}}",
                 vec![long_result; MAX_LINE_VALUES / 4 - 4].join(",")
             ),
-            19.0,
-            8.5,
+            34.5,
+            33.0,
+        ),
+        // #459, issue 5 (c): the text blocks of an `assistant` line. The
+        // parse keeps the first 32 KiB of each one; only a subagent gives
+        // events, each cut to 16 KiB.
+        shape(
+            "text blocks of the agent with long texts",
+            format!(
+                "{BLOCK_HEAD}{}]}}}}",
+                vec![long_block.clone(); MAX_LINE_VALUES / 4 - 4].join(",")
+            ),
+            34.5,
+            0.1,
+        ),
+        shape(
+            "text blocks of a subagent with long texts",
+            format!(
+                "{BLOCK_HEAD}{}]}},\"parent_tool_use_id\":\"toolu_task\"}}",
+                vec![long_block; MAX_LINE_VALUES / 4 - 4].join(",")
+            ),
+            34.5,
+            33.0,
         ),
         shape(
             "one tool result, many long parts",
