@@ -685,6 +685,10 @@ pub enum ActivityKind {
     ToolResult,
     TurnCompleted,
     Error,
+    /// #459, issue 5 (b): the supervisor wrote a `plan` row. It has no text.
+    /// It seals the live tail of the agent window, as each kind that is not
+    /// `Text` does (`docs/design-agent-view.md`, section 4.2).
+    Plan,
 }
 
 /// One driver event of a turn, for the UI (`member://activity`).

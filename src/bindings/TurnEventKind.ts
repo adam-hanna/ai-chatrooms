@@ -3,4 +3,4 @@
 /**
  * The type of a transcript row: the column `turn_events.type` (PRD 10).
  */
-export type TurnEventKind = "text" | "tool_call" | "tool_result" | "error" | "permission" | "steered";
+export type TurnEventKind = "text" | "tool_call" | "tool_result" | "error" | "permission" | "steered" | "plan";

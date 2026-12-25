@@ -33,15 +33,17 @@ function recordListens(fail: string | null = null) {
 }
 
 describe("the events of the agent window", () => {
-  test("are exactly the five events of section 3.3", async () => {
+  test("are exactly the six events of section 3.3", async () => {
     const { listened } = recordListens();
     await onAgentWindowEvents(() => undefined);
+    // #459, issue 5 (d): `room://event` for the marks.
     expect([...listened].sort()).toEqual([
       "core://resync",
       "member://activity",
       "member://changed",
       "room://changed",
       "room://deleted",
+      "room://event",
     ]);
     expect([...listened].sort()).toEqual([...AGENT_WINDOW_EVENTS].sort());
     // No other event of the app.
@@ -56,7 +58,7 @@ describe("the events of the agent window", () => {
     const { listened, unlistened } = recordListens(EVENTS.roomChanged);
     await expect(onAgentWindowEvents(() => undefined)).rejects.toThrow("no listener");
     expect([...unlistened].sort()).toEqual([...listened].sort());
-    expect(listened).toHaveLength(4);
+    expect(listened).toHaveLength(5);
   });
 
   test("each event comes to the handler with its name", async () => {

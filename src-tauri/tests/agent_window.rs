@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
 use ai_chatrooms::commands::{
-    self, AGENT_WINDOW_COMMAND_NAMES, NO_SUCH_TURN, NOT_AN_AGENT, OTHER_MEMBER, OpeningWindows,
-    UNKNOWN_WINDOW,
+    self, AGENT_WINDOW_COMMAND_NAMES, NO_SUCH_TURN, NOT_AN_AGENT, OTHER_MEMBER, OTHER_ROOM,
+    OpeningWindows, UNKNOWN_WINDOW,
 };
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
@@ -300,22 +300,34 @@ fn args(command: &str, member: &str) -> Value {
         "get_agent" | "stop_turn" => json!({ "memberId": member }),
         "read_transcript" => json!({ "memberId": member, "beforeTurnId": null, "limit": null }),
         "read_turn" => json!({ "memberId": member, "turnId": turn, "afterIdx": null }),
+        // #459, issue 5 (d): the room of `member` (`impl`), else another room.
+        "read_room_events" => {
+            let room = if member == IMPL { ROOM } else { "room-other" };
+            json!({ "roomId": room, "afterId": null, "beforeId": null, "limit": null })
+        }
         other => panic!("give the arguments of the agent window command {other}"),
     }
 }
 
 /// Tells if the error is a refusal of the window check.
 fn is_window_refusal(error: &Value) -> bool {
-    kind(error) == "invalid" && [OTHER_MEMBER, UNKNOWN_WINDOW].contains(&message(error))
+    kind(error) == "invalid" && [OTHER_MEMBER, OTHER_ROOM, UNKNOWN_WINDOW].contains(&message(error))
 }
 
 #[test]
-fn the_agent_list_has_the_four_commands_of_the_design() {
+fn the_agent_list_has_the_commands_of_the_design() {
     let mut list: Vec<&str> = AGENT_WINDOW_COMMAND_NAMES.to_vec();
     list.sort_unstable();
+    // #459, issue 5 (d): `read_room_events`.
     assert_eq!(
         list,
-        ["get_agent", "read_transcript", "read_turn", "stop_turn"]
+        [
+            "get_agent",
+            "read_room_events",
+            "read_transcript",
+            "read_turn",
+            "stop_turn"
+        ]
     );
 }
 
@@ -328,7 +340,13 @@ fn an_agent_window_refuses_each_command_for_another_member() {
         for other in [REVIEWER, HUMAN, "m-unknown"] {
             let error = invoke(&own, name, args(name, other)).unwrap_err();
             assert_eq!(kind(&error), "invalid", "{name} for {other}: {error}");
-            assert_eq!(message(&error), OTHER_MEMBER, "{name} for {other}: {error}");
+            // `read_room_events` names a room: the room of another member.
+            let text = if *name == "read_room_events" {
+                OTHER_ROOM
+            } else {
+                OTHER_MEMBER
+            };
+            assert_eq!(message(&error), text, "{name} for {other}: {error}");
         }
     }
 }
@@ -346,9 +364,42 @@ fn an_agent_window_runs_each_command_for_its_own_member() {
     assert_eq!(turns.as_array().unwrap().len(), 3);
     let turn = invoke(&own, "read_turn", args("read_turn", IMPL)).unwrap();
     assert_eq!(turn["id"], TURN_1);
+    let events = invoke(&own, "read_room_events", args("read_room_events", IMPL)).unwrap();
+    assert!(events.is_array(), "{events}");
     let error = invoke(&own, "stop_turn", args("stop_turn", IMPL)).unwrap_err();
     assert!(!is_window_refusal(&error), "stop_turn: {error}");
     assert_eq!(kind(&error), "unavailable", "stop_turn: {error}");
+}
+
+/// Review P3-7 of PR #475: the window of a removed agent reads the room
+/// events of its room (design 3.4: the history of a removed agent stays),
+/// and no other room. A window whose member row does not exist (a deleted
+/// room) reads no room.
+#[test]
+fn the_window_of_a_removed_agent_reads_only_the_events_of_its_room() {
+    let harness = Harness::new();
+    let gone = harness.window(&format!("agent-{GONE}"));
+    let events = invoke(&gone, "read_room_events", args("read_room_events", IMPL)).unwrap();
+    assert!(events.is_array(), "{events}");
+    let error = invoke(
+        &gone,
+        "read_room_events",
+        args("read_room_events", REVIEWER),
+    )
+    .unwrap_err();
+    assert_eq!(kind(&error), "invalid", "{error}");
+    assert_eq!(message(&error), OTHER_ROOM, "{error}");
+    let missing = harness.window("agent-m-missing");
+    for member in [IMPL, REVIEWER] {
+        let error = invoke(
+            &missing,
+            "read_room_events",
+            args("read_room_events", member),
+        )
+        .unwrap_err();
+        assert_eq!(kind(&error), "invalid", "{member}: {error}");
+        assert_eq!(message(&error), OTHER_ROOM, "{member}: {error}");
+    }
 }
 
 /// The main window has no limit: it names each member.

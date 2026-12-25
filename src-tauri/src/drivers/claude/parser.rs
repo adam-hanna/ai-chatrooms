@@ -35,8 +35,14 @@
 //!   the end of the compaction, no text and no `assistant` event become an
 //!   event: no recording shows if the CLI streams the summary request.
 //! - A tool call and a tool result of a subagent (`parent_tool_use_id` set)
-//!   are events: they are work of the agent, for example a bus call. The text
-//!   and the context size of a subagent are not.
+//!   are events: they are work of the agent, for example a bus call. The
+//!   context size of a subagent is not. #459, issue 5 (c): the text of a
+//!   `text` block of an `assistant` event of a subagent is a `SubagentText`,
+//!   cut to `MAX_SUBAGENT_TEXT_BYTES`. A text delta of a subagent is never an
+//!   event: the `assistant` event is the one source of that text, so a CLI
+//!   that also streams the deltas of a subagent gives no text twice. The CLI
+//!   forwards the lines of a subagent only with `--forward-subagent-text`
+//!   (`launch.rs`); the first recording of #466 (2.1.356, no flag) had none.
 //! - A steered input that waits blocks the next prompt (see
 //!   [`StreamParser::on_prompt`]).
 //! - An unknown line is [`Parsed::Ignore`] with a debug log line that holds no
@@ -64,12 +70,13 @@ use super::protocol::{
 };
 use crate::bus_mcp::tokens::redact_json_texts;
 use crate::drivers::{
-    CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, ModelInfo, StopReason,
+    CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, MAX_SUBAGENT_TEXT_BYTES,
+    ModelInfo, StopReason,
 };
 use crate::model::{Effort, InputId, Route, SessionId, TurnId, UnixMillis};
 
 /// The longest `ToolResult.summary`, in bytes.
-pub const MAX_SUMMARY_BYTES: usize = 4096;
+pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 
 /// The longest `Error.message` and bus error text, in bytes.
 pub use super::protocol::MAX_ERROR_BYTES;
@@ -913,7 +920,9 @@ impl StreamParser {
     ///   cut gives `Invalid(Cut)`.
     /// - An ID, a type or a name: at most 256 bytes. A longer one is refused
     ///   (its block or its line is unreadable), never cut.
-    /// - `ToolResult.summary`: at most `MAX_SUMMARY_BYTES` each.
+    /// - `ToolResult.summary`: at most `MAX_SUMMARY_BYTES` (16 KiB) each.
+    ///   `SubagentText`: one for each `text` block of a subagent, at most
+    ///   `MAX_SUBAGENT_TEXT_BYTES` (16 KiB) each.
     ///   `Error.message`: at most `MAX_ERROR_BYTES`.
     /// - `TextDelta`: one for each line, at most the size of the line.
     /// - `Control`: only the payload keys that a reader uses.
@@ -922,7 +931,7 @@ impl StreamParser {
     ///   holds only inputs that the driver gave.
     ///
     /// Memory, measured by `tests/claude_line_memory.rs` (a counting
-    /// allocator; 29 hostile shapes, many of `MAX_LINE_BYTES` = 32 MiB). Each
+    /// allocator; 31 hostile shapes, many of `MAX_LINE_BYTES` = 32 MiB). Each
     /// shape has its own bound near its measured value, so that one more copy
     /// of a value breaks a test. Heap above the line:
     ///
@@ -940,9 +949,15 @@ impl StreamParser {
     ///   `error` for each `mcpServers` entry: an `mcp_status` reply of 2 000
     ///   servers keeps 16.9 MiB. Its other texts are IDs and names of at most
     ///   256 bytes.
-    /// - Tool results with long texts: peak 17.5 MiB and kept 8.2 MiB for
-    ///   2 044 texts of 16 KiB; peak 22.4 MiB for one result of 2 700 parts
-    ///   of 8 KB. A `result` text of 32 MiB of escapes: peak 24.0 MiB.
+    /// - Tool results with long texts: peak 33.3 MiB and kept 32.0 MiB for
+    ///   2 044 texts of 16 KiB (#459, issue 5 (a): a summary of 16 KiB, it
+    ///   was 4 KiB with peak 17.5 MiB and kept 8.2 MiB); peak 22.4 MiB for
+    ///   one result of 2 700 parts of 8 KB. A `result` text of 32 MiB of
+    ///   escapes: peak 24.0 MiB.
+    /// - #459, issue 5 (c): 2 044 `text` blocks of 16 KiB in one `assistant`
+    ///   line: peak 33.4 MiB, kept 0 for the agent (the parse keeps the
+    ///   first 32 KiB of each text, and the parser drops it) and 32.0 MiB for
+    ///   a subagent (one `SubagentText` for each block).
     /// - Each shape with no long string (tool inputs of nested objects, of
     ///   nested lists, of many scalars, strings or keys, many tool calls,
     ///   2 040 calls with IDs of 255 bytes, unused keys, bad blocks, a control
@@ -1209,16 +1224,28 @@ impl StreamParser {
             turn.context_tokens = Some(usage.context_tokens());
         }
         for block in assistant.content {
-            if let AssistantBlock::ToolUse {
-                id,
-                name,
-                mut input,
-            } = block
-                && turn.tool_uses.insert(id.clone())
-            {
-                // Issue #361: no member token in the transcript.
-                redact_json_texts(&mut input, &redact_token_paths);
-                out.push(Parsed::Event(DriverEvent::ToolCall { id, name, input }));
+            match block {
+                AssistantBlock::ToolUse {
+                    id,
+                    name,
+                    mut input,
+                } if turn.tool_uses.insert(id.clone()) => {
+                    // Issue #361: no member token in the transcript.
+                    redact_json_texts(&mut input, &redact_token_paths);
+                    out.push(Parsed::Event(DriverEvent::ToolCall { id, name, input }));
+                }
+                // #459, issue 5 (c): the text of a subagent. The text of the
+                // agent comes from the deltas. Issue #361: no member token;
+                // the redaction comes before the cut.
+                AssistantBlock::Text(text) if !text.is_empty() => {
+                    if let Some(parent) = &assistant.parent_tool_use_id {
+                        out.push(Parsed::Event(DriverEvent::SubagentText {
+                            parent: parent.clone(),
+                            text: truncate(&redact_token_paths(&text), MAX_SUBAGENT_TEXT_BYTES),
+                        }));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2581,6 +2608,107 @@ mod tests {
                 ..
             })
         )));
+    }
+
+    /// #466 (c), the second live recording of 24 December 2026 (Claude Code
+    /// 2.1.356 with `--forward-subagent-text`, the lines of
+    /// `claude-2.1.356/subagent-text/lines.jsonl`, IDs zeroed, times fixed):
+    /// a foreground `Agent` call. The subagent text comes as one `assistant`
+    /// line with one `text` block and `parent_tool_use_id`, with no stream
+    /// deltas. The `user` line of the subagent with `parent_tool_use_id`
+    /// holds the prompt of the subagent as a `text` block and gives no event.
+    /// The replay gives one `SubagentText` with the ID of the `Agent` call as
+    /// its parent, the `ToolResult` of the call, the text of the agent and
+    /// one `TurnCompleted`. The usage of the turn comes only from the lines
+    /// of the agent. Each line is a known type.
+    #[test]
+    fn the_recorded_subagent_text_gives_one_subagent_text_event() {
+        const TOOL: &str = "toolu_000000000000000000000001";
+        const SEA: &str = "The sea is vast and restless, holding both the deepest trenches \
+                           on Earth and the light that reaches the shore.";
+        let path = fixtures_root().join("claude-2.1.356/subagent-text/lines.jsonl");
+        let lines = read_lines(&path);
+        for line in &lines {
+            match parse_line(line) {
+                Ok(Inbound::Unknown { kind }) => panic!("unknown type {kind:?}"),
+                Ok(_) => {}
+                Err(error) => panic!("{error}: {}", &line[..line.len().min(200)]),
+            }
+        }
+        let subagent_users = lines
+            .iter()
+            .filter(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                value["type"] == "user" && value["parent_tool_use_id"] == TOOL
+            })
+            .count();
+        assert_eq!(subagent_users, 1);
+        let mut parser = StreamParser::new();
+        parser.on_prompt_started(&InputId::from("in-1")).unwrap();
+        let parsed: Vec<Parsed> = lines.iter().flat_map(|line| parser.on_line(line)).collect();
+        assert!(
+            !parsed.iter().any(|item| matches!(
+                item,
+                Parsed::Invalid(_) | Parsed::Event(DriverEvent::Error { .. })
+            )),
+            "{parsed:?}"
+        );
+        let events: Vec<&DriverEvent> = parsed
+            .iter()
+            .filter_map(|item| match item {
+                Parsed::Event(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        let subagent: Vec<(&String, &String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::SubagentText { parent, text } => Some((parent, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(subagent, [(&TOOL.to_owned(), &SEA.to_owned())]);
+        let calls: Vec<(&String, &String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::ToolCall { id, name, .. } => Some((id, name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [(&TOOL.to_owned(), &"Agent".to_owned())]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DriverEvent::ToolResult { id, ok: true, summary }
+                if id == TOOL && summary.contains(SEA)
+        )));
+        assert!(events.contains(&&DriverEvent::TextDelta {
+            text: "done".into()
+        }));
+        // The context of the last `assistant` line of the agent (2 + 451 +
+        // 47627), not of the line of the subagent (32 777).
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::Usage {
+                    context_tokens: 48_080,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        let completed = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    DriverEvent::TurnCompleted {
+                        stop: StopReason::Completed,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(completed, 1, "{events:?}");
     }
 
     /// M4 (#371): a key that the API refused, on the API-key route (the
@@ -4906,6 +5034,108 @@ mod tests {
                 "usage context=111 window=None in=14 out=4",
                 "end t1 completed [in-1]",
             ]
+        );
+    }
+
+    /// #459, issue 5 (c): the text of a `text` block of a subagent is a
+    /// `SubagentText` with the ID of its tool call, redacted, then cut. The
+    /// text block of the agent and a text delta of a subagent give nothing:
+    /// the deltas of the agent are its one source of text.
+    #[test]
+    fn the_text_blocks_of_a_subagent_give_subagent_text() {
+        let (mut parser, _) = running();
+        let subagent_texts = |out: &[Parsed]| -> Vec<(String, String)> {
+            out.iter()
+                .filter_map(|parsed| match parsed {
+                    Parsed::Event(DriverEvent::SubagentText { parent, text }) => {
+                        Some((parent.clone(), text.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // The text block of the agent: no event.
+        let out = feed(
+            &mut parser,
+            assistant_line("msg_1", json!([{"type": "text", "text": "mine"}]), None),
+        );
+        assert_eq!(subagent_texts(&out), []);
+        // A text delta of a subagent: no event.
+        let mut delta = text_delta("streamed");
+        delta["parent_tool_use_id"] = json!("toolu_task");
+        let out = feed(&mut parser, delta);
+        assert!(
+            !out.iter().any(|parsed| matches!(parsed, Parsed::Event(_))),
+            "{out:?}"
+        );
+        // A text block of a subagent, with a token path and an empty block.
+        let mut line = assistant_line(
+            "msg_2",
+            json!([{"type": "text", "text": "read http://127.0.0.1:1/mcp/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef now"},
+                {"type": "text", "text": ""},
+                {"type": "tool_use", "id": "toolu_sub", "name": "Read", "input": {"file_path": "a"}}]),
+            None,
+        );
+        line["parent_tool_use_id"] = json!("toolu_task");
+        let out = feed(&mut parser, line);
+        let texts = subagent_texts(&out);
+        assert_eq!(texts.len(), 1, "{out:?}");
+        assert_eq!(texts[0].0, "toolu_task");
+        assert!(
+            texts[0].1.starts_with("read http://127.0.0.1:1/mcp/"),
+            "{}",
+            texts[0].1
+        );
+        assert!(!texts[0].1.contains("0123456789abcdef"), "{}", texts[0].1);
+        // The text comes before the tool call of the same line.
+        assert!(matches!(
+            out.iter()
+                .filter_map(|parsed| match parsed {
+                    Parsed::Event(event) => Some(event),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()[..],
+            [
+                DriverEvent::SubagentText { .. },
+                DriverEvent::ToolCall { .. }
+            ]
+        ));
+        // A long text is cut to its limit, with the mark of the cut.
+        let long = "é".repeat(MAX_SUBAGENT_TEXT_BYTES);
+        let mut line = assistant_line("msg_3", json!([{"type": "text", "text": long}]), None);
+        line["parent_tool_use_id"] = json!("toolu_task");
+        let texts = subagent_texts(&feed(&mut parser, line));
+        let cut = &texts[0].1;
+        assert!(cut.len() <= MAX_SUBAGENT_TEXT_BYTES, "{}", cut.len());
+        assert!(cut.ends_with('…'));
+        assert!(long.starts_with(cut.trim_end_matches('…')));
+        // A synthetic message of a subagent gives nothing.
+        let synthetic = json!({"type": "assistant", "parent_tool_use_id": "toolu_task",
+            "message": {"id": "s", "model": SYNTHETIC_MODEL,
+            "content": [{"type": "text", "text": "old"}]}});
+        assert_eq!(subagent_texts(&feed(&mut parser, synthetic)), []);
+        // A thinking block of a subagent (`--forward-subagent-text` forwards
+        // text and thinking) gives no event: the design stores no thinking.
+        let mut line = assistant_line(
+            "msg_4",
+            json!([{"type": "thinking", "thinking": "private", "signature": "s"},
+                {"type": "redacted_thinking", "data": "x"}]),
+            None,
+        );
+        line["parent_tool_use_id"] = json!("toolu_task");
+        let out = feed(&mut parser, line);
+        assert!(
+            !out.iter().any(|parsed| matches!(parsed, Parsed::Event(_))),
+            "{out:?}"
+        );
+        // The prompt of the subagent: a `user` line with the ID of the call
+        // and a `text` block, as in the recording of 2.1.356. No event.
+        let prompt = json!({"type": "user", "parent_tool_use_id": "toolu_task",
+            "message": {"role": "user", "content": [{"type": "text", "text": "the task"}]}});
+        let out = feed(&mut parser, prompt);
+        assert!(
+            !out.iter().any(|parsed| matches!(parsed, Parsed::Event(_))),
+            "{out:?}"
         );
     }
 

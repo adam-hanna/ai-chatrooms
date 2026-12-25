@@ -3,4 +3,4 @@
 /**
  * The kind of an [`ActivityEvent`].
  */
-export type ActivityKind = "turn_started" | "text" | "tool_call" | "tool_result" | "turn_completed" | "error";
+export type ActivityKind = "turn_started" | "text" | "tool_call" | "tool_result" | "turn_completed" | "error" | "plan";

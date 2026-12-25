@@ -14,14 +14,20 @@
 //   `● <name>(<summary>)` with its input folded under it, and its result
 //   shows its first lines under the call (`⎿`). The permission, steered,
 //   error and unknown rows keep the texts of the drawer.
+//
+// #459, issue 5: in both looks, the newest plan of a turn shows as a list
+// with a mark for each status, and each earlier plan is folded. The text of
+// a subagent is folded under its tool call ("Subagent text").
 
 import { type JSX, type ReactNode, useId, useState } from "react";
 import { boxText } from "../approvals/inputView";
 import {
   type Clip,
   headLines,
+  type PlanMark,
   RESULT_HEAD_LINES,
   type Row,
+  type SubagentClip,
   type ToolResult,
 } from "./transcriptView";
 
@@ -146,6 +152,18 @@ export function RowItem(props: { row: Row; look?: RowLook }): JSX.Element {
           <ClipBox clip={row.text} />
         </div>
       );
+    case "plan":
+      return <PlanRow row={row} />;
+    case "subagent":
+      return (
+        <div className="transcript-row transcript-subagent">
+          <p className="transcript-row-title">
+            <span className="transcript-row-label">Subagent</span> of tool call{" "}
+            <bdi className="transcript-untrusted">{row.parent}</bdi>
+          </p>
+          <SubagentFold texts={[{ idx: row.idx, text: row.text }]} />
+        </div>
+      );
     case "other":
       return (
         <div className="transcript-row transcript-other">
@@ -165,6 +183,91 @@ function unknownRow(_row: never): JSX.Element {
 }
 
 type ToolRow = Extract<Row, { kind: "tool" }>;
+type PlanRowData = Extract<Row, { kind: "plan" }>;
+
+/** The mark and the words of each status of a step of a plan. */
+const PLAN_MARKS: Record<PlanMark, { mark: string; words: string }> = {
+  completed: { mark: "✓", words: "completed" },
+  in_progress: { mark: "◐", words: "in progress" },
+  pending: { mark: "○", words: "pending" },
+  other: { mark: "?", words: "unknown status" },
+};
+
+/** The steps of a plan as a list, with the explanation before them. */
+function PlanList(props: { row: PlanRowData }): JSX.Element {
+  const { row } = props;
+  return (
+    <>
+      {row.explanation !== null && row.explanation.text.length > 0 && (
+        <ClipBox clip={row.explanation} />
+      )}
+      {row.steps.length === 0 ? (
+        <p className="muted transcript-plan-empty">No steps.</p>
+      ) : (
+        <ul className="transcript-plan-steps">
+          {row.steps.map((step, index) => {
+            const { mark, words } = PLAN_MARKS[step.status];
+            return (
+              // The steps of one plan never move: the index is a stable key.
+              // biome-ignore lint/suspicious/noArrayIndexKey: a fixed list of one row
+              <li key={index} className={`transcript-plan-step transcript-plan-${step.status}`}>
+                <span className="transcript-plan-mark" aria-hidden="true">
+                  {mark}
+                </span>{" "}
+                <span className="transcript-plan-words">{words}: </span>
+                <bdi className="transcript-untrusted">{boxText(step.step.text)}</bdi>
+                {step.step.cut > 0 && <span className="muted">…</span>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {row.stepsCut > 0 && (
+        <p className="muted transcript-cut">
+          {row.stepsCut.toLocaleString("en-US")} more steps are not shown.
+        </p>
+      )}
+    </>
+  );
+}
+
+/** #459, issue 5 (b): a plan. The newest plan of the turn is open, each earlier one folded. */
+function PlanRow(props: { row: PlanRowData }): JSX.Element {
+  const { row } = props;
+  const count = row.steps.length + row.stepsCut;
+  const detail = count === 1 ? "1 step" : `${count.toLocaleString("en-US")} steps`;
+  return (
+    <div className={`transcript-row transcript-plan${row.latest ? "" : " transcript-plan-old"}`}>
+      <p className="transcript-row-title">
+        <span className="transcript-row-label">Plan</span>
+        {!row.latest && <span className="muted"> · an earlier version</span>}
+      </p>
+      {row.latest ? (
+        <PlanList row={row} />
+      ) : (
+        <Fold label="Plan" detail={detail}>
+          <PlanList row={row} />
+        </Fold>
+      )}
+    </div>
+  );
+}
+
+/** #459, issue 5 (c): the text of a subagent, folded. */
+function SubagentFold(props: { texts: readonly SubagentClip[] }): JSX.Element | null {
+  const { texts } = props;
+  if (texts.length === 0) return null;
+  const length = texts.reduce((sum, item) => sum + item.text.text.length + item.text.cut, 0);
+  return (
+    <div className="transcript-subagent-text">
+      <Fold label="Subagent text" detail={sizeText(length)}>
+        {texts.map((item) => (
+          <ClipBox key={item.idx} clip={item.text} />
+        ))}
+      </Fold>
+    </div>
+  );
+}
 
 /** A tool call in the look of the drawer: a label, then the input and the result folded. */
 function DrawerTool(props: { row: ToolRow }): JSX.Element {
@@ -187,6 +290,7 @@ function DrawerTool(props: { row: ToolRow }): JSX.Element {
           <ClipBox clip={row.result.summary} />
         </Fold>
       )}
+      <SubagentFold texts={row.subagent} />
     </div>
   );
 }
@@ -212,6 +316,7 @@ function TerminalTool(props: { row: ToolRow }): JSX.Element {
         <ClipBox clip={row.input} />
       </Fold>
       {row.result !== null && <TerminalResult result={row.result} />}
+      <SubagentFold texts={row.subagent} />
     </div>
   );
 }

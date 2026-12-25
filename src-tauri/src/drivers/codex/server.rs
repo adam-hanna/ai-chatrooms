@@ -388,8 +388,8 @@ enum Class {
     Login,
     /// An `Error` of kind `RateLimited` (#217).
     RateLimited,
-    /// Dropped over the budget: `ToolCall`, `ToolResult`, a recoverable
-    /// `Error`.
+    /// Dropped over the budget: `ToolCall`, `ToolResult`, `Plan`,
+    /// `SubagentText`, a recoverable `Error`.
     Droppable,
 }
 
@@ -511,9 +511,13 @@ impl EventQueue {
             DriverEvent::Error {
                 recoverable: false, ..
             } => Class::Fatal,
+            // #459, issue 5 (b): a plan is a row as a tool call is. Codex
+            // never gives `SubagentText`.
             DriverEvent::Error { .. }
             | DriverEvent::ToolCall { .. }
-            | DriverEvent::ToolResult { .. } => Class::Droppable,
+            | DriverEvent::ToolResult { .. }
+            | DriverEvent::Plan { .. }
+            | DriverEvent::SubagentText { .. } => Class::Droppable,
         }
     }
 
@@ -945,6 +949,12 @@ pub fn event_memory(event: &DriverEvent) -> usize {
                         .sum::<usize>()
             }
             DriverEvent::Error { message, .. } => message.capacity(),
+            DriverEvent::Plan { explanation, steps } => {
+                explanation.as_ref().map_or(0, String::capacity)
+                    + steps.capacity() * std::mem::size_of::<crate::drivers::PlanStep>()
+                    + steps.iter().map(|step| step.step.capacity()).sum::<usize>()
+            }
+            DriverEvent::SubagentText { parent, text } => parent.capacity() + text.capacity(),
             DriverEvent::Usage { .. }
             | DriverEvent::Compacted { .. }
             | DriverEvent::Exited { .. }
