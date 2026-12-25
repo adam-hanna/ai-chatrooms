@@ -33,6 +33,7 @@
 //! | `helper` | no | An Edit of the description and the prompt of `impl` (K3, K4: no turn). One control turn of `rev`: a test-only stdin filter takes `agents.enabled` and `features.multi_agent` out of its `thread/resume` and sets `features.multi_agent_v2` (a resume keeps the recorded multi-agent version otherwise): the stop of the app. At the same time the moderator works on a message with a slow rule, so that the stop ends its turn; it decides the message after the stop with the same attempts (PR #403) | 4 |
 //! | `rev-sizes` | no | The last group with a turn (no padding in a turn that checks the behaviour of `rev`), with or without `helper` before it: the Codex checks of #415. An Edit brings the prompts of `impl` and of the moderator to 64 KiB (when `sizes` did not; the prompt and the card of `rev` stay small), the test posts the 100 log rows (when `sizes` did not), Retry when `rev` is in `error` after a helper stop, and `rev` calls `members(prompts: true)` and `read_log`, then sends the answer to the human; then the Edit is undone | 1 |
 //! | `export` | yes | The export in both formats holds no token | 0 |
+//! | `control` | no | #459: its own rooms, so it runs alone (`live_m5_control`). A real moderator uses `read_turns`, `stop_turn`, `compact(keep)` and `restart` on one agent of the other CLI. `AICHATROOMS_LIVE_M5_CONTROL_CASES` selects the cases `claude-moderator` and `codex-moderator`; its cap is 11 turn rows for each case | 10 for each case |
 //!
 //! The end checks always run: the cards of each start and resume (C0), the
 //! tasks and the prompts of each member (P1, P2, P3; the main question of the
@@ -91,6 +92,7 @@
 //! time and inode at the end. Each output file is filtered and scrubbed.
 
 mod live_common;
+mod live_m5_control;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -338,7 +340,8 @@ fn text_var(get: &dyn Fn(&str) -> Option<OsString>, var: &str) -> Result<Option<
 /// process and reads no file. `live` false: a dry run, which needs no model
 /// variable.
 fn setup_of(get: &dyn Fn(&str) -> Option<OsString>, live: bool) -> Result<Setup, String> {
-    let known: Vec<&'static str> = GROUPS.iter().map(|group| group.name).collect();
+    let mut known: Vec<&'static str> = GROUPS.iter().map(|group| group.name).collect();
+    known.push(live_m5_control::GROUP);
     let value = get(GROUPS_VAR);
     let mut groups = chosen_with(
         GROUPS_VAR,
@@ -349,39 +352,28 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>, live: bool) -> Result<Setup,
     if value.is_none() {
         groups.retain(|name| group_of(name).is_some_and(|group| group.default));
     }
-    for name in &groups {
-        let group = group_of(name).ok_or_else(|| format!("unknown group {name}"))?;
-        if let Some(need) = group.needs.iter().find(|need| !groups.contains(need)) {
+    // The group `control` (#459) has its own rooms and its own cap: it runs
+    // alone (`live_m5_control`).
+    let cap = if groups.contains(&live_m5_control::GROUP) {
+        if groups.len() > 1 {
             return Err(format!(
-                "the group {name} needs the group {need}; add it to {GROUPS_VAR}"
+                "the group {} has its own rooms: run it alone ({GROUPS_VAR}={})",
+                live_m5_control::GROUP,
+                live_m5_control::GROUP
             ));
         }
-    }
-    let plan = plan_of(&groups);
-    let auto = plan + MARGIN;
-    let cap = match text_var(get, CAP_VAR)? {
-        Some(text) => {
-            let cap: usize = text
-                .parse()
-                .map_err(|_| format!("{CAP_VAR} must be a number of real turns"))?;
-            let top = auto.min(HARD_CAP);
-            if cap < plan || cap > top {
-                return Err(format!(
-                    "{CAP_VAR}={cap}: the cap of the groups {groups:?} must be from their plan of \
-                     {plan} real turns to {top}"
-                ));
-            }
-            cap
-        }
-        None if auto > OWNER_CAP => {
+        if get(CAP_VAR).is_some() {
             return Err(format!(
-                "the groups {groups:?} plan {plan} real turns; with the margin of {MARGIN} the cap \
-                 is {auto}, over the cap of {OWNER_CAP} that the owner approved: choose fewer \
-                 groups, or set {CAP_VAR} (at most {}) with the approval of the owner",
-                auto.min(HARD_CAP)
+                "{CAP_VAR} does not apply to the group {}: its cap is {} turn rows for each \
+                 case; choose the cases with {}",
+                live_m5_control::GROUP,
+                live_m5_control::case_cap(),
+                live_m5_control::CASES_VAR
             ));
         }
-        None => auto,
+        live_m5_control::cap_of(&live_m5_control::cases_of(get)?)
+    } else {
+        cap_of_groups(get, &groups)?
     };
     let mut setup = Setup {
         groups,
@@ -414,6 +406,49 @@ fn setup_of(get: &dyn Fn(&str) -> Option<OsString>, live: bool) -> Result<Setup,
     setup.claude_model = Some(required(CLAUDE)?);
     setup.codex_model = Some(required(CODEX)?);
     Ok(setup)
+}
+
+/// The cap of a run of the groups of the room `m5`: the needs of each
+/// group, then the plan and the margin, or [`CAP_VAR`].
+fn cap_of_groups(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    groups: &[&'static str],
+) -> Result<usize, String> {
+    for name in groups {
+        let group = group_of(name).ok_or_else(|| format!("unknown group {name}"))?;
+        if let Some(need) = group.needs.iter().find(|need| !groups.contains(need)) {
+            return Err(format!(
+                "the group {name} needs the group {need}; add it to {GROUPS_VAR}"
+            ));
+        }
+    }
+    let plan = plan_of(groups);
+    let auto = plan + MARGIN;
+    let cap = match text_var(get, CAP_VAR)? {
+        Some(text) => {
+            let cap: usize = text
+                .parse()
+                .map_err(|_| format!("{CAP_VAR} must be a number of real turns"))?;
+            let top = auto.min(HARD_CAP);
+            if cap < plan || cap > top {
+                return Err(format!(
+                    "{CAP_VAR}={cap}: the cap of the groups {groups:?} must be from their plan of \
+                     {plan} real turns to {top}"
+                ));
+            }
+            cap
+        }
+        None if auto > OWNER_CAP => {
+            return Err(format!(
+                "the groups {groups:?} plan {plan} real turns; with the margin of {MARGIN} the cap \
+                 is {auto}, over the cap of {OWNER_CAP} that the owner approved: choose fewer \
+                 groups, or set {CAP_VAR} (at most {}) with the approval of the owner",
+                auto.min(HARD_CAP)
+            ));
+        }
+        None => auto,
+    };
+    Ok(cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -7493,6 +7528,11 @@ async fn m5_1_the_done_when() {
     }
     let setup = setup_of(&|var| std::env::var_os(var), true)
         .unwrap_or_else(|error| panic!("{}", Scrubber::get().scrub(&error)));
+    // The group `control` (#459) runs alone, in its own rooms.
+    if setup.runs(live_m5_control::GROUP) {
+        live_m5_control::run_live("m5_1_the_done_when", &setup).await;
+        return;
+    }
     let outcome = run("m5_1_the_done_when", setup.clone(), None).await;
     let problems = problems(&outcome, &setup);
     assert!(
@@ -7565,6 +7605,9 @@ async fn m5_dry_cases() {
             _ => assert_eq!(outcome.stopped, None, "the dry case {}", case.name()),
         }
     }
+    // The group `control` (#459): its own rooms. In the same test, because
+    // the live runs of one binary run one at a time (`one_at_a_time`).
+    live_m5_control::run_dry().await;
 }
 
 /// The helpers with no process: the groups and the cap, the texts, the
