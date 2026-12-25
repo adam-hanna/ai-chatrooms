@@ -8,6 +8,8 @@ import {
   clipEnd,
   headLines,
   MAX_SHOWN_TURNS,
+  PLAN_STEP_LIMIT,
+  PLAN_TEXT_LIMIT,
   permissionText,
   RESULT_HEAD_CHARS,
   RESULT_LIMIT,
@@ -105,6 +107,110 @@ describe("rowsOf", () => {
     const tool = rows[1];
     expect(tool?.kind === "tool" && tool.input.text.length).toBe(TOOL_INPUT_LIMIT);
     expect(tool?.kind === "tool" && tool.result?.summary.cut).toBe(1);
+  });
+
+  // #459, issue 5 (a): the drivers store 16 KiB of a result; all of it shows.
+  test("a stored result of 16 KiB shows whole", () => {
+    expect(RESULT_LIMIT).toBe(16 * 1024 + 64);
+    const rows = rowsOf([
+      event(0, "tool_call", { id: "c", name: "Bash", input: { command: "cat" } }),
+      event(1, "tool_result", { id: "c", ok: true, summary: "r".repeat(16 * 1024) }),
+    ]);
+    const tool = rows[0];
+    expect(tool?.kind === "tool" && tool.result?.summary).toEqual({
+      text: "r".repeat(16 * 1024),
+      cut: 0,
+    });
+  });
+
+  // Review P3-3 of PR #475: the cut mark of the Codex driver after its
+  // 16 384 bytes shows, also for the largest count of bytes.
+  test("the cut mark of a stored result shows", () => {
+    const summary = `${"r".repeat(16 * 1024)}\n[${Number.MAX_SAFE_INTEGER} more bytes]`;
+    const rows = rowsOf([
+      event(0, "tool_call", { id: "c", name: "Bash", input: { command: "cat" } }),
+      event(1, "tool_result", { id: "c", ok: true, summary }),
+    ]);
+    const tool = rows[0];
+    expect(tool?.kind === "tool" && tool.result?.summary).toEqual({ text: summary, cut: 0 });
+  });
+
+  // #459, issue 5 (b).
+  test("a plan row: the last plan of the turn is the latest, with each status", () => {
+    const rows = rowsOf([
+      event(0, "plan", { explanation: null, steps: [{ step: "read", status: "pending" }] }),
+      event(1, "text", { text: "I read." }),
+      event(2, "plan", {
+        explanation: "the order",
+        steps: [
+          { step: "read", status: "completed" },
+          { step: "write", status: "in_progress" },
+          { step: "ship", status: "pending" },
+          { step: "odd", status: "blocked" },
+        ],
+      }),
+    ]);
+    expect(rows.map((row) => row.kind)).toEqual(["plan", "text", "plan"]);
+    expect(rows[0]).toMatchObject({ kind: "plan", latest: false, explanation: null });
+    expect(rows[2]).toEqual({
+      kind: "plan",
+      idx: 2,
+      latest: true,
+      explanation: { text: "the order", cut: 0 },
+      stepsCut: 0,
+      steps: [
+        { step: { text: "read", cut: 0 }, status: "completed" },
+        { step: { text: "write", cut: 0 }, status: "in_progress" },
+        { step: { text: "ship", cut: 0 }, status: "pending" },
+        { step: { text: "odd", cut: 0 }, status: "other" },
+      ],
+    });
+  });
+
+  test("a long plan is cut to its limits", () => {
+    const steps = Array.from({ length: PLAN_STEP_LIMIT + 3 }, () => ({
+      step: "s".repeat(PLAN_TEXT_LIMIT + 5),
+      status: "pending",
+    }));
+    const [row] = rowsOf([
+      event(0, "plan", { explanation: "e".repeat(PLAN_TEXT_LIMIT + 1), steps }),
+    ]);
+    expect(row?.kind).toBe("plan");
+    if (row?.kind !== "plan") return;
+    expect(row.steps).toHaveLength(PLAN_STEP_LIMIT);
+    expect(row.stepsCut).toBe(3);
+    expect(row.steps[0]?.step.cut).toBe(5);
+    expect(row.explanation?.cut).toBe(1);
+  });
+
+  // #459, issue 5 (c).
+  test("the text of a subagent goes under its tool call, or is a row of its own", () => {
+    const rows = rowsOf([
+      event(0, "tool_call", { id: "toolu_task", name: "Task", input: { prompt: "look" } }),
+      event(1, "text", { text: "found one", parent: "toolu_task" }),
+      event(2, "tool_call", { id: "sub_1", name: "Read", input: { file_path: "a" } }),
+      event(3, "text", { text: " and two", parent: "toolu_task" }),
+      event(4, "tool_result", { id: "toolu_task", ok: true, summary: "done" }),
+      event(5, "text", { text: "lost", parent: "toolu_gone" }),
+      event(6, "text", { text: "The agent again." }),
+    ]);
+    expect(rows.map((row) => row.kind)).toEqual(["tool", "tool", "subagent", "text"]);
+    expect(rows[0]).toMatchObject({
+      kind: "tool",
+      name: "Task",
+      subagent: [
+        { idx: 1, text: { text: "found one", cut: 0 } },
+        { idx: 3, text: { text: " and two", cut: 0 } },
+      ],
+      result: { ok: true },
+    });
+    expect(rows[1]).toMatchObject({ kind: "tool", subagent: [] });
+    expect(rows[2]).toEqual({
+      kind: "subagent",
+      idx: 5,
+      parent: "toolu_gone",
+      text: { text: "lost", cut: 0 },
+    });
   });
 });
 

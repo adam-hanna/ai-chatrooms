@@ -5,6 +5,8 @@
 // order of the answers and of the events.
 
 import type { AgentHeader } from "../../bindings/AgentHeader";
+import type { RoomEventKind } from "../../bindings/RoomEventKind";
+import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import type { CoreEvent } from "../../core/events";
 import { member, ROOM_ID } from "../../state/testing";
@@ -30,6 +32,11 @@ export function textRow(idx: number, text: string): TranscriptEvent {
   return row(idx, "text", { text });
 }
 
+/** A room event of the room of the tests. */
+export function roomEvent(id: number, createdAt: number, kind: RoomEventKind): RoomEventView {
+  return { id, roomId: ROOM_ID, atSeq: 0, kind, createdAt };
+}
+
 export type Call =
   | { name: "getAgent"; args: [string] }
   | { name: "readTranscript"; args: [string, string | null, number | null] }
@@ -45,6 +52,15 @@ export class FakeAgentCore {
   private queue: Waiting[] = [];
   private handler: ((event: CoreEvent) => void) | null = null;
   private listened: (() => void) | null = null;
+  /**
+   * #459, issue 5 (d): the room events of the room. `read_room_events` does
+   * not wait: it answers at once from this list, by the rules of the core
+   * (`afterId`, `beforeId`, the last `limit`). Each call is in `eventReads`.
+   */
+  events: RoomEventView[] = [];
+  readonly eventReads: [string, number | null, number | null, number | null][] = [];
+  /** When set, `read_room_events` rejects with this reason. */
+  eventsFailure: unknown = null;
 
   readonly api: AgentWindowApi = {
     onCoreEvent: (handler) => {
@@ -58,6 +74,15 @@ export class FakeAgentCore {
     readTranscript: (...args) => this.wait({ name: "readTranscript", args }),
     readTurn: (...args) => this.wait({ name: "readTurn", args }),
     stopTurn: (...args) => this.wait({ name: "stopTurn", args }),
+    readRoomEvents: async (roomId, afterId, beforeId, limit) => {
+      this.eventReads.push([roomId, afterId, beforeId, limit]);
+      if (this.eventsFailure !== null) throw this.eventsFailure;
+      const sorted = [...this.events].sort((a, b) => a.id - b.id);
+      const max = limit ?? 200;
+      if (afterId !== null) return sorted.filter((event) => event.id > afterId).slice(0, max);
+      const below = beforeId === null ? sorted : sorted.filter((event) => event.id < beforeId);
+      return below.slice(Math.max(0, below.length - max));
+    },
   };
 
   private wait<T>(call: Call): Promise<T> {

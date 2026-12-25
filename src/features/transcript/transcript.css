@@ -95,6 +95,8 @@
 .transcript-permission,
 .transcript-error,
 .transcript-steered,
+.transcript-plan,
+.transcript-subagent,
 .transcript-other {
   padding: var(--space-1) var(--space-2);
   border-inline-start: 3px solid var(--color-border);
@@ -158,4 +160,47 @@
   padding: var(--space-2) var(--space-3);
   border: 1px dashed var(--color-border);
   border-radius: var(--radius);
+}
+
+/* #459, issue 5 (b): a plan of the agent. */
+.transcript-plan {
+  border-inline-start-color: var(--color-accent);
+}
+
+.transcript-plan-steps {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.transcript-plan-completed .transcript-untrusted {
+  text-decoration: line-through;
+  color: var(--color-muted);
+}
+
+.transcript-plan-in_progress {
+  font-weight: 600;
+}
+
+.transcript-plan-empty {
+  margin: var(--space-1) 0 0;
+}
+
+/* The status of a step in words: for a screen reader only (the mark shows it). */
+.transcript-plan-words {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* #459, issue 5 (c): the text of a subagent under its tool call. */
+.transcript-subagent-text {
+  margin-top: var(--space-1);
+  padding-inline-start: var(--space-3);
 }
