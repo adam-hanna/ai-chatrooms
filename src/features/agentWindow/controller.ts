@@ -39,10 +39,20 @@
 // an `EventGate` and apply after it ("listen first, then read"), so that an
 // older answer never replaces a newer event. `room://deleted` of the room
 // ends each read.
+//
+// #459, issue 5 (d): the marks. After the header and the first page, the
+// window reads the room events of its room (`read_room_events`, the newest
+// `EVENT_PAGE`), then the pages before them until the oldest event is older
+// than the first loaded turn (at most `EVENT_PAGES` pages). It keeps only the
+// marks of its member (`isMark`). `room://event` adds each new one. A resync
+// reads the events after the newest one that it read, in pages, so that no
+// event is lost; "Load older turns" reads the older pages again. The reads go
+// through the `EventGate`, as the read of the header.
 
 import type { AgentHeader } from "../../bindings/AgentHeader";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
+import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { toCoreError } from "../../core/errors";
 import type { CoreEvent } from "../../core/events";
@@ -52,6 +62,7 @@ import {
   type AgentWindowState,
   FOLLOW_PAGE,
   initialAgentWindowState,
+  isMark,
   joins,
   lastIdx,
   PAGE_LIMIT,
@@ -73,7 +84,20 @@ export type AgentWindowApi = {
   ): Promise<TranscriptTurn[]>;
   readTurn(memberId: string, turnId: string, afterIdx: number | null): Promise<TranscriptTurn>;
   stopTurn(memberId: string): Promise<void>;
+  /** #459, issue 5 (d): the room events of the room of the member (`read_room_events`). */
+  readRoomEvents(
+    roomId: string,
+    afterId: number | null,
+    beforeId: number | null,
+    limit: number | null,
+  ): Promise<RoomEventView[]>;
 };
+
+/** The most room events of one `read_room_events` call (`READ_ROOM_EVENTS_LIMIT` of the core). */
+export const EVENT_PAGE = 200;
+
+/** The most pages of room events of one read of the marks. */
+export const EVENT_PAGES = 5;
 
 export type AgentWindowController = {
   subscribe(listener: () => void): () => void;
@@ -90,7 +114,7 @@ export type AgentWindowController = {
 };
 
 /** The activity kinds that come after the supervisor wrote a row of the turn. */
-const ROW_SIGNALS = new Set(["tool_call", "tool_result", "error", "turn_completed"]);
+const ROW_SIGNALS = new Set(["tool_call", "tool_result", "error", "turn_completed", "plan"]);
 
 /** The member states in which a turn can run or start. */
 const TURN_STATES: ReadonlySet<MemberState> = new Set<MemberState>([
@@ -127,6 +151,13 @@ export function createAgentWindowController(
   const wantTurns = new Set<string>();
   /** The turns whose read comes from `member://changed`: see `readsAtChange`. */
   const checkNext = new Set<string>();
+  // The room events that the window read (issue 5 (d)): the IDs and the time
+  // of the oldest one, and whether it has the first event of the room.
+  let wantMarks = false;
+  let wantOlderMarks = false;
+  let newestEvent: number | null = null;
+  let oldestEvent: { id: number; at: number } | null = null;
+  let eventsFromStart = false;
 
   function dispatch(action: AgentWindowAction): void {
     const next = reduceAgentWindow(state, action);
@@ -162,13 +193,24 @@ export function createAgentWindowController(
     if (running || !listening) return;
     running = true;
     try {
-      while (!isEnded() && (wantHeader || wantNewest || wantTurns.size > 0)) {
+      while (
+        !isEnded() &&
+        (wantHeader || wantNewest || wantTurns.size > 0 || wantMarks || wantOlderMarks)
+      ) {
         if (wantHeader) {
           wantHeader = false;
           await readHeader();
         } else if (wantNewest || !loaded) {
           wantNewest = false;
           await readNewest();
+        } else if (wantMarks || (wantOlderMarks && wantTurns.size === 0)) {
+          // A read after the newest event also runs the older loop (review
+          // of PR #475, P2-2): a resync and "Load older turns" together read
+          // both.
+          const older = wantOlderMarks && !wantMarks;
+          wantMarks = false;
+          wantOlderMarks = false;
+          await readMarks(older);
         } else {
           const [turnId] = wantTurns;
           if (turnId === undefined) break;
@@ -186,6 +228,59 @@ export function createAgentWindowController(
     try {
       const header = await api.getAgent(memberId);
       if (!isEnded()) dispatch({ type: "header", header });
+    } catch (reason: unknown) {
+      fail(reason);
+    } finally {
+      for (const event of gate.close()) handle(event);
+    }
+  }
+
+  /** Keeps the facts of a page of room events, and gives the marks to the state. */
+  function takeEvents(page: readonly RoomEventView[]): void {
+    for (const event of page) {
+      if (newestEvent === null || event.id > newestEvent) newestEvent = event.id;
+      if (oldestEvent === null || event.id < oldestEvent.id) {
+        oldestEvent = { id: event.id, at: event.createdAt };
+      }
+    }
+    dispatch({ type: "marks", events: page });
+  }
+
+  /**
+   * Reads the room events (the rules at the top of this file). `older`: only
+   * the pages before the oldest event that the window read.
+   */
+  async function readMarks(older: boolean): Promise<void> {
+    const roomId = state.header?.roomId;
+    if (roomId === undefined) return;
+    gate.open();
+    try {
+      if (!older) {
+        if (newestEvent === null) {
+          const page = await api.readRoomEvents(roomId, null, null, EVENT_PAGE);
+          if (isEnded()) return;
+          if (page.length < EVENT_PAGE) eventsFromStart = true;
+          takeEvents(page);
+        } else {
+          for (let count = 0; count < EVENT_PAGES; count += 1) {
+            const page = await api.readRoomEvents(roomId, newestEvent, null, EVENT_PAGE);
+            if (isEnded()) return;
+            takeEvents(page);
+            if (page.length < EVENT_PAGE) break;
+          }
+        }
+      }
+      for (let count = 0; count < EVENT_PAGES; count += 1) {
+        const first = state.turns[0];
+        const oldest = oldestEvent;
+        // Enough: the events reach back to the first loaded turn.
+        if (eventsFromStart || oldest === null) break;
+        if (first === undefined || oldest.at <= first.startedAt) break;
+        const page = await api.readRoomEvents(roomId, null, oldest.id, EVENT_PAGE);
+        if (isEnded()) return;
+        if (page.length < EVENT_PAGE) eventsFromStart = true;
+        takeEvents(page);
+      }
     } catch (reason: unknown) {
       fail(reason);
     } finally {
@@ -275,6 +370,12 @@ export function createAgentWindowController(
         return roomId === null || event.payload.id === roomId;
       case "room://deleted":
         return roomId === null || event.payload.roomId === roomId;
+      // Issue 5 (d): before the header, the room is not known; the read of
+      // the marks comes after the header and holds the event.
+      case "room://event":
+        return (
+          roomId !== null && event.payload.roomId === roomId && isMark(event.payload, memberId)
+        );
       case "core://resync":
         return true;
       default:
@@ -311,6 +412,9 @@ export function createAgentWindowController(
         wantTurns.clear();
         dispatch({ type: "roomDeleted" });
         return;
+      case "room://event":
+        dispatch({ type: "marks", events: [event.payload] });
+        return;
       case "core://resync":
         refresh();
         return;
@@ -338,6 +442,7 @@ export function createAgentWindowController(
     if (isEnded()) return;
     wantHeader = true;
     wantNewest = true;
+    wantMarks = true;
     void pump();
   }
 
@@ -360,6 +465,7 @@ export function createAgentWindowController(
           listening = true;
           wantHeader = true;
           wantNewest = true;
+          wantMarks = true;
           void pump();
         },
         (reason: unknown) => {
@@ -384,6 +490,9 @@ export function createAgentWindowController(
           before: first.id,
           fromStart: page.length < PAGE_LIMIT,
         });
+        // The marks of the older turns.
+        wantOlderMarks = true;
+        void pump();
       } catch (reason: unknown) {
         throw toCoreError(reason);
       }

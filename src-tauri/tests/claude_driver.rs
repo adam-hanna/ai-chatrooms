@@ -407,6 +407,8 @@ fn launch_gives_the_exact_arguments_of_a_start_and_of_a_resume() {
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // #459, issue 5 (c): the text of a subagent.
+        "--forward-subagent-text",
     ];
     let common_tail = [
         "--strict-mcp-config",

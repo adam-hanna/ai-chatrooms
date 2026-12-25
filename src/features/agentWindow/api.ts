@@ -3,7 +3,7 @@
 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { CoreResync } from "../../bindings/CoreResync";
-import { getAgent, readTranscript, readTurn, stopTurn } from "../../core/commands";
+import { getAgent, readRoomEvents, readTranscript, readTurn, stopTurn } from "../../core/commands";
 import {
   type CoreEvent,
   EVENTS,
@@ -11,6 +11,7 @@ import {
   onMemberChanged,
   onRoomChanged,
   onRoomDeleted,
+  onRoomEvent,
 } from "../../core/events";
 import type { AgentWindowApi } from "./controller";
 
@@ -25,6 +26,8 @@ export const AGENT_WINDOW_EVENTS = [
   EVENTS.memberChanged,
   EVENTS.roomChanged,
   EVENTS.roomDeleted,
+  // #459, issue 5 (d): the marks of compaction, restart and moderator control.
+  EVENTS.roomEvent,
 ] as const;
 
 /**
@@ -43,6 +46,7 @@ export async function onAgentWindowEvents(
     onMemberChanged((payload) => handler({ name: EVENTS.memberChanged, payload })),
     onRoomChanged((payload) => handler({ name: EVENTS.roomChanged, payload })),
     onRoomDeleted((payload) => handler({ name: EVENTS.roomDeleted, payload })),
+    onRoomEvent((payload) => handler({ name: EVENTS.roomEvent, payload })),
   ]);
   const unlisteners = results.flatMap((result) =>
     result.status === "fulfilled" ? [result.value] : [],
@@ -64,4 +68,5 @@ export const agentWindowApi: AgentWindowApi = {
   readTranscript,
   readTurn,
   stopTurn,
+  readRoomEvents,
 };
