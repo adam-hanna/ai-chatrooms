@@ -30,5 +30,6 @@ Files in each directory:
 - The home directory is `/Users/USER`.
 - The temporary directory of the user (`/private/var/folders/<x>/<y>/T/`) is `/private/tmp/`. The transcript directory name in `memory_paths` uses the same replacement.
 - `credential_expires_at` on the `result` event is a fixed time.
+- The rate limit state of the account is neutral (#479): each value of `rate_limit_info`, `rateLimits`, `rateLimitsByLimitId`, `rateLimitResetCredits` and `rate_limits` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). Numbers are 0, `true` is `false`, lists are empty, `rateLimitType` and the keys of `unifiedWindows` are `<window>`, and the overage texts are `<overage>`. `status` and the names of the vendor keep their values. The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file. A later edit made this change, not `scrub.py`.
 
 The script stops if a file still holds the user name, the host name, the home directory or an e-mail address. The files were also read by hand. They contained no account ID and no organization ID. The IDs that remain (`session_id`, `uuid`, message ID, request ID, tool use ID) name throwaway sessions. The lists `skills`, `slash_commands`, `agents` and `plugins` in `system/init` are as the CLI printed them, as in the fixture of issue #3.

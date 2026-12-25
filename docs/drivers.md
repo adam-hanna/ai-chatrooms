@@ -519,7 +519,7 @@ The spike did not log out. It simulated a CLI with no login by pointing `CLAUDE_
 Each good turn had these values:
 
 - `system/init`: `"apiKeySource":"none"`.
-- `rate_limit_event`: `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796662800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"resetsAt":1796662800,"status":"allowed","utilization":0.22}}}}`. Only the `seven_day` window showed. vibe-code recorded `five_hour` and `seven_day`.
+- `rate_limit_event`: `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":0,"rateLimitType":"<window>","overageStatus":"<overage>","overageDisabledReason":"<overage>","isUsingOverage":false,"unifiedWindows":{"<window>":{"resetsAt":0,"status":"allowed","utilization":0}}}}` (the account state values are neutral, #479). One window showed. vibe-code recorded two windows.
 - `result.modelUsage.<model>`: `"provider":"firstParty","costBasis":"list"`.
 - `claude auth status`: `"authMethod": "claude.ai"`, `"subscriptionType": "<plan>"`.
 
@@ -763,14 +763,14 @@ Not confirmed: the vibe-code warning that the `usage` of the `result` is too lar
 
 #### `rate_limit_event`
 
-The spike saw 13 `rate_limit_event` lines. Each had the same `rate_limit_info`:
+The spike saw 13 `rate_limit_event` lines. Each had the same `rate_limit_info` (the account state values are neutral, #479):
 
 ```json
-{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796662800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.27,"resetsAt":1796662800,"status":"allowed"}}},"uuid":"...","session_id":"...","written_at":"..."}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":0,"rateLimitType":"<window>","overageStatus":"<overage>","overageDisabledReason":"<overage>","isUsingOverage":false,"unifiedWindows":{"<window>":{"utilization":0,"resetsAt":0,"status":"allowed"}}},"uuid":"...","session_id":"...","written_at":"..."}
 ```
 
 - Fields: `status`, `resetsAt` (unix seconds), `rateLimitType`, `overageStatus`, `overageDisabledReason`, `isUsingOverage`, and `unifiedWindows.<window>` with `utilization` (0 to 1), `resetsAt`, `status`. The event also has `uuid`, `session_id` and `written_at`.
-- Only the `seven_day` window showed. `utilization` was 0.27 on each line.
+- One window showed. `utilization` had the same value on each line.
 - One event came after the first API request of each process. A long-lived process sent it one time. When the first API request of a process was a summary request, the event came between the two `system/status` events of the compaction.
 - A step with no API request (`/context`, a failed `/compact`) had no `rate_limit_event`.
 - The spike hit no rate limit.
@@ -811,7 +811,7 @@ The two process models are equal for compaction. The long-lived process has the 
 | Remove duplicate `assistant` events by `message.id` | The spike does this. No turn here had more than one content block from one API request, except one turn with a `thinking` block and a `text` block, which had one `message.id`. |
 | The window is known only after a result | Confirmed for the stream. `get_context_usage` gives a window before the first turn in a long-lived process, but that value changed after the first reply (see "The window"). |
 | No detection of the CLI's own compaction | Now found: `system/compact_boundary` with `trigger: "auto"`. `DISABLE_AUTO_COMPACT=1` stops it. |
-| Structured `rate_limit_event` | Seen, see above. Only `seven_day`. |
+| Structured `rate_limit_event` | Seen, see above. One window only. |
 
 #### Not tested
 
@@ -1430,7 +1430,7 @@ A third shape is possible and was not tested as a full session model: one proces
 - `system/init` in each turn: `"apiKeySource":"none"`, `"served_by_anthropic":true`.
 - The `initialize` reply: `account` had the keys `apiProvider` (`"firstParty"`), `email`, `organization` and `subscriptionType`. It had no `apiKeySource` and no `tokenSource`. This is signal 1 of #32 for the subscription login.
 - `get_settings`: `applied.apiProvider:"firstParty"`.
-- `rate_limit_event` in the first turn of each process: `"status":"allowed"`, `"rateLimitType":"seven_day"`, `"isUsingOverage":false`. `utilization` went from 0.27 to 0.29 during the spike (eight spikes ran at the same time).
+- `rate_limit_event` in the first turn of each process: `"status":"allowed"`, one `rateLimitType`, and the overage fields. `utilization` increased during the spike (eight spikes ran at the same time).
 - `model_usage_since_last_result.<model>`: `"provider":"firstParty","costBasis":"list"`.
 - The spike hit no rate limit.
 
@@ -1766,7 +1766,7 @@ The source of the protocol facts is, in this order: the tested behaviour, the sc
 
 - The harness removed `CODEX_API_KEY` and `OPENAI_API_KEY` from each child process. No API-key variable was in the parent shell.
 - `account/read {}` returned `{"account":{"type":"chatgpt","email":"...","planType":"<plan>"},"requiresOpenaiAuth":true,"workspaceRouting":{"backendOrigin":"https://chatgpt.com",...}}`.
-- `account/rateLimits/read` returned `rateLimits.planType: "<plan>"` with `primary: {usedPercent, windowDurationMins: 10080, resetsAt}`.
+- `account/rateLimits/read` returned `rateLimits.planType: "<plan>"` with `primary: {usedPercent, windowDurationMins, resetsAt}`.
 - The server also sent the notification `account/updated {"authMode":"chatgpt","planType":"<plan>"}` in each process.
 - `getAuthStatus {"includeToken":false,"refreshToken":false}` returned `{"authMethod":"chatgpt","authToken":null,"requiresOpenaiAuth":true}`.
 - The `codex exec --json` stream has no account or auth member. On that route, the only evidence is the removed variables.
@@ -3329,10 +3329,10 @@ Thus `apiKeySource: "none"` does not prove the subscription route. A bearer toke
 Signal 3, after a turn. On the subscription login, the stream has one `rate_limit_event` before the `result`:
 
 ```json
-{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","resetsAt":1796662800,"unifiedWindows":{"seven_day":{"status":"allowed","resetsAt":1796662800,"utilization":0.22}},"overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false}}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"<window>","resetsAt":0,"unifiedWindows":{"<window>":{"status":"allowed","resetsAt":0,"utilization":0}},"overageStatus":"<overage>","overageDisabledReason":"<overage>","isUsingOverage":false}}
 ```
 
-- On this login the only window is `seven_day`. The vibe-code record has `five_hour` and `seven_day`. A driver must accept any set of windows.
+- The account state values above are neutral (#479). On this login one window showed. The vibe-code record has two windows. A driver must accept any set of windows.
 - `resetsAt` is in unix seconds. `utilization` is a fraction from 0 to 1.
 - `isUsingOverage` and `overageStatus` show extra-usage billing on the subscription. The app must show `isUsingOverage: true` to the user, because it is billed.
 - No turn with a bogus key or with no credential gave a `rate_limit_event`. Its presence on a real API-key turn is not tested, because that needs a real key.
@@ -3444,7 +3444,7 @@ The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable
 
 | Case | Result |
 | --- | --- |
-| ChatGPT login | `rateLimits.planType: "<plan>"`, `rateLimits.limitId: "codex"`, `primary: {"usedPercent":0,"windowDurationMins":10080,"resetsAt":1796930675}`, `secondary: null`, `rateLimitReachedType: null`, `credits: {"balance":"0","hasCredits":false,"unlimited":false}`. Also `rateLimitsByLimitId`, `rateLimitResetCredits`, `ordinaryUsageAllowed`, `accountId`. |
+| ChatGPT login | `rateLimits.planType: "<plan>"`, `rateLimits.limitId: "codex"`, `primary: {"usedPercent":0,"windowDurationMins":0,"resetsAt":0}` (neutral values, #479), `secondary: null`, `rateLimitReachedType: null`, `credits: {"balance":"0","hasCredits":false,"unlimited":false}`. Also `rateLimitsByLimitId`, `rateLimitResetCredits`, `ordinaryUsageAllowed`, `accountId`. |
 | Stored API key | Error `-32600`, `chatgpt authentication required to read rate limits` |
 | No credential | Error `-32600`, `codex account authentication required to read rate limits` |
 
@@ -3605,7 +3605,7 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 | Source | Text | Tested behaviour |
 | --- | --- | --- |
 | PRD 5 (d) | `apiKeySource` in the init event is the candidate signal for Claude Code. | `apiKeySource` is `"none"` also for `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and no credential. Use the `account` object of `initialize`, or `claude auth status --json`. |
-| PRD 5 (d) | The windows of `rate_limit_event` are `five_hour` and `seven_day`. | This login has only `seven_day`. |
+| PRD 5 (d) | The windows of `rate_limit_event` are `five_hour` and `seven_day`. | This login showed one window. |
 | PRD 5 (c), PRD 2 (D3) | "The CLIs prefer a key to a login when one is set." | True for Claude Code. For Codex 0.158.0, true only for `CODEX_API_KEY` on `codex exec`. `OPENAI_API_KEY` is ignored. `codex app-server` ignores the two variables. |
 | PRD 5, rules | The list of variables to remove has four names. | Claude Code needs more names. See "Variables to remove". |
 | vibe-code, Claude Code | "No login probe exists." | `claude auth status --json` exists in 2.1.335. |
@@ -3627,7 +3627,7 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 - The variables marked "from the vendor documentation" in "Variables to remove".
 - A Codex `config.toml` file with another model provider. Only the `-c` override ran.
 - A Codex login in the OS credential store (`cli_auth_credentials_store = "keyring"`).
-- Extra-usage (overage) billing on the Claude subscription. `isUsingOverage` was always `false`.
+- Extra-usage (overage) billing on the Claude subscription.
 - A child of a Finder-launched app (issue #33).
 
 ### Process cleanup on macOS (#18)

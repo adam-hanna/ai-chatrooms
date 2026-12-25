@@ -2,7 +2,9 @@
 
 Spike #8 recorded these files on 3 December 2026 from the harness logs of real runs on the subscription login. No API-key variable was in the environment of the child process.
 
-The files are scrubbed. The home directory is `/Users/USER`. The email, the account ID, the installation ID, the host name, the rate-limit credit IDs, and the `cf-ray` and request IDs are replaced. `planType` is set to `"plus"`. The event structure is unchanged.
+The files are scrubbed. The home directory is `/Users/USER`. The email, the account ID, the installation ID, the host name, the rate-limit credit IDs, and the `cf-ray` and request IDs are replaced. `planType` and `plan_type` are `"PLAN"` (#479). The event structure is unchanged.
+
+The rate limit state of the account is neutral (#479): each value of `rate_limit_info`, `rateLimits`, `rateLimitsByLimitId`, `rateLimitResetCredits` and `rate_limits` has the neutral form of `neutral_account_state` (`src-tauri/tests/live_common/record.rs`). Numbers are 0, `true` is `false`, lists are empty, `rateLimitType` and the keys of `unifiedWindows` are `<window>`, and the overage texts are `<overage>`. `status` and the names of the vendor keep their values. The test `m2_0_each_fixture_has_a_neutral_rate_limit_state` (`src-tauri/tests/live_m2.rs`) checks each file.
 
 Each directory holds:
 
