@@ -662,10 +662,19 @@ impl Core {
 
         // The git runner of the worktrees. Each git run is a recorded child
         // of the manager, with the agent environment (issue #216).
-        let git = Arc::new(Git::new(
+        // Issue #451: the hooks folders of the git runs are in a private
+        // folder of the data directory. The folders that a crash left go
+        // before the first git run.
+        let git = Git::new(
             providers.env(),
             Arc::clone(&manager) as Arc<dyn ProcessSpawner>,
-        ));
+        )
+        .with_hooks_dirs(data_dir.join(crate::process::platform::HOOKS_DIRS));
+        {
+            let git = git.clone();
+            let _ = tokio::task::spawn_blocking(move || git.sweep_hooks_dirs()).await;
+        }
+        let git = Arc::new(git);
 
         // 6. The channel of the supervisor first, so that the hub gets its
         // link before the manager runs.

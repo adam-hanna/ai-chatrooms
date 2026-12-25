@@ -103,10 +103,13 @@ pub fn normalize_env_name(name: std::ffi::OsString) -> std::ffi::OsString {
 /// on this system, for a program that compares paths as text. Windows
 /// ignores the case of a name, and each path has a verbatim form
 /// (`\\?\C:\..`, `\\?\UNC\server\share\..`), which is the form that the
-/// system gives for a real path. The result has the ASCII lower-case form,
-/// the verbatim form and the lower-case verbatim form, each one only when it
-/// differs from `path` and from the ones before it. Only ASCII letters
-/// change: a program that folds the case of other letters is not covered.
+/// system gives for a real path. The result has each lower-case form of
+/// `path` ([`super::lower_case_forms`]: the ASCII form and the forms of
+/// Unicode), the verbatim form and each lower-case form of the verbatim
+/// form, each one only when it differs from `path` and from the ones before
+/// it. A program that folds the case of a letter of
+/// [`super::uncertain_case_letter`] in another way is not covered: see
+/// [`uncertain_spelling_letter`].
 pub fn other_spellings(path: &str) -> Vec<String> {
     let verbatim = if path.starts_with(r"\\?\") {
         None
@@ -117,18 +120,27 @@ pub fn other_spellings(path: &str) -> Vec<String> {
     } else {
         None
     };
+    let mut candidates = super::lower_case_forms(path);
+    if let Some(verbatim) = verbatim {
+        let lower = super::lower_case_forms(&verbatim);
+        candidates.push(verbatim);
+        candidates.extend(lower);
+    }
     let mut spellings: Vec<String> = Vec::new();
-    let candidates = [
-        Some(path.to_ascii_lowercase()),
-        verbatim.clone(),
-        verbatim.map(|text| text.to_ascii_lowercase()),
-    ];
-    for spelling in candidates.into_iter().flatten() {
+    for spelling in candidates {
         if spelling != path && !spellings.contains(&spelling) {
             spellings.push(spelling);
         }
     }
     spellings
+}
+
+/// The first letter of `path` for which [`other_spellings`] can miss the
+/// spelling that a program makes when it ignores the letter case (issue
+/// #450; [`super::uncertain_case_letter`]). Windows ignores the case of a
+/// name, so a program can fold the case of each letter.
+pub fn uncertain_spelling_letter(path: &str) -> Option<char> {
+    super::uncertain_case_letter(path)
 }
 
 /// Tells if Windows keeps `name` for a device (`con`, `nul`, `com1`, ..):
@@ -150,6 +162,101 @@ pub fn is_reserved_file_name(name: &str) -> bool {
 /// a search of the `PATH` could find a file `nul.exe`. A path such as
 /// `/dev/null` is a normal path on Windows, which a user can make.
 pub const NULL_DEVICE: &str = r"\\.\NUL";
+
+/// The `core.hooksPath` of one git run (issue #451): a new private folder
+/// with a random name in `parent`, the private folder of the hooks folders
+/// in the data directory of the app (`platform::HOOKS_DIRS`).
+///
+/// - `parent` is made with the private list when it does not exist, and it
+///   must then be a private folder of the user of the core, not a link
+///   (`is_own_private_dir`). So no other account, and no sandbox that runs
+///   with a restricted token, can delete, add or replace a folder in it.
+/// - The system makes the folder of the run with the private list
+///   (`create_private_dir`), and the call fails when the path exists, so
+///   the folder is empty.
+/// - The result holds the folder open for the whole run, with no delete
+///   sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE`) and with
+///   `FILE_FLAG_BACKUP_SEMANTICS` (needed to open a folder) and
+///   `FILE_FLAG_OPEN_REPARSE_POINT` (a link is not followed). Nobody can
+///   delete or rename the folder while the handle is open. git only reads
+///   the folder, so it needs no delete access.
+///
+/// The drop of the result closes the handle and removes the folder.
+///
+/// # Errors
+///
+/// Returns the error of the system, or an error when `parent` is not a
+/// private folder of the user.
+pub fn no_hooks_dir(parent: &Path) -> std::io::Result<super::NoHooksDir> {
+    create_private_dir_all(parent)?;
+    if !is_own_private_dir(parent) {
+        return Err(std::io::Error::other(
+            "the folder of the hooks folders of the git runs is not a private folder of the user",
+        ));
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let name: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let path = parent.join(format!("{}{name}", super::HOOKS_DIR_PREFIX));
+    create_private_dir(&path)?;
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path);
+    let hold = match hold {
+        Ok(hold) => hold,
+        Err(error) => {
+            let _ = std::fs::remove_dir(&path);
+            return Err(error);
+        }
+    };
+    // The handle names the folder that this call made: a folder, not a
+    // link.
+    let kind = hold.metadata()?.file_type();
+    if !kind.is_dir() || kind.is_symlink() {
+        return Err(std::io::Error::other(
+            "the hooks folder of a git run is not a folder",
+        ));
+    }
+    Ok(super::NoHooksDir {
+        path,
+        owned: true,
+        hold: Some(hold),
+    })
+}
+
+/// The sweep of the hooks folders of earlier runs at startup (issue #451).
+/// A crash or a kill of the core leaves the folder of each git run that ran
+/// then. The sweep removes, only in `parent` and only when `parent` is a
+/// private folder of the user, each folder with the name of a run
+/// (`platform::is_hooks_dir_name`). It never follows a link and never
+/// removes content: `remove_dir` removes only an empty folder. A folder of a
+/// run that lives is open with no delete sharing, so it stays. A failure is
+/// only logged.
+pub fn sweep_hooks_dirs(parent: &Path) {
+    if !is_own_private_dir(parent) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry
+            .file_type()
+            .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink());
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(super::is_hooks_dir_name);
+        if !(is_dir && named) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir(entry.path()) {
+            tracing::debug!(%error, "a hooks folder of an earlier git run stays");
+        }
+    }
+}
 
 /// The variable that gives the home directory when `HOME` is not set.
 pub const PROFILE_VARIABLE: Option<&str> = Some("USERPROFILE");
@@ -2124,6 +2231,21 @@ mod tests {
         // A path with no drive has no verbatim form.
         assert_eq!(other_spellings("/work/Repo"), ["/work/repo"]);
         assert_eq!(other_spellings("/work/repo"), [] as [&str; 0]);
+        // Issue #450: a letter that is not ASCII gets the lower-case forms
+        // of Unicode too, also in the verbatim form.
+        assert_eq!(
+            other_spellings(r"C:\Users\Jürgen\Ärger"),
+            [
+                r"c:\users\jürgen\Ärger",
+                r"c:\users\jürgen\ärger",
+                r"\\?\C:\Users\Jürgen\Ärger",
+                r"\\?\c:\users\jürgen\Ärger",
+                r"\\?\c:\users\jürgen\ärger"
+            ]
+        );
+        assert_eq!(uncertain_spelling_letter(r"C:\Users\Jürgen\Ärger"), None);
+        assert_eq!(uncertain_spelling_letter(r"C:\Users\Weiß"), None);
+        assert_eq!(uncertain_spelling_letter("C:\\\u{1C90}"), Some('\u{1C90}'));
     }
 
     /// The byte of each console event, and the wait: only the events that

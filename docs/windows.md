@@ -108,7 +108,13 @@ Unix uses the modes 0600 and 0700. Windows uses a protected access control list 
 - `platform::canonicalize` gives the real path in the normal form (`C:\folder`). The standard library gives the form `\\?\C:\folder`, which git and the CLIs refuse. Do not call `std::fs::canonicalize` for a path that goes to git or to a CLI.
 - A path such as `/work/repo` is not absolute on Windows. The hub refuses it as the path of a repository.
 - `/dev/null` is a normal path on Windows (`\dev\null` on the current drive), which a user can make. `platform::NULL_DEVICE` is the null device of the system (`\\.\NUL` on Windows). The Codex driver uses it as the `command` of a server that is off (`OFF_COMMAND`).
-- git gets `-c core.hooksPath=/dev/null` on each system. Git for Windows reads a path that starts with `/` below its own install folder (`<Git>\mingw64\dev\null`, checked with git 2.31.1), so no folder of a normal user is the hook folder.
+- **The hooks folder of the git runs** (issue #451). Each git run of the app gets `-c core.hooksPath=<path>` from `platform::no_hooks_dir`, so that git finds no hook.
+  - On Unix the path is `/dev/null`: a device, which cannot hold a file.
+  - On Windows the path is a new folder for each run, `<data directory>\git-hooks\run-<32 random hexadecimal digits>`. The folder `git-hooks` is private (the list of "Private files", not inherited), and the app checks that before each run (`is_own_private_dir`; else the git run fails). The system makes the folder of the run with the private list, and the call fails when the path exists, so the folder is empty. The app holds the folder open for the whole run with no delete sharing, so nobody can delete, rename or replace it while git runs. After the end or the stop of git, the app closes the handle and removes the folder. A file in it at the removal gives a warning in the log.
+  - At startup the core removes each empty `run-*` folder that a crash or a kill left in `git-hooks` (`platform::sweep_hooks_dirs`: no link is followed, and no content is removed). The app does not use `%TEMP%` for these folders. (`Git::new` without the folder of the core, in the tests, uses `%TEMP%\aichatrooms-git-hooks`.)
+  - `/dev/null` is not used on Windows. Git for Windows reads a path that starts with `/` below its own install folder (`<Git>\mingw64\dev\null`, checked with git 2.31.1). In an install for one user (`%LOCALAPPDATA%\Programs\Git`), a program of the user can make that folder and put a hook in it.
+  - The null device (`\\.\NUL`) is not used either: git would look for `\\.\NUL\<hook>`, and no document or test says what the system answers for that path.
+  - The limit: a program with all the rights of the user (no sandbox) can change each folder of the user, also this one, for example through a change of its list. Such a program can already run each command as the user, so a hook gives it no new right. A sandbox that runs with a restricted token or as another account gets no access to `git-hooks` and to the folders in it: it cannot add, delete or replace a folder there.
 - Windows keeps some names for devices (`con`, `nul`, `aux`, `prn`, `com1`, `lpt1`, ..). The name of an agent is the name of its worktree folder and of its branch file, and the name rule of the hub (`[a-z0-9-]{1,24}`) permits such a name. The worktree manager refuses it with a clear text before any git run (`WorktreeError::ReservedName`, `platform::is_reserved_file_name`). An agent with no worktree can have such a name.
 
 ## Codex and the trust of a folder
@@ -130,7 +136,29 @@ The live check `tests/live_codex_trust.rs` gives Codex a user entry in each spel
 AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_codex_trust -- --nocapture
 ```
 
-Not checked: a folder name with letters that are not ASCII (Codex folds only ASCII letters, by its source), a path on a network share, a junction or a `subst` drive in the path, `thread/resume` (the same loader, by the source), and the later loads of the configuration in a thread.
+### Letters that are not ASCII (issue #450)
+
+**What Codex does now.** codex-cli 0.180.0 makes each key with `to_ascii_lowercase` of the canonical path and of the path as given (`normalized_project_trust_keys` in `codex-rs/config/src/loader/mod.rs` of the tag `rust-v0.180.0`), looks up an equal key first, and then takes the smallest key that is equal when it ignores the case of ASCII letters (`project_trust_for_lookup_key`). The review of PR #478 read this source. So for 0.180.0 the ASCII form of the driver is the key, also for a folder with other letters.
+
+**A later Codex** can fold each letter. The driver thus sends one lower-case form for each method of a fold (`platform::lower_case_forms`), as a plain path and as a verbatim path. The count is fixed (at most six forms), whatever the length of the path:
+
+1. ASCII (`to_ascii_lowercase`, the method of 0.180.0);
+2. the full lower-case form of Unicode (`to_lowercase`, with the final `ς`);
+3. the simple lower-case form of each character (`İ` gives `i`);
+4. the full case folding of Unicode (`ß` gives `ss`);
+5. the simple case folding of Unicode (`ß` stays `ß`, `ς` gives `σ`);
+6. the lower-case form of the upper-case form (`ı` gives `i`).
+
+So `C:\Users\Weiß` gets `c:\users\weiß` and `c:\users\weiss`, and `ß`, `ẞ`, `İ`, `ı`, `ſ`, `ς`, `µ`, the Kelvin sign, `ǅ`, the ligatures and Cherokee are covered. The unit tests compare the forms with the values of `UnicodeData.txt` and `CaseFolding.txt`.
+
+**What stays uncertain** (`platform::uncertain_case_letter`): an upper-case letter of a block whose lower-case forms are newer than Unicode 7.0 (for example Georgian Mtavruli, Unicode 11, and the Cherokee capitals, Unicode 8: an older table has no lower-case form for them), and a code point that the tables of the app do not know (a later Codex, built with newer tables, can give it a case). A folder name that is not valid Unicode text is also uncertain. For these the driver cannot know the key:
+
+- **A repository that is not trusted:** the start (and the resume) of a Codex member fails with `InvalidConfig` and a text that names the character. Each folder of the path counts, because the folders of the repository have the letters of the folders above them in their paths. The user trusts the repository in the app, or moves it to a folder whose path does not have the character.
+- **The moderator** (no repository): the start fails only for such a character in the name of its own folder. The app names that folder with the member ID, so this does not occur. A folder above it (the profile folder, the data directory) gets the forms that the driver knows, and the lossy text for a name that is not text. The reason: such a folder is a folder of the user, not a folder of a repository. If a later Codex misses its key, the worst result is that Codex treats the folder as the trust settings of the user say. A `.codex` layer or an `AGENTS.md` that the user put in that folder of their own can load. No file of a repository loads. The driver still checks after the start that only the bus MCP server started and that the read limit applies, and fails the start if not.
+- The rule assumes that Codex folds to lower case, as the runs showed for ASCII letters. A Codex that folds to upper case or with a locale (Turkish `I` to `ı`) is not covered. An existing character with no case that a later version of Unicode gives a case (as Unicode 8 did for Cherokee) is not covered either.
+- `tests/live_codex_trust.rs` has a case with such a folder (`RepoÄrgerÖlÜber`). It did not run yet.
+
+Not checked: a run of the case above with the real CLI, a path on a network share, a junction or a `subst` drive in the path, `thread/resume` (the same loader, by the source), and the later loads of the configuration in a thread.
 
 ## Commands
 
@@ -171,6 +199,8 @@ The test helpers of the platform files (the facts below, `set_mode`, `mode_of`, 
    - The lock file of the branch, only when the app stopped the git run of the add at its time limit, no other worktree uses the branch, and the file is not older than the start of the add. A lock of another git stays (test `a_branch_lock_of_another_git_stays`).
 
    The same code runs on Unix after a kill of git. The test `an_add_over_its_limit_is_stopped_and_leaves_no_branch` proves the retry on Windows.
+
+   Issue #452: a git before 2.31 prints no `locked` line in `git worktree list --porcelain`. With no such line, `undo_add` reads the lock file of the entry (`<common dir>/worktrees/<id>/locked`, the admin folder whose `gitdir` names the path of the plan). git writes the reason as a message of its language (`_("initializing")`), so the add run gets `LC_ALL=C`, and the reason is `initializing` in each language. A lock with another reason stays, with the entry and the branch (tests `the_undo_of_a_stopped_add_reads_the_lock_file_of_an_old_git` and `the_undo_of_an_add_keeps_a_lock_of_the_user_with_an_old_git`, with a stand-in git that prints no `locked` line). The add run gets `LC_ALL=C` in each case; the only effect is that an error of the add is in English. If git ends after the lock file and before the `gitdir` file (git makes the worktree folder between them), git does not list the admin folder, so `undo_add` finds no entry and deletes the branch when it still points at the base. The empty worktree folder and the admin folder stay (git does not prune a locked admin folder). A retry then gives `PathTaken`: the user removes the empty folder (`<repo>\.aichatrooms\worktrees\<room>\<agent>`) and the admin folder (`<repo>\.git\worktrees\<agent>`, with only the file `locked`).
 2. **No graceful signal.** See "The stop of a CLI".
 3. **The exit path through the console events is tested only in part.** A unit test checks the byte and the wait of each console event. No test sends a real console event to the core: the tests of `SIGTERM`, `SIGINT` and `SIGHUP` end early on Windows.
 4. **The time limit of a git run (10 s) can be too short** on a Windows machine with a high load: one test run gave "git did not end in time at status".
