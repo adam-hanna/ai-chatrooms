@@ -26,7 +26,7 @@ The app finds each CLI in this order: the CLI that you chose in Settings, Provid
 ### Install the app
 
 1. Download the DMG file (`AI-Chatrooms_<version>_aarch64.dmg`) and `SHA256SUMS` of the release.
-2. Optional: check the download. In Terminal, in the download folder, run `shasum -a 256 -c SHA256SUMS`. The result must be `OK`. This finds a damaged download only. It does not prove that the release is authentic: a person who can replace the DMG can also replace `SHA256SUMS`.
+2. Optional: check the download. In Terminal, in the download folder, run `shasum -a 256 -c --ignore-missing SHA256SUMS`. The result for the DMG must be `OK`. (`SHA256SUMS` also names the Windows installer, and `--ignore-missing` skips a file that you did not download.) This finds a damaged download only. It does not prove that the release is authentic: a person who can replace the DMG can also replace `SHA256SUMS`.
 3. Optional: check that the release workflow of this repository built the DMG. Install the GitHub CLI (`gh`) and log in, then run:
 
    ```sh
@@ -36,6 +36,15 @@ The app finds each CLI in this order: the CLI that you chose in Settings, Provid
    ```
 
    The command checks the signed build provenance that the workflow made for the DMG. Its output must say that the verification succeeded. A DMG that somebody changed after the build fails this check. The check proves where and from which commit the DMG was built. It does not prove anything about the code of that commit.
+
+   The command above also accepts a build of this workflow from another branch, for example a test run. To accept only the commit of the release, add `--source-digest <commit>`, with the commit after "Built from" in the release notes. The release notes give this strict command with the commit filled in:
+
+   ```sh
+   gh attestation verify AI-Chatrooms_<version>_aarch64.dmg \
+     --repo adam-hanna/ai-chatrooms \
+     --signer-workflow adam-hanna/ai-chatrooms/.github/workflows/release.yml \
+     --source-digest <commit>
+   ```
 4. Open the DMG file. Drag **AI Chatrooms** to the **Applications** folder. Then eject the DMG.
 
 ### The first start (ad-hoc signature)
@@ -86,7 +95,7 @@ The Windows installer is a preview. It was built and tested with simulated CLIs 
 What you need:
 
 - Windows on x64 (64-bit Intel or AMD). The tests ran on Windows 11 and Windows Server 2025.
-- WebView2. Windows 11 has it. When it is missing, the installer downloads it from Microsoft and installs it.
+- WebView2. Windows 11 has it. When it is missing, the installer downloads it from Microsoft and installs it. This needs a network connection.
 - Git for Windows. The app uses it for the worktrees of the agents. A git of Cygwin or MSYS2 does not work.
 - At least one of the two CLIs, installed as a Windows program (not in WSL), and logged in with your subscription ("What you need" above). The app finds each CLI in this order: the CLI that you chose in Settings, Providers, then the `PATH` of the app, then `%USERPROFILE%\.local\bin`, `%APPDATA%\npm` and `%ProgramFiles%\nodejs`. A program (`.exe`) and the command script of an npm install work. Another command script does not work (`docs/windows.md`, "The environment and the CLI discovery").
 
@@ -104,8 +113,8 @@ To install:
      --signer-workflow adam-hanna/ai-chatrooms/.github/workflows/release.yml
    ```
 
-   In PowerShell, write the command on one line. Its output must say that the verification succeeded. The check proves where and from which commit the installer was built, as for the DMG.
-4. Double-click the installer. Windows SmartScreen shows "Windows protected your PC", because the installer has no signature. Click **More info**, then **Run anyway**. Do this only for an installer that you checked in step 3.
+   In PowerShell, write the command on one line. Its output must say that the verification succeeded. The check proves where and from which commit the installer was built, as for the DMG. To accept only the commit of the release, add `--source-digest <commit>`, as for the DMG (step 3 of "Install the app").
+4. Double-click the installer. Windows SmartScreen shows "Windows protected your PC", because the installer has no signature. Click **More info**, then **Run anyway**. Do this only for an installer that you checked in step 3. When Smart App Control is on (Windows 11, Windows Security, App & browser control), Windows blocks the installer and the app because they have no signature, and shows no "Run anyway". The preview then cannot be installed on that machine.
 5. The installer installs the app for your user account only, in `%LOCALAPPDATA%\AI Chatrooms\`. It needs no administrator rights. Start the app from the Start menu.
 
 To update, download the installer of the new release and run it. It replaces the old version.
@@ -229,10 +238,10 @@ On Windows, with the [Tauri prerequisites](https://tauri.app/start/prerequisites
 ```sh
 pnpm install
 pnpm release:windows     # the release build: the NSIS installer, x64, no signature
-pnpm release:smoke:windows --version <version> <path of the installer>   # optional: install, start, stop and uninstall
+pnpm release:smoke:windows --version <version> <path of the installer>   # the release runner only: install, start, stop and uninstall
 ```
 
-`pnpm release:smoke:windows` installs the app in a temporary folder, starts it one time with a temporary data directory and no CLI, stops it, and uninstalls it.
+`pnpm release:smoke:windows` installs the app in a temporary folder, starts it one time with a temporary data directory and no CLI, stops it, and uninstalls it. It is for the release runner, and runs only in CI or with `--on-this-machine`. Do not run it on a machine where you use the app: the installer and the uninstaller replace the entry in "Installed apps" and the Start menu and desktop shortcuts, and then delete them, so a real install loses them. The next install then proposes the deleted temporary folder. The test app also uses the real webview data folder `%LOCALAPPDATA%\dev.aichatrooms.app\`.
 
 The bundles are in `src-tauri/target/aarch64-apple-darwin/release/bundle/` (macOS) and `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/` (Windows). A release build uses the real data directory above. `pnpm release:smoke` uses a temporary data directory. With `--isolated`, the app also runs no login shell and finds no CLI, so no CLI runs. The webview of the app still uses the WebKit and Caches folders above. `AGENTS.md` gives the development commands (`pnpm dev:app`, `pnpm check`).
 

@@ -2,8 +2,19 @@
 // build"). The release workflow runs it on the installer that the user
 // downloads. It is the Windows form of scripts/release-smoke.mjs.
 //
-// Usage: `pnpm release:smoke:windows --version <version> [--keep] <path of the setup .exe>`.
+// Usage: `pnpm release:smoke:windows --version <version> [--keep] [--on-this-machine] <path of the setup .exe>`.
 // Windows only.
+//
+// The script is for the release runner. It runs only when `GITHUB_ACTIONS`
+// or `CI` is `true`, or with `--on-this-machine`. The installer and the
+// uninstaller change the per-user state of the app outside the temporary
+// folder (the Tauri NSIS template): the entry in "Installed apps", the Start
+// menu and desktop shortcuts, and the remembered install folder in
+// `HKCU\Software\<manufacturer>\AI Chatrooms`. On a machine with a real
+// install, the real copy thus loses its entry and its shortcuts, and the
+// next install proposes the deleted temporary folder. The test app also uses
+// the real webview data folder `%LOCALAPPDATA%\dev.aichatrooms.app\`. Do not
+// run it on a machine where you use the app.
 //
 // The script:
 //
@@ -33,12 +44,13 @@
 //    ends the app (`run_action` in src-tauri/src/lib.rs).
 // 8. Waits at most 30 s, then checks that the app ended, that its log has
 //    the line "the core stops", and that each child process ended.
-// 9. Uninstalls the app silently and deletes the temporary folder.
+// 9. Uninstalls the app silently, checks that the app is gone from the
+//    install folder, and deletes the temporary folder.
 //
-// The script signals only the pid of the process that it started, while
-// node holds the handle of that process (so the pid cannot name another
-// process), and a child pid only while the process with that pid has the
-// creation time that the script read. It never finds or stops a process by
+// The script signals only the process that it started, through the handle
+// that node holds (so the pid cannot name another process), and a child pid
+// only while the process with that pid has the creation time that the script
+// read. It never finds or stops a process by
 // name. It starts no agent and no turn. An overall limit stops the script
 // after 300 s.
 //
@@ -89,13 +101,13 @@ function sleep(ms) {
 function usage(message) {
   console.error(`release-smoke-windows: ${message}`);
   console.error(
-    "usage: node scripts/release-smoke-windows.mjs --version <version> [--keep] <setup .exe>",
+    "usage: node scripts/release-smoke-windows.mjs --version <version> [--keep] [--on-this-machine] <setup .exe>",
   );
   process.exit(2);
 }
 
 function parseArgs(argv) {
-  const options = { version: undefined, keep: false, setup: undefined };
+  const options = { version: undefined, keep: false, onThisMachine: false, setup: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--") {
@@ -105,6 +117,8 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === "--keep") {
       options.keep = true;
+    } else if (arg === "--on-this-machine") {
+      options.onThisMachine = true;
     } else if (arg.startsWith("--")) {
       usage(`unknown option ${arg}`);
     } else if (options.setup === undefined) {
@@ -290,6 +304,13 @@ async function main() {
     process.exit(2);
   }
   const options = parseArgs(process.argv.slice(2));
+  const inCi = process.env.GITHUB_ACTIONS === "true" || process.env.CI === "true";
+  if (!inCi && !options.onThisMachine) {
+    console.error(
+      "release-smoke-windows: this test is for the release runner. It changes the per-user install entry, the shortcuts and the remembered install folder of the app (see the header of this script). To run it on this machine, add --on-this-machine.",
+    );
+    process.exit(2);
+  }
   if (!existsSync(options.setup)) {
     console.error(`release-smoke-windows: no installer at ${options.setup}`);
     process.exit(2);
@@ -316,8 +337,10 @@ async function main() {
   // still has the creation time that the script read.
   const cleanUp = () => {
     if (app && app.exitCode === null && app.signalCode === null) {
-      console.error(`release-smoke-windows: end pid ${app.pid} and its tree`);
-      spawnSync("taskkill", ["/PID", String(app.pid), "/T", "/F"], { timeout: 10_000 });
+      console.error(`release-smoke-windows: end pid ${app.pid}`);
+      // The handle of node: TerminateProcess on this process only. The
+      // child loop below ends each child by its pid and creation time.
+      app.kill();
     }
     for (const child of children) {
       try {
@@ -452,10 +475,16 @@ async function main() {
     }
     console.log(`release-smoke-windows: sent a close message to pid ${pid}`);
 
+    // The timer is cleared after the race, so that node does not wait for
+    // it after the end of the test.
+    let stopTimer;
     const stopped = await Promise.race([
       exited.then(() => true),
-      sleep(STOP_LIMIT_MS).then(() => false),
+      new Promise((done) => {
+        stopTimer = setTimeout(() => done(false), STOP_LIMIT_MS);
+      }),
     ]);
+    clearTimeout(stopTimer);
     if (!stopped) {
       fail(`pid ${pid} still runs ${STOP_LIMIT_MS / 1000} s after the close message`);
     }
@@ -479,6 +508,10 @@ async function main() {
     // `_?=` makes the uninstaller run in place and wait. It must be the
     // last argument, with no quotes.
     runInstaller(join(installDir, UNINSTALLER), ["/S", `_?=${installDir}`], "the silent uninstall");
+    // With `_?=`, the uninstaller cannot delete itself; the app must be gone.
+    if (existsSync(exe)) {
+      fail(`the silent uninstall returned 0, but ${exe} is still there`);
+    }
     installed = false;
     console.log("release-smoke-windows: uninstalled");
     passed = true;
