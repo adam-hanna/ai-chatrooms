@@ -179,6 +179,8 @@
 .agent-window .transcript-permission,
 .agent-window .transcript-error,
 .agent-window .transcript-steered,
+.agent-window .transcript-plan,
+.agent-window .transcript-subagent,
 .agent-window .transcript-other {
   background: transparent;
   font-size: inherit;
@@ -247,6 +249,38 @@
   background: var(--agent-surface);
   color: var(--agent-accent);
   cursor: pointer;
+}
+
+/* #459, issue 5 (b): the marks of a plan. */
+.agent-window .transcript-plan-mark {
+  color: var(--agent-accent);
+}
+
+.agent-window .transcript-plan-completed .transcript-plan-mark {
+  color: var(--agent-ok);
+}
+
+.agent-window .transcript-plan-completed .transcript-untrusted {
+  color: var(--agent-muted);
+}
+
+/*
+ * #459, issue 5 (d): a mark line between the turns for a compaction, a
+ * restart or a control of the moderator.
+ */
+.agent-window-mark {
+  margin: 0;
+  padding: var(--space-1) 0;
+  border-top: 1px dotted var(--agent-border);
+  color: var(--agent-muted);
+}
+
+.agent-window-mark-failed {
+  color: var(--agent-error);
+}
+
+.agent-window-mark-moderator {
+  color: var(--agent-accent);
 }
 
 /* After the rules above: a folded part keeps a limit. */

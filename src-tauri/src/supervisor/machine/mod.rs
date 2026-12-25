@@ -1167,6 +1167,15 @@ impl fmt::Debug for RedactedEvent<'_> {
                 .field("inputs", &SafeIds(inputs))
                 .finish(),
             DriverEvent::StoppedByApp => f.write_str("StoppedByApp"),
+            DriverEvent::Plan { steps, .. } => f
+                .debug_struct("Plan")
+                .field("steps", &steps.len())
+                .finish_non_exhaustive(),
+            DriverEvent::SubagentText { parent, text } => f
+                .debug_struct("SubagentText")
+                .field("parent", &SafeId(parent))
+                .field("bytes", &text.len())
+                .finish(),
         }
     }
 }
@@ -1538,6 +1547,8 @@ fn event_name(event: &DriverEvent) -> &'static str {
         DriverEvent::Exited { .. } => "Exited",
         DriverEvent::InputsCancelled { .. } => "InputsCancelled",
         DriverEvent::StoppedByApp => "StoppedByApp",
+        DriverEvent::Plan { .. } => "Plan",
+        DriverEvent::SubagentText { .. } => "SubagentText",
     }
 }
 
@@ -3412,9 +3423,13 @@ impl Machine {
                 }
                 self.transcript(event, out);
             }
+            // #459, issue 5: a plan and the text of a subagent are rows. The
+            // text of a subagent is never a part of a handoff note.
             DriverEvent::Error { .. }
             | DriverEvent::ToolCall { .. }
-            | DriverEvent::ToolResult { .. } => self.transcript(event, out),
+            | DriverEvent::ToolResult { .. }
+            | DriverEvent::Plan { .. }
+            | DriverEvent::SubagentText { .. } => self.transcript(event, out),
             // M3: the hook files (`docs/design-m3.md`, section 6.3).
             DriverEvent::Usage { .. } => self.on_usage(event, out),
             DriverEvent::PermissionRequest(_) | DriverEvent::PermissionClosed { .. } => {

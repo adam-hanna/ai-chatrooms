@@ -45,7 +45,7 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 
 | Row | Claude Code 2.1.335 | Codex 0.158.0 |
 | --- | --- | --- |
-| Process | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`, stdin open. One JSON line for each message. (#3) | `codex app-server`, pipes for stdin, stdout and stderr. One JSON value on each line, no `jsonrpc` member. Log lines go to stderr. (#8) |
+| Process | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --forward-subagent-text` (the last flag since #466), stdin open. One JSON line for each message. (#3) | `codex app-server`, pipes for stdin, stdout and stderr. One JSON value on each line, no `jsonrpc` member. Log lines go to stderr. (#8) |
 | Start | `--session-id <uuid>` that the driver makes. No event before the first user message. `system/init` comes on each turn: send `SessionReady` one time. An ID is spent when the transcript file exists. (#3) | `initialize` with `clientInfo`, `initialized`, then `thread/start`. The thread ID is `result.thread.id`. A thread has no rollout file before its first turn. (#8) |
 | Resume | `--resume <session-id>` on a new process. Unknown ID: one `result` with `error_during_execution`, stderr `No conversation found with session ID`, exit code 1. (#3) | `thread/resume {threadId}` before `turn/start` on a new process. Unknown ID or a thread with no turn: `-32600 no rollout found for thread id <id>`. (#8) |
 | List sessions | Scan `~/.claude/projects/<directory name>/*.jsonl`, or `$CLAUDE_CONFIG_DIR/projects`. See "List sessions". (#3) | `thread/list {cwd, sourceKinds}`: `preview`, `cwd`, `updatedAt`. (#8) |
@@ -79,7 +79,9 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 | `Compacted` | `system/compact_boundary`. `before_tokens` is `pre_tokens`. The cause is `trigger`. Not `system/status` with `"compacting"` alone. (#6) | `item/completed` with `contextCompaction`. `before_tokens` is the last `context_tokens`. The cause is provider when no `thread/compact/start` of the driver is open. (#11) |
 | `Error` | `result` with `is_error: true` and no abort reason. A stderr line with exit code 1. Login needed: the text `Not logged in`. (#3, #32) | `error` notification: `recoverable` is `willRetry`. `turn.error` of a failed turn. Login needed: HTTP status 401 in `codexErrorInfo`. (#8, #32) |
 | `Exited` | stdout closes and the process exits (#3) | The same. It applies to each thread of the process. (#8) |
-| No event | `system/status`, `system/thinking_tokens`, `system/task_started`, `rate_limit_event`, `command_lifecycle`, a `thinking` block, the synthetic `user` events of a compaction, `system/permission_denied` (#3, #5, #6) | `thread/status/changed`, `item/*` for `userMessage`, `agentMessage` and `reasoning`, `account/*`, `mcpServer/startupStatus/updated`, `warning`, `deprecationNotice`, `serverRequest/resolved`, `turn/plan/updated` (#8, #12, #374) |
+| `Plan` (#466) | none | `turn/plan/updated` of the active turn: the whole plan of the tool `update_plan` at each update. "History gaps (#466)" below. Recorded on 0.177.4 (`codex-0.177.4/app-server-plan/`). |
+| `SubagentText` (#466) | Each `text` block of an `assistant` event with a string `parent_tool_use_id`: the text of a subagent. Not from the stream deltas. "History gaps (#466)" below. Recorded on 2.1.356 (`claude-2.1.356/subagent-text/`). | none |
+| No event | `system/status`, `system/thinking_tokens`, `system/task_started`, `rate_limit_event`, `command_lifecycle`, a `thinking` block, the text blocks of an `assistant` event of the agent (the deltas give the text), the synthetic `user` events of a compaction, `system/permission_denied` (#3, #5, #6) | `thread/status/changed`, `item/*` for `userMessage`, `agentMessage` and `reasoning`, `account/*`, `mcpServer/startupStatus/updated`, `warning`, `deprecationNotice`, `serverRequest/resolved` (#8, #12, #374) |
 
 ### Permission presets (PRD 6.4)
 
@@ -193,6 +195,26 @@ Before the change, each row over 50 000 characters went into a file in Claude Co
 7. Both CLIs: a text-only result of `send` and of a moderator tool works as before, and an `isError` result shows its text to the model.
 
 The `item/completed` of an `mcpToolCall` holds a copy of the result that Codex cuts to a fixed size (`DEFAULT_OUTPUT_BYTES_CAP`). The model copy is not cut there. The Codex parser reads the text of that copy (`drivers/codex/parser.rs`, `mcp_result`) only for the summary of the tool call in the transcript, so a cut copy only makes that summary shorter.
+
+### History gaps (#466)
+
+Issue 5 of #459 (`docs/design-agent-view.md`, section 12) closes three gaps of the stored history of an agent. The window and `read_turns` read the rows.
+
+**(a) The limit of a tool result.** Both parsers cut the text of a tool result to 16 KiB (`MAX_SUMMARY_BYTES` of the Claude parser, `SUMMARY_MAX_BYTES` of the Codex parser). It was 4096 bytes. The redaction of the bus URL comes before the cut. The pruned parse of a Claude line keeps the first 32 KiB of each `text` of a tool result and of a `content` text (`MAX_KEPT_LONG_TEXT_BYTES`), so that the redaction and the cut see enough text. The memory test `claude_line_memory.rs` measures the cost: a line of 32 MiB with 2 044 results of 16 KiB had a peak of 33.3 MiB and kept 32.0 MiB (it was 17.5 MiB and 8.2 MiB with 4 KiB).
+
+**(b) The Codex plan.** The parser gives `DriverEvent::Plan` for each `turn/plan/updated` of the active turn. The shape comes from the source of codex-cli 0.177.4 (`app-server-protocol/src/protocol/v2/turn.rs`, `TurnPlanUpdatedNotification`): `{ "threadId", "turnId", "explanation": string or null, "plan": [{ "step", "status" }] }`, with the status `pending`, `inProgress` or `completed`. `bespoke_event_handling.rs` sends it at `EventMsg::PlanUpdate`, the event of the tool `update_plan`. Each update is the whole plan. **The tool is off by default:** codex-cli 0.158.0 and 0.177.4 register `update_plan` only when the configuration sets `tools.update_plan.enabled = true` (`resolve_update_plan_enabled` in `core/src/config/mod.rs`, `UpdatePlanToolConfig` in `config/src/config_toml.rs`, the source at `rust-v0.158.0` and `rust-v0.177.4`). Thus the driver sends `"tools.update_plan.enabled": true` in the thread `config` of each `thread/start` and `thread/resume` (`UPDATE_PLAN_KEY` in `protocol.rs`; proposed, #466). The handler only sends the plan to the client and answers "Plan updated" (`core/src/tools/handlers/plan.rs`); it refuses a call in the Plan collaboration mode. The parser keeps at most 50 steps and cuts the explanation and each step to 1 KiB, after the redaction. An unknown status and a step with no text are shape errors. Over the memory budget of its queue, the shared process drops a `Plan` as it drops a tool call (`Class::Droppable` in `server.rs`). The actor writes one `plan` row with the payload `{ "explanation", "steps": [{ "step", "status" }] }` (the status as `pending`, `in_progress` or `completed`). **The first recording (24 December 2026, codex-cli 0.177.4, `gpt-5.6-luna`, without the key):** no `turn/plan/updated`. The turn had 5 model requests: 5 `reasoning` items, then the reply `done`. The input of the requests grew by about 3 000, 2 200, 1 400 and 100 tokens, so the model called tools that make no item (the code mode tool `exec`, or `tool_search`); no item and no notification shows which. A successful `update_plan` call always sends `EventMsg::PlanUpdate` (the handler above), so the model did not call it: the tool did not exist. **The second recording (24 December 2026, codex-cli 0.177.4, `gpt-5.6-luna`, with the key):** the model called `update_plan`. The CLI sent one `turn/plan/updated` after the `reasoning` item, with `explanation: null` and the three steps with the status `completed`, `inProgress` and `pending`. The call has no item: no `item/started` and no `item/completed` came for it. Then the reply `done` and one `turn/completed` (`completed`). The fixture `codex-0.177.4/app-server-plan/lines.jsonl` holds the lines of the turn, and the test `the_recorded_plan_update_gives_one_plan_event` (`drivers/codex/parser.rs`) replays them through the pruned parse: one `Plan`, no `ToolCall`. **Open (#437):** the key is on for each Codex member, also for the moderator. The driver does not know the role of a member (`LaunchConfig` has no role), so it cannot turn the tool off only for the moderator. The tool does no repository work (it only sends the plan to the client), so it does not break the rule "You do no work in a repository" of the moderator card. But it is one more tool of a Codex moderator that is not a bus tool.
+
+**(c) The text of a Claude Code subagent.** The parser gives `DriverEvent::SubagentText { parent, text }` for each non-empty `text` block of an `assistant` event with a string `parent_tool_use_id` (the ID of the tool call that started the subagent). The text of the agent itself comes from the stream deltas, and the parser never reads a text block of the agent, so no text comes two times. **The CLI forwards the text of a subagent only with `--forward-subagent-text`:** `claude --help` of 2.1.335 says "Forward subagent text and thinking blocks as assistant/user messages with parent_tool_use_id set (only works with --print and --output-format=stream-json)". The driver passes the flag on each start and resume (`FLAGS` and `launch` in `drivers/claude/launch.rs`; #466). The parser gives no event for a forwarded `thinking` block, and a forwarded `user` line with a `tool_result` gives a `ToolResult` as before. The pruned parse keeps the first 32 KiB of a text block, and moves it out of the line only for a subagent. The parser redacts the bus URL, then cuts the text to 16 KiB (`MAX_SUBAGENT_TEXT_BYTES`). The actor joins the texts of one parent into one `text` row with `{ "text", "parent" }`. It is not live activity, not a part of the live tail and never a part of a handoff note. The shape is from the documentation of the Agent SDK ("Subagents": the messages of a subagent have `parent_tool_use_id`). **The first recording (24 December 2026, Claude Code 2.1.356, `haiku`, without the flag):** the agent called the tool `Agent` (`subagent_type: "general-purpose"`, no background parameter). The CLI started the subagent **in the background**: `system/background_tasks_changed`, then `system/task_started` with `tool_use_id`, `is_backgrounded: true`, `task_type: "local_agent"`. The `tool_result` of the call came at once with the text "Async agent launched successfully. …" and `tool_use_result.isAsync: true`, `status: "async_launched"` and an `outputFile` (the JSONL transcript of the subagent, in the temporary folder of the CLI). The `result` had `subagent_stats` with `requested: {background: 0, foreground: 0, unset: 1}` and `started_in_background: 1`. No line had a string `parent_tool_use_id`. The turn ended before the subagent; the test stopped the process then. By the background task of #182, item 4 (above), the CLI sends `system/task_notification` when the subagent ends and starts a turn by itself, which then holds the result; this run did not record it. Thus on 2.1.356 the result of a background subagent is not in its `tool_result`, and the window shows the launch text there. 2.1.356 is not in `testedVersions`. **The second recording (24 December 2026, Claude Code 2.1.356, `haiku`, with the flag):** the agent called `Agent` with `run_in_background: false`. `system/task_started` had `is_backgrounded: false`. Then the CLI sent, with `parent_tool_use_id` set to the ID of the call: one `user` line with the prompt of the subagent as a `text` block (it gives no event), and one `assistant` line with one `text` block (110 bytes; it gives one `SubagentText`). No `stream_event` line had a parent: the text of a subagent has no deltas. Then `system/task_updated` (`completed`), `system/task_notification` (with the text as `summary`), and the `tool_result` of the call with the report of the subagent in a frame of the CLI ("[Subagent hand-back] …"). The agent replied `done`, and the `result` had `subagent_stats.requested.foreground: 1`. The subagent used no tool and wrote no thinking block (`thinking_tokens: 0`). The fixture `claude-2.1.356/subagent-text/lines.jsonl` holds the lines from `system/init` to the `result`, and the test `the_recorded_subagent_text_gives_one_subagent_text_event` (`drivers/claude/parser.rs`) replays them. The file is not `stdout.jsonl`, because 2.1.356 is not in `testedVersions`. **No dedupe:** one text block came in one `assistant` line. The CLI sends one `assistant` event for each content block (#3, #4), and each event holds a new block, so a dedupe by `message.id` would drop the second text block of one message. **Not verified live:** the `tool_result` lines of the tools of a subagent (the parser gives a `ToolResult` for each, as for the agent), and a forwarded `thinking` block (the parser gives no event; a unit test covers it).
+
+**The recording.** `src-tauri/tests/live_history_gaps.rs` records the two turns of the design: one Codex turn with a plan of three steps, and one Claude Code turn with one subagent in the foreground (the prompt asks for `run_in_background: false`). Cap: 2 real turns. Run it only with the approval of the owner:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  AICHATROOMS_LIVE_OUT=<a new empty folder> \
+  pnpm --dir <worktree> test:rust --test live_history_gaps -- --nocapture --test-threads=1
+```
+
+The test writes the scrubbed stdout of each CLI to `records/gaps_1_codex_plan.stdout.jsonl` and `records/gaps_2_claude_subagent.stdout.jsonl`, and the facts to `results.md`. Read each line before a copy goes into `tests/fixtures/`: the repository is public. The copies of the second recording are in `codex-0.177.4/app-server-plan/` and `claude-2.1.356/subagent-text/`, with the changes of the copy in their `meta.json`.
 
 ### Contradictions between spikes
 
@@ -497,7 +519,7 @@ The spike did not log out. It simulated a CLI with no login by pointing `CLAUDE_
 Each good turn had these values:
 
 - `system/init`: `"apiKeySource":"none"`.
-- `rate_limit_event`: `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796662800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"resetsAt":1796662800,"status":"allowed","utilization":0.22}}}}`. Only the `seven_day` window showed. vibe-code recorded `five_hour` and `seven_day`.
+- `rate_limit_event`: `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":0,"rateLimitType":"<window>","overageStatus":"<overage>","overageDisabledReason":"<overage>","isUsingOverage":false,"unifiedWindows":{"<window>":{"resetsAt":0,"status":"allowed","utilization":0}}}}` (the account state values are neutral, #479). One window showed. vibe-code recorded two windows.
 - `result.modelUsage.<model>`: `"provider":"firstParty","costBasis":"list"`.
 - `claude auth status`: `"authMethod": "claude.ai"`, `"subscriptionType": "<plan>"`.
 
@@ -741,14 +763,14 @@ Not confirmed: the vibe-code warning that the `usage` of the `result` is too lar
 
 #### `rate_limit_event`
 
-The spike saw 13 `rate_limit_event` lines. Each had the same `rate_limit_info`:
+The spike saw 13 `rate_limit_event` lines. Each had the same `rate_limit_info` (the account state values are neutral, #479):
 
 ```json
-{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796662800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.27,"resetsAt":1796662800,"status":"allowed"}}},"uuid":"...","session_id":"...","written_at":"..."}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":0,"rateLimitType":"<window>","overageStatus":"<overage>","overageDisabledReason":"<overage>","isUsingOverage":false,"unifiedWindows":{"<window>":{"utilization":0,"resetsAt":0,"status":"allowed"}}},"uuid":"...","session_id":"...","written_at":"..."}
 ```
 
 - Fields: `status`, `resetsAt` (unix seconds), `rateLimitType`, `overageStatus`, `overageDisabledReason`, `isUsingOverage`, and `unifiedWindows.<window>` with `utilization` (0 to 1), `resetsAt`, `status`. The event also has `uuid`, `session_id` and `written_at`.
-- Only the `seven_day` window showed. `utilization` was 0.27 on each line.
+- One window showed. `utilization` had the same value on each line.
 - One event came after the first API request of each process. A long-lived process sent it one time. When the first API request of a process was a summary request, the event came between the two `system/status` events of the compaction.
 - A step with no API request (`/context`, a failed `/compact`) had no `rate_limit_event`.
 - The spike hit no rate limit.
@@ -789,7 +811,7 @@ The two process models are equal for compaction. The long-lived process has the 
 | Remove duplicate `assistant` events by `message.id` | The spike does this. No turn here had more than one content block from one API request, except one turn with a `thinking` block and a `text` block, which had one `message.id`. |
 | The window is known only after a result | Confirmed for the stream. `get_context_usage` gives a window before the first turn in a long-lived process, but that value changed after the first reply (see "The window"). |
 | No detection of the CLI's own compaction | Now found: `system/compact_boundary` with `trigger: "auto"`. `DISABLE_AUTO_COMPACT=1` stops it. |
-| Structured `rate_limit_event` | Seen, see above. Only `seven_day`. |
+| Structured `rate_limit_event` | Seen, see above. One window only. |
 
 #### Not tested
 
@@ -1408,7 +1430,7 @@ A third shape is possible and was not tested as a full session model: one proces
 - `system/init` in each turn: `"apiKeySource":"none"`, `"served_by_anthropic":true`.
 - The `initialize` reply: `account` had the keys `apiProvider` (`"firstParty"`), `email`, `organization` and `subscriptionType`. It had no `apiKeySource` and no `tokenSource`. This is signal 1 of #32 for the subscription login.
 - `get_settings`: `applied.apiProvider:"firstParty"`.
-- `rate_limit_event` in the first turn of each process: `"status":"allowed"`, `"rateLimitType":"seven_day"`, `"isUsingOverage":false`. `utilization` went from 0.27 to 0.29 during the spike (eight spikes ran at the same time).
+- `rate_limit_event` in the first turn of each process: `"status":"allowed"`, one `rateLimitType`, and the overage fields. `utilization` increased during the spike (eight spikes ran at the same time).
 - `model_usage_since_last_result.<model>`: `"provider":"firstParty","costBasis":"list"`.
 - The spike hit no rate limit.
 
@@ -1744,7 +1766,7 @@ The source of the protocol facts is, in this order: the tested behaviour, the sc
 
 - The harness removed `CODEX_API_KEY` and `OPENAI_API_KEY` from each child process. No API-key variable was in the parent shell.
 - `account/read {}` returned `{"account":{"type":"chatgpt","email":"...","planType":"<plan>"},"requiresOpenaiAuth":true,"workspaceRouting":{"backendOrigin":"https://chatgpt.com",...}}`.
-- `account/rateLimits/read` returned `rateLimits.planType: "<plan>"` with `primary: {usedPercent, windowDurationMins: 10080, resetsAt}`.
+- `account/rateLimits/read` returned `rateLimits.planType: "<plan>"` with `primary: {usedPercent, windowDurationMins, resetsAt}`.
 - The server also sent the notification `account/updated {"authMode":"chatgpt","planType":"<plan>"}` in each process.
 - `getAuthStatus {"includeToken":false,"refreshToken":false}` returned `{"authMethod":"chatgpt","authToken":null,"requiresOpenaiAuth":true}`.
 - The `codex exec --json` stream has no account or auth member. On that route, the only evidence is the removed variables.
@@ -3222,14 +3244,14 @@ PRD rule: the transcript shows each tool use of an agent. Up to #374, the parser
 | `contextCompaction` | A compaction | no tool call: `Compacted` (#11) | |
 | `userMessage`, `agentMessage`, `reasoning` | The input, the text, the reasoning | no tool call (the text comes as `TextDelta`) | |
 | No item: the code mode tool `exec` | A JavaScript script that calls the other tools as `tools.<name>(...)`. Codex makes no item for `exec` itself. Each tool that the script calls makes its own item (see "Code mode" below). | none | |
-| No item: `update_plan` | The plan list | none (`turn/plan/updated` gives no event) | |
+| No item: `update_plan` | The plan list | none: `turn/plan/updated` gives `DriverEvent::Plan` and a `plan` row (#466) | |
 | An unknown kind | A kind of a later Codex version | The name `unknown tool item <kind>` (the kind cut to 64 bytes), and no input | The status, or `completed`. At most 8 such rows in one turn (`MAX_UNKNOWN_ITEMS_PER_TURN`); later items of unknown kinds in the turn give no row. Each control character of the kind becomes `?`. |
 
-- The parser redacts the bus URL in each text first, and then cuts the text to 1024 bytes (a status and a kind to 64 bytes), so that a cut never leaves a part of a member token (#361, review of #374). The text of the result is also cut to `SUMMARY_MAX_BYTES`.
+- The parser redacts the bus URL in each text first, and then cuts the text to 1024 bytes (a status and a kind to 64 bytes), so that a cut never leaves a part of a member token (#361, review of #374). The text of the result is also cut to `SUMMARY_MAX_BYTES` (16 KiB since #466).
 - At most 512 rows of these kinds in one turn (`MAX_OTHER_ITEMS_PER_TURN`); later items of these kinds in the turn give no row. A turn has far fewer in normal use.
 - A hosted web search with no ID of its own gets the ID `""` from Codex (`core/src/event_mapping.rs`). The parser gives it an ID (`webSearch-with-no-id-<n>`) at `item/started`, and its `item/completed` takes that ID back, so it still gives a row.
 - The pruned parse of a line (`protocol.rs`, `ITEM`) has one schema for each item kind, because `type` can come after the other members. It never keeps `results`, `prompt`, `agentsStates`, `contentItems`, `revisedPrompt`, `result`, `output`, `review` or the fragment text. It keeps `arguments` (for `mcpToolCall`) and `text` (for `agentMessage`) of each kind, so also the `arguments` of a `dynamicToolCall` and the `text` of a `plan`, while the parser reads the line. No reader puts them in an event of these kinds. No output of the "Never log" list is in these items. The bus URL can be in a query, and the redaction removes it.
-- `turn/plan/updated` (the plan list of the tool `update_plan`) gives no event. `DriverEvent` has no event for a plan, and the tool has no item. The transcript thus does not show a call of `update_plan`.
+- `turn/plan/updated` (the plan list of the tool `update_plan`) gives `DriverEvent::Plan` (#466, "History gaps (#466)"). The tool has no item, so the transcript shows the plan as a `plan` row and not as a tool call.
 - A late item of a turn that ended gives no row. For example, Codex sends the `subAgentActivity` `completed` of a child agent to the turn of the parent that started it (`agent/control/completion.rs`), also when that turn ended. The supervisor drops a tool call with no turn.
 
 **Child threads.** A child agent of `spawnAgent` runs in its own thread in the same `codex app-server` process. No driver holds that thread:
@@ -3307,10 +3329,10 @@ Thus `apiKeySource: "none"` does not prove the subscription route. A bearer toke
 Signal 3, after a turn. On the subscription login, the stream has one `rate_limit_event` before the `result`:
 
 ```json
-{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","resetsAt":1796662800,"unifiedWindows":{"seven_day":{"status":"allowed","resetsAt":1796662800,"utilization":0.22}},"overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false}}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"<window>","resetsAt":0,"unifiedWindows":{"<window>":{"status":"allowed","resetsAt":0,"utilization":0}},"overageStatus":"<overage>","overageDisabledReason":"<overage>","isUsingOverage":false}}
 ```
 
-- On this login the only window is `seven_day`. The vibe-code record has `five_hour` and `seven_day`. A driver must accept any set of windows.
+- The account state values above are neutral (#479). On this login one window showed. The vibe-code record has two windows. A driver must accept any set of windows.
 - `resetsAt` is in unix seconds. `utilization` is a fraction from 0 to 1.
 - `isUsingOverage` and `overageStatus` show extra-usage billing on the subscription. The app must show `isUsingOverage: true` to the user, because it is billed.
 - No turn with a bogus key or with no credential gave a `rate_limit_event`. Its presence on a real API-key turn is not tested, because that needs a real key.
@@ -3422,7 +3444,7 @@ The driver maps a limit to `Error { kind: RateLimited { resets_at }, recoverable
 
 | Case | Result |
 | --- | --- |
-| ChatGPT login | `rateLimits.planType: "<plan>"`, `rateLimits.limitId: "codex"`, `primary: {"usedPercent":0,"windowDurationMins":10080,"resetsAt":1796930675}`, `secondary: null`, `rateLimitReachedType: null`, `credits: {"balance":"0","hasCredits":false,"unlimited":false}`. Also `rateLimitsByLimitId`, `rateLimitResetCredits`, `ordinaryUsageAllowed`, `accountId`. |
+| ChatGPT login | `rateLimits.planType: "<plan>"`, `rateLimits.limitId: "codex"`, `primary: {"usedPercent":0,"windowDurationMins":0,"resetsAt":0}` (neutral values, #479), `secondary: null`, `rateLimitReachedType: null`, `credits: {"balance":"0","hasCredits":false,"unlimited":false}`. Also `rateLimitsByLimitId`, `rateLimitResetCredits`, `ordinaryUsageAllowed`, `accountId`. |
 | Stored API key | Error `-32600`, `chatgpt authentication required to read rate limits` |
 | No credential | Error `-32600`, `codex account authentication required to read rate limits` |
 
@@ -3583,7 +3605,7 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 | Source | Text | Tested behaviour |
 | --- | --- | --- |
 | PRD 5 (d) | `apiKeySource` in the init event is the candidate signal for Claude Code. | `apiKeySource` is `"none"` also for `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and no credential. Use the `account` object of `initialize`, or `claude auth status --json`. |
-| PRD 5 (d) | The windows of `rate_limit_event` are `five_hour` and `seven_day`. | This login has only `seven_day`. |
+| PRD 5 (d) | The windows of `rate_limit_event` are `five_hour` and `seven_day`. | This login showed one window. |
 | PRD 5 (c), PRD 2 (D3) | "The CLIs prefer a key to a login when one is set." | True for Claude Code. For Codex 0.158.0, true only for `CODEX_API_KEY` on `codex exec`. `OPENAI_API_KEY` is ignored. `codex app-server` ignores the two variables. |
 | PRD 5, rules | The list of variables to remove has four names. | Claude Code needs more names. See "Variables to remove". |
 | vibe-code, Claude Code | "No login probe exists." | `claude auth status --json` exists in 2.1.335. |
@@ -3605,7 +3627,7 @@ Two `claude -p` turns and two `codex exec` turns ran at the same time on the two
 - The variables marked "from the vendor documentation" in "Variables to remove".
 - A Codex `config.toml` file with another model provider. Only the `-c` override ran.
 - A Codex login in the OS credential store (`cli_auth_credentials_store = "keyring"`).
-- Extra-usage (overage) billing on the Claude subscription. `isUsingOverage` was always `false`.
+- Extra-usage (overage) billing on the Claude subscription.
 - A child of a Finder-launched app (issue #33).
 
 ### Process cleanup on macOS (#18)
