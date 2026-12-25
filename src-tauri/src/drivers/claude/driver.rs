@@ -2203,7 +2203,17 @@ impl ClaudeDriver {
         let deadline = Instant::now() + self.limits.open;
         let result = self.open_checked(cfg, session, deadline).await;
         if let Err(error) = &result {
-            tracing::warn!(member = %self.member, %error, "claude: the start failed");
+            // Issue #471: the folder, with the home as `~`, and the kind of
+            // the error. The text of the error can hold the text of the CLI
+            // (`docs/drivers.md`, "Never log"), so only debug gets it.
+            let folder = crate::logging::shown_path(&cfg.cwd);
+            tracing::warn!(
+                member = %self.member,
+                %folder,
+                kind = %error.variant_name(),
+                "claude: the start failed"
+            );
+            tracing::debug!(member = %self.member, %folder, %error, "claude: the start failed");
             self.closed = true;
             if let Some(session) = self.session.take() {
                 session.shutdown(&self.limits).await;
