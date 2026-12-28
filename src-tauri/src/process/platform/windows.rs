@@ -2251,6 +2251,50 @@ mod tests {
         second.wait().await.unwrap();
     }
 
+    /// Runs `work` with no privilege on this thread. An administrator (the CI
+    /// runner) can have the debug privilege, which opens each process, also
+    /// against its access list.
+    #[allow(unsafe_code)]
+    fn with_no_privilege<T>(work: impl FnOnce() -> T) -> T {
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, RevertToSelf, SecurityImpersonation,
+            TOKEN_ADJUST_PRIVILEGES,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+        let mut raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: each pointer is valid for its call. The thread gets a copy
+        // of the token of the process, and only that copy changes.
+        let token = unsafe {
+            assert_ne!(ImpersonateSelf(SecurityImpersonation), 0);
+            assert_ne!(
+                OpenThreadToken(
+                    GetCurrentThread(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    1,
+                    &raw mut raw,
+                ),
+                0
+            );
+            OwnedHandle::from_raw_handle(raw)
+        };
+        // SAFETY: the token is open, and no new state is given.
+        let disabled = unsafe {
+            AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                1,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let result = work();
+        // SAFETY: the thread goes back to the token of the process.
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        assert_ne!(disabled, 0);
+        result
+    }
+
     /// Issue #480: Windows does not open the process of a live child again
     /// (here its access list is empty). `facts` then gives nothing, but the
     /// child runs, and its handle says so.
@@ -2260,7 +2304,7 @@ mod tests {
         use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
         let mut child = spawn_group_leader(&mut waiting_command(60)).unwrap();
         let pid = child.id().unwrap();
-        // An access list with no entry: nobody can open the process.
+        // An access list with no entry: only a privilege opens the process.
         let text = wide(std::ffi::OsStr::new("D:P"));
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -2299,8 +2343,8 @@ mod tests {
             );
             assert_eq!(code, 0);
         }
-        assert_eq!(facts(pid), None, "the open must fail in this test");
-        assert!(child_runs(&child));
+        let seen = with_no_privilege(|| (facts(pid), child_runs(&child)));
+        assert_eq!(seen, (None, true), "the open fails, and the child runs");
         wait_until("the job is empty", || {
             !signal_unreaped_group(&child, Signal::Kill)
         });
