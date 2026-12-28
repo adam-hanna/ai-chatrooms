@@ -1185,7 +1185,7 @@ async fn base_environment(probe: Probe) -> (BTreeMap<OsString, OsString>, Option
         // starts has the environment of the user. This is not a failure.
         Probe::LoginShell(_) if !platform::HAS_LOGIN_SHELL => {
             tracing::info!("this system has no login shell: agents get the environment of the app");
-            (std::env::vars_os().collect(), None, false)
+            (platform::environment_for_programs(), None, false)
         }
         Probe::LoginShell(options) => match probe_login_shell_with(&options).await {
             Ok((vars, report)) => {
@@ -1202,7 +1202,11 @@ async fn base_environment(probe: Probe) -> (BTreeMap<OsString, OsString>, Option
                     %error,
                     "the login-shell probe failed; agents get the environment of the app and the system PATH"
                 );
-                (std::env::vars_os().collect(), app_shell(&options), true)
+                (
+                    platform::environment_for_programs(),
+                    app_shell(&options),
+                    true,
+                )
             }
         },
     }

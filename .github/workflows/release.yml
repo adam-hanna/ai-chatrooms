@@ -1,42 +1,44 @@
 name: Release
 
 # The release build of macOS (docs/design-m4.md, sections 11.1 and 11.3) and
-# the preview build of Windows (docs/windows.md, "The release build").
+# the preview builds of Windows (docs/windows.md, "The release build") and of
+# Linux (docs/design-m4.md, section 11.5).
 #
 # A tag `v<version>` starts the workflow, and a person can start it by hand
 # (workflow_dispatch). GitHub shows "Run workflow" only for a workflow file on
 # the default branch; `gh workflow run release.yml --ref <branch>` also starts
 # it for a branch. The workflow builds the app for Apple silicon, signs it,
 # checks the DMG and runs the smoke test. It builds the Windows installer for
-# x64, checks it, installs it and runs the smoke test of Windows. It attests
-# the build provenance of the DMG and of the installer, and makes a DRAFT
-# release with the DMG, the installer and SHA256SUMS. A person installs the
-# draft, and then publishes it. The workflow never publishes. Only a run from
-# `develop`, `main` or a tag `v*` makes the draft release, and a run by hand
-# only with `draft_release` on. A run from another ref, or with
+# x64, checks it, installs it and runs the smoke test of Windows. It builds
+# the Debian package and the AppImage for x64, checks them and runs the smoke
+# test of Linux on several distributions. It attests the build provenance of
+# the four files, and makes a DRAFT release with them and SHA256SUMS. A person
+# installs the draft, and then publishes it. The workflow never publishes.
+# Only a run from `develop`, `main` or a tag `v*` makes the draft release, and
+# a run by hand only with `draft_release` on. A run from another ref, or with
 # `draft_release` off, builds, checks and attests only.
 #
-# Four jobs:
-# - `macos` and `windows` (contents: read) run each step that runs code of
-#   the repository or of a dependency: the checks, the build, the smoke test.
-#   Each one uploads its release file as a workflow artifact of its own
-#   (`release-macos`, `release-windows`), and gives the name and the SHA-256
-#   of that file as job outputs.
+# Five jobs:
+# - `macos`, `windows` and `linux` (contents: read) run each step that runs
+#   code of the repository or of a dependency: the checks, the build, the
+#   smoke test. Each one uploads its release files as a workflow artifact of
+#   its own (`release-macos`, `release-windows`, `release-linux`), and gives
+#   the name and the SHA-256 of each file as job outputs.
 # - `attest` (id-token: write, attestations: write) runs no checkout and no
 #   build code. It downloads each artifact by its name into a folder of its
 #   own, checks the file names and compares the hash of each file with the
 #   output of the job that built it. Then it makes a signed build provenance
-#   attestation of the DMG and of the installer (issue #361). A user checks
-#   it with `gh attestation verify` (README, "Install").
+#   attestation of the four files (issue #361). A user checks it with
+#   `gh attestation verify` (README, "Install").
 # - `release` (contents: write) runs no checkout and no build code. It makes
 #   the same checks, writes SHA256SUMS from the job outputs and makes the
 #   draft release.
 # Thus no token that can write is in a job that runs third-party build code,
 # and each job has only the permissions of its own step. A build job cannot
-# replace the file of the other build job: only a job sets its own outputs,
-# and a file whose hash differs from them stops the run. `attest` and
-# `release` need both build jobs: when one of them fails, no attestation and
-# no draft release come, also not one with the DMG only.
+# replace a file of another build job: only a job sets its own outputs, and a
+# file whose hash differs from them stops the run. `attest` and `release` need
+# the three build jobs: when one of them fails, no attestation and no draft
+# release come, also not one with the files of the other systems only.
 #
 # Signing (decision 2 of docs/design-m4.md, section 18): ad hoc
 # (`signingIdentity: "-"` in src-tauri/tauri.conf.json). The ad-hoc signature
@@ -48,6 +50,9 @@ name: Release
 # The Windows installer has no signature: no code signing certificate
 # exists. Windows SmartScreen warns at the first start of the installer
 # (README, "Install on Windows (preview)"). The Windows job gets no secret.
+#
+# The Linux files have no signature of their own. The attestation is the check
+# of their origin. The Linux job gets no secret.
 #
 # Rules for this file:
 # - Do not print the environment, a secret or a variable that holds one.
@@ -431,13 +436,186 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The Linux preview (docs/design-m4.md, section 11.5): a Debian package
+  # and an AppImage for x64. The job runs on Ubuntu 22.04, not on the 24.04 of
+  # ci.yml: a program needs at least the glibc of the system that built it, so
+  # a build on 22.04 (glibc 2.35) also runs on Debian 12 and Ubuntu 22.04.
+  # GitHub removes this runner image on 17 April 2027, and stops jobs on it on
+  # some days before (docs/design-m4.md, section 11.5).
+  linux:
+    name: Build and check (Linux, x64, preview)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      deb_name: ${{ steps.files.outputs.deb_name }}
+      deb_sha256: ${{ steps.files.outputs.deb_sha256 }}
+      appimage_name: ${{ steps.files.outputs.appimage_name }}
+      appimage_sha256: ${{ steps.files.outputs.appimage_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config.
+          persist-credentials: false
+
+      # The same rule as the macOS job.
+      - name: Read the version and check the tag
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $REF_NAME differs from the version v$version of src-tauri/Cargo.toml"
+            exit 1
+          fi
+          echo "Version $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The packages of ci.yml, and Xvfb and fuse3 for the smoke test on the
+      # runner. No cache (see the rules above). A slow mirror can hang, so
+      # each of two tries has a limit, as in ci.yml.
+      - name: Install the system packages that Tauri and the smoke test need
+        timeout-minutes: 19
+        shell: bash
+        env:
+          APT_PACKAGES: >-
+            libwebkit2gtk-4.1-dev
+            build-essential
+            curl
+            wget
+            file
+            libxdo-dev
+            libssl-dev
+            libayatana-appindicator3-dev
+            librsvg2-dev
+            xvfb
+            fuse3
+        run: |
+          install() {
+            sudo timeout 540 sh -c "apt-get update && apt-get install -y $APT_PACKAGES"
+          }
+          install || {
+            echo "apt did not complete in 9 minutes or failed: one retry"
+            sudo dpkg --configure -a || true
+            install
+          }
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - run: pnpm install --frozen-lockfile
+
+      # The same checks as CI, on the system that builds the release files.
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      # The script checks the SHA-256 of each tool that makes the AppImage
+      # (scripts/release-linux.mjs).
+      - name: Build the release (Debian package and AppImage, no signature)
+        run: pnpm release:linux
+
+      # Names with no space, as for the DMG. The name and the SHA-256 of each
+      # file are outputs of this job.
+      - name: Make the release files
+        id: files
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          base=src-tauri/target/x86_64-unknown-linux-gnu/release/bundle
+          shopt -s nullglob
+          debs=("$base"/deb/*.deb)
+          appimages=("$base"/appimage/*.AppImage)
+          if [ "${#debs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ]; then
+            echo "::error::Expected one .deb and one .AppImage in $base, found ${#debs[@]} and ${#appimages[@]}"
+            ls -l "$base"/* || true
+            exit 1
+          fi
+          mkdir -p release-files
+          deb="AI-Chatrooms_${VERSION}_amd64.deb"
+          appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          cp "${debs[0]}" "release-files/$deb"
+          cp "${appimages[0]}" "release-files/$appimage"
+          chmod 755 "release-files/$appimage"
+          deb_sha256=$(sha256sum "release-files/$deb" | cut -d ' ' -f 1)
+          appimage_sha256=$(sha256sum "release-files/$appimage" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$deb_sha256" "$deb" "$appimage_sha256" "$appimage"
+          {
+            echo "deb_name=$deb"
+            echo "deb_sha256=$deb_sha256"
+            echo "appimage_name=$appimage"
+            echo "appimage_sha256=$appimage_sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      # The AppImage as a user starts it: with a mount (FUSE). A container has
+      # no FUSE, so this part runs on the runner itself
+      # (scripts/release-smoke-linux.mjs).
+      - name: Run the smoke test on the mounted AppImage
+        timeout-minutes: 12
+        shell: bash
+        env:
+          APPIMAGE: release-files/${{ steps.files.outputs.appimage_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          OUT: ${{ runner.temp }}/smoke-linux
+        run: node scripts/release-smoke-linux.mjs --version "$VERSION" --out "$OUT/appimage-mounted" --fuse "$APPIMAGE"
+
+      # Install, start, crash, stop and remove the package, and start the
+      # AppImage, each on new containers of several distributions. A container
+      # image or a mirror that is not available also fails the step: the log
+      # then says "NOT TESTED" and that it is not a fault of the app. Run the
+      # job again in that case.
+      - name: Run the smoke test on several distributions
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
+        timeout-minutes: 45
+        shell: bash
+        env:
+          DEB: release-files/${{ steps.files.outputs.deb_name }}
+          APPIMAGE: release-files/${{ steps.files.outputs.appimage_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          OUT: ${{ runner.temp }}/smoke-linux
+        run: node scripts/release-smoke-linux-containers.mjs --version "$VERSION" --out "$OUT" --deb "$DEB" --appimage "$APPIMAGE"
+
+      # Look at each picture before a release. The trusted jobs do not
+      # download this artifact.
+      - name: Upload the screenshots and the logs of the smoke test
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-linux
+          path: ${{ runner.temp }}/smoke-linux/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
   # Issue #361: a signed statement of GitHub that this workflow run made the
-  # DMG and the installer. The job runs no checkout and no build code. The
-  # action is pinned to the commit of its tag v4.2.2 (checked with the GitHub
-  # API: the tag refers to this commit). It needs both build jobs.
+  # four release files. The job runs no checkout and no build code. The action
+  # is pinned to the commit of its tag v4.2.2 (checked with the GitHub API: the
+  # tag refers to this commit). It needs the three build jobs.
   attest:
     name: Attest the build provenance
-    needs: [macos, windows]
+    needs: [macos, windows, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -458,18 +636,29 @@ jobs:
           name: release-windows
           path: windows
 
-      # Each artifact by its own name, in its own folder: exactly the file
-      # that its job named, with the hash that its job computed. A file of
-      # one build job thus cannot replace the file of the other one.
-      - name: Check the DMG and the installer against the build jobs
+      - name: Download the Linux files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux
+          path: linux
+
+      # Each artifact by its own name, in its own folder: exactly the files
+      # that its job named, with the hashes that its job computed. A file of
+      # one build job thus cannot replace a file of another one.
+      - name: Check the four files against the build jobs
         shell: bash
         env:
           VERSION: ${{ needs.macos.outputs.version }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
+          LINUX_VERSION: ${{ needs.linux.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
+          DEB_NAME: ${{ needs.linux.outputs.deb_name }}
+          DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
         run: |
           fail() {
             echo "::error::$1"
@@ -478,6 +667,19 @@ jobs:
           if [ -z "$VERSION" ] || [ "$WINDOWS_VERSION" != "$VERSION" ]; then
             fail "The Windows build has the version $WINDOWS_VERSION, the macOS build $VERSION"
           fi
+          if [ "$LINUX_VERSION" != "$VERSION" ]; then
+            fail "The Linux build has the version $LINUX_VERSION, the macOS build $VERSION"
+          fi
+          # The files of one artifact: exactly the names in the arguments.
+          check_folder() {
+            local folder=$1 expected found
+            shift
+            expected=$(printf '%s\n' "$@" | LC_ALL=C sort)
+            found=$(ls -A "$folder" | LC_ALL=C sort)
+            if [ "$found" != "$expected" ]; then
+              fail "The artifact of the $folder job must hold only: $expected. It holds: $found"
+            fi
+          }
           check() {
             local folder=$1 name=$2 sha256=$3 expected=$4
             if [ "$name" != "$expected" ]; then
@@ -486,11 +688,6 @@ jobs:
             if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
               fail "The $folder job gives no SHA-256 for $name"
             fi
-            local found
-            found=$(ls -A "$folder")
-            if [ "$found" != "$name" ]; then
-              fail "The artifact of the $folder job must hold only $name. It holds: $found"
-            fi
             local actual
             actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
@@ -498,16 +695,27 @@ jobs:
             fi
             echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
           }
-          check macos "$DMG_NAME" "$DMG_SHA256" "AI-Chatrooms_${VERSION}_aarch64.dmg"
-          check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "AI-Chatrooms_${VERSION}_x64-setup.exe"
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
+          deb="AI-Chatrooms_${VERSION}_amd64.deb"
+          appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          check_folder macos "$dmg"
+          check_folder windows "$installer"
+          check_folder linux "$deb" "$appimage"
+          check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
+          check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
+          check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
 
-      # The two paths are the names that the check above compared.
-      - name: Attest the DMG and the installer
+      # The paths are the names that the check above compared.
+      - name: Attest the four files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             macos/${{ needs.macos.outputs.dmg_name }}
             windows/${{ needs.windows.outputs.installer_name }}
+            linux/${{ needs.linux.outputs.deb_name }}
+            linux/${{ needs.linux.outputs.appimage_name }}
 
       # The same rule as the `if` of the release job, for a line in the
       # summary of the run.
@@ -531,12 +739,12 @@ jobs:
 
   release:
     name: Draft release
-    # The draft comes only after the attestation exists, and only with both
-    # builds. Only a run from develop, main or a tag v* makes it (a run from
+    # The draft comes only after the attestation exists, and only with the
+    # three builds. Only a run from develop, main or a tag v* makes it (a run from
     # another ref has the version of that ref and could give a second draft
     # with the name and the tag of the real release), and a run by hand only
     # with `draft_release` on.
-    needs: [macos, windows, attest]
+    needs: [macos, windows, linux, attest]
     if: >-
       (github.event_name == 'push' || inputs.draft_release) &&
       (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' ||
@@ -559,15 +767,26 @@ jobs:
           name: release-windows
           path: windows
 
-      - name: Check the DMG and the installer against the build jobs
+      - name: Download the Linux files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux
+          path: linux
+
+      - name: Check the four files against the build jobs
         shell: bash
         env:
           VERSION: ${{ needs.macos.outputs.version }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
+          LINUX_VERSION: ${{ needs.linux.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
+          DEB_NAME: ${{ needs.linux.outputs.deb_name }}
+          DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
         run: |
           fail() {
             echo "::error::$1"
@@ -576,6 +795,19 @@ jobs:
           if [ -z "$VERSION" ] || [ "$WINDOWS_VERSION" != "$VERSION" ]; then
             fail "The Windows build has the version $WINDOWS_VERSION, the macOS build $VERSION"
           fi
+          if [ "$LINUX_VERSION" != "$VERSION" ]; then
+            fail "The Linux build has the version $LINUX_VERSION, the macOS build $VERSION"
+          fi
+          # The files of one artifact: exactly the names in the arguments.
+          check_folder() {
+            local folder=$1 expected found
+            shift
+            expected=$(printf '%s\n' "$@" | LC_ALL=C sort)
+            found=$(ls -A "$folder" | LC_ALL=C sort)
+            if [ "$found" != "$expected" ]; then
+              fail "The artifact of the $folder job must hold only: $expected. It holds: $found"
+            fi
+          }
           check() {
             local folder=$1 name=$2 sha256=$3 expected=$4
             if [ "$name" != "$expected" ]; then
@@ -584,11 +816,6 @@ jobs:
             if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
               fail "The $folder job gives no SHA-256 for $name"
             fi
-            local found
-            found=$(ls -A "$folder")
-            if [ "$found" != "$name" ]; then
-              fail "The artifact of the $folder job must hold only $name. It holds: $found"
-            fi
             local actual
             actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
@@ -596,11 +823,20 @@ jobs:
             fi
             echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
           }
-          check macos "$DMG_NAME" "$DMG_SHA256" "AI-Chatrooms_${VERSION}_aarch64.dmg"
-          check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "AI-Chatrooms_${VERSION}_x64-setup.exe"
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
+          deb="AI-Chatrooms_${VERSION}_amd64.deb"
+          appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          check_folder macos "$dmg"
+          check_folder windows "$installer"
+          check_folder linux "$deb" "$appimage"
+          check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
+          check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
+          check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
 
-      # SHA256SUMS from the outputs of the build jobs: the line of the DMG
-      # first, then the line of the installer.
+      # SHA256SUMS from the outputs of the build jobs: the DMG, the installer,
+      # the Debian package, the AppImage.
       - name: Make SHA256SUMS
         shell: bash
         env:
@@ -608,9 +844,17 @@ jobs:
           DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
+          DEB_NAME: ${{ needs.linux.outputs.deb_name }}
+          DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
         run: |
-          printf '%s  %s\n' "$DMG_SHA256" "$DMG_NAME" "$INSTALLER_SHA256" "$INSTALLER_NAME" > SHA256SUMS
-          cp macos/"$DMG_NAME" windows/"$INSTALLER_NAME" .
+          printf '%s  %s\n' \
+            "$DMG_SHA256" "$DMG_NAME" \
+            "$INSTALLER_SHA256" "$INSTALLER_NAME" \
+            "$DEB_SHA256" "$DEB_NAME" \
+            "$APPIMAGE_SHA256" "$APPIMAGE_NAME" > SHA256SUMS
+          cp macos/"$DMG_NAME" windows/"$INSTALLER_NAME" linux/"$DEB_NAME" linux/"$APPIMAGE_NAME" .
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -623,6 +867,8 @@ jobs:
           DEVELOPER_ID: ${{ needs.macos.outputs.developer_id }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
+          DEB_NAME: ${{ needs.linux.outputs.deb_name }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
         run: |
           if [ "$DEVELOPER_ID" = true ]; then
             signature="a Developer ID signature, notarized"
@@ -630,17 +876,22 @@ jobs:
             signature="an ad-hoc signature. The first start needs \"Open Anyway\" (README, \"Install\")"
           fi
           verify="--repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-digest $GITHUB_SHA"
+          # Issue #488. When it is fixed, remove this variable and its one use in
+          # the notes.
+          windows_tests=" A few automated tests failed now and then on Windows, and the cause of some of these failures is not known."
           notes="AI Chatrooms $VERSION.
 
           **macOS:** \`$DMG_NAME\`, for macOS 15 or later on Apple silicon, with $signature.
 
-          **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview: built and tested with simulated CLIs only; not yet run with the real Claude Code and Codex CLIs on Windows; unsigned. Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (README, \"Install on Windows (preview)\").
+          **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview, unsigned. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows.$windows_tests Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (README, \"Install on Windows (preview)\").
 
-          Built from $GITHUB_SHA ($GITHUB_REF_NAME). SHA256SUMS holds the SHA-256 checksum of the DMG and of the installer. A check with it (\`shasum -a 256 -c --ignore-missing SHA256SUMS\` on macOS, \`Get-FileHash\` in PowerShell on Windows) finds a damaged download only: a person who can replace a file can replace SHA256SUMS too. To check that this workflow of $GITHUB_REPOSITORY built a file from the commit $GITHUB_SHA, run \`gh attestation verify $DMG_NAME $verify\` for the DMG and \`gh attestation verify $INSTALLER_NAME $verify\` for the installer (README, \"Install\")."
+          **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (README, \"Install on Linux (preview)\").
+
+          Built from $GITHUB_SHA ($GITHUB_REF_NAME). SHA256SUMS holds the SHA-256 checksum of each of the four files. A check with it (\`shasum -a 256 -c --ignore-missing SHA256SUMS\` on macOS, \`Get-FileHash\` in PowerShell on Windows, \`sha256sum -c --ignore-missing SHA256SUMS\` on Linux) finds a damaged download only: a person who can replace a file can replace SHA256SUMS too. To check that this workflow of $GITHUB_REPOSITORY built a file from the commit $GITHUB_SHA, run \`gh attestation verify <file> $verify\` with the name of the file (README, \"Install\")."
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             --target "$GITHUB_SHA" \
             --title "AI Chatrooms $VERSION" \
             --notes "$notes" \
-            "$DMG_NAME" "$INSTALLER_NAME" SHA256SUMS
+            "$DMG_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME" SHA256SUMS

@@ -99,6 +99,27 @@ pub fn normalize_env_name(name: std::ffi::OsString) -> std::ffi::OsString {
     }
 }
 
+/// The changes that give the environment of the app the form that it had
+/// before the package of the app changed it. The Windows installer changes
+/// no variable, so none.
+pub fn package_env_changes(
+    vars: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    exe: &Path,
+) -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
+    let _ = (vars, exe);
+    Vec::new()
+}
+
+/// The folder in which a program that is not a part of the app starts when it
+/// gets no folder of its own. `None`: the folder of the app.
+pub fn package_start_dir(
+    vars: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    exe: &Path,
+) -> Option<PathBuf> {
+    let _ = (vars, exe);
+    None
+}
+
 /// The other spellings of the absolute path `path` that name the same file
 /// on this system, for a program that compares paths as text. Windows
 /// ignores the case of a name, and each path has a verbatim form

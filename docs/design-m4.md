@@ -89,7 +89,7 @@ src-tauri/
     m4_scenario.rs            New. The "done when" with FakeProvider (section 15.1).
     live_m4.rs                New. Steer and export with the real CLIs (section 15.2).
     live_m4_checks.rs         New. The live checks L1, L2 (wave 0) and L5 (issue 3.2) (section 15.3).
-.github/workflows/release.yml New. The macOS release build (section 11).
+.github/workflows/release.yml New. The release build of each system (section 11).
 src/
   features/settings/          The new groups, one file for each (section 14.3).
   features/composer/          The Urgent toggle.
@@ -976,7 +976,7 @@ Rules:
 - A cost of the ad-hoc signature: each new build has a new signature, so macOS can ask again for each protected folder (Documents, Desktop, Downloads) after an update (`docs/drivers.md`, "macOS permission prompts"). The README says so.
 - No App Sandbox (PRD 5 (f)). Tauri signs with the hardened runtime by default (`bundle.macOS.hardenedRuntime`), also for the ad-hoc signature: `codesign -dv` gives `flags=0x10002(adhoc,runtime)`. The app needs no entitlement: it starts native CLIs as separate programs and has no JIT runtime of its own. The release build of issue 3.3 started and stopped with it (11.3), so the Developer ID path changes only the identity. The F0 spike bundle had no hardened runtime, so F1 is the first Finder start of a hardened build.
 - No automatic updater in v1 (decision 11; section 11.4 has the proposal for an update notice).
-- Linux: CI keeps `build` and `build:rust`. The new plugins build on Linux. No Linux package.
+- Windows and Linux: M4 has no package for them. The first release adds previews: the job `windows` (`docs/windows.md`, "The release build", from 24 December 2026) and the job `linux` (section 11.5, from 28 December 2026). The macOS job is now `macos`, and the jobs `attest` and `release` need the three build jobs.
 
 ### 11.2 The Finder launch (#33)
 
@@ -1020,6 +1020,48 @@ The release job starts the built app as the user would, with no shell environmen
 | Cost | One S issue (about 1.2 % of a weekly budget) | One M issue for the core and the UI, one S change of `release.yml`, an owner step to make and keep the key, a live check of one update: about 4 % |
 
 **Recommendation, and the working rule until the owner answers (the owner may change it): after v1, then (B) together with the Developer ID signature.** v1 goes to the owner and to developers, who can watch the releases of the repository. (B) with an ad-hoc signature has an unproven macOS path and new folder prompts after each update. (A) is cheap but is more than one small part of an issue, so it is not in the M4 issue list. If the owner wants a notice in v1, the orchestrator adds (A) as one S issue in wave 4 (it owns a new `src-tauri/src/update.rs`, `commands/update.rs`, one setting key and one banner component).
+
+### 11.5 The Linux packages (preview, owner decision of 28 December 2026)
+
+The job `linux` of `.github/workflows/release.yml` builds two files for x64, with the rules of the two other build jobs (no secret, no cache, `contents: read`, pinned actions, the names and the SHA-256 as job outputs):
+
+| File | For |
+| --- | --- |
+| `AI-Chatrooms_<version>_amd64.deb` | Debian 12 or later, Ubuntu 22.04 or later |
+| `AI-Chatrooms_<version>_x86_64.AppImage` | Other distributions with glibc 2.35 or later |
+
+**The runner image.** The job runs on `ubuntu-22.04`, and `ci.yml` runs on `ubuntu-24.04`. A program needs at least the glibc of the system that built it, so the build on 22.04 (glibc 2.35) also runs on the older systems. `pnpm check:ci` runs on both. GitHub deprecated this image on 17 September 2026 and removes it on 17 April 2027 (`actions/runner-images`, issue 14254). Jobs on it fail on 23 March, 30 March, 6 April and 13 April 2027 from 14:00 to 24:00 UTC. A release after that date needs a build in a container with Ubuntu 22.04, or a higher glibc limit.
+
+**The build** (`pnpm release:linux`, `scripts/release-linux.mjs`):
+
+- The Tauri CLI downloads four files for the bundles. It checks the hash of only one of them, and takes another one from a release that changes. The script puts files with a known SHA-256 in the tool cache of Tauri first. The build fails when Tauri downloads a file of its own. The last pack uses a checked `appimagetool` and a checked AppImage runtime.
+- The script removes each copy of `libwayland-client`, `libwayland-cursor` and `libwayland-egl` from the AppImage and packs it again. With the copies of the build machine, WebKit cannot use the graphics driver of a newer distribution, and the window stays white (a lesson of the earlier app of the owner, vibe-code #331).
+- `src-tauri/tauri.linux.conf.json` holds the bundle settings of Linux. The package has the name `ai-chatrooms`. It depends on `libwebkit2gtk-4.1-0` and `libgtk-3-0` (Tauri adds both) and on `libc6 (>= 2.35)`, so that an older system refuses the install and not the start. It recommends `git` and does not depend on it: the app starts with no git and shows how to install it, a room with no worktree needs none, and a user can have a git that is not from a package. `apt` installs a recommended package by default.
+
+**The environment of an AppImage.** The runtime and the start script of the AppImage change the environment of the app: `PATH`, `LD_LIBRARY_PATH`, `PYTHONHOME`, `PYTHONPATH`, `PERLLIB`, `XDG_DATA_DIRS`, `QT_PLUGIN_PATH` and the GTK, GIO, GDK and GStreamer variables point into the image. The login shell of the probe and each CLI got them. `platform::package_env_changes` (`process/platform/unix.rs`) gives the changes back: it removes the entries of the image, and what follows them is the value of the user. The probe (`process/launcher.rs`) and the environment with no probe (`cli_env/service.rs`) use it. git and the CLIs start from the result of the probe. The limit: the start script replaces some variables and does not keep the earlier value: `GTK_THEME`, `GTK_PATH`, `GTK_IM_MODULE_FILE`, `GTK_DATA_PREFIX`, `GTK_EXE_PREFIX`, `GDK_PIXBUF_MODULE_FILE`, `GIO_MODULE_DIR`, `GI_TYPELIB_PATH`, `GSETTINGS_SCHEMA_DIR`, `PYTHONHOME` and `PYTHONDONTWRITEBYTECODE`. A program gets none of them from the app. A value of the user for them reaches an agent only when the login shell sets it. `tests/architecture.rs` checks that only `process/platform.rs` reads the environment of the app, and that the launcher applies the changes.
+
+**The watchdog in an AppImage.** `current_exe` is a path in the mounted image, for example `/tmp/.mount_AI-Ch<random>/usr/bin/ai-chatrooms`. The core reads it one time at each start and stores it nowhere. The mount stays as long as one process holds the pipe of the runtime. The watchdog inherits it, so the image stays until the watchdog did its work after a crash of the core.
+
+Known limit: each child of the core inherits two open descriptors of the runtime, also the login shell, git and a CLI: the read end of that pipe, and the folder of the mount (descriptor 1023). The runtime 20251108 opens them with no close-on-exec, and the core does not close them in a child. A daemon that a start file of the shell starts (for example `ssh-agent`) lives longer than the app. Such a daemon keeps the mount and the process of the runtime until it ends. This comes from the source of the runtime; no test shows it, and the smoke test has no such daemon. The Debian package does not have this limit.
+
+With `--appimage-extract-and-run`, the image is a folder and not a mount: `/tmp/appimage_extracted_<MD5 of the file>`. The runtime leaves this folder after the end (a fault of the runtime 20251108), and the next start uses it again. The name is known to each user of the machine, so the README tells the user not to use the option on a shared machine.
+
+**The smoke test** (`scripts/release-smoke-linux.mjs`; its header gives each step). It starts the app two times on a virtual screen (Xvfb), with stand-in scripts in place of the login shell and the CLIs:
+
+- The first start: the core gets ready, the window is drawn (a screenshot), and `SIGTERM` ends the app through its shutdown.
+- The second start: the script gives two processes to the watchdog as an agent and its tool command, and kills the core with `SIGKILL`. The watchdog must kill both.
+- After each end: no process of the app is left, and no mount of the image. In each start: the environment that the stand-ins got is equal to the environment that the app started with, but for the variables of the app.
+
+It runs on the runner with the mounted AppImage (FUSE), and in new containers (`scripts/release-smoke-linux-containers.mjs`): the package on Ubuntu 22.04, 24.04 and 26.04 and on Debian 12 and 13, with only the packages that apt installs for it; the AppImage on these five and on Fedora, Arch Linux and openSUSE Tumbleweed, unpacked, because a container has no FUSE. On the package it also checks the fields, the desktop file, the icons, the libraries, and that the removal leaves no file. The artifact `smoke-linux` of the run holds the screenshots and the logs. Look at each screenshot before a release: the test counts colours only.
+
+An AppImage takes GTK 3, the graphics libraries and some base libraries from the system. The containers get what a desktop has. Two of these packages are not in a small install of Debian or Ubuntu: `libgles2` and `libgpg-error0`. With no `libgles2`, the app ends at its start with "Couldn't open libGLESv2.so.2". The default install of GNOME, KDE and Xfce on Debian 12 and 13 and on Ubuntu 22.04 and 24.04 has both (checked in the package lists, not on a real desktop).
+
+**Not verified on Linux.** No person starts the preview on a Linux desktop before the first release (owner decision of 28 December 2026: the owner has no Linux desktop, and Linux ships as a preview):
+
+- The real Claude Code and Codex CLIs: no M0 spike and no live test of M1 to M5 ran on Linux. This includes the sandbox of each CLI, its login, and the stop of a real CLI.
+- A real desktop: a graphics card, Wayland, a window manager, the start from the menu, the file panel, a notification, "Show in Finder" (the text is the one of macOS), and a screen with a high resolution.
+- A real login shell with the files of a user. The probe ran with a stand-in shell in the packages, and with bash and zsh in the tests of CI.
+- An update over an older version, and arm64.
 
 ## 12. Rotating log files (#231, PRD 12)
 
