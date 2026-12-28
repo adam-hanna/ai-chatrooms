@@ -25,8 +25,19 @@ import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
-import { DEFAULT_MODERATOR_PROMPT, MAX_AGENTS, MAX_OTHER_AGENTS } from "./draft";
-import { AGENT_STEP_HINT, MODERATOR_STEP_HINT, Wizard, type WizardProps } from "./Wizard";
+import {
+  DEFAULT_MODERATOR_PROMPT,
+  MAX_AGENTS,
+  MAX_OTHER_AGENTS,
+  MISSING_FOLDER_ERROR,
+} from "./draft";
+import {
+  AGENT_STEP_HINT,
+  MISSING_FOLDER_TEXT,
+  MODERATOR_STEP_HINT,
+  Wizard,
+  type WizardProps,
+} from "./Wizard";
 
 failOnConsoleErrors();
 
@@ -47,6 +58,7 @@ function repoInfo(change: Partial<RepoInfo> = {}): RepoInfo {
   return {
     path: "/repo",
     isGit: true,
+    missing: false,
     toplevel: "/repo",
     branch: "main",
     branches: ["develop", "main"],
@@ -1215,6 +1227,96 @@ describe("templates", () => {
     await start();
     expect(lastSpec(onCreate).agents.map((agent) => agent.worktree)).toEqual([false, false]);
     expect(lastSpec(onCreate).baseBranch).toBeNull();
+  });
+
+  describe("with a missing folder", () => {
+    const MISSING = { ...NOT_GIT, missing: true, error: "cannot change to '/repo'" };
+
+    /** The folder `/repo` of the template is gone, and `/moved` is the repository. */
+    async function renderTemplate(moved: Partial<RepoInfo> = {}) {
+      const api = makeApi({
+        inspectRepo: (path) =>
+          Promise.resolve(
+            path === "/moved" ? repoInfo({ path, toplevel: path, ...moved }) : MISSING,
+          ),
+      });
+      const view = renderWizard({ api, templates: [SUMMARY] });
+      await settle();
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+      return view;
+    }
+
+    async function correctPath(): Promise<void> {
+      // Each key press changes the path before the check at the blur.
+      for (const value of ["/", "/mov", "/moved"]) {
+        fireEvent.change(text("Repository path"), { target: { value } });
+      }
+      await settle(() => fireEvent.blur(text("Repository path")));
+    }
+
+    test("Use fills the form, says that the folder is missing, and Start refuses it", async () => {
+      const { api, onCreate } = await renderTemplate();
+      expect(text("Repository path").value).toBe("/repo");
+      expect(screen.getByText(MISSING_FOLDER_TEXT)).toBeTruthy();
+      expect(screen.queryByText(/^This folder is not a git repository/)).toBeNull();
+      expect(api.getRepoTrust).not.toHaveBeenCalled();
+      expect(row("lead")).toBeTruthy();
+      expect(row("impl").textContent).toContain("Own worktree");
+      await start();
+      expect(onCreate).not.toHaveBeenCalled();
+      expect(errorItems()).toEqual([`Repository path: ${MISSING_FOLDER_ERROR}`]);
+    });
+
+    test("the correct path keeps the agents, the worktrees, the base branch and the settings", async () => {
+      const { onCreate } = await renderTemplate();
+      // An agent with a worktree can change before the path is correct.
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
+      fireEvent.change(text("Prompt", dialog("Edit impl")), { target: { value: "Write tests." } });
+      await settle(() =>
+        fireEvent.click(within(dialog("Edit impl")).getByRole("button", { name: "Done" })),
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await correctPath();
+      expect(screen.queryByText(MISSING_FOLDER_TEXT)).toBeNull();
+      await start();
+      const spec = lastSpec(onCreate);
+      expect(spec).toMatchObject({
+        name: TEMPLATE_SPEC.name,
+        brief: TEMPLATE_SPEC.brief,
+        repoPath: "/moved",
+        baseBranch: "develop",
+        settings: TEMPLATE_SPEC.settings,
+        moderator: CHAIR,
+      });
+      expect(spec.agents.map((agent) => [agent.name, agent.prompt, agent.worktree])).toEqual([
+        ["lead", "Lead the work.", false],
+        ["impl", "Write tests.", true],
+      ]);
+    });
+
+    test("a base branch that the new repository does not have goes", async () => {
+      const { onCreate } = await renderTemplate({ branches: ["main"] });
+      await correctPath();
+      await start();
+      expect(lastSpec(onCreate).baseBranch).toBeNull();
+    });
+
+    test("Start checks the folder again: the user can make it again", async () => {
+      const { api, onCreate } = await renderTemplate();
+      api.inspectRepo.mockImplementation(() => Promise.resolve(repoInfo()));
+      await start();
+      expect(lastSpec(onCreate)).toMatchObject({ repoPath: "/repo", baseBranch: "develop" });
+    });
+
+    test("Save as template keeps the path, the base branch and the worktrees", async () => {
+      const { api } = await renderTemplate();
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
+      const box = dialog("Save as template");
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Save" })));
+      const saved = api.saveTemplate.mock.calls[0]?.[1];
+      expect(saved).toMatchObject({ repoPath: "/repo", baseBranch: "develop" });
+      expect(saved?.agents.map((agent) => agent.worktree)).toEqual([false, true]);
+    });
   });
 
   test("Start right after Use waits for the check, and sends the top-level folder", async () => {

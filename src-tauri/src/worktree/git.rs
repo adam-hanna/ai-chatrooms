@@ -680,17 +680,35 @@ pub(super) async fn toplevel(git: &Git, path: &Path) -> Result<PathBuf, Worktree
     Ok(Path::new(first_line(&output.stdout)).components().collect())
 }
 
+/// Tells if no folder is at `path`. A path that the app cannot read is not
+/// missing.
+async fn is_missing(path: &Path) -> bool {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
 /// The git state of a folder. It never fails: a failure is in
 /// [`RepoInfo::error`].
 pub(super) async fn inspect(git: &Git, path: &Path) -> RepoInfo {
     let shown = path.to_string_lossy().into_owned();
     let toplevel = match toplevel(git, path).await {
         Ok(toplevel) => toplevel.to_string_lossy().into_owned(),
-        Err(error) => return RepoInfo::not_a_repo(shown, Some(error.to_string())),
+        Err(error) => {
+            return RepoInfo {
+                missing: is_missing(path).await,
+                ..RepoInfo::not_a_repo(shown, Some(error.to_string()))
+            };
+        }
     };
     let mut info = RepoInfo {
         path: shown,
         is_git: true,
+        missing: false,
         toplevel: Some(toplevel.clone()),
         branch: None,
         branches: Vec::new(),

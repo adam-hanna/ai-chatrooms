@@ -54,6 +54,7 @@ function modelOptions(models: ModelOption[]): ModelOptions {
 const GIT: RepoInfo = {
   path: "/repo",
   isGit: true,
+  missing: false,
   toplevel: "/repo",
   branch: "main",
   branches: ["main"],

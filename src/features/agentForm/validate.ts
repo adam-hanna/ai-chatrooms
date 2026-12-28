@@ -124,9 +124,13 @@ export function aboutError(about: string): string | null {
     : null;
 }
 
-/** Returns the error of the worktree toggle, or `null`. */
+/**
+ * Returns the error of the worktree toggle, or `null`. With a missing folder
+ * the path is the error, not the worktree: the toggle keeps its value until
+ * the user corrects the path.
+ */
 export function worktreeError(worktree: boolean, repo: RepoInfo | null): string | null {
-  if (!worktree || repo?.isGit === true) {
+  if (!worktree || repo?.isGit === true || repo?.missing === true) {
     return null;
   }
   return repo === null

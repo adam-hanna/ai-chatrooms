@@ -105,6 +105,7 @@ describe("Add agent, the worktree default (docs/design-m3.md, section 12)", () =
   const GIT = {
     path: "/work/repo",
     isGit: true,
+    missing: false,
     toplevel: "/work/repo",
     branch: "main",
     branches: ["main"],

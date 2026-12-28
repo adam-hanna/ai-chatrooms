@@ -9,6 +9,11 @@ export type RepoInfo = {
  */
 path: string, isGit: boolean, 
 /**
+ * No folder is at `path`, for example because the user deleted or
+ * renamed it. `false` when the app cannot read the path.
+ */
+missing: boolean, 
+/**
  * The root of the repository that holds `path`.
  */
 toplevel: string | null, 

@@ -77,6 +77,10 @@ export const NO_AGENTS_TEXT = "No agents yet. Add one agent or more.";
 export const AGENT_STEP_HINT =
   "Each agent sees the name, the role and the description of the other agents. The moderator also gets their prompts.";
 
+/** The state of a repository path with no folder, for example from a template. */
+export const MISSING_FOLDER_TEXT =
+  "This folder does not exist. Change the path. The other values of the form stay.";
+
 /** The model of a summary row: the ID, or "Provider default" (design-m5 15.1). */
 export function rowModel(model: string | null): string {
   const text = model?.trim() ?? "";
@@ -125,7 +129,8 @@ type CheckOutcome = { state: "done"; info: RepoInfo } | { state: "failed" } | { 
  * "Repository path"), a base branch that the repository does not have goes,
  * and with no git repository no agent can have a worktree. With a git
  * repository, each worktree toggle that nobody set takes the default
- * (docs/design-m3.md, section 12).
+ * (docs/design-m3.md, section 12). A missing folder changes nothing: the base
+ * branch and the worktrees of a template wait for the correct path.
  */
 export function withRepoInfo(
   draft: WizardDraft,
@@ -133,6 +138,7 @@ export function withRepoInfo(
   info: RepoInfo,
   defaults: AgentDefaults = BUILT_IN_DEFAULTS,
 ): WizardDraft {
+  if (info.missing) return draft;
   const top = info.isGit && info.toplevel !== null ? info.toplevel : target;
   return {
     ...draft,
@@ -399,11 +405,16 @@ export function Wizard(props: WizardProps): JSX.Element {
    * The draft and the git state for Start and Save as template. When the
    * current path has no check yet, or its check runs, it waits for that check,
    * so that the core never gets a path or a base branch that the wizard did
-   * not check. `null`: the user changed the path while the check ran.
+   * not check. A missing folder gets a new check: the user can make the folder
+   * again. `null`: the user changed the path while the check ran.
    */
   async function checkedDraft(): Promise<{ draft: WizardDraft; repo: RepoInfo | null } | null> {
     const target = draft.repoPath.trim();
-    const done = repoCheck !== null && repoCheck.state !== "checking" && repoCheck.path === target;
+    const done =
+      repoCheck !== null &&
+      repoCheck.state !== "checking" &&
+      repoCheck.path === target &&
+      repo?.missing !== true;
     if (target.length === 0 || !isAbsolutePath(target) || done) {
       return { draft, repo };
     }
@@ -747,8 +758,11 @@ export function Wizard(props: WizardProps): JSX.Element {
                   onChange={(event) => {
                     const value = event.target.value;
                     // A base branch belongs to the repository of the old path.
+                    // With no repository there, it comes from a template: it
+                    // stays, and the check of the new path decides.
+                    const hadGit = repoCheck?.state === "done" && repoCheck.info.isGit;
                     setDraft((current) =>
-                      current.repoPath.trim() === value.trim()
+                      !hadGit || current.repoPath.trim() === value.trim()
                         ? { ...current, repoPath: value }
                         : { ...current, repoPath: value, baseBranch: null },
                     );
@@ -779,7 +793,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             </div>
             {/* Issue #370: after a check, the trust of the settings of the
                 repository (docs/design-m4.md, section 20.6). */}
-            {repoCheck?.state === "done" && repoCheck.path === repoPath && (
+            {repoCheck?.state === "done" && repo !== null && !repo.missing && (
               <div className="wizard-field">
                 <RepoTrustPanel path={repoCheck.path} api={api} existing={false} />
               </div>
@@ -1215,6 +1229,9 @@ function RepoState(props: { check: RepoCheck | null; repoPath: string }): JSX.El
       );
     case "done": {
       const { info } = check;
+      if (info.missing) {
+        return <p className="field-error">{MISSING_FOLDER_TEXT}</p>;
+      }
       if (!info.isGit) {
         return (
           <div className="hint">

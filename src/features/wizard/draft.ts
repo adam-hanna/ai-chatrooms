@@ -385,6 +385,9 @@ export function promptsError(bytes: number): string | null {
     : null;
 }
 
+/** The error of a repository path with no folder, at Start. */
+export const MISSING_FOLDER_ERROR = "Enter the path of a folder that exists.";
+
 /** The error of the provider of the moderator (design-m5 15.1). */
 export const MODERATOR_PROVIDER_ERROR = "Choose a provider for the moderator.";
 
@@ -420,6 +423,7 @@ export function draftHasErrors(errors: DraftErrors): boolean {
 /**
  * Checks the draft. `forTemplate`: the room name may be empty, because a
  * template keeps the name only as a suggestion (docs/design-m2.md, section 10).
+ * The path is a suggestion too, so its folder can be missing in a template.
  * The rules of the moderator, the agent count and the prompt limit apply to
  * a template too: `save_template` refuses a spec with a moderator that breaks
  * them (design-m5 13.4, "As built"). Returns the `NewRoom` when there is no
@@ -444,6 +448,8 @@ export function checkDraft(
     errors.repoPath = "Enter the path of the repository.";
   } else if (!isAbsolutePath(repoPath)) {
     errors.repoPath = "Enter an absolute path, for example /path/to/repository.";
+  } else if (!forTemplate && repo?.missing === true) {
+    errors.repoPath = MISSING_FOLDER_ERROR;
   }
 
   const moderator = moderatorErrorsOf(draft, providers);
