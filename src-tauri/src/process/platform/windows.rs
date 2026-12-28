@@ -39,7 +39,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, GENERIC_READ, GENERIC_WRITE, GetHandleInformation, GetLastError,
     HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
-    WAIT_TIMEOUT,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -713,9 +713,12 @@ fn leads_job(pid: u32, started_at_us: i64) -> bool {
         .is_some_and(|job| job.started_at_us == started_at_us)
 }
 
-/// The count of the processes that run in the job.
+/// The count of the processes that run in the job. `None` when the system
+/// does not answer: the job can then have members, and the caller must not
+/// drop it. The drop closes the only handle of the job, and "kill on close"
+/// then ends each member (issue #480).
 #[allow(unsafe_code)]
-fn active_in_job(job: HANDLE) -> u32 {
+fn active_in_job(job: HANDLE) -> Option<u32> {
     // SAFETY: the struct is plain data, so all zero bytes are a valid value.
     let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
     let size = u32::try_from(std::mem::size_of_val(&info)).unwrap_or(0);
@@ -732,9 +735,10 @@ fn active_in_job(job: HANDLE) -> u32 {
     if read == 0 {
         let error = std::io::Error::last_os_error();
         w480(|| format!("QUERY FAILED {error}"));
-        0
+        tracing::warn!(%error, "cannot read the count of the processes of a job");
+        None
     } else {
-        info.ActiveProcesses
+        Some(info.ActiveProcesses)
     }
 }
 
@@ -811,9 +815,10 @@ fn lead_new_job(child: HANDLE, pid: u32) -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::other("cannot read the start time of the child"))?;
     {
         let mut jobs = jobs();
-        // A job that is empty has no use: its child is gone.
+        // A job that is empty has no use: its child is gone. A job with an
+        // unknown count stays: a later start or the stop removes it.
         jobs.retain(|pid, job| {
-            let keep = active_in_job(job.handle.as_raw_handle()) > 0;
+            let keep = active_in_job(job.handle.as_raw_handle()) != Some(0);
             if !keep {
                 w480(|| format!("DROP JOB of {pid}"));
             }
@@ -863,6 +868,18 @@ pub fn spawn_group_leader(
         return Err(error);
     }
     Ok(child)
+}
+
+/// Tells if the child runs, by the handle of the child, which the core holds
+/// until the reap. The handle needs no new open of the process: an open can
+/// fail while the child runs, and the caller ends the group of a child that
+/// does not run (issue #480). Only a wait that says "ended" counts as ended.
+#[allow(unsafe_code)]
+pub fn child_runs(child: &tokio::process::Child) -> bool {
+    // SAFETY: `child` holds the open handle. A wait of 0 ms never blocks.
+    child
+        .raw_handle()
+        .is_some_and(|handle| unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0)
 }
 
 /// Gives the child no console window. Windows has no session: a child gets
@@ -918,8 +935,8 @@ pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool
 /// Ends each process of the job of a child that the caller started with
 /// [`spawn_group_leader`] and did not reap. The identity is the handle: until
 /// the reap the pid stays the pid of the child. Returns `true` while the job
-/// has a member that runs, and `false` when it is empty. An empty job leaves
-/// the list.
+/// has a member that runs or when the system does not give the count, and
+/// `false` when it is empty. An empty job leaves the list.
 #[allow(unsafe_code)]
 pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> bool {
     let Some(pid) = child.id() else {
@@ -933,7 +950,7 @@ pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> b
         return false;
     };
     let handle = job.handle.as_raw_handle();
-    if active_in_job(handle) > 0 {
+    if active_in_job(handle) != Some(0) {
         w480(|| {
             let live = child.raw_handle().is_some_and(runs);
             format!(
@@ -946,7 +963,7 @@ pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> b
     unsafe {
         TerminateJobObject(handle, KILL_EXIT_CODE);
     }
-    if active_in_job(handle) > 0 {
+    if active_in_job(handle) != Some(0) {
         return true;
     }
     jobs.remove(&pid);
@@ -2186,6 +2203,58 @@ mod tests {
             wait_until("the member is gone", || facts(member).is_none());
         }
         child.wait().await.unwrap();
+    }
+
+    /// Issue #480: the system does not give the count of a job (here the
+    /// handle in the list has no right to query). The next start then keeps
+    /// the job, so the live child of the job still runs.
+    #[tokio::test]
+    #[allow(unsafe_code)]
+    async fn a_job_whose_count_is_unknown_stays_and_its_child_lives() {
+        use windows_sys::Win32::Foundation::DuplicateHandle;
+        /// `JOB_OBJECT_TERMINATE`, with no `JOB_OBJECT_QUERY`.
+        const TERMINATE_ONLY: u32 = 0x0008;
+        let mut first = spawn_group_leader(&mut waiting_command(60)).unwrap();
+        let pid = first.id().unwrap();
+        let leader = facts(pid).unwrap().identity();
+        {
+            let mut jobs = jobs();
+            let job = jobs.get_mut(&pid).unwrap();
+            let mut raw: HANDLE = std::ptr::null_mut();
+            // SAFETY: each handle is open, and `raw` is a valid place for
+            // the new handle.
+            let made = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    job.handle.as_raw_handle(),
+                    GetCurrentProcess(),
+                    &raw mut raw,
+                    TERMINATE_ONLY,
+                    0,
+                    0,
+                )
+            };
+            assert_ne!(made, 0);
+            // SAFETY: `raw` is a new handle that nothing else owns. It is
+            // now the only handle of the job: its close ends the child.
+            job.handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+            assert_eq!(active_in_job(job.handle.as_raw_handle()), None);
+        }
+        let mut second = spawn_group_leader(&mut waiting_command(60)).unwrap();
+        // A child of a dropped job ends some ms after the drop.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(check(&leader), IdentityCheck::Same, "the first child runs");
+        assert!(child_runs(&first));
+        assert!(jobs().contains_key(&pid), "its job stays in the list");
+        // The stop still ends the job, and it says "not empty" with no count.
+        assert!(signal_unreaped_group(&first, Signal::Kill));
+        assert_eq!(first.wait().await.unwrap().code(), Some(137));
+        assert!(!child_runs(&first));
+        jobs().remove(&pid);
+        wait_until("the second job is empty", || {
+            !signal_unreaped_group(&second, Signal::Kill)
+        });
+        second.wait().await.unwrap();
     }
 
     #[tokio::test]

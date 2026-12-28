@@ -22,12 +22,6 @@ pub(crate) const GROUP_KILL_LIMIT: Duration = Duration::from_millis(200);
 /// The interval of that repeat.
 pub(crate) const GROUP_KILL_POLL: Duration = Duration::from_millis(1);
 
-/// Tells if the child runs. The handle is not reaped, so its pid is its own;
-/// `facts` reads a process that runs and fails for a zombie.
-pub(crate) fn child_runs(child: &tokio::process::Child) -> bool {
-    child.id().and_then(platform::facts).is_some()
-}
-
 /// Waits until the leader no longer runs (at most `exit_wait`, or with no
 /// limit for `None`, each `poll`), then sends `SIGKILL` to its group through
 /// the handle until the group is empty (at most [`GROUP_KILL_LIMIT`]). Call
@@ -38,7 +32,7 @@ pub(crate) async fn kill_group_after_leader(
     poll: Duration,
 ) {
     let deadline = exit_wait.map(|wait| Instant::now() + wait);
-    while child_runs(child) && deadline.is_none_or(|deadline| Instant::now() < deadline) {
+    while platform::child_runs(child) && deadline.is_none_or(|deadline| Instant::now() < deadline) {
         tokio::time::sleep(poll).await;
     }
     let deadline = Instant::now() + GROUP_KILL_LIMIT;
@@ -55,7 +49,7 @@ pub(crate) fn kill_group_after_leader_blocking(
     poll: Duration,
 ) {
     let deadline = Instant::now() + exit_wait;
-    while child_runs(child) && Instant::now() < deadline {
+    while platform::child_runs(child) && Instant::now() < deadline {
         std::thread::sleep(poll);
     }
     let deadline = Instant::now() + GROUP_KILL_LIMIT;

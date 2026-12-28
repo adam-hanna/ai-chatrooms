@@ -985,7 +985,7 @@ impl ChildControl {
             if self.target.leader.started_at_us == 0 {
                 // No start time was read at the start: only the handle,
                 // which is not reaped, identifies the child.
-                if group::child_runs(child) {
+                if platform::child_runs(child) {
                     self.stopping = true;
                     if let Err(error) = child.start_kill() {
                         tracing::debug!(%error, "cannot kill the child");
@@ -1073,7 +1073,7 @@ struct DropCleanup {
 impl DropCleanup {
     /// The same order as `wait` after `stop` (I1). Blocking.
     fn run(mut self) {
-        let ended_before = !group::child_runs(&self.child);
+        let ended_before = !platform::child_runs(&self.child);
         // Steps 1 to 4: the tree is read before the first signal.
         stop_tree(&self.target, Graceful::No);
         // The handle identifies the child also when no start time was read.
@@ -1193,7 +1193,7 @@ mod tests {
         if line.as_deref() == Some("ready") {
             return;
         }
-        let runs = group::child_runs(control.child.as_ref().unwrap());
+        let runs = platform::child_runs(control.child.as_ref().unwrap());
         let exit = tokio::time::timeout(Duration::from_secs(5), control.wait()).await;
         let mut errors = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(1), stderr.read_to_end(&mut errors)).await;

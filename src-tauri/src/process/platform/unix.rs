@@ -1158,6 +1158,12 @@ pub fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Res
 // Issue #68: the pipe of the watchdog and the exit signals. Keep this block
 // together, so that a merge with other additions to this file stays simple.
 
+/// Tells if the child runs. The handle is not reaped, so its pid is its own;
+/// `facts` reads a process that runs and fails for a zombie.
+pub fn child_runs(child: &tokio::process::Child) -> bool {
+    child.id().and_then(facts).is_some()
+}
+
 /// The identity check with three answers and "unknown" (#131). `check` gives
 /// `Gone` for each failure to read the facts. This one gives `Gone` only when
 /// the system says that no process has the pid (`kill` with the signal 0
