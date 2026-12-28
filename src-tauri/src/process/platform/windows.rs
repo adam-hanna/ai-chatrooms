@@ -560,6 +560,24 @@ fn recorded_parent(process: HANDLE) -> Option<u32> {
     u32::try_from(info.parent).ok()
 }
 
+/// TEMPORARY (#480): a line for each event of a job or a kill.
+fn w480(text: impl FnOnce() -> String) {
+    use std::io::Write as _;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("W480_TRACE").is_some()) {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let line = format!(
+            "W480T {}.{:03} {}\n",
+            since.as_secs() % 100_000,
+            since.subsec_millis(),
+            text()
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+}
+
 /// The access that [`facts`] needs.
 const READ_ACCESS: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
 
@@ -711,7 +729,13 @@ fn active_in_job(job: HANDLE) -> u32 {
             std::ptr::null_mut(),
         )
     };
-    if read == 0 { 0 } else { info.ActiveProcesses }
+    if read == 0 {
+        let error = std::io::Error::last_os_error();
+        w480(|| format!("QUERY FAILED {error}"));
+        0
+    } else {
+        info.ActiveProcesses
+    }
 }
 
 /// `JOBOBJECT_BASIC_PROCESS_ID_LIST` with room for 1024 pids.
@@ -788,7 +812,16 @@ fn lead_new_job(child: HANDLE, pid: u32) -> std::io::Result<()> {
     {
         let mut jobs = jobs();
         // A job that is empty has no use: its child is gone.
-        jobs.retain(|_, job| active_in_job(job.handle.as_raw_handle()) > 0);
+        jobs.retain(|pid, job| {
+            let keep = active_in_job(job.handle.as_raw_handle()) > 0;
+            if !keep {
+                w480(|| format!("DROP JOB of {pid}"));
+            }
+            keep
+        });
+        if jobs.contains_key(&pid) {
+            w480(|| format!("REPLACE JOB of {pid}"));
+        }
         jobs.insert(
             pid,
             Job {
@@ -853,6 +886,7 @@ pub fn signal(identity: &ProcessIdentity, signal: Signal) -> bool {
     if started_at_us(process.as_raw_handle()) != Some(identity.started_at_us) {
         return false;
     }
+    w480(|| format!("KILL PROCESS {}", identity.pid));
     // SAFETY: the handle is open, and its process passed the identity check.
     unsafe { TerminateProcess(process.as_raw_handle(), KILL_EXIT_CODE) != 0 }
 }
@@ -876,6 +910,7 @@ pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool
     else {
         return false;
     };
+    w480(|| format!("KILL JOB of {pgid}"));
     // SAFETY: the handle of the job is open.
     unsafe { TerminateJobObject(job.handle.as_raw_handle(), KILL_EXIT_CODE) != 0 }
 }
@@ -898,6 +933,15 @@ pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> b
         return false;
     };
     let handle = job.handle.as_raw_handle();
+    if active_in_job(handle) > 0 {
+        w480(|| {
+            let live = child.raw_handle().is_some_and(runs);
+            format!(
+                "KILL REST of {pid}, the leader runs: {live}, members {:?}",
+                pids_in_job(handle)
+            )
+        });
+    }
     // SAFETY: the handle of the job is open.
     unsafe {
         TerminateJobObject(handle, KILL_EXIT_CODE);

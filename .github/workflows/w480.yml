@@ -1,0 +1,42 @@
+# TEMPORARY (issue #480): the search for the cause of the intermittent
+# failures of the Windows job. Remove it before the merge.
+name: w480
+on:
+  push:
+    branches: [win-480]
+permissions:
+  contents: read
+concurrency:
+  group: w480
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  AICHATROOMS_NO_LOGIN_SHELL: "1"
+jobs:
+  loop:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [probe, tests]
+    name: ${{ matrix.part }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: rustup toolchain install && rustup show active-toolchain
+        shell: bash
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+      - run: pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm test:rust --no-run --lib --test win480_probe --test live_m5 2>&1 | tee build.txt
+        shell: bash
+      - name: Loop
+        run: bash scripts/w480.sh ${{ matrix.part }}
+        shell: bash
