@@ -787,8 +787,9 @@ impl Ctl<'_> {
         }
     }
 
-    /// Each member is idle with no pending delivery and no running turn, at
-    /// two checks in a row.
+    /// Each member is idle with no pending delivery, no delivery in a turn
+    /// (a claimed batch whose turn row is not written yet, issue #480) and no
+    /// running turn, at two checks in a row.
     async fn quiet(&self) -> bool {
         for _ in 0..2 {
             let Ok(snapshot) = get_room_with(self.core, self.room.clone()).await else {
@@ -802,6 +803,10 @@ impl Ctl<'_> {
                     return false;
                 }
                 if self.running(&member.id).await {
+                    return false;
+                }
+                let claimed = self.core.store().in_turn_deliveries(&member.id).await;
+                if !claimed.is_ok_and(|claimed| claimed.is_empty()) {
                     return false;
                 }
             }
@@ -824,11 +829,13 @@ impl Ctl<'_> {
             if member.kind == MemberKind::Human {
                 continue;
             }
+            let claimed = self.core.store().in_turn_deliveries(&member.id).await;
             parts.push(format!(
-                "{} {:?} pending {} running {}",
+                "{} {:?} pending {} in a turn {} running {}",
                 member.name,
                 member.state,
                 member.pending_deliveries,
+                claimed.map_or("unknown".to_owned(), |claimed| claimed.len().to_string()),
                 self.running(&member.id).await
             ));
         }

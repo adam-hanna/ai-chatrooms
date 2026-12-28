@@ -904,7 +904,13 @@ impl ProviderService {
             return String::new();
         }
         match self.run_cli(provider, path, args).await {
-            Ok(output) if output.exit.code == Some(0) => first_line(&output),
+            Ok(output) if output.exit.code == Some(0) => {
+                let version = first_line(&output);
+                if version.is_empty() {
+                    tracing::warn!(provider = %provider, "the version check of a CLI gave no text");
+                }
+                version
+            }
             Ok(output) => {
                 tracing::warn!(
                     provider = %provider,

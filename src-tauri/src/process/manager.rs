@@ -978,20 +978,15 @@ impl ChildControl {
     /// graceful step). Safe to call more than one time, and safe to cancel. A
     /// child that already exited gets no signal: only its recorded
     /// descendants and, before the reap, its group (I1).
+    ///
+    /// A child that still runs after the stop procedure gets the end through
+    /// its handle. The procedure finds the child by its pid and start time,
+    /// and that can fail while the child runs: no start time was read at the
+    /// start, or Windows does not open the process again. `wait` has no
+    /// limit, so a child with no end here would block it (issue #480).
     pub async fn stop(&mut self, grace: Duration) -> ExitInfo {
-        if self.exit.is_none()
-            && let Some(child) = self.child.as_mut()
-        {
-            if self.target.leader.started_at_us == 0 {
-                // No start time was read at the start: only the handle,
-                // which is not reaped, identifies the child.
-                if group::child_runs(child) {
-                    self.stopping = true;
-                    if let Err(error) = child.start_kill() {
-                        tracing::debug!(%error, "cannot kill the child");
-                    }
-                }
-            } else if platform::check(&self.target.leader) == IdentityCheck::Same {
+        if self.exit.is_none() {
+            if platform::check(&self.target.leader) == IdentityCheck::Same {
                 self.stopping = true;
                 let target = self.current_target();
                 let graceful = Graceful::Yes {
@@ -1002,11 +997,16 @@ impl ChildControl {
                     tokio::task::spawn_blocking(move || stop_tree(&target, graceful)).await
                 {
                     tracing::warn!(%error, "the stop task failed");
-                    if let Some(child) = self.child.as_mut()
-                        && let Err(error) = child.start_kill()
-                    {
-                        tracing::debug!(%error, "cannot kill the child");
-                    }
+                }
+            }
+            // The handle is not reaped, so it identifies the child: the
+            // signal cannot reach another process.
+            if let Some(child) = self.child.as_mut()
+                && platform::child_runs(child)
+            {
+                self.stopping = true;
+                if let Err(error) = child.start_kill() {
+                    tracing::debug!(%error, "cannot kill the child");
                 }
             }
         }
@@ -1073,7 +1073,7 @@ struct DropCleanup {
 impl DropCleanup {
     /// The same order as `wait` after `stop` (I1). Blocking.
     fn run(mut self) {
-        let ended_before = !group::child_runs(&self.child);
+        let ended_before = !platform::child_runs(&self.child);
         // Steps 1 to 4: the tree is read before the first signal.
         stop_tree(&self.target, Graceful::No);
         // The handle identifies the child also when no start time was read.
@@ -1152,7 +1152,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
 
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+    use tokio::process::{ChildStderr, ChildStdout};
 
     use super::*;
     use crate::cli_env::AgentEnv;
@@ -1177,6 +1178,29 @@ mod tests {
             cwd: dir.to_path_buf(),
             graceful: GracefulSignal::Term,
         }
+    }
+
+    /// Waits for the line `ready` of the child. When another line or the end
+    /// of the output comes, the failure text has the exit code and the error
+    /// output of the child: they tell a kill by the core (137, or the end of
+    /// the job) from a start of the shell that failed (issue #480).
+    async fn expect_ready(
+        lines: &mut Lines<BufReader<ChildStdout>>,
+        stderr: &mut ChildStderr,
+        control: &mut ChildControl,
+    ) {
+        let line = lines.next_line().await.unwrap();
+        if line.as_deref() == Some("ready") {
+            return;
+        }
+        let runs = platform::child_runs(control.child.as_ref().unwrap());
+        let exit = tokio::time::timeout(Duration::from_secs(5), control.wait()).await;
+        let mut errors = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), stderr.read_to_end(&mut errors)).await;
+        panic!(
+            "the first line is {line:?}, not \"ready\"; the child ran at that moment: {runs}; its exit: {exit:?}; its error output: {:?}",
+            String::from_utf8_lossy(&errors)
+        );
     }
 
     #[tokio::test]
@@ -1225,7 +1249,7 @@ mod tests {
             .unwrap();
         // Wait until the trap is set, else SIGTERM can end the shell first.
         let mut lines = BufReader::new(child.stdout).lines();
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         let leader = platform::facts(child.control.pid()).unwrap().identity();
         let info = child.control.stop(Duration::from_millis(200)).await;
         assert_eq!((info.code, info.signal), platform::KILLED_EXIT);
@@ -1251,7 +1275,7 @@ mod tests {
             .await
             .unwrap();
         let mut lines = BufReader::new(child.stdout).lines();
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         drop(child.stdin);
         let info = child
             .control
@@ -1275,7 +1299,7 @@ mod tests {
             .await
             .unwrap();
         let mut lines = BufReader::new(child.stdout).lines();
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         let info = child
             .control
             .stop_after_end_request(Duration::from_millis(200))
@@ -1315,11 +1339,41 @@ mod tests {
         assert_eq!(manager.sweep().await, SweepReport::default());
     }
 
+    /// Review of PR #487: the check of the identity fails while the child
+    /// runs (here the recorded start time is wrong; on Windows an open of
+    /// the process can fail). The stop then ends the child through its
+    /// handle. It does not wait until the child ends itself.
+    #[tokio::test]
+    async fn a_stop_ends_a_child_whose_identity_check_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let mut child = manager
+            .spawn(spec(dir.path(), "echo ready; exec /bin/sleep 60"))
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout).lines();
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
+        let leader = child.control.target.leader;
+        child.control.target.leader.started_at_us += 1;
+        assert_ne!(
+            platform::check(&child.control.target.leader),
+            IdentityCheck::Same
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            child.control.stop(Duration::from_millis(200)),
+        )
+        .await
+        .expect("the stop waits for the child");
+        assert_ne!(platform::check(&leader), IdentityCheck::Same);
+        assert!(manager.live_children().is_empty());
+    }
+
     #[tokio::test]
     async fn a_dropped_control_stops_its_child() {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path()).await;
-        let child = manager
+        let mut child = manager
             .spawn(spec(
                 dir.path(),
                 "trap '' TERM; echo ready; \
@@ -1329,7 +1383,7 @@ mod tests {
             .unwrap();
         let leader = platform::facts(child.control.pid()).unwrap().identity();
         let mut lines = BufReader::new(child.stdout).lines();
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         drop(child.control);
         // The cleanup thread stops the leader and each member of its group
         // (also a `sleep` that the shell forked during the kill), then

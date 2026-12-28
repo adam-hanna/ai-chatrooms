@@ -193,6 +193,12 @@ The test helpers of the platform files (the facts below, `set_mode`, `mode_of`, 
 | `platform::HAS_LOGIN_SHELL` | The login-shell probe and the watched launcher run. |
 | `platform::posix_shell()` | The shell that runs a `#!/bin/sh` script, if one is installed. |
 
+### The shells of Git for Windows in the tests (issue #480)
+
+All shells and tools of Git for Windows share one memory of their runtime (`msys-2.0.dll`). The first process fills it, and it goes away with the last process. When the first process is ended while it fills the memory, each process of the runtime that starts then waits 15 s. After the wait it can end with `fatal error - add_item (...) failed, errno 1`, the exit code 0xC0000005 and no output. A loop on the CI runner (28 December 2026, git 2.56.1.windows.2; each round ends one shell in its first 260 ms and starts two more) showed this in 9 of 7367 rounds, with 18 of 14734 shells. With one more shell that stays alive, the same loop showed it in 0 of 15421 rounds.
+
+This is the probable cause of the failures of issue #480 ("did not exit in 10000 ms", or an empty output), in tests that ran just after a test that ends a shell early. It is not proven: the logs of those failures do not have the text of the fault, and they did not come back in 101 runs of the unit tests. `scripts/test-rust.mjs` now keeps one shell alive during the whole run on Windows, so no test process is the first one. Run the tests through `pnpm test:rust`, not through cargo.
+
 ## Known limits and open points
 
 1. **A stopped `git worktree add` gets no time to clean up.** git gets no graceful signal on Windows, so it leaves its half-made worktree with the lock "initializing" and a lock file of the branch. `undo_add` (`src-tauri/src/worktree/git.rs`) removes only what the facts show as its own:
@@ -209,6 +215,8 @@ The test helpers of the platform files (the facts below, `set_mode`, `mode_of`, 
 6. **The tests cover Codex with the real CLI on Windows only for the trust keys.** See "Codex and the trust of a folder". The run of the owner ("Status" above) used the real CLI, but it has no record.
 7. **The fake CLI scripts are slow on Windows.** Each one runs as two processes (the wrapper `bin\sh.exe` of Git for Windows, then `usr\bin\sh.exe`), and each tool start in a script takes about 0.3 s under load. Some driver tests thus use longer limits on Windows, and `codex_driver` runs at most 6 fake CLIs at the same time there.
 8. **The Unix code of this change is compiled only in CI.** The port was made on a Windows machine with no Unix build. The macOS and Linux jobs of CI are the check of `platform/unix.rs` and of the tests on those systems.
+
+9. **A stop of an agent can delay the shell commands of other agents.** The app starts the real CLIs as native programs, so the fault of issue #480 ("The shells of Git for Windows in the tests") does not stop the start of an agent. But a tool command that a CLI runs in Git Bash uses that runtime. If the app stops an agent in the first moments of its Git Bash, and no other process of Git Bash runs, a tool command that another agent starts in the next 15 s can wait up to 15 s and then fail with the text above. From the mechanism, a later command works again; nobody measured it. A CLI that is a `#!/bin/sh` script (`cli.path.<provider>`) starts through the same shell: its version check can then fail, and the log says so. No run with a real CLI showed this, and the app has no measure against it.
 
 ### Not verified on Windows
 
