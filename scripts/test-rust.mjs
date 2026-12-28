@@ -5,12 +5,13 @@
 // variable, not the command line of package.json: the form `NAME=value
 // command` does not work in the shell of Windows.
 
-import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+const keeper = process.platform === "win32" ? await keepShellRuntime() : null;
 const result = spawnSync(
   "cargo",
   ["test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", ...process.argv.slice(2)],
@@ -24,10 +25,46 @@ if (result.error) {
   // For example, cargo is not on the PATH.
   console.error(`test:rust: cannot run cargo: ${result.error.message}`);
 }
+keeper?.stdin.end();
 if (process.platform === "win32") {
   printSystemFacts();
 }
 process.exit(result.status ?? 1);
+
+// Keeps one shell of Git for Windows alive during the whole run (issue #480;
+// docs/windows.md, "Tests"). Many tests start and stop such a shell (a fake
+// CLI). The first process of its runtime (msys-2.0.dll) fills a shared memory
+// for all processes of the runtime, and the memory goes away with the last
+// one. When a test ends the first process while it fills the memory, each
+// shell that starts then waits 15 s, and can end with exit code 0xC0000005 and
+// no output. With this shell the memory is full before the first test, so no
+// test process fills it. The shell ends at the end of its stdin.
+async function keepShellRuntime() {
+  const shell = join(process.env.ProgramFiles || "C:\\Program Files", "Git", "bin", "sh.exe");
+  const child = spawn(existsSync(shell) ? shell : "sh", ["-c", "echo ready; read -r line"], {
+    stdio: ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  const ready = await new Promise((resolve) => {
+    // Longer than the 15 s of the runtime.
+    const limit = setTimeout(() => resolve(false), 30_000);
+    const end = (value) => {
+      clearTimeout(limit);
+      resolve(value);
+    };
+    child.stdout.once("data", () => end(true));
+    child.once("exit", () => end(false));
+    child.once("error", () => end(false));
+  });
+  if (!ready) {
+    console.error(
+      "test:rust: no shell of Git for Windows started; some tests can fail (issue #480)",
+    );
+  }
+  // An error of the pipe after the end of the shell is not a fault of a test.
+  child.stdin?.on("error", () => {});
+  return child;
+}
 
 // On Windows some tests end early or check less: Windows has no signals, no
 // login shell and no Unix paths (docs/windows.md, "Test status"). Such a
