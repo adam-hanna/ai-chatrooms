@@ -13,6 +13,9 @@ pub struct RepoInfo {
     /// The folder as the user gave it.
     pub path: String,
     pub is_git: bool,
+    /// No folder is at `path`, for example because the user deleted or
+    /// renamed it. `false` when the app cannot read the path.
+    pub missing: bool,
     /// The root of the repository that holds `path`.
     pub toplevel: Option<String>,
     /// The branch of the main checkout. `None` for a detached HEAD.
@@ -32,6 +35,7 @@ impl RepoInfo {
         Self {
             path: path.into(),
             is_git: false,
+            missing: false,
             toplevel: None,
             branch: None,
             branches: Vec::new(),

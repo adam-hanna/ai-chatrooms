@@ -1605,6 +1605,24 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
 
+        // A template saves also when its folder is missing. `create_room`
+        // refuses the same spec.
+        let missing = NewRoom {
+            name: "gone".into(),
+            repo_path: harness.dir.path().join("gone").to_string_lossy().into(),
+            ..spec.clone()
+        };
+        let saved = commands::save_template_with(core, "gone".into(), missing.clone(), false)
+            .await
+            .unwrap();
+        let template = commands::get_template_with(core, saved.id).await.unwrap();
+        assert_eq!(template.spec, missing);
+        let error = commands::create_room_with(core, template.spec)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert!(error.message.contains("does not exist"), "{error:?}");
+
         // `room_template` reads the store only.
         let template = commands::room_template_with(core, room()).await.unwrap();
         assert_eq!(template.name, "billing");
@@ -1617,6 +1635,7 @@ fn each_m2_command_gives_the_answer_of_wave_0() {
             .await
             .unwrap();
         assert!(!repo.is_git);
+        assert!(repo.missing);
         assert!(repo.error.is_some());
         for answer in [
             commands::worktree_status_with(core, reviewer())

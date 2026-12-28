@@ -532,8 +532,17 @@ async fn inspect_a_folder_that_is_not_a_repository() {
     std::fs::create_dir_all(&folder).unwrap();
     let info = f.git.inspect(&folder).await;
     assert!(!info.is_git);
+    assert!(!info.missing);
     assert_eq!(info.toplevel, None);
     assert!(info.error.is_some());
+    // A folder that does not exist, and a file.
+    let file = f.root.join("file");
+    std::fs::write(&file, "text").unwrap();
+    for path in [f.root.join("gone"), file.clone(), file.join("inner")] {
+        let info = f.git.inspect(&path).await;
+        assert!(!info.is_git && info.missing, "{info:?}");
+        assert!(info.error.is_some());
+    }
     f.assert_each_run_ended().await;
 }
 
