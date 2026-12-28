@@ -3728,8 +3728,13 @@ impl Run<'_> {
     }
 
     /// The room is at rest: each member idle (or the member of `error_ok` in
-    /// error) with no pending delivery and no running turn, and no message
-    /// waits for the moderator. Two checks in a row.
+    /// error) with no pending delivery, no delivery in a turn and no running
+    /// turn, and no message waits for the moderator. Two checks in a row.
+    ///
+    /// The deliveries in a turn count (issue #480): the claim of a batch
+    /// takes it from `pending`, and the turn row and the state `running` come
+    /// later (the input is built and the driver gets it first). On a slow
+    /// machine two checks fit between them, and the room looks at rest.
     async fn quiet(&self) -> bool {
         for _ in 0..2 {
             // A read error is not quiet: the wait then ends at its limit.
@@ -3751,6 +3756,12 @@ impl Run<'_> {
                     return false;
                 };
                 if turns.iter().any(|turn| turn.state == TurnState::Running) {
+                    return false;
+                }
+                // After the turns: a claim before this read is seen here, and
+                // its turn row was not there yet.
+                let claimed = self.core.store().in_turn_deliveries(&member.id).await;
+                if !claimed.is_ok_and(|claimed| claimed.is_empty()) {
                     return false;
                 }
             }
@@ -5170,6 +5181,19 @@ impl Run<'_> {
             retry_member_with(self.core, ids.rev.clone())
                 .await
                 .map_err(|error| format!("Retry of rev after the control turn: {error:?}"))?;
+            // The command returns before the actor handles the Retry. Until
+            // then `rev` is still in `error`, and `quiet` accepts that state
+            // of the helper step: it would end this step before the turn
+            // (issue #480). From here an error of `rev` is a fault again.
+            let rev = ids.rev.clone();
+            self.wait("rev leaves the error after the Retry", async |run: &Self| {
+                run.members()
+                    .await
+                    .iter()
+                    .any(|member| member.id == rev && member.state != MemberState::Error)
+            })
+            .await?;
+            self.error_ok = None;
             self.fact("rev-sizes: rev was in error after the control turn; Retry".to_owned());
         }
         let outcome = self.settle("the size steps of rev").await;
