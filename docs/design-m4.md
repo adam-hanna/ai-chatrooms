@@ -1035,20 +1035,24 @@ The job `linux` of `.github/workflows/release.yml` builds two files for x64, wit
 **The build** (`pnpm release:linux`, `scripts/release-linux.mjs`):
 
 - The Tauri CLI downloads four files for the bundles. It checks the hash of only one of them, and takes another one from a release that changes. The script puts files with a known SHA-256 in the tool cache of Tauri first. The build fails when Tauri downloads a file of its own. The last pack uses a checked `appimagetool` and a checked AppImage runtime.
-- The script removes `libwayland-client`, `libwayland-cursor` and `libwayland-egl` from the AppImage and packs it again. With the copies of the build machine, WebKit cannot use the graphics driver of a newer distribution, and the window stays white (a lesson of the earlier app of the owner, vibe-code #331).
+- The script removes each copy of `libwayland-client`, `libwayland-cursor` and `libwayland-egl` from the AppImage and packs it again. With the copies of the build machine, WebKit cannot use the graphics driver of a newer distribution, and the window stays white (a lesson of the earlier app of the owner, vibe-code #331).
 - `src-tauri/tauri.linux.conf.json` holds the bundle settings of Linux. The package has the name `ai-chatrooms`. It depends on `libwebkit2gtk-4.1-0` and `libgtk-3-0` (Tauri adds both) and on `libc6 (>= 2.35)`, so that an older system refuses the install and not the start. It recommends `git` and does not depend on it: the app starts with no git and shows how to install it, a room with no worktree needs none, and a user can have a git that is not from a package. `apt` installs a recommended package by default.
 
 **The environment of an AppImage.** The runtime and the start script of the AppImage change the environment of the app: `PATH`, `LD_LIBRARY_PATH`, `PYTHONHOME`, `PYTHONPATH`, `PERLLIB`, `XDG_DATA_DIRS`, `QT_PLUGIN_PATH` and the GTK, GIO, GDK and GStreamer variables point into the image. The login shell of the probe and each CLI got them. `platform::package_env_changes` (`process/platform/unix.rs`) gives the changes back: it removes the entries of the image, and what follows them is the value of the user. The probe (`process/launcher.rs`) and the environment with no probe (`cli_env/service.rs`) use it. git and the CLIs start from the result of the probe. Two limits: the start script replaces `GTK_THEME` and `PYTHONDONTWRITEBYTECODE`, so a value of the user for them reaches an agent only when the login shell sets it.
 
 **The watchdog in an AppImage.** `current_exe` is a path in the mounted image, for example `/tmp/.mount_AI-Ch<random>/usr/bin/ai-chatrooms`. The core reads it one time at each start and stores it nowhere. The mount stays as long as one process of the app holds the pipe of the runtime. The watchdog inherits it, so the image stays until the watchdog did its work after a crash of the core.
 
+With `--appimage-extract-and-run`, the image is a folder and not a mount: `/tmp/appimage_extracted_<MD5 of the file>`. The runtime leaves this folder after the end (a fault of the runtime 20251108), and the next start uses it again. The name is known to each user of the machine, so the README tells the user not to use the option on a shared machine.
+
 **The smoke test** (`scripts/release-smoke-linux.mjs`; its header gives each step). It starts the app two times on a virtual screen (Xvfb), with stand-in scripts in place of the login shell and the CLIs:
 
 - The first start: the core gets ready, the window is drawn (a screenshot), and `SIGTERM` ends the app through its shutdown.
 - The second start: the script gives two processes to the watchdog as an agent and its tool command, and kills the core with `SIGKILL`. The watchdog must kill both.
-- After each end: no process of the app and no mount is left. In each start: the environment that the stand-ins got is equal to the environment that the app started with, but for the variables of the app.
+- After each end: no process of the app is left, and no mount of the image. In each start: the environment that the stand-ins got is equal to the environment that the app started with, but for the variables of the app.
 
 It runs on the runner with the mounted AppImage (FUSE), and in new containers (`scripts/release-smoke-linux-containers.mjs`): the package on Ubuntu 22.04, 24.04 and 26.04 and on Debian 12 and 13, with only the packages that apt installs for it; the AppImage on these five and on Fedora, Arch Linux and openSUSE Tumbleweed, unpacked, because a container has no FUSE. On the package it also checks the fields, the desktop file, the icons, the libraries, and that the removal leaves no file. The artifact `smoke-linux` of the run holds the screenshots and the logs. Look at each screenshot before a release: the test counts colours only.
+
+An AppImage takes GTK 3, the graphics libraries and some base libraries from the system. The containers get what a desktop has. Two of these packages are not in a small install of Debian or Ubuntu: `libgles2` and `libgpg-error0`. With no `libgles2`, the app ends at its start with "Couldn't open libGLESv2.so.2". The default install of GNOME, KDE and Xfce on Debian 12 and 13 and on Ubuntu 22.04 and 24.04 has both (checked in the package lists, not on a real desktop).
 
 **Not verified on Linux:**
 

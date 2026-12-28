@@ -13,8 +13,13 @@
 // - For the .deb, the container gets only Xvfb. apt installs the
 //   dependencies of the package, so a missing dependency fails the test.
 // - For the .AppImage, the container gets what a desktop with GTK 3 has: GTK,
-//   the graphics driver of Mesa and Xvfb. It gets no WebKit: the AppImage
-//   must bring that itself.
+//   the graphics driver of Mesa, a font and Xvfb. It gets no WebKit: the
+//   AppImage must bring that itself. An AppImage never holds the graphics
+//   libraries and some base libraries, because they must come from the system.
+//   Two of them are not in a small install of Debian or Ubuntu: libgles2 and
+//   libgpg-error0. The default install of each desktop of Debian 12 and 13 and
+//   of Ubuntu 22.04 and 24.04 has both (GNOME, KDE and Xfce, checked in the
+//   package lists on 28 December 2026).
 //
 // The images have no digest: the test must run on the current state of each
 // distribution. A pull of an image or the install of its packages that fails
@@ -33,7 +38,8 @@ const AT_THE_SAME_TIME = 3;
 const NO_PACKAGES = 90;
 
 const APT = "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq";
-const GTK_UBUNTU = `${APT} libgtk-3-0t64 libegl1 libgl1-mesa-dri xvfb`;
+const DESKTOP = "libegl1 libgles2 libgl1-mesa-dri libgpg-error0 xvfb";
+const GTK_T64 = `${APT} libgtk-3-0t64 ${DESKTOP}`;
 const DISTRIBUTIONS = {
   "deb-ubuntu-22.04": { image: "docker.io/library/ubuntu:22.04", packages: `${APT} xvfb` },
   "deb-ubuntu-24.04": { image: "docker.io/library/ubuntu:24.04", packages: `${APT} xvfb` },
@@ -42,15 +48,15 @@ const DISTRIBUTIONS = {
   "deb-debian-13": { image: "docker.io/library/debian:13", packages: `${APT} xvfb` },
   "appimage-ubuntu-22.04": {
     image: "docker.io/library/ubuntu:22.04",
-    packages: `${APT} libgtk-3-0 libegl1 libgl1-mesa-dri xvfb`,
+    packages: `${APT} libgtk-3-0 ${DESKTOP}`,
   },
-  "appimage-ubuntu-24.04": { image: "docker.io/library/ubuntu:24.04", packages: GTK_UBUNTU },
-  "appimage-ubuntu-26.04": { image: "docker.io/library/ubuntu:26.04", packages: GTK_UBUNTU },
+  "appimage-ubuntu-24.04": { image: "docker.io/library/ubuntu:24.04", packages: GTK_T64 },
+  "appimage-ubuntu-26.04": { image: "docker.io/library/ubuntu:26.04", packages: GTK_T64 },
   "appimage-debian-12": {
     image: "docker.io/library/debian:12",
-    packages: `${APT} libgtk-3-0 libegl1 libgl1-mesa-dri xvfb`,
+    packages: `${APT} libgtk-3-0 ${DESKTOP}`,
   },
-  "appimage-debian-13": { image: "docker.io/library/debian:13", packages: GTK_UBUNTU },
+  "appimage-debian-13": { image: "docker.io/library/debian:13", packages: GTK_T64 },
   "appimage-fedora": {
     image: "registry.fedoraproject.org/fedora:latest",
     packages: "dnf install -y -q gtk3 mesa-dri-drivers mesa-libEGL xorg-x11-server-Xvfb",
@@ -61,7 +67,8 @@ const DISTRIBUTIONS = {
   },
   "appimage-opensuse-tumbleweed": {
     image: "registry.opensuse.org/opensuse/tumbleweed:latest",
-    packages: "zypper -q -n install libgtk-3-0 Mesa-dri Mesa-libEGL1 xorg-x11-server-Xvfb gawk",
+    packages:
+      "zypper -q -n install libgtk-3-0 Mesa-dri Mesa-libEGL1 xorg-x11-server-Xvfb gawk dejavu-fonts",
   },
 };
 

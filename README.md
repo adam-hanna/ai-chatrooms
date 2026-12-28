@@ -146,7 +146,7 @@ The release has two files. Use the Debian package on Debian and Ubuntu, and the 
    The check proves where and from which commit the file was built, as for the DMG. To accept only the commit of the release, add `--source-digest <commit>`, as for the DMG (step 3 of "Install the app"). The files have no other signature.
 4. The Debian package: run `sudo apt install ./AI-Chatrooms_<version>_amd64.deb` (with the `./`). apt also installs WebKitGTK and GTK, and git when it is missing. Start **AI Chatrooms** from the menu of your desktop.
 
-   The AppImage: run `chmod +x AI-Chatrooms_<version>_x86_64.AppImage`, then start the file. It needs GTK 3 and the graphics driver of your desktop, and FUSE (the program `fusermount3` or `fusermount`). With no FUSE, start it with `--appimage-extract-and-run`. It adds no entry to the menu of your desktop.
+   The AppImage: run `chmod +x AI-Chatrooms_<version>_x86_64.AppImage`, then start the file. It uses GTK 3 and the graphics libraries of your system, and FUSE (the program `fusermount3` or `fusermount`). A usual desktop has them. On a small install, add the packages that the start names as missing, for example `libgles2` and `libgpg-error0` on Debian. With no FUSE, start it with `--appimage-extract-and-run`. It then unpacks into `/tmp/appimage_extracted_<hash>` and leaves this folder: delete it when you do not need it. Do not use this option on a computer with other users, because the name of the folder is always the same. The AppImage adds no entry to the menu of your desktop.
 
 To update, install the Debian package of the new release in the same way, or replace the AppImage file. Quit the app first.
 
