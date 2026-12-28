@@ -1584,6 +1584,8 @@ mod tests {
         use std::collections::BTreeMap;
         use std::ffi::OsString;
 
+        use tracing::instrument::WithSubscriber;
+
         use crate::cli_env::{Probe, ProviderOptions};
         use crate::drivers::ProviderDescriptor;
         use crate::drivers::fake::FakeProvider;
@@ -1634,11 +1636,17 @@ mod tests {
                     .with_entry(ProviderId::from("p"), entry),
             },
         );
-        let core = Core::start_with(config).await.unwrap();
+        // The log has the exit code of a CLI run that failed (issue #480).
+        let logs = crate::logging::capture(tracing::Level::WARN);
+        let core = Core::start_with(config)
+            .with_subscriber(logs.dispatch())
+            .await
+            .unwrap();
         let install = core.providers().statuses()[0].install.clone();
         assert!(
             matches!(&install, crate::model::ProviderInstall::Installed { version, .. } if version == "fake-cli 1.0"),
-            "{install:?}"
+            "{install:?}; the log: {}",
+            logs.text()
         );
         // The manager writes the end of a row best effort, after the run
         // returned: poll until each row ended, as `assert_no_open_child` does.

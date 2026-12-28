@@ -1152,7 +1152,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
 
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+    use tokio::process::{ChildStderr, ChildStdout};
 
     use super::*;
     use crate::cli_env::AgentEnv;
@@ -1177,6 +1178,29 @@ mod tests {
             cwd: dir.to_path_buf(),
             graceful: GracefulSignal::Term,
         }
+    }
+
+    /// Waits for the line `ready` of the child. When another line or the end
+    /// of the output comes, the failure text has the exit code and the error
+    /// output of the child: they tell a kill by the core (137, or the end of
+    /// the job) from a start of the shell that failed (issue #480).
+    async fn expect_ready(
+        lines: &mut Lines<BufReader<ChildStdout>>,
+        stderr: &mut ChildStderr,
+        control: &mut ChildControl,
+    ) {
+        let line = lines.next_line().await.unwrap();
+        if line.as_deref() == Some("ready") {
+            return;
+        }
+        let runs = group::child_runs(control.child.as_ref().unwrap());
+        let exit = tokio::time::timeout(Duration::from_secs(5), control.wait()).await;
+        let mut errors = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), stderr.read_to_end(&mut errors)).await;
+        panic!(
+            "the first line is {line:?}, not \"ready\"; the child ran at that moment: {runs}; its exit: {exit:?}; its error output: {:?}",
+            String::from_utf8_lossy(&errors)
+        );
     }
 
     #[tokio::test]
@@ -1225,7 +1249,7 @@ mod tests {
             .unwrap();
         // Wait until the trap is set, else SIGTERM can end the shell first.
         let mut lines = BufReader::new(child.stdout).lines();
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         let leader = platform::facts(child.control.pid()).unwrap().identity();
         let info = child.control.stop(Duration::from_millis(200)).await;
         assert_eq!((info.code, info.signal), platform::KILLED_EXIT);
@@ -1251,7 +1275,7 @@ mod tests {
             .await
             .unwrap();
         let mut lines = BufReader::new(child.stdout).lines();
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         drop(child.stdin);
         let info = child
             .control
@@ -1275,7 +1299,7 @@ mod tests {
             .await
             .unwrap();
         let mut lines = BufReader::new(child.stdout).lines();
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         let info = child
             .control
             .stop_after_end_request(Duration::from_millis(200))
@@ -1319,7 +1343,7 @@ mod tests {
     async fn a_dropped_control_stops_its_child() {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path()).await;
-        let child = manager
+        let mut child = manager
             .spawn(spec(
                 dir.path(),
                 "trap '' TERM; echo ready; \
@@ -1329,7 +1353,7 @@ mod tests {
             .unwrap();
         let leader = platform::facts(child.control.pid()).unwrap().identity();
         let mut lines = BufReader::new(child.stdout).lines();
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         drop(child.control);
         // The cleanup thread stops the leader and each member of its group
         // (also a `sleep` that the shell forked during the kill), then
