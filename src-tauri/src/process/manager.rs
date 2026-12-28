@@ -978,20 +978,15 @@ impl ChildControl {
     /// graceful step). Safe to call more than one time, and safe to cancel. A
     /// child that already exited gets no signal: only its recorded
     /// descendants and, before the reap, its group (I1).
+    ///
+    /// A child that still runs after the stop procedure gets the end through
+    /// its handle. The procedure finds the child by its pid and start time,
+    /// and that can fail while the child runs: no start time was read at the
+    /// start, or Windows does not open the process again. `wait` has no
+    /// limit, so a child with no end here would block it (issue #480).
     pub async fn stop(&mut self, grace: Duration) -> ExitInfo {
-        if self.exit.is_none()
-            && let Some(child) = self.child.as_mut()
-        {
-            if self.target.leader.started_at_us == 0 {
-                // No start time was read at the start: only the handle,
-                // which is not reaped, identifies the child.
-                if platform::child_runs(child) {
-                    self.stopping = true;
-                    if let Err(error) = child.start_kill() {
-                        tracing::debug!(%error, "cannot kill the child");
-                    }
-                }
-            } else if platform::check(&self.target.leader) == IdentityCheck::Same {
+        if self.exit.is_none() {
+            if platform::check(&self.target.leader) == IdentityCheck::Same {
                 self.stopping = true;
                 let target = self.current_target();
                 let graceful = Graceful::Yes {
@@ -1002,11 +997,16 @@ impl ChildControl {
                     tokio::task::spawn_blocking(move || stop_tree(&target, graceful)).await
                 {
                     tracing::warn!(%error, "the stop task failed");
-                    if let Some(child) = self.child.as_mut()
-                        && let Err(error) = child.start_kill()
-                    {
-                        tracing::debug!(%error, "cannot kill the child");
-                    }
+                }
+            }
+            // The handle is not reaped, so it identifies the child: the
+            // signal cannot reach another process.
+            if let Some(child) = self.child.as_mut()
+                && platform::child_runs(child)
+            {
+                self.stopping = true;
+                if let Err(error) = child.start_kill() {
+                    tracing::debug!(%error, "cannot kill the child");
                 }
             }
         }
@@ -1337,6 +1337,36 @@ mod tests {
         }
         // The sweep never touches the rows of its own manager.
         assert_eq!(manager.sweep().await, SweepReport::default());
+    }
+
+    /// Review of PR #487: the check of the identity fails while the child
+    /// runs (here the recorded start time is wrong; on Windows an open of
+    /// the process can fail). The stop then ends the child through its
+    /// handle. It does not wait until the child ends itself.
+    #[tokio::test]
+    async fn a_stop_ends_a_child_whose_identity_check_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let mut child = manager
+            .spawn(spec(dir.path(), "echo ready; exec /bin/sleep 60"))
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout).lines();
+        expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
+        let leader = child.control.target.leader;
+        child.control.target.leader.started_at_us += 1;
+        assert_ne!(
+            platform::check(&child.control.target.leader),
+            IdentityCheck::Same
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            child.control.stop(Duration::from_millis(200)),
+        )
+        .await
+        .expect("the stop waits for the child");
+        assert_ne!(platform::check(&leader), IdentityCheck::Same);
+        assert!(manager.live_children().is_empty());
     }
 
     #[tokio::test]

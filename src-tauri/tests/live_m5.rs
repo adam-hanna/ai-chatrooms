@@ -3792,11 +3792,13 @@ impl Run<'_> {
                 .iter()
                 .filter(|turn| turn.state == TurnState::Running)
                 .count();
+            let claimed = self.core.store().in_turn_deliveries(&member.id).await;
             parts.push(format!(
-                "{} {:?} pending {} running {running} turns {}",
+                "{} {:?} pending {} in a turn {} running {running} turns {}",
                 member.name,
                 member.state,
                 member.pending_deliveries,
+                claimed.map_or("unknown".to_owned(), |claimed| claimed.len().to_string()),
                 self.turns_of(&member.id).await.len()
             ));
         }

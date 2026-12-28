@@ -829,11 +829,13 @@ impl Ctl<'_> {
             if member.kind == MemberKind::Human {
                 continue;
             }
+            let claimed = self.core.store().in_turn_deliveries(&member.id).await;
             parts.push(format!(
-                "{} {:?} pending {} running {}",
+                "{} {:?} pending {} in a turn {} running {}",
                 member.name,
                 member.state,
                 member.pending_deliveries,
+                claimed.map_or("unknown".to_owned(), |claimed| claimed.len().to_string()),
                 self.running(&member.id).await
             ));
         }

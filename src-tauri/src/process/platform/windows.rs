@@ -678,6 +678,27 @@ impl ForkWatch {
 struct Job {
     started_at_us: i64,
     handle: OwnedHandle,
+    /// The log has the error of the query of this job.
+    error_logged: bool,
+}
+
+impl Job {
+    /// Tells if a process can run in the job. `true` also when the system
+    /// does not give the count: the caller must not drop such a job. The
+    /// drop closes the only handle of the job, and "kill on close" then ends
+    /// each member (issue #480).
+    fn can_have_members(&mut self) -> bool {
+        match active_in_job(self.handle.as_raw_handle()) {
+            Ok(count) => count > 0,
+            Err(error) => {
+                if !self.error_logged {
+                    self.error_logged = true;
+                    tracing::warn!(%error, "cannot read the count of the processes of a job");
+                }
+                true
+            }
+        }
+    }
 }
 
 /// The job of each child that [`spawn_group_leader`] started, by the pid of
@@ -695,12 +716,9 @@ fn leads_job(pid: u32, started_at_us: i64) -> bool {
         .is_some_and(|job| job.started_at_us == started_at_us)
 }
 
-/// The count of the processes that run in the job. `None` when the system
-/// does not answer: the job can then have members, and the caller must not
-/// drop it. The drop closes the only handle of the job, and "kill on close"
-/// then ends each member (issue #480).
+/// The count of the processes that run in the job.
 #[allow(unsafe_code)]
-fn active_in_job(job: HANDLE) -> Option<u32> {
+fn active_in_job(job: HANDLE) -> std::io::Result<u32> {
     // SAFETY: the struct is plain data, so all zero bytes are a valid value.
     let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
     let size = u32::try_from(std::mem::size_of_val(&info)).unwrap_or(0);
@@ -715,11 +733,9 @@ fn active_in_job(job: HANDLE) -> Option<u32> {
         )
     };
     if read == 0 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(%error, "cannot read the count of the processes of a job");
-        None
+        Err(std::io::Error::last_os_error())
     } else {
-        Some(info.ActiveProcesses)
+        Ok(info.ActiveProcesses)
     }
 }
 
@@ -797,13 +813,15 @@ fn lead_new_job(child: HANDLE, pid: u32) -> std::io::Result<()> {
     {
         let mut jobs = jobs();
         // A job that is empty has no use: its child is gone. A job with an
-        // unknown count stays: a later start or the stop removes it.
-        jobs.retain(|_, job| active_in_job(job.handle.as_raw_handle()) != Some(0));
+        // unknown count stays: the end of its child closes it at the limit
+        // of the group signal (`release_unreaped_group`).
+        jobs.retain(|_, job| job.can_have_members());
         jobs.insert(
             pid,
             Job {
                 started_at_us: started,
                 handle: job,
+                error_logged: false,
             },
         );
     }
@@ -916,15 +934,14 @@ pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> b
         return false;
     }
     let mut jobs = jobs();
-    let Some(job) = jobs.get(&pid) else {
+    let Some(job) = jobs.get_mut(&pid) else {
         return false;
     };
-    let handle = job.handle.as_raw_handle();
     // SAFETY: the handle of the job is open.
     unsafe {
-        TerminateJobObject(handle, KILL_EXIT_CODE);
+        TerminateJobObject(job.handle.as_raw_handle(), KILL_EXIT_CODE);
     }
-    if active_in_job(handle) != Some(0) {
+    if job.can_have_members() {
         return true;
     }
     jobs.remove(&pid);
@@ -933,9 +950,9 @@ pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> b
 
 /// The last step for a job that is not empty at the limit of
 /// [`signal_unreaped_group`]: closes the only handle of the job, and "kill on
-/// close" then ends each member. After this the core has no other way to the
-/// members: with the job still in the list, a member that a failed end left
-/// would live until the core ends.
+/// close" then ends each member. No later code asks for this job: a job that
+/// stays in the list keeps its handle, and a member that a failed end left,
+/// until the core ends.
 pub fn release_unreaped_group(child: &tokio::process::Child) {
     if let Some(pid) = child.id()
         && jobs().remove(&pid).is_some()
@@ -2216,10 +2233,7 @@ mod tests {
         let pid = first.id().unwrap();
         let leader = facts(pid).unwrap().identity();
         reduce_job_access(pid, TERMINATE_ONLY);
-        assert_eq!(
-            active_in_job(jobs().get(&pid).unwrap().handle.as_raw_handle()),
-            None
-        );
+        assert!(active_in_job(jobs().get(&pid).unwrap().handle.as_raw_handle()).is_err());
         let mut second = spawn_group_leader(&mut waiting_command(60)).unwrap();
         // A child of a dropped job ends some ms after the drop.
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2235,6 +2249,63 @@ mod tests {
             !signal_unreaped_group(&second, Signal::Kill)
         });
         second.wait().await.unwrap();
+    }
+
+    /// Issue #480: Windows does not open the process of a live child again
+    /// (here its access list is empty). `facts` then gives nothing, but the
+    /// child runs, and its handle says so.
+    #[tokio::test]
+    #[allow(unsafe_code)]
+    async fn a_child_that_cannot_be_opened_again_still_runs() {
+        use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+        let mut child = spawn_group_leader(&mut waiting_command(60)).unwrap();
+        let pid = child.id().unwrap();
+        // An access list with no entry: nobody can open the process.
+        let text = wide(std::ffi::OsStr::new("D:P"));
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let (mut present, mut defaulted) = (0, 0);
+        // SAFETY: each pointer is valid for its call, the handle of the
+        // child is open, and the list lives until the end of the block.
+        unsafe {
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &raw mut descriptor,
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            let list = AccessList { descriptor };
+            assert_ne!(
+                GetSecurityDescriptorDacl(
+                    list.descriptor,
+                    &raw mut present,
+                    &raw mut dacl,
+                    &raw mut defaulted,
+                ),
+                0
+            );
+            assert!(present != 0 && !dacl.is_null());
+            let code = SetSecurityInfo(
+                child.raw_handle().unwrap(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            );
+            assert_eq!(code, 0);
+        }
+        assert_eq!(facts(pid), None, "the open must fail in this test");
+        assert!(child_runs(&child));
+        wait_until("the job is empty", || {
+            !signal_unreaped_group(&child, Signal::Kill)
+        });
+        child.wait().await.unwrap();
+        assert!(!child_runs(&child));
     }
 
     /// The end of a job fails each time (here the handle in the list has no
