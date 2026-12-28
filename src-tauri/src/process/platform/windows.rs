@@ -931,6 +931,19 @@ pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> b
     false
 }
 
+/// The last step for a job that is not empty at the limit of
+/// [`signal_unreaped_group`]: closes the only handle of the job, and "kill on
+/// close" then ends each member. After this the core has no other way to the
+/// members: with the job still in the list, a member that a failed end left
+/// would live until the core ends.
+pub fn release_unreaped_group(child: &tokio::process::Child) {
+    if let Some(pid) = child.id()
+        && jobs().remove(&pid).is_some()
+    {
+        tracing::warn!(pid, "a job was not empty in time: its handle is closed");
+    }
+}
+
 /// The live members of the job of `leader`. Empty when the leader leads no
 /// job of the core.
 pub fn group_members(leader: &ProcessIdentity, pgid: u32) -> Vec<ProcessIdentity> {
@@ -2166,41 +2179,47 @@ mod tests {
         child.wait().await.unwrap();
     }
 
+    /// Replaces the handle of the job of `pid` in the list by one with only
+    /// the right `access`. It is then the only handle of the job.
+    #[allow(unsafe_code)]
+    fn reduce_job_access(pid: u32, access: u32) {
+        use windows_sys::Win32::Foundation::DuplicateHandle;
+        let mut jobs = jobs();
+        let job = jobs.get_mut(&pid).unwrap();
+        let mut raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: each handle is open, and `raw` is a valid place for the
+        // new handle.
+        let made = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                job.handle.as_raw_handle(),
+                GetCurrentProcess(),
+                &raw mut raw,
+                access,
+                0,
+                0,
+            )
+        };
+        assert_ne!(made, 0);
+        // SAFETY: `raw` is a new handle that nothing else owns.
+        job.handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    }
+
     /// Issue #480: the system does not give the count of a job (here the
     /// handle in the list has no right to query). The next start then keeps
     /// the job, so the live child of the job still runs.
     #[tokio::test]
-    #[allow(unsafe_code)]
     async fn a_job_whose_count_is_unknown_stays_and_its_child_lives() {
-        use windows_sys::Win32::Foundation::DuplicateHandle;
         /// `JOB_OBJECT_TERMINATE`, with no `JOB_OBJECT_QUERY`.
         const TERMINATE_ONLY: u32 = 0x0008;
         let mut first = spawn_group_leader(&mut waiting_command(60)).unwrap();
         let pid = first.id().unwrap();
         let leader = facts(pid).unwrap().identity();
-        {
-            let mut jobs = jobs();
-            let job = jobs.get_mut(&pid).unwrap();
-            let mut raw: HANDLE = std::ptr::null_mut();
-            // SAFETY: each handle is open, and `raw` is a valid place for
-            // the new handle.
-            let made = unsafe {
-                DuplicateHandle(
-                    GetCurrentProcess(),
-                    job.handle.as_raw_handle(),
-                    GetCurrentProcess(),
-                    &raw mut raw,
-                    TERMINATE_ONLY,
-                    0,
-                    0,
-                )
-            };
-            assert_ne!(made, 0);
-            // SAFETY: `raw` is a new handle that nothing else owns. It is
-            // now the only handle of the job: its close ends the child.
-            job.handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-            assert_eq!(active_in_job(job.handle.as_raw_handle()), None);
-        }
+        reduce_job_access(pid, TERMINATE_ONLY);
+        assert_eq!(
+            active_in_job(jobs().get(&pid).unwrap().handle.as_raw_handle()),
+            None
+        );
         let mut second = spawn_group_leader(&mut waiting_command(60)).unwrap();
         // A child of a dropped job ends some ms after the drop.
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2216,6 +2235,31 @@ mod tests {
             !signal_unreaped_group(&second, Signal::Kill)
         });
         second.wait().await.unwrap();
+    }
+
+    /// The end of a job fails each time (here the handle in the list has no
+    /// right to end it). At the limit the core closes the job, and "kill on
+    /// close" ends the member: the core does not give up a live process.
+    #[tokio::test]
+    async fn a_job_that_does_not_end_at_the_limit_is_closed_and_its_member_ends() {
+        /// `JOB_OBJECT_QUERY`, with no `JOB_OBJECT_TERMINATE`.
+        const QUERY_ONLY: u32 = 0x0004;
+        let mut child = spawn_group_leader(&mut waiting_command(60)).unwrap();
+        let pid = child.id().unwrap();
+        reduce_job_access(pid, QUERY_ONLY);
+        assert!(signal_unreaped_group(&child, Signal::Kill));
+        assert!(child_runs(&child), "the end of the job fails");
+        crate::process::group::kill_group_after_leader(
+            &child,
+            Some(Duration::ZERO),
+            Duration::from_millis(1),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the member of the closed job runs")
+            .unwrap();
+        assert!(!jobs().contains_key(&pid));
     }
 
     #[tokio::test]

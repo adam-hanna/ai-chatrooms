@@ -21,6 +21,7 @@ use ai_chatrooms::model::{
     CompactionCause, Effort, InputId, LaunchEnv, MemberId, PermissionPreset, RepoTrust, Route,
     SessionId, TurnId,
 };
+use ai_chatrooms::process::platform::{IdentityCheck, ProcessIdentity};
 use ai_chatrooms::process::{
     ChildSpec, ManagedChild, ProcessError, ProcessManager, ProcessSpawner, platform,
 };
@@ -175,8 +176,101 @@ fn options() -> CodexOptions {
     }
 }
 
+/// The identity of the live process `pid`.
+fn identity_of(pid: u32) -> ProcessIdentity {
+    platform::facts(pid).expect("the process runs").identity()
+}
+
+/// The facts and the command line of the live process `pid`, for the text of
+/// a failure.
+fn describe(pid: u32) -> String {
+    format!(
+        "{:?}, command line: {:?}",
+        platform::facts(pid),
+        command_line_of(pid).trim()
+    )
+}
+
+/// One process of the fake, from the line that it wrote to `pids`.
+#[derive(Debug, Clone, Copy)]
+struct Recorded {
+    pid: u32,
+    /// `None` when the process was gone at the first read of its line.
+    identity: Option<ProcessIdentity>,
+    /// The time of the first read, in microseconds since the Unix epoch.
+    /// The process started before it.
+    seen_at_us: i64,
+}
+
+impl Recorded {
+    /// The facts of the process when it still lives. Another process that
+    /// has its pid now is not a survivor: Windows gives a free pid to a new
+    /// process soon, for example to a fake of a parallel test.
+    fn survivor(&self) -> Option<platform::ProcessFacts> {
+        /// The start time that the system gives can be less exact than the
+        /// clock (Linux: a clock tick and the boot time in seconds).
+        const CLOCK_ERROR_US: i64 = 2_000_000;
+        platform::facts(self.pid).filter(|live| match self.identity {
+            Some(identity) => live.identity() == identity,
+            None => live.started_at_us <= self.seen_at_us + CLOCK_ERROR_US,
+        })
+    }
+}
+
+/// Records the identity of each process of the fake while it lives. A thread
+/// of its own reads the file `pids` each 10 ms until the drop.
+struct Recorder {
+    file: PathBuf,
+    recorded: std::sync::Mutex<Vec<Recorded>>,
+}
+
+impl Recorder {
+    fn start(dir: &Path) -> Arc<Self> {
+        let recorder = Arc::new(Self {
+            file: dir.join("pids"),
+            recorded: std::sync::Mutex::default(),
+        });
+        let weak = Arc::downgrade(&recorder);
+        std::thread::spawn(move || {
+            while let Some(recorder) = weak.upgrade() {
+                recorder.read();
+                drop(recorder);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        recorder
+    }
+
+    /// Records each new line. Gives all processes, in the order of the lines.
+    fn read(&self) -> Vec<Recorded> {
+        let mut recorded = self
+            .recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text = std::fs::read_to_string(&self.file).unwrap_or_default();
+        let lines = text
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'));
+        for line in lines.skip(recorded.len()) {
+            let pid = line.trim().parse().unwrap();
+            let identity = platform::facts(pid).map(|facts| facts.identity());
+            let seen = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            recorded.push(Recorded {
+                pid,
+                identity,
+                seen_at_us: i64::try_from(seen.as_micros()).unwrap(),
+            });
+        }
+        recorded.clone()
+    }
+}
+
 /// One fake CLI set-up: a directory, a process manager, and a factory.
 struct Harness {
+    /// The identities of the processes of the fake.
+    recorder: Arc<Recorder>,
     dir: TempDir,
     _store: Store,
     manager: Arc<ProcessManager>,
@@ -212,6 +306,7 @@ impl Harness {
             env.insert(OsString::from(name), OsString::from(value));
         }
         Self {
+            recorder: Recorder::start(dir.path()),
             dir,
             _store: store,
             manager,
@@ -433,10 +528,11 @@ done
     async fn assert_clean(&self) {
         let deadline = Instant::now() + LIMIT;
         loop {
-            let alive: Vec<u32> = self
-                .pids()
-                .into_iter()
-                .filter(|pid| platform::facts(*pid).is_some())
+            let recorded = self.recorder.read();
+            let alive: Vec<Recorded> = recorded
+                .iter()
+                .copied()
+                .filter(|process| process.survivor().is_some())
                 .collect();
             let children = self.manager.live_children();
             let tasks = self.factory.live_tasks();
@@ -445,7 +541,11 @@ done
             }
             assert!(
                 Instant::now() < deadline,
-                "alive: {alive:?}, children: {children:?}, tasks: {tasks}"
+                "alive: {:?}, children: {children:?}, tasks: {tasks}, all recorded: {recorded:?}",
+                alive
+                    .iter()
+                    .map(|process| describe(process.pid))
+                    .collect::<Vec<_>>()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2069,13 +2169,12 @@ async fn after_a_dropped_call_only_shutdown_is_valid_and_it_stops_the_process() 
         driver.list_models().await,
         Err(DriverError::Protocol(_))
     ));
-    let pid = harness.pids()[0];
-    assert!(platform::facts(pid).is_some());
+    let process = identity_of(harness.pids()[0]);
     tokio::time::timeout(LIMIT, driver.shutdown())
         .await
         .unwrap()
         .unwrap();
-    assert!(platform::facts(pid).is_none());
+    assert_ne!(platform::check(&process), IdentityCheck::Same);
     harness.assert_clean().await;
 }
 
@@ -2398,11 +2497,15 @@ async fn two_drivers_that_shut_down_at_the_same_time_wait_for_the_process() {
         let harness = Harness::new(&[]).await;
         let (mut a, _a_events, _) = started(&harness).await;
         let (mut b, _b_events, _) = started(&harness).await;
-        let pid = harness.pids()[0];
+        let process = identity_of(harness.pids()[0]);
         let (left, right) = tokio::join!(a.shutdown(), b.shutdown());
         left.unwrap();
         right.unwrap();
-        assert!(platform::facts(pid).is_none(), "the process still runs");
+        assert_ne!(
+            platform::check(&process),
+            IdentityCheck::Same,
+            "the process still runs"
+        );
         harness.assert_clean().await;
     }
 }
@@ -3903,6 +4006,7 @@ async fn a_helper_agent_stops_the_process_and_each_driver_reports_a_stop_of_the_
     ));
     let (mut c, mut c_events) = harness.driver().await;
     let first_pid = harness.factory.server_pid().await.unwrap();
+    let first = identity_of(first_pid);
     for request in harness.requests("thread/start") {
         assert_helper_keys_off(&request);
     }
@@ -4004,11 +4108,7 @@ async fn a_helper_agent_stops_the_process_and_each_driver_reports_a_stop_of_the_
         harness.interrupted(),
         [interrupts[0]["params"]["turnId"].as_str().unwrap()]
     );
-    let deadline = Instant::now() + LIMIT;
-    while platform::facts(first_pid).is_some() {
-        assert!(Instant::now() < deadline, "the process did not end");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_gone(&first).await;
     // Each call of an old driver fails as after an exit.
     assert!(matches!(
         a.prompt(input("again")).await,
@@ -4022,7 +4122,8 @@ async fn a_helper_agent_stops_the_process_and_each_driver_reports_a_stop_of_the_
     // The next resume of each member starts a new process, with the keys.
     let (mut d, mut d_events) = harness.driver().await;
     let second_pid = harness.factory.server_pid().await.unwrap();
-    assert_ne!(second_pid, first_pid);
+    // A pid alone can be the same: Windows can give it to the new process.
+    assert_ne!(identity_of(second_pid), first);
     d.resume(&harness.config(), &b_session).await.unwrap();
     assert!(matches!(
         next(&mut d_events).await,
@@ -4063,11 +4164,15 @@ fn helper_error() -> DriverEvent {
     }
 }
 
-/// Waits until the process `pid` ended.
-async fn wait_gone(pid: u32) {
+/// Waits until the process ended. Another process with its pid does not count.
+async fn wait_gone(process: &ProcessIdentity) {
     let deadline = Instant::now() + LIMIT;
-    while platform::facts(pid).is_some() {
-        assert!(Instant::now() < deadline, "the process did not end");
+    while platform::check(process) == IdentityCheck::Same {
+        assert!(
+            Instant::now() < deadline,
+            "the process did not end: {}",
+            describe(process.pid)
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -4099,7 +4204,7 @@ async fn each_helper_item_stops_the_process() {
         let harness = Harness::with_helper_items(&[]).await;
         let (mut a, mut a_events, _) = started(&harness).await;
         let (mut b, mut b_events, _) = started(&harness).await;
-        let pid = harness.factory.server_pid().await.unwrap();
+        let process = identity_of(harness.factory.server_pid().await.unwrap());
         harness.helper_items(&[word]);
         a.prompt(input("hang")).await.unwrap();
         let got = rest(&mut a_events).await;
@@ -4121,7 +4226,7 @@ async fn each_helper_item_stops_the_process() {
             "{word}"
         );
         assert_eq!(harness.requests("turn/interrupt").len(), 1, "{word}");
-        wait_gone(pid).await;
+        wait_gone(&process).await;
         for driver in [&mut a, &mut b] {
             driver.shutdown().await.unwrap();
         }
@@ -4172,7 +4277,7 @@ async fn a_helper_item_in_a_thread_with_no_driver_stops_the_process() {
     let harness = Harness::with_helper_items(&[]).await;
     let (mut a, mut a_events, _) = started(&harness).await;
     let (mut b, mut b_events, _) = started(&harness).await;
-    let pid = harness.factory.server_pid().await.unwrap();
+    let process = identity_of(harness.factory.server_pid().await.unwrap());
     harness.helper_items(&["sendInput@a-thread-of-a-helper"]);
     let a_turn = a.prompt(input("hang")).await.unwrap();
     let a_got = rest(&mut a_events).await;
@@ -4187,7 +4292,7 @@ async fn a_helper_item_in_a_thread_with_no_driver_stops_the_process() {
     let interrupts = harness.requests("turn/interrupt");
     assert_eq!(interrupts.len(), 1, "{interrupts:?}");
     assert_eq!(interrupts[0]["params"]["threadId"], "a-thread-of-a-helper");
-    wait_gone(pid).await;
+    wait_gone(&process).await;
     for driver in [&mut a, &mut b] {
         driver.shutdown().await.unwrap();
     }

@@ -1164,6 +1164,12 @@ pub fn child_runs(child: &tokio::process::Child) -> bool {
     child.id().and_then(facts).is_some()
 }
 
+/// The last step for a group that is not empty at the limit of the group
+/// signal. A process group has no handle: there is nothing to release.
+pub fn release_unreaped_group(child: &tokio::process::Child) {
+    let _ = child;
+}
+
 /// The identity check with three answers and "unknown" (#131). `check` gives
 /// `Gone` for each failure to read the facts. This one gives `Gone` only when
 /// the system says that no process has the pid (`kill` with the signal 0

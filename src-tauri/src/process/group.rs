@@ -24,7 +24,8 @@ pub(crate) const GROUP_KILL_POLL: Duration = Duration::from_millis(1);
 
 /// Waits until the leader no longer runs (at most `exit_wait`, or with no
 /// limit for `None`, each `poll`), then sends `SIGKILL` to its group through
-/// the handle until the group is empty (at most [`GROUP_KILL_LIMIT`]). Call
+/// the handle until the group is empty (at most [`GROUP_KILL_LIMIT`]). At the
+/// limit it releases the group ([`platform::release_unreaped_group`]). Call
 /// it before the reap.
 pub(crate) async fn kill_group_after_leader(
     child: &tokio::process::Child,
@@ -36,7 +37,11 @@ pub(crate) async fn kill_group_after_leader(
         tokio::time::sleep(poll).await;
     }
     let deadline = Instant::now() + GROUP_KILL_LIMIT;
-    while platform::signal_unreaped_group(child, Signal::Kill) && Instant::now() < deadline {
+    while platform::signal_unreaped_group(child, Signal::Kill) {
+        if Instant::now() >= deadline {
+            platform::release_unreaped_group(child);
+            return;
+        }
         tokio::time::sleep(GROUP_KILL_POLL).await;
     }
 }
@@ -53,7 +58,11 @@ pub(crate) fn kill_group_after_leader_blocking(
         std::thread::sleep(poll);
     }
     let deadline = Instant::now() + GROUP_KILL_LIMIT;
-    while platform::signal_unreaped_group(child, Signal::Kill) && Instant::now() < deadline {
+    while platform::signal_unreaped_group(child, Signal::Kill) {
+        if Instant::now() >= deadline {
+            platform::release_unreaped_group(child);
+            return;
+        }
         std::thread::sleep(GROUP_KILL_POLL);
     }
 }
