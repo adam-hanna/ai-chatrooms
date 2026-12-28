@@ -928,7 +928,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
                     ? "Check the repository path first."
                     : repo.isGit
                       ? "The agent works on its own branch in its own folder."
-                      : "The repository path is not a git repository."}
+                      : repo.missing
+                        ? "The folder of the repository path does not exist."
+                        : "The repository path is not a git repository."}
             </p>
             {worktreeFieldError !== null && (
               <p className="field-error" id={`${id}-worktree-error`}>

@@ -197,6 +197,32 @@ impl CheckedDraft {
 /// [`HubError::InvalidSettings`] for the settings. The first rule that fails
 /// gives the error.
 pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Result<(), HubError> {
+    check_room_spec(spec, existing_room_names)?;
+    check_repo_folder(&spec.repo_path)
+}
+
+/// The checks of a template at its save. The path in a template is only a
+/// suggestion that the user can change in the wizard, so the folder can be
+/// missing (owner decision of 2026-12-28): no check here reads the file
+/// system. Each other rule applies. A spec with a moderator gets the rules
+/// of [`validate_create_room`]. A spec with no moderator gets the rules of
+/// [`validate_new_room`] (`docs/design-m5.md`, section 13.3).
+///
+/// # Errors
+///
+/// The errors of [`validate_create_room`], without the errors about the
+/// folder.
+pub fn validate_template(spec: &NewRoom) -> Result<(), HubError> {
+    check_room_spec(spec, &[])?;
+    if spec.moderator.is_some() {
+        check_create_rules(spec)
+    } else {
+        check_new_moderator(spec)
+    }
+}
+
+/// The checks of [`validate_new_room`] that do not read the file system.
+fn check_room_spec(spec: &NewRoom, existing_room_names: &[String]) -> Result<(), HubError> {
     check_room_name(&spec.name, existing_room_names)?;
     check_brief(&spec.brief).map_err(invalid_room)?;
     if spec.agents.is_empty() {
@@ -237,7 +263,7 @@ pub fn validate_new_room(spec: &NewRoom, existing_room_names: &[String]) -> Resu
         )));
     }
     validate_settings(&spec.settings)?;
-    check_repo_path(&spec.repo_path)
+    check_repo_path_form(&spec.repo_path)
 }
 
 /// The checks of `CreateRoom`: [`validate_new_room`], then the checks of
@@ -258,6 +284,11 @@ pub fn validate_create_room(
     existing_room_names: &[String],
 ) -> Result<(), HubError> {
     validate_new_room(spec, existing_room_names)?;
+    check_create_rules(spec)
+}
+
+/// The M5 rules of [`validate_create_room`], after [`validate_new_room`].
+fn check_create_rules(spec: &NewRoom) -> Result<(), HubError> {
     // M5 (`docs/design-m5.md`, sections 9.1 and 13.1): a new room has
     // exactly one moderator, in `spec.moderator`.
     let Some(moderator) = spec.moderator.as_ref() else {
@@ -1231,15 +1262,21 @@ fn check_agent_name(name: &str) -> Result<(), HubError> {
     Ok(())
 }
 
-fn check_repo_path(repo_path: &str) -> Result<(), HubError> {
-    let path = Path::new(repo_path);
-    let shown = echo_cut(repo_path, MAX_ECHOED_PATH_CHARS);
-    if repo_path.is_empty() || !path.is_absolute() {
+/// The path is absolute. This check does not read the file system.
+fn check_repo_path_form(repo_path: &str) -> Result<(), HubError> {
+    if repo_path.is_empty() || !Path::new(repo_path).is_absolute() {
+        let shown = echo_cut(repo_path, MAX_ECHOED_PATH_CHARS);
         return Err(invalid_room(format!(
             "the repository path \"{shown}\" is not an absolute path"
         )));
     }
-    match std::fs::metadata(path) {
+    Ok(())
+}
+
+/// The path is a directory that exists.
+fn check_repo_folder(repo_path: &str) -> Result<(), HubError> {
+    let shown = echo_cut(repo_path, MAX_ECHOED_PATH_CHARS);
+    match std::fs::metadata(repo_path) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(invalid_room(format!(
             "the repository path \"{shown}\" is not a directory"

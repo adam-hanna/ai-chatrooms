@@ -52,6 +52,7 @@ const PROVIDERS = [
 const REPO: RepoInfo = {
   path: "/repo",
   isGit: true,
+  missing: false,
   toplevel: "/repo",
   branch: "main",
   branches: ["main"],
