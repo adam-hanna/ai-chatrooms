@@ -6,7 +6,7 @@ The specification is `docs/PRD Agent Rooms — a desktop app for multi-agent cha
 
 ## Install
 
-Version 1 runs on macOS 15 (Sequoia) or later, on a Mac with Apple silicon (M1 or later). The release is a DMG file on the [Releases](../../releases) page of this repository. The release also has a preview installer for Windows on x64: see "Install on Windows (preview)" below. The other parts of this section are for macOS.
+Version 1 runs on macOS 15 (Sequoia) or later, on a Mac with Apple silicon (M1 or later). The release is a DMG file on the [Releases](../../releases) page of this repository. The release also has previews for x64: an installer for Windows ("Install on Windows (preview)" below), and a Debian package and an AppImage for Linux ("Install on Linux (preview)" below). The other parts of this section are for macOS.
 
 ### What you need
 
@@ -26,7 +26,7 @@ The app finds each CLI in this order: the CLI that you chose in Settings, Provid
 ### Install the app
 
 1. Download the DMG file (`AI-Chatrooms_<version>_aarch64.dmg`) and `SHA256SUMS` of the release.
-2. Optional: check the download. In Terminal, in the download folder, run `shasum -a 256 -c --ignore-missing SHA256SUMS`. The result for the DMG must be `OK`. (`SHA256SUMS` also names the Windows installer, and `--ignore-missing` skips a file that you did not download.) This finds a damaged download only. It does not prove that the release is authentic: a person who can replace the DMG can also replace `SHA256SUMS`.
+2. Optional: check the download. In Terminal, in the download folder, run `shasum -a 256 -c --ignore-missing SHA256SUMS`. The result for the DMG must be `OK`. (`SHA256SUMS` also names the files of the other systems, and `--ignore-missing` skips a file that you did not download.) This finds a damaged download only. It does not prove that the release is authentic: a person who can replace the DMG can also replace `SHA256SUMS`.
 3. Optional: check that the release workflow of this repository built the DMG. Install the GitHub CLI (`gh`) and log in, then run:
 
    ```sh
@@ -90,7 +90,7 @@ Version 1 has no automatic update. To update, download the DMG of the new releas
 
 ### Install on Windows (preview)
 
-The Windows installer is a preview. It was built and tested with simulated CLIs only. It did not run with the real Claude Code and Codex CLIs on Windows yet. It has no signature: no code signing certificate exists. `docs/windows.md`, "Not verified on Windows", lists what is not verified.
+The Windows installer is a preview. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows. The installer has no signature: no code signing certificate exists. `docs/windows.md`, "Not verified on Windows", lists what is not verified.
 
 What you need:
 
@@ -120,6 +120,37 @@ To install:
 To update, download the installer of the new release and run it. It replaces the old version.
 
 The app keeps its data in `%APPDATA%\dev.aichatrooms.app\`: the database and the folder `logs\`. The data of its webview is in `%LOCALAPPDATA%\dev.aichatrooms.app\`. The rules of "Your data and the log files" below apply. To remove the app, open Settings, Apps, Installed apps, and uninstall **AI Chatrooms**. Select "Delete the application data" to also delete these two folders. The worktrees of the agents stay in each repository (step 4 of "To remove the app" below).
+
+### Install on Linux (preview)
+
+The Linux packages are a preview. They were built and tested with simulated CLIs only, on a virtual screen with no graphics card. They did not run with the real Claude Code and Codex CLIs on Linux yet, and no person started them on a Linux desktop yet. `docs/design-m4.md`, section 11.5, lists what was tested and what was not.
+
+What you need:
+
+- Linux on x64 (64-bit Intel or AMD) with glibc 2.35 or later, for example Ubuntu 22.04 or later, Debian 12 or later, or a current Fedora, Arch Linux or openSUSE Tumbleweed.
+- git, for the worktrees of the agents.
+- At least one of the two CLIs, logged in with your subscription ("What you need" above). The app finds each CLI as on macOS: your choice in Settings, Providers, then the `PATH` of your login shell, then `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+
+The release has two files. Use the Debian package on Debian and Ubuntu, and the AppImage on other distributions.
+
+1. Download `AI-Chatrooms_<version>_amd64.deb` or `AI-Chatrooms_<version>_x86_64.AppImage`, and `SHA256SUMS` of the release.
+2. Optional: check the download. In the download folder, run `sha256sum -c --ignore-missing SHA256SUMS`. The result for your file must be `OK`. This finds a damaged download only, as on macOS.
+3. Optional: check that the release workflow of this repository built the file. Install the GitHub CLI (`gh`) and log in, then run this command with the name of your file:
+
+   ```sh
+   gh attestation verify AI-Chatrooms_<version>_amd64.deb \
+     --repo adam-hanna/ai-chatrooms \
+     --signer-workflow adam-hanna/ai-chatrooms/.github/workflows/release.yml
+   ```
+
+   The check proves where and from which commit the file was built, as for the DMG. To accept only the commit of the release, add `--source-digest <commit>`, as for the DMG (step 3 of "Install the app"). The files have no other signature.
+4. The Debian package: run `sudo apt install ./AI-Chatrooms_<version>_amd64.deb` (with the `./`). apt also installs WebKitGTK and GTK, and git when it is missing. Start **AI Chatrooms** from the menu of your desktop.
+
+   The AppImage: run `chmod +x AI-Chatrooms_<version>_x86_64.AppImage`, then start the file. It needs GTK 3 and the graphics driver of your desktop, and FUSE (the program `fusermount3` or `fusermount`). With no FUSE, start it with `--appimage-extract-and-run`. It adds no entry to the menu of your desktop.
+
+To update, install the Debian package of the new release in the same way, or replace the AppImage file. Quit the app first.
+
+The app keeps its data in `~/.local/share/dev.aichatrooms.app/` (or below `$XDG_DATA_HOME`): the database and the folder `logs/`. The rules of "Your data and the log files" below apply. To remove the app, run `sudo apt remove ai-chatrooms` or delete the AppImage file, then delete that folder. The worktrees of the agents stay in each repository (step 4 of "To remove the app" below).
 
 ### Your data and the log files
 
@@ -243,7 +274,17 @@ pnpm release:smoke:windows --version <version> <path of the installer>   # the r
 
 `pnpm release:smoke:windows` installs the app in a temporary folder, starts it one time with a temporary data directory and no CLI, stops it, and uninstalls it. It is for the release runner, and runs only in CI or with `--on-this-machine`. Do not run it on a machine where you use the app: the installer and the uninstaller replace the entry in "Installed apps" and the Start menu and desktop shortcuts, and then delete them, so a real install loses them. The next install then proposes the deleted temporary folder. The test app also uses the real webview data folder `%LOCALAPPDATA%\dev.aichatrooms.app\`.
 
-The bundles are in `src-tauri/target/aarch64-apple-darwin/release/bundle/` (macOS) and `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/` (Windows). A release build uses the real data directory above. `pnpm release:smoke` uses a temporary data directory. With `--isolated`, the app also runs no login shell and finds no CLI, so no CLI runs. The webview of the app still uses the WebKit and Caches folders above. `AGENTS.md` gives the development commands (`pnpm dev:app`, `pnpm check`).
+On Linux on x64, with the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for Linux:
+
+```sh
+pnpm install
+pnpm release:linux     # the release build: the Debian package and the AppImage, no signature
+pnpm release:smoke:linux --version <version> --out <folder for the screenshot> <path of the .deb or the .AppImage>   # the release runner only
+```
+
+`pnpm release:linux` downloads the tools that make the AppImage, checks their SHA-256 and puts them in the tool cache of Tauri (`~/.cache/tauri`). The packages need at least the glibc of the machine that builds them. `pnpm release:smoke:linux` starts the app two times with a temporary data directory and no CLI. For a `.deb`, it needs root, and it installs and removes the package. It runs only in CI or with `--on-this-machine`: do not run it on a machine where you use the app.
+
+The bundles are in `src-tauri/target/aarch64-apple-darwin/release/bundle/` (macOS), `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/` (Windows) and `src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/` (Linux). A release build uses the real data directory above. `pnpm release:smoke` uses a temporary data directory. With `--isolated`, the app also runs no login shell and finds no CLI, so no CLI runs. The webview of the app still uses the WebKit and Caches folders above. `AGENTS.md` gives the development commands (`pnpm dev:app`, `pnpm check`).
 
 ## License
 

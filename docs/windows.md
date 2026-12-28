@@ -1,6 +1,6 @@
 # Windows
 
-This document describes how the app runs on native Windows. The owner asked for the Windows build on 23 December 2026. Before that date, Windows was deferred (PRD 5, "Deferred: Windows and WSL"). On 24 December 2026 the owner decided that the first release `v0.1.0` also ships a Windows installer, as a preview ("The release build" below).
+This document describes how the app runs on native Windows. The owner asked for the Windows build on 23 December 2026. Before that date, Windows was deferred (PRD 5, "Deferred: Windows and WSL"). On 24 December 2026 the owner decided that the first release `v0.1.0` also ships a Windows installer, as a preview ("The release build" below). From 28 December 2026, it also ships a preview for Linux (`docs/design-m4.md`, section 11.5).
 
 The scope is native Windows only: the app and each CLI run as Windows programs. The launch environment `wsl:<distro>` of the PRD is not built.
 
@@ -8,10 +8,11 @@ The scope is native Windows only: the app and each CLI run as Windows programs. 
 
 - The app builds and starts on Windows 11 with `pnpm dev:app`.
 - The core finds a native Claude Code install, reads its version and its login, and reads the model list from the real CLI.
-- No live test of M1 to M5 ran on Windows. A live test costs real turns, and only the owner approves a run (`AGENTS.md`, "Live tests").
-- Codex on Windows: the owner installed codex-cli 0.180.0 (not a tested version) on 23 December 2026. The core finds it and reads its version and its login. One check ran against the real CLI with no turn and no login: the trust keys ("Codex and the trust of a folder" below). No other part of the Codex driver is tested with the real CLI on Windows.
+- The owner ran the app by hand on Windows with the real Claude Code and Codex CLIs, and saw no agent stop without a reason (owner statement of 28 December 2026). The Windows version, the build of the app and the way of the install are not known, and this repository has no record of the run.
+- The automated tests on Windows use simulated CLIs. No live test of M1 to M5 ran on Windows. A live test costs real turns, and only the owner approves a run (`AGENTS.md`, "Live tests").
+- Codex on Windows: the owner installed codex-cli 0.180.0 (not a tested version) on 23 December 2026. The core finds it and reads its version and its login. One check ran against the real CLI with no turn and no login: the trust keys ("Codex and the trust of a folder" below). No test covers another part of the Codex driver with the real CLI on Windows.
 - The M0 spikes did not run on Windows. PRD 5 asks for them before a Windows release.
-- Windows is a preview target of the first release: the release workflow builds, checks and attests a Windows installer ("The release build" below). The release notes and the README label it "Preview: built and tested with simulated CLIs only; not yet run with the real Claude Code and Codex CLIs on Windows; unsigned". The list "Not verified on Windows" below gives the limits of the preview, and what a full Windows release needs first.
+- Windows is a preview target of the first release: the release workflow builds, checks and attests a Windows installer ("The release build" below). The release notes and the README label it as a preview and unsigned, and name the run of the owner and the limits of the tests. The list "Not verified on Windows" below gives the limits of the preview, and what a full Windows release needs first.
 
 ## The release build
 
@@ -23,7 +24,7 @@ The job `windows` of `.github/workflows/release.yml` runs on the runner `windows
 - **No signature.** No code signing certificate exists, so the installer and the app have no signature. Windows SmartScreen warns at the first start of the installer (README, "Install on Windows (preview)").
 - **The checks.** The job finds exactly one installer. The smoke test (`scripts/release-smoke-windows.mjs`) checks the product version of the installer, installs it silently in a temporary folder (`/S /D=<folder>`), finds the app and the uninstaller there, and checks the product version of the app when its file has one. It starts the app with a temporary data directory, a throwaway `HOME` and no CLI, and waits for the line "the core is ready". The pid of that line and of "the core starts" must be the pid that it started, and the version of the start line must be the release version. Then it closes the window of that pid (`taskkill /PID <pid>`, with no `/F`), checks that the app ends through its shutdown (the line "the core stops") and that each child process ends, uninstalls the app silently and checks that the app is gone. The test run 51682870486 of 24 December 2026 passed each step on `windows-2025`.
 - **Only on the runner.** The smoke test runs only when `GITHUB_ACTIONS` or `CI` is `true`, or with `--on-this-machine`. On a machine with a real install it would break that install: the installer and the uninstaller replace and then delete the entry in "Installed apps" and the shortcuts, the next install proposes the deleted temporary folder, and the test app uses the real webview data folder.
-- Each build job gives the name and the SHA-256 of its file as job outputs. The jobs `attest` and `release` download each artifact by its name into a folder of its own, and compare each file with the outputs of the job that built it: one build job cannot replace the file of the other. `SHA256SUMS` holds the line of the DMG and the line of the installer. The job `attest` attests the DMG and the installer. The job `release` needs both build jobs: a failed Windows build gives no draft release. Only a run from `develop`, `main` or a tag `v*` makes the draft.
+- Each build job gives the name and the SHA-256 of its file as job outputs. The jobs `attest` and `release` download each artifact by its name into a folder of its own, and compare each file with the outputs of the job that built it: one build job cannot replace a file of another. `SHA256SUMS` holds one line for each file: the DMG, the installer and the two Linux files. The job `attest` attests the four files. The job `release` needs the three build jobs: a failed Windows build gives no draft release. Only a run from `develop`, `main` or a tag `v*` makes the draft.
 
 ## What you need
 
@@ -205,13 +206,13 @@ The test helpers of the platform files (the facts below, `set_mode`, `mode_of`, 
 3. **The exit path through the console events is tested only in part.** A unit test checks the byte and the wait of each console event. No test sends a real console event to the core: the tests of `SIGTERM`, `SIGINT` and `SIGHUP` end early on Windows.
 4. **The time limit of a git run (10 s) can be too short** on a Windows machine with a high load: one test run gave "git did not end in time at status".
 5. **A process that the sweep cannot open counts as alive.** `platform::check_known` gives "unknown" for "access denied". A row of an old core whose pid now belongs to a process of the system thus waits until that process ends.
-6. **Codex with the real CLI is tested on Windows only for the trust keys.** See "Codex and the trust of a folder".
+6. **The tests cover Codex with the real CLI on Windows only for the trust keys.** See "Codex and the trust of a folder". The run of the owner ("Status" above) used the real CLI, but it has no record.
 7. **The fake CLI scripts are slow on Windows.** Each one runs as two processes (the wrapper `bin\sh.exe` of Git for Windows, then `usr\bin\sh.exe`), and each tool start in a script takes about 0.3 s under load. Some driver tests thus use longer limits on Windows, and `codex_driver` runs at most 6 fake CLIs at the same time there.
 8. **The Unix code of this change is compiled only in CI.** The port was made on a Windows machine with no Unix build. The macOS and Linux jobs of CI are the check of `platform/unix.rs` and of the tests on those systems.
 
 ### Not verified on Windows
 
-The Windows preview of the first release has none of these. A Windows release that is not a preview needs them first:
+The run of the owner with the real CLIs ("Status" above) has no record, so it closes none of these points. The Windows preview of the first release has none of them. A Windows release that is not a preview needs them first:
 
 - The M0 spikes of PRD 5 (none ran on Windows).
 - A live test of each driver with the real CLIs (real turns: the owner approves each run).

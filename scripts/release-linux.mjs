@@ -5,10 +5,10 @@
 // The script:
 //
 // 1. Downloads the tools that make an AppImage, and refuses a file whose
-//    SHA-256 differs from the value below. Tauri downloads three of them by
-//    itself and checks no hash, one of them from a release that changes. So
-//    the script puts the checked files in the tool cache of Tauri first, and
-//    Tauri then downloads nothing.
+//    SHA-256 differs from the value below. Tauri downloads four of them by
+//    itself. It checks the hash of only one (the GStreamer plugin), and takes
+//    another one from a release that changes. So the script puts the checked
+//    files in the tool cache of Tauri first, and Tauri then downloads nothing.
 // 2. Runs `tauri build --bundles deb,appimage` for x64.
 // 3. Removes the libraries in PRUNE from the AppDir that Tauri leaves next to
 //    the AppImage, and packs the AppImage again with the checked tool and the
@@ -54,7 +54,7 @@ const DOWNLOAD_TRIES = 3;
 // The libraries that must agree with the graphics driver of the system.
 const PRUNE = ["libwayland-client.so", "libwayland-cursor.so", "libwayland-egl.so"];
 
-// `path` is in the tool cache. The first three are the paths of Tauri
+// `path` is in the tool cache. The first four are the paths of Tauri
 // (tauri-cli 2.13.0).
 const TOOLS = {
   appRun: {
@@ -73,6 +73,13 @@ const TOOLS = {
     path: "linuxdeploy-plugin-appimage-x86_64/linuxdeploy-plugin-appimage.AppImage",
     url: "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage",
     sha256: "992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3",
+  },
+  // A part of the Debian package. The app does not use it: it has no
+  // `asset://` protocol.
+  gstreamerPlugin: {
+    path: "gstreamer-1.0/x86_64/libgsttauriasset.so",
+    url: "https://github.com/tauri-apps/tauri-gstreamer-plugin/releases/download/gst-plugin-tauri-v0.0.2/libgsttauriasset-x86_64.so",
+    sha256: "7e94585bd146e20022df4fee574f10967840bae9ded3b5099a13b182cdb0d2f8",
   },
   appImageTool: {
     path: "aichatrooms/appimagetool-1.9.1-x86_64.AppImage",
