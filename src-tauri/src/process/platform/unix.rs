@@ -121,8 +121,10 @@ pub fn normalize_env_name(name: std::ffi::OsString) -> std::ffi::OsString {
 
 /// The variables that the runtime of an AppImage and its start script set,
 /// with no path of the AppImage in the value, or for the runtime only. The
-/// start script replaces an earlier value of `GTK_THEME` and of
-/// `PYTHONDONTWRITEBYTECODE`, so the value of the user is not known here.
+/// start script replaces an earlier value of `GTK_THEME`, of
+/// `PYTHONDONTWRITEBYTECODE` and of each variable that names one place in the
+/// image (`docs/design-m4.md`, section 11.5, has the list), so the value of
+/// the user is not known here.
 const APPIMAGE_ONLY_VARIABLES: &[&str] = &[
     "APPDIR",
     "APPIMAGE",
@@ -1688,6 +1690,35 @@ mod tests {
         for text in ["", "0f3c", "not a boot id"] {
             assert_eq!(boot_offset_of(text), 0, "{text}");
         }
+    }
+
+    /// The start time of `facts` is the one of `/proc` plus the offset of
+    /// this boot, so an identity of another boot does not match.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_start_time_of_facts_has_the_offset_of_the_boot() {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let after_name = &stat[stat.rfind(')').unwrap() + 1..];
+        let ticks: i64 = after_name
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: `sysconf` reads a constant of the system.
+        #[allow(
+            clippy::useless_conversion,
+            reason = "c_long is i64 on 64-bit Linux and i32 on 32-bit Linux."
+        )]
+        let per_second = i64::from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) });
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let offset = boot_offset_of(&boot_id);
+        assert_ne!(offset, 0, "with no offset the test proves nothing");
+        assert_eq!(
+            own_identity().started_at_us,
+            ticks * 1_000_000 / per_second + offset
+        );
     }
 
     /// A shell with a `sleep` child, both killed on drop also when the test

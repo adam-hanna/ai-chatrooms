@@ -17,11 +17,13 @@ The session found #439, #440 and #441. PR #443 fixed #439, and PR #445 fixed #44
 
 What is left for the first release are the steps of the owner:
 
-1. Look by eye at a new draft release build: the fixes of #439, #440 and #441, and the steps of PR #453 for the trust state in the room header.
-2. Install the Windows preview by hand on a Windows 11 machine (added on 24 December 2026; `docs/windows.md`, "Not verified on Windows").
-3. Start the Linux preview by hand on a Linux desktop, or publish it with no such start (added on 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
+1. Delete the old draft release `v0.1.0` before each new run that makes a draft. `gh release create` does not replace a draft, so a run makes a second one with the same name and tag. The draft of 25 December 2026 has no Linux files.
+2. Look by eye at a new draft release build: the fixes of #439, #440 and #441, and the steps of PR #453 for the trust state in the room header.
+3. Install the Windows preview by hand on a Windows 11 machine (added on 24 December 2026; `docs/windows.md`, "Not verified on Windows").
 4. Merge `develop` into `main`.
 5. Publish the release.
+
+The Linux preview needs no step of the owner: it ships with no start on a real Linux desktop (owner decision of 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
 
 The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (not `permission_prompt`: `docs/design-m3.md`, decision 2), routing and guardrails, worktrees, process cleanup, adopted sessions, the permission presets and the approvals tray, compaction, restart with handoff, Edit and Stop turn. The React UI has the New room wizard, templates, the members panel, the transcript drawer, the approvals tray and the settings group "Defaults for new agents".
 

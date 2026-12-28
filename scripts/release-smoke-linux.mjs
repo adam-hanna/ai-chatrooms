@@ -251,6 +251,15 @@ function kill(one) {
   }
 }
 
+// Sends `signal` to the core of a run, by the rule of the header.
+function signalCore(run, signal) {
+  if (!stillRuns(run.core)) {
+    fail(`the core, pid ${run.core.pid}, ended before the test sent ${signal}`);
+  }
+  process.kill(run.core.pid, signal);
+  say(`sent ${signal} to the core, pid ${run.core.pid}`);
+}
+
 function environmentOf(pid) {
   return parseEnvironment(readFileSync(`/proc/${pid}/environ`, "utf8"));
 }
@@ -743,8 +752,7 @@ function refresh(run) {
 
 async function stopNormally(run, options) {
   refresh(run);
-  process.kill(run.core.pid, "SIGTERM");
-  say(`sent SIGTERM to pid ${run.core.pid}`);
+  signalCore(run, "SIGTERM");
   if ((await until(run.end, STOP_LIMIT_MS)) !== SIGTERM_STATUS) {
     fail(`the app did not end with the ${SIGTERM_STATUS} after SIGTERM: ${run.end()}`);
   }
@@ -782,8 +790,7 @@ async function crash(context, run, options) {
     fail("the watchdog ended a process while the core runs");
   }
 
-  process.kill(run.core.pid, "SIGKILL");
-  say(`sent SIGKILL to the core, pid ${run.core.pid}`);
+  signalCore(run, "SIGKILL");
   const ended = await until(
     () => (targets.every((target) => target.signal !== undefined) ? true : undefined),
     STOP_LIMIT_MS,

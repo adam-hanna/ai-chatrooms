@@ -876,9 +876,9 @@ jobs:
             signature="an ad-hoc signature. The first start needs \"Open Anyway\" (README, \"Install\")"
           fi
           verify="--repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-digest $GITHUB_SHA"
-          # Issue #480. When it is fixed, remove this variable and its one use in
+          # Issue #488. When it is fixed, remove this variable and its one use in
           # the notes.
-          windows_tests=" Some automated tests fail now and then on Windows; the cause is under investigation."
+          windows_tests=" A few automated tests failed now and then on Windows, and the cause of some of these failures is not known."
           notes="AI Chatrooms $VERSION.
 
           **macOS:** \`$DMG_NAME\`, for macOS 15 or later on Apple silicon, with $signature.

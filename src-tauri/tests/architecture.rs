@@ -35,6 +35,11 @@
 //!    `#[cfg(test)]`, `#[cfg(all(test, ..))]` or the same inner attribute
 //!    directly after its `{`. The check refuses a `path` attribute, because
 //!    it does not follow one. The app thus always runs the CLI checks.
+//! 5. The environment of the app (`std::env::vars_os` and `std::env::vars`)
+//!    is read only in `process/platform.rs`, and the launcher of the login
+//!    shell takes the changes of the package from there. An AppImage changes
+//!    the environment of the app, and no other program may get these changes
+//!    (PRD 5, "Linux").
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,6 +102,21 @@ fn supervisor_deletes(source: &str, allowed: Option<&str>) -> Vec<usize> {
                 && !body.as_ref().is_some_and(|lines| lines.contains(line))
         })
         .map(|(line, _)| *line)
+        .collect()
+}
+
+/// A read of the whole environment of the app: `vars_os` in each form, and
+/// `vars` of `env` as a path or in a `use` group. `lex` removed the comments
+/// and the strings.
+static WHOLE_ENVIRONMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bvars_os\b|\benv\s*::\s*(?:vars\b|\{[^}]*\bvars\b)").unwrap());
+
+/// Each line of `source` that reads the whole environment of the app.
+fn whole_environment_reads(source: &str) -> Vec<usize> {
+    let code = lex(source).code;
+    WHOLE_ENVIRONMENT
+        .find_iter(&code)
+        .map(|hit| line_at(&code, hit.start()))
         .collect()
 }
 
@@ -994,6 +1014,43 @@ fn the_test_seams_of_cli_env_occur_only_in_test_code() {
 }
 
 #[test]
+fn only_process_platform_rs_reads_the_environment_for_a_program() {
+    let files = rust_files(&src_dir());
+    let mut errors = Vec::new();
+    for (file, source) in &files {
+        let lines = whole_environment_reads(source);
+        if file == PLATFORM_FILE {
+            assert!(!lines.is_empty(), "the check finds the reads in {file}");
+            continue;
+        }
+        errors.extend(lines.iter().map(|line| format!("{file}: line {line}")));
+    }
+    assert!(
+        errors.is_empty(),
+        "use platform::environment_for_programs, not the environment of the app (PRD 5, \"Linux\"):\n{}",
+        errors.join("\n")
+    );
+}
+
+/// The launcher inherits the environment of the app, so it must apply the
+/// changes itself. No unit test can see it outside an AppImage.
+#[test]
+fn the_launcher_removes_the_changes_of_the_package() {
+    const FILE: &str = "process/launcher.rs";
+    let code = lex(&fs::read_to_string(src_dir().join(FILE)).unwrap()).code;
+    for call in [
+        "platform::own_package_env_changes()",
+        "platform::own_package_start_dir()",
+    ] {
+        assert!(
+            code.match_indices(call)
+                .any(|(at, _)| in_body_of(&code, "new", at)),
+            "Launcher::new in {FILE} calls {call} (PRD 5, \"Linux\")"
+        );
+    }
+}
+
+#[test]
 fn the_crate_lint_denies_unsafe_code() {
     let manifest =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
@@ -1005,6 +1062,28 @@ fn the_crate_lint_denies_unsafe_code() {
 
 // The checkers themselves: each rule finds each form of a violation, and no
 // false hit stops normal work.
+
+#[test]
+fn the_environment_check_finds_each_form_of_a_read() {
+    for source in [
+        "let a = std::env::vars_os();",
+        "use std::env::vars_os;",
+        "use std::env::{self, vars_os as all};",
+        "for (name, value) in env::vars() {}",
+        "use std::env::{var,\n    vars};",
+    ] {
+        assert_eq!(whole_environment_reads(source).len(), 1, "{source}");
+    }
+    for source in [
+        "let home = std::env::var_os(\"HOME\");",
+        "use std::env::{var, var_os};",
+        "let vars = map.vars();",
+        "// std::env::vars_os()",
+        "let text = \"vars_os\";",
+    ] {
+        assert!(whole_environment_reads(source).is_empty(), "{source}");
+    }
+}
 
 #[test]
 fn the_provider_check_finds_a_name_in_any_case() {
