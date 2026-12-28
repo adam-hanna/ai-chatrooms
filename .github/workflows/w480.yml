@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [cold, tests]
+        part: [control, keeper-1, keeper-2]
     name: ${{ matrix.part }}
     runs-on: windows-2025
     timeout-minutes: 60
@@ -35,7 +35,7 @@ jobs:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
       - name: Build
-        run: pnpm test:rust --no-run --lib --test win480_probe --test live_m5 2>&1 | tee build.txt
+        run: pnpm test:rust --no-run --test win480_probe
         shell: bash
       - name: Loop
         run: node scripts/w480.mjs ${{ matrix.part }}
