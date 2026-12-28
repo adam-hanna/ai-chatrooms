@@ -89,6 +89,17 @@ impl Launcher {
             .stdin(Stdio::piped())
             .kill_on_drop(true);
         platform::new_session(&mut command);
+        // The program is not a part of the app: it gets no library and no
+        // folder of the package (an AppImage).
+        for (name, value) in platform::own_package_env_changes() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        if let Some(dir) = platform::own_package_start_dir() {
+            command.current_dir(dir);
+        }
         Self { command }
     }
 

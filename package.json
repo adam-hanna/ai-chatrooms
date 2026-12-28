@@ -29,6 +29,9 @@
     "release:smoke": "node scripts/release-smoke.mjs",
     "release:windows": "tauri build --bundles nsis --target x86_64-pc-windows-msvc -- --locked",
     "release:smoke:windows": "node scripts/release-smoke-windows.mjs",
+    "release:linux": "node scripts/release-linux.mjs",
+    "release:smoke:linux": "node scripts/release-smoke-linux.mjs",
+    "release:smoke:linux:containers": "node scripts/release-smoke-linux-containers.mjs",
     "build:rust": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {

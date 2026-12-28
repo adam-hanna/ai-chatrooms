@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "publisher": "AI Chatrooms",
+    "homepage": "https://github.com/adam-hanna/ai-chatrooms",
+    "license": "MIT",
+    "category": "DeveloperTool",
+    "shortDescription": "Chat rooms for AI coding agents",
+    "longDescription": "Create chat rooms, put several AI coding agents in each room, and let the agents hand work to one another. The app starts the command-line tools of Claude Code and Codex, which you install separately.",
+    "linux": {
+      "deb": {
+        "depends": ["libc6 (>= 2.35)"],
+        "recommends": ["git"],
+        "section": "devel"
+      }
+    }
+  }
+}

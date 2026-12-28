@@ -3,8 +3,8 @@
 //! shared types and the rules of the platform files.
 //!
 //! macOS reads the facts with `proc_pidinfo` (spike #18, tested). Linux reads
-//! `/proc`. Linux is not a release target. CI builds the Linux code and runs
-//! the tests of `tests/process_cleanup.rs` on it (issue #68).
+//! `/proc`. CI builds the Linux code and runs all the tests on it (issue
+//! #68), and the release workflow runs them again on the release runner.
 //!
 //! Wave 0 (#56) ports the tested functions of spike #18, because
 //! `signal_group` needs `facts` and `check`, and `cli_env` needs
@@ -12,9 +12,9 @@
 //! watchdog, the sweep and the exit hooks: [`signal_unreaped_group`],
 //! [`ensure_close_on_exec`] and [`exit_signal_pipe`].
 //!
-//! Linux: the start time counts from the boot of the machine, so a recorded
-//! identity is not unique across a restart of the machine. Linux is not a
-//! release target.
+//! Linux: the start time in `/proc` counts from the boot of the machine.
+//! [`facts`] adds an offset that each boot has for itself (`boot_offset_us`),
+//! so an identity of an earlier boot never matches a process of this one.
 //!
 //! Safety rule of this file: no function sends a signal to a pid or a group
 //! that did not pass the identity check directly before. No function sends a
@@ -23,6 +23,8 @@
 //! signal 0, which the system never delivers, to learn if a pid exists (also
 //! pid 1; never pid 0).
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -115,6 +117,116 @@ pub fn cli_fallback_dirs() -> Vec<std::path::PathBuf> {
 /// each name is itself.
 pub fn normalize_env_name(name: std::ffi::OsString) -> std::ffi::OsString {
     name
+}
+
+/// The variables that the runtime of an AppImage and its start script set,
+/// with no path of the AppImage in the value, or for the runtime only. The
+/// start script replaces an earlier value of `GTK_THEME` and of
+/// `PYTHONDONTWRITEBYTECODE`, so the value of the user is not known here.
+const APPIMAGE_ONLY_VARIABLES: &[&str] = &[
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
+    "GTK_THEME",
+    "PYTHONDONTWRITEBYTECODE",
+];
+
+/// The variables to which `AppRun` of an AppImage adds the value of another
+/// variable (`QT_PLUGIN_PATH`) by mistake. The rest is no value of the user.
+const APPIMAGE_WRONG_REST: &[&str] = &["GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0"];
+
+/// The changes that give the environment `vars` of the app the form that it
+/// had before the package of the app changed it: `None` removes a variable.
+/// Each program that is not a part of the app must start with these changes.
+///
+/// Only an AppImage (Linux) changes the environment. Its runtime and its
+/// start script put the folders of the mounted image first in `PATH`,
+/// `LD_LIBRARY_PATH`, `XDG_DATA_DIRS` and other lists, and point `PYTHONHOME`
+/// and the GTK, GIO and GDK variables into the image. A shell, git or a CLI
+/// that gets them loads the libraries of the image, or does not start. The
+/// core itself, its watchdog and the processes of the webview need them.
+///
+/// `exe` is the program of the app. An `APPDIR` that does not hold `exe` is
+/// from another AppImage that started the app: it is the environment of the
+/// user, and nothing changes.
+pub fn package_env_changes(
+    vars: &BTreeMap<OsString, OsString>,
+    exe: &std::path::Path,
+) -> Vec<(OsString, Option<OsString>)> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let Some(roots) = appimage_roots(vars, exe) else {
+        return Vec::new();
+    };
+    let in_image = |entry: &&[u8]| {
+        let entry = std::path::Path::new(std::ffi::OsStr::from_bytes(entry));
+        roots.iter().any(|root| entry.starts_with(root))
+    };
+    let mut changes = Vec::new();
+    for (name, value) in vars {
+        if APPIMAGE_ONLY_VARIABLES.iter().any(|only| name == only) {
+            changes.push((name.clone(), None));
+            continue;
+        }
+        // The scripts put their entries first. What follows them is the value
+        // that the app started with.
+        let entries: Vec<&[u8]> = value.as_bytes().split(|byte| *byte == b':').collect();
+        let own = entries.iter().take_while(|entry| in_image(entry)).count();
+        if own == 0 {
+            continue;
+        }
+        let mut rest = entries.get(own..).unwrap_or_default();
+        // The start script also adds this one folder to `XDG_DATA_DIRS`.
+        if name == "XDG_DATA_DIRS"
+            && let Some((&b"/usr/share", after)) = rest.split_first()
+        {
+            rest = after;
+        }
+        let rest = rest.join(&b':');
+        let wrong = APPIMAGE_WRONG_REST.iter().any(|wrong| name == wrong);
+        let restored = (!rest.is_empty() && !wrong).then(|| OsStringExt::from_vec(rest));
+        changes.push((name.clone(), restored));
+    }
+    changes
+}
+
+/// The folder in which a program that is not a part of the app starts when it
+/// gets no folder of its own. `None`: the folder of the app. `AppRun` starts
+/// the app in a folder of the image, and `OWD` holds the folder before that.
+pub fn package_start_dir(
+    vars: &BTreeMap<OsString, OsString>,
+    exe: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    appimage_roots(vars, exe)?;
+    ["OWD", "HOME"]
+        .iter()
+        .filter_map(|name| vars.get(std::ffi::OsStr::new(name)))
+        .map(std::path::PathBuf::from)
+        .find(|dir| dir.is_absolute() && dir.is_dir())
+        .or_else(|| Some(std::path::PathBuf::from("/")))
+}
+
+/// The spellings of the folder of the mounted image, when `exe` is in it:
+/// the text of `APPDIR`, and its real path (`AppRun` uses the real path).
+fn appimage_roots(
+    vars: &BTreeMap<OsString, OsString>,
+    exe: &std::path::Path,
+) -> Option<Vec<std::path::PathBuf>> {
+    let appdir = std::path::PathBuf::from(vars.get(std::ffi::OsStr::new("APPDIR"))?);
+    // `/` as the image would hold each program and each path.
+    if !appdir.is_absolute() || appdir.parent().is_none() {
+        return None;
+    }
+    let mut roots = vec![appdir.clone()];
+    if let Ok(real) = std::fs::canonicalize(&appdir)
+        && real != appdir
+    {
+        roots.push(real);
+    }
+    roots
+        .iter()
+        .any(|root| exe.starts_with(root))
+        .then_some(roots)
 }
 
 /// The variable that gives the home directory when `HOME` is not set. Unix
@@ -354,8 +466,34 @@ pub fn facts(pid: u32) -> Option<ProcessFacts> {
         pid,
         ppid: fields.get(1)?.parse().ok()?,
         pgid: fields.get(2)?.parse().ok()?,
-        started_at_us: ticks.checked_mul(1_000_000)? / per_second,
+        started_at_us: (ticks.checked_mul(1_000_000)? / per_second).checked_add(boot_offset_us())?,
     })
+}
+
+/// The offset that this boot adds to each start time. The start time of
+/// `/proc` counts from the boot, so after a restart of the machine another
+/// process can have the pid and the start time of a recorded one. The offset
+/// comes from the random ID of the boot, and it is 0 when the system has no
+/// ID. The time of the boot (`btime`) is no choice: it moves with each step
+/// of the clock.
+#[cfg(target_os = "linux")]
+fn boot_offset_us() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_or(0, |id| boot_offset_of(&id))
+    })
+}
+
+/// [`boot_offset_us`] for the text of a boot ID: its first 8 hexadecimal
+/// digits, in steps of 1000 s. The largest value is less than half of the
+/// range of `i64`.
+#[cfg(any(target_os = "linux", test))]
+fn boot_offset_of(boot_id: &str) -> i64 {
+    boot_id
+        .get(..8)
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+        .map_or(0, |number| i64::from(number) * 1_000_000_000)
 }
 
 /// The pids of all processes.
@@ -1348,6 +1486,208 @@ mod tests {
         assert_eq!(me.pid, std::process::id());
         assert!(me.started_at_us > 0);
         assert!(all_processes().iter().any(|p| p.pid == me.pid));
+    }
+
+    fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect()
+    }
+
+    /// The environment `start` after the runtime, the GTK hook and `AppRun`
+    /// of a Tauri AppImage at `image`, in their order.
+    fn in_appimage(start: &[(&str, &str)], image: &str) -> BTreeMap<OsString, OsString> {
+        let mut vars = env_map(start);
+        let old = |vars: &BTreeMap<_, _>, name: &str| -> String {
+            vars.get(std::ffi::OsStr::new(name))
+                .map_or_else(String::new, |value: &OsString| {
+                    value.to_string_lossy().into_owned()
+                })
+        };
+        let data = format!(
+            "{image}/usr/share:/usr/share:{}",
+            old(&vars, "XDG_DATA_DIRS")
+        );
+        let hook = [
+            ("APPIMAGE", "/home/user/AI-Chatrooms.AppImage".to_owned()),
+            ("ARGV0", "./AI-Chatrooms.AppImage".to_owned()),
+            ("APPDIR", image.to_owned()),
+            ("OWD", "/".to_owned()),
+            ("GTK_DATA_PREFIX", image.to_owned()),
+            ("GTK_THEME", "Adwaita:light".to_owned()),
+            ("XDG_DATA_DIRS", data),
+            (
+                "GSETTINGS_SCHEMA_DIR",
+                format!("{image}//usr/share/schemas"),
+            ),
+            (
+                "GI_TYPELIB_PATH",
+                format!("{image}//usr/lib/girepository-1.0"),
+            ),
+            ("GIO_MODULE_DIR", format!("{image}//usr/lib/gio/modules")),
+            ("GTK_EXE_PREFIX", format!("{image}//usr")),
+            ("GTK_PATH", format!("{image}//usr/lib/gtk-3.0")),
+            (
+                "GTK_IM_MODULE_FILE",
+                format!("{image}//usr/lib/immodules.cache"),
+            ),
+            (
+                "GDK_PIXBUF_MODULE_FILE",
+                format!("{image}//usr/lib/loaders.cache"),
+            ),
+        ];
+        for (name, value) in hook {
+            vars.insert(name.into(), value.into());
+        }
+        let qt = old(&vars, "QT_PLUGIN_PATH");
+        let lists = [
+            ("PATH", "usr/bin/ usr/sbin/ usr/games/ bin/ sbin/"),
+            ("LD_LIBRARY_PATH", "usr/lib/ usr/lib/x86_64-linux-gnu/ lib/"),
+            ("PYTHONPATH", "usr/share/pyshared/"),
+            ("XDG_DATA_DIRS", "usr/share/"),
+            ("PERLLIB", "usr/share/perl5/ usr/lib/perl5/"),
+            ("GSETTINGS_SCHEMA_DIR", "usr/share/glib-2.0/schemas/"),
+            (
+                "QT_PLUGIN_PATH",
+                "usr/lib/qt4/plugins/ usr/lib/qt5/plugins/",
+            ),
+        ];
+        for (name, folders) in lists {
+            let mut value = String::new();
+            for folder in folders.split(' ') {
+                value.push_str(&format!("{image}/{folder}:"));
+            }
+            value.push_str(&old(&vars, name));
+            vars.insert(name.into(), value.into());
+        }
+        for (name, value) in [
+            (
+                "GST_PLUGIN_SYSTEM_PATH",
+                format!("{image}/usr/lib/gst:{qt}"),
+            ),
+            ("PYTHONHOME", format!("{image}/usr/")),
+            ("PYTHONDONTWRITEBYTECODE", "1".to_owned()),
+        ] {
+            vars.insert(name.into(), value.into());
+        }
+        vars
+    }
+
+    const IMAGE: &str = "/tmp/.mount_AI-Chabcdef";
+    const IMAGE_EXE: &str = "/tmp/.mount_AI-Chabcdef/usr/bin/ai-chatrooms";
+
+    #[test]
+    fn a_program_outside_an_appimage_gets_the_environment_before_the_image() {
+        let starts: [&[(&str, &str)]; 3] = [
+            // A desktop session with no list variable but `PATH`.
+            &[("HOME", "/home/user"), ("PATH", "/usr/bin:/bin")],
+            // Each list has a value of the user. It comes back as it was,
+            // also with an empty entry and with `/usr/share`.
+            &[
+                ("HOME", "/home/user"),
+                ("LD_LIBRARY_PATH", "/opt/a/lib::/opt/b/lib"),
+                ("PATH", "/home/user/bin:/usr/bin"),
+                ("PERLLIB", "/opt/perl"),
+                ("PYTHONPATH", "/opt/python"),
+                ("QT_PLUGIN_PATH", "/opt/qt/plugins"),
+                ("XDG_DATA_DIRS", "/usr/share:/usr/local/share"),
+            ],
+            // A value that only looks like a list stays as it is.
+            &[
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+                ("PATH", "/usr/bin"),
+                ("XDG_DATA_DIRS", "/home/user/share"),
+            ],
+        ];
+        for start in starts {
+            let mut vars = in_appimage(start, IMAGE);
+            for (name, value) in package_env_changes(&vars, std::path::Path::new(IMAGE_EXE)) {
+                match value {
+                    Some(value) => vars.insert(name, value),
+                    None => vars.remove(&name),
+                };
+            }
+            assert_eq!(vars, env_map(start));
+        }
+    }
+
+    #[test]
+    fn an_app_that_is_not_in_the_appimage_keeps_its_environment() {
+        // The package of the system, started from a terminal in an AppImage.
+        let vars = in_appimage(&[("PATH", "/usr/bin")], IMAGE);
+        let exe = std::path::Path::new("/usr/bin/ai-chatrooms");
+        assert_eq!(package_env_changes(&vars, exe), []);
+        assert_eq!(package_start_dir(&vars, exe), None);
+        // No AppImage, and an `APPDIR` that is no folder of an image.
+        for appdir in [None, Some(""), Some("/"), Some("usr")] {
+            let mut vars = env_map(&[("PATH", "/usr/bin"), ("GTK_THEME", "Custom")]);
+            if let Some(appdir) = appdir {
+                vars.insert("APPDIR".into(), appdir.into());
+            }
+            assert_eq!(package_env_changes(&vars, exe), [], "{appdir:?}");
+            assert_eq!(package_start_dir(&vars, exe), None, "{appdir:?}");
+        }
+    }
+
+    /// `APPDIR` names a link, and `AppRun` writes the real path of it.
+    #[test]
+    fn the_real_path_of_the_appimage_folder_is_also_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("image");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut vars = env_map(&[("PATH", "/usr/bin")]);
+        vars.insert("APPDIR".into(), link.clone().into());
+        vars.insert(
+            "PATH".into(),
+            format!(
+                "{}/usr/bin/:{}/bin:/usr/bin",
+                real.display(),
+                link.display()
+            )
+            .into(),
+        );
+        let exe = real.join("usr/bin/ai-chatrooms");
+        assert_eq!(
+            package_env_changes(&vars, &exe),
+            [
+                ("APPDIR".into(), None),
+                ("PATH".into(), Some("/usr/bin".into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_of_an_appimage_starts_in_the_folder_before_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let exe = std::path::Path::new(IMAGE_EXE);
+        for (owd, home, expected) in [
+            (Some(folder), "/", folder),
+            (Some("/no/such/folder"), folder, folder),
+            (None, folder, folder),
+            (None, "/no/such/folder", "/"),
+        ] {
+            let mut vars = env_map(&[("APPDIR", IMAGE), ("HOME", home)]);
+            if let Some(owd) = owd {
+                vars.insert("OWD".into(), owd.into());
+            }
+            assert_eq!(package_start_dir(&vars, exe), Some(expected.into()));
+        }
+    }
+
+    #[test]
+    fn each_boot_has_its_own_offset_of_the_start_times() {
+        let one = boot_offset_of("0f3c9a1e-7a54-4b1f-9a77-3f1f0c2d4e5f\n");
+        let two = boot_offset_of("0f3c9a1f-7a54-4b1f-9a77-3f1f0c2d4e5f\n");
+        assert_eq!(two - one, 1_000_000_000);
+        // Room for the longest run of a machine.
+        assert!(boot_offset_of("ffffffff-") < i64::MAX / 2);
+        for text in ["", "0f3c", "not a boot id"] {
+            assert_eq!(boot_offset_of(text), 0, "{text}");
+        }
     }
 
     /// A shell with a `sleep` child, both killed on drop also when the test

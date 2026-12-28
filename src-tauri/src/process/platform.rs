@@ -20,6 +20,9 @@
 //! that did not pass the identity check directly before. No function stops
 //! pid 0, pid 1, the core itself or the group of the core.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
@@ -38,7 +41,9 @@ pub use windows::*;
 pub struct ProcessIdentity {
     pub pid: u32,
     /// The start time from the OS, in microseconds. On Linux it has the
-    /// precision of a clock tick. Only equality is used.
+    /// precision of a clock tick, and it is no time of the calendar: it counts
+    /// from the boot and has an offset for the boot. Only equality and the
+    /// order of two processes are used.
     pub started_at_us: i64,
 }
 
@@ -63,6 +68,34 @@ impl ProcessFacts {
             started_at_us: self.started_at_us,
         }
     }
+}
+
+/// The environment for a program that is not a part of the app (the login
+/// shell, git, a CLI): the environment of the app, with no change that the
+/// package of the app made ([`package_env_changes`]).
+pub fn environment_for_programs() -> BTreeMap<OsString, OsString> {
+    let mut vars: BTreeMap<_, _> = std::env::vars_os().collect();
+    for (name, value) in own_package_env_changes() {
+        match value {
+            Some(value) => vars.insert(name, value),
+            None => vars.remove(&name),
+        };
+    }
+    vars
+}
+
+/// [`package_env_changes`] for this process.
+pub fn own_package_env_changes() -> Vec<(OsString, Option<OsString>)> {
+    std::env::current_exe().map_or_else(
+        |_| Vec::new(),
+        |exe| package_env_changes(&std::env::vars_os().collect(), &exe),
+    )
+}
+
+/// [`package_start_dir`] for this process.
+pub fn own_package_start_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    package_start_dir(&std::env::vars_os().collect(), &exe)
 }
 
 /// The result of the identity check.
