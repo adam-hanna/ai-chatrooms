@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [probe, tests]
+        part: [cold, tests]
     name: ${{ matrix.part }}
     runs-on: windows-2025
     timeout-minutes: 60
@@ -38,5 +38,5 @@ jobs:
         run: pnpm test:rust --no-run --lib --test win480_probe --test live_m5 2>&1 | tee build.txt
         shell: bash
       - name: Loop
-        run: bash scripts/w480.sh ${{ matrix.part }}
-        shell: bash
+        run: node scripts/w480.mjs ${{ matrix.part }}
+        shell: pwsh

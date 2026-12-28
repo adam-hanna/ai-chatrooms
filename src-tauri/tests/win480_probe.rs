@@ -154,6 +154,11 @@ async fn w480_probe() {
         });
     }
     let shell = platform::posix_shell().expect("a POSIX shell");
+    if mode == "cold" {
+        cold(&manager, dir.path(), &shell, end, killers > 0).await;
+        stop.store(true, Ordering::Relaxed);
+        return;
+    }
     let native = std::env::var_os("SystemRoot")
         .map(|root| PathBuf::from(root).join("System32").join("cmd.exe"));
     let mut tasks = Vec::new();
@@ -233,5 +238,69 @@ async fn w480_probe() {
         at(990),
         at(999),
         times.last().copied().unwrap_or(0)
+    );
+}
+
+/// Rounds with no other shell: a victim that is stopped `delay` ms after its
+/// start, and two shells that start at nearly the same time. Does the stop
+/// of one shell in its start change the start of another one?
+async fn cold(manager: &Arc<ProcessManager>, dir: &Path, shell: &Path, end: Instant, kill: bool) {
+    let (mut rounds, mut bad, mut slow, mut worst) = (0u64, 0u64, 0u64, 0u128);
+    let sh = ["-c", "echo ready"];
+    while Instant::now() < end {
+        rounds += 1;
+        let delay = Duration::from_millis(rounds * 7 % 260);
+        let gap = Duration::from_millis(rounds * 11 % 60);
+        let began = now();
+        let victim = async {
+            if !kill {
+                return;
+            }
+            if let Ok(mut child) = manager
+                .spawn(spec(dir, shell.to_path_buf(), &["-c", "read x"]))
+                .await
+            {
+                tokio::time::sleep(delay).await;
+                child.control.stop(Duration::ZERO).await;
+            }
+        };
+        let other = |wait: Duration| async move {
+            tokio::time::sleep(wait).await;
+            let begin = Instant::now();
+            let seen = by_manager(manager, spec(dir, shell.to_path_buf(), &sh)).await;
+            (seen, begin.elapsed().as_millis())
+        };
+        let ((), one, two) = tokio::join!(victim, other(gap), other(gap * 2));
+        for (seen, took) in [one, two] {
+            worst = worst.max(took);
+            if took > 3000 {
+                slow += 1;
+                println!(
+                    "W480 SLOW cold round {rounds} from {began} delay {delay:?} gap {gap:?} {took} ms"
+                );
+            }
+            match seen {
+                Ok(seen) if seen.out.trim() == "ready" && seen.code == Some(0) => {}
+                Ok(seen) => {
+                    bad += 1;
+                    println!(
+                        "W480 BAD cold worker 0 pid {} round {rounds} from {began} to {} delay {delay:?} gap {gap:?} {took} ms code {:?} ({:#x}) out {:?} err {:?} facts {}",
+                        seen.pid,
+                        now(),
+                        seen.code,
+                        seen.code.unwrap_or(0),
+                        seen.out,
+                        seen.err,
+                        seen.facts_at_eof
+                    );
+                }
+                Err(error) => println!("W480 SPAWN ERROR cold {error}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!(
+        "W480 RESULT cold kill {kill}: rounds {rounds} starts {} bad {bad} over 3 s {slow}; max {worst} ms",
+        rounds * 2
     );
 }

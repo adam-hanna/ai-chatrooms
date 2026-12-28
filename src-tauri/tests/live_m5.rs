@@ -5186,12 +5186,15 @@ impl Run<'_> {
             // of the helper step: it would end this step before the turn
             // (issue #480). From here an error of `rev` is a fault again.
             let rev = ids.rev.clone();
-            self.wait("rev leaves the error after the Retry", async |run: &Self| {
-                run.members()
-                    .await
-                    .iter()
-                    .any(|member| member.id == rev && member.state != MemberState::Error)
-            })
+            self.wait(
+                "rev leaves the error after the Retry",
+                async |run: &Self| {
+                    run.members()
+                        .await
+                        .iter()
+                        .any(|member| member.id == rev && member.state != MemberState::Error)
+                },
+            )
             .await?;
             self.error_ok = None;
             self.fact("rev-sizes: rev was in error after the control turn; Retry".to_owned());
