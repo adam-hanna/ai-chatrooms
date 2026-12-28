@@ -380,6 +380,12 @@ describe("the worktree toggle", () => {
       { ...GIT, isGit: false, toplevel: null, branch: null, branches: [] },
       "The repository path is not a git repository.",
     ],
+    [
+      // The members panel uses the form too, and the path of a room cannot change.
+      "a folder that does not exist",
+      { ...GIT, isGit: false, missing: true, toplevel: null, branch: null, branches: [] },
+      "The folder of the repository path does not exist.",
+    ],
   ])("it is disabled with %s", async (_name, repo, hint) => {
     renderForm({ repo });
     await settle();
@@ -388,14 +394,14 @@ describe("the worktree toggle", () => {
     expect(screen.getByText(hint)).toBeTruthy();
   });
 
-  test("a worktree from a template with no repository can be turned off, and shows an error", async () => {
+  test("a worktree from a template with no check of the path can be turned off, and shows no error", async () => {
     const { onChange } = renderForm({
       repo: null,
       value: agent({ worktree: true }),
       showErrors: true,
     });
     await settle();
-    expect(screen.getByText("Check the repository path, or turn off the worktree.")).toBeTruthy();
+    expect(screen.queryByText(/turn off the worktree/i)).toBeNull();
     const toggle = screen.getByRole("checkbox", { name: "Own git worktree" }) as HTMLInputElement;
     expect(toggle.disabled).toBe(false);
     fireEvent.click(toggle);

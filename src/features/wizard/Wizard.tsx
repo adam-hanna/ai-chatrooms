@@ -44,25 +44,33 @@ import {
   type AgentDraft,
   ALL_CHOSEN,
   agentNames,
+  baseInUse,
+  baseNote,
+  type ChosenFields,
   checkDraft,
   chosenAfter,
   type DraftErrors,
+  draftInUse,
+  draftWanted,
   emptyAgent,
   emptyDraft,
   errorList,
   isAbsolutePath,
+  losesValues,
   MAX_OTHER_AGENTS,
   type ModeratorDraft,
   moderatorForCreate,
   moderatorRole,
   NOTHING_CHOSEN,
   otherNames,
+  type PathState,
   promptBytes,
   settingsDraft,
   startModerator,
   templateAgent,
   type WizardDraft,
   withNewDefaults,
+  worktreeInUse,
 } from "./draft";
 import "./wizard.css";
 
@@ -80,6 +88,13 @@ export const AGENT_STEP_HINT =
 /** The state of a repository path with no folder, for example from a template. */
 export const MISSING_FOLDER_TEXT =
   "This folder does not exist. Change the path. The other values of the form stay.";
+
+/** The mark of an agent that wants a worktree in a folder with no repository. */
+export const NO_WORKTREE_TEXT = "No worktree: the folder is not a git repository";
+
+/** The message when the check at Start took a worktree or the base branch away. */
+export const START_HELD_TEXT =
+  "The room did not start, because the check of the folder changed its values: an agent gets no worktree, or the base branch is not used. Look at the form, then click Start again to use these values.";
 
 /** The model of a summary row: the ID, or "Provider default" (design-m5 15.1). */
 export function rowModel(model: string | null): string {
@@ -121,60 +136,37 @@ type RepoCheck =
   | { state: "failed"; path: string; error: CoreError };
 
 /** The answer of one check of the repository path. `stale`: a newer check replaced it. */
-type CheckOutcome = { state: "done"; info: RepoInfo } | { state: "failed" } | { state: "stale" };
+type CheckOutcome = Exclude<PathState, { state: "unchecked" }> | { state: "stale" };
 
 /**
- * The draft after the git state of `target` came: a folder inside a
- * repository becomes the top-level folder (docs/design-m2.md, section 9,
- * "Repository path"), a base branch that the repository does not have goes,
- * and with no git repository no agent can have a worktree. With a git
- * repository, each worktree toggle that nobody set takes the default
- * (docs/design-m3.md, section 12). A missing folder changes nothing: the base
- * branch and the worktrees of a template wait for the correct path.
+ * The draft after the git state of `target` came. A folder inside a repository
+ * becomes the top-level folder (docs/design-m2.md, section 9, "Repository
+ * path"). A repository at the path of the template binds the base branch of
+ * the template to it. The check changes no other value: the draft keeps the
+ * wanted worktrees and the wanted base branch, and `draftInUse` calculates
+ * the values that the room gets (docs/design-m2.md, section 10, "Wanted
+ * values").
  */
-export function withRepoInfo(
-  draft: WizardDraft,
-  target: string,
-  info: RepoInfo,
-  defaults: AgentDefaults = BUILT_IN_DEFAULTS,
-): WizardDraft {
-  if (info.missing) return draft;
-  const top = info.isGit && info.toplevel !== null ? info.toplevel : target;
+export function withRepoInfo(draft: WizardDraft, target: string, info: RepoInfo): WizardDraft {
+  if (!info.isGit) return draft;
+  const top = info.toplevel ?? target;
+  const base = draft.baseBranch;
   return {
     ...draft,
     repoPath: draft.repoPath.trim() === target ? top : draft.repoPath,
     baseBranch:
-      info.isGit && draft.baseBranch !== null && info.branches.includes(draft.baseBranch)
-        ? draft.baseBranch
-        : null,
-    agents: draft.agents.map((item) => {
-      const worktree = info.isGit
-        ? item.chosen.worktree
-          ? item.agent.worktree
-          : defaults.worktree
-        : false;
-      return worktree === item.agent.worktree
-        ? item
-        : { ...item, agent: { ...item.agent, worktree } };
-    }),
+      base !== null && !base.bound && base.path === target
+        ? { ...base, path: top, bound: true }
+        : base,
   };
 }
 
-/**
- * The draft after a failed check of the path: no base branch, and each
- * worktree toggle that only the default turned on goes off, because the app
- * does not know if the folder is a git repository.
- */
-export function withoutGit(draft: WizardDraft): WizardDraft {
-  return {
-    ...draft,
-    baseBranch: null,
-    agents: draft.agents.map((item) =>
-      !item.chosen.worktree && item.agent.worktree
-        ? { ...item, agent: { ...item.agent, worktree: false } }
-        : item,
-    ),
-  };
+/** What `check` says about the folder at `path`. */
+function pathStateOf(check: RepoCheck | null, path: string): PathState {
+  if (check === null || check.path !== path || check.state === "checking") {
+    return { state: "unchecked" };
+  }
+  return check.state === "done" ? { state: "done", info: check.info } : { state: "failed" };
 }
 
 /** The provider of a new agent: a usable provider, a different one for each row where possible. */
@@ -186,7 +178,15 @@ function defaultProvider(providers: readonly ProviderStatus[], index: number): s
 /** The open dialog of the wizard: the moderator, a new agent, or an agent of the list. */
 type DialogState =
   | { kind: "moderator"; value: NewModerator; opened: NewModerator }
-  | { kind: "agent"; key: number | null; value: NewAgent; showErrors: boolean };
+  | {
+      kind: "agent";
+      key: number | null;
+      /** `worktree` is the wanted value. The dialog shows the value in use. */
+      value: NewAgent;
+      /** The user or a template set the worktree toggle. */
+      worktreeChosen: boolean;
+      showErrors: boolean;
+    };
 
 /** Tells if two moderators have the same provider, model and effort (the start values). */
 function sameStartFields(a: NewModerator, b: NewModerator): boolean {
@@ -333,9 +333,13 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   // The git state applies only to the path that it was read for.
   const repoPath = draft.repoPath.trim();
-  const repo = repoCheck?.state === "done" && repoCheck.path === repoPath ? repoCheck.info : null;
-  const hasGit = useRef(false);
-  hasGit.current = repo?.isGit === true;
+  const pathState = pathStateOf(repoCheck, repoPath);
+  const repo = pathState.state === "done" ? pathState.info : null;
+  // The state of the path at the press on Start. The press ends the edit of
+  // the path field, so its check can end before the click.
+  const pressed = useRef<PathState | null>(null);
+  // The check at Start took values away: Start waits for a second click.
+  const [held, setHeld] = useState(false);
 
   // The room defaults can arrive after the wizard. They fill the guardrails
   // until the user changes one or applies a template (docs/design-m4.md,
@@ -354,7 +358,7 @@ export function Wizard(props: WizardProps): JSX.Element {
     if (stored === undefined) return;
     setDraft((current) => ({
       ...current,
-      agents: current.agents.map((item) => withNewDefaults(item, stored, hasGit.current)),
+      agents: current.agents.map((item) => withNewDefaults(item, stored)),
     }));
   }, [stored]);
 
@@ -369,7 +373,11 @@ export function Wizard(props: WizardProps): JSX.Element {
     ),
   ];
 
-  const result = checkDraft(draft, providers, repo, checked === "template");
+  const inUse = draftInUse(draft, pathState, defaults);
+  const result =
+    checked === "template"
+      ? checkDraft(draftWanted(draft, defaults), providers, pathState, true)
+      : checkDraft(inUse, providers, pathState);
   const errors: DraftErrors = checked !== false ? result.errors : { settings: {}, agent: {} };
 
   function inspect(path: string): Promise<CheckOutcome> {
@@ -378,6 +386,7 @@ export function Wizard(props: WizardProps): JSX.Element {
     if (running.current?.target === target) return running.current.promise;
     repoRequest.current += 1;
     const mine = repoRequest.current;
+    setHeld(false);
     setRepoCheck({ state: "checking", path: target });
     const promise = api.inspectRepo(target).then(
       (info): CheckOutcome => {
@@ -385,15 +394,13 @@ export function Wizard(props: WizardProps): JSX.Element {
         running.current = null;
         const top = info.isGit && info.toplevel !== null ? info.toplevel : target;
         setRepoCheck({ state: "done", path: top, info, movedFrom: top !== target ? target : null });
-        setDraft((current) => withRepoInfo(current, target, info, defaults));
+        setDraft((current) => withRepoInfo(current, target, info));
         return { state: "done", info };
       },
       (reason: unknown): CheckOutcome => {
         if (repoRequest.current !== mine) return { state: "stale" };
         running.current = null;
         setRepoCheck({ state: "failed", path: target, error: toCoreError(reason) });
-        // A base branch that no check confirmed does not go to the core.
-        setDraft(withoutGit);
         return { state: "failed" };
       },
     );
@@ -402,30 +409,26 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   /**
-   * The draft and the git state for Start and Save as template. When the
+   * The draft and the state of its path for Start and Save as template. When the
    * current path has no check yet, or its check runs, it waits for that check,
    * so that the core never gets a path or a base branch that the wizard did
    * not check. A missing folder gets a new check: the user can make the folder
    * again. `null`: the user changed the path while the check ran.
    */
-  async function checkedDraft(): Promise<{ draft: WizardDraft; repo: RepoInfo | null } | null> {
+  async function checkedDraft(): Promise<{ draft: WizardDraft; path: PathState } | null> {
     const target = draft.repoPath.trim();
-    const done =
-      repoCheck !== null &&
-      repoCheck.state !== "checking" &&
-      repoCheck.path === target &&
-      repo?.missing !== true;
+    const done = pathState.state !== "unchecked" && repo?.missing !== true;
     if (target.length === 0 || !isAbsolutePath(target) || done) {
-      return { draft, repo };
+      return { draft, path: pathState };
     }
     const outcome = await inspect(target);
     switch (outcome.state) {
       case "stale":
         return null;
       case "failed":
-        return { draft: withoutGit(draft), repo: null };
+        return { draft, path: outcome };
       case "done":
-        return { draft: withRepoInfo(draft, target, outcome.info, defaults), repo: outcome.info };
+        return { draft: withRepoInfo(draft, target, outcome.info), path: outcome };
     }
   }
 
@@ -434,10 +437,26 @@ export function Wizard(props: WizardProps): JSX.Element {
     setDialog({
       kind: "agent",
       key: item?.key ?? null,
-      value:
-        item?.agent ??
-        emptyAgent(defaultProvider(providers, draft.agents.length), defaults, hasGit.current),
+      value: item?.agent ?? emptyAgent(defaultProvider(providers, draft.agents.length), defaults),
+      worktreeChosen: item?.chosen.worktree ?? false,
       showErrors: item !== null && checked !== false,
+    });
+  }
+
+  /** The agent of the dialog with the worktree in use, also when a check ends. */
+  function dialogAgent(open: DialogState & { kind: "agent" }): NewAgent {
+    const chosen = { ...NOTHING_CHOSEN, worktree: open.worktreeChosen };
+    const worktree = worktreeInUse({ key: 0, agent: open.value, chosen }, pathState, defaults);
+    return { ...open.value, worktree };
+  }
+
+  /** A change in the dialog. Only a change of the toggle changes the wanted worktree. */
+  function changeAgent(open: DialogState & { kind: "agent" }, next: NewAgent): void {
+    const toggled = next.worktree !== dialogAgent(open).worktree;
+    setDialog({
+      ...open,
+      value: toggled ? next : { ...next, worktree: open.value.worktree },
+      worktreeChosen: open.worktreeChosen || toggled,
     });
   }
 
@@ -445,11 +464,15 @@ export function Wizard(props: WizardProps): JSX.Element {
   async function submitAgent(): Promise<void> {
     if (dialog?.kind !== "agent") return;
     const taken = otherNames(draft, dialog.key);
-    if (hasErrors(agentErrors(dialog.value, providers, repo, taken))) {
+    if (hasErrors(agentErrors(dialogAgent(dialog), providers, repo, taken))) {
       setDialog({ ...dialog, showErrors: true });
       return;
     }
-    const { key, value } = dialog;
+    const { key, value, worktreeChosen } = dialog;
+    const chosenOf = (chosen: ChosenFields, before: NewAgent): ChosenFields => ({
+      ...chosenAfter(chosen, before, value),
+      worktree: worktreeChosen,
+    });
     const addedKey = key === null ? newKey() : null;
     // The eleventh agent disables "Add agent": the focus goes to the Edit
     // button of the new row, not to the disabled button.
@@ -461,7 +484,7 @@ export function Wizard(props: WizardProps): JSX.Element {
         const added: AgentDraft = {
           key: addedKey,
           agent: value,
-          chosen: chosenAfter(NOTHING_CHOSEN, emptyAgentFor(current), value),
+          chosen: chosenOf(NOTHING_CHOSEN, emptyAgentFor(current)),
         };
         return { ...current, agents: [...current.agents, added] };
       }
@@ -469,7 +492,7 @@ export function Wizard(props: WizardProps): JSX.Element {
         ...current,
         agents: current.agents.map((item) =>
           item.key === key
-            ? { ...item, agent: value, chosen: chosenAfter(item.chosen, item.agent, value) }
+            ? { ...item, agent: value, chosen: chosenOf(item.chosen, item.agent) }
             : item,
         ),
       };
@@ -479,7 +502,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   /** The new agent that the dialog started from, for the fields that the user chose. */
   function emptyAgentFor(current: WizardDraft): NewAgent {
-    return emptyAgent(defaultProvider(providers, current.agents.length), defaults, hasGit.current);
+    return emptyAgent(defaultProvider(providers, current.agents.length), defaults);
   }
 
   /**
@@ -554,7 +577,10 @@ export function Wizard(props: WizardProps): JSX.Element {
       name: spec.name,
       brief: spec.brief,
       repoPath: spec.repoPath,
-      baseBranch: spec.baseBranch,
+      baseBranch:
+        spec.baseBranch === null
+          ? null
+          : { name: spec.baseBranch, path: spec.repoPath.trim(), bound: false },
       settings: settingsDraft(spec.settings),
       agents,
       moderator,
@@ -575,7 +601,7 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   async function saveTemplate(name: string, replace: boolean): Promise<void> {
-    const found = checkDraft(draft, providers, repo, true);
+    const found = checkDraft(draftWanted(draft, defaults), providers, pathState, true);
     if (found.spec === null) {
       throw new Error("The form has errors.");
     }
@@ -602,7 +628,8 @@ export function Wizard(props: WizardProps): JSX.Element {
     busyRef.current = false;
     setBusy(null);
     if (prepared === null) return;
-    const found = checkDraft(prepared.draft, providers, prepared.repo, true);
+    const wanted = draftWanted(prepared.draft, defaults);
+    const found = checkDraft(wanted, providers, prepared.path, true);
     if (found.spec === null) {
       showErrors(found.errors, "template");
       return;
@@ -629,7 +656,11 @@ export function Wizard(props: WizardProps): JSX.Element {
     if (busyRef.current) return;
     busyRef.current = true;
     setSubmitError(null);
+    setHeld(false);
     setBusy("start");
+    // The values that the form showed when the user pressed Start.
+    const before = draftInUse(draft, pressed.current ?? pathState, defaults);
+    pressed.current = null;
     const done = () => {
       busyRef.current = false;
       setBusy(null);
@@ -639,10 +670,17 @@ export function Wizard(props: WizardProps): JSX.Element {
       done();
       return;
     }
-    const found = checkDraft(prepared.draft, providers, prepared.repo);
+    const after = draftInUse(prepared.draft, prepared.path, defaults);
+    const found = checkDraft(after, providers, prepared.path);
     if (found.spec === null || found.spec.moderator === null) {
       done();
       showErrors(found.errors, "room");
+      return;
+    }
+    // The room must not get less than the form showed at the press on Start.
+    if (losesValues(before, after)) {
+      done();
+      setHeld(true);
       return;
     }
     setChecked("room");
@@ -662,6 +700,7 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   const list = checked !== false ? errorList(draft, errors) : [];
+  const note = baseNote(draft, pathState);
   const fullAuto = draft.agents.filter((item) => item.agent.permissionPreset === "full_auto");
   const full = draft.agents.length >= MAX_OTHER_AGENTS;
 
@@ -757,15 +796,8 @@ export function Wizard(props: WizardProps): JSX.Element {
                     .join(" ")}
                   onChange={(event) => {
                     const value = event.target.value;
-                    // A base branch belongs to the repository of the old path.
-                    // With no repository there, it comes from a template: it
-                    // stays, and the check of the new path decides.
-                    const hadGit = repoCheck?.state === "done" && repoCheck.info.isGit;
-                    setDraft((current) =>
-                      !hadGit || current.repoPath.trim() === value.trim()
-                        ? { ...current, repoPath: value }
-                        : { ...current, repoPath: value, baseBranch: null },
-                    );
+                    setHeld(false);
+                    setDraft((current) => ({ ...current, repoPath: value }));
                   }}
                   onBlur={() => {
                     if (repoPath.length > 0 && repoCheck?.path !== repoPath) void inspect(repoPath);
@@ -789,6 +821,7 @@ export function Wizard(props: WizardProps): JSX.Element {
               )}
               <div id={`${id}-repo-state`} aria-live="polite">
                 <RepoState check={repoCheck} repoPath={repoPath} />
+                {note !== null && <p className="hint wizard-untrusted">{note}</p>}
               </div>
             </div>
             {/* Issue #370: after a check, the trust of the settings of the
@@ -803,13 +836,16 @@ export function Wizard(props: WizardProps): JSX.Element {
                 <label htmlFor={`${id}-base-branch`}>Base branch</label>
                 <select
                   id={`${id}-base-branch`}
-                  value={draft.baseBranch ?? ""}
+                  value={baseInUse(draft, pathState)?.name ?? ""}
                   aria-describedby={`${id}-base-branch-hint`}
                   onChange={(event) => {
                     const value = event.target.value;
                     setDraft((current) => ({
                       ...current,
-                      baseBranch: value === "" ? null : value,
+                      baseBranch:
+                        value === ""
+                          ? null
+                          : { name: value, path: current.repoPath.trim(), bound: true },
                     }));
                   }}
                 >
@@ -863,10 +899,15 @@ export function Wizard(props: WizardProps): JSX.Element {
             )}
             {draft.agents.length > 0 && (
               <ol className="wizard-rows">
-                {draft.agents.map((item, index) => (
+                {inUse.agents.map((item, index) => (
                   <AgentRow
                     key={item.key}
                     agent={item.agent}
+                    noWorktree={
+                      item.chosen.worktree &&
+                      draft.agents[index]?.agent.worktree === true &&
+                      !item.agent.worktree
+                    }
                     index={index}
                     providers={providers}
                     hasError={errors.agent[item.key] !== undefined}
@@ -874,7 +915,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                       if (button === null) editButtons.current.delete(item.key);
                       else editButtons.current.set(item.key, button);
                     }}
-                    onEdit={(button) => openAgent(item, button)}
+                    onEdit={(button) => openAgent(draft.agents[index] ?? null, button)}
                     onRemove={() => removeAgent(item.key)}
                   />
                 ))}
@@ -953,6 +994,11 @@ export function Wizard(props: WizardProps): JSX.Element {
         )}
 
         <div className="wizard-actions">
+          {held && (
+            <div className="wizard-warning" role="alert">
+              {START_HELD_TEXT}
+            </div>
+          )}
           {submitError !== null && (
             <div className="wizard-submit-error" role="alert">
               {submitError.kind === "invalid"
@@ -973,7 +1019,14 @@ export function Wizard(props: WizardProps): JSX.Element {
             >
               {busy === "save" ? "Checking the folder…" : "Save as template"}
             </button>
-            <button type="submit" className="primary" disabled={submitting}>
+            <button
+              type="submit"
+              className="primary"
+              disabled={submitting}
+              onPointerDown={() => {
+                pressed.current = pathState;
+              }}
+            >
               {busy === "start" ? "Starting…" : "Start"}
             </button>
           </div>
@@ -1024,18 +1077,20 @@ export function Wizard(props: WizardProps): JSX.Element {
           roomPromptBytes={promptBytes(draft, dialog.key)}
           submitBlocked={
             dialog.showErrors &&
-            hasErrors(agentErrors(dialog.value, providers, repo, otherNames(draft, dialog.key)))
+            hasErrors(
+              agentErrors(dialogAgent(dialog), providers, repo, otherNames(draft, dialog.key)),
+            )
           }
           onSubmit={submitAgent}
           onClose={closeDialog}
           returnFocus={[rowButton, addButton]}
           form={{
-            value: dialog.value,
+            value: dialogAgent(dialog),
             providers,
             repo,
             roomHasModerator: true,
             listModels: api.listModels,
-            onChange: (value) => setDialog({ ...dialog, value }),
+            onChange: (value) => changeAgent(dialog, value),
             takenNames: otherNames(draft, dialog.key),
             showErrors: dialog.showErrors,
             defaults,
@@ -1138,6 +1193,8 @@ function ModeratorRow(props: {
 /** The summary row of an agent (design-m5 15.1). */
 function AgentRow(props: {
   agent: NewAgent;
+  /** The agent wants a worktree, and the folder has no repository. */
+  noWorktree: boolean;
   index: number;
   providers: ProviderStatus[];
   hasError: boolean;
@@ -1165,6 +1222,7 @@ function AgentRow(props: {
             </>
           )}
           {agent.worktree && <span className="wizard-summary-mark">Own worktree</span>}
+          {props.noWorktree && <span className="wizard-summary-mark">{NO_WORKTREE_TEXT}</span>}
           {props.hasError && (
             <span className="field-error" id={`${id}-errors`}>
               {" "}

@@ -681,14 +681,15 @@ pub(super) async fn toplevel(git: &Git, path: &Path) -> Result<PathBuf, Worktree
 }
 
 /// Tells if no folder is at `path`. A path that the app cannot read is not
-/// missing.
-async fn is_missing(path: &Path) -> bool {
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) => !metadata.is_dir(),
-        Err(error) => matches!(
+/// missing, also when a network folder gives no answer in the time `limit`.
+async fn is_missing(path: &Path, limit: Duration) -> bool {
+    match tokio::time::timeout(limit, tokio::fs::metadata(path)).await {
+        Ok(Ok(metadata)) => !metadata.is_dir(),
+        Ok(Err(error)) => matches!(
             error.kind(),
             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
         ),
+        Err(_) => false,
     }
 }
 
@@ -700,7 +701,7 @@ pub(super) async fn inspect(git: &Git, path: &Path) -> RepoInfo {
         Ok(toplevel) => toplevel.to_string_lossy().into_owned(),
         Err(error) => {
             return RepoInfo {
-                missing: is_missing(path).await,
+                missing: is_missing(path, git.limits.other).await,
                 ..RepoInfo::not_a_repo(shown, Some(error.to_string()))
             };
         }

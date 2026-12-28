@@ -66,8 +66,9 @@ export type AgentDraft = {
   agent: NewAgent;
   /**
    * The fields that the user or a template set. Each other field follows the
-   * defaults for new agents: also defaults that come after the wizard opened,
-   * and the worktree when the check of the path finds a git repository.
+   * defaults for new agents: also defaults that come after the wizard opened.
+   * `agent.worktree` holds the wanted worktree, and only a chosen one counts
+   * (`wantedWorktree`). A check of the path never changes it.
    */
   chosen: ChosenFields;
 };
@@ -104,14 +105,10 @@ export function chosenAfter(chosen: ChosenFields, before: NewAgent, next: NewAge
 }
 
 /**
- * The agent with `defaults` in each field that nobody chose. The worktree
- * changes only when `hasGit` is `true`.
+ * The agent with `defaults` in each field that nobody chose. The worktree is
+ * not here: `wantedWorktree` reads the defaults each time.
  */
-export function withNewDefaults(
-  item: AgentDraft,
-  defaults: AgentDefaults,
-  hasGit: boolean,
-): AgentDraft {
+export function withNewDefaults(item: AgentDraft, defaults: AgentDefaults): AgentDraft {
   const { agent, chosen } = item;
   return {
     ...item,
@@ -120,9 +117,121 @@ export function withNewDefaults(
       permissionPreset: chosen.preset ? agent.permissionPreset : defaults.permissionPreset,
       contextPolicy: chosen.policy ? agent.contextPolicy : null,
       compactThreshold: chosen.threshold ? agent.compactThreshold : defaults.compactThreshold,
-      worktree: chosen.worktree || !hasGit ? agent.worktree : defaults.worktree,
     },
   };
+}
+
+/**
+ * The base branch that the user or a template wants, and the repository that
+ * it belongs to (docs/design-m2.md, section 10, "Wanted values").
+ */
+export type WantedBase = {
+  name: string;
+  /** The top-level folder of its repository, or the path of the template. */
+  path: string;
+  /**
+   * `true`: it belongs only to the repository at `path`. `false`: it comes
+   * from a template, and no check found a repository at the path of the
+   * template. It then goes with each path, because the user moved or renamed
+   * the repository.
+   */
+  bound: boolean;
+};
+
+/** What the wizard knows about the folder of the current path. */
+export type PathState =
+  | { state: "unchecked" }
+  | { state: "failed" }
+  | { state: "done"; info: RepoInfo };
+
+/** The worktree that an agent wants, with a repository or without one. */
+export function wantedWorktree(item: AgentDraft, defaults: AgentDefaults): boolean {
+  return item.chosen.worktree ? item.agent.worktree : defaults.worktree;
+}
+
+/**
+ * The worktree that an agent gets with the current path. A repository gives
+ * the wanted value, and a folder with no repository gives none. Before the
+ * wizard knows the folder, only a value that somebody chose counts.
+ */
+export function worktreeInUse(item: AgentDraft, path: PathState, defaults: AgentDefaults): boolean {
+  if (path.state === "done" && !path.info.missing) {
+    return path.info.isGit && wantedWorktree(item, defaults);
+  }
+  return item.chosen.worktree && item.agent.worktree;
+}
+
+/** The wanted base branch when it can go with the current path, else `null`. */
+function baseOfPath(draft: WizardDraft): WantedBase | null {
+  const base = draft.baseBranch;
+  return base !== null && (!base.bound || base.path === draft.repoPath.trim()) ? base : null;
+}
+
+/** The base branch that the room gets with the current path, or `null`. */
+export function baseInUse(draft: WizardDraft, path: PathState): WantedBase | null {
+  const base = baseOfPath(draft);
+  if (base === null || path.state === "failed") return null;
+  if (path.state === "unchecked" || path.info.missing) return base;
+  return path.info.isGit && path.info.branches.includes(base.name) ? base : null;
+}
+
+/** Why the room does not get the wanted base branch, or `null`. */
+export function baseNote(draft: WizardDraft, path: PathState): string | null {
+  const base = draft.baseBranch;
+  if (base === null || path.state === "unchecked" || baseInUse(draft, path) !== null) return null;
+  const reason =
+    path.state === "failed"
+      ? "the app could not check the folder"
+      : path.info.missing
+        ? "the folder does not exist"
+        : !path.info.isGit
+          ? "this folder is not a git repository"
+          : baseOfPath(draft) === null
+            ? "it belongs to another repository"
+            : "this repository does not have it";
+  return `The base branch "${base.name}" is not used: ${reason}.`;
+}
+
+/** The draft with the values that the room gets with the current path. */
+export function draftInUse(
+  draft: WizardDraft,
+  path: PathState,
+  defaults: AgentDefaults,
+): WizardDraft {
+  return withValues(draft, baseInUse(draft, path), (item) => worktreeInUse(item, path, defaults));
+}
+
+/** The draft with the wanted values, for a template. */
+export function draftWanted(draft: WizardDraft, defaults: AgentDefaults): WizardDraft {
+  return withValues(draft, baseOfPath(draft), (item) => wantedWorktree(item, defaults));
+}
+
+function withValues(
+  draft: WizardDraft,
+  baseBranch: WantedBase | null,
+  worktree: (item: AgentDraft) => boolean,
+): WizardDraft {
+  return {
+    ...draft,
+    baseBranch,
+    agents: draft.agents.map((item) => ({
+      ...item,
+      agent: { ...item.agent, worktree: worktree(item) },
+    })),
+  };
+}
+
+/**
+ * Tells if a room of `after` has less than a room of `before`: a worktree
+ * went off, or the base branch went. Both are results of `draftInUse`.
+ */
+export function losesValues(before: WizardDraft, after: WizardDraft): boolean {
+  return (
+    (before.baseBranch !== null && after.baseBranch === null) ||
+    before.agents.some(
+      (item, index) => item.agent.worktree && after.agents[index]?.agent.worktree === false,
+    )
+  );
 }
 
 /**
@@ -146,7 +255,8 @@ export type WizardDraft = {
   name: string;
   brief: string;
   repoPath: string;
-  baseBranch: string | null;
+  /** The wanted base branch. `baseInUse` gives the one that the room gets. */
+  baseBranch: WantedBase | null;
   settings: SettingsDraft;
   agents: AgentDraft[];
   /** M5: the moderator of the room. A room is never created without it. */
@@ -421,7 +531,8 @@ export function draftHasErrors(errors: DraftErrors): boolean {
 }
 
 /**
- * Checks the draft. `forTemplate`: the room name may be empty, because a
+ * Checks the draft: the result of `draftInUse` for a room, or of
+ * `draftWanted` for a template. `forTemplate`: the room name may be empty, because a
  * template keeps the name only as a suggestion (docs/design-m2.md, section 10).
  * The path is a suggestion too, so its folder can be missing in a template.
  * The rules of the moderator, the agent count and the prompt limit apply to
@@ -432,7 +543,7 @@ export function draftHasErrors(errors: DraftErrors): boolean {
 export function checkDraft(
   draft: WizardDraft,
   providers: readonly ProviderStatus[],
-  repo: RepoInfo | null,
+  path: PathState,
   forTemplate = false,
 ): { errors: DraftErrors; spec: NewRoom | null } {
   const errors: DraftErrors = { settings: {}, agent: {} };
@@ -448,7 +559,7 @@ export function checkDraft(
     errors.repoPath = "Enter the path of the repository.";
   } else if (!isAbsolutePath(repoPath)) {
     errors.repoPath = "Enter an absolute path, for example /path/to/repository.";
-  } else if (!forTemplate && repo?.missing === true) {
+  } else if (!forTemplate && path.state === "done" && path.info.missing) {
     errors.repoPath = MISSING_FOLDER_ERROR;
   }
 
@@ -462,7 +573,10 @@ export function checkDraft(
   }
 
   for (const item of draft.agents) {
-    const found = agentErrors(item.agent, providers, repo, otherNames(draft, item.key));
+    const found = agentErrors(item.agent, providers, null, otherNames(draft, item.key));
+    if (!forTemplate && path.state === "failed" && item.agent.worktree) {
+      found.worktree = "Check the repository path, or turn off the worktree.";
+    }
     if (hasErrors(found)) {
       errors.agent[item.key] = found;
     }
@@ -483,7 +597,7 @@ export function checkDraft(
       name,
       brief: draft.brief.trim(),
       repoPath,
-      baseBranch: draft.baseBranch,
+      baseBranch: draft.baseBranch?.name ?? null,
       settings: settings.settings,
       agents: draft.agents.map((item) => agentOf(item.agent)),
       moderator: moderatorOf(draft.moderator.value),
