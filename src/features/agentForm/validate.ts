@@ -124,14 +124,16 @@ export function aboutError(about: string): string | null {
     : null;
 }
 
-/** Returns the error of the worktree toggle, or `null`. */
+/**
+ * Returns the error of the worktree toggle, or `null`. With no check of the
+ * path and with a missing folder, the path is the problem, not the worktree:
+ * the toggle keeps its value.
+ */
 export function worktreeError(worktree: boolean, repo: RepoInfo | null): string | null {
-  if (!worktree || repo?.isGit === true) {
+  if (!worktree || repo === null || repo.isGit || repo.missing) {
     return null;
   }
-  return repo === null
-    ? "Check the repository path, or turn off the worktree."
-    : "The repository path is not a git repository. Turn off the worktree.";
+  return "The repository path is not a git repository. Turn off the worktree.";
 }
 
 /** Checks an agent. An empty object means no error. */

@@ -320,6 +320,7 @@ describe("the M2 props of the parts", () => {
     const info = {
       path: "/work/repo",
       isGit: true,
+      missing: false,
       toplevel: "/work/repo",
       branch: "main",
       branches: ["main"],

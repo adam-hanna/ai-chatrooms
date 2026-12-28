@@ -75,6 +75,7 @@ const NO_LIST = provider("b", { displayName: "Beta CLI", texts: TEXTS_B });
 const GIT: RepoInfo = {
   path: ROOM_PATH,
   isGit: true,
+  missing: false,
   toplevel: ROOM_PATH,
   branch: "main",
   branches: ["main"],

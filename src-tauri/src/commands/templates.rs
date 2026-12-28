@@ -10,7 +10,7 @@ use tauri::State;
 use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::{CommandError, ErrorKind};
 use crate::hub::HubError;
-use crate::hub::validate::{check_new_moderator, validate_create_room, validate_new_room};
+use crate::hub::validate::validate_template;
 use crate::model::{
     Member, NewAgent, NewRoom, PermissionPreset, Room, RoomId, RoomTemplate, TemplateId,
     TemplateSummary,
@@ -100,8 +100,8 @@ pub async fn save_template(
     save_template_with(&*ready(&core, "save_template").await?, name, spec, replace).await
 }
 
-/// The body of [`save_template`]. The spec gets the check of a new room
-/// first, with [`TEMPLATE_PLACEHOLDER_ROOM_NAME`] when it has no room name.
+/// The body of [`save_template`]. The spec gets the check of a template
+/// first ([`check_template`]).
 ///
 /// # Errors
 ///
@@ -142,19 +142,17 @@ pub async fn save_template_with(
 /// when it has no room name. A spec with a moderator gets each rule of a
 /// create with the gate (`docs/design-m5.md`, sections 12.2 and 13.2): the
 /// moderator, 1 to 11 agents with the moderator, and the prompt limit of
-/// the room. So `CreateRoom` takes each saved template. A spec with no
-/// moderator gets the check of a new room (section 13.3): the wizard fills
-/// the moderator step from the defaults.
+/// the room. A spec with no moderator gets the check of a new room (section
+/// 13.3): the wizard fills the moderator step from the defaults.
+///
+/// The check does not read the file system: the folder of the path can be
+/// missing (`docs/design-m2.md`, section 10). `CreateRoom` checks the folder.
 fn check_template(spec: &NewRoom) -> Result<(), HubError> {
     let mut checked = spec.clone();
     if checked.name.trim().is_empty() {
         TEMPLATE_PLACEHOLDER_ROOM_NAME.clone_into(&mut checked.name);
     }
-    if checked.moderator.is_some() {
-        return validate_create_room(&checked, &[]);
-    }
-    validate_new_room(&checked, &[])?;
-    check_new_moderator(&checked)
+    validate_template(&checked)
 }
 
 /// Deletes a room template.
@@ -330,8 +328,7 @@ mod tests {
     }
 
     /// Review of PR #413, P3-4: a template with a moderator gets the agent
-    /// limit and the prompt limit of a create, so `CreateRoom` takes each
-    /// saved template.
+    /// limit and the prompt limit of a create.
     #[test]
     fn a_template_with_a_moderator_has_the_limits_of_a_create() {
         let moderator = |prompt: String| NewModerator {
@@ -377,6 +374,54 @@ mod tests {
             check_template(&over),
             Err(HubError::RosterTooLarge { .. })
         ));
+    }
+
+    /// The owner decision of 2026-12-28: the folder of a template can be
+    /// missing, with a moderator and without one. The form of the path and
+    /// each other rule stay.
+    #[test]
+    fn a_template_with_a_missing_folder_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone").to_string_lossy().into_owned();
+        let moderator = NewModerator {
+            name: "moderator".into(),
+            settings: ModeratorSettings {
+                about: String::new(),
+                provider: ProviderId::from("fake"),
+                model: None,
+                effort: None,
+                prompt: String::new(),
+                context_policy: None,
+                compact_threshold: None,
+            },
+        };
+        for moderator in [None, Some(moderator)] {
+            let missing = NewRoom {
+                repo_path: gone.clone(),
+                ..spec(vec![agent("dev", false)], moderator)
+            };
+            check_template(&missing).unwrap();
+
+            for path in ["", "relative/repo"] {
+                let error = check_template(&NewRoom {
+                    repo_path: path.into(),
+                    ..missing.clone()
+                })
+                .unwrap_err();
+                assert!(error.to_string().contains("is not an absolute path"));
+            }
+            let refused = |change: fn(&mut NewRoom)| {
+                let mut checked = missing.clone();
+                change(&mut checked);
+                check_template(&checked).unwrap_err()
+            };
+            refused(|spec| spec.agents.clear());
+            refused(|spec| spec.agents[0].name = "human".into());
+            refused(|spec| spec.agents.push(spec.agents[0].clone()));
+            refused(|spec| spec.name = "x".repeat(200));
+            let error = refused(|spec| spec.settings.duplicate_window_secs = u32::MAX);
+            assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
+        }
     }
 
     /// A template of an earlier version with a marked agent gets that agent
