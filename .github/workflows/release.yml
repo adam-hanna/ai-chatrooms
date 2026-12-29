@@ -930,14 +930,11 @@ jobs:
             signature="an ad-hoc signature. The first start needs \"Open Anyway\" (README, \"Install\")"
           fi
           verify="--repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-digest $GITHUB_SHA"
-          # Issue #488. When it is fixed, remove this variable and its one use in
-          # the notes.
-          windows_tests=" A few automated tests failed now and then on Windows, and the cause of some of these failures is not known."
           notes="AI Chatrooms $VERSION.
 
           **macOS:** \`$DMG_NAME\`, for macOS 15 or later on Apple silicon, with $signature.
 
-          **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview, unsigned. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows.$windows_tests Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (README, \"Install on Windows (preview)\").
+          **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview, unsigned. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows. Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (README, \"Install on Windows (preview)\").
 
           **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (README, \"Install on Linux (preview)\").
 

@@ -956,7 +956,12 @@ mod slow_driver {
 
 /// P2-4, P3-1: a driver whose `shutdown` never returns, with supervisor
 /// limits above the budget of the core. The core gives the supervisor its
-/// time less the reserve, and the store still closes in the 5 s.
+/// time less the reserve, and the store still closes.
+///
+/// The limit is for the shutdown, not for the last merge of the WAL file: that
+/// depends on the disk, and took up to 0.85 s on a Windows runner (issue
+/// #488), and the store has 0.2 s. A close that is given up goes on, so the
+/// test waits for its end. A shutdown that never starts the close fails here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_driver_shutdown_keeps_the_limit_and_the_store_closes() {
     use ai_chatrooms::supervisor::actor::{Limits, TokioClock};
@@ -1004,10 +1009,10 @@ async fn a_slow_driver_shutdown_keeps_the_limit_and_the_store_closes() {
         "the shutdown took {took:?}"
     );
     let wal = dir.path().join(format!("{DATABASE_FILE}-wal"));
-    assert!(
-        std::fs::metadata(&wal).map_or(true, |meta| meta.len() == 0),
-        "the store did not close in the limit"
-    );
+    h.eventually("the store is closed", async || {
+        std::fs::metadata(&wal).map_or(true, |meta| meta.len() == 0)
+    })
+    .await;
     tokio::time::timeout(WAIT, core.abort()).await.unwrap();
     drop(core);
     let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();

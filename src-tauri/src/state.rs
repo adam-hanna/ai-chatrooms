@@ -794,7 +794,8 @@ impl Core {
     ///    closes (SQLite merges the WAL file).
     ///
     /// A step that does not end in the time that is left is given up, and the
-    /// next step runs. It is safe to call two times: the second call returns
+    /// next step runs. A close of the store that was given up goes on until the
+    /// process ends (issue #488). It is safe to call two times: the second call returns
     /// when the first one is done.
     ///
     /// Before step 1, the focus server stops and its file goes: a second
@@ -878,11 +879,21 @@ impl Core {
                 }
             }
         }
-        if tokio::time::timeout_at(deadline, self.store.close())
-            .await
-            .is_err()
-        {
-            tracing::warn!("the store did not close in time");
+        // A task of its own, so that a close that is given up goes on: the
+        // last merge of the WAL file can take longer than the time that is
+        // left on a slow disk (issue #488). No data depends on it. When the
+        // process ends first, the next start reads the WAL file.
+        let store = self.store.clone();
+        let begin = Instant::now();
+        let closing = tokio::spawn(async move {
+            store.close().await;
+            begin.elapsed()
+        });
+        if tokio::time::timeout_at(deadline, closing).await.is_err() {
+            tracing::warn!(
+                waited_ms = begin.elapsed().as_millis(),
+                "the store did not close in time"
+            );
             in_time = false;
         } else {
             tracing::info!("the store is closed");
