@@ -247,12 +247,19 @@ Measured with `claude_line_memory.rs` (a line has at most 32 MiB, so the kept by
 
 The bounds of `codex_line_memory.rs` and `codex_queue_memory.rs` do not change.
 
-**The live test.** `src-tauri/tests/live_thinking.rs` runs one room with one agent of each CLI. Each agent answers one question. The test checks that the store has a `thinking` row with text, before a `text` row. It takes 2 real turns:
+**The live test.** `src-tauri/tests/live_thinking.rs` runs one room with one agent of each CLI. Each agent answers one question. The test checks that the store has a `thinking` row with text, before a `text` row. It takes 4 real turns (each agent took 2):
 
 ```sh
 AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
   pnpm --dir <worktree> test:rust --test live_thinking -- --nocapture --test-threads=1
 ```
+
+| Run of 29 December 2026 | Claude Code | Codex | Result |
+| --- | --- | --- | --- |
+| 1, an easy question | `thinking` rows of 374 and 427 bytes | No `thinking` row: the CLI gave no summary | Failed |
+| 2, the question of the recording | `thinking` rows of 582 and 3 998 bytes, 4 584 bytes live | One row of 439 bytes, 439 bytes live | Passed in 70.6 s |
+
+Thus Codex can give no summary for a turn, also with `summary: "detailed"`. This is not an error.
 
 ### Contradictions between spikes
 

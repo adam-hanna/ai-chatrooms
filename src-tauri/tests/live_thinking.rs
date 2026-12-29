@@ -1,14 +1,15 @@
 //! The live test of the thinking summary (issue #490;
 //! `docs/design-agent-view.md`, section 4.6): the real core runs one room
 //! with one Claude agent and one Codex agent. Each agent gets one question
-//! that needs some thinking and answers in its turn. Then the store must have
+//! that needs some thinking and answers it. Then the store must have
 //! a `thinking` row with text for each agent, before a `text` row of the same
 //! turn, and the live activity must have the same kind.
 //!
 //! It runs only when `AICHATROOMS_LIVE_TESTS=1`, with both CLIs logged in on
 //! the subscription. `AICHATROOMS_LIVE_MODEL_CLAUDE` and
 //! `AICHATROOMS_LIVE_MODEL_CODEX` select the models: use the cheapest ones. A
-//! run takes one short turn of each CLI. The test prints counts, and never the
+//! run takes 4 real turns: in the runs of 29 December 2026 each agent took 2
+//! turns, not one. The test prints counts, and never the
 //! text of the thinking.
 
 mod live_common;
@@ -33,10 +34,10 @@ const LIMIT: Duration = Duration::from_secs(300);
 const PROMPT: &str = "You are a test agent. Answer each question in your turn, in one sentence. \
 Use no tool and send no message.";
 
-const QUESTION: &str = "Three boxes have the labels Apples, Oranges and Mixed. Each label is \
-wrong. You draw one fruit from one box. From which box do you draw, so that you know the \
-content of each box? Think step by step before you answer. Then answer in one sentence. Use no \
-tool.";
+// A hard question: Codex gives no summary for an easy one (the first live run).
+const QUESTION: &str = "Find every integer n between 1 and 60 such that n*n+n+41 is not prime, \
+checking carefully, and then plan how you would prove that no smaller counterexample exists. \
+Think step by step before answering. Do not use tools. Give the answer in two sentences.";
 
 /// Stops each child of the core when the test fails.
 struct ChildGuard(Arc<ProcessManager>);
