@@ -547,7 +547,7 @@ Which programs these are: each program that runs as the OS user of the app with 
 
 It is not known if a command in the sandbox of Ask or Edit in worktree can reach the key store (D-Bus on Linux, the Credential Manager on Windows). Section 24 lists it.
 
-So on Windows and Linux the promise is weaker: the app gives an agent no path, but the OS does not stop the programs of the agent. Such a program can already read the database and the files of the user, and can open its own way in from the internet (PRD 12). Remote access gives it a way in that is ready to use. Section 9.7 makes such a change visible, section 19.3 tells the user, and owner decision 7 asks if remote access ships on these two systems in `v0.2.0`.
+So on Windows and Linux the promise is weaker: the app gives an agent no path, but the OS does not stop the programs of the agent. Such a program can already read the database and the files of the user, and can open its own way in from the internet (PRD 12). Remote access gives it a way in that is ready to use. Section 9.7 makes such a change visible, and section 19.3 tells the user before the switch goes on. **Decided by the owner on 29 December 2026:** remote access ships on Windows, Linux and macOS in `v0.2.0`, with this limit stated. The owner read the limit before the decision. Owner's words: "ship remote access on windows, linux and mac".
 
 Issue #431 is done before the release and makes the data directory more private for the agents. This design does not depend on it.
 
@@ -590,7 +590,7 @@ The command sends it after its write. It holds no value: a screen that shows the
 ### 11.2 The rules
 
 - The last write wins, as today with one window, with one exception: the permission preset.
-- **The preset is compared before the write.** `edit_member` and `set_agent_defaults` write the whole `AgentSettings` and `AgentDefaults`, the preset too. So a form that was open while another screen changed the preset could write the old preset back, also Full auto. Thus each of these two commands gets an argument with the preset that the form loaded (`expectedPreset`, for `set_agent_defaults` also for each role). The core compares it with the stored preset in the same write. When they differ, the core writes nothing and gives the new error kind `conflict` with "This changed on another device. Look at the new values and save again." The switch of #500 has the same rule (section 16.3). This also holds for two forms on the desktop alone: for example the switch of #500 turns off while the edit form of an agent is open. Issue 1.3 owns this rule, in the core and in the UI.
+- **The preset is compared before the write** (decided by the owner on 29 December 2026: the fix of the review of PR #502 is accepted). `edit_member` and `set_agent_defaults` write the whole `AgentSettings` and `AgentDefaults`, the preset too. So a form that was open while another screen changed the preset could write the old preset back, also Full auto. Thus each of these two commands gets an argument with the preset that the form loaded (`expectedPreset`, for `set_agent_defaults` also for each role). The core compares it with the stored preset in the same write. When they differ, the core writes nothing and gives the new error kind `conflict` with "This changed on another device. Look at the new values and save again." The switch of #500 has the same rule (section 16.3). This also holds for two forms on the desktop alone: for example the switch of #500 turns off while the edit form of an agent is open. Issue 1.3 owns this rule, in the core and in the UI.
 - A page that shows a value reads it again at its event and at `core://resync`.
 - A form that the user changed keeps the text of the user. It shows "This changed on another device." with "Use the new values". A save writes only what the form writes today.
 - An approval, a decision and a question of a closed room are decided one time by the core. The second screen gets the error of today and shows the result.
@@ -799,7 +799,7 @@ The control of the agents, which run with the rights of the user. The content of
 - "A paired phone can do almost all that you can do at this computer. Pair only your own phone."
 - "The company that runs the relay can see your IP address and when you use the app, but not what you write."
 - "While remote access is on, a device that knows the address of this computer in the app can find its IP addresses. A removed phone and a person who saw the QR code know this address."
-- On Windows and Linux, next to the switch and in the question "Turn on remote access?": "On this system, a program that runs as your user can turn on remote access and let in a device of its choice. An agent is such a program when it runs a command with no sandbox: on Full auto, after 'Allow once' or an 'Always allow' rule, and each allowed command of a Codex agent. The app tells you at each start which phones are paired."
+- On Windows and Linux, next to the switch and in the question "Turn on remote access?", so that the user reads it before the switch goes on: "On this system, a program that runs as your user can turn on remote access and let in a device of its choice. An agent is such a program when it runs a command with no sandbox: on Full auto, after 'Allow once' or an 'Always allow' rule, and each allowed command of a Codex agent. The app tells you at each start which phones are paired."
 - "If you lose your phone, remove it at the computer as soon as you can. From the phone app you cannot let a phone in, only remove one."
 - The README also says the limits of section 9.5 (a question of macOS after an update) and of section 17 (notifications only while the app runs).
 
@@ -910,7 +910,7 @@ Step 13 needs a week, so start with the iPhone. The release does not wait for st
 | "The view shows each text in full, with no click" (`docs/design-agent-view.md`, section 4.6) | Only on the phone: a tap for a tool result over 2 KiB |
 | "Each worktree has its own data" (`AGENTS.md`) | A debug build also has its own remote key there, in a file |
 
-| `ErrorKind` has 7 kinds | A new kind `conflict` (section 11.2) |
+| `ErrorKind` has 7 kinds | A new kind `conflict` (section 11.2, decided by the owner on 29 December 2026) |
 
 The PR of this design changes the PRD (sections 1, 2, 5, 11, 12, 13 and 14). `AGENTS.md` changes with the first code issue, because it describes the state of the code.
 
@@ -933,7 +933,11 @@ The PR of this design changes the PRD (sections 1, 2, 5, 11, 12, 13 and 14). `AG
 | 4 | May the app store its own keys for remote access in the key store of the OS? This is an exception to the rule "The app stores no credentials" of `AGENTS.md` (section 9.3) | **Yes.** A connection to a fixed public key needs a secret key that stays. It is not a login and not a key of a provider. Issue 0.1 waits for this answer |
 | 5 | Pairing and turning remote access on only at the computer? And may a paired phone take rights away: remove another phone, and turn remote access off? | **Yes to both.** Only the computer lets a phone in. A second phone can then remove a lost one. The cost: a user with one phone, who loses it while away, can do nothing until they are at the computer (section 8.4) |
 | 6 | On the phone, a tap to load a long tool result, in place of the automatic load of the desktop? | **Yes**, because of mobile data |
-| 7 | Does remote access ship on the Windows and Linux previews of `v0.2.0`? There, a program of the same OS user, also an agent command with no sandbox, can turn it on and let in a device of its choice (section 9.6). Options: (a) yes, with the warning of section 19.3 and the signals of section 9.7; (b) macOS only in `v0.2.0`, the two others later; (c) yes, but only after the user turns on a second switch "I understand the limit" | **(a).** Such a program can already read the data of the user and open its own way in from the internet. Remote access is off by default, the question "Turn on remote access?" says the limit on these systems, and each start names the paired phones. The two systems are previews already |
+
+Decided by the owner on 29 December 2026:
+
+- Remote access ships on Windows, Linux and macOS in `v0.2.0`. The owner read the limit of section 9.6 before the decision ("ship remote access on windows, linux and mac"). The warning of section 19.3 and the signals of section 9.7 are built on each of these systems.
+- A save does not write back a preset or the switch of #500 that changed on another screen: the compare of section 11.2, as the review of PR #502 gave it.
 
 Not a decision of this design: the fixed certificate for macOS. The updater design owns it (section 9.5).
 

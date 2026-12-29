@@ -140,7 +140,7 @@ The update work (#485, PR #501) has its own wave 0: its issue U1 owns `src-tauri
 
 - **Goal.** The user turns remote access on, pairs a phone and removes one.
 - **Read first.** design-phone 8, 9.1, 9.4, 10, 13, 18, 19.3.
-- **Build.** The group in `src/features/remote/`: the switch with its state and the reason of a failure, the QR code (drawn as SVG with no inline style) with "Show as text" and no Copy button, and the time left, the list of phones, start at login, stay awake, own relay, "Reset remote access". The texts of 19.3 and 18 next to the switch; on Windows and Linux the text of 19.3 for these systems, as decision 7 says.
+- **Build.** The group in `src/features/remote/`: the switch with its state and the reason of a failure, the QR code (drawn as SVG with no inline style) with "Show as text" and no Copy button, and the time left, the list of phones, start at login, stay awake, own relay, "Reset remote access". The texts of 19.3 and 18 next to the switch; on Windows and Linux the text of 19.3 for these systems, also in the question "Turn on remote access?" (remote access ships on all three systems: owner decision of 29 December 2026).
 - **Owns.** `src/features/remote/**`, `src/features/settings/SettingsPage.tsx` (the one entry).
 - **Acceptance.** Each state of `RemoteAccessView` has a test. The code goes away at a close of the page, and `cancel_pairing` runs. `pnpm bundle`: the QR code shows under the strict policy.
 - **Depends on.** 0.3, 1.1, 1.3. **Size M. Live: no.**
