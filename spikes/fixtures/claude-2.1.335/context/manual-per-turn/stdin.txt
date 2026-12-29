@@ -1,0 +1,1 @@
+/compact Keep the code word and the port number.

@@ -1,0 +1,19 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.177.4",
+  "recorded": "2026-12-24",
+  "what": "Issue #466 (b), the second run of `live_history_gaps.rs` (`gaps_1_codex_plan`): one turn on Full auto in which the agent calls `update_plan` with three steps. The CLI sends one `turn/plan/updated` (`explanation: null`, the status `completed`, `inProgress` and `pending`) and no item for the call; then the reply `done` and one `turn/completed`.",
+  "program": "codex",
+  "args": [
+    "app-server",
+    "-c",
+    "thread_unload_delay_secs=0"
+  ],
+  "launch": "The launch settings of the driver, with `\"tools.update_plan.enabled\": true` in the thread `config`, model gpt-5.6-luna, effort low. The test filtered and scrubbed the stdout (`live_history_gaps.rs`, `live_common/record.rs`).",
+  "changes": [
+    "The copy holds the lines from the `turn/start` reply to `turn/completed`. The handshake, the account, model list, `config/read` and thread lines before it are left out.",
+    "Each thread, turn and item ID is a zero ID with a counter, and each time (`emittedAtMs`, `startedAtMs`, `completedAtMs`, `startedAt`, `completedAt`, `durationMs`, `resetsAt`) is 0. `usedPercent` and `windowDurationMins` are 0, and `planType` is `PLAN`: the rate limit state of the account is neutral (#479, `neutral_account_state` in `live_common/record.rs`).",
+    "The temporary folder is `/TMP/aichatrooms-live-XXXXXX`."
+  ],
+  "stdout_lines": 17
+}

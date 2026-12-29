@@ -1,0 +1,10 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"account/read","params":{}}
+{"id":2,"method":"thread/start","params":{"approvalPolicy":"never","config":{"model_reasoning_effort":"low","tool_output_token_limit":30000},"cwd":"/tmp/spike-codex-11-manual-1796335325765","developerInstructions":"End each reply with the word ZETA.","model":"gpt-6-luna","sandbox":"read-only"}}
+{"id":3,"method":"turn/start","params":{"input":[{"text":"Remember these three facts: the code word is PLUM-42, the project name is Heron, the port is 7431. Reply with the word ok.","text_elements":[],"type":"text"}],"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5"}}
+{"id":4,"method":"turn/start","params":{"input":[{"text":"Run the shell command `seq 1 8000` one time, with no limit on the size of its output. Do not run other commands. Then reply with the word done.","text_elements":[],"type":"text"}],"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5"}}
+{"id":5,"method":"turn/start","params":{"input":[{"text":"Reply with the word ok.","text_elements":[],"type":"text"}],"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5"}}
+{"id":6,"method":"thread/compact/start","params":{"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5"}}
+{"id":7,"method":"thread/read","params":{"includeTurns":true,"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5"}}
+{"id":8,"method":"turn/start","params":{"input":[{"text":"What are the code word, the project name and the port? Reply with the three values only.","text_elements":[],"type":"text"}],"threadId":"01a23ded-d51e-7431-95c5-205261da9ee5"}}

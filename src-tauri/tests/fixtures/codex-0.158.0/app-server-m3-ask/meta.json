@@ -1,0 +1,20 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.158.0",
+  "recorded": "2026-12-11",
+  "what": "Issue #271, checks C1, C8 and C9: one thread on the Ask preset (`approvalPolicy: \"on-request\"`, `sandbox: \"read-only\"`, turn `sandboxPolicy` `readOnly`). Turn 1: a bus call `members` (`mcpToolCall`, no request), `ls` (no request), a `touch` with no escalation (blocked by the sandbox, no request), and an `apply_patch` that adds a file: `item/started` fileChange, `item/fileChange/requestApproval` (`reason` and `grantRoot` null), the answer `decline`, `item/completed` with `status: \"declined\"`. Turn 2: `touch` with `require_escalated`: `item/commandExecution/requestApproval` with a `reason` and `availableDecisions`, the answer `accept`. Then `thread/list` and `thread/read` (no turn), and two `thread/start` probes with no turn: `approvalPolicy: \"untrusted\"` (accepted) and `granular` with camel-case members (refused: `missing field sandbox_approval`).",
+  "program": "codex",
+  "args": [
+    "app-server",
+    "-c",
+    "thread_unload_delay_secs=0"
+  ],
+  "launch": "The raw protocol of the live test `live_m3_checks` (`m3_checks_c1_to_c9`), with the launch settings of the driver, model gpt-5.6-luna, effort low. A wrapper copied stdout to a file; the test filtered and scrubbed the copy (`live_m3_checks.rs`, `live_common/record.rs`). The test kept a copy of the lines that it wrote to stdin.",
+  "changes": [
+    "The temporary folder of the run is `/TMP/aichatrooms-live-m3-7zBdbI`, the home directory is `/HOME`, the host name is `HOST`, and `planType` is `PLAN`.",
+    "The bus URL holds `<token>` in place of the member token. The values of the setup lists (`slash_commands`, `agents`, `skills`, `plugins`) and of the Codex `config/read` reply are `REMOVED`. `installationId` is all zeros.",
+    "One model-written path held the temporary folder of the user with no `/T`. The copy step replaced it with `/TMP` (the scrubber of the run missed that form; #271 fixed the scrubber)."
+  ],
+  "stdin_lines": 15,
+  "stdout_lines": 92
+}

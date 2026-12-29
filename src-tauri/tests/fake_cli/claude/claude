@@ -1,0 +1,772 @@
+#!/bin/sh
+# A fake `claude` for the tests of the Claude driver (tests/claude_driver.rs)
+# and for the end-to-end tests of the core with it (tests/m1_claude_e2e.rs).
+# The tests never start the real CLI. This script checks its own arguments and
+# environment, and replays the recorded lines of tests/fixtures/claude-2.1.335/.
+#
+# The test selects the behaviour with variables of the agent environment:
+#   FAKE_CLAUDE_SCENARIO   the behaviour (see README.md), default "normal"
+#   FAKE_CLAUDE_SCENARIOS  a file of scenarios, one for each start (see below)
+#   FAKE_CLAUDE_RECORD     a file: the script adds each argument list, each
+#                          stdin line and each failed check to it
+#   FAKE_CLAUDE_AUTH_JSON  the stdout of `auth status --json`
+#   FAKE_CLAUDE_AUTH_CODE  the exit code of `auth status --json`
+#
+# A failed check prints "FAKE CLAUDE: <reason>" on stderr and exits with 97.
+# Use printf, not here-documents (PR #85).
+
+here=$(dirname "$0")
+fixtures="$here/../../fixtures/claude-2.1.335"
+scenario="${FAKE_CLAUDE_SCENARIO:-normal}"
+record="${FAKE_CLAUDE_RECORD:-}"
+
+note() {
+    if [ -n "$record" ]; then
+        printf '%s\n' "$1" >> "$record"
+    fi
+}
+
+fail() {
+    printf 'FAKE CLAUDE: %s\n' "$1" >&2
+    note "FAIL $1"
+    exit 97
+}
+
+case "$1" in
+    --version)
+        printf '2.1.335 (Claude Code)\n'
+        exit 0
+        ;;
+    --help)
+        cat "$here/help-2.1.335.txt"
+        exit 0
+        ;;
+    auth)
+        [ "$*" = "auth status --json" ] || fail "auth: unknown arguments"
+        printf '%s\n' "${FAKE_CLAUDE_AUTH_JSON:-}"
+        exit "${FAKE_CLAUDE_AUTH_CODE:-0}"
+        ;;
+esac
+
+note "ARGS $*"
+
+# FAKE_CLAUDE_SCENARIOS: a file with one scenario on each line. Each start of
+# a stream process takes the first line as its scenario and removes it from
+# the file, so each start of a member can do something else. With no file, or
+# with no line left, FAKE_CLAUDE_SCENARIO applies. Processes can start at the
+# same time (two members of one core share the file): a lock directory
+# (`mkdir` is atomic) makes the read and the rewrite one step, and the
+# temporary file has the process ID in its name.
+take_scenario() {
+    file="$1"
+    lock="$file.lock"
+    tries=0
+    until mkdir "$lock" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 1000 ] || fail "the lock $lock is held for 10 s"
+        sleep 0.01
+    done
+    taken=""
+    if [ -s "$file" ]; then
+        taken=$(sed -n '1p' "$file")
+        sed '1d' "$file" > "$file.$$"
+        mv "$file.$$" "$file"
+    fi
+    rmdir "$lock"
+    if [ -n "$taken" ]; then
+        scenario="$taken"
+        note "SCENARIO $scenario"
+    fi
+}
+if [ -n "${FAKE_CLAUDE_SCENARIOS:-}" ]; then
+    take_scenario "$FAKE_CLAUDE_SCENARIOS"
+fi
+
+# ---------------------------------------------------------------------------
+# The arguments
+# ---------------------------------------------------------------------------
+
+session=""
+resume=0
+mcp=""
+mode=""
+informat=""
+outformat=""
+allowed=""
+card=""
+snapshot=""
+prompt_tool=""
+thinking=""
+strict=0
+print=0
+verbose=0
+partial=0
+prev=""
+prev2=""
+for arg in "$@"; do
+    case "$prev" in
+        --session-id) session="$arg" ;;
+        --resume) session="$arg"; resume=1 ;;
+        --mcp-config) mcp="$arg" ;;
+        --permission-mode) mode="$arg" ;;
+        --input-format) informat="$arg" ;;
+        --output-format) outformat="$arg" ;;
+        --allowedTools) allowed="$arg" ;;
+        --append-system-prompt-file) card="$arg" ;;
+        --system-prompt-snapshot) snapshot="$arg" ;;
+        --permission-prompt-tool) prompt_tool="$arg" ;;
+        --thinking-display) thinking="$arg" ;;
+    esac
+    # A variadic flag takes each value up to the next flag.
+    case "$prev2" in
+        --mcp-config|--allowedTools)
+            case "$arg" in
+                -*) ;;
+                *) fail "no flag follows the value of $prev2" ;;
+            esac
+            ;;
+    esac
+    case "$arg" in
+        --bare) fail "--bare" ;;
+        --append-system-prompt) fail "the instruction text is an argument" ;;
+        --strict-mcp-config) strict=1 ;;
+        -p|--print) print=1 ;;
+        --verbose) verbose=1 ;;
+        --include-partial-messages) partial=1 ;;
+    esac
+    prev2="$prev"
+    prev="$arg"
+done
+case "$prev2" in
+    --mcp-config|--allowedTools) fail "the variadic flag $prev2 is the last flag" ;;
+esac
+case "$prev" in
+    --mcp-config|--allowedTools) fail "the variadic flag $prev has no value" ;;
+esac
+
+[ "$print" = 1 ] || fail "-p is missing"
+[ "$strict" = 1 ] || fail "--strict-mcp-config is missing"
+[ "$informat" = stream-json ] || fail "--input-format is not stream-json"
+[ "$outformat" = stream-json ] || fail "--output-format is not stream-json"
+[ "$verbose" = 1 ] || fail "--verbose is missing"
+[ "$mode" = plan ] && fail "plan mode"
+[ "${ENABLE_TOOL_SEARCH:-}" = false ] || fail "ENABLE_TOOL_SEARCH is not false"
+
+if [ -n "$session" ]; then
+    [ "$partial" = 1 ] || fail "--include-partial-messages is missing"
+    [ -n "$mcp" ] || fail "--mcp-config is missing"
+    [ -n "$card" ] || fail "--append-system-prompt-file is missing"
+    [ "$snapshot" = off ] || fail "--system-prompt-snapshot is not off"
+    case "$mode" in
+        default|acceptEdits|bypassPermissions) ;;
+        *) fail "the permission mode $mode is not a mode of a preset" ;;
+    esac
+    [ "$prompt_tool" = stdio ] || fail "--permission-prompt-tool is not stdio"
+    [ "$allowed" = mcp__room ] || fail "--allowedTools is not mcp__room"
+fi
+
+# A file with the member token must be private, in a private directory.
+# The shell of Git for Windows does not show the access control list of a
+# file: on Windows the tests check it with `platform::mode_of`.
+on_windows=0
+[ -r "/proc/$$/winpid" ] && on_windows=1
+private_file() {
+    [ "$on_windows" = 1 ] && return 0
+    perm=$(ls -l "$1" | cut -c1-10)
+    [ "$perm" = "-rw-------" ] || fail "the file $2 has the mode $perm"
+    perm=$(ls -ld "$(dirname "$1")" | cut -c1-10)
+    [ "$perm" = "drwx------" ] || fail "the directory of $2 has the mode $perm"
+}
+
+url=""
+token=""
+if [ -n "$mcp" ]; then
+    private_file "$mcp" "of the MCP configuration"
+    [ -n "$card" ] && private_file "$card" "of the instructions"
+    url=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$mcp")
+    [ -n "$url" ] || fail "the MCP configuration has no URL"
+    token=${url##*/}
+    [ -n "$token" ] || fail "the bus URL has no token"
+    for arg in "$@"; do
+        case "$arg" in
+            *"$token"*) fail "the member token is an argument" ;;
+        esac
+    done
+    env | grep -F -q -e "$token" && fail "the member token is in the environment"
+    note "MCP $(cat "$mcp")"
+fi
+
+# ---------------------------------------------------------------------------
+# Behaviour at the start
+# ---------------------------------------------------------------------------
+
+# #490: a CLI that does not know the option, or not its value: the text and the
+# exit code of the option parser of the CLI (docs/drivers.md, "The thinking
+# summary (#490)").
+if [ -n "$session" ]; then
+    case "$scenario $thinking" in
+        "old_cli summarized")
+            printf "error: unknown option '--thinking-display'\n" >&2
+            exit 1
+            ;;
+        "old_value summarized")
+            printf "error: option '--thinking-display <display>' argument 'summarized' is invalid.\n" >&2
+            exit 1
+            ;;
+        "old_cli "|"old_value ") scenario=normal ;;
+        *" summarized") ;;
+        *) fail "--thinking-display is not summarized" ;;
+    esac
+fi
+
+case "$scenario" in
+    ignore_term|init_unreadable_hold) trap '' TERM ;;
+    exit_on_start)
+        printf 'Error: fake start failure\n' >&2
+        exit 1
+        ;;
+    stderr_long_line)
+        head -c 100000 /dev/zero | tr '\000' 'e' >&2
+        printf '\n' >&2
+        ;;
+    stderr_noise)
+        i=0
+        while [ "$i" -lt 3000 ]; do
+            printf 'noise line %s: TypeError dialing %s (ECONNREFUSED)\n' "$i" "$url" >&2
+            i=$((i + 1))
+        done
+        ;;
+esac
+
+# The reply of the CLI to --resume of an unknown ID (docs/drivers.md, "Results
+# that are not a good turn"): one result line, stderr, exit code 1.
+unknown_session() {
+    printf '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"%s"}\n' "$session"
+    printf 'No conversation found with session ID: %s\n' "$session" >&2
+    exit 1
+}
+
+if [ "$scenario" = unknown_session ] && [ "$resume" = 1 ]; then
+    unknown_session
+fi
+
+# ---------------------------------------------------------------------------
+# The replies
+# ---------------------------------------------------------------------------
+
+turn_file="$fixtures/stdout.jsonl"
+[ "$scenario" = tool ] && turn_file="$fixtures/bus/mcp-echo/stdout.jsonl"
+[ "$scenario" = cli_turn ] && turn_file="$fixtures/turn-control/cli-turn/stdout.jsonl"
+case "$scenario" in
+    prompt_race|prompt_race_exit|prompt_joined)
+        turn_file="$fixtures/turn-control/prompt-race/stdout.jsonl"
+        ;;
+esac
+recorded=$(sed -n '1s/.*"session_id":"\([^"]*\)".*/\1/p' "$turn_file")
+
+# The recorded turn, with the session ID of this process. The real CLI with
+# --mcp-config lists the bus in the system/init of each turn (bus/mcp-echo);
+# the recording of stdout.jsonl ran with no MCP server, so the bus is added.
+replay() {
+    sed -e "s/$recorded/$session/g" \
+        -e 's/"mcp_servers":\[\]/"mcp_servers":[{"name":"room","status":"connected","source":"dynamic"}]/' \
+        "$turn_file"
+}
+
+request_id() {
+    printf '%s\n' "$1" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p'
+}
+
+on_initialize() {
+    rid=$(request_id "$1")
+    case "$scenario" in
+        silent_init) return ;;
+        slow_init) sleep 0.2 ;;
+        exit_on_init)
+            printf 'Error: fake crash\n' >&2
+            exit 3
+            ;;
+        login_on_init)
+            printf 'Not logged in · Please run /login\n' >&2
+            exit 1
+            ;;
+        unknown_session_late)
+            [ "$resume" = 1 ] && unknown_session
+            ;;
+        control_error)
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Internal error at %s","error_code":"internal"}}\n' "$rid" "$url"
+            return
+            ;;
+    esac
+    account='"account":{"email":"fake.user@example.com","organization":"Fake Org","subscriptionType":"<subscriptionType>","apiProvider":"firstParty"}'
+    case "$scenario" in
+        route_api_key | route_api_key_credit) account='"account":{"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY","tokenSource":"claude.ai"}' ;;
+        route_bedrock) account='"account":{"apiProvider":"bedrock"}' ;;
+        no_credential) account='"account":{"apiProvider":"firstParty","tokenSource":"none"}' ;;
+    esac
+    # bad_models: the first model row has no `value`, so the driver cannot
+    # read the model list (M4, the fallback list of the catalog).
+    models='s/^//'
+    [ "$scenario" = bad_models ] && models='s/"value":"/"no_value":"/'
+    sed -n '1p' "$fixtures/turn-control/initialize/stdout.jsonl" \
+        | sed -e "s/\"request_id\":\"spike5-1\"/\"request_id\":\"$rid\"/" \
+              -e "s/\"account\":{[^}]*}/$account/" \
+              -e "$models"
+}
+
+mcp_count=0
+on_mcp_status() {
+    rid=$(request_id "$1")
+    mcp_count=$((mcp_count + 1))
+    replies="$fixtures/bus/control-mcp-status/responses.jsonl"
+    reply=$(sed -n '1p' "$replies")
+    case "$scenario" in
+        silent_mcp) return ;;
+        close_stdin)
+            # Close stdin before the reply: the next write of the driver
+            # finds a broken pipe. Stay alive for 1 s, then exit.
+            exec 0<&-
+            printf '%s\n' "$reply" \
+                | sed -e "s/\"request_id\":\"mcp-0\"/\"request_id\":\"$rid\"/" \
+                      -e "s|http://127.0.0.1:[0-9]*/mcp/TOKEN|$url|g"
+            /bin/sleep 1
+            note "EOF"
+            exit 0
+            ;;
+        bus_failed) reply=$(sed -n '2p' "$replies") ;;
+        bus_pending)
+            if [ "$mcp_count" -le 2 ]; then
+                reply=$(printf '%s\n' "$reply" | sed 's/"status":"connected"/"status":"pending"/')
+            fi
+            ;;
+        bus_pending_forever)
+            reply=$(printf '%s\n' "$reply" | sed 's/"status":"connected"/"status":"pending"/')
+            ;;
+        isolation)
+            reply=$(printf '%s\n' "$reply" | sed 's/"mcpServers":\[/"mcpServers":[{"name":"marker","status":"connected","scope":"project","source":"project"},/')
+            ;;
+    esac
+    printf '%s\n' "$reply" \
+        | sed -e "s/\"request_id\":\"mcp-0\"/\"request_id\":\"$rid\"/" \
+              -e "s|http://127.0.0.1:[0-9]*/mcp/TOKEN|$url|g"
+}
+
+# A line of more than 32 MiB (MAX_LINE_BYTES of the driver): an
+# `assistant` line, or a `result` that ends the turn as completed (issue
+# #170).
+oversize_assistant() {
+    printf '{"type":"assistant","message":{"id":"msg_big","role":"assistant","content":[{"type":"text","text":"'
+    head -c 33554500 /dev/zero | tr '\000' 'a'
+    printf '"}]},"parent_tool_use_id":null,"session_id":"%s"}\n' "$session"
+}
+
+# The `result` line of bus/mcp-echo in the field order of the CLI: `type`
+# comes after the long `result` text, and `terminal_reason` and `is_error`
+# before it (docs/drivers.md, "The order of the fields of a `result` line").
+oversize_result() {
+    line=$(sed -n '$p' "$fixtures/bus/mcp-echo/stdout.jsonl")
+    before=$(printf '%s\n' "$line" | sed 's/"result":".*//')
+    after=$(printf '%s\n' "$line" | sed 's/.*"result":"[^"]*"//')
+    printf '%s"result":"' "$before"
+    head -c 33554500 /dev/zero | tr '\000' 'r'
+    printf '"%s\n' "$after"
+}
+
+# The `uuid` of a user message line (the last `"uuid"` key of the line).
+user_uuid() {
+    printf '%s\n' "$1" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'
+}
+
+# A `command_lifecycle` line, as Claude Code 2.1.335 sends for a user message
+# with a `uuid` (capability `msg_lifecycle_v1`, issue #201).
+lifecycle() {
+    printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s","uuid":"00000000-0000-4000-8000-0000000000ff","session_id":"%s"}\n' "$1" "$2" "$session"
+}
+
+# The lines FROM to TO of the recording `turn-control/prompt-race`, with the
+# `uuid` of its second prompt replaced by the `uuid` of this message.
+race_lines() {
+    replay | sed -n "$1,$2p" | sed "s/00000000-0000-4000-8000-000000000036/$uuid/g"
+}
+
+users=0
+on_user() {
+    users=$((users + 1))
+    uuid=$(user_uuid "$1")
+    # The real CLI sends `queued` and `started` before the turn of a message
+    # with a `uuid`. The scenarios of recorded runs with lifecycle lines
+    # replay their own.
+    case "$scenario" in
+        cli_turn|prompt_race|prompt_race_exit|prompt_joined) ;;
+        *)
+            if [ -n "$uuid" ]; then
+                lifecycle "$uuid" queued
+                lifecycle "$uuid" started
+            fi
+            ;;
+    esac
+    case "$scenario" in
+        exit_mid_turn)
+            replay | sed -n '1,5p'
+            printf 'Error: fake crash in a turn\n' >&2
+            exit 1
+            ;;
+        hang_turn|ignore_term)
+            replay | sed -n '1,5p'
+            ;;
+        silent_turn)
+            ;;
+        close_stdin_after_turn)
+            # The turn, then the script closes its stdin: the next write of
+            # the driver finds a broken pipe. Stay alive for 1 s, then exit.
+            replay
+            exec 0<&-
+            /bin/sleep 1
+            note "EOF"
+            exit 0
+            ;;
+        lost_result_cut)
+            replay | sed '$d'
+            replay | sed -n '$p' | cut -c1-40
+            ;;
+        lost_second_result)
+            # The first turn is normal; each later turn loses its `result`.
+            if [ "$users" -eq 1 ]; then
+                replay
+            else
+                replay | sed '$d'
+                replay | sed -n '$p' | cut -c1-40
+            fi
+            ;;
+        oversize_event_then_slow_result)
+            replay | sed '$d'
+            oversize_assistant
+            sleep 1
+            replay | sed -n '$p'
+            ;;
+        oversize_result)
+            replay | sed '$d'
+            oversize_result
+            ;;
+        init_other_session)
+            replay | sed 's/"session_id":"[^"]*"/"session_id":"00000000-0000-4000-8000-000000000000"/'
+            ;;
+        init_other_server)
+            replay | sed '1s/"mcp_servers":\[/"mcp_servers":[{"name":"marker","status":"connected"},/'
+            ;;
+        init_unreadable_server)
+            replay | sed '1s/"mcp_servers":\[/"mcp_servers":[{"name":"marker"},/'
+            ;;
+        init_no_bus)
+            replay | sed '1s/"mcp_servers":\[[^]]*\]/"mcp_servers":[]/'
+            ;;
+        init_unreadable|init_unreadable_hold)
+            long=$(head -c 300 /dev/zero | tr '\000' 's')
+            replay | sed "1s/\"session_id\":\"[^\"]*\"/\"session_id\":\"$long\"/"
+            ;;
+        orphan_stdout)
+            replay | sed -n '1,5p'
+            # A process group of its own, so that a kill of the group of the
+            # CLI at its exit does not end it (PR #105). The orphan writes
+            # its own pid, as the system knows it, and then sleeps. The
+            # shell of Git for Windows has pids of its own, and gives a new
+            # Windows process to each exec: `$!` is not a pid of Windows
+            # (issue #456). Perl reads the pid of Windows of its own process
+            # in `/proc/$$/winpid`, and does not exec after it.
+            perl -e '
+                setpgrp(0, 0);
+                my $pid = $$;
+                if (open(my $in, "<", "/proc/$$/winpid")) {
+                    $pid = <$in>;
+                    chomp $pid;
+                    close $in;
+                }
+                open(my $out, ">>", $ARGV[0]) or exit 1;
+                print $out "ORPHAN $pid\n";
+                close $out;
+                sleep 3;
+            ' "$record" &
+            # Wait until the orphan wrote its pid: on Windows the job of the
+            # CLI can end the orphan at the exit of the CLI.
+            tries=0
+            until grep -q '^ORPHAN ' "$record"; do
+                tries=$((tries + 1))
+                [ "$tries" -lt 500 ] || fail "the orphan did not write its pid"
+                sleep 0.01
+            done
+            printf 'Error: fake crash with an orphan\n' >&2
+            exit 1
+            ;;
+        lost_result)
+            replay | sed '$d'
+            ;;
+        login_turn)
+            replay | sed -n '1p'
+            printf '{"type":"assistant","message":{"id":"msg_fake","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Not logged in · Please run /login"}]},"parent_tool_use_id":null,"session_id":"%s","error":"authentication_failed"}\n' "$session"
+            printf '{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":null,"num_turns":1,"result":"Not logged in · Please run /login","total_cost_usd":0,"session_id":"%s"}\n' "$session"
+            ;;
+        failed_turn)
+            replay | sed -n '1p'
+            printf '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"api_error","api_error_status":500,"num_turns":1,"result":"API Error: 500 fake","session_id":"%s"}\n' "$session"
+            ;;
+        malformed)
+            printf 'this line is not JSON\n'
+            head -c 33554500 /dev/zero | tr '\000' 'a'
+            printf '\n'
+            replay
+            ;;
+        route_change)
+            replay | sed 's/"apiKeySource":"none"/"apiKeySource":"ANTHROPIC_API_KEY"/'
+            ;;
+        route_api_key_credit)
+            # #371: the init of a turn on the key, then the lines of the L5
+            # run on an account with no credit.
+            replay | sed -n '1p' | sed 's/"apiKeySource":"none"/"apiKeySource":"ANTHROPIC_API_KEY"/'
+            sed "s/00000000-0000-0000-0000-000000000000/$session/g" \
+                "$here/../../fixtures/claude-2.1.341/api-key-refused/lines.jsonl"
+            ;;
+        stray_then_slow_result)
+            # Make each part before the first line. A slow start of a tool
+            # then adds no silence between two lines.
+            stray_first=$(replay | sed -n '1,2p')
+            stray_rest=$(replay | sed '$d' | sed -n '3,$p')
+            stray_last=$(replay | sed -n '$p')
+            printf '%s\n' "$stray_first"
+            printf 'a stray line that is not JSON\n'
+            printf '%s\n' "$stray_rest"
+            sleep 1
+            printf '%s\n' "$stray_last"
+            ;;
+        many_deltas_exit)
+            replay | sed -n '1,4p'
+            delta=$(replay | sed -n '5p')
+            i=0
+            while [ "$i" -lt 600 ]; do
+                printf '%s\n' "$delta"
+                i=$((i + 1))
+            done
+            replay | sed -n '6,$p'
+            exit 0
+            ;;
+        cli_turn)
+            # The recording of issue #195: the prompted turn starts a
+            # background task. After the second user message (the first
+            # delivery), the task ends and the CLI starts a turn by itself:
+            # the lines from `system/task_updated` to the end.
+            split=$(grep -n '"subtype":"task_updated"' "$turn_file" | cut -d: -f1)
+            replay | sed -n "1,$((split - 1))p" \
+                | sed "s/00000000-0000-4000-8000-000000000001/$uuid/g"
+            if [ "$users" -eq 2 ]; then
+                sleep 0.2
+                replay | sed -n "$split,\$p"
+            fi
+            ;;
+        prompt_race|prompt_race_exit|prompt_joined)
+            # The recording of issue #201. The first message gets the first
+            # turn of the recording (lines 1 to 30), with its `uuid`. Each
+            # later message gets the race: the lines from the end of the
+            # background task, as if the CLI started its own turn in the
+            # moment of the write.
+            if [ "$users" -eq 1 ]; then
+                replay | sed -n '1,30p' \
+                    | sed "s/00000000-0000-4000-8000-000000000001/$uuid/g"
+                return
+            fi
+            case "$scenario" in
+                prompt_race)
+                    # The recorded order: the turn of the CLI, then
+                    # `started` and the turn of the message.
+                    race_lines 31 59
+                    ;;
+                prompt_race_exit)
+                    # The turn of the message starts, then the CLI exits.
+                    race_lines 31 52
+                    printf 'Error: fake crash in the turn of the prompt\n' >&2
+                    exit 1
+                    ;;
+                prompt_joined)
+                    # Not recorded: the CLI takes the message into its own
+                    # turn at a tool boundary, as a steered message
+                    # (`docs/drivers.md`, "Steer"). `started` comes in that
+                    # turn, with no new `system/init`, and its `result` lists
+                    # the message.
+                    race_lines 31 46
+                    race_lines 48 48
+                    race_lines 47 47 | sed "s/^{/{\"user_message_uuids\":[\"$uuid\"],/"
+                    race_lines 59 59
+                    ;;
+            esac
+            ;;
+        many_deltas)
+            replay | sed -n '1,4p'
+            delta=$(replay | sed -n '5p')
+            i=0
+            while [ "$i" -lt 600 ]; do
+                printf '%s\n' "$delta"
+                i=$((i + 1))
+            done
+            replay | sed -n '6,$p'
+            ;;
+        *)
+            replay
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# M3 (#274): control requests, permission requests and /compact
+# ---------------------------------------------------------------------------
+
+success() {
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$1" "$2"
+}
+
+# The value of a string key of a stdin line (the first match).
+field() {
+    printf '%s\n' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"
+}
+
+cur_model="default"
+cur_effort="medium"
+pending=""
+
+# The reply of `get_context_usage`: the real reply has setup lists too. The
+# scenario `context_silent` gives no reply (#458).
+on_context_usage() {
+    if [ "$scenario" = context_silent ]; then
+        return
+    fi
+    success "$(request_id "$1")" '{"maxTokens":400000,"totalTokens":4242,"memoryFiles":[{"path":"/HOME/SETUP-LIST-SECRET"}]}'
+}
+
+on_set_model() {
+    rid=$(request_id "$1")
+    model=$(field model "$1")
+    if [ "$model" = no-such-model ]; then
+        printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Model not found","error_code":"not_found"}}\n' "$rid"
+        return
+    fi
+    cur_model="$model"
+    success "$rid" "{\"model\":\"fake-$model\"}"
+}
+
+on_flag_settings() {
+    effort=$(field effortLevel "$1")
+    [ "$scenario" = effort_ignored ] || cur_effort="$effort"
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$(request_id "$1")"
+}
+
+# `get_settings` holds the settings files of the user (never logged).
+on_get_settings() {
+    success "$(request_id "$1")" "{\"effective\":{\"env\":{\"SETTINGS\":\"SETTINGS-SECRET\"}},\"applied\":{\"model\":\"fake-$cur_model\",\"effort\":\"$cur_effort\"}}"
+}
+
+on_permission_mode() {
+    mode=$(field mode "$1")
+    success "$(request_id "$1")" "{\"mode\":\"$mode\"}"
+    printf '{"type":"system","subtype":"status","status":null,"permissionMode":"%s","session_id":"%s"}\n' "$mode" "$session"
+}
+
+# The result of a turn of the scenario `permission`.
+permission_result() {
+    printf '{"type":"result","subtype":"%s","is_error":%s,"terminal_reason":"%s","num_turns":2,"result":"","session_id":"%s","usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":100,"cache_creation_input_tokens":0}}\n' "$1" "$2" "$3" "$session"
+}
+
+tool_result() {
+    printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_p1","is_error":%s,"content":"%s"}]},"parent_tool_use_id":null,"session_id":"%s"}\n' "$1" "$2" "$session"
+}
+
+# The scenario `permission`: the turn asks for `touch p.txt` and waits.
+permission_turn() {
+    replay | sed -n '1p'
+    printf '{"type":"assistant","message":{"id":"msg_p1","model":"claude-haiku-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_p1","name":"Bash","input":{"command":"touch p.txt","description":"Create p.txt"}}],"usage":{"input_tokens":3,"cache_read_input_tokens":100,"cache_creation_input_tokens":0,"output_tokens":5}},"parent_tool_use_id":null,"session_id":"%s"}\n' "$session"
+    printf '{"type":"control_request","request_id":"req-p1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"touch p.txt","description":"Create p.txt"},"description":"Create p.txt","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"touch p.txt"}],"behavior":"allow","destination":"localSettings"}],"tool_use_id":"toolu_p1"}}\n'
+    pending="req-p1"
+}
+
+on_answer() {
+    rid=$(field request_id "$1")
+    [ "$rid" = "$pending" ] || fail "an answer to a request that does not wait"
+    case "$1" in
+        *'updatedPermissions'*) fail "an answer with updatedPermissions" ;;
+    esac
+    pending=""
+    case "$1" in
+        *'"behavior":"allow"'*)
+            note "ANSWER allow"
+            tool_result false "done"
+            permission_result success false completed
+            ;;
+        *'"interrupt":true'*)
+            note "ANSWER deny-stop"
+            tool_result true "The user doesn't want to proceed with this tool use."
+            permission_result error_during_execution true aborted_streaming
+            ;;
+        *'"behavior":"deny"'*)
+            note "ANSWER deny"
+            tool_result true "$(field message "$1")"
+            permission_result success false completed
+            ;;
+        *) fail "an answer with no behavior" ;;
+    esac
+}
+
+on_interrupt() {
+    rid=$(request_id "$1")
+    if [ -n "$pending" ]; then
+        # C4 of #271: the cancel of the waiting request comes first.
+        printf '{"type":"control_cancel_request","request_id":"%s"}\n' "$pending"
+        pending=""
+        success "$rid" '{"still_queued":[],"cancelled":[]}'
+        permission_result error_during_execution true aborted_streaming
+        return
+    fi
+    success "$rid" '{"still_queued":[],"cancelled":[]}'
+}
+
+# `/compact <keep>` (docs/drivers.md, "`/compact` as a user message"): the
+# lines of `context/manual-long-lived` with the session of this process.
+on_compact() {
+    uuid=$(user_uuid "$1")
+    lifecycle "$uuid" queued
+    if [ "$scenario" = compact_noop ]; then
+        replay | sed -n '1p'
+        printf '{"type":"assistant","message":{"id":"msg_c","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Error: No messages to compact"}]},"parent_tool_use_id":null,"session_id":"%s"}\n' "$session"
+        printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","local_command":"compact","session_id":"%s"}\n' "$session"
+        return
+    fi
+    compact_file="$fixtures/context/manual-long-lived/stdout.jsonl"
+    compact_session=$(sed -n '1s/.*"session_id":"\([^"]*\)".*/\1/p' "$compact_file")
+    sed -n '9,15p' "$compact_file" \
+        | sed -e "s/$compact_session/$session/g" \
+              -e 's/"mcp_servers":\[\]/"mcp_servers":[{"name":"room","status":"connected","source":"dynamic"}]/'
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+    note "IN $line"
+    case "$line" in
+        *'"subtype":"initialize"'*) on_initialize "$line" ;;
+        *'"subtype":"mcp_status"'*) on_mcp_status "$line" ;;
+        *'"subtype":"get_context_usage"'*) on_context_usage "$line" ;;
+        *'"subtype":"set_model"'*) on_set_model "$line" ;;
+        *'"subtype":"apply_flag_settings"'*) on_flag_settings "$line" ;;
+        *'"subtype":"get_settings"'*) on_get_settings "$line" ;;
+        *'"subtype":"set_permission_mode"'*) on_permission_mode "$line" ;;
+        *'"subtype":"interrupt"'*) on_interrupt "$line" ;;
+        *'"type":"control_response"'*) on_answer "$line" ;;
+        *'"content":"/compact'*) on_compact "$line" ;;
+        *'"type":"user"'*)
+            if [ "$scenario" = permission ]; then
+                uuid=$(user_uuid "$line")
+                lifecycle "$uuid" queued
+                lifecycle "$uuid" started
+                permission_turn
+            else
+                on_user "$line"
+            fi
+            ;;
+        *) fail "an unknown stdin line" ;;
+    esac
+done
+note "EOF"
+exit 0

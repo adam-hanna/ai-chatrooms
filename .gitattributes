@@ -1,0 +1,10 @@
+# Each text file has LF line endings in the work tree, on each system. Git
+# for Windows otherwise writes CRLF (`core.autocrlf`), and then a shell script
+# of the tests has a `#!/bin/sh` line that ends with a carriage return, a
+# recorded CLI fixture has other bytes than the record, and Biome reports
+# each file.
+* text=auto eol=lf
+
+# A recorded CLI fixture keeps each byte of the record, also a carriage
+# return: git changes no line ending in it.
+src-tauri/tests/fixtures/** -text

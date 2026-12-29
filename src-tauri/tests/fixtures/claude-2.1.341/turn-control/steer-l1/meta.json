@@ -1,0 +1,43 @@
+{
+  "cli": "claude",
+  "version": "2.1.341 (Claude Code)",
+  "recorded": "2026-12-14",
+  "what": "Issue #315, check L1 (design-m4 7.3). One long-lived process on the preset Ask (`--permission-mode default`, `--permission-prompt-tool stdio`). Turn A: two `Bash` commands one after the other, each allowed; two steers (user lines with a `uuid`) written one after the other 1.5 s after the `tool_use` of command 1: `queued` at once, `started` for both after the `tool_result` of command 1; a third steer 1.5 s after the `tool_use` of command 2, then an `interrupt` with `cancel_queued: true` 0.5 s after its `queued` line: `cancelled` for the third steer, the reply `cancelled` lists only it, then `cancelled` also for the two started steers and the prompt, and `result` `error_during_execution`/`aborted_tools` with `user_message_uuids` [prompt, steer 1, steer 2]. Turn B: a turn with no tool; a steer at the first text delta is held: `queued`, the first `result`, `completed` of the prompt, `started` of the steer, a new `system/init` with `user_message_uuids` [steer], and a second `result`. New kinds for this version: `system/task_started`, `system/task_notification`, `result/error_during_execution/aborted_tools`.",
+  "program": "claude",
+  "args": [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--session-id",
+    "00000000-0000-7000-8000-000000000001",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "/TMP/aichatrooms-live-m4-VPaMhx/launch-1/mcp.json",
+    "--allowedTools",
+    "mcp__room",
+    "--append-system-prompt-file",
+    "/TMP/aichatrooms-live-m4-VPaMhx/launch-1/instructions.txt",
+    "--system-prompt-snapshot",
+    "off",
+    "--permission-mode",
+    "default",
+    "--permission-prompt-tool",
+    "stdio",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "launch": "The raw protocol of the live test `live_m4_checks` (`m4_checks_l1_l2`, group `l1`), with the arguments of `launch::launch` of the driver (a new session), model haiku, effort low. A wrapper copied stdout to a file; the test filtered and scrubbed the copy (`live_m4_checks.rs`, `live_common/filter.rs`, `live_common/record.rs`). The test kept a copy of the lines that it wrote to stdin and the order of each stdin and stdout line (`timeline.jsonl`).",
+  "changes": [
+    "The temporary folder of the run is `/TMP/aichatrooms-live-m4-VPaMhx`, and the home directory is `/HOME`.",
+    "The values of the setup lists of `system/init` (`slash_commands`, `terminal_slash_commands`, `agents`, `skills`, `plugins`) are `REMOVED`.",
+    "The copy step replaced the session ID with `00000000-0000-7000-8000-000000000001`, and `credential_expires_at` with `2027-01-01T00:00:00.000Z`, the value of the other fixtures."
+  ],
+  "stdin_lines": 9,
+  "stdout_lines": 287
+}

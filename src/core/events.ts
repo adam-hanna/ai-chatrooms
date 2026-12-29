@@ -1,0 +1,142 @@
+// Typed wrappers for the Tauri events in src-tauri/src/events.rs. Keep each
+// event name here equal to its name there (docs/design.md, section 8.2).
+//
+// An event that the core sends before the UI listens is lost. Listen first, then
+// call the command that returns the same state.
+
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { ActivityEvent } from "../bindings/ActivityEvent";
+import type { AppInfo } from "../bindings/AppInfo";
+import type { ApprovalView } from "../bindings/ApprovalView";
+import type { CoreResync } from "../bindings/CoreResync";
+import type { MemberView } from "../bindings/MemberView";
+import type { MessageView } from "../bindings/MessageView";
+import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RoomDeleted } from "../bindings/RoomDeleted";
+import type { RoomEventView } from "../bindings/RoomEventView";
+import type { RoomSummary } from "../bindings/RoomSummary";
+
+/** Keep one entry on each line, in alphabetical order. */
+export const EVENTS = {
+  approvalChanged: "approval://changed",
+  coreReady: "core://ready",
+  coreResync: "core://resync",
+  memberActivity: "member://activity",
+  memberChanged: "member://changed",
+  messageAppended: "message://appended",
+  providersChanged: "providers://changed",
+  roomChanged: "room://changed",
+  roomDeleted: "room://deleted",
+  roomEvent: "room://event",
+} as const;
+
+/** The payload of each event, by its name. */
+export type EventPayloads = {
+  /** A permission request opens, is answered or closes (docs/design-m3.md, section 13.2). */
+  [EVENTS.approvalChanged]: ApprovalView;
+  [EVENTS.coreReady]: AppInfo;
+  /** State events were lost. Read each snapshot again (design 8.2). */
+  [EVENTS.coreResync]: CoreResync;
+  [EVENTS.memberActivity]: ActivityEvent;
+  [EVENTS.memberChanged]: MemberView;
+  [EVENTS.messageAppended]: MessageView;
+  [EVENTS.providersChanged]: ProviderStatus[];
+  [EVENTS.roomChanged]: RoomSummary;
+  /** A closed room and its rows were deleted (docs/design-m4.md, section 8.3). */
+  [EVENTS.roomDeleted]: RoomDeleted;
+  /** A room event: a join, a pause, a guardrail (docs/design-m2.md, section 3.4). */
+  [EVENTS.roomEvent]: RoomEventView;
+};
+
+export type EventName = keyof EventPayloads;
+
+/** One event of the core with its payload. The reducer of the UI takes it. */
+export type CoreEvent = {
+  [Name in EventName]: { name: Name; payload: EventPayloads[Name] };
+}[EventName];
+
+function on<Name extends EventName>(
+  name: Name,
+  handler: (payload: EventPayloads[Name]) => void,
+): Promise<UnlistenFn> {
+  return listen<EventPayloads[Name]>(name, (event) => {
+    handler(event.payload);
+  });
+}
+
+/** Calls `handler` when the startup of the core is complete. */
+export function onCoreReady(handler: (info: AppInfo) => void): Promise<UnlistenFn> {
+  return on(EVENTS.coreReady, handler);
+}
+
+/** Calls `handler` when a room is made or its state changes. */
+export function onRoomChanged(handler: (room: RoomSummary) => void): Promise<UnlistenFn> {
+  return on(EVENTS.roomChanged, handler);
+}
+
+/** Calls `handler` when a closed room was deleted. */
+export function onRoomDeleted(handler: (deleted: RoomDeleted) => void): Promise<UnlistenFn> {
+  return on(EVENTS.roomDeleted, handler);
+}
+
+/** Calls `handler` when the status or the pending count of a member changes. */
+export function onMemberChanged(handler: (member: MemberView) => void): Promise<UnlistenFn> {
+  return on(EVENTS.memberChanged, handler);
+}
+
+/** Calls `handler` when a message is committed, and again when one of its deliveries fails. */
+export function onMessageAppended(handler: (message: MessageView) => void): Promise<UnlistenFn> {
+  return on(EVENTS.messageAppended, handler);
+}
+
+/** Calls `handler` when the core writes a room event. */
+export function onRoomEvent(handler: (event: RoomEventView) => void): Promise<UnlistenFn> {
+  return on(EVENTS.roomEvent, handler);
+}
+
+/** Calls `handler` when a permission request opens, is answered or closes. */
+export function onApprovalChanged(handler: (approval: ApprovalView) => void): Promise<UnlistenFn> {
+  return on(EVENTS.approvalChanged, handler);
+}
+
+/** Calls `handler` for each driver event of a turn. */
+export function onMemberActivity(handler: (activity: ActivityEvent) => void): Promise<UnlistenFn> {
+  return on(EVENTS.memberActivity, handler);
+}
+
+/** Calls `handler` when a refresh of the providers ends. */
+export function onProvidersChanged(
+  handler: (providers: ProviderStatus[]) => void,
+): Promise<UnlistenFn> {
+  return on(EVENTS.providersChanged, handler);
+}
+
+/**
+ * Listens to each event of the core. Resolves when all listeners exist, so
+ * that the caller can then read the state with a command. The returned
+ * function removes all listeners.
+ */
+export async function onCoreEvent(handler: (event: CoreEvent) => void): Promise<UnlistenFn> {
+  const names = Object.values(EVENTS) as EventName[];
+  const results = await Promise.allSettled(
+    names.map((name) =>
+      listen<unknown>(name, (event) => {
+        handler({ name, payload: event.payload } as CoreEvent);
+      }),
+    ),
+  );
+  const unlisteners = results.flatMap((result) =>
+    result.status === "fulfilled" ? [result.value] : [],
+  );
+  const failed = results.find((result) => result.status === "rejected");
+  const unlistenAll = () => {
+    for (const unlisten of unlisteners) {
+      unlisten();
+    }
+  };
+  if (failed !== undefined) {
+    unlistenAll();
+    throw failed.reason;
+  }
+  return unlistenAll;
+}

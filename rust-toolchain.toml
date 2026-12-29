@@ -1,0 +1,7 @@
+# The one place for the Rust version. rustup reads this file for every cargo
+# command under the repository root, and CI installs the same toolchain. A new
+# clippy can add lints, so change the version on purpose, in its own PR.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

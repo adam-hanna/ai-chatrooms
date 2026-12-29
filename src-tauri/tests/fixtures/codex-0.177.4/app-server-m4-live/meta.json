@@ -1,0 +1,19 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.177.4",
+  "recorded": "2026-12-15",
+  "what": "Issue #332 (the M4 live test, run 1): the agent `cody` on Full auto (`approvalPolicy: \"never\"`, `dangerFullAccess`) in the shared `codex app-server` of the app. Turn 1: the first turn (`ready`). Turn 2: `sleep 20` (`commandExecution`); the urgent message of the app 5 s after `turn/started` as `turn/steer` with `expectedTurnId` and `clientUserMessageId` (the input ID of the app); the `userMessage` item of the steer carries that ID as `clientId` and comes while the command runs; one `turn/completed` (`completed`) with a bus `send` (`mcpToolCall`). No new output kind for this version: the kinds of design-m4 13.3 (`deprecationNotice`, `warning`, `thread/goal/cleared`, `contextCompaction` items) did not come in this thread.",
+  "program": "codex",
+  "args": [
+    "app-server",
+    "-c",
+    "thread_unload_delay_secs=0"
+  ],
+  "launch": "The raw protocol of the live test `live_m4` (`m4_1_urgent_stop_approval_export_delete`), with the launch settings of the driver, model gpt-5.6-luna, effort low. A wrapper copied stdout and stdin to files; the test filtered and scrubbed the copies (`live_m4.rs`, `live_common/filter.rs`, `live_common/record.rs`).",
+  "changes": [
+    "The temporary folders are `/TMP/...`, the home directory is `/HOME`, the host name is `HOST`, and `planType` is `PLAN`.",
+    "The bus URL holds `<token>` in place of the member token. The `config/read` reply is `REMOVED`, and `account` and `userId` of `account/read` are `REMOVED`. The copy step wrote `installationId` and `chatgptAccountId` as all zeros, the form of the other fixtures (the scrub of the run wrote `REMOVED`)."
+  ],
+  "stdin_lines": 11,
+  "stdout_lines": 60
+}

@@ -1,0 +1,3 @@
+{"message":{"content":"Call the tool mcp__bus__slow with seconds=25. Then reply with the word done.","role":"user"},"type":"user"}
+{"request":{"subtype":"interrupt"},"request_id":"spike5-1","type":"control_request"}
+{"message":{"content":"Do not call a tool. Reply with the word ok.","role":"user"},"type":"user"}

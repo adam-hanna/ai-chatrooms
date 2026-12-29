@@ -1,0 +1,41 @@
+{
+  "cli": "claude",
+  "version": "2.1.341 (Claude Code)",
+  "recorded": "2026-12-15",
+  "what": "Issue #332 (the M4 live test, the rerun of the group `stop`): the agent `cleo` on Full auto (`bypassPermissions`), one long-lived process with `--include-partial-messages`. Turn 1: the first turn (reply `ready`). Turn 2: `Bash` with `python3 -c 'import time; time.sleep(45)'` (`system` `task_started`); the urgent message of the app as a steer while the command runs (`command_lifecycle` `queued`, no `started`); 2 s later the Stop turn of the app: the reply to the interrupt is `{\"still_queued\":[],\"cancelled\":[the steer]}`, then `command_lifecycle` `cancelled` for the steer, `task_notification` `stopped`, the rejected `tool_result`, `[Request interrupted by user for tool use]`, and `result` `error_during_execution`/`aborted_tools` (`is_error: true`) with `user_message_uuids` [the prompt only]. Turn 3: the app sends the urgent message again as a new prompt; the agent sends CHARLIE with the bus.",
+  "program": "claude",
+  "args": [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--session-id",
+    "816ac9c3-0bb0-4a0f-9b23-0ab5ea33675d",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "/TMP/aichatrooms-live-m4-rCx7jF/core/scratch/01a27b51-7c45-71ae-aba8-22e08ee8db90/claude-91f80abe-e951-4dbd-a74d-e4cf258a5861/mcp.json",
+    "--allowedTools",
+    "mcp__room",
+    "--append-system-prompt-file",
+    "/TMP/aichatrooms-live-m4-rCx7jF/core/scratch/01a27b51-7c45-71ae-aba8-22e08ee8db90/claude-91f80abe-e951-4dbd-a74d-e4cf258a5861/instructions.txt",
+    "--system-prompt-snapshot",
+    "off",
+    "--permission-mode",
+    "bypassPermissions",
+    "--permission-prompt-tool",
+    "stdio",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "launch": "The raw protocol of the live test `live_m4` (`m4_1_urgent_stop_approval_export_delete`, `AICHATROOMS_LIVE_M4_TEST_GROUPS=stop`), with the launch settings of the driver, model haiku, effort low. A wrapper copied stdout and stdin to files; the test filtered and scrubbed the copies (`live_m4.rs`, `live_common/filter.rs`, `live_common/record.rs`).",
+  "changes": [
+    "The temporary folders are `/TMP/...` and the home directory is `/HOME`. The values of the setup lists of the `initialize` reply and of `system/init` are `REMOVED`; the `get_context_usage` reply keeps only its key names."
+  ],
+  "stdin_lines": 8,
+  "stdout_lines": 81
+}

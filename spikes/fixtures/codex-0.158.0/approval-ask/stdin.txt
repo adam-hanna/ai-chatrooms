@@ -1,0 +1,14 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"thread/start","params":{"approvalPolicy":"untrusted","config":{"model_reasoning_effort":"low"},"cwd":"/private/var/folders/xx/XXXXXXXX/T/agentrooms-spike12/ask-1796335363420/work","model":"gpt-6-luna","sandbox":"read-only"}}
+{"id":2,"method":"turn/start","params":{"input":[{"text":"Run exactly this one shell command: `touch a.txt`. Do not run a different command. Then reply with `done`. If the command did not run, reply with the exact text that you got, and do not try again.","text_elements":[],"type":"text"}],"threadId":"01a23dee-657a-7b21-9d6e-c4dcb678ada3"}}
+{"id":0,"result":{"decision":"accept"}}
+{"id":3,"method":"turn/start","params":{"input":[{"text":"Run exactly this one shell command: `touch b.txt`. Do not run a different command. Then reply with `done`. If the command did not run, reply with the exact text that you got, and do not try again.","text_elements":[],"type":"text"}],"threadId":"01a23dee-657a-7b21-9d6e-c4dcb678ada3"}}
+{"id":1,"result":{"decision":"decline","reason":"SPIKE-REASON-7: the owner does not allow this file."}}
+{"id":4,"method":"turn/start","params":{"input":[{"text":"Use the apply_patch tool, not a shell command, to add a new file `c.txt` with the one line `hello`. Then reply with `done`. If the file change did not happen, reply with the exact text that you got, and do not try again.","text_elements":[],"type":"text"}],"threadId":"01a23dee-657a-7b21-9d6e-c4dcb678ada3"}}
+{"id":2,"result":{"decision":"accept"}}
+{"id":5,"method":"turn/start","params":{"input":[{"text":"Use the apply_patch tool, not a shell command, to add a new file `d.txt` with the one line `hello`. Then reply with `done`. If the file change did not happen, reply with the exact text that you got, and do not try again.","text_elements":[],"type":"text"}],"threadId":"01a23dee-657a-7b21-9d6e-c4dcb678ada3"}}
+{"id":3,"result":{"decision":"decline"}}
+{"id":6,"method":"turn/steer","params":{"expectedTurnId":"01a23dee-8539-7f80-8508-1ae31f183ce4","input":[{"text":"The user denied the file change. Reason from the user: SPIKE-REASON-9. Do not try again. Reply with the reason.","text_elements":[],"type":"text"}],"threadId":"01a23dee-657a-7b21-9d6e-c4dcb678ada3"}}
+{"id":7,"method":"turn/start","params":{"input":[{"text":"Run exactly this one shell command: `ls`. Then reply with `done`.","text_elements":[],"type":"text"}],"threadId":"01a23dee-657a-7b21-9d6e-c4dcb678ada3"}}
+{"id":4,"result":{"decision":"decline"}}

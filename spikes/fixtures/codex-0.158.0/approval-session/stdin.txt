@@ -1,0 +1,9 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"thread/start","params":{"approvalPolicy":"untrusted","config":{"model_reasoning_effort":"low"},"cwd":"/private/var/folders/xx/XXXXXXXX/T/agentrooms-spike12/session-1796335556096/work","model":"gpt-6-luna","sandbox":"read-only"}}
+{"id":2,"method":"turn/start","params":{"input":[{"text":"Do these 2 steps in order. Do each step one time, also when an earlier step fails.\n1. Run the shell command `touch s1.txt`.\n2. Use the apply_patch tool to add a new file `p1.txt` with the one line `hello`.\nThen reply with one line for each step: the step number and `ok`, or the exact error text that you got.","text_elements":[],"type":"text"}],"threadId":"01a23df1-5624-7793-a005-7618a18b85b4"}}
+{"id":0,"result":{"decision":"acceptForSession"}}
+{"id":1,"result":{"decision":"acceptForSession"}}
+{"id":3,"method":"turn/start","params":{"input":[{"text":"Do these 3 steps in order. Do each step one time, also when an earlier step fails.\n1. Run the shell command `touch s1.txt`.\n2. Run the shell command `touch s2.txt`.\n3. Use the apply_patch tool to add a new file `p2.txt` with the one line `hello`.\nThen reply with one line for each step: the step number and `ok`, or the exact error text that you got.","text_elements":[],"type":"text"}],"threadId":"01a23df1-5624-7793-a005-7618a18b85b4"}}
+{"id":2,"result":{"decision":"decline"}}
+{"id":3,"result":{"decision":"decline"}}

@@ -1,0 +1,222 @@
+/* The controls of the room header (docs/design-m2.md, section 11.4). */
+
+.room-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.room-controls-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.room-close-confirm {
+  flex-basis: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+  background: var(--color-warning-bg);
+}
+
+.room-close-confirm p {
+  margin: 0 0 var(--space-2);
+}
+
+.room-controls-error {
+  flex-basis: 100%;
+}
+
+.room-pause-reason {
+  color: var(--color-muted);
+}
+
+/* The room settings open below the header controls and scroll in their box. */
+.room-settings-slot {
+  flex-basis: 100%;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+/*
+ * The switch "Chat" and "Agents" and the two views below it
+ * (docs/design-agent-view.md, section 3.1). The views lie in one grid cell.
+ * The view that does not show keeps its size: a box with `display: none`
+ * loses its scroll position. With `visibility: hidden`, no pointer, no key
+ * and no screen reader reaches it.
+ */
+.room {
+  position: relative;
+}
+
+.room-switch {
+  display: flex;
+  flex: none;
+  padding: var(--space-2) var(--space-4) 0;
+}
+
+.room-switch button {
+  border-radius: 0;
+}
+
+/* The signs of the button Chat can take a second line in a narrow window. A sign itself does not break. */
+.room-switch button:first-child {
+  text-align: start;
+}
+
+.room-switch-sign {
+  display: inline-block;
+  white-space: pre;
+}
+
+.room-switch button:first-child {
+  border-start-start-radius: var(--radius);
+  border-end-start-radius: var(--radius);
+}
+
+.room-switch button:last-child {
+  border-inline-start: 0;
+  border-start-end-radius: var(--radius);
+  border-end-end-radius: var(--radius);
+}
+
+.room-switch button[aria-pressed="true"] {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+  font-weight: 600;
+}
+
+.room-switch button:focus-visible {
+  /* Above the other button, so that the outline shows in full. */
+  position: relative;
+  z-index: 1;
+}
+
+.room-switch-sign {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+
+/* A small window: the switch takes one short line. */
+@media (max-width: 900px), (max-height: 760px) {
+  .room-switch {
+    padding-top: var(--space-1);
+  }
+
+  .room-switch button {
+    padding-block: 0;
+    font-size: 0.87rem;
+  }
+}
+
+.room-views {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+
+.room-view {
+  display: flex;
+  grid-area: 1 / 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.room-view[hidden] {
+  display: flex;
+  visibility: hidden;
+}
+
+/* M5 (docs/design-m5.md, sections 15.3 and 15.5): the banners of the gate
+   above the timeline, and the cost line of the header. */
+/* At the smallest window (800 x 500) the timeline column is about 240 px
+   wide: the banner keeps at most 40 % of the column, and scrolls, so that
+   the timeline keeps its place. The banner takes the keyboard focus for the
+   scroll (WCAG 2.1.1), as the brief does. */
+.room-gate-banner {
+  /* It scrolls and holds hidden text: the containing block of that text (issue #440, styles.css). */
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  max-height: 40%;
+  overflow-y: auto;
+  background: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
+  font-size: 0.87rem;
+}
+
+/*
+ * A low window (issue #414). At the minimum window (800 x 500) the composer
+ * took all the height of the timeline column. Now the timeline starts at
+ * 60 % of the column. The composer (at most 40 %) and the banner of the
+ * gate (at most 25 %) become smaller first, down to their minimum height,
+ * and they scroll. The high shrink factors do this. Only after that the
+ * timeline becomes smaller. The composer keeps its text box visible and
+ * scrolls the part below it (composer.css). Its minimum height holds a text
+ * box of three rows (a webview with no `field-sizing`) and one focused
+ * control with its outline. A window of 761 px or more in height shows no
+ * change.
+ */
+@media (max-height: 760px) {
+  .room-timeline-slot {
+    flex: 1 1 60%;
+  }
+
+  .room-composer {
+    display: flex;
+    flex: 0 10 auto;
+    flex-direction: column;
+    min-height: 8.75rem;
+    max-height: 40%;
+    padding-block: var(--space-2);
+  }
+
+  .room-gate-banner {
+    flex: 0 5 auto;
+    min-height: 2.5rem;
+    max-height: 25%;
+  }
+}
+
+.room-gate-banner-text {
+  flex: 1 1 20rem;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.room-gate-banner-state {
+  font-weight: 600;
+}
+
+.room-gate-banner-error {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.room-cost {
+  color: var(--color-muted);
+  font-size: 0.87rem;
+}
+
+.room-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

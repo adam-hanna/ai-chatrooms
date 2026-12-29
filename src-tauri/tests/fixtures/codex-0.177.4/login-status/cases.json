@@ -1,0 +1,12 @@
+[
+  {"case": "stored API key", "exit": 0, "stderr": "API key configured - sk-INVAL***st-00\nAuthentication is checked when you send a request.\n", "state": "api_key"},
+  {"case": "ChatGPT login", "exit": 0, "stderr": "Logged in using ChatGPT\n", "state": "subscription"},
+  {"case": "no login", "exit": 1, "stderr": "Not logged in\n", "state": "login_needed"},
+  {"case": "access token", "exit": 0, "stderr": "Logged in using access token\n", "state": "other_credential"},
+  {"case": "personal access token", "exit": 0, "stderr": "Logged in using personal access token\n", "state": "other_credential"},
+  {"case": "Amazon Bedrock API key", "exit": 0, "stderr": "Logged in using Amazon Bedrock API key\n", "state": "other_credential"},
+  {"case": "Amazon Bedrock access keys", "exit": 0, "stderr": "Logged in using Amazon Bedrock AWS access keys\n", "state": "other_credential"},
+  {"case": "workload identity", "exit": 0, "stderr": "Logged in using workload identity\n", "state": "other_credential"},
+  {"case": "error of the check", "exit": 1, "stderr": "Error checking login status: REMOVED\n", "state": "unknown"},
+  {"case": "key that cannot be read", "exit": 1, "stderr": "Unexpected error retrieving API key: REMOVED\n", "state": "unknown"}
+]

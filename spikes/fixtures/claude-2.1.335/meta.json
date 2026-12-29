@@ -1,0 +1,26 @@
+{
+  "cli": "claude",
+  "version": "2.1.335 (Claude Code)",
+  "recorded_at_unix": 1796326026,
+  "program": "claude",
+  "args": [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--strict-mcp-config",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY"
+  ],
+  "exit_code": 0,
+  "stdout_lines": 11
+}

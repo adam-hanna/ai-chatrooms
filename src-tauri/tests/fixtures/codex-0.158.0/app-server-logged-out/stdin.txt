@@ -1,0 +1,8 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"account/read","params":{}}
+{"id":2,"method":"getAuthStatus","params":{"includeToken":false,"refreshToken":false}}
+{"id":3,"method":"account/rateLimits/read"}
+{"id":4,"method":"model/list","params":{}}
+{"id":5,"method":"thread/start","params":{"cwd":"/HOME/apps/ai-chatrooms/.worktrees/spike-8-codex-lifecycle/spikes/target/tmp/loggedout-1796325906198","sandbox":"read-only"}}
+{"id":6,"method":"turn/start","params":{"input":[{"text":"Reply with the word ok.","text_elements":[],"type":"text"}],"threadId":"01a23d5e-174e-7721-98da-53a1d6bd35fd"}}

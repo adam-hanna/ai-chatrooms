@@ -1,0 +1,15 @@
+[
+ [
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--strict-mcp-config",
+  "--model",
+  "haiku",
+  "--effort",
+  "low",
+  "--session-id",
+  "62591839-6396-4ed0-84bd-b2b2aa67c624"
+ ]
+]

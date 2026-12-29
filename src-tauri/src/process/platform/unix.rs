@@ -1,0 +1,2025 @@
+//! The platform-specific process code of macOS and Linux: process facts,
+//! signals and sessions (`docs/design.md`, section 4.5). `platform.rs` has the
+//! shared types and the rules of the platform files.
+//!
+//! macOS reads the facts with `proc_pidinfo` (spike #18, tested). Linux reads
+//! `/proc`. CI builds the Linux code and runs all the tests on it (issue
+//! #68), and the release workflow runs them again on the release runner.
+//!
+//! Wave 0 (#56) ports the tested functions of spike #18, because
+//! `signal_group` needs `facts` and `check`, and `cli_env` needs
+//! `new_session` and `signal_group`. Issue #68 adds the helpers of the
+//! watchdog, the sweep and the exit hooks: [`signal_unreaped_group`],
+//! [`ensure_close_on_exec`] and [`exit_signal_pipe`].
+//!
+//! Linux: the start time in `/proc` counts from the boot of the machine.
+//! [`facts`] adds an offset that each boot has for itself (`boot_offset_us`),
+//! so an identity of an earlier boot never matches a process of this one.
+//!
+//! Safety rule of this file: no function sends a signal to a pid or a group
+//! that did not pass the identity check directly before. No function sends a
+//! signal to pid 0, pid 1, the core itself or the process group of the core.
+//! One exception that sends nothing: `check_known` calls `kill` with the
+//! signal 0, which the system never delivers, to learn if a pid exists (also
+//! pid 1; never pid 0).
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use super::{IdentityCheck, ProcessFacts, ProcessIdentity, Signal, check, open_file_limit_target};
+
+/// The other spellings of the absolute path `path` that name the same file
+/// on this system, for a program that compares paths as text. On Unix a
+/// path has one spelling (the real path of a link is another path, not
+/// another spelling).
+pub fn other_spellings(path: &str) -> Vec<String> {
+    let _ = path;
+    Vec::new()
+}
+
+/// The first letter of `path` for which [`other_spellings`] can miss a
+/// spelling of the same file. On Unix a path has one spelling, so none.
+pub fn uncertain_spelling_letter(path: &str) -> Option<char> {
+    let _ = path;
+    None
+}
+
+/// Tells if the system keeps `name` for a device, so that no file and no
+/// folder can have it. Unix has no such name.
+pub fn is_reserved_file_name(name: &str) -> bool {
+    let _ = name;
+    false
+}
+
+/// A path that is never a program and that only the system can change: the
+/// null device.
+pub const NULL_DEVICE: &str = "/dev/null";
+
+/// The `core.hooksPath` of one git run (issue #451): the null device, which
+/// is no folder, so git finds no hook in it. `parent` is not used on Unix.
+///
+/// # Errors
+///
+/// None on Unix: the result is always `Ok`.
+pub fn no_hooks_dir(parent: &std::path::Path) -> std::io::Result<super::NoHooksDir> {
+    let _ = parent;
+    Ok(super::NoHooksDir {
+        path: std::path::PathBuf::from(NULL_DEVICE),
+        owned: false,
+        hold: None,
+    })
+}
+
+/// The sweep of the hooks folders of earlier runs at startup (issue #451).
+/// Unix makes no such folder, so it does nothing.
+pub fn sweep_hooks_dirs(parent: &std::path::Path) {
+    let _ = parent;
+}
+
+/// This system has a signal that asks a process to end (`SIGTERM`,
+/// `SIGINT`): the graceful step of the stop procedure sends it.
+pub const GRACEFUL_SIGNAL: bool = true;
+
+/// The login-shell probe of `cli_env` runs on this system: an app that
+/// Finder or launchd starts does not have the environment of the shell.
+pub const HAS_LOGIN_SHELL: bool = true;
+
+/// The executable names that a CLI with the name `name` can have, in the
+/// order of the search. On Unix a CLI has one name.
+pub fn executable_names(name: &str) -> Vec<String> {
+    vec![name.to_owned()]
+}
+
+/// The program and the first arguments that start the executable file
+/// `path`. On Unix it is the file itself, for each file: the system reads a
+/// `#!` line. `search` (the `PATH` of the environment of the child) has no
+/// use here. `None` is only for a system that cannot start each file.
+pub fn program_command(
+    path: &std::path::Path,
+    search: Option<&std::ffi::OsStr>,
+) -> Option<(std::path::PathBuf, Vec<std::ffi::OsString>)> {
+    let _ = search;
+    Some((path.to_path_buf(), Vec::new()))
+}
+
+/// The directories of the fallback list of the CLI discovery, after
+/// `~/.local/bin` (`docs/design.md`, section 6, "Discovery order").
+pub fn cli_fallback_dirs() -> Vec<std::path::PathBuf> {
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
+/// The name of an environment variable as the system compares it. On Unix
+/// each name is itself.
+pub fn normalize_env_name(name: std::ffi::OsString) -> std::ffi::OsString {
+    name
+}
+
+/// The variables that the runtime of an AppImage and its start script set,
+/// with no path of the AppImage in the value, or for the runtime only. The
+/// start script replaces an earlier value of `GTK_THEME`, of
+/// `PYTHONDONTWRITEBYTECODE` and of each variable that names one place in the
+/// image (`docs/design-m4.md`, section 11.5, has the list), so the value of
+/// the user is not known here.
+const APPIMAGE_ONLY_VARIABLES: &[&str] = &[
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
+    "GTK_THEME",
+    "PYTHONDONTWRITEBYTECODE",
+];
+
+/// The variables to which `AppRun` of an AppImage adds the value of another
+/// variable (`QT_PLUGIN_PATH`) by mistake. The rest is no value of the user.
+const APPIMAGE_WRONG_REST: &[&str] = &["GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0"];
+
+/// The changes that give the environment `vars` of the app the form that it
+/// had before the package of the app changed it: `None` removes a variable.
+/// Each program that is not a part of the app must start with these changes.
+///
+/// Only an AppImage (Linux) changes the environment. Its runtime and its
+/// start script put the folders of the mounted image first in `PATH`,
+/// `LD_LIBRARY_PATH`, `XDG_DATA_DIRS` and other lists, and point `PYTHONHOME`
+/// and the GTK, GIO and GDK variables into the image. A shell, git or a CLI
+/// that gets them loads the libraries of the image, or does not start. The
+/// core itself, its watchdog and the processes of the webview need them.
+///
+/// `exe` is the program of the app. An `APPDIR` that does not hold `exe` is
+/// from another AppImage that started the app: it is the environment of the
+/// user, and nothing changes.
+pub fn package_env_changes(
+    vars: &BTreeMap<OsString, OsString>,
+    exe: &std::path::Path,
+) -> Vec<(OsString, Option<OsString>)> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let Some(roots) = appimage_roots(vars, exe) else {
+        return Vec::new();
+    };
+    let in_image = |entry: &&[u8]| {
+        let entry = std::path::Path::new(std::ffi::OsStr::from_bytes(entry));
+        roots.iter().any(|root| entry.starts_with(root))
+    };
+    let mut changes = Vec::new();
+    for (name, value) in vars {
+        if APPIMAGE_ONLY_VARIABLES.iter().any(|only| name == only) {
+            changes.push((name.clone(), None));
+            continue;
+        }
+        // The scripts put their entries first. What follows them is the value
+        // that the app started with.
+        let entries: Vec<&[u8]> = value.as_bytes().split(|byte| *byte == b':').collect();
+        let own = entries.iter().take_while(|entry| in_image(entry)).count();
+        if own == 0 {
+            continue;
+        }
+        let mut rest = entries.get(own..).unwrap_or_default();
+        // The start script also adds this one folder to `XDG_DATA_DIRS`.
+        if name == "XDG_DATA_DIRS"
+            && let Some((&b"/usr/share", after)) = rest.split_first()
+        {
+            rest = after;
+        }
+        let rest = rest.join(&b':');
+        let wrong = APPIMAGE_WRONG_REST.iter().any(|wrong| name == wrong);
+        let restored = (!rest.is_empty() && !wrong).then(|| OsStringExt::from_vec(rest));
+        changes.push((name.clone(), restored));
+    }
+    changes
+}
+
+/// The folder in which a program that is not a part of the app starts when it
+/// gets no folder of its own. `None`: the folder of the app. `AppRun` starts
+/// the app in a folder of the image, and `OWD` holds the folder before that.
+pub fn package_start_dir(
+    vars: &BTreeMap<OsString, OsString>,
+    exe: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    appimage_roots(vars, exe)?;
+    ["OWD", "HOME"]
+        .iter()
+        .filter_map(|name| vars.get(std::ffi::OsStr::new(name)))
+        .map(std::path::PathBuf::from)
+        .find(|dir| dir.is_absolute() && dir.is_dir())
+        .or_else(|| Some(std::path::PathBuf::from("/")))
+}
+
+/// The spellings of the folder of the mounted image, when `exe` is in it:
+/// the text of `APPDIR`, and its real path (`AppRun` uses the real path).
+fn appimage_roots(
+    vars: &BTreeMap<OsString, OsString>,
+    exe: &std::path::Path,
+) -> Option<Vec<std::path::PathBuf>> {
+    let appdir = std::path::PathBuf::from(vars.get(std::ffi::OsStr::new("APPDIR"))?);
+    // `/` as the image would hold each program and each path.
+    if !appdir.is_absolute() || appdir.parent().is_none() {
+        return None;
+    }
+    let mut roots = vec![appdir.clone()];
+    if let Ok(real) = std::fs::canonicalize(&appdir)
+        && real != appdir
+    {
+        roots.push(real);
+    }
+    roots
+        .iter()
+        .any(|root| exe.starts_with(root))
+        .then_some(roots)
+}
+
+/// The variable that gives the home directory when `HOME` is not set. Unix
+/// has only `HOME`.
+pub const PROFILE_VARIABLE: Option<&str> = None;
+
+/// The git of the system, for a `PATH` with no git.
+pub fn system_git() -> std::path::PathBuf {
+    std::path::PathBuf::from("/usr/bin/git")
+}
+
+/// Tells if the program at `path` uses the paths of this system. On Unix
+/// each program does.
+pub fn uses_system_paths(path: &std::path::Path) -> bool {
+    let _ = path;
+    true
+}
+
+/// The real path of `path`: each link followed, as an absolute path.
+///
+/// # Errors
+///
+/// Returns the error of the system, for example when `path` does not exist.
+pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// The facts of a file that tell a change, beyond its size and its
+/// modification time: the change time of the inode in seconds and
+/// nanoseconds, and the inode. The live tests compare them before and after
+/// a run.
+pub fn change_stamp(meta: &std::fs::Metadata) -> ((i64, i64), u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    ((meta.ctime(), meta.ctime_nsec()), meta.ino())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// The permissions of a new private directory (mode 0700), for a builder
+/// that makes the directory with them.
+pub fn private_dir_permissions() -> Option<std::fs::Permissions> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// A program that reads nothing, writes nothing and exits with 0 for each
+/// argument list. Tests use it as a stand-in for a CLI.
+pub fn true_program() -> std::path::PathBuf {
+    std::path::PathBuf::from("/usr/bin/true")
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// A value that is not Unicode, for the tests of such a value in the
+/// environment: the byte `a` and the byte 0xff.
+pub fn not_unicode_os_string() -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt as _;
+    std::ffi::OsString::from_vec(vec![b'a', 0xff])
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// A tool of the system that a test starts or names in a script, for
+/// example `sleep`: `/bin/<name>`.
+pub fn posix_tool(name: &str) -> Option<std::path::PathBuf> {
+    Some(std::path::Path::new("/bin").join(name))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// The `SIGTERM` signals of this process. A test program that stands in for
+/// an agent handles the graceful signal with it.
+pub struct TermSignals(tokio::signal::unix::Signal);
+
+#[cfg(any(test, feature = "test-support"))]
+impl TermSignals {
+    /// Installs the handler. It needs a tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system.
+    pub fn new() -> std::io::Result<Self> {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map(Self)
+    }
+
+    /// Waits for the next `SIGTERM`.
+    pub async fn recv(&mut self) -> Option<()> {
+        self.0.recv().await
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Pauses (`SIGSTOP`) or continues (`SIGCONT`) a process, after the identity
+/// check. Never pid 0, pid 1 or the core itself. A test uses it for a
+/// watchdog that does not read. Returns `true` when the process got the
+/// signal.
+#[allow(unsafe_code)]
+pub fn set_paused(identity: &ProcessIdentity, paused: bool) -> bool {
+    let Some(pid) = libc::pid_t::try_from(identity.pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+    else {
+        return false;
+    };
+    if identity.pid == std::process::id() || check(identity) != IdentityCheck::Same {
+        return false;
+    }
+    let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+    // SAFETY: `kill` has no memory precondition. The process passed the
+    // identity check directly before.
+    unsafe { libc::kill(pid, signal) == 0 }
+}
+
+/// The variables that the interpreter of the executable file `path` needs,
+/// so that each argument arrives as it is. Unix needs none.
+pub fn program_environment(
+    path: &std::path::Path,
+    search: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, &'static str)> {
+    let _ = (path, search);
+    Vec::new()
+}
+
+// Facts of the system for the tests. A test of a mechanism that only one
+// system has asks here and ends early on the other system. They are public,
+// because the integration tests in `tests/` use them too.
+
+#[cfg(any(test, feature = "test-support"))]
+/// A path such as `/work/repo` is an absolute path on this system.
+pub const UNIX_PATHS: bool = true;
+
+#[cfg(any(test, feature = "test-support"))]
+/// This system has signals, sessions and process groups: a process can
+/// catch the graceful signal, and an exit status can name a signal.
+pub const UNIX_PROCESSES: bool = true;
+
+#[cfg(any(test, feature = "test-support"))]
+/// The shell that runs a script with the line `#!/bin/sh`.
+pub fn posix_shell() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from("/bin/sh"))
+}
+
+/// The number of a signal.
+fn signal_number(signal: Signal) -> libc::c_int {
+    match signal {
+        Signal::Term => libc::SIGTERM,
+        Signal::Int => libc::SIGINT,
+        Signal::Kill => libc::SIGKILL,
+    }
+}
+
+/// Starts the child as the leader of a new process group. The stop procedure
+/// stops the group with [`signal_group`] and [`signal_unreaped_group`].
+///
+/// # Errors
+///
+/// Returns the error of the spawn.
+pub fn spawn_group_leader(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    new_process_group(command);
+    command.spawn()
+}
+
+/// The live members of the process group `pgid`. The caller checks the
+/// leader first: a group ID alone is not an identity.
+pub fn group_members(leader: &ProcessIdentity, pgid: u32) -> Vec<ProcessIdentity> {
+    let _ = leader;
+    all_processes()
+        .into_iter()
+        .filter(|process| process.pgid == pgid)
+        .map(|process| process.identity())
+        .collect()
+}
+
+/// The facts about `pid`, or `None` when no live process has it. A zombie
+/// counts as gone: `proc_pidinfo` fails for a zombie (`ESRCH`, tested on
+/// macOS 27).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn facts(pid: u32) -> Option<ProcessFacts> {
+    let raw = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    // SAFETY: `proc_bsdinfo` is plain data, so all zero bytes are a valid
+    // value. `proc_pidinfo` writes at most `size` bytes into it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: the buffer is a valid `proc_bsdinfo` of `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            raw,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    /// `SZOMB` of `<sys/proc.h>`.
+    const ZOMBIE: u32 = 5;
+    if written != size || info.pbi_status == ZOMBIE {
+        return None;
+    }
+    let seconds = i64::try_from(info.pbi_start_tvsec).ok()?;
+    let micros = i64::try_from(info.pbi_start_tvusec).ok()?;
+    Some(ProcessFacts {
+        pid,
+        ppid: info.pbi_ppid,
+        pgid: info.pbi_pgid,
+        started_at_us: seconds.checked_mul(1_000_000)?.checked_add(micros)?,
+    })
+}
+
+/// The facts about `pid`, or `None` when no live process has it. A zombie
+/// counts as gone.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn facts(pid: u32) -> Option<ProcessFacts> {
+    if pid == 0 {
+        return None;
+    }
+    // `/proc/<pid>/stat`: "pid (comm) state ppid pgrp session ... starttime".
+    // The name can hold spaces and parentheses, so read after the last ')'.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let fields: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
+    if fields.first() == Some(&"Z") || fields.first() == Some(&"X") {
+        return None;
+    }
+    let ticks: i64 = fields.get(19)?.parse().ok()?;
+    // SAFETY: `sysconf` reads a constant of the system.
+    #[allow(
+        clippy::useless_conversion,
+        reason = "c_long is i64 on 64-bit Linux and i32 on 32-bit Linux."
+    )]
+    let per_second = i64::from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) });
+    if per_second <= 0 {
+        return None;
+    }
+    Some(ProcessFacts {
+        pid,
+        ppid: fields.get(1)?.parse().ok()?,
+        pgid: fields.get(2)?.parse().ok()?,
+        started_at_us: (ticks.checked_mul(1_000_000)? / per_second).checked_add(boot_offset_us())?,
+    })
+}
+
+/// The offset that this boot adds to each start time. The start time of
+/// `/proc` counts from the boot, so after a restart of the machine another
+/// process can have the pid and the start time of a recorded one. The offset
+/// comes from the random ID of the boot, and it is 0 when the system has no
+/// ID. The time of the boot (`btime`) is no choice: it moves with each step
+/// of the clock.
+#[cfg(target_os = "linux")]
+fn boot_offset_us() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_or(0, |id| boot_offset_of(&id))
+    })
+}
+
+/// [`boot_offset_us`] for the text of a boot ID: its first 8 hexadecimal
+/// digits, in steps of 1000 s. The largest value is less than half of the
+/// range of `i64`.
+#[cfg(any(target_os = "linux", test))]
+fn boot_offset_of(boot_id: &str) -> i64 {
+    boot_id
+        .get(..8)
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+        .map_or(0, |number| i64::from(number) * 1_000_000_000)
+}
+
+/// The pids of all processes.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn all_pids() -> Vec<u32> {
+    // SAFETY: with a null buffer, `proc_listallpids` returns only the count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    // Room for processes that start between the two calls.
+    let mut pids: Vec<libc::c_int> = vec![0; count + 256];
+    let Ok(bytes) = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())) else {
+        return Vec::new();
+    };
+    // SAFETY: the buffer has `bytes` bytes.
+    let written =
+        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<libc::c_void>(), bytes) };
+    pids.truncate(usize::try_from(written).unwrap_or(0));
+    pids.into_iter()
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+        .collect()
+}
+
+/// The pids of all processes.
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .map(|dir| {
+            dir.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The facts about each live process that this user can read.
+pub fn all_processes() -> Vec<ProcessFacts> {
+    all_pids().into_iter().filter_map(facts).collect()
+}
+
+/// The live children of `parent`, with their identities. Empty when `parent`
+/// does not pass `check` after the read: then the pid can belong to another
+/// process, and so can its children.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn children_of(parent: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    let Some(raw) = libc::pid_t::try_from(parent.pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+    else {
+        return Vec::new();
+    };
+    let mut capacity = 64usize;
+    let pids = loop {
+        let mut pids: Vec<libc::pid_t> = vec![0; capacity];
+        let Ok(bytes) = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())) else {
+            return Vec::new();
+        };
+        // SAFETY: the buffer has `bytes` bytes. The call writes at most that
+        // many and returns the count of pids.
+        let count = unsafe {
+            libc::proc_listchildpids(raw, pids.as_mut_ptr().cast::<libc::c_void>(), bytes)
+        };
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        // A full buffer can hide more children: read again with more room.
+        if count < capacity || capacity >= 65_536 {
+            pids.truncate(count.min(capacity));
+            break pids;
+        }
+        capacity *= 4;
+    };
+    children_with_parent(
+        parent,
+        pids.into_iter().filter_map(|pid| u32::try_from(pid).ok()),
+    )
+}
+
+/// The live children of `parent`, with their identities. Empty when `parent`
+/// does not pass `check` after the read.
+#[cfg(target_os = "linux")]
+pub fn children_of(parent: &ProcessIdentity) -> Vec<ProcessIdentity> {
+    children_with_parent(parent, all_pids())
+}
+
+/// The processes of `pids` whose parent is `parent`, when `parent` still
+/// passes `check` after their facts were read.
+fn children_with_parent(
+    parent: &ProcessIdentity,
+    pids: impl IntoIterator<Item = u32>,
+) -> Vec<ProcessIdentity> {
+    let children: Vec<ProcessIdentity> = pids
+        .into_iter()
+        .filter_map(facts)
+        .filter(|child| super::is_child_of(child, parent))
+        .map(|child| child.identity())
+        .collect();
+    if check(parent) == IdentityCheck::Same {
+        children
+    } else {
+        Vec::new()
+    }
+}
+
+/// This system has a fork watch: [`ForkWatch::new`] gives a watch unless the
+/// kqueue does not open.
+#[cfg(target_os = "macos")]
+pub const HAS_FORK_WATCH: bool = true;
+
+/// This system has no fork watch: [`ForkWatch::new`] always gives `None`.
+#[cfg(target_os = "linux")]
+pub const HAS_FORK_WATCH: bool = false;
+
+/// A watch of the forks and the exits of processes (issue #454): a kqueue
+/// with `EVFILT_PROC`, `NOTE_FORK` and `NOTE_EXIT`, and one `EVFILT_USER`
+/// event that [`ForkWatch::wake`] triggers. The kernel sends the event of a
+/// fork at once, so the descendant recorder of the manager can read the new
+/// child while its parent lives, before the child can leave the tree. A
+/// kqueue is not inherited by a child (`fork` and `posix_spawn` do not copy
+/// it), so no agent holds it. `kevent` is safe to call from more than one
+/// thread on the same kqueue.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct ForkWatch {
+    queue: OwnedFd,
+}
+
+/// The most events of one wait. More events come at the next wait.
+#[cfg(target_os = "macos")]
+const FORK_EVENTS: usize = 64;
+
+/// The identifier of the `EVFILT_USER` event of [`ForkWatch::wake`].
+#[cfg(target_os = "macos")]
+const WAKE_IDENT: libc::uintptr_t = 0;
+
+#[cfg(target_os = "macos")]
+impl ForkWatch {
+    /// A new watch. `None` when the kqueue does not open.
+    #[allow(unsafe_code)]
+    pub fn new() -> Option<Self> {
+        // SAFETY: `kqueue` has no precondition.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a new descriptor that nothing else owns.
+        let watch = Self {
+            queue: unsafe { OwnedFd::from_raw_fd(raw) },
+        };
+        let wake = libc::kevent {
+            ident: WAKE_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_FFNOP,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        watch.apply(&wake).then_some(watch)
+    }
+
+    /// One change of the kqueue. Returns `true` on success.
+    #[allow(unsafe_code)]
+    fn apply(&self, change: &libc::kevent) -> bool {
+        // SAFETY: one valid change and no event list. `kevent` reads only
+        // the change.
+        let code = unsafe {
+            libc::kevent(
+                self.queue.as_raw_fd(),
+                change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        code >= 0
+    }
+
+    /// One change of the watch of `pid`. Returns `true` on success.
+    fn change(&self, pid: u32, flags: u16) -> bool {
+        let Ok(ident) = libc::uintptr_t::try_from(pid) else {
+            return false;
+        };
+        self.apply(&libc::kevent {
+            ident,
+            filter: libc::EVFILT_PROC,
+            flags,
+            fflags: libc::NOTE_FORK | libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        })
+    }
+
+    /// Watches `process`. Returns `false` when the add fails (the process is
+    /// gone) or when the process does not pass `check` after the add: the
+    /// pid then belongs to another process, and the watch is removed. Never
+    /// pid 0, pid 1 or the core itself.
+    pub fn add(&self, process: &ProcessIdentity) -> bool {
+        if process.pid <= 1 || process.pid == std::process::id() {
+            return false;
+        }
+        if !self.change(process.pid, libc::EV_ADD | libc::EV_CLEAR) {
+            return false;
+        }
+        if check(process) == IdentityCheck::Same {
+            return true;
+        }
+        self.remove(process.pid);
+        false
+    }
+
+    /// Ends the watch of `pid`. The kernel ends it by itself at the exit.
+    pub fn remove(&self, pid: u32) {
+        self.change(pid, libc::EV_DELETE);
+    }
+
+    /// Ends the current or the next [`ForkWatch::wait`] at once, from any
+    /// thread.
+    pub fn wake(&self) {
+        self.apply(&libc::kevent {
+            ident: WAKE_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: 0,
+            fflags: libc::NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        });
+    }
+
+    /// Waits for events: at most `timeout`, or with no limit for `None`
+    /// (until an event or [`ForkWatch::wake`]).
+    #[allow(unsafe_code)]
+    pub fn wait(&self, timeout: Option<std::time::Duration>) -> super::ForkEvents {
+        let mut result = super::ForkEvents::default();
+        // SAFETY: `kevent` is plain data, so all zero bytes are a valid value.
+        let mut events: [libc::kevent; FORK_EVENTS] = unsafe { std::mem::zeroed() };
+        let limit = timeout.map(|timeout| libc::timespec {
+            tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
+        });
+        let limit_ptr = limit.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        let Ok(capacity) = libc::c_int::try_from(FORK_EVENTS) else {
+            return result;
+        };
+        // SAFETY: no change list, an event list of `capacity` valid entries
+        // (`kevent` writes at most that many), and a valid time limit or
+        // null.
+        let count = unsafe {
+            libc::kevent(
+                self.queue.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                capacity,
+                limit_ptr,
+            )
+        };
+        let Ok(count) = usize::try_from(count) else {
+            // An error other than a signal would repeat at once: wait here.
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                std::thread::sleep(timeout.unwrap_or(std::time::Duration::from_millis(100)));
+            }
+            return result;
+        };
+        for event in events.iter().take(count) {
+            if event.filter != libc::EVFILT_PROC || event.flags & libc::EV_ERROR != 0 {
+                continue;
+            }
+            let Ok(pid) = u32::try_from(event.ident) else {
+                continue;
+            };
+            if event.fflags & libc::NOTE_FORK != 0 {
+                result.forked.push(pid);
+            }
+            if event.fflags & libc::NOTE_EXIT != 0 {
+                result.exited.push(pid);
+            }
+        }
+        result
+    }
+}
+
+/// A watch of forks. Linux has none that a normal user can use (the proc
+/// connector needs `CAP_NET_ADMIN`): [`ForkWatch::new`] gives `None`, and the
+/// descendant recorder only polls.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct ForkWatch(());
+
+#[cfg(target_os = "linux")]
+impl ForkWatch {
+    /// Always `None` on Linux.
+    pub fn new() -> Option<Self> {
+        None
+    }
+
+    /// Watches nothing on Linux.
+    pub fn add(&self, process: &ProcessIdentity) -> bool {
+        let _ = process;
+        false
+    }
+
+    /// Does nothing on Linux.
+    pub fn remove(&self, pid: u32) {
+        let _ = pid;
+    }
+
+    /// Does nothing on Linux.
+    pub fn wake(&self) {}
+
+    /// Waits `timeout` (or 1 s for `None`) and gives no event on Linux.
+    pub fn wait(&self, timeout: Option<std::time::Duration>) -> super::ForkEvents {
+        std::thread::sleep(timeout.unwrap_or(std::time::Duration::from_secs(1)));
+        super::ForkEvents::default()
+    }
+}
+
+/// The pid and the process group of the core itself.
+#[allow(unsafe_code)]
+fn own_pid_and_group() -> (u32, u32) {
+    // SAFETY: `getpgrp` only reads.
+    let group = unsafe { libc::getpgrp() };
+    (std::process::id(), u32::try_from(group).unwrap_or(0))
+}
+
+/// Sends the signal only if `check` gives `Same`. Never to pid 0, pid 1 or the
+/// core itself. Returns `true` when the signal was sent.
+#[allow(unsafe_code)]
+pub fn signal(identity: &ProcessIdentity, signal: Signal) -> bool {
+    let (me, _) = own_pid_and_group();
+    if identity.pid <= 1 || identity.pid == me || check(identity) != IdentityCheck::Same {
+        return false;
+    }
+    let Ok(pid) = libc::pid_t::try_from(identity.pid) else {
+        return false;
+    };
+    // SAFETY: `kill` with a pid that passed the identity check.
+    unsafe { libc::kill(pid, signal_number(signal)) == 0 }
+}
+
+/// Sends the signal to the process group `pgid` only if the leader passes
+/// `check` and leads `pgid`. While the leader lives, no other group can have
+/// its ID. A leader that is gone gives no group signal: a group ID alone is
+/// not an identity. Never to the group of the core. Returns `true` when the
+/// signal was sent.
+#[allow(unsafe_code)]
+pub fn signal_group(leader: &ProcessIdentity, pgid: u32, signal: Signal) -> bool {
+    let (_, own_group) = own_pid_and_group();
+    if pgid <= 1 || pgid == own_group || leader.pid != pgid {
+        return false;
+    }
+    let leads = facts(leader.pid)
+        .is_some_and(|live| live.started_at_us == leader.started_at_us && live.pgid == pgid);
+    if !leads {
+        return false;
+    }
+    let Ok(group) = libc::pid_t::try_from(pgid) else {
+        return false;
+    };
+    // SAFETY: `killpg` with a group whose leader passed the identity check.
+    unsafe { libc::killpg(group, signal_number(signal)) == 0 }
+}
+
+/// Sends the signal to the process group of a child that the caller started
+/// as the leader of a new group (`new_process_group`) and did not reap. The
+/// identity is the handle: tokio gives the pid only until the reap, and until
+/// the reap (also as a zombie) the pid stays the pid of the child, so no other
+/// process can lead a group with that ID. This works after the child exited,
+/// when `signal_group` cannot check the leader any more. Never to the group of
+/// the core. Returns `true` when the signal was sent, and `false` when the
+/// group has no member left (`ESRCH`; a zombie is not a member).
+#[allow(unsafe_code)]
+pub fn signal_unreaped_group(child: &tokio::process::Child, signal: Signal) -> bool {
+    let Some(pid) = child.id() else {
+        return false;
+    };
+    let (me, own_group) = own_pid_and_group();
+    if pid <= 1 || pid == me || pid == own_group {
+        return false;
+    }
+    let Ok(group) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `killpg` with the group of a child that is not reaped.
+    unsafe { libc::killpg(group, signal_number(signal)) == 0 }
+}
+
+/// Makes the child call `setsid`, so that it leads a new session and a new
+/// process group. A child in its own session gets no signal of the terminal of
+/// the core.
+#[allow(unsafe_code)]
+pub fn new_session(command: &mut tokio::process::Command) {
+    // SAFETY: the closure runs in the child between `fork` and `exec`. It
+    // calls only `setsid`, which is async-signal-safe, and allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
+/// Makes the child the leader of a new process group (with no new session).
+pub fn new_process_group(command: &mut tokio::process::Command) {
+    command.process_group(0);
+}
+
+/// Makes the directory `path` with mode 0700: only the owner can list it or
+/// open a file in it. The parent must exist, and `path` must not exist. The
+/// Claude driver keeps the MCP configuration file with the member token in
+/// such a directory (PRD 12).
+pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+/// M5 (`docs/design-m5.md`, section 10.1): `path` is a directory, not a
+/// symbolic link, that the user of the core owns and that no other user can
+/// open (no permission bit for the group or the others). The supervisor
+/// uses a folder in the shared temporary folder only when this is true.
+#[allow(unsafe_code)]
+pub fn is_own_private_dir(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    // SAFETY: `geteuid` only reads.
+    let uid = unsafe { libc::geteuid() };
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0
+}
+
+/// Makes the new file `path` with mode 0600 and writes `bytes`. The file is
+/// never readable by another user: the mode is set when the file is made, in
+/// one step (`O_CREAT | O_EXCL`). The call fails when `path` exists, also as
+/// a symbolic link.
+pub fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+/// M4 (`docs/design-m4.md`, section 8.1): makes the new file `path` with
+/// mode 0600 and opens it for writing, for a write in more than one step.
+/// The mode is set when the file is made (`O_CREAT | O_EXCL`), and a
+/// symbolic link at `path` is refused (`O_NOFOLLOW`), also a link to a
+/// missing file: the call never writes through a link.
+pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Issue #360: reads the regular file `path`, at most `max` bytes. A
+/// symbolic link at `path` is refused (`O_NOFOLLOW`). A FIFO or a device
+/// does not block the open (`O_NONBLOCK`) and is refused after it. A file
+/// with more than `max` bytes is an error. The worktree manager reads the
+/// `.git` file of an agent worktree with it: the agent can replace that
+/// file at any time.
+pub fn read_regular_file(path: &std::path::Path, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Makes the directory `path` and each missing parent with mode 0700 (less
+/// the bits of the umask). A directory that exists keeps its mode: the data
+/// directory can be any folder (`AICHATROOMS_DATA_DIR`), and the app does
+/// not change the mode of a folder that it did not make.
+pub fn create_private_dir_all(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+/// Opens the lock file `path` for reading and writing, and makes it with
+/// mode 0600 when it does not exist. An older file with a wider mode gets
+/// mode 0600 (best effort: the owner can change it). A symbolic link at
+/// `path` is refused (`O_NOFOLLOW`), also a link to a missing file: the
+/// lock never locks, changes or makes a file at another place.
+pub fn open_private_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+/// Issue #319: opens the log file `path` for appending, and makes it with
+/// mode 0600 when it does not exist. An older file with a wider mode gets
+/// mode 0600 (best effort). A symbolic link at `path` is refused
+/// (`O_NOFOLLOW`). Each write goes to the end of the file, also after the
+/// user empties it.
+pub fn open_private_append_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+/// Issue #361 (PRD 12, F5 of the review): makes the database file `path`
+/// with mode 0600 when it does not exist, and gives mode 0600 to the
+/// database file and to its `-wal` and `-shm` files when their mode is
+/// wider. Call it before SQLite opens the database.
+///
+/// SQLite makes the `-wal` and `-shm` files itself, also again after a
+/// checkpoint or a close removes them. The Unix VFS gives each new one
+/// exactly the permission bits of the database file: it reads them
+/// (`findCreateFileMode`, and the shared memory open) and sets them with
+/// `fchmod`, so the umask does not change them. A database file with mode
+/// 0600 thus gives a `-wal` and a `-shm` with mode 0600 each time, with no
+/// step after the open. SQLite keeps the mode of an existing `-wal` or
+/// `-shm` that has content (for example after a crash of an older build):
+/// this call tightens it.
+///
+/// A database file that is a symbolic link is followed, as SQLite follows
+/// it: the mode of the target and of the `-wal` and `-shm` next to the
+/// target are set. A data directory that is a link works as any folder. A
+/// missing `-wal` or `-shm` is not an error.
+pub fn prepare_private_database(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let tighten = |file: &std::fs::File| -> std::io::Result<()> {
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    };
+    // SQLite opens the target of a link and puts its `-wal` and `-shm`
+    // next to the target.
+    let path = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
+    // `create(true)` with no truncate: an existing database keeps its
+    // content. A new empty file is a new database for SQLite.
+    let database = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)?;
+    tighten(&database)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::File::open(std::path::PathBuf::from(name)) {
+            Ok(file) => tighten(&file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Issue #319: gives the directory `path`, which the app owns, mode 0700
+/// when its mode is wider (best effort). Do not use it for a folder that
+/// the user chose, such as the data directory.
+pub fn restrict_own_dir(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.is_dir()
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Raises the soft limit of open files of this process to
+/// [`OPEN_FILE_TARGET`] (at most the hard limit). Child processes get the
+/// new limit. Gives the old and the new soft limit, or `None` when no change
+/// was necessary.
+///
+/// # Errors
+///
+/// Returns the error of `getrlimit` or `setrlimit`.
+#[allow(unsafe_code)]
+pub fn raise_open_file_limit() -> std::io::Result<Option<(u64, u64)>> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for the call to write.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let old = limit.rlim_cur;
+    let Some(target) = open_file_limit_target(old, limit.rlim_max) else {
+        return Ok(None);
+    };
+    limit.rlim_cur = target;
+    // SAFETY: `limit` is a valid `rlimit`; `setrlimit` only reads it.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Some((old, target)))
+}
+
+/// The login shell of the account of the core, from the user database
+/// (`getpwuid_r`). `cli_env` uses it when `SHELL` is not set
+/// (`docs/design.md`, section 6, "Probe"). `None` when the account has no
+/// shell entry.
+#[allow(unsafe_code)]
+pub fn account_shell() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: `getuid` only reads.
+    let uid = unsafe { libc::getuid() };
+    let mut buffer: Vec<libc::c_char> = vec![0; 1024];
+    loop {
+        // SAFETY: `passwd` is plain data, so all zero bytes are a valid value.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: each pointer is valid for the call, and `buffer.len()` is
+        // the size of the buffer.
+        let code = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut result,
+            )
+        };
+        if code == libc::ERANGE && buffer.len() < 1 << 20 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if code != 0 || result.is_null() || entry.pw_shell.is_null() {
+            return None;
+        }
+        // SAFETY: `pw_shell` points into `buffer`, which lives here, and it
+        // ends with a NUL.
+        let shell = unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) };
+        let bytes = shell.to_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+    }
+}
+
+/// The signal that ended a process, if a signal ended it.
+pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+// The texts of git for the worktree manager (issue #216). The code of
+// `worktree/` is portable. The text that names a tool of one system is here.
+
+/// How to install git, for the text of `WorktreeError::GitNotFound`.
+#[cfg(target_os = "macos")]
+pub const GIT_INSTALL_HINT: &str = "install the command line tools with: xcode-select --install";
+
+/// How to install git, for the text of `WorktreeError::GitNotFound`.
+#[cfg(not(target_os = "macos"))]
+pub const GIT_INSTALL_HINT: &str = "install git with the package manager of the system";
+
+/// Tells if the error output of a git run says that git is not installed.
+/// On macOS, `/usr/bin/git` is a stub that fails until the command line tools
+/// are installed.
+#[cfg(target_os = "macos")]
+pub fn git_stub_without_tools(stderr: &str) -> bool {
+    stderr.contains("xcrun: error") || stderr.contains("No developer tools were found")
+}
+
+/// Tells if the error output of a git run says that git is not installed.
+/// Only macOS has a stub git.
+#[cfg(not(target_os = "macos"))]
+pub fn git_stub_without_tools(stderr: &str) -> bool {
+    let _ = stderr;
+    false
+}
+
+// File and byte helpers of `cli_env` (issue #58): the bytes of an `OsString`,
+// the check that a file is executable, and helpers of its tests. The block
+// of issue #68 below has the descriptor code of the watchdog pipe.
+
+/// An `OsString` from raw bytes, for example a name or a value of the output
+/// of `env -0`. On Unix each byte sequence is a valid `OsString`.
+pub fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes)
+}
+
+/// Tells if `path` is a file that this user can execute (`access` with
+/// `X_OK`). The check follows symbolic links. A directory is not an
+/// executable file.
+#[allow(unsafe_code)]
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid string that ends with a NUL. `access` only
+    // reads it.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// The exit code and the signal of a child that the stop procedure killed.
+pub const KILLED_EXIT: (Option<i32>, Option<i32>) = (None, Some(libc::SIGKILL));
+
+#[cfg(any(test, feature = "test-support"))]
+/// The session of a process (`getsid`), or `None` when it is gone. Tests
+/// check with it that a child leads its own session.
+#[allow(unsafe_code)]
+pub fn session_id(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: `getsid` only reads.
+    let session = unsafe { libc::getsid(pid) };
+    u32::try_from(session).ok()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Sets the permission bits of a file. Tests make fake CLIs with it.
+pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// The permission bits of a file (no link is followed). Tests check the
+/// mode of the database files with it.
+pub fn mode_of(path: &std::path::Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Makes a link to the directory `target` at `link`, in the form that each
+/// user can make: a symbolic link. Tests of a link to a folder use it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn dir_link(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// Makes a symbolic link at `link` to `target`. Tests use it.
+pub fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #68: the pipe of the watchdog and the exit signals. Keep this block
+// together, so that a merge with other additions to this file stays simple.
+
+/// Tells if the child runs. The handle is not reaped, so its pid is its own;
+/// `facts` reads a process that runs and fails for a zombie.
+pub fn child_runs(child: &tokio::process::Child) -> bool {
+    child.id().and_then(facts).is_some()
+}
+
+/// The last step for a group that is not empty at the limit of the group
+/// signal. A process group has no handle: there is nothing to release.
+pub fn release_unreaped_group(child: &tokio::process::Child) {
+    let _ = child;
+}
+
+/// The identity check with three answers and "unknown" (#131). `check` gives
+/// `Gone` for each failure to read the facts. This one gives `Gone` only when
+/// the system says that no process has the pid (`kill` with the signal 0
+/// fails with `ESRCH`; the signal 0 is never delivered). A process of another
+/// user (`EPERM`) gives `Reused`: the sweep uses this function for the core of
+/// a row, and that core ran as this user, so the pid now belongs to another
+/// process. Any other process that cannot be read (for example a zombie,
+/// which `facts` cannot read on macOS) gives `None`: a core that the sweep
+/// cannot identify counts as alive.
+#[allow(unsafe_code)]
+pub fn check_known(identity: &ProcessIdentity) -> Option<IdentityCheck> {
+    if let Some(live) = facts(identity.pid) {
+        return Some(if live.started_at_us == identity.started_at_us {
+            IdentityCheck::Same
+        } else {
+            IdentityCheck::Reused
+        });
+    }
+    // Never pid 0: `kill(0, ..)` names the group of the caller.
+    let pid = libc::pid_t::try_from(identity.pid)
+        .ok()
+        .filter(|pid| *pid > 0)?;
+    // SAFETY: `kill` with the signal 0 only checks that the pid exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return None;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => Some(IdentityCheck::Gone),
+        Some(libc::EPERM) => Some(IdentityCheck::Reused),
+        _ => None,
+    }
+}
+
+/// Sets close-on-exec on the descriptor if it is not set, so that no child
+/// that starts later gets a copy. The standard library sets it on each pipe
+/// that it makes. This is a check that does not depend on that.
+///
+/// # Errors
+///
+/// Returns the error of `fcntl`.
+#[allow(unsafe_code)]
+pub fn ensure_close_on_exec(fd: impl AsFd) -> std::io::Result<()> {
+    let raw = fd.as_fd().as_raw_fd();
+    // SAFETY: `fcntl` on a descriptor that `fd` borrows, so it is open.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The signals that make the core stop its children and exit.
+const EXIT_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+/// The write end of the pipe of [`exit_signal_pipe`], or -1.
+static EXIT_SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// The location of `errno` of the current thread.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__error` has no precondition.
+    unsafe { libc::__error() }
+}
+
+/// The location of `errno` of the current thread.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` has no precondition.
+    unsafe { libc::__errno_location() }
+}
+
+/// The signal handler of [`exit_signal_pipe`]. It only writes the signal
+/// number to the pipe. `write` is async-signal-safe. The handler keeps the
+/// `errno` of the thread that it interrupts.
+#[allow(unsafe_code)]
+extern "C" fn on_exit_signal(signal: libc::c_int) {
+    let fd = EXIT_SIGNAL_FD.load(Ordering::Relaxed);
+    if fd < 0 {
+        return;
+    }
+    let byte = u8::try_from(signal).unwrap_or(0);
+    let errno = errno_location();
+    // SAFETY: `errno` points to the `errno` of this thread. The buffer is one
+    // byte that lives on the stack. The write end is non-blocking: when the
+    // pipe is full, the byte is lost, and an earlier byte is still unread.
+    unsafe {
+        let saved = *errno;
+        libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+        *errno = saved;
+    }
+}
+
+/// Sets close-on-exec, and `O_NONBLOCK` if `nonblocking`, on `fd`.
+#[allow(unsafe_code)]
+fn set_pipe_flags(fd: &OwnedFd, nonblocking: bool) -> std::io::Result<()> {
+    ensure_close_on_exec(fd)?;
+    if nonblocking {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `fcntl` on an open descriptor that `fd` owns.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        // SAFETY: as above.
+        if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Installs a handler for `SIGTERM`, `SIGINT` and `SIGHUP`, and returns the
+/// read end of a pipe. For each signal, the handler writes one byte with the
+/// signal number to the pipe. The caller reads the pipe on a thread of its
+/// own, so that the stop needs no async runtime and no code runs in the
+/// signal handler itself. After this call these signals no longer end the
+/// process: the reader must end it.
+///
+/// It works one time for each process.
+///
+/// # Errors
+///
+/// Returns an error when the pipe or a handler cannot be made, or
+/// `AlreadyExists` on a second call.
+#[allow(unsafe_code)]
+pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
+    let mut fds: [libc::c_int; 2] = [-1, -1];
+    // SAFETY: `fds` has room for the two descriptors.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `pipe` returned two new descriptors that nothing else owns.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    set_pipe_flags(&read, false)?;
+    set_pipe_flags(&write, true)?;
+    let raw_write = write.as_raw_fd();
+    if EXIT_SIGNAL_FD
+        .compare_exchange(-1, raw_write, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "the exit signal pipe exists",
+        ));
+    }
+    // The write end lives until the process ends: the handler can run at
+    // any time.
+    let _ = write.into_raw_fd();
+    for signal in EXIT_SIGNALS {
+        // SAFETY: `sigaction` is plain data, so all zero bytes are a valid
+        // value.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_exit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        // SAFETY: each pointer is valid for the call. The handler is
+        // async-signal-safe.
+        let installed = unsafe {
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(signal, &raw const action, std::ptr::null_mut())
+        };
+        if installed != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(std::fs::File::from(read))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::super::{OPEN_FILE_TARGET, descendants};
+    use super::*;
+
+    fn own_identity() -> ProcessIdentity {
+        facts(std::process::id()).unwrap().identity()
+    }
+
+    #[test]
+    fn facts_of_the_own_process_are_found() {
+        let me = facts(std::process::id()).unwrap();
+        assert_eq!(me.pid, std::process::id());
+        assert!(me.started_at_us > 0);
+        assert!(all_processes().iter().any(|p| p.pid == me.pid));
+    }
+
+    fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect()
+    }
+
+    /// The environment `start` after the runtime, the GTK hook and `AppRun`
+    /// of a Tauri AppImage at `image`, in their order.
+    fn in_appimage(start: &[(&str, &str)], image: &str) -> BTreeMap<OsString, OsString> {
+        let mut vars = env_map(start);
+        let old = |vars: &BTreeMap<_, _>, name: &str| -> String {
+            vars.get(std::ffi::OsStr::new(name))
+                .map_or_else(String::new, |value: &OsString| {
+                    value.to_string_lossy().into_owned()
+                })
+        };
+        let data = format!(
+            "{image}/usr/share:/usr/share:{}",
+            old(&vars, "XDG_DATA_DIRS")
+        );
+        let hook = [
+            ("APPIMAGE", "/home/user/AI-Chatrooms.AppImage".to_owned()),
+            ("ARGV0", "./AI-Chatrooms.AppImage".to_owned()),
+            ("APPDIR", image.to_owned()),
+            ("OWD", "/".to_owned()),
+            ("GTK_DATA_PREFIX", image.to_owned()),
+            ("GTK_THEME", "Adwaita:light".to_owned()),
+            ("XDG_DATA_DIRS", data),
+            (
+                "GSETTINGS_SCHEMA_DIR",
+                format!("{image}//usr/share/schemas"),
+            ),
+            (
+                "GI_TYPELIB_PATH",
+                format!("{image}//usr/lib/girepository-1.0"),
+            ),
+            ("GIO_MODULE_DIR", format!("{image}//usr/lib/gio/modules")),
+            ("GTK_EXE_PREFIX", format!("{image}//usr")),
+            ("GTK_PATH", format!("{image}//usr/lib/gtk-3.0")),
+            (
+                "GTK_IM_MODULE_FILE",
+                format!("{image}//usr/lib/immodules.cache"),
+            ),
+            (
+                "GDK_PIXBUF_MODULE_FILE",
+                format!("{image}//usr/lib/loaders.cache"),
+            ),
+        ];
+        for (name, value) in hook {
+            vars.insert(name.into(), value.into());
+        }
+        let qt = old(&vars, "QT_PLUGIN_PATH");
+        let lists = [
+            ("PATH", "usr/bin/ usr/sbin/ usr/games/ bin/ sbin/"),
+            ("LD_LIBRARY_PATH", "usr/lib/ usr/lib/x86_64-linux-gnu/ lib/"),
+            ("PYTHONPATH", "usr/share/pyshared/"),
+            ("XDG_DATA_DIRS", "usr/share/"),
+            ("PERLLIB", "usr/share/perl5/ usr/lib/perl5/"),
+            ("GSETTINGS_SCHEMA_DIR", "usr/share/glib-2.0/schemas/"),
+            (
+                "QT_PLUGIN_PATH",
+                "usr/lib/qt4/plugins/ usr/lib/qt5/plugins/",
+            ),
+        ];
+        for (name, folders) in lists {
+            let mut value = String::new();
+            for folder in folders.split(' ') {
+                value.push_str(&format!("{image}/{folder}:"));
+            }
+            value.push_str(&old(&vars, name));
+            vars.insert(name.into(), value.into());
+        }
+        for (name, value) in [
+            (
+                "GST_PLUGIN_SYSTEM_PATH",
+                format!("{image}/usr/lib/gst:{qt}"),
+            ),
+            ("PYTHONHOME", format!("{image}/usr/")),
+            ("PYTHONDONTWRITEBYTECODE", "1".to_owned()),
+        ] {
+            vars.insert(name.into(), value.into());
+        }
+        vars
+    }
+
+    const IMAGE: &str = "/tmp/.mount_AI-Chabcdef";
+    const IMAGE_EXE: &str = "/tmp/.mount_AI-Chabcdef/usr/bin/ai-chatrooms";
+
+    #[test]
+    fn a_program_outside_an_appimage_gets_the_environment_before_the_image() {
+        let starts: [&[(&str, &str)]; 3] = [
+            // A desktop session with no list variable but `PATH`.
+            &[("HOME", "/home/user"), ("PATH", "/usr/bin:/bin")],
+            // Each list has a value of the user. It comes back as it was,
+            // also with an empty entry and with `/usr/share`.
+            &[
+                ("HOME", "/home/user"),
+                ("LD_LIBRARY_PATH", "/opt/a/lib::/opt/b/lib"),
+                ("PATH", "/home/user/bin:/usr/bin"),
+                ("PERLLIB", "/opt/perl"),
+                ("PYTHONPATH", "/opt/python"),
+                ("QT_PLUGIN_PATH", "/opt/qt/plugins"),
+                ("XDG_DATA_DIRS", "/usr/share:/usr/local/share"),
+            ],
+            // A value that only looks like a list stays as it is.
+            &[
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+                ("PATH", "/usr/bin"),
+                ("XDG_DATA_DIRS", "/home/user/share"),
+            ],
+        ];
+        for start in starts {
+            let mut vars = in_appimage(start, IMAGE);
+            for (name, value) in package_env_changes(&vars, std::path::Path::new(IMAGE_EXE)) {
+                match value {
+                    Some(value) => vars.insert(name, value),
+                    None => vars.remove(&name),
+                };
+            }
+            assert_eq!(vars, env_map(start));
+        }
+    }
+
+    #[test]
+    fn an_app_that_is_not_in_the_appimage_keeps_its_environment() {
+        // The package of the system, started from a terminal in an AppImage.
+        let vars = in_appimage(&[("PATH", "/usr/bin")], IMAGE);
+        let exe = std::path::Path::new("/usr/bin/ai-chatrooms");
+        assert_eq!(package_env_changes(&vars, exe), []);
+        assert_eq!(package_start_dir(&vars, exe), None);
+        // No AppImage, and an `APPDIR` that is no folder of an image.
+        for appdir in [None, Some(""), Some("/"), Some("usr")] {
+            let mut vars = env_map(&[("PATH", "/usr/bin"), ("GTK_THEME", "Custom")]);
+            if let Some(appdir) = appdir {
+                vars.insert("APPDIR".into(), appdir.into());
+            }
+            assert_eq!(package_env_changes(&vars, exe), [], "{appdir:?}");
+            assert_eq!(package_start_dir(&vars, exe), None, "{appdir:?}");
+        }
+    }
+
+    /// `APPDIR` names a link, and `AppRun` writes the real path of it.
+    #[test]
+    fn the_real_path_of_the_appimage_folder_is_also_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("image");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut vars = env_map(&[("PATH", "/usr/bin")]);
+        vars.insert("APPDIR".into(), link.clone().into());
+        vars.insert(
+            "PATH".into(),
+            format!(
+                "{}/usr/bin/:{}/bin:/usr/bin",
+                real.display(),
+                link.display()
+            )
+            .into(),
+        );
+        let exe = real.join("usr/bin/ai-chatrooms");
+        assert_eq!(
+            package_env_changes(&vars, &exe),
+            [
+                ("APPDIR".into(), None),
+                ("PATH".into(), Some("/usr/bin".into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_of_an_appimage_starts_in_the_folder_before_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let exe = std::path::Path::new(IMAGE_EXE);
+        for (owd, home, expected) in [
+            (Some(folder), "/", folder),
+            (Some("/no/such/folder"), folder, folder),
+            (None, folder, folder),
+            (None, "/no/such/folder", "/"),
+        ] {
+            let mut vars = env_map(&[("APPDIR", IMAGE), ("HOME", home)]);
+            if let Some(owd) = owd {
+                vars.insert("OWD".into(), owd.into());
+            }
+            assert_eq!(package_start_dir(&vars, exe), Some(expected.into()));
+        }
+    }
+
+    #[test]
+    fn each_boot_has_its_own_offset_of_the_start_times() {
+        let one = boot_offset_of("0f3c9a1e-7a54-4b1f-9a77-3f1f0c2d4e5f\n");
+        let two = boot_offset_of("0f3c9a1f-7a54-4b1f-9a77-3f1f0c2d4e5f\n");
+        assert_eq!(two - one, 1_000_000_000);
+        // Room for the longest run of a machine.
+        assert!(boot_offset_of("ffffffff-") < i64::MAX / 2);
+        for text in ["", "0f3c", "not a boot id"] {
+            assert_eq!(boot_offset_of(text), 0, "{text}");
+        }
+    }
+
+    /// The start time of `facts` is the one of `/proc` plus the offset of
+    /// this boot, so an identity of another boot does not match.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_start_time_of_facts_has_the_offset_of_the_boot() {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let after_name = &stat[stat.rfind(')').unwrap() + 1..];
+        let ticks: i64 = after_name
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: `sysconf` reads a constant of the system.
+        #[allow(
+            clippy::useless_conversion,
+            reason = "c_long is i64 on 64-bit Linux and i32 on 32-bit Linux."
+        )]
+        let per_second = i64::from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) });
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let offset = boot_offset_of(&boot_id);
+        assert_ne!(offset, 0, "with no offset the test proves nothing");
+        assert_eq!(
+            own_identity().started_at_us,
+            ticks * 1_000_000 / per_second + offset
+        );
+    }
+
+    /// A shell with a `sleep` child, both killed on drop also when the test
+    /// fails.
+    struct ShellWithChild {
+        shell: std::process::Child,
+        identity: ProcessIdentity,
+        child: ProcessIdentity,
+    }
+
+    impl ShellWithChild {
+        fn start() -> Self {
+            let mut shell = std::process::Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 30 & echo $!; read line"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let identity = facts(shell.id()).unwrap().identity();
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(shell.stdout.take().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            let child = facts(line.trim().parse().unwrap()).unwrap().identity();
+            Self {
+                shell,
+                identity,
+                child,
+            }
+        }
+
+        /// The identity of the shell with a start time 1 µs later: the pid
+        /// as if another process had it now.
+        fn reused(&self) -> ProcessIdentity {
+            ProcessIdentity {
+                started_at_us: self.identity.started_at_us + 1,
+                ..self.identity
+            }
+        }
+    }
+
+    impl Drop for ShellWithChild {
+        fn drop(&mut self) {
+            signal(&self.child, Signal::Kill);
+            signal(&self.identity, Signal::Kill);
+            let _ = self.shell.wait();
+        }
+    }
+
+    /// #454: the children of a pid whose process is not the recorded one
+    /// are never read as children of the recorded process.
+    #[test]
+    fn children_of_gives_nothing_for_a_parent_that_is_not_the_recorded_process() {
+        let shell = ShellWithChild::start();
+        assert_eq!(children_of(&shell.identity), vec![shell.child]);
+        assert!(children_of(&shell.reused()).is_empty());
+    }
+
+    /// #454: the fork watch refuses a pid whose process is not the recorded
+    /// one, and watches the recorded one.
+    #[test]
+    fn the_fork_watch_refuses_a_process_that_is_not_the_recorded_one() {
+        if !HAS_FORK_WATCH {
+            println!("skipped: this system has no fork watch");
+            return;
+        }
+        let shell = ShellWithChild::start();
+        let watch = ForkWatch::new().unwrap();
+        assert!(!watch.add(&shell.reused()));
+        assert!(watch.add(&shell.identity));
+        assert!(!watch.add(&own_identity()));
+    }
+
+    #[test]
+    fn check_compares_the_start_time_exactly() {
+        let me = own_identity();
+        assert_eq!(check(&me), IdentityCheck::Same);
+        let other_start = ProcessIdentity {
+            started_at_us: me.started_at_us + 1,
+            ..me
+        };
+        assert_eq!(check(&other_start), IdentityCheck::Reused);
+        let no_process = ProcessIdentity {
+            pid: 0,
+            started_at_us: 1,
+        };
+        assert_eq!(check(&no_process), IdentityCheck::Gone);
+    }
+
+    #[tokio::test]
+    async fn the_group_of_an_unreaped_child_gets_the_signal_after_its_exit() {
+        // The shell leads a group, starts a `sleep` in it and exits. The test
+        // does not reap it at first.
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "/bin/sleep 30 & echo $!; read line"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        new_process_group(&mut command);
+        let mut shell = command.spawn().unwrap();
+        let leader = facts(shell.id().unwrap()).unwrap().identity();
+        let mut stdout = shell.stdout.take().unwrap();
+        let mut text = String::new();
+        let mut byte = [0u8; 1];
+        while byte[0] != b'\n' {
+            tokio::io::AsyncReadExt::read_exact(&mut stdout, &mut byte)
+                .await
+                .unwrap();
+            text.push(char::from(byte[0]));
+        }
+        let member = facts(text.trim().parse().unwrap()).unwrap().identity();
+        drop(shell.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while check(&leader) == IdentityCheck::Same {
+            assert!(std::time::Instant::now() < deadline, "the shell lives");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The leader exited: the identity check refuses the group, the
+        // handle that is not reaped gives it.
+        assert!(!signal_group(&leader, leader.pid, Signal::Kill));
+        assert_eq!(check(&member), IdentityCheck::Same);
+        assert!(signal_unreaped_group(&shell, Signal::Kill));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while check(&member) == IdentityCheck::Same {
+            assert!(std::time::Instant::now() < deadline, "the member lives");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shell.wait().await.unwrap();
+        // Reaped: no pid, no signal.
+        assert!(!signal_unreaped_group(&shell, Signal::Kill));
+    }
+
+    #[tokio::test]
+    async fn check_known_says_unknown_when_the_system_gives_no_facts() {
+        let me = own_identity();
+        assert_eq!(check_known(&me), Some(IdentityCheck::Same));
+        let other_start = ProcessIdentity {
+            started_at_us: me.started_at_us + 1,
+            ..me
+        };
+        assert_eq!(check_known(&other_start), Some(IdentityCheck::Reused));
+        assert_eq!(
+            check_known(&ProcessIdentity {
+                pid: 0,
+                started_at_us: 1
+            }),
+            None
+        );
+        // Pid 1 is a process of another user: its pid is not a core of this
+        // user. Nothing is sent (signal 0).
+        assert_eq!(
+            check_known(&ProcessIdentity {
+                pid: 1,
+                started_at_us: 1
+            }),
+            Some(IdentityCheck::Reused)
+        );
+
+        // A zombie: the pid exists, `facts` cannot read it.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let identity = ProcessIdentity {
+            pid,
+            started_at_us: 1,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while facts(pid).is_some() {
+            assert!(std::time::Instant::now() < deadline, "no exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(check(&identity), IdentityCheck::Gone);
+        assert_eq!(check_known(&identity), None);
+        // Reaped: no process has the pid.
+        child.wait().await.unwrap();
+        assert_eq!(check_known(&identity), Some(IdentityCheck::Gone));
+    }
+
+    #[test]
+    fn a_new_pipe_end_gets_close_on_exec() {
+        let (read, _write) = std::io::pipe().unwrap();
+        ensure_close_on_exec(&read).unwrap();
+        // SAFETY: `fcntl` reads the flags of a descriptor that `read` owns.
+        #[allow(unsafe_code)]
+        let flags = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn account_shell_is_an_absolute_path_that_exists() {
+        let shell = account_shell().expect("the account has a shell");
+        assert!(shell.is_absolute(), "{}", shell.display());
+        assert!(shell.exists(), "{}", shell.display());
+    }
+
+    /// Issue #167: the soft limit goes up to the target, never above the
+    /// hard limit, and never down.
+    #[test]
+    fn the_open_file_limit_only_goes_up_and_stays_under_the_hard_limit() {
+        assert_eq!(
+            open_file_limit_target(256, u64::MAX),
+            Some(OPEN_FILE_TARGET)
+        );
+        assert_eq!(open_file_limit_target(256, 1024), Some(1024));
+        assert_eq!(open_file_limit_target(1024, 1024), None);
+        assert_eq!(open_file_limit_target(1_048_576, u64::MAX), None);
+        // The process keeps a soft limit of at least the target, or the
+        // hard limit.
+        raise_open_file_limit().unwrap();
+        assert_eq!(raise_open_file_limit().unwrap(), None);
+    }
+
+    #[test]
+    fn the_core_never_signals_itself_or_its_group() {
+        let me = own_identity();
+        assert!(!signal(&me, Signal::Term));
+        let (_, group) = own_pid_and_group();
+        assert!(!signal_group(&me, group, Signal::Term));
+    }
+
+    async fn spawn_sleeper(session: bool) -> (tokio::process::Child, ProcessIdentity) {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("30").kill_on_drop(true);
+        if session {
+            new_session(&mut command);
+        } else {
+            new_process_group(&mut command);
+        }
+        let child = command.spawn().unwrap();
+        let pid = child.id().unwrap();
+        // The child is visible to `proc_pidinfo` directly after `spawn`.
+        let identity = facts(pid).unwrap().identity();
+        (child, identity)
+    }
+
+    #[tokio::test]
+    async fn signal_group_stops_a_child_that_leads_its_group() {
+        for session in [true, false] {
+            let (mut child, identity) = spawn_sleeper(session).await;
+            assert_eq!(facts(identity.pid).unwrap().pgid, identity.pid);
+
+            // A wrong start time or a wrong group is refused.
+            let wrong = ProcessIdentity {
+                started_at_us: identity.started_at_us - 1,
+                ..identity
+            };
+            assert!(!signal_group(&wrong, identity.pid, Signal::Kill));
+            assert!(!signal_group(&identity, identity.pid + 1, Signal::Kill));
+
+            assert!(signal_group(&identity, identity.pid, Signal::Kill));
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!status.success());
+            assert_eq!(check(&identity), IdentityCheck::Gone);
+            // The process is gone, so a second signal is refused.
+            assert!(!signal_group(&identity, identity.pid, Signal::Kill));
+        }
+    }
+
+    #[tokio::test]
+    async fn descendants_finds_the_child_of_a_shell() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "/bin/sleep 30 & wait"])
+            .kill_on_drop(true);
+        new_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let root = facts(child.id().unwrap()).unwrap().identity();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let found = loop {
+            let found = descendants(&root);
+            if !found.is_empty() || std::time::Instant::now() > deadline {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(facts(found[0].pid).unwrap().ppid, root.pid);
+
+        assert!(signal_group(&root, root.pid, Signal::Kill));
+        child.wait().await.unwrap();
+    }
+}

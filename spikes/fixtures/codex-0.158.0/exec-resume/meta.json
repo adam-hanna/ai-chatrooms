@@ -1,0 +1,31 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.158.0",
+  "note": "Recorded by spike #8 on 2026-12-03 from the harness log. Scrubbed: home directory, email, account ID, installation ID, host name, rate-limit credit IDs, cf-ray and request IDs. The event structure is unchanged.",
+  "program": "codex",
+  "args": [
+    "exec",
+    "resume",
+    "01a23d5f-486e-7501-8217-a1db3854f010",
+    "--json",
+    "-m",
+    "gpt-6-luna",
+    "-c",
+    "model_reasoning_effort=\"low\"",
+    "--skip-git-repo-check",
+    "-"
+  ],
+  "cwd": "/Users/USER/apps/ai-chatrooms/.worktrees/spike-8-codex-lifecycle/spikes/target/tmp/exec-1796325984335",
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY"
+  ],
+  "process_events": [
+    {
+      "event": "exit",
+      "status": "exit status: 0"
+    }
+  ]
+}

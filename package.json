@@ -1,0 +1,58 @@
+{
+  "name": "ai-chatrooms",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.6.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "pnpm typecheck && vite build && node scripts/check-parse-worker.mjs",
+    "typecheck": "tsc -b",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "fmt:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml",
+    "fmt:rust:check": "cargo fmt --manifest-path src-tauri/Cargo.toml --check",
+    "lint:rust": "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "test:rust": "node scripts/test-rust.mjs",
+    "tauri": "tauri",
+    "dev:app": "node scripts/tauri-dev.mjs",
+    "bindings": "node scripts/bindings.mjs",
+    "migration:new": "node scripts/new-migration.mjs",
+    "bindings:check": "node scripts/bindings.mjs --check",
+    "check": "node scripts/check.mjs",
+    "check:ci": "node scripts/check.mjs --ci",
+    "bundle": "tauri build --debug --bundles app -- --locked",
+    "release:mac": "CI=true tauri build --bundles app,dmg --target aarch64-apple-darwin -- --locked",
+    "release:smoke": "node scripts/release-smoke.mjs",
+    "release:windows": "tauri build --bundles nsis --target x86_64-pc-windows-msvc -- --locked",
+    "release:smoke:windows": "node scripts/release-smoke-windows.mjs",
+    "release:linux": "node scripts/release-linux.mjs",
+    "release:smoke:linux": "node scripts/release-smoke-linux.mjs",
+    "release:smoke:linux:containers": "node scripts/release-smoke-linux-containers.mjs",
+    "build:rust": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@tauri-apps/cli": "2.13.0",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "24.19.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "jsdom": "31.0.1",
+    "typescript": "7.0.2",
+    "vite": "8.4.1",
+    "vitest": "5.1.2"
+  }
+}

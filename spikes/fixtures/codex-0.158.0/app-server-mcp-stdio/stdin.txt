@@ -1,0 +1,7 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"account/read","params":{"refreshToken":false}}
+{"id":2,"method":"config/read","params":{"cwd":"/tmp/TMPDIR/agentrooms-spike9-attach-1796335945540"}}
+{"id":3,"method":"thread/start","params":{"approvalPolicy":"on-request","config":{"features.apps":false,"mcp_servers":{"bus":{"args":["-c","exec '/Users/USER/apps/ai-chatrooms/.worktrees/spike-9-codex-bus/spikes/target/debug/mcp-test-server' proxy \"$SPIKE9_BUS_URL\""],"command":"/bin/sh","default_tools_approval_mode":"approve","env_vars":["SPIKE9_BUS_URL"],"required":true}},"model_reasoning_effort":"low"},"cwd":"/tmp/TMPDIR/agentrooms-spike9-attach-1796335945540","model":"gpt-6-luna","sandbox":"read-only"}}
+{"id":4,"method":"mcpServerStatus/list","params":{"detail":"toolsAndAuthOnly","threadId":"01a23df7-4940-7350-abbc-acdecf933afb"}}
+{"id":5,"method":"turn/start","params":{"input":[{"text":"Call the tool `echo` of the MCP server `bus` with the text spike9-ping. Then reply with the text that the tool returned, and nothing else.","text_elements":[],"type":"text"}],"threadId":"01a23df7-4940-7350-abbc-acdecf933afb"}}

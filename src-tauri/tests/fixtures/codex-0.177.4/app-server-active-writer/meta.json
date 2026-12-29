@@ -1,0 +1,15 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.177.4",
+  "recorded": "2026-12-12",
+  "what": "Issue #308: the error of `thread/resume` while another process of Codex holds the thread as its writer. In run 1 of the M3 live test (#285), the managed background service of the Codex TUI (`codex app-server ... --managed-daemon`) still held the thread of the owner step after the TUI exited.",
+  "written_by_hand": "This run is not a recording. It is written by hand from the error text of run 1 of the M3 live test of 12 December 2026 (`docs/drivers.md`, \"The runs of 12 December 2026\"). The record of that run is not in the repository. The `thread/resume` request has only `threadId` (the driver sends the full thread config). The thread ID is all zeros. The text of the error is the text of the run with the ID of the request.",
+  "program": "codex",
+  "args": [
+    "app-server",
+    "-c",
+    "thread_unload_delay_secs=0"
+  ],
+  "stdin_lines": 1,
+  "stdout_lines": 1
+}

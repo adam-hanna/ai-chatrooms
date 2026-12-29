@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"01a23df9-4034-7061-8567-90fca8357bb0"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"mcp_tool_call","server":"bus","tool":"whoami","arguments":{},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call","server":"bus","tool":"whoami","arguments":{},"result":{"content":[{"type":"text","text":"beta"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"beta Juniper-7"}}
+{"type":"turn.completed","usage":{"input_tokens":67425,"cached_input_tokens":64384,"cache_write_input_tokens":0,"output_tokens":146,"reasoning_output_tokens":0}}

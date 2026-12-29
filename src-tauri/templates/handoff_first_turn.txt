@@ -1,0 +1,7 @@
+[marker {marker}] [room {room}] Your context was restarted. Your handoff note from your earlier session follows.{since}
+
+<<<{marker} note>>>
+{note}
+<<<{marker} end note>>>
+
+New messages arrive as your next input, each one between two lines with the marker of that input, as your instructions say. The marker is new in each input. Do not call a bus tool now. Reply with the word "ready".

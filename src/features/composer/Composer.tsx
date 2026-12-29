@@ -1,0 +1,755 @@
+import {
+  type ChangeEvent,
+  type JSX,
+  type KeyboardEvent,
+  type SyntheticEvent,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type { MemberView } from "../../bindings/MemberView";
+import type { MessageDraft } from "../../bindings/MessageDraft";
+import type { MessageKind } from "../../bindings/MessageKind";
+import { errorText } from "../../core/coreText";
+import { toCoreError } from "../../core/errors";
+import { isRemoved } from "../../state/members";
+import { textsOf } from "../markdown/pipeline";
+import { useDraftOutcome } from "../markdown/runner";
+import {
+  ALL_MENTION,
+  completeMention,
+  likelyMeant,
+  type MentionQuery,
+  type Mentions,
+  mentionAt,
+  mentionsIn,
+  suggestions,
+} from "./mentions";
+import "./composer.css";
+
+/**
+ * The kinds that the human can send. Only the app sends `system` (PRD 9),
+ * and only the hub makes `decision` (docs/design-m5.md, section 15.5).
+ */
+export type HumanKind = Exclude<MessageKind, "system" | "decision">;
+
+/** The label of each kind that the human can send, in the order of the list. */
+export const HUMAN_KIND_LABELS: Record<HumanKind, string> = {
+  message: "Message",
+  task: "Task",
+  question: "Question",
+  result: "Result",
+  fyi: "FYI",
+};
+
+const HUMAN_KINDS = Object.keys(HUMAN_KIND_LABELS).filter(isHumanKind);
+
+function isHumanKind(value: string): value is HumanKind {
+  return Object.hasOwn(HUMAN_KIND_LABELS, value);
+}
+
+/**
+ * The text with `@name` at its start, or the same text when an `@name`
+ * token of the agent is already in it.
+ */
+export function withMention(text: string, name: string): string {
+  // A member name holds only `[a-z0-9-]`. Escape it all the same.
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const token = new RegExp(`(^|[^\\w@-])@${escaped}(?![a-z0-9-])`);
+  if (token.test(text)) {
+    return text;
+  }
+  const rest = text.replace(/^[ \t]+/, "");
+  return rest.length === 0 ? `@${name} ` : `@${name} ${rest}`;
+}
+
+/** The most unknown names that the composer lists. */
+const MAX_LISTED_UNKNOWN = 5;
+
+/**
+ * The time after which a send that has no answer stops to lock the composer.
+ * The human can then change the text or send it again.
+ */
+export const SEND_TIME_LIMIT_MS = 30_000;
+
+/**
+ * The time that the parse of the newest text can take before the "To" line
+ * says "checking the names" (issue #441). Until then the composer shows the
+ * names of the last text that has an outcome, so that a key press does not
+ * change the text and the height of the composer. A parse usually takes a
+ * few milliseconds, and the time limit of one parse is 200 ms.
+ */
+export const CHECKING_DELAY_MS = 300;
+
+export const SEND_TIMEOUT_TEXT =
+  "The core did not answer in 30 seconds. The message can be in the room or not. Look at the timeline. To send the same text again, click Send again.";
+
+/**
+ * The composer (PRD 4 F4, PRD 11.3).
+ *
+ * `members` holds each member of the room that is not removed, also the
+ * human, in the order of the snapshot. The human can send to each other
+ * member and to `@all`. The recipients are the `@names` in the text that the
+ * timeline shows outside code (`mentions.ts`). The "To" line below the text
+ * box always shows the recipients that a send gives. `@all` names each agent.
+ * With a moderator in the room (an active agent with `isModerator`), a
+ * message with no recipient goes to the moderator (PRD 7.2; design-m5
+ * 15.5: the human is never gated). With no moderator, a message needs a recipient
+ * (PRD 4 F4, the M1 rule). An `fyi` needs none: the hub stores it and gives
+ * it to no agent (PRD 7.2 rule 2). A token that is not a member name
+ * never blocks a send. It shows in the "To" line as not a recipient, with a
+ * warning when it is probably a wrong spelling of a name.
+ *
+ * `onSend` gets `to` as member names (design 8.1), the kind, and
+ * `replyTo: null`. It rejects with a `CoreError`: the message shows below the
+ * text box, and the text stays. `disabled` is `true` when the room does not
+ * take messages (a closed room; a paused room keeps them queued, PRD F7): the
+ * human can still write, but cannot send. A send with no
+ * answer after `SEND_TIME_LIMIT_MS` stops to lock the composer.
+ *
+ * Keys: Enter sends, Shift+Enter adds a line. Enter that ends an input method
+ * composition does not send. When the list of names is open, the arrow keys
+ * select a name, Enter or Tab puts it in the text, and Escape closes the list.
+ * An Enter or a Send while the names of the text are not known yet waits for
+ * them, and a change of the text, the kind or Urgent cancels it (issue #441).
+ *
+ * Layout (design 8.4): `RoomView` puts this component below the timeline, with
+ * the height of its content. The text box has a maximum height and scrolls.
+ *
+ * M3, "Message this agent" (docs/design-m3.md, 13.4 and 13.5): each new
+ * `mention.key` puts `@name` at the start of the text, when the text does
+ * not name the agent yet, and moves the focus to the text box. A request
+ * that comes while a send runs waits until the send ends, so that it does
+ * not change the text that is sent.
+ *
+ * M4, the Urgent toggle (docs/design-m4.md, sections 7.1 and 14.3): it is
+ * enabled only when the room is running, the kind is not `fyi`, and the
+ * "To" line names at least one recipient (a message for the moderator to
+ * route has none). The hub checks the same rules and refuses an urgent post
+ * with a text, which shows as each error of a send. A send carries
+ * `urgent` only while the toggle is on and enabled. A send with no error
+ * turns it off.
+ */
+export function Composer(props: {
+  members: MemberView[];
+  disabled: boolean;
+  onSend: (draft: MessageDraft) => Promise<void>;
+  mention?: { name: string; key: number } | null | undefined;
+  /**
+   * M4 (docs/design-m4.md, sections 7.1 and 14.3): `true` when the room is
+   * `running`. The Urgent toggle needs it.
+   */
+  roomRunning: boolean;
+}): JSX.Element {
+  const { members, disabled, onSend } = props;
+  const id = useId();
+  const ids = {
+    text: `${id}-text`,
+    kind: `${id}-kind`,
+    list: `${id}-names`,
+    keys: `${id}-keys`,
+    names: `${id}-unknown`,
+    to: `${id}-to`,
+    notice: `${id}-notice`,
+    hint: `${id}-hint`,
+    error: `${id}-error`,
+    urgent: `${id}-urgent`,
+    urgentHelp: `${id}-urgent-help`,
+    option: (index: number) => `${id}-name-${index}`,
+  };
+
+  const [text, setText] = useState("");
+  const [kind, setKind] = useState<HumanKind>("message");
+  const [urgentOn, setUrgentOn] = useState(false);
+  const [caret, setCaret] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
+  const [active, setActive] = useState(0);
+  // The `@` whose list the human closed with Escape.
+  const [closedAt, setClosedAt] = useState<number | null>(null);
+  const textBox = useRef<HTMLTextAreaElement>(null);
+  const inFlight = useRef(false);
+  // The number of the newest send. An answer of an older send changes nothing.
+  const sendNumber = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const textNow = useRef("");
+  // The body of the send that had no answer. Enter does not send it again.
+  const [unanswered, setUnanswered] = useState<string | null>(null);
+  const composing = useRef(false);
+  const nextCaret = useRef<number | null>(null);
+  // Issue #441 (review P2-1): a send that the human asked for while the parse
+  // of this exact text ran. It goes when the outcome of the text comes.
+  const [queued, setQueued] = useState<QueuedSend | null>(null);
+
+  // The human is not a recipient: the hub ignores the name of the sender.
+  const recipients = useMemo(
+    () => members.filter((member) => member.kind !== "human" && !isRemoved(member)),
+    [members],
+  );
+  const names = useMemo(
+    () => [...recipients.map((member) => member.name), ALL_MENTION],
+    [recipients],
+  );
+  const roles = useMemo(
+    () => new Map(recipients.map((member) => [member.name, member.role])),
+    [recipients],
+  );
+  // The moderator of the room. The hub is the authority: it sends a message
+  // with no recipient to the active moderator, or refuses it.
+  const moderator = useMemo(
+    () => recipients.find((member) => member.kind === "agent" && member.isModerator)?.name ?? null,
+    [recipients],
+  );
+
+  // The parse runs in the worker (`runner.ts`). While the newest text has no
+  // result, Send waits, and after `CHECKING_DELAY_MS` the "To" line says so:
+  // the recipients that a send gives are always the ones that the "To" line
+  // shows.
+  const blank = text.trim().length === 0;
+  const outcome = useDraftOutcome(text, !blank);
+  const checking = !blank && outcome === null;
+  const mentions = useMemo(
+    () => (outcome === null ? NO_MENTIONS : mentionsIn(textsOf(outcome, text), names)),
+    [outcome, text, names],
+  );
+  // Issue #441: while a short parse runs (`holding`), the composer shows the
+  // names of the last text with an outcome (`settled`), so that a key press
+  // does not change the "To" line, the help, the Send button and the height.
+  // A send still needs the outcome of the newest text (`canSend`): a send
+  // during the parse waits for it (`queued`).
+  const [settled, setSettled] = useState<Mentions>(NO_MENTIONS);
+  if (!checking && settled !== mentions) {
+    setSettled(mentions);
+  }
+  const slow = useSlowCheck(checking, text);
+  const holding = checking && !slow;
+  const view = holding ? settled : mentions;
+  const mention = useMemo(() => mentionAt(text, caret), [text, caret]);
+  const options = useMemo(
+    () => (mention === null ? [] : suggestions(names, mention.query)),
+    [mention, names],
+  );
+  const listOpen = mention !== null && options.length > 0 && closedAt !== mention.start && !sending;
+  const activeIndex = Math.min(active, Math.max(0, options.length - 1));
+
+  const empty = text.trim().length === 0;
+  const stored = kind === "fyi";
+  const noRecipient = view.recipients.length === 0;
+  const toModerator = noRecipient && !stored && moderator !== null;
+  const ready = !disabled && !sending && !empty && (stored || !noRecipient || toModerator);
+  // Without `holding`, `view` is `mentions`: a send uses the names that show.
+  const canSend = ready && !checking;
+
+  // The queued send: a change of the text, of the kind or of the Urgent
+  // toggle, or a room that closes, cancels it. When the outcome of its text
+  // comes, it goes only if that outcome lets it go (`canSend`), with the
+  // names of that outcome. A new room mounts a new composer.
+  useEffect(() => {
+    if (queued === null) {
+      return;
+    }
+    if (
+      queued.text !== text ||
+      queued.kind !== kind ||
+      queued.urgentOn !== urgentOn ||
+      disabled ||
+      sending
+    ) {
+      setQueued(null);
+      return;
+    }
+    if (checking) {
+      return;
+    }
+    setQueued(null);
+    if (canSend) {
+      void send();
+    }
+  });
+  // The rules of the Urgent toggle (section 7.1). The hub is the authority.
+  const urgentBlock = urgentBlockText(props.roomRunning && !disabled, stored, noRecipient);
+  const urgent = urgentOn && urgentBlock === null;
+
+  useEffect(() => {
+    textNow.current = text;
+  }, [text]);
+
+  // No timer outlives the composer.
+  useEffect(
+    () => () => {
+      if (timer.current !== null) {
+        clearTimeout(timer.current);
+      }
+    },
+    [],
+  );
+
+  // "Message this agent": the last key that the text got.
+  const mentionKey = useRef<number | null>(null);
+  const request = props.mention ?? null;
+  useEffect(() => {
+    if (request === null || sending || mentionKey.current === request.key) {
+      return;
+    }
+    mentionKey.current = request.key;
+    const current = textNow.current;
+    const next = withMention(current, request.name);
+    if (next !== current) {
+      textNow.current = next;
+      setText(next);
+      setError(null);
+    }
+    setCaret(next.length);
+    nextCaret.current = next.length;
+    textBox.current?.focus();
+  }, [request, sending]);
+
+  // Put the caret after a completed name.
+  useLayoutEffect(() => {
+    const at = nextCaret.current;
+    if (at !== null && textBox.current !== null) {
+      nextCaret.current = null;
+      textBox.current.setSelectionRange(at, at);
+    }
+  });
+
+  function updateCaret(event: SyntheticEvent<HTMLTextAreaElement>): void {
+    setCaret(event.currentTarget.selectionStart);
+  }
+
+  function onChange(event: ChangeEvent<HTMLTextAreaElement>): void {
+    textNow.current = event.target.value;
+    setText(event.target.value);
+    setCaret(event.target.selectionStart);
+    setActive(0);
+    setError(null);
+  }
+
+  function choose(name: string, current: MentionQuery): void {
+    const result = completeMention(text, current, caret, name);
+    setText(result.text);
+    setCaret(result.caret);
+    setActive(0);
+    nextCaret.current = result.caret;
+    textBox.current?.focus();
+  }
+
+  async function send(): Promise<void> {
+    if (inFlight.current) {
+      return;
+    }
+    if (checking && !disabled && !sending && !empty) {
+      // The names of the newest text are not known yet: send when they are.
+      setQueued({ text, kind, urgentOn });
+      return;
+    }
+    if (!canSend) {
+      return;
+    }
+    sendNumber.current += 1;
+    const number = sendNumber.current;
+    const current = () => sendNumber.current === number;
+    inFlight.current = true;
+    setSending(true);
+    setError(null);
+    setTimedOut(false);
+    // The recipients are the ones that the "To" line shows now.
+    const draft: MessageDraft = {
+      to: mentions.recipients,
+      body: text,
+      kind,
+      replyTo: null,
+      urgent,
+    };
+    let late = false;
+    timer.current = setTimeout(() => {
+      if (current()) {
+        late = true;
+        inFlight.current = false;
+        setSending(false);
+        setTimedOut(true);
+        setUnanswered(draft.body);
+        textBox.current?.focus();
+      }
+    }, SEND_TIME_LIMIT_MS);
+    try {
+      await onSend(draft);
+      if (current() && textNow.current === draft.body) {
+        // After the time limit, the human can have changed the text. Then
+        // the text stays.
+        textNow.current = "";
+        setText("");
+        setCaret(0);
+        setKind("message");
+        setUrgentOn(false);
+        setClosedAt(null);
+      }
+      if (current()) {
+        setTimedOut(false);
+        setUnanswered(null);
+      }
+    } catch (reason) {
+      if (current()) {
+        // Show the text of the core. Decide on nothing in it.
+        setError(errorText(toCoreError(reason)));
+        setTimedOut(false);
+        setUnanswered(null);
+      }
+    } finally {
+      if (current()) {
+        if (timer.current !== null) {
+          clearTimeout(timer.current);
+          timer.current = null;
+        }
+        inFlight.current = false;
+        setSending(false);
+        if (!late) {
+          textBox.current?.focus();
+        }
+      }
+    }
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
+    // An input method uses Enter to end a composition. WebKit sends that
+    // keydown after `compositionend`, with `isComposing` false and key code
+    // 229, so check all three.
+    if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+      return;
+    }
+    if (listOpen && mention !== null) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setActive((activeIndex + step + options.length) % options.length);
+        return;
+      }
+      if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") {
+        const name = options[activeIndex];
+        if (name !== undefined) {
+          event.preventDefault();
+          choose(name, mention);
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setClosedAt(mention.start);
+        return;
+      }
+    }
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey
+    ) {
+      // Enter never adds a line. Shift+Enter does.
+      event.preventDefault();
+      // The same text after a send with no answer: only a click on "Send
+      // again" sends it, so that one Enter cannot send it two times.
+      if (unanswered !== null && unanswered === text) {
+        return;
+      }
+      void send();
+    }
+  }
+
+  const route = slow ? CHECKING_TEXT : routeText(view, stored, moderator);
+  const warning = typoWarning(view.unknown, names);
+  const others = otherTokensText(view.unknown, names);
+  const hint = disabled ? DISABLED_TEXT : null;
+  const describedBy = [
+    error === null ? null : ids.error,
+    timedOut ? ids.notice : null,
+    ids.to,
+    warning === null ? null : ids.names,
+    hint === null ? null : ids.hint,
+    ids.keys,
+  ]
+    .filter((value) => value !== null)
+    .join(" ");
+
+  return (
+    <form
+      className="composer"
+      aria-label="Composer"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void send();
+      }}
+    >
+      <label className="composer-sr-only" htmlFor={ids.text}>
+        Message
+      </label>
+      <div className="composer-field">
+        <textarea
+          ref={textBox}
+          id={ids.text}
+          className="composer-text"
+          rows={3}
+          value={text}
+          readOnly={sending}
+          placeholder="Write a message. Name an agent with @."
+          aria-describedby={describedBy}
+          aria-invalid={error !== null}
+          aria-autocomplete="list"
+          aria-controls={listOpen ? ids.list : undefined}
+          aria-activedescendant={listOpen ? ids.option(activeIndex) : undefined}
+          onChange={onChange}
+          onSelect={updateCaret}
+          onKeyDown={onKeyDown}
+          onCompositionStart={() => {
+            composing.current = true;
+          }}
+          onCompositionEnd={() => {
+            composing.current = false;
+          }}
+          onBlur={() => {
+            if (mention !== null) {
+              setClosedAt(mention.start);
+            }
+          }}
+          onFocus={() => setClosedAt(null)}
+        />
+        {listOpen && mention !== null && (
+          <div id={ids.list} className="composer-names" role="listbox" aria-label="Members">
+            {options.map((name, index) => (
+              <div
+                key={name}
+                id={ids.option(index)}
+                role="option"
+                tabIndex={-1}
+                aria-selected={index === activeIndex}
+                className={
+                  index === activeIndex ? "composer-name composer-name-active" : "composer-name"
+                }
+                // `mousedown` keeps the focus in the text box. The keys of the
+                // text box select a name, so the option needs no key handler.
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  choose(name, mention);
+                }}
+              >
+                <span className="composer-name-text">@{name}</span>
+                <bdi className="composer-name-role">
+                  {name === ALL_MENTION ? "each agent" : (roles.get(name) ?? "")}
+                </bdi>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {/* Issue #414: in a low window, only this part scrolls. The text box
+          stays visible, and the list of names above it is not cut. */}
+      <div className="composer-below">
+        <div className="composer-status composer-sr-only" role="status">
+          {listOpen ? `${options.length} ${options.length === 1 ? "name" : "names"}.` : ""}
+        </div>
+        {error !== null && (
+          <p id={ids.error} className="field-error composer-error" role="alert">
+            {error}
+          </p>
+        )}
+        {timedOut && (
+          <p id={ids.notice} className="field-error" role="alert">
+            {SEND_TIMEOUT_TEXT}
+          </p>
+        )}
+        <p
+          id={ids.to}
+          className={
+            noRecipient && !stored && !toModerator ? "composer-to composer-to-none" : "composer-to"
+          }
+        >
+          {route}
+          {others !== null && <span className="composer-others"> {others}</span>}
+        </p>
+        {warning !== null && (
+          <p id={ids.names} className="field-error">
+            {warning}
+          </p>
+        )}
+        {hint !== null && (
+          <p id={ids.hint} className="hint">
+            {hint}
+          </p>
+        )}
+        <p id={ids.urgentHelp} className="hint composer-urgent-help">
+          {urgentBlock ?? URGENT_HELP}
+        </p>
+        <div className="composer-actions">
+          <label className="composer-kind" htmlFor={ids.kind}>
+            <span>Kind</span>
+            <select
+              id={ids.kind}
+              value={kind}
+              disabled={sending}
+              onChange={(event) => {
+                const next = HUMAN_KINDS.find((value) => value === event.target.value);
+                if (next !== undefined) {
+                  setKind(next);
+                }
+              }}
+            >
+              {HUMAN_KINDS.map((value) => (
+                <option key={value} value={value}>
+                  {HUMAN_KIND_LABELS[value]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="composer-urgent" htmlFor={ids.urgent}>
+            <input
+              id={ids.urgent}
+              type="checkbox"
+              checked={urgent}
+              disabled={sending || urgentBlock !== null}
+              aria-describedby={ids.urgentHelp}
+              onChange={(event) => setUrgentOn(event.target.checked)}
+            />
+            <span>Urgent</span>
+          </label>
+          <p id={ids.keys} className="hint composer-keys">
+            Enter sends. Shift+Enter adds a line.
+          </p>
+          <button
+            type="submit"
+            className="primary"
+            // During a short parse, Send keeps its look, and a send waits
+            // for the outcome of the newest text (issue #441).
+            disabled={holding ? !ready : !canSend}
+            aria-busy={sending}
+            aria-describedby={ids.to}
+          >
+            {sending
+              ? "Sending…"
+              : unanswered !== null && unanswered === text
+                ? "Send again"
+                : "Send"}
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * The help of the Urgent toggle (section 7.1). The owner chose a text that
+ * is true for each CLI: one CLI takes the message at once, the other at the
+ * next tool call or as the next turn, and Stop turn does not always cancel a
+ * message that the CLI took.
+ */
+export const URGENT_HELP =
+  "A working agent gets an urgent message during its current turn, when its CLI can take it, or else in its next turn. An urgent message does not stop the work. To stop the work, use Stop turn before you send.";
+
+/** A send that waits for the outcome of its text (issue #441). */
+type QueuedSend = { text: string; kind: HumanKind; urgentOn: boolean };
+
+/**
+ * `true` when a parse has run `CHECKING_DELAY_MS` with no outcome for the
+ * newest text. A new text before that time starts the wait again. After that
+ * time the value stays `true` until the newest text has an outcome, so that
+ * a key press does not show the old names again (review P2-2).
+ */
+function useSlowCheck(checking: boolean, text: string): boolean {
+  const [slow, setSlow] = useState(false);
+  if (!checking && slow) {
+    setSlow(false);
+  }
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each new `text` starts the wait again.
+  useEffect(() => {
+    if (!checking || slow) {
+      return;
+    }
+    const timer = setTimeout(() => setSlow(true), CHECKING_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [checking, text, slow]);
+  return checking && slow;
+}
+
+/** Why the Urgent toggle is off, or `null` when the message can be urgent. */
+export function urgentBlockText(
+  roomRunning: boolean,
+  stored: boolean,
+  noRecipient: boolean,
+): string | null {
+  if (!roomRunning) {
+    return "An urgent message needs a running room.";
+  }
+  if (stored) {
+    return "An FYI cannot be urgent. Select another kind.";
+  }
+  if (noRecipient) {
+    return "An urgent message needs a recipient. Name an agent with @, or use @all.";
+  }
+  return null;
+}
+
+/** The "To" line: who gets the message. */
+const NO_MENTIONS: Mentions = { recipients: [], unknown: [] };
+
+/** The hint while the room takes no message (a closed room). */
+export const DISABLED_TEXT = "The room is closed. You cannot send messages now.";
+
+/** The "To" line with no recipient in a room with no moderator: Send waits. */
+export const NO_RECIPIENT_TEXT =
+  "To: nobody. Name an agent with @, or use @all. This room has no moderator.";
+
+/** The "To" line while the parse of the newest text runs. */
+export const CHECKING_TEXT = "To: checking the names…";
+
+/**
+ * The "To" line. `moderator` is the name of the moderator of the room, or
+ * `null` when the room has none.
+ */
+export function routeText(mentions: Mentions, stored: boolean, moderator: string | null): string {
+  const { recipients } = mentions;
+  if (stored) {
+    const named = recipients.length === 0 ? "" : ` Named: ${namesText(recipients)}.`;
+    return `To: nobody. An FYI is stored only: no agent gets it.${named}`;
+  }
+  if (recipients.length === 0) {
+    return moderator === null
+      ? NO_RECIPIENT_TEXT
+      : `To: the moderator, ${moderator}. With no name, the message goes to the moderator.`;
+  }
+  return `To: ${namesText(recipients)}.`;
+}
+
+function namesText(recipients: readonly string[]): string {
+  return recipients.includes(ALL_MENTION) ? "all agents" : recipients.join(", ");
+}
+
+/** A warning for each unknown token that is probably a wrong spelling of a name. */
+function typoWarning(unknown: readonly string[], names: readonly string[]): string | null {
+  const typos = unknown
+    .map((token) => ({ token, name: likelyMeant(token, names) }))
+    .filter((item): item is { token: string; name: string } => item.name !== null)
+    .slice(0, MAX_LISTED_UNKNOWN);
+  if (typos.length === 0) {
+    return null;
+  }
+  const items = typos.map(({ token, name }) => `@${token} (did you mean @${name}?)`).join(", ");
+  return `Not a member, so not a recipient: ${items}.`;
+}
+
+/** The unknown tokens that are not probably a name: listed only. */
+function otherTokensText(unknown: readonly string[], names: readonly string[]): string | null {
+  const others = unknown.filter((token) => likelyMeant(token, names) === null);
+  if (others.length === 0) {
+    return null;
+  }
+  const listed = others
+    .slice(0, MAX_LISTED_UNKNOWN)
+    .map((token) => `@${token}`)
+    .join(", ");
+  const more =
+    others.length > MAX_LISTED_UNKNOWN ? ` and ${others.length - MAX_LISTED_UNKNOWN} more` : "";
+  return `Not members, so not recipients: ${listed}${more}.`;
+}

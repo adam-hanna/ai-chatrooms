@@ -1,0 +1,42 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.158.0",
+  "note": "Recorded by spike #11 on 2026-12-03 from the harness log. Scrubbed: home directory, temporary directory, email, account ID, installation ID, host name, plan type, rate-limit credit IDs, response IDs. The event structure is unchanged.",
+  "program": "codex",
+  "args": [
+    "exec",
+    "resume",
+    "01a23def-239d-7551-81f4-ca6e5994965b",
+    "--json",
+    "-m",
+    "gpt-6-luna",
+    "-c",
+    "model_reasoning_effort=\"low\"",
+    "-c",
+    "model_auto_compact_token_limit=20000",
+    "-c",
+    "tool_output_token_limit=30000",
+    "--skip-git-repo-check",
+    "-"
+  ],
+  "cwd": "/tmp/spike-codex-11-exec-1796335412093",
+  "removed_env": [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL"
+  ],
+  "process_events": [
+    {
+      "event": "exit",
+      "status": "exit status: 0"
+    }
+  ]
+}

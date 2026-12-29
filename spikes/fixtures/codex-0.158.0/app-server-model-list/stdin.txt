@@ -1,0 +1,9 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"account/read","params":{}}
+{"id":2,"method":"model/list","params":{}}
+{"id":3,"method":"model/list","params":{"includeHidden":true}}
+{"id":4,"method":"model/list","params":{"limit":1}}
+{"id":5,"method":"model/list","params":{"cursor":"1","limit":1}}
+{"id":6,"method":"model/list","params":{"cursor":"2","limit":1}}
+{"id":7,"method":"model/list","params":{"cursor":"3","limit":1}}

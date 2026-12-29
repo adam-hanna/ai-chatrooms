@@ -1,0 +1,10 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"account/read","params":{}}
+{"id":2,"method":"thread/start","params":{"approvalPolicy":"never","cwd":"/tmp/SPIKE/spike10-interrupt-1796335534220","model":"gpt-6-luna","sandbox":"read-only"}}
+{"id":3,"method":"turn/start","params":{"effort":"low","input":[{"text":"Run the shell command `sleep 60` one time. Then reply with the word done.","text_elements":[],"type":"text"}],"threadId":"01a23df1-02b2-73f1-9208-4c10a3b63726"}}
+{"id":4,"method":"turn/interrupt","params":{"threadId":"01a23df1-02b2-73f1-9208-4c10a3b63726","turnId":"01a23df1-02fc-73a0-a410-1c2503fc1c43"}}
+{"id":5,"method":"turn/start","params":{"effort":"low","input":[{"text":"Reply with the word ok.","text_elements":[],"type":"text"}],"threadId":"01a23df1-02b2-73f1-9208-4c10a3b63726"}}
+{"id":6,"method":"turn/interrupt","params":{"threadId":"01a23df1-02b2-73f1-9208-4c10a3b63726","turnId":"01a23df1-15f6-7a03-b9ec-6eca45048db9"}}
+{"id":7,"method":"turn/interrupt","params":{"threadId":"01a23df1-02b2-73f1-9208-4c10a3b63726","turnId":"00000000-0000-7000-8000-000000000000"}}
+{"id":8,"method":"thread/read","params":{"includeTurns":true,"threadId":"01a23df1-02b2-73f1-9208-4c10a3b63726"}}

@@ -1,0 +1,169 @@
+[package]
+name = "ai-chatrooms"
+version = "0.1.0"
+description = "The Rust core of the desktop app: hub, supervisor, drivers, bus MCP server and store."
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+# Integration tests use the library. `main.rs` only calls `ai_chatrooms::run`.
+name = "ai_chatrooms"
+
+[[test]]
+# The process cleanup tests (issue #68). The test binary is also the stand-in
+# agent and the parent core of the tests, so it has its own `main`.
+name = "process_cleanup"
+harness = false
+
+[features]
+# The login-shell probe refuses a probe that lacks a HOME or a ZDOTDIR of its own
+# (docs/design.md, section 6). Only the self dev-dependency below turns it on,
+# so each test kind gets it (unit, integration, doctest, also a direct
+# `cargo test` or an IDE runner), and `cargo run`, `cargo build`, `tauri dev`
+# and the bundle do not (issue #139). After `cargo test`, the file
+# `target/debug/ai-chatrooms` is the build with the feature (Cargo copies the
+# binary of the tests there): a direct start of it has the probe refused.
+# `cargo run` and `tauri dev` build it again. A crate that depends on this one
+# does not get the feature in its tests.
+no-login-shell = []
+# The helpers of the tests in `process/platform.rs` and its system files (a
+# fake CLI, a link, a pause of a process, facts of the system). Only the self
+# dev-dependency below turns it on, as for `no-login-shell`: `cargo build`,
+# `tauri dev` and the bundle do not have these functions.
+test-support = []
+
+[build-dependencies]
+# Keep the Tauri crates and `@tauri-apps/api` in package.json on the same minor
+# version. `~` stops Cargo from moving to the next minor without a review.
+tauri-build = { version = "~2.8.0", features = [] }
+
+[dependencies]
+# The M1 issues add no dependency. Wave 0 (#56) added each crate that M1
+# needs, so that only one branch edits this file.
+async-trait = "0.1.92"
+# The HTTP server of the bus (docs/design.md, section 5.1).
+axum = "0.8.9"
+futures = "0.3.34"
+# 32 random bytes for a member token and for a child marker, from the OS.
+getrandom = "0.4.3"
+http = "1.6.0"
+# The bus serves each HTTP connection itself, so that it can set a header read
+# timeout, cap the count of connections and close each connection at `stop`
+# (issue #65). `axum` already uses these two versions.
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+# The bus MCP server: rmcp's Streamable HTTP transport, mounted in axum.
+# `spikes/mcp-test-server` tested this pair.
+rmcp = { version = "3.12.1", default-features = false, features = [
+  "macros",
+  "schemars",
+  "server",
+  "transport-streamable-http-server",
+] }
+schemars = "1.2.3"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+# The hash of a member token (docs/design.md, section 5.1).
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite-bundled",
+  "migrate",
+  "macros",
+] }
+tauri = { version = "~2.13.0", features = [] }
+# M4 (docs/design-m4.md, sections 6.5 and 10): the Rust side of the file
+# panels, of the opener and of the desktop notifications. The webview gets no
+# permission of these plugins (capabilities/main.json). Each plugin has its
+# own version line: `~` keeps it on a minor that needs the `tauri` minor above.
+tauri-plugin-dialog = "~2.9.0"
+tauri-plugin-notification = "~2.8.1"
+tauri-plugin-opener = "~2.7.3"
+thiserror = "2.0.17"
+tokio = { version = "1.54.1", features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+# The bus mounts the rmcp service in axum with `Service::call`
+# (spikes/mcp-test-server, and the fallback of docs/design.md, section 10).
+tower-service = "0.3.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+# IDs that the core makes are UUID v7 text (docs/design.md, section 2.1).
+uuid = { version = "1.29.3", features = ["v7"] }
+
+# Process facts and signals of macOS and Linux. Only
+# `process/platform/unix.rs` calls it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+# Job objects, process facts and access control lists of Windows. Only
+# `process/platform/windows.rs` calls it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# The crate itself with the feature `no-login-shell`, for each test build
+# (issue #139). `tests/no_login_shell.rs` checks that a normal build does not
+# get the feature.
+ai-chatrooms = { path = ".", features = ["no-login-shell", "test-support"] }
+proptest = "1.12.0"
+# The source rules of tests/architecture.rs.
+regex = "1.13.2"
+# A plain HTTP client for the bus tests: 404 for a bad token, no CORS header
+# (issues #65 and #75).
+reqwest = { version = "0.13.5", default-features = false }
+# The MCP client of the M1 scenario test (`HttpFakeBus`, issue #75).
+rmcp = { version = "3.12.1", default-features = false, features = [
+  "client",
+  "reqwest",
+  "transport-streamable-http-client-reqwest",
+] }
+tauri = { version = "~2.13.0", features = ["test"] }
+tempfile = "3.27.0"
+# `tokio::time::pause` for tests of time limits.
+tokio = { version = "1.54.1", features = ["test-util"] }
+ts-rs = "12.0.1"
+
+[lints.rust]
+# Only `process/platform.rs` has `unsafe`, with `#[allow(unsafe_code)]` on each
+# function (docs/design.md, section 1). `tests/architecture.rs` checks it in
+# `src/`. The lint also applies to the test crates: the one exception is the
+# counting allocator of `tests/claude_line_memory.rs` (AGENTS.md).
+unsafe_code = "deny"
+
+[lints.clippy]
+# Return errors. `clippy.toml` permits `unwrap` and `expect` in tests. Startup
+# code that must crash on failure says so with an `allow` and a reason.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+
+# Debug info makes up most of a build folder, and each worktree has its own
+# (AGENTS.md, "Disk space"). Keep file and line numbers for this crate, so that
+# backtraces stay useful, and build the dependencies with no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+

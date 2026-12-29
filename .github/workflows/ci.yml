@@ -1,0 +1,232 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Cancel an old run of a PR. Never cancel a run of a push to develop: each
+  # merge commit must get its own result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # No test may run the login shell of the runner account (docs/design.md,
+  # section 6): the probe refuses a probe that lacks a HOME or a ZDOTDIR of its
+  # own. Each test build also has the feature no-login-shell (issue #139).
+  AICHATROOMS_NO_LOGIN_SHELL: "1"
+
+# Each action is pinned to a commit SHA, with its tag in a comment. To update an
+# action, resolve the new tag to its commit and change both.
+#
+# The Rust toolchain comes from rust-toolchain.toml. `rustup toolchain install`
+# with no argument installs the toolchain and the components in that file.
+#
+# Each job runs `pnpm check:ci`: the same sequence as `pnpm check` on a
+# developer machine (scripts/check.mjs). It writes the bindings and compares
+# them with the commit, then runs each verification on that tree, then fails
+# when a step changed the tree. pnpm runs a script in the root of the tree.
+#
+# CI does not run the M0 spikes. Some spike tests test the host: the Finder
+# spike (#33) fails on Linux, and the process cleanup spike (#18) fails on the
+# GitHub macOS runner. Run them locally (spikes/README.md).
+
+jobs:
+  macos:
+    name: macOS (all checks and app bundle)
+    runs-on: macos-15
+    # A step that hangs ends the job, not after the default of 6 hours.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      - name: Build the app bundle
+        run: pnpm bundle
+
+  # Windows (docs/windows.md). The runner image has Git for Windows, whose
+  # sh.exe runs the fake CLI scripts of the tests, and WebView2. The
+  # checkout has LF line endings (.gitattributes).
+  windows:
+    name: Windows (all checks and builds)
+    runs-on: windows-2025
+    # A step that hangs ends the job, not after the default of 6 hours. The
+    # Windows runner builds slower than the two others.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+        shell: bash
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      - name: Frontend build
+        run: pnpm build
+      - name: Rust build
+        run: pnpm build:rust
+
+  linux:
+    name: Linux (all checks and builds)
+    runs-on: ubuntu-24.04
+    # A step that hangs ends the job, not after the default of 6 hours.
+    timeout-minutes: 30
+    env:
+      # The system packages that Tauri needs.
+      APT_PACKAGES: >-
+        libwebkit2gtk-4.1-dev
+        build-essential
+        curl
+        wget
+        file
+        libxdo-dev
+        libssl-dev
+        libayatana-appindicator3-dev
+        librsvg2-dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The cache holds the package lists and the .deb files of one install
+      # from the mirror. The key has the runner image version and the package
+      # list. A new image thus gets a new cache. With the same image and the
+      # same lists, apt makes the same plan again, and each file of that plan
+      # is in the cache. The image lists alone are not sufficient: with them,
+      # apt made a plan that needed files that the cache did not have.
+      - name: Make the key of the apt cache
+        id: apt-key
+        run: |
+          list=$(printf '%s' "$APT_PACKAGES" | sha256sum | cut -c1-16)
+          echo "key=apt-cache-$ImageOS-$ImageVersion-$list" >> "$GITHUB_OUTPUT"
+          echo "APT_CACHE=$HOME/apt-cache" >> "$GITHUB_ENV"
+
+      - name: Restore the apt cache
+        id: apt-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.APT_CACHE }}
+          key: ${{ steps.apt-key.outputs.key }}
+
+      - name: Install the system packages that Tauri needs
+        id: apt
+        # With a cache hit, apt uses the cached lists and .deb files and does
+        # not connect to the mirror. This takes less than 1 minute. When that
+        # fails, the step continues with the mirror.
+        #
+        # From the mirror, normal runs take 1 minute. A slow mirror took 17 to
+        # 20 minutes and then passed, and one hung for 22 minutes. Each try
+        # (the update and the install together) has 9 minutes, and one retry
+        # follows. apt keeps the partial downloads in its cache, so the retry
+        # continues them on a new connection. Before the retry,
+        # `dpkg --configure -a` finishes the packages that a stopped try left
+        # unpacked. Its error does not stop the step: the retry then gives the
+        # real error. The step limit stops a hang, and the job limit (30
+        # minutes) still has room for the checks (about 10 minutes with a cold
+        # cache).
+        timeout-minutes: 19
+        env:
+          CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
+        run: |
+          lists=/var/lib/apt/lists
+          archives=/var/cache/apt/archives
+          from_cache() {
+            sudo find "$lists" -maxdepth 1 -type f ! -name lock -delete &&
+              sudo cp "$APT_CACHE"/lists/* "$lists"/ &&
+              sudo cp "$APT_CACHE"/debs/*.deb "$archives"/ &&
+              sudo timeout 180 apt-get install -y --no-download $APT_PACKAGES
+          }
+          if [ "$CACHE_HIT" = true ]; then
+            if from_cache; then
+              echo "Installed the packages from the apt cache"
+              exit 0
+            fi
+            echo "The install from the apt cache failed: use the mirror"
+            sudo dpkg --configure -a || true
+          fi
+          # Remove the old .deb files, so that the cache gets only the files
+          # of this install.
+          sudo apt-get clean
+          install() {
+            sudo timeout 540 sh -c "apt-get update && apt-get install -y $APT_PACKAGES"
+          }
+          install || {
+            echo "apt did not complete in 9 minutes or failed: one retry"
+            sudo dpkg --configure -a || true
+            install
+          }
+          # A failure to copy the files only skips the save.
+          if mkdir -p "$APT_CACHE"/lists "$APT_CACHE"/debs &&
+            find "$lists" -maxdepth 1 -type f ! -name lock -exec cp -t "$APT_CACHE"/lists {} + &&
+            cp "$archives"/*.deb "$APT_CACHE"/debs/; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Save directly after the install, so that a failure in a later step
+      # does not lose the cache.
+      - name: Save the apt cache
+        if: steps.apt-cache.outputs.cache-hit != 'true' && steps.apt.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.APT_CACHE }}
+          key: ${{ steps.apt-key.outputs.key }}
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: All checks (scripts/check.mjs)
+        run: pnpm check:ci
+
+      - name: Frontend build
+        run: pnpm build
+      - name: Rust build
+        run: pnpm build:rust

@@ -1,0 +1,4 @@
+{"id":0,"method":"initialize","params":{"clientInfo":{"name":"agent-rooms-spike","title":"Agent Rooms spike","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":1,"method":"thread/start","params":{"approvalPolicy":"never","cwd":"/Users/USER/apps/ai-chatrooms/.worktrees/spike-8-codex-lifecycle/spikes/target/tmp/tool-1796326052970","sandbox":"read-only"}}
+{"id":2,"method":"turn/start","params":{"effort":"low","input":[{"text":"Run the shell command `echo spike-tool-check` one time. Then reply with the word done.","text_elements":[],"type":"text"}],"threadId":"01a23d60-5489-7ac1-9136-3e3d0ca97fe2"}}

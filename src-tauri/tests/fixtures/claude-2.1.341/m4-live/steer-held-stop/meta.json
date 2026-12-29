@@ -1,0 +1,42 @@
+{
+  "cli": "claude",
+  "version": "2.1.341 (Claude Code)",
+  "recorded": "2026-12-15",
+  "what": "Issue #332 (the M4 live test, run 1): the agent `cleo` on Full auto (`bypassPermissions`), one long-lived process with `--include-partial-messages`. Turn 1: the first turn (reply `ready`). Turn 2: `Bash` `sleep 20`; the urgent message of the app as a steer (a user line with a `uuid`) while the command runs: `command_lifecycle` `queued`, then `started` after the `tool_result`, one `result` whose `user_message_uuids` lists the prompt and the steer, and a bus `send`. Turn 3: the `Bash` tool refuses `sleep 45` with a `tool_use_error` (\"Blocked: standalone sleep 45 ...\"); the agent sends a question with the bus; a steer comes after the last tool boundary (`queued`), the `result` of turn 3 does not list it, and the CLI starts it 1 ms later as turn 4 (`started`, a new `system/init`). The Stop turn of the test then interrupts turn 4: the reply to the interrupt is `{\"still_queued\":[],\"cancelled\":[]}`, the user text `[Request interrupted by user]`, `result` `error_during_execution`/`aborted_streaming` with `is_error: true` and `user_message_uuids` [the steer], then `command_lifecycle` `cancelled` for the steer (after its `started`).",
+  "program": "claude",
+  "args": [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--session-id",
+    "653a48fb-c42c-4523-b3a6-c25f2d8d5bfd",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "/TMP/aichatrooms-live-m4-uE3gor/core/scratch/01a27a8e-6689-72cc-9c46-e557892dfe1b/claude-63ace2d8-6bd6-412d-b5d3-f032856b8958/mcp.json",
+    "--allowedTools",
+    "mcp__room",
+    "--append-system-prompt-file",
+    "/TMP/aichatrooms-live-m4-uE3gor/core/scratch/01a27a8e-6689-72cc-9c46-e557892dfe1b/claude-63ace2d8-6bd6-412d-b5d3-f032856b8958/instructions.txt",
+    "--system-prompt-snapshot",
+    "off",
+    "--permission-mode",
+    "bypassPermissions",
+    "--permission-prompt-tool",
+    "stdio",
+    "--model",
+    "haiku",
+    "--effort",
+    "low"
+  ],
+  "launch": "The raw protocol of the live test `live_m4` (`m4_1_urgent_stop_approval_export_delete`), with the launch settings of the driver, model haiku, effort low. A wrapper copied stdout and stdin to files; the test filtered and scrubbed the copies (`live_m4.rs`, `live_common/filter.rs`, `live_common/record.rs`).",
+  "changes": [
+    "The temporary folders are `/TMP/...` and the home directory is `/HOME`. The values of the setup lists of the `initialize` reply and of `system/init` are `REMOVED`; the `get_context_usage` reply keeps only its key names.",
+    "`timeline.jsonl` is not recorded: the copy step built it from the acknowledgement of each input (a user line before its `queued` line, the interrupt before its reply, each other control request at once). It has no times."
+  ],
+  "stdin_lines": 9,
+  "stdout_lines": 157
+}

@@ -1,0 +1,181 @@
+/*
+ * The room settings (issue #228). It uses the tokens on :root and the classes
+ * primary, hint and field-error of src/styles.css. Each class here starts
+ * with "room-settings".
+ */
+
+.room-settings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.room-settings h2 {
+  font-size: 1rem;
+  margin: 0;
+}
+
+.room-settings h3 {
+  font-size: 0.93rem;
+  margin: 0;
+}
+
+.room-settings-plain {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.room-settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.room-settings-brief textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.room-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-3);
+}
+
+/* Each field of the grid has four rows: the label, the input, the hint and
+   the error. A subgrid shares the rows of a line of fields, so a label of
+   two lines (the time limit of M5) does not move its input out of line
+   with the other inputs of the line (review of PR #411). */
+.room-settings-grid > .room-settings-field {
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  row-gap: var(--space-1);
+  align-content: start;
+}
+
+.room-settings-grid > .room-settings-field > label {
+  align-self: end;
+}
+
+.room-settings-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.room-settings-untrusted {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * M4: the room actions, Export and Delete room (docs/design-m4.md, sections
+ * 8.2 and 8.3). Each class starts with "room-actions".
+ */
+.room-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.room-actions-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.room-actions-status {
+  flex-basis: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The modal layer: it lies over the whole window and takes the clicks. */
+.room-actions-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-3);
+  background: rgb(0 0 0 / 40%);
+}
+
+.room-actions-dialog {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(36rem, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.room-actions-dialog h2 {
+  font-size: 1rem;
+  margin: 0;
+}
+
+.room-actions-dialog p {
+  margin: 0;
+}
+
+.room-actions-warning {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+  background: var(--color-warning-bg);
+}
+
+.room-actions-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.room-actions-format {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.room-actions-paths {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+}
+
+.room-actions-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.room-actions-dialog-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.room-actions-danger {
+  color: var(--color-error);
+}
+
+.room-actions-limits {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+}

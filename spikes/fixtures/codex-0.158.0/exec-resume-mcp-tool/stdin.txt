@@ -1,0 +1,1 @@
+Call the tool `whoami` of the MCP server `bus`. Then reply with two values only: the text that the tool returned, and your name in this room.

@@ -1,0 +1,345 @@
+# AI Chatrooms
+
+Instructions for coding agents (Claude Code, Codex, and others) working in this repo.
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
+
+## What this is
+
+A desktop app where one person creates chat rooms, puts several AI coding agents in each, and lets them hand work to one another. The app starts and drives every agent itself through the vendor CLIs' headless protocols. The product name is AI Chatrooms. New code and configuration use the identifier `aichatrooms`, for example `AICHATROOMS_LIVE_TESTS`, `.aichatrooms/` and `aichatrooms bus-proxy`. The file name of the PRD and the code in `spikes/` keep the old name.
+
+The spec is `docs/PRD Agent Rooms — a desktop app for multi-agent chat rooms.md`. It is the source of truth. Read the relevant section before designing or building anything, and cite section numbers (for example "PRD 7.2") in commits and PR descriptions when a change implements one.
+
+## Current state
+
+Milestones M0 to M5 (PRD 13) are complete. The M3 "done when" passed with the live test `live_m3` on 12 December 2026 (`docs/drivers.md`, "The M3 live test (#285)", "The runs of 12 December 2026"). The live test `live_m5` gave the proof of M5 in three runs on 22 December 2026 (`docs/drivers.md`, "The M5 live test (#397)", "The three runs: summary"). The owner session before the first release ran on 22 and 23 December 2026 on the draft release 0.1.0 (`docs/drivers.md`, "The owner session before the first release", "The session of 22 and 23 December 2026: results"). With C1 of `live_m5`, its step 13 gave the live proof of sentence 3 of the M5 "done when" as the PRD words it (the user tells the moderator during the run). The session gave no live proof of the hold and the manual delivery in a room of an earlier version (the owner accepted `tests/m5_scenario.rs` alone for them on 23 December 2026), of the Replace from Codex to Claude Code, or of the timeline rows of an allowed message in the UI. On 24 December 2026 the owner closed #397 and the epic #378 (M5), and #33, #317 and the epic #30 (M4).
+
+The session found #439, #440 and #441. PR #443 fixed #439, and PR #445 fixed #440 and #441 (both merged on 23 December 2026). Issue #444 (the trust indicator was not shown in the screenshots of the session) is closed: PR #453 removed the two silent paths of the indicator. A folder that the app cannot read is now an error and not a missing folder, and a failed read shows "Repository trust unknown" in the room header. The cause in the owner session is not proven. PR #448 (#447) lets the user set each count guardrail to "No limit". Issue #454 (the limit of `docs/design.md`, section 4.5: a tool command in a new session can outlive its agent in the first 2 s) waits for a decision of the owner.
+
+What is left for the first release are the steps of the owner:
+
+1. Delete the old draft release `v0.1.0` before each new run that makes a draft. `gh release create` does not replace a draft, so a run makes a second one with the same name and tag. The draft of 25 December 2026 has no Linux files.
+2. Look by eye at a new draft release build: the fixes of #439, #440 and #441, and the steps of PR #453 for the trust state in the room header.
+3. Install the Windows preview by hand on a Windows 11 machine (added on 24 December 2026; `docs/windows.md`, "Not verified on Windows").
+4. Merge `develop` into `main`.
+5. Publish the release.
+
+The Linux preview needs no step of the owner: it ships with no start on a real Linux desktop (owner decision of 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
+
+The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (not `permission_prompt`: `docs/design-m3.md`, decision 2), routing and guardrails, worktrees, process cleanup, adopted sessions, the permission presets and the approvals tray, compaction, restart with handoff, Edit and Stop turn. The React UI has the New room wizard, templates, the members panel, the view "Agents" with the full output of each agent (`docs/design-agent-view.md`, sections 3 and 4; owner decision of 28 December 2026, #489), the approvals tray and the settings group "Defaults for new agents".
+
+- `src-tauri/` is the Rust core: a Tauri 2 app with its logic in the library crate `ai_chatrooms`. `main.rs` only calls `ai_chatrooms::run`. The modules follow the layout below.
+- `store/` opens SQLite in WAL mode in the data directory (see "Data directory" below) and runs the migrations in `src-tauri/migrations/` at start. It has one write connection and a read-only pool.
+- `state.rs` starts the core in a background task. Commands wait for it with `CoreState::ready`.
+- `src/` is the React UI. `src/core/` has the typed wrappers for commands and events. The UI calls the core only through them.
+- `src/bindings/` holds the TypeScript types that `ts-rs` generates from the Rust types. Do not edit them. `pnpm bindings` writes them, and CI fails when the committed files differ from the Rust types.
+
+Each milestone has an engineering design. Read the design of your milestone, and the earlier ones that it names, before you write code:
+
+| Milestone | Design | Issue drafts | Decisions of the owner |
+| --- | --- | --- | --- |
+| M1 | `docs/design.md`: the module map, the shared types, the driver trait, the store API, the actor layout and the UI boundary | | |
+| M2 | `docs/design-m2.md`: changes of the M1 contracts in its section 13 | | section 15 |
+| M3 | `docs/design-m3.md`: changes of the M1 and M2 contracts in its section 15, the PRD changes in its section 16 | `docs/design-m3-issues.md` | section 17 (PR #269) |
+| M4 | `docs/design-m4.md`: changes of the M1 to M3 contracts in its section 16, the PRD changes in its section 17 | `docs/design-m4-issues.md` (issues #313 to #333) | section 18 (13 and 14 December 2026, PR #312) |
+| M5 | `docs/design-m5.md`: the gate, one moderator in each room, the roster (with full prompts until issue #428; then descriptions, and full prompts for the moderator and on request), the agents UI; changes of the M1 to M4 contracts in its section 20, the PRD changes in its section 21 | `docs/design-m5-issues.md` | section 2.1 (15 December 2026, epic #378). The proposals of its section 2.2 and the open points of its section 22 wait for the owner, except the points that the owner decided (section 22) |
+
+Each later design adds to the earlier ones, and the earlier ones stay valid where the later one does not change them. In M4, decision 11 (update notices) is open, and no M4 issue depends on it. The M4 issues 0.1a (#313) and 0.1b (#314) put the M4 contracts in the code. A stub returns a `NotImplemented` error until the issue that owns its file builds it.
+
+The code blocks of each design are the contract between the issues of its milestone: change a contract only together with that document, in the same PR. Each issue lists the files that it owns. Do not edit a file that your issue does not own. The common rules of each M4 issue are at the top of `docs/design-m4-issues.md`, and of each M5 issue at the top of `docs/design-m5-issues.md`.
+
+The code of M5 is complete. Each room is a moderated room: a create needs a moderator, and the hub replaces the moderator but never removes it. The gate is always on: the hub, the store and the supervisor have no switch (issue 4.1 of M5 removed it; `docs/design-m5.md`, section 9.5). Each test room has a moderator, and a `FakeProvider` moderator allows each gate item by default. Only a room of an earlier version has no moderator: its agent-to-agent messages wait for the human. The PRD describes the app after M5. Each issue of `docs/design-m5-issues.md` that builds code is merged.
+
+The M0 spike code is in `spikes/`. It is throwaway and is not the application. `spikes/README.md` gives its build and test commands (`cargo build` and `cargo test` in `spikes/`). The spikes record their results in `docs/drivers.md`. Read "Summary for the drivers" in that file before you write driver code.
+
+The driver process model is decided (PRD 2, D11): one long-lived `codex app-server` process, and one long-lived `claude` process for each agent, with no Node sidecar.
+
+## Commands
+
+You need Node 24, pnpm 12 (the version is in `packageManager` in `package.json`) and the Tauri prerequisites for your OS. On Windows you also need Git for Windows (`docs/windows.md`, "What you need"). On Linux, CI installs the system packages in `.github/workflows/ci.yml`. The Rust version is in `rust-toolchain.toml`. rustup installs it, with `rustfmt` and `clippy`, at the first cargo command. The Tauri CLI is a dev dependency.
+
+Run each task through its pnpm script, from any directory: `pnpm --dir <worktree> <script>`, where `<worktree>` is the absolute path of your worktree (`.../.worktrees/<name>`), never the main checkout. pnpm runs each script in the root of the tree, so cargo always gets the toolchain of `rust-toolchain.toml` and the scripts get their paths right. Do not call cargo directly. A direct cargo command from another directory gets the default toolchain of rustup. When that toolchain has another version, the build fails with a message that names the right version. When it has the same version, the build works. A direct `cargo fmt` runs no build script, so it gets no such check.
+
+| Task | Command |
+| --- | --- |
+| Install | `pnpm --dir <worktree> install` |
+| All checks before a push | `pnpm --dir <worktree> check` |
+| Run the app (dev) | `pnpm --dir <worktree> dev:app` (a free port) |
+| Build the app bundle (macOS) | `pnpm --dir <worktree> bundle` |
+| Build the frontend | `pnpm --dir <worktree> build` (type check, then `vite build`) |
+| Type check | `pnpm --dir <worktree> typecheck` |
+| Lint and format check (Biome) | `pnpm --dir <worktree> lint` |
+| Format (Biome, writes files) | `pnpm --dir <worktree> format` |
+| Frontend tests (Vitest) | `pnpm --dir <worktree> test` |
+| Rust format check | `pnpm --dir <worktree> fmt:rust:check` |
+| Rust format (writes files) | `pnpm --dir <worktree> fmt:rust` |
+| Rust lint (clippy) | `pnpm --dir <worktree> lint:rust` |
+| Rust tests | `pnpm --dir <worktree> test:rust` |
+| Write the TypeScript bindings | `pnpm --dir <worktree> bindings` |
+| Build the Rust core | `pnpm --dir <worktree> build:rust` |
+| Make a migration file | `pnpm --dir <worktree> migration:new <name>` |
+
+`check` (`scripts/check.mjs`) runs in this order:
+
+1. Generate: `bindings` writes `src/bindings/`, so that each later step reads the current files.
+2. Verify: `typecheck`, `lint`, `test`, `fmt:rust:check`, `lint:rust`, `test:rust`.
+3. Guard: it fails when a verification step changed a file that git sees. It names each changed file.
+
+`bindings` builds the library crate of the Rust core with `cfg(test)` (`cargo test --lib`). A compile error in that code thus stops `check` at step 1, before the frontend steps. `src/bindings/` then keeps the last good files. A compile error in `src-tauri/tests/`, in `main.rs` or in `cfg(not(test))` code does not stop step 1: the first step that builds that code is `lint:rust`. To check the frontend while the Rust code does not compile, run `typecheck`, `lint` and `test` directly. `check` does not run `bundle` or `build`. CI runs them (below). Run `bundle` yourself when you change the Tauri configuration or add a UI dependency.
+
+Run `check` before each push, then commit each changed file, also in `src/bindings/`. When `check` exits 0 and you commit each changed file, the steps of `check:ci` pass. That is not all of CI: CI also builds the app (`bundle` on macOS, `build` and `build:rust` on Linux), and `check` does not. CI (`.github/workflows/ci.yml`) runs `pnpm check:ci` for each PR and each push to `develop`, on macOS and on Linux. It is the same sequence, but its first step is `bindings:check`, which fails when the bindings differ from the commit, and at the end the tree must be clean. Then the macOS job runs `bundle`, and the Linux job runs `build` and `build:rust`. Each cargo command in the scripts has `--locked`: commit `Cargo.lock` with each change of `Cargo.toml`. CI does not run the spike tests: some of them test the host and fail on the CI runners. The spikes keep their own commands (`spikes/README.md`).
+
+### Live tests
+
+The live tests (`src-tauri/tests/live_claude.rs`, `live_codex.rs`, `live_room.rs`, `live_m2.rs`, `live_m3.rs` and `live_m3_checks.rs`, in M4 `live_m4_checks.rs` and `live_m4.rs`, in M5 `live_m5_checks.rs` and `live_m5.rs`, and for the view of an agent `live_history_gaps.rs` and `live_thinking.rs`) run the real `claude` and `codex` CLIs. CI never runs them. Without `AICHATROOMS_LIVE_TESTS=1`, each live test prints "skipped" and starts no process. Run them only when the owner asks, one file at a time:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=<model ID> AICHATROOMS_LIVE_MODEL_CODEX=<model ID> \
+  pnpm --dir <worktree> test:rust --test live_claude -- --nocapture --test-threads=1
+```
+
+M5 (issue 4.1 of M5): each room of a live test of M1 to M4 that runs actors (`live_room`, `live_m2`, `live_m3`, `live_m4`) has a moderator on a `FakeProvider` (`src-tauri/tests/live_common/moderator.rs`). It starts no process, makes no real turn, and allows each message of an agent to another agent through the real bus. Its turns are not in the turn count of a test or in the turn budget of a room. The CLI check of its provider runs `/usr/bin/true`. A room of `live_common::Rig` and the room of `live_m4_checks` `l5` have no actors: their moderator never starts, and their tests send only to `human`. The M2 scenario (`m2_1_two_rooms_with_real_agents`) is retired: it fails at once, before any process, because its step 2 tests the M2 route of an agent moderator, which M5 removed. `live_m5` (issue 6.1 of M5, #397) runs real moderators through the product launch and replaces it.
+
+Use `--test live_codex` and `--test live_room` for two of the other files, or add a test name to run one test. The M2 live test (`live_m2`, issue #230) needs both model variables, and fails before it starts a process when one is missing:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  pnpm --dir <worktree> test:rust --test live_m2 -- --nocapture --test-threads=1
+```
+
+It stops at 40 real turns (a run on 10 December 2026 took 24). It writes scrubbed results to `src-tauri/target/tmp/live/live_m2-<unix seconds>/` (or to `AICHATROOMS_LIVE_OUT`, a new or empty folder): `results.md`, `records/` and `core-<test>.log`. The conditions:
+
+- Each CLI is installed and logged in with the subscription (`claude auth login`, `codex login` with ChatGPT). A test fails with a clear text when a CLI is missing, lacks a flag, or is not on the subscription login.
+- Each turn is real and counts against the subscription. A full run of the three M1 files is about 35 turns: `live_claude` 9, `live_codex` 7, `live_room` 12 to 20. `live_m2` is about 25 turns. Each test prints its count of turns.
+- `AICHATROOMS_LIVE_MODEL_<PROVIDER ID>` selects the model by an ID of `list_models` (each test prints the IDs). With no variable, the CLI uses its default model. The tests use the effort `low` when the model has it. Use the cheapest model.
+- Each test checks at the end that no process that it started is left, and that `~/.codex/config.toml` and the Claude Code settings files have the same size and modification time.
+
+The M3 live test (`live_m3`, issue #285) has six groups and a hard cap of 22 real turns (18 with no owner step). `AICHATROOMS_LIVE_M3_TEST_GROUPS` selects groups, a comma list of `adopt`, `context`, `approvals`, `handoff`, `stop` and `edit` (only an absent variable runs each group). The group `adopt` needs an owner step and three variables, and the group `edit` needs `AICHATROOMS_LIVE_MODEL_CLAUDE_EDIT`. `docs/drivers.md`, "The M3 live test (#285)", gives the owner step, the variables, the clean-up after the run and the budget of each group:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  AICHATROOMS_LIVE_MODEL_CLAUDE_EDIT=<a second Claude model ID> \
+  AICHATROOMS_LIVE_ADOPT_DIR=<folder> AICHATROOMS_LIVE_ADOPT_CLAUDE_SESSION=<ID> AICHATROOMS_LIVE_ADOPT_CODEX_SESSION=<ID> \
+  pnpm --dir <worktree> test:rust --test live_m3 -- --nocapture --test-threads=1
+```
+
+M4 has two live files (`docs/design-m4.md`, sections 15.2 and 15.3). Each one exists only after the issue that adds it merges. Run them only when the owner approves the run.
+
+- `live_m4_checks` (issue #315 adds `l1` and `l2`, issue #325 adds `l5`): the live checks of the steer and of the API-key route. `AICHATROOMS_LIVE_M4_GROUPS` selects groups, a comma list of `l1` (Claude steer), `l2` (Codex steer) and `l5`, by the rules of `live_common::groups` (only an absent variable runs each group). The cap of `l1` and `l2` together is 7 real turns and 1 compaction step. `l5` spends 2 turns on the owner's own API key, not on the subscription, and needs an owner step: run it only with the owner at the machine, and never print, log or write the key. `docs/drivers.md`, "M4 live checks (#315)", gives the details:
+
+  ```sh
+  AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+    AICHATROOMS_LIVE_M4_GROUPS=l1,l2 \
+    pnpm --dir <worktree> test:rust --test live_m4_checks -- --nocapture --test-threads=1
+  ```
+
+- `live_m4` (issue #332): the live test of the M4 "done when": one Claude agent and one Codex agent, an urgent message into the running turn of each, and the export in both formats. Hard cap 8 real turns (about 4 to 6):
+
+  ```sh
+  AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+    pnpm --dir <worktree> test:rust --test live_m4 -- --nocapture --test-threads=1
+  ```
+
+M5 has two live files (`docs/design-m5.md`, section 19.4). Each one exists only after the issue that adds it merges. Run them only when the owner approves the run. `live_m5_checks` (issue 0.2 of M5) has the groups `l1` to `l4` (`AICHATROOMS_LIVE_M5_GROUPS`) and a cap of 8 real turns: the launch of a moderator on each CLI, the helper agents of Codex, and a large card. The default run costs 8 planned turns, plus usually one helper request in the L3 control turn; a helper turn counts against the cap. The group `l3k` (each Codex key alone, 3 planned turns, plus a helper request for each key that is not sufficient alone) is not in the default run and needs its own run. `docs/drivers.md`, "M5 live checks (#382)", gives the plan and the pass criteria:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  pnpm --dir <worktree> test:rust --test live_m5_checks -- --nocapture --test-threads=1
+```
+
+`live_codex_trust` is the live check of the trust keys of Codex (`docs/windows.md`, "Codex and the trust of a folder"). It runs the real `codex app-server` with a new `CODEX_HOME` for each case. It makes no turn and uses no login, and it does not read or write `~/.codex`. Run it after each new Codex version on Windows:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_codex_trust -- --nocapture
+```
+
+`live_history_gaps` (#466) records the Codex plan and the text of a Claude Code subagent. It takes 2 real turns. `live_thinking` (#490) checks the `thinking` row of each CLI. It takes 4 real turns. `docs/drivers.md`, "History gaps (#466)" and "The thinking summary (#490)", gives the commands.
+
+`live_m5` (issue 6.1 of M5, #397) is the live test of the M5 "done when": the real core with a Claude agent, a Codex agent and a real moderator of each CLI (Replace in the middle of the room), with the live checks of #382 (L2.3), #415, #422 and PR #403. `AICHATROOMS_LIVE_M5_TEST_GROUPS` selects groups (`allow`, `refuse`, `sizes`, `replace`, `resume`, `helper`, `rev-sizes`, `export`). The default groups (`allow`, `refuse`, `replace`, `export`) plan 14 real turns, with a cap of 16 (the plan and a margin of 2). All groups together plan 22 real turns; with the margin that is over the cap of 20 that the owner heard, so such a run needs `AICHATROOMS_LIVE_M5_CAP` (at most 23) with the approval of the owner. The second run of #397 (`allow,replace,resume,helper,rev-sizes,export`) plans 17 real turns, with a cap of 19, and the third run (`allow,rev-sizes`) 7, with a cap of 9. The cap holds each delivery turn that the hub counts before it starts (the room turn budget); an unplanned turn that the hub does not count (a rate limit, a stop of the app) can pass it by at most 1, and the meter does not see a second request of a helper agent or a compaction. The agents and the moderators use the cheap model of `moderatorDefault` of `providers.json`; the model variables choose another model for an agent. Name the test in the command, so that the dry cases (`m5_dry_cases`, in CI) do not run after it. `docs/drivers.md`, "The M5 live test (#397)", gives the turns, the checks, the guarantee of the cap and the pass criteria:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 \
+  pnpm --dir <worktree> test:rust --test live_m5 m5_1_the_done_when -- --nocapture --test-threads=1
+```
+
+The group `control` of `live_m5` (#459, `src-tauri/tests/live_m5_control/mod.rs`) is the live test of the moderator control tools `read_turns`, `stop_turn`, `compact(keep)` and `restart`. It has its own rooms, so it runs alone (`AICHATROOMS_LIVE_M5_TEST_GROUPS=control`), and `AICHATROOMS_LIVE_M5_CAP` does not apply to it. Each case is one room with a moderator on one CLI and one agent on the other CLI: `claude-moderator` and `codex-moderator`. `AICHATROOMS_LIVE_M5_CONTROL_CASES` selects the cases (an absent variable runs both). One case plans 10 turn rows (4 of the moderator, 6 of the agent) and 1 compaction step of the agent, with a cap of 11 turn rows. The moderator and the agent use the model of the model variable of their CLI, else the cheap model of `moderatorDefault`, with the effort low. Run one case first:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_M5_TEST_GROUPS=control AICHATROOMS_LIVE_M5_CONTROL_CASES=claude-moderator \
+  pnpm --dir <worktree> test:rust --test live_m5 m5_1_the_done_when -- --nocapture --test-threads=1
+```
+
+The log filter is `RUST_LOG`, for example `RUST_LOG=ai_chatrooms=debug pnpm --dir <worktree> dev:app`. The default is `info`.
+
+### Data directory
+
+The core keeps its database in the data directory (`src-tauri/src/data_dir.rs`). The first match wins:
+
+1. `AICHATROOMS_DATA_DIR`, when it is set and not empty. It must be an absolute path.
+2. A debug build (`dev:app`, `tauri dev`, `tauri build --debug`): `.dev-data/` at the root of the worktree that the binary was built from. git ignores it.
+3. A release build: the app data directory of the OS for `dev.aichatrooms.app`. Only a release build opens the data of the user.
+
+Each worktree thus has its own database. The migrator is strict. The database does not open when it has a migration that your tree does not have (`VersionMissing`), or when you edited or renamed a migration after the app applied it (`VersionMismatch`, `VersionMissing`). To start again, delete `.dev-data/`. Tests use a temporary directory, never the data directory.
+
+### Generated files
+
+- The Rust build writes `src-tauri/permissions/autogenerated/`, `src-tauri/capabilities/commands.json` and `src-tauri/gen/` again at each build. git ignores them. Do not commit them.
+- `pnpm bindings` writes `src/bindings/`, and only that script does. It sets its own directory and ts-rs settings. Commit these files, because the frontend needs them without a Rust build. A plain `cargo test` writes its export into `src-tauri/bindings/`, which git ignores.
+
+### Parallel work
+
+Many branches add migrations, commands and events at the same time. These rules keep them from breaking each other:
+
+- **Migrations.** Run `pnpm --dir <worktree> migration:new <name>`. It makes `src-tauri/migrations/<YYYYMMDDHHMMSS>_<name>.sql` with the UTC time as the version, so two branches cannot take the same version. Only `0001_app_meta.sql` and `0002_m1_core.sql` have short versions. Do not edit a migration after it is merged into `develop`. Before the merge, you can rename your migration to a new timestamp. The migrator also applies a migration with a version lower than the last applied one, so branches can merge out of timestamp order. A new database applies the migrations in version order: if your migration needs one that is on `develop` with a later version, rename yours to a new timestamp. Tests fail on a duplicate version, a bad file name, or a reversible migration. The other migration rules are in the module documentation of `src-tauri/src/store/mod.rs`.
+- **Commands.** `src-tauri/src/command_list.rs` is the only list of Tauri commands. `build.rs` makes the permission of each command and grants it to the main window in the generated `capabilities/commands.json`. `commands.rs` registers the handler from the same list. Each command lives in the file of its area, `src-tauri/src/commands/<area>.rs`. Follow the steps at the top of `src-tauri/src/commands.rs`. To add a command, edit `command_list.rs`, the area file and `src/core/commands.ts`. For a new area, also add its two lines `mod <area>;` and `pub use <area>::*;` to `commands.rs`. Edit nothing else. A frontend test fails when `COMMANDS` in `src/core/commands.ts` differs from the list, or when the list is not one name on each line in alphabetical order.
+- **Bindings.** Give each payload type `#[cfg_attr(test, derive(ts_rs::TS), ts(export))]`, then run `pnpm --dir <worktree> bindings`. Each type has its own file in `src/bindings/`, so two branches do not edit the same file. No central list exists. The name of each exported type must be unique in the crate. The name is `ts(rename = "...")`, else the type-level `serde(rename = "...")`, else the Rust name. Do not use `export_to`. Put the derive in the form that the header of `src/core/bindings.test.ts` gives. A frontend test checks these rules and that `src/bindings/` holds one file for each exported type.
+- **Tests.** Do not write a value that the next migration, command or event changes as a literal in a test. Derive it from its one source: `store::MIGRATOR`, `commands::COMMAND_NAMES`, the generated bindings.
+- **Events.** A frontend test fails when `EVENTS` in `src/core/events.ts` differs from the constants in `src-tauri/src/events.rs`.
+- **Lists.** In `command_list.rs`, `COMMANDS` and `EVENTS`, keep one entry on each line, in alphabetical order. Then git can merge two additions in most cases.
+- **Dev runs.** `dev:app` takes the first free port from 1420 and passes it to Vite and Tauri. Each worktree has its own `.dev-data/`. Vite refuses a second dev server for the same directory, so run one dev run in each worktree. Two runs that start at the same moment can take the same port. Then the second one stops with a port error: start it again.
+
+### Rules for core code
+
+- Do not use `unwrap`, `expect` or `panic!` outside tests. Clippy denies them. Return `ai_chatrooms::Error`. A Tauri command returns `CommandError`.
+- Do not use the `sqlx::query!` macros. They need a database at build time. Use `sqlx::query` and `sqlx::query_as`.
+- `src-tauri/capabilities/main.json` holds the permissions that are not app commands. Grant only what the UI uses. A test fails when it grants an app command.
+- The bundle uses a strict content security policy with no inline styles. A dev run uses `devCsp`, which permits inline styles for Vite. A UI library that adds a `<style>` element thus works in a dev run and fails in the bundle. Test each new UI dependency with `pnpm --dir <worktree> bundle`.
+- A startup step that waits for something outside the core must have its own time limit. Commands wait until the startup ends.
+- The product name is in one place: `productName` in `src-tauri/tauri.conf.json`. The window title and the UI read it from there.
+
+## Stack
+
+The providers are Claude Code and Codex only. Gemini CLI and the generic ACP driver are deferred (PRD 5, "Deferred: Gemini CLI and ACP"). External members are deferred until after v1 (PRD 6.5). Do not build or test them.
+
+Tauri 2, Rust core on tokio, SQLite via `sqlx` (WAL mode), `axum`, `rmcp` for the MCP server, React and TypeScript frontend. Verify current crate versions before pinning.
+
+macOS is the first release target. Native Windows builds and runs from 23 December 2026 (owner request, PR #446); `docs/windows.md` gives its design, its limits and its test status. The first release ships for macOS and, as a preview, for Windows on x64 (owner decision of 24 December 2026): the release workflow builds an unsigned NSIS installer (`docs/windows.md`, "The release build"). The owner ran the app by hand on Windows with both real CLIs (owner statement of 28 December 2026). No M0 spike and no live test of M1 to M5 ran on Windows, and `docs/windows.md`, "Not verified on Windows", lists the limits of the preview. The open follow-ups of PR #446 are #450, #451, #452 and #456. The first release also ships for Linux on x64 as a preview (owner decision of 28 December 2026): a Debian package and an AppImage, built on Ubuntu 22.04 (`docs/design-m4.md`, section 11.5). No M0 spike, no live test and no other run with a real CLI ran on Linux. The launch environment `wsl:<distro>` stays deferred (PRD 5, "Deferred: Windows and WSL"). v1 uses only the `native` launch environment. Do not write platform-specific code where a portable option exists. Where paths, signals or process handling must be platform-specific, keep that code in `process/platform.rs` and its system files `process/platform/unix.rs` and `process/platform/windows.rs`: each system file gives the same public functions.
+
+Layout (PRD 5; the M4 modules from `docs/design-m4.md`, section 2):
+
+```
+src-tauri/
+  providers.json  the built-in provider catalog (M4): data only, no flag, no route variable
+src-tauri/src/
+  hub/          rooms, routing, guardrails
+  supervisor/   member actor, state machine, turn queue
+  drivers/      mod.rs (trait), fake.rs, claude/, codex/
+  bus_mcp/      MCP server and tool handlers
+  store/        migrations, queries
+  model/        shared types
+  cli_env/      login-shell probe, CLI discovery, provider status, the route of each provider
+  process/      start and stop of child processes, watchdog, startup sweep; platform.rs and platform/ hold all platform-specific code
+  worktree/     git worktrees of the agents (M2)
+  catalog/      reads and checks providers.json (M4)
+  notify/       desktop notifications (M4)
+  export/       room export as Markdown or JSON (M4)
+  commands.rs   Tauri commands
+  events.rs     Tauri event payloads
+  state.rs      startup, recovery, shutdown
+  error.rs      Error and CommandError
+  data_dir.rs   the data directory rule
+  logging.rs    tracing setup
+  command_list.rs  the one list of Tauri commands
+src/            React UI
+```
+
+## Vocabulary
+
+Use the terms from PRD 3 with exactly their meanings, in code and in prose: room, member, agent, moderator, supervisor, hub, driver, session, turn, delivery, bus tools, protocol card, external member, and from M5: gate, gate decision, decision notice. Use the qualified names (`docs/design-m5.md`, section 1.2): "gate" is not the claim checks of the hub (`ClaimGate`) and not `EventGate` of the UI, a "gate decision" is not a decision of the owner or the answer to a permission request, and a "decision notice" is not a timeline notice.
+
+The two that get confused: the **moderator** is an LLM agent the user configures. The **supervisor** is Rust code in the app and is not an LLM.
+
+## Rules the code must keep
+
+- A message is committed to SQLite before any delivery for it is attempted.
+- All hub mutations go through one channel to one task. No other code writes messages, deliveries or routing rows.
+- The supervisor is the only code that calls a driver. A member runs one turn at a time. The supervisor enforces this itself: neither CLI refuses a second turn (PRD 7.4).
+- Provider names stay out of `hub/`, `supervisor/`, `bus_mcp/`, `store/`, `model/`, `worktree/`, `catalog/`, `notify/` and `export/`. From issue #314, they also stay out of `src/features/` and `src/state/` of the UI: a frontend test checks it, with an allow list for the files that still have such text until issue #329 moves the text to the catalog. Anything provider-specific belongs in `drivers/` or `providers.json`. Model names never go in Rust source. `providers.json` holds data only: no flag that a driver passes, no route variable and no rule that weakens a safety check (`docs/design-m4.md`, sections 2 and 5.1).
+- No Tauri command takes from the UI the path of a file that the core writes (an export) or starts as a program (a CLI). The core opens the file panel for such a path itself, and the webview gets no dialog, opener or notification permission (`docs/design-m4.md`, sections 2 and 6.5).
+- The hub never waits for the supervisor. A command that needs both calls the supervisor first and the hub after it (`docs/design-m4.md`, section 8.3): an actor that stops can need the hub, so a wait in the hub task could lock both.
+- `from` on a message is always derived from the member token. No tool accepts a sender name.
+- The UI holds no source of truth. It renders state from the core and sends user actions.
+- On startup, every delivery left `in_turn` is reset to `pending`, with three exceptions. A delivery at its last attempt goes to `failed` (`docs/design.md`, section 3.3). A delivery of a removed member goes to `failed` with no attempt (`docs/design-m2.md`, sections 4.2 and 5.7). A `needs_routing` delivery of a decided message goes to `done` with no attempt (`docs/design-m2.md`, section 5.4).
+- A program that is not a part of the app gets no variable and no folder of the package of the app. An AppImage changes the environment of the app: take the base environment of a child from `platform::environment_for_programs`, and start the login shell through `process/launcher.rs`. Never pass `std::env::vars_os` to a child (PRD 5, "Linux").
+- Child processes die with the core, also when the core crashes. Each child process starts and stops through `process/`. A kill of a process group is not sufficient: use the stop procedure, the watchdog and the startup sweep of PRD 5, "Process cleanup". Platform-specific process code and `unsafe` stay in `process/platform.rs` and the system files in `process/platform/`. On Windows the group of a child is a job object, and no graceful signal exists (`docs/windows.md`). The core never starts a program through a command interpreter (`cmd.exe`): `platform::program_command` gives the real program of a file, or the file does not start. The helpers of the tests in the platform files have the cargo feature `test-support`, which only the tests turn on. The exceptions are the counting global allocators of the three memory test crates `src-tauri/tests/claude_line_memory.rs`, `src-tauri/tests/codex_queue_memory.rs` and `src-tauri/tests/codex_line_memory.rs`, which count allocations in tests only. The orchestrator accepted these exceptions for PR #124, PR #128 and issue #145; the owner has not decided them yet. No other file may have `unsafe`.
+- The app stores no credentials and does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
+- Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default. An API key is used only when the user turned on "Use my API key" for that provider, and only when the provider has no subscription login. When the user turns it off, no new turn runs on the key (`docs/design-m4.md`, section 6.3, decision 1). A missing key is an error only when there is also no login. A login that the user must renew is a separate state with its own message (PRD 5, "Agent process environment", (e)).
+- Never launch Claude with `--bare` (PRD 6.2).
+- An agent reaches the bus MCP server and no other MCP server, on each preset. Claude Code: `--strict-mcp-config` on each start. Codex: disable each configured server by name and set `features.apps: false`, then check that only the bus started (PRD 12).
+- A driver sends the full launch settings on each start and each resume: MCP configuration, bus tool allowance, protocol card, permission preset, model and effort. The session of a CLI does not store them (PRD 6.2).
+- The bus URL holds the member token. It never goes in the arguments of a process or in a log (PRD 9, PRD 12).
+- A driver never logs the CLI outputs in the "Never log" list of `docs/drivers.md` above debug level, and never posts the compaction summary of a CLI to a room (PRD 12).
+- A driver judges a Claude turn by `terminal_reason`, then `is_error`, then `subtype`. It never uses the exit code alone (PRD 6.1).
+- A stop of a turn also cancels each steered message that has not started (PRD 6.1).
+- The app keeps each "Always allow" rule itself. The app never writes to the settings files of the user or of a CLI (PRD 4, F6, PRD 12).
+- The user decides in the app, for each repository, if the CLIs load its settings files (issue #370; `docs/design-m4.md`, section 20). The default is "not trusted". The record of the app is the only rule: do not read the trust of a CLI to widen it, and do not write a trust to the files of a CLI. A driver gets the trust in the launch settings on each start and resume. For a repository that is not trusted, Claude Code starts with `--setting-sources user`, and Codex gets `untrusted` for the working directory and each folder above it, on each preset (also Full auto). Codex compares these folders as text: on Windows the driver sends each spelling that Codex looks up (`docs/windows.md`, "Codex and the trust of a folder").
+- The user settings of Claude Code (`~/.claude/settings.json`) apply to the agents on each preset, with their allow and deny rules. The project files that a repository can commit (`.claude/settings.json`, `.claude/settings.local.json`) load only when the user trusts the repository. In `-p` mode Claude Code then uses their hooks, `env` and helpers, and the allow rules of an untracked `.claude/settings.local.json`; the allow rules of `.claude/settings.json` only when the user also accepted the trust dialog of Claude Code for the folder (the app never writes that). An allow rule that applies lets an agent on Ask or Edit in worktree act with no request (`docs/design-m3.md`, decision 10). The help of the preset select and the docs say: "Allow rules in your Claude settings also apply. A repository that you trust loads its hooks, `CLAUDE.md`, skills and output styles, and the allow rules of an untracked `.claude/settings.local.json`; the allow rules of its `.claude/settings.json` do not apply unless you also trusted the folder in Claude Code itself." (PRD 6.4).
+- Never start a member in the plan mode of Claude Code. Plan mode refuses the bus tools (PRD 6.2).
+- The default permission preset for a new agent is "Edit in worktree", but for the moderator (M5: always Ask, with each request denied, PRD 6.4). The user can change the default in the settings (PRD 6.4, PRD 11.8). The interim rule of M1 and M2 ("each agent runs on Full auto", PRD 13, M1; `docs/design-m2.md`, decision 1) ends with M3. M3 adds the approvals tray, and the hub writes the preset of the agent form (`docs/design-m3.md`, section 7.1). Agents of M1 and M2 rooms keep Full auto, and each room with such an agent gets one notice in the timeline (`docs/design-m3.md`, decision 8). Do not change their preset in a migration.
+- The preset "Full auto" runs an agent with the safety checks of its CLI off. It must be available for each agent, and the UI must show it (PRD 6.4).
+- Database changes are migrations from day one. Do not edit or rename a migration after it is merged into `develop`. Add a new one ("Parallel work" above).
+
+The rules of M5 (`docs/design-m5.md`):
+
+- No delivery of a message of an agent to another agent exists without a gate decision: an allow or a redirect of the moderator, or an action of the human. The human is not gated (PRD 7.2).
+- The hub decides each gate rule from stored rows. No gate rule needs the UI, the supervisor or a driver, and the supervisor does not know the gate.
+- A gate decision, its decision notice to the sender and its deliveries are one transaction, with the decision notice first. Each redirect and each refusal has a decision notice, also one of the human with no reason. A message has at most one gate decision. Nobody changes the body of a message (PRD 7.3).
+- The return of an undecided gate delivery and the change of its message to `needs_human` are one transaction, in `finish_inputs`, in `recover` and at the time limit. Do not write the re-flag or the escalation after the commit of the finish (`docs/design-m5.md`, section 4.3).
+- Each room has exactly one moderator. The hub enforces it: a create needs one, and the moderator is replaced, never removed. Only a room of an earlier version has none, and it holds each agent-to-agent message for the human (PRD 4, F1 and F2).
+- The moderator does no repository work: no worktree, an empty folder of the app that is never trusted, the preset Ask, and the supervisor denies each of its permission requests with no tray row, before the "Always allow" rules (PRD 6.4). The supervisor decides this by `is_moderator` only, never by `cwd` or `worktree_path`.
+- No migration changes the row of a moderator of an earlier version. The hub replaces such a moderator at the first start of its room on M5, with the same provider, model, effort and prompt and a new session. The app never deletes its worktree (`docs/design-m5.md`, section 13.6).
+- A session that was replaced decides nothing: the hub refuses its claims, its gate decisions and its messages by the stored `replace_count` of the member and of its open session, and the supervisor revokes its bus token before it stops it. A replace never resets an `in_turn` gate delivery: that row returns through the finish of the old turn. The manager stops the old actor with `end_session: false` and starts the new actor only after the old one ended; the start of the new actor ends the old session row (`docs/design-m5.md`, section 10.2).
+- The roster of each agent holds the name, the role and the description of each other agent, as quoted strings. Only the roster of the moderator also holds the full prompt of each other agent, between fence lines with a random marker; an agent reads them with `members(prompts: true)` (owner decision of 2026-12-22, issue #428). Never cut a prompt or a description: the hub refuses an edit over the limit (PRD 8.3).
+- The helper-agent tools of Codex are off for each member, on each preset. When a helper agent still starts, the driver stops the turn and the Codex process. This is a stop of the app (`DriverEvent::StoppedByApp`): it counts no attempt for a delivery and uses no automatic restart of another member (PRD 6.2, PRD 12).
+- A message of the human is never a gate item, and no decision notice goes to the human (PRD 7.2).
+
+## Process
+
+- Build milestones in order. Do not start one until the previous one meets its "done when" test (PRD 13).
+- M0 spikes are throwaway. Their job is to replace every *verify* in PRD 5 and 6.2 with a tested answer.
+- Where `docs/drivers.md` says "not tested", write a live test before you depend on the behaviour.
+- When a vendor protocol differs from PRD 6.2, follow the vendor's current documentation and record the difference in `docs/drivers.md`. Vendor protocols change often, so check the docs instead of relying on memory.
+- Stop and ask the owner before building on an open question in PRD 2. On 2026-12-14 one question is open: the update notices (`docs/design-m4.md`, section 11.4, decision 11). No M4 issue depends on it. The proposals and the open points of `docs/design-m5.md` (sections 2.2 and 22) wait for the owner, except the points that section 22 marks as decided: build each one as written, and tell the owner before you change one. A PRD rule with the mark "(proposed)" is a recommendation: build it as written, and tell the owner before you change it.
+- `docs/reference/vibe-code/` holds lessons from the owner's earlier app. Read it before you work on a driver, on process handling or on the Tauri shell. It is evidence, not a spec.
+- If the PRD is wrong or incomplete, say so and propose the change. Do not silently diverge from it.
+
+## Tests
+
+- Hub and supervisor tests use a scripted `FakeDriver`. No unit test may need a real CLI.
+- Every routing rule in PRD 7.2 and every guardrail in PRD 7.5 has a unit test.
+- A property test covers interleaved sends, turn completions and simulated crashes: `seq` has no gaps, and every delivery ends `done` or `failed`.
+- M5 (`docs/design-m5.md`, sections 19.1 and 19.2): the property test also covers gated sends, each decision, a moderator that cannot run, a replace of the moderator and a crash at each point. It proves that no delivery of a message of an agent to another agent exists without an allow, a redirect or an action of the human, that each message at the gate ends decided, that each redirect and each refusal has its decision notice, and that a session that was replaced changes nothing. `tests/hub_property.rs` has one model of the gate: issue 4.1 of M5 builds it for the M1 to M4 models, and issue 5.2 extends it. Do not add a second one. A `FakeProvider` moderator allows each message by default, so a test of another subject does not script the gate.
+- The properties in `tests::property` of `supervisor/machine/mod.rs` (the supervisor state machine) run 10 000 cases each, about 1 s in CI. For a long local run, set `MACHINE_PROPERTY_CASES=<count>`, for example `MACHINE_PROPERTY_CASES=200000 pnpm --dir <worktree> test:rust --lib supervisor::machine::tests::property`. Do not lower the default in a commit: the rare interleavings come only at a high count.
+- Tests against real CLIs run only when `AICHATROOMS_LIVE_TESTS=1`.
+- Driver parser tests replay recorded CLI output from `src-tauri/tests/fixtures/`. A missing fixture for a tested CLI version fails the test.
+
+## Writing style
+
+Write prose in ASD-STE100 Simplified Technical English. This applies to documentation, code comments, commit messages, PR descriptions and messages to the owner. Strict compliance is not required. Aim for about 80%:
+
+- Use short sentences. One instruction or one idea per sentence.
+- Use the active voice and the simple present tense where possible.
+- Use one word for one meaning, and use the same word each time. The terms in "Vocabulary" above are the approved technical names.
+- Prefer simple, common words. Do not use idioms or slang.
+- Write instructions as commands ("Run the tests", not "The tests should be run").
+
+Clarity and accuracy come first. Break an STE rule when the rule makes the text less clear.
+
+## Git and worktrees
+
+- `main` is the release branch. `develop` is the integration branch.
+- Do all work in a git worktree in `.worktrees/`, on its own branch. Never work in the root project directory. Never commit directly to `develop` or `main`.
+- Create the worktree from `develop`: `git worktree add .worktrees/<name> -b <branch> develop`. Then make every edit and run every command inside that worktree.
+- `.worktrees/` is ignored by git. Do not commit anything from the root that points into it.
+- Commit or push only when asked.
+- A PR that completes an issue says `Closes #N` in its description. Repeat the keyword before every issue number (`Closes #1, closes #2`). GitHub closes only the first issue otherwise.
+
+### Disk space
+
+Each worktree has its own Rust build folder (`src-tauri/target/`, and `spikes/target/` for the spikes). One build folder can grow to more than 10 GB. With many worktrees, the disk becomes full and every build fails.
+
+- After a PR merges, remove its worktree and its local branch: `git worktree remove .worktrees/<name>`, then `git branch -D <branch>`. Do not keep a worktree for later reference.
+- Keep at most one worktree for each running agent. Before you make a new worktree, remove your old one.
+- Do not set `CARGO_TARGET_DIR` to a folder outside your worktree, and do not share a build folder between worktrees. Cargo locks its build folder, so parallel builds would wait for each other.
+- Before you start several agents, check the free space (`df -h`). Below 60 GB, remove the worktrees that you no longer need. Below 20 GB, stop and ask the owner.
+- If a build fails with "No space left on device", stop and report it. Do not delete files outside your own worktree to make space.
+- The dev profile in `src-tauri/Cargo.toml` builds the dependencies with no debug info and keeps line tables for this crate. Do not turn full debug info back on in a commit.

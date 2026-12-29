@@ -1,0 +1,17 @@
+{
+  "cli": "claude",
+  "version": "2.1.335 (Claude Code)",
+  "recorded": "2026-12-09",
+  "what": "Issue #201: the race of a prompt and a turn that the CLI starts by itself. The first prompt starts `sleep 6` with the Bash tool and `run_in_background: true`, and ends. When the task ends (`system/task_updated`, `system/task_notification`, `system/background_tasks_changed`), the driver writes the second prompt at once. The CLI sends `command_lifecycle queued` for it, then the `system/init` of its own turn, which has no user message and ends with a `result` with no `user_message_uuids`. Then `command_lifecycle started` of the prompt, the `system/init` of the turn of the prompt, and its `result` with the `uuid` of the prompt in `user_message_uuids`.",
+  "program": "claude",
+  "launch": "The Claude driver of the live test harness of issue #76 (PR #193, before #195), with `--model haiku` and `--effort low`. A throwaway live test wrote the second prompt when the `system/task_updated` line was in the record of stdout. Three model turns.",
+  "changes": [
+    "The two control replies before the turn (`initialize`, `mcp_status`) are removed: they hold facts of the account.",
+    "The `rate_limit_event` line is removed: it holds facts of the account.",
+    "Each UUID is replaced by `00000000-0000-4000-8000-<n>`, in the order of its first use. The `msg_`, `req_` and `toolu_` IDs and the task and run IDs are replaced in the same way.",
+    "The home directory is `<home>`. The temporary working directory is `/private/tmp/aichatrooms-live-fixture`. The user ID and the process ID in two paths are `<uid>` and `<pid>`.",
+    "`stdin.jsonl` holds the two user messages with the texts of the test and the replaced UUIDs. `timeline.jsonl` puts the second message after stdout line 33: the record held 33 lines (after the removals) when the driver wrote it."
+  ],
+  "stdin_lines": 2,
+  "stdout_lines": 59
+}

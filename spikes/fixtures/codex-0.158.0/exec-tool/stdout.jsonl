@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a23d60-6ec3-7071-8b05-df2ed25effde"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll run the command once.\n"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'echo spike-tool-check'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc 'echo spike-tool-check'","aggregated_output":"spike-tool-check\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"done"}}
+{"type":"turn.completed","usage":{"input_tokens":28500,"cached_input_tokens":26240,"cache_write_input_tokens":0,"output_tokens":43,"reasoning_output_tokens":0}}

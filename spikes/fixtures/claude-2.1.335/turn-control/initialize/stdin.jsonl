@@ -1,0 +1,2 @@
+{"request":{"subtype":"initialize"},"request_id":"spike5-1","type":"control_request"}
+{"request":{"subtype":"get_settings"},"request_id":"spike5-2","type":"control_request"}
