@@ -72,6 +72,10 @@ export class FakeAgentCore {
   readonly eventReads: [string, number | null, number | null, number | null][] = [];
   /** When set, `read_room_events` rejects with this reason. */
   eventsFailure: unknown = null;
+  /** #493: the member of each `send_open_part`. It does not wait. */
+  readonly openPartAsks: string[] = [];
+  /** #493: runs at each `send_open_part`: a test sends the open part here. */
+  onOpenPart: () => void = () => {};
 
   readonly api: AgentViewApi = {
     onCoreEvent: (handler) => {
@@ -93,6 +97,10 @@ export class FakeAgentCore {
       if (afterId !== null) return sorted.filter((event) => event.id > afterId).slice(0, max);
       const below = beforeId === null ? sorted : sorted.filter((event) => event.id < beforeId);
       return below.slice(Math.max(0, below.length - max));
+    },
+    sendOpenPart: async (memberId) => {
+      this.openPartAsks.push(memberId);
+      this.onOpenPart();
     },
   };
 

@@ -59,6 +59,7 @@ command_list! {
     revoke_approval_rule,
     room_template,
     save_template,
+    send_open_part,
     send_test_notification,
     set_agent_defaults,
     set_api_key_fallback,

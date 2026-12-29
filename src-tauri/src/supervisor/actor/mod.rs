@@ -154,8 +154,8 @@ use crate::hub::{Claim, HubHandle, ItemRouting, RosterEntry, TurnItem};
 use crate::model::{
     ActivityEvent, ActivityKind, CatchUpKind, ContextRevs, FirstTurnKind, HoldReason, InputId,
     Member, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
-    PermissionPreset, ProviderId, RepoTrust, Room, RoomId, Route, SessionId, SessionOrigin,
-    SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger, UnixMillis,
+    OPEN_PART_MAX_BYTES, PermissionPreset, ProviderId, RepoTrust, Room, RoomId, Route, SessionId,
+    SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger, UnixMillis,
 };
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
@@ -856,7 +856,8 @@ fn answer_with_no_machine(command: MemberCommand) -> Option<MemberCommand> {
         MemberCommand::Answer { reply, .. }
         | MemberCommand::Context { reply, .. }
         | MemberCommand::StopTurn { reply, .. }
-        | MemberCommand::StartFresh { reply } => {
+        | MemberCommand::StartFresh { reply }
+        | MemberCommand::SendOpenPart { reply } => {
             let _ = reply.send(Err(SupervisorError::NotRunning));
             None
         }
@@ -1340,6 +1341,11 @@ impl Actor {
             MemberCommand::StartFresh { reply } => {
                 self.command_replies.push_back(reply);
                 self.ready.push_back(Input::StartFresh);
+            }
+            // #493: no input of the machine. It changes no state.
+            MemberCommand::SendOpenPart { reply } => {
+                self.send_open_part();
+                let _ = reply.send(Ok(()));
             }
             MemberCommand::RulesChanged => {
                 let rules = approval::rules(&self.ctx.store, &self.member).await;
@@ -2809,7 +2815,52 @@ impl Actor {
             tool: activity.tool,
             ok: activity.ok,
             stop: activity.stop,
+            whole: activity.whole,
+            skipped: activity.skipped,
         }));
+    }
+
+    /// #493 (`docs/design-agent-view.md`, section 4.2): sends the open part of
+    /// the agent from its start, as one activity with `whole`. The joined text
+    /// that waits is not in it: that text goes out later, as at each time. So
+    /// `whole` and the activities after it give each character one time.
+    fn send_open_part(&mut self) {
+        let (kind, (turn, text)) = match (&self.text, &self.thinking) {
+            (Some(open), _) => (ActivityKind::Text, open),
+            (None, Some(open)) => (ActivityKind::Thinking, open),
+            (None, None) => return,
+        };
+        // The text that waits is the end of the open part.
+        let waits = self
+            .activity
+            .as_ref()
+            .filter(|open| open.kind == kind && open.turn == *turn)
+            .map_or(0, |open| open.text.len());
+        let sent = text
+            .len()
+            .checked_sub(waits)
+            .and_then(|end| text.get(..end))
+            .unwrap_or_default();
+        if sent.is_empty() {
+            return;
+        }
+        // At most the last `OPEN_PART_MAX_BYTES`, cut at a character. The
+        // redaction comes first, so that the cut cannot split a token.
+        let sent = self.ctx.bus.redact(sent);
+        let mut start = sent.len().saturating_sub(OPEN_PART_MAX_BYTES);
+        while !sent.is_char_boundary(start) {
+            start += 1;
+        }
+        let (cut, kept) = sent.split_at(start);
+        let skipped = (!cut.is_empty())
+            .then(|| u32::try_from(cut.encode_utf16().count()).unwrap_or(u32::MAX));
+        let activity = Activity {
+            text: Some(kept.to_owned()),
+            whole: true,
+            skipped,
+            ..Activity::default()
+        };
+        self.send_activity(Some(turn.clone()), kind, activity);
     }
 }
 
@@ -2846,6 +2897,9 @@ struct Activity {
     tool: Option<String>,
     ok: Option<bool>,
     stop: Option<StopReason>,
+    whole: bool,
+    /// #493: with `whole`, the count of the first characters that are cut.
+    skipped: Option<u32>,
 }
 
 /// The work of a launch before `start` or `resume`.
