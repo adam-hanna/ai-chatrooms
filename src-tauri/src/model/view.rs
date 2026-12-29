@@ -720,6 +720,12 @@ pub struct ActivityEvent {
     pub ok: Option<bool>,
     /// The stop reason of `TurnCompleted`.
     pub stop: Option<StopReason>,
+    /// #493: `text` is the text of the open part from its start, up to the
+    /// last activity before this one. It repeats that text: a reader puts it
+    /// in the place of the live text that it has. Only `send_open_part` gives
+    /// it (`docs/design-agent-view.md`, section 4.2).
+    #[serde(default)]
+    pub whole: bool,
 }
 
 /// Is the CLI of a provider installed?

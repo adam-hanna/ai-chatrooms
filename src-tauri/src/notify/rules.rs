@@ -1380,6 +1380,7 @@ mod tests {
             tool: None,
             ok: None,
             stop: None,
+            whole: false,
         });
         assert_eq!(Signal::from_event(&activity), None);
         let approval = UiEvent::ApprovalChanged(ApprovalView {

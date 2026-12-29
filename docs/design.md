@@ -1625,7 +1625,8 @@ type PostReceipt  = { seq: number; deliveredTo: string[];                       
 type ActivityEvent = { roomId: string; memberId: string; turnId: string | null;
                        kind: ActivityKind;   // "turn_started" | "text" | "tool_call" | "tool_result" | "turn_completed" | "error" | "plan" (#459, issue 5) | "thinking" (#490)
                        text: string | null; tool: string | null; ok: boolean | null;
-                       stop: StopReason | null };
+                       stop: StopReason | null;
+                       whole: boolean };     // #493: `text` is the open part from its start; replace, do not append
 
 type ProviderStatus = { id: string; displayName: string;
                         install: ProviderInstall;  // { state: "installed"; path: string; version: string }

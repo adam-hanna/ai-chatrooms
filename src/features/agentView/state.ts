@@ -27,6 +27,11 @@
 // - A read that gives a new row before other rows (an older part) does not
 //   clear an open tail: the tail is the text of a later part.
 // - A summary with no visible character has no row. Its tail clears at the seal.
+// - An activity with `whole` (#493) has the text of the open part from its
+//   start: it takes the place of the open tail. The core sends it when the view
+//   asks (`controller.ts`), in the order of the other activities: the text
+//   before it is in it, and the text after it is not. The view drops it when a
+//   read gave the row of that part first.
 // - A `text` row with `parent` is the text of a subagent (#459, issue 5
 //   (c)). It has no activity and is not in a tail, so these rules ignore
 //   it. The supervisor writes a `plan` row with the activity `plan`, which
@@ -499,17 +504,23 @@ function afterMerge(state: HistoryState, merged: Merged, seq: number): HistorySt
   return { ...state, turns: merged.turns, liveTails, storedPart, unseen };
 }
 
+/** #493: tells if the last row of the turn is the part that starts with `text`. */
+function isStored(turn: TranscriptTurn | undefined, kind: PartKind, text: string): boolean {
+  const last = turn?.events.filter((event) => !isSubagentText(event)).at(-1);
+  const part = last === undefined ? null : partOf(last);
+  return part?.kind === kind && part.text.startsWith(text);
+}
+
 /** The state after the `text` or the `thinking` activity `event`. */
-function afterPart(
-  state: HistoryState,
-  kind: PartKind,
-  turnId: string | null,
-  text: string | null,
-): HistoryState {
+function afterPart(state: HistoryState, kind: PartKind, event: ActivityEvent): HistoryState {
+  const { turnId, text, whole } = event;
   if (turnId === null || text === null || text.length === 0) return state;
-  const ended = state.turns.find((turn) => turn.id === turnId)?.endedAt;
-  if (ended !== undefined && ended !== null) return state;
+  const turn = state.turns.find((item) => item.id === turnId);
+  if (turn !== undefined && turn.endedAt !== null) return state;
+  if (whole && isStored(turn, kind, text)) return state;
   let { activitySeq, storedPart } = state;
+  // The core has this part open: it is not the part of a stored row.
+  if (whole) storedPart = null;
   let tails = state.liveTails.filter((tail) => tail.turnId === turnId);
   let open = tails.at(-1);
   if (open?.sealedAt !== null) open = undefined;
@@ -525,7 +536,10 @@ function afterPart(
   tails =
     open === undefined
       ? [...tails, { turnId, kind, text, sealedAt: null, skipped: 0 }]
-      : [...tails.slice(0, -1), { ...open, text: open.text + text }];
+      : [
+          ...tails.slice(0, -1),
+          whole ? { ...open, text, skipped: 0 } : { ...open, text: open.text + text },
+        ];
   return { ...state, activitySeq, storedPart, liveTails: boundTails(tails) };
 }
 
@@ -570,7 +584,7 @@ export function reduceHistory(state: HistoryState, action: HistoryAction): Histo
       const event = action.activity;
       if (event.memberId !== state.memberId) return state;
       if (event.kind === "text" || event.kind === "thinking") {
-        return afterPart(state, event.kind, event.turnId, event.text);
+        return afterPart(state, event.kind, event);
       }
       // The part before this activity is in the store.
       const activitySeq = state.activitySeq + 1;

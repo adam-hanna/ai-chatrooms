@@ -102,7 +102,8 @@ fn refuse(command: MemberCommand, error: SupervisorError) {
         MemberCommand::Answer { reply, .. }
         | MemberCommand::Context { reply, .. }
         | MemberCommand::StopTurn { reply, .. }
-        | MemberCommand::StartFresh { reply } => {
+        | MemberCommand::StartFresh { reply }
+        | MemberCommand::SendOpenPart { reply } => {
             let _ = reply.send(Err(error));
         }
         MemberCommand::Shutdown { reply } => {
@@ -660,6 +661,9 @@ impl Manager {
             }
             SupervisorCommand::StartFresh { member, reply } => {
                 self.send_to_actor(member, MemberCommand::StartFresh { reply });
+            }
+            SupervisorCommand::SendOpenPart { member, reply } => {
+                self.send_to_actor(member, MemberCommand::SendOpenPart { reply });
             }
             SupervisorCommand::ListSessions {
                 provider,

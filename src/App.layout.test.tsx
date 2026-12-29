@@ -179,6 +179,7 @@ const AGENT_API: AgentViewApi = {
   readTurn: () => Promise.resolve(turn("t1")),
   readTurnRow: () => Promise.resolve(row(0, "plan", {})),
   readRoomEvents: () => Promise.resolve([]),
+  sendOpenPart: () => Promise.resolve(),
 };
 
 /** Starts the app on a fake core, and shows the room `ROOM_ID`. */

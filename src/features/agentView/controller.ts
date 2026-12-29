@@ -41,6 +41,13 @@
 // older answer never replaces a newer event. `room://deleted` of the room
 // ends each read.
 //
+// #493: the start of a live part. A view that opens in the middle of a part
+// did not get the first activities of that part, and no row has them yet. So
+// after the first page and at each resync (lost activities), when the newest
+// turn runs, the view asks the core for the open part (`send_open_part`). The
+// part comes as an activity with `whole`, in the order of the other
+// activities, and takes the place of the live text (`state.ts`).
+//
 // #459, issue 5 (d): the marks. After the header and the first page, the
 // view reads the room events of its room (`read_room_events`, the newest
 // `EVENT_PAGE`), then the pages before them until the oldest event is older
@@ -94,6 +101,8 @@ export type AgentViewApi = {
     beforeId: number | null,
     limit: number | null,
   ): Promise<RoomEventView[]>;
+  /** #493: the core sends the part that the agent writes now, from its start, as an activity with `whole`. */
+  sendOpenPart(memberId: string): Promise<void>;
 };
 
 /** The most room events of one `read_room_events` call (`READ_ROOM_EVENTS_LIMIT` of the core). */
@@ -153,6 +162,8 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
   // of the oldest one, and whether it has the first event of the room.
   let wantMarks = false;
   let wantOlderMarks = false;
+  /** #493: the live text can have no start: ask for the open part after the read of the newest page. */
+  let wantOpenPart = false;
   let newestEvent: number | null = null;
   let oldestEvent: { id: number; at: number } | null = null;
   let eventsFromStart = false;
@@ -327,9 +338,18 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
       if (newest !== undefined && newest.endedAt === null) {
         await readTurn(newest.id);
       }
+      if (wantOpenPart && !isEnded()) askOpenPart();
     } catch (reason: unknown) {
       fail(reason);
     }
+  }
+
+  /** #493. No read waits for the answer: the part comes as an event. */
+  function askOpenPart(): void {
+    wantOpenPart = false;
+    const newest = state.turns.at(-1);
+    if (newest === undefined || newest.endedAt !== null) return;
+    api.sendOpenPart(memberId).catch(fail);
   }
 
   async function readTurn(turnId: string): Promise<void> {
@@ -437,6 +457,7 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
     wantHeader = true;
     wantNewest = true;
     wantMarks = true;
+    wantOpenPart = true;
     void pump();
   }
 
@@ -460,6 +481,7 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
           wantHeader = true;
           wantNewest = true;
           wantMarks = true;
+          wantOpenPart = true;
           void pump();
         },
         (reason: unknown) => {

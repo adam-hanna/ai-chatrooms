@@ -3592,6 +3592,103 @@ async fn the_activity_joins_text_for_at_most_fifty_milliseconds() {
     h.finish().await;
 }
 
+/// #493 (`docs/design-agent-view.md`, section 4.2): `send_open_part` gives the
+/// open part from its start, up to the last activity before it. The text that
+/// waits for its join time goes out later, one time. The rule is the same for
+/// the text and for the thinking summary. With no open part, nothing comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_open_part_comes_whole_and_repeats_no_text_that_waits() {
+    const JOIN: Duration = Duration::from_millis(50);
+    let token = "c0ffee00".repeat(8);
+    let steps = vec![
+        FakeStep::Text(format!("ab /mcp/{token} ")),
+        wait("g1"),
+        FakeStep::Text("c".into()),
+        wait("g2"),
+        FakeStep::Thinking {
+            text: "why".into(),
+            new_part: true,
+        },
+        wait("g3"),
+        FakeStep::Tool {
+            tool: "members".into(),
+            args: json!({}),
+        },
+        wait("g4"),
+    ];
+    let h = Harness::start(config_for("a", script(vec![turn(steps)]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let parts = |h: &Harness| -> Vec<(ActivityKind, bool, String)> {
+        h.sink
+            .activity(a)
+            .into_iter()
+            .filter_map(|event| Some((event.kind, event.whole, event.text?)))
+            .collect()
+    };
+    // No turn runs: no part is open.
+    h.supervisor.send_open_part(a.clone()).await.unwrap();
+    let seq = h.post(&room.id, "a", "x").await;
+    // The first text waits for its join time: nothing of the part went out.
+    h.wait_sleep(|left| left == JOIN).await;
+    h.supervisor.send_open_part(a.clone()).await.unwrap();
+    assert_eq!(parts(&h), []);
+    h.clock.advance(JOIN);
+    h.eventually("the first text", async || parts(&h).len() == 1)
+        .await;
+    h.supervisor.send_open_part(a.clone()).await.unwrap();
+    // "c" waits: it is not in the whole part, and it goes out after it.
+    h.fake.release("g1");
+    h.wait_sleep(|left| left == JOIN).await;
+    h.supervisor.send_open_part(a.clone()).await.unwrap();
+    h.clock.advance(JOIN);
+    h.eventually("the second text", async || parts(&h).len() == 4)
+        .await;
+    h.supervisor.send_open_part(a.clone()).await.unwrap();
+    // The thinking writes the row of the text: only the thinking is open.
+    h.fake.release("g2");
+    h.wait_sleep(|left| left == JOIN).await;
+    h.clock.advance(JOIN);
+    h.eventually("the thinking", async || parts(&h).len() == 6)
+        .await;
+    h.supervisor.send_open_part(a.clone()).await.unwrap();
+    // The tool call writes the row of the thinking: no part is open.
+    h.fake.release("g3");
+    h.eventually("the tool result", async || {
+        h.sink
+            .activity(a)
+            .iter()
+            .any(|event| event.kind == ActivityKind::ToolResult)
+    })
+    .await;
+    h.supervisor.send_open_part(a.clone()).await.unwrap();
+    let start = "ab /mcp/<token> ";
+    let text = |whole: bool, text: &str| (ActivityKind::Text, whole, text.to_owned());
+    let thinking = |whole: bool| (ActivityKind::Thinking, whole, "why".to_owned());
+    assert_eq!(
+        parts(&h),
+        [
+            text(false, start),
+            text(true, start),
+            text(true, start),
+            text(false, "c"),
+            text(true, &format!("{start}c")),
+            thinking(false),
+            thinking(true),
+        ]
+    );
+    h.fake.release("g4");
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    // The rows are the same as with no call.
+    let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
+    let rows = h.store.supervisor().turn_events(&turn_id).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].payload, json!({"text": format!("{start}c")}));
+    assert_eq!(rows[1].payload, json!({"text": "why"}));
+    h.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_store_loses_no_driver_event() {
     let mut steps = vec![wait("g")];

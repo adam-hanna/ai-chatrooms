@@ -1034,6 +1034,8 @@ fn valid_args(command: &str) -> Value {
         "read_turn" => json!({ "memberId": REVIEWER, "turnId": "t1", "afterIdx": null }),
         // #490 (`docs/design-agent-view.md`, section 4.6).
         "read_turn_row" => json!({ "memberId": REVIEWER, "turnId": "t1", "idx": 0 }),
+        // #493 (`docs/design-agent-view.md`, section 4.1).
+        "send_open_part" => json!({ "memberId": REVIEWER }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }
@@ -2297,6 +2299,7 @@ fn sample_activity(seq: usize) -> ActivityEvent {
         tool: None,
         ok: None,
         stop: Some(StopReason::Completed),
+        whole: false,
     }
 }
 
@@ -2876,6 +2879,7 @@ fn activity_of(room: &str, text: &str) -> UiEvent {
         tool: None,
         ok: None,
         stop: None,
+        whole: false,
     })
 }
 
