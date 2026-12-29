@@ -496,6 +496,7 @@ pub fn brief(event: &DriverEvent) -> String {
         DriverEvent::InputsCancelled { inputs } => format!("InputsCancelled({})", inputs.len()),
         DriverEvent::Plan { steps, .. } => format!("Plan({} steps)", steps.len()),
         DriverEvent::SubagentText { .. } => "SubagentText".to_owned(),
+        DriverEvent::ThinkingDelta { .. } => "ThinkingDelta".to_owned(),
     }
 }
 

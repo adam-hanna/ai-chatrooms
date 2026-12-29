@@ -1,0 +1,14 @@
+{
+  "cli": "claude",
+  "version": "2.1.356",
+  "recorded": "2026-12-29",
+  "what": "Issue #490: one turn with `--thinking-display summarized`. The thinking block comes first: `content_block_start` (`thinking`), 21 `thinking_delta` events with a `system/thinking_tokens` line before each, one `signature_delta`, then the `assistant` line with the same text in one `thinking` block. Then the text block in the same form, and the `result`.",
+  "program": "claude",
+  "launch": "`--output-format stream-json --verbose --include-partial-messages --thinking-display summarized`, model opus, no tools.",
+  "changes": [
+    "The copy holds the lines from `message_start` to the `result`. The lines `system/init`, `system/status` and `rate_limit_event` are left out.",
+    "The session ID and each `uuid` are zero UUIDs with a counter, and each `msg_` ID is zeros with a counter. The signature of the thinking is `SIGNATURE`.",
+    "`written_at` is `2026-12-29T00:00:00.000Z`, `credential_expires_at` is `2027-01-01T00:00:00.000Z`, and each time in milliseconds and each cost is 0."
+  ],
+  "stdout_lines": 72
+}

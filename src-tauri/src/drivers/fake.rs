@@ -353,6 +353,8 @@ impl FakeTurn {
 pub enum FakeStep {
     /// Sends `TextDelta`.
     Text(String),
+    /// #490: sends `ThinkingDelta`.
+    Thinking { text: String, new_part: bool },
     /// #459, issue 5 (b): sends `Plan`, the whole plan of the agent.
     Plan {
         explanation: Option<String>,
@@ -2614,6 +2616,10 @@ async fn run_turn_steps(
     for (index, step) in steps.by_ref() {
         let sent = match step {
             FakeStep::Text(text) => live.send(gate, DriverEvent::TextDelta { text }).await,
+            FakeStep::Thinking { text, new_part } => {
+                live.send(gate, DriverEvent::ThinkingDelta { text, new_part })
+                    .await
+            }
             FakeStep::Plan { explanation, steps } => {
                 live.send(gate, DriverEvent::Plan { explanation, steps })
                     .await

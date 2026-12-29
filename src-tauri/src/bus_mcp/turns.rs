@@ -190,12 +190,13 @@ pub(super) async fn read_turns(
     // `At` reads one turn: `turns` is at least 1, so the limit gives it.
     let pages = read(async {
         match store
-            .turns_from(
+            .turns_map(
                 &target.id,
                 &args.cursor,
                 args.turns,
                 args.from_row,
                 args.to_row,
+                |row| bound_row(row, tokens),
             )
             .await
         {
@@ -204,7 +205,7 @@ pub(super) async fn read_turns(
         }
     })
     .await?;
-    let Some(pages) = pages else {
+    let Some(mut pages) = pages else {
         let id = match &args.cursor {
             TurnCursor::Before(id) | TurnCursor::After(id) | TurnCursor::At(id) => id.as_str(),
             TurnCursor::Newest => "",
@@ -215,6 +216,12 @@ pub(super) async fn read_turns(
             target.name
         )));
     };
+    // #490: the thinking summary is for the user only. The numbers of the
+    // other rows do not change, so the answer can have a gap in `row`.
+    for page in &mut pages {
+        page.events
+            .retain(|row| row.kind != TurnEventKind::Thinking);
+    }
     tracing::debug!(
         member = %member.member,
         target = %target.id,
@@ -235,6 +242,30 @@ pub(super) async fn read_turns(
         "read_turns made the answer"
     );
     Ok(answer)
+}
+
+/// #490: the payload key with the bytes that [`bound_row`] left out.
+const LEFT_OUT: &str = "leftOut";
+
+/// #490: one stored row for the answer. A stored tool result can have 256 KiB
+/// and an answer gives at most [`FULL_FIELD_BYTES`] of it: the pages keep only
+/// that part of a long one, and the count of the other bytes. The text of the
+/// thinking summary does not stay either.
+fn bound_row(mut row: TurnEventRow, tokens: &TokenTable) -> TurnEventRow {
+    if row.kind == TurnEventKind::Thinking {
+        row.payload = Value::Null;
+    } else if row.kind == TurnEventKind::ToolResult
+        && text_field(&row.payload, "summary").len() > 2 * FULL_FIELD_BYTES
+    {
+        let (kept, left) = redact_and_cut(
+            tokens,
+            text_field(&row.payload, "summary"),
+            FULL_FIELD_BYTES,
+        );
+        row.payload["summary"] = Value::String(kept);
+        row.payload[LEFT_OUT] = json!(left);
+    }
+    row
 }
 
 /// The time now, in milliseconds since the Unix epoch. A clock before the
@@ -345,6 +376,9 @@ fn row_value(row: &TurnEventRow, limits: &Limits, tokens: &TokenTable) -> Value 
             }
             value
         }
+        // #490: `read_turns` drops these rows before the answer. No text goes
+        // out here either.
+        TurnEventKind::Thinking => json!({ "row": row.idx, "kind": kind }),
         // #459, issue 5 (b): the plan of the agent.
         TurnEventKind::Plan => plan_value(row.idx, payload, limits.field, tokens),
         TurnEventKind::ToolCall => {
@@ -368,6 +402,8 @@ fn row_value(row: &TurnEventRow, limits: &Limits, tokens: &TokenTable) -> Value 
         TurnEventKind::ToolResult => {
             let (result, cut) =
                 redact_and_cut(tokens, text_field(payload, "summary"), limits.field);
+            let left_out = payload.get(LEFT_OUT).and_then(Value::as_u64).unwrap_or(0);
+            let cut = cut as u64 + left_out;
             json!({
                 "row": row.idx,
                 "kind": kind,
@@ -1621,6 +1657,69 @@ mod tests {
             }
             assert!(!answer.to_string().contains(&token));
         }
+    }
+
+    /// #490: a stored result of 256 KiB gives the same answer as before: the
+    /// start of the redacted text, and the count of each byte after it. The
+    /// token is at the end of the part that an answer can give.
+    #[tokio::test]
+    async fn a_large_result_counts_each_byte_that_is_left_out() {
+        let room = Room::new().await;
+        let token = room.live_token();
+        let head = "r".repeat(FULL_FIELD_BYTES - 40);
+        let summary = format!("{head}{token}{}", "z".repeat(256 * 1024));
+        let redacted = summary.replace(&token, "<token>");
+        room.turn("the task", &[tool_result("toolu_1", true, &summary)], true)
+            .await;
+        for (detail, limit) in [("brief", BRIEF_FIELD_BYTES), ("full", FULL_FIELD_BYTES)] {
+            let answer = room.ok(json!({"member": "impl", "detail": detail})).await;
+            check_answer(&answer, detail == "full", true);
+            let row = &answer["turns"][0]["rows"][0];
+            let given = row["result"].as_str().unwrap();
+            assert_eq!(given.len(), limit - 2);
+            assert!(redacted.starts_with(given));
+            assert_eq!(row["cut"], redacted.len() - given.len());
+        }
+    }
+
+    /// #490: the thinking summary is for the user only. No answer has its
+    /// text, a row of its kind, or a count of it. The numbers of the other
+    /// rows stay.
+    #[tokio::test]
+    async fn no_answer_holds_the_thinking_summary() {
+        let room = Room::new().await;
+        let thinking = |text: &str| -> Row { (TurnEventKind::Thinking, json!({ "text": text })) };
+        let secret = "private".repeat(4000);
+        let id = room
+            .turn(
+                "the task",
+                &[
+                    thinking(&secret),
+                    text("one"),
+                    thinking(&secret),
+                    thinking("private end"),
+                    text("two"),
+                    thinking("private end"),
+                ],
+                true,
+            )
+            .await;
+        let only = room.turn("think", &[thinking("private")], true).await;
+        for args in [
+            json!({"member": "impl"}),
+            json!({"member": "impl", "detail": "full"}),
+            json!({"member": "impl", "turn": id.as_str()}),
+            json!({"member": "impl", "turn": id.as_str(), "from_row": 2, "detail": "full"}),
+            json!({"member": "impl", "turn": only.as_str(), "detail": "full"}),
+        ] {
+            let answer = room.ok(args.clone()).await;
+            let text = answer.to_string();
+            assert!(!text.contains("private"), "{args}: {text}");
+            assert!(!text.contains("thinking"), "{args}: {text}");
+        }
+        let answer = room.ok(json!({"member": "impl"})).await;
+        assert_eq!(row_numbers(&answer["turns"][0]), [1, 4]);
+        assert_eq!(row_numbers(&answer["turns"][1]), Vec::<u64>::new());
     }
 
     /// #459, issue 5 (b): the explanation and the steps of a plan together

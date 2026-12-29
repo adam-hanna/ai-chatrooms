@@ -51,6 +51,7 @@ command_list! {
     read_room_events,
     read_transcript,
     read_turn,
+    read_turn_row,
     remove_member,
     restart_member,
     retry_member,

@@ -7,9 +7,10 @@
 // with a state change, and a steered row comes with no signal of its own.
 // Thus:
 //
-// - `tool_call`, `tool_result`, `error` and `turn_completed` of a turn that
-//   the view has: read the rows of that turn after its last row
-//   (`read_turn`).
+// - `tool_call`, `tool_result`, `error`, `plan` and `turn_completed` of a turn
+//   that the view has: read the rows of that turn after its last row
+//   (`read_turn`). A change between `text` and `thinking` (#490) does the
+//   same: the supervisor wrote the row of the part before it.
 // - `turn_started`, `core://resync`, an activity of a turn that the view
 //   does not have, and a focus of the window: read the newest page
 //   (`read_transcript` of `FOLLOW_PAGE` turns), merge it by turn ID, then
@@ -53,6 +54,7 @@ import type { AgentHeader } from "../../bindings/AgentHeader";
 import type { MemberState } from "../../bindings/MemberState";
 import type { MemberView } from "../../bindings/MemberView";
 import type { RoomEventView } from "../../bindings/RoomEventView";
+import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { toCoreError } from "../../core/errors";
 import type { CoreEvent } from "../../core/events";
@@ -83,6 +85,8 @@ export type AgentViewApi = {
     limit: number | null,
   ): Promise<TranscriptTurn[]>;
   readTurn(memberId: string, turnId: string, afterIdx: number | null): Promise<TranscriptTurn>;
+  /** #490: one whole row, for a row with `cutBytes` (`wholeRows.ts`). */
+  readTurnRow(memberId: string, turnId: string, idx: number): Promise<TranscriptEvent>;
   /** #459, issue 5 (d): the room events of the room of the member (`read_room_events`). */
   readRoomEvents(
     roomId: string,
@@ -381,10 +385,12 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
     switch (event.name) {
       case "member://activity": {
         const activity = event.payload;
+        const isPart = activity.kind === "text" || activity.kind === "thinking";
+        const before = state.activitySeq;
         dispatch({ type: "activity", activity });
         if (activity.kind === "turn_started" || activity.turnId === null) {
-          if (activity.kind !== "text") askNewest();
-        } else if (ROW_SIGNALS.has(activity.kind)) {
+          if (!isPart) askNewest();
+        } else if (ROW_SIGNALS.has(activity.kind) || (isPart && state.activitySeq !== before)) {
           askTurn(activity.turnId);
         }
         return;

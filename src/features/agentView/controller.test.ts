@@ -3,12 +3,16 @@
 // live follow that does not miss a turn.
 
 import { describe, expect, test } from "vitest";
+import type { ActivityEvent } from "../../bindings/ActivityEvent";
+import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
+import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { CoreError } from "../../core/errors";
 import { ROOM_EVENTS_LIMIT } from "../../state/controller";
 import { activity, flushPromises, member, ROOM_ID, turn } from "../../state/testing";
 import { createHistoryController, EVENT_PAGE, type HistoryController } from "./controller";
 import { FOLLOW_PAGE, PAGE_LIMIT } from "./state";
-import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
+import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow, thinkingRow } from "./testing";
+import { partOf } from "./turnRows";
 
 const moderationRs: string =
   Object.values(
@@ -84,6 +88,109 @@ describe("the start", () => {
   });
 });
 
+/**
+ * A model of the supervisor and of the two lanes to the UI. The agent writes
+ * its text and its thinking in words that are all different, and it calls
+ * tools. The row of a part is in the store before the next activity goes out.
+ * The activities come later, in their order. The answer of a read is the store
+ * at any time between the call and the answer.
+ */
+async function streamRun(seed: number): Promise<void> {
+  let value = seed;
+  const next = () => {
+    value = (value * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return value / 2_147_483_648;
+  };
+  const { core, controller } = await started([turn("t1", { endedAt: null, state: "running" })]);
+  const rows: TranscriptEvent[] = [];
+  const events: ActivityEvent[] = [];
+  let open: { kind: "text" | "thinking"; text: string } | null = null;
+  let words = 0;
+  let answer: TranscriptTurn | null = null;
+  const flush = () => {
+    if (open !== null && (open.kind === "text" || open.text.trim().length > 0)) {
+      rows.push(row(rows.length, open.kind, { text: open.text }));
+    }
+    open = null;
+  };
+  const write = () => {
+    const r = next();
+    if (r < 0.15) {
+      flush();
+      rows.push(row(rows.length, "tool_call", { id: `c${rows.length}`, name: "Bash", input: {} }));
+      events.push(activity(MEMBER_ID, "tool_call", { turnId: "t1" }));
+      return;
+    }
+    const kind = r < 0.55 ? "text" : "thinking";
+    if (open?.kind !== kind) flush();
+    // At times the thinking has no visible character.
+    const blank = kind === "thinking" && open === null && next() < 0.3;
+    if (!blank) words += 1;
+    const text = blank ? "\n\n" : `w${words} `;
+    open = { kind, text: (open?.text ?? "") + text };
+    events.push(activity(MEMBER_ID, kind, { turnId: "t1", text }));
+  };
+  const shown = () => {
+    const state = controller.getState();
+    const stored = (state.turns[0]?.events ?? []).map((event) => partOf(event)?.text ?? "");
+    return [...stored, ...state.liveTails.map((tail) => tail.text)].join("").match(/w\d+/g) ?? [];
+  };
+  let seen: string[] = [];
+  const check = () => {
+    const now = shown();
+    // No text that showed goes away.
+    expect(now).toEqual(expect.arrayContaining(seen));
+    seen = now;
+    // With no activity and no read on its way, each word shows one time, in its
+    // order. Before that, a row that a read gave before its activities can show
+    // two times.
+    if (events.length === 0 && core.waiting.length === 0) {
+      expect(now).toEqual(Array.from({ length: words }, (_, index) => `w${index + 1}`));
+    }
+  };
+  const deliver = async () => {
+    const payload = events.shift();
+    if (payload !== undefined) core.emit({ name: "member://activity", payload });
+    await flushPromises();
+  };
+  /** Takes the answer of the waiting read from the store, then gives it. */
+  const step = async (give: boolean) => {
+    const [call] = core.waiting;
+    if (call?.name !== "readTurn") return;
+    const after = call.args[2] ?? -1;
+    answer ??= turn("t1", {
+      endedAt: null,
+      state: "running",
+      events: rows.filter((event) => event.idx > after),
+    });
+    if (!give) return;
+    core.answer("readTurn", answer);
+    answer = null;
+    await flushPromises();
+  };
+  await step(true);
+  for (let count = 0; count < 120; count += 1) {
+    const r = next();
+    if (r < 0.4) write();
+    else if (r < 0.75) await deliver();
+    else await step(next() < 0.5);
+    if (r >= 0.4) check();
+  }
+  while (events.length > 0) await deliver();
+  while (core.waiting.length > 0) await step(true);
+  check();
+}
+
+describe("the live text and the stored rows", () => {
+  test("no order of the activities and the reads loses a text or shows it two times", async () => {
+    for (let seed = 1; seed <= 150; seed += 1) {
+      await streamRun(seed).catch((reason: unknown) => {
+        throw new Error(`seed ${seed}: ${String(reason)}`);
+      });
+    }
+  });
+});
+
 describe("the live follow", () => {
   test("a tool call of a known turn reads the rows after its last row", async () => {
     const { core } = await started([
@@ -114,6 +221,33 @@ describe("the live follow", () => {
     });
     await flushPromises();
     expect(core.waiting).toEqual([{ name: "readTurn", args: [MEMBER_ID, "t1", 0] }]);
+  });
+
+  // #490: the supervisor writes the row of a part before the first activity of
+  // the other kind.
+  test("a change between text and thinking reads the rows, and more of the same kind does not", async () => {
+    const { core, controller } = await started([turn("t1", { endedAt: null, state: "running" })]);
+    core.answer("readTurn", turn("t1", { endedAt: null, state: "running", events: [] }));
+    await flushPromises();
+    const part = async (kind: "text" | "thinking", text: string) => {
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, kind, { turnId: "t1", text }),
+      });
+      await flushPromises();
+    };
+    await part("thinking", "I ");
+    await part("thinking", "look.");
+    expect(core.waiting).toEqual([]);
+    await part("text", "I start.");
+    expect(core.waiting).toEqual([{ name: "readTurn", args: [MEMBER_ID, "t1", null] }]);
+    core.answer(
+      "readTurn",
+      turn("t1", { endedAt: null, state: "running", events: [thinkingRow(0, "I look.")] }),
+    );
+    await flushPromises();
+    expect(controller.getState().liveTails.map((tail) => tail.text)).toEqual(["I start."]);
+    expect(core.waiting).toEqual([]);
   });
 
   test("one read at a time, and signals during a read give one more read", async () => {

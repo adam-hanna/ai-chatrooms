@@ -890,6 +890,14 @@ fn the_handoff_request_turn_joins_its_text_and_reaches_the_hook() {
                 text: "subagent".to_owned(),
             }),
         );
+        // #490: the thinking summary neither.
+        step(
+            &mut m,
+            Input::Driver(DriverEvent::ThinkingDelta {
+                text: "thinking".to_owned(),
+                new_part: true,
+            }),
+        );
     }
     assert_eq!(
         m.turn.as_ref().map(|turn| turn.text.as_str()),
@@ -907,6 +915,48 @@ fn the_handoff_request_turn_joins_its_text_and_reaches_the_hook() {
         "{effects:?}"
     );
     assert_eq!(m.state(), MemberState::Idle);
+}
+
+/// #490: a thinking delta in a turn goes to the transcript. After the end of
+/// the turn (a stop too), it gives nothing. A log text has only its size.
+#[test]
+fn a_thinking_delta_with_no_turn_gives_no_effect() {
+    let secret = "the thinking of the model";
+    let delta = || {
+        Input::Driver(DriverEvent::ThinkingDelta {
+            text: secret.to_owned(),
+            new_part: true,
+        })
+    };
+    let mut m = idle_member();
+    let mut out = Vec::new();
+    m.prompt_handoff(&mut out);
+    step(&mut m, Input::Prompted(input(2), Ok(TurnId::from("h1"))));
+    step(&mut m, turn_started("h1"));
+    let effects = step(&mut m, delta());
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::Transcript(TranscriptItem {
+                event: DriverEvent::ThinkingDelta { .. },
+                ..
+            })]
+        ),
+        "{effects:?}"
+    );
+    let logged = format!("{effects:?} {:?}", delta());
+    assert!(!logged.contains(secret), "{logged}");
+    step(
+        &mut m,
+        turn_completed("h1", StopReason::Interrupted, vec![input(2)]),
+    );
+    let effects = step(&mut m, delta());
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Transcript(_))),
+        "{effects:?}"
+    );
 }
 
 #[test]

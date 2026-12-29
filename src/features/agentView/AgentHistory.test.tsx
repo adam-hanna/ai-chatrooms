@@ -10,9 +10,19 @@ import { activity, member, turn } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { AgentHistory, TEXTS } from "./AgentHistory";
 import { LONG_LINES } from "./RowItem";
-import { PAGE_LIMIT } from "./state";
-import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
+import { LIVE_LIMIT, PAGE_LIMIT } from "./state";
+import {
+  cutResult,
+  FakeAgentCore,
+  header,
+  MEMBER_ID,
+  roomEvent,
+  row,
+  textRow,
+  thinkingRow,
+} from "./testing";
 import { CUT_MARK } from "./turnRows";
+import { MAX_LOADS } from "./wholeRows";
 
 failOnConsoleErrors();
 
@@ -265,6 +275,95 @@ describe("the full text", () => {
   });
 });
 
+/** #490. */
+describe("the thinking summary", () => {
+  const thinks = (core: FakeAgentCore, text: string) =>
+    settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "thinking", { turnId: "t1", text }),
+      }),
+    );
+  const SUMMARY = "**Check the range**\n\nI  read <b>the</b> file:\n    line\u200b 4\n";
+  const SHOWN = "Check the range\n\nI  read <b>the</b> file:\n    line[U+200B] 4";
+
+  test("shows open and whole in the order of the stream, as text only and not as a message", async () => {
+    const long = "I look at it.\n".repeat(3000);
+    await open([
+      turn("t1", {
+        input: "",
+        events: [
+          thinkingRow(0, SUMMARY),
+          textRow(1, "I start."),
+          thinkingRow(2, long),
+          call(3),
+          thinkingRow(4, "[link](https://example.com) # no title"),
+        ],
+      }),
+    ]);
+    const rows = [...box().querySelectorAll<HTMLElement>(".agent-rows > li")];
+    expect(rows.map((item) => item.querySelector(".agent-thinking") !== null)).toEqual([
+      true,
+      false,
+      true,
+      false,
+      true,
+    ]);
+    const texts = [...box().querySelectorAll(".agent-thinking-text")];
+    expect(texts.map((item) => item.textContent)).toEqual([
+      SHOWN,
+      long.trimEnd(),
+      "[link](https://example.com) # no title",
+    ]);
+    expect([...box().querySelectorAll("strong")].map((item) => item.textContent)).toEqual([
+      "Check the range\n",
+    ]);
+    expect(box().querySelector("b, a, h1")).toBeNull();
+    // It says that it is a summary, and it is no message.
+    expect(rows[0]?.textContent).toBe(`Thinking (summary)${SHOWN}`);
+    expect(rows[0]?.querySelector(".agent-message")).toBeNull();
+    expect(rows[0]?.textContent).not.toContain("impl");
+  });
+
+  test("shows live, then as the stored row with the same text, and the text after it stays", async () => {
+    const { core } = await open([running([call(0)])]);
+    await thinks(core, "**Check the");
+    const live = () => box().querySelector(".agent-thinking-live");
+    expect(live()?.textContent).toBe("impl is thinkingCheck the");
+    expect(live()?.textContent).not.toContain("…");
+    expect(live()?.getAttribute("aria-live")).toBe("off");
+    await thinks(core, SUMMARY.slice(11));
+    expect(live()?.querySelector(".agent-thinking-text")?.textContent).toBe(SHOWN);
+    await writes(core, "I start.");
+    // The thinking ended, and its row did not come yet.
+    expect(live()?.textContent).toBe(`Thinking (summary)${SHOWN}`);
+    expect(box().querySelector(".agent-message-live")?.textContent).toContain("I start.");
+    await settle(() => core.answer("readTurn", running([thinkingRow(1, SUMMARY)])));
+    expect(live()).toBeNull();
+    expect(
+      [...box().querySelectorAll(".agent-thinking-text")].map((item) => item.textContent),
+    ).toEqual([SHOWN]);
+    expect(box().querySelector(".agent-message-live")?.textContent).toBe("impl is writingI start.");
+  });
+
+  test("a turn with no thinking, and a summary with no visible character, show nothing special", async () => {
+    const { core } = await open([running([textRow(0, "I start."), call(1)])]);
+    await thinks(core, "\n\n");
+    expect(box().querySelector(".agent-thinking")).toBeNull();
+    expect(box().textContent).not.toMatch(/thinking/i);
+  });
+
+  test("a very long live text says how much of it does not show", async () => {
+    const { core } = await open([running([call(0)])]);
+    await thinks(core, "x".repeat(LIVE_LIMIT + 10));
+    const live = box().querySelector(".agent-thinking-live");
+    const text = live?.querySelector(".agent-thinking-text")?.textContent ?? "";
+    expect(live?.querySelector(".agent-missing")?.textContent).toContain(
+      `The first ${(LIVE_LIMIT + 10 - text.length).toLocaleString("en-US")} characters`,
+    );
+  });
+});
+
 describe("the live follow", () => {
   test("a running turn shows its live text, then the stored rows", async () => {
     const { core } = await open([running([textRow(0, "I start."), call(1)])]);
@@ -390,11 +489,13 @@ function layout(heightOf: (key: string) => number = () => 100): HTMLElement {
       y = -element.scrollTop;
       size = height();
     }
-    if (this instanceof HTMLElement && this.dataset.unit !== undefined) {
+    // A block in a unit has the size of the unit.
+    const unit = this.closest("[data-unit]");
+    if (unit !== null) {
       y = 40 - element.scrollTop;
       for (const item of units()) {
         size = heightOf(item.dataset.unit ?? "");
-        if (item === this) break;
+        if (item === unit) break;
         y += size;
       }
     }
@@ -592,6 +693,151 @@ describe("the place of the reader", () => {
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Collapse the error" })));
     await settle(() => resized());
     expect(topOf("t1/10")).toBe(0);
+  });
+});
+
+/** #490: the page has only the first part of a long result. */
+describe("a long tool result", () => {
+  const output = (idx: number) => `result ${idx} `.repeat(4000);
+  const cut = (idx: number) => cutResult(idx, `x${idx}`, output(idx));
+  const whole = (idx: number) =>
+    row(idx, "tool_result", { id: `x${idx}`, ok: true, summary: output(idx) });
+  const textOf = (idx: number) =>
+    box().querySelector(`[data-unit="t1/${idx}"] pre`)?.textContent ?? null;
+  const answer = (core: FakeAgentCore) => {
+    const [next] = core.waiting;
+    if (next?.name !== "readTurnRow") throw new Error("no read of a row waits");
+    const idx = next.args[2];
+    return settle(() => core.answer("readTurnRow", whole(idx))).then(() => idx);
+  };
+
+  test("loads by itself near the visible area, in bounds, and shows whole with no click", async () => {
+    const { core } = await open([running(Array.from({ length: 8 }, (_, idx) => cut(idx)))]);
+    layout(() => 510);
+    // jsdom has no layout at the first render.
+    await writes(core, "Now ");
+    // Five rows are near, and the nearest ones load first.
+    expect(core.waiting).toEqual(
+      [7, 6, 5, 4].map((idx) => ({ name: "readTurnRow", args: [MEMBER_ID, "t1", idx] })),
+    );
+    expect(core.waiting).toHaveLength(MAX_LOADS);
+    expect(textOf(7)).toBe(output(7).slice(0, 16_384));
+    expect(box().textContent).toContain("Loading the rest of this result: ");
+    expect(box().textContent).not.toMatch(/\d more bytes]/);
+    expect(await answer(core)).toBe(7);
+    expect(textOf(7)).toBe(output(7));
+    for (const idx of [6, 5, 4, 3]) expect(await answer(core)).toBe(idx);
+    // The rows far above the view wait until the reader comes near.
+    expect(core.waiting).toEqual([]);
+    expect(textOf(1)).toBe(output(1).slice(0, 16_384));
+    await scrollTo(1500);
+    for (const idx of [2, 1]) expect(await answer(core)).toBe(idx);
+    // The first row comes into the page near the top.
+    await scrollTo(0);
+    expect(await answer(core)).toBe(0);
+    expect(textOf(0)).toBe(output(0));
+    expect(box().textContent).not.toContain("Loading the rest");
+    expect(box().querySelectorAll("[data-rest]")).toHaveLength(0);
+  });
+
+  test("a failed load shows its words, and Try again reads the row again", async () => {
+    const { core } = await open([running([cut(0)])]);
+    layout(() => 1000);
+    await writes(core, "Now ");
+    await settle(() => core.fail("readTurnRow", new CoreError("database", "no database")));
+    expect(box().textContent).toContain("could not be read: ");
+    expect(box().textContent).toContain("no database");
+    // No new read by itself, and the first part stays.
+    await writes(core, "I write.");
+    expect(core.waiting).toEqual([]);
+    expect(textOf(0)).toBe(output(0).slice(0, 16_384));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Try again" })));
+    expect(document.activeElement).toBe(box());
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(await answer(core)).toBe(0);
+    expect(textOf(0)).toBe(output(0));
+  });
+
+  test("the text that grows above the view does not move the view, also with a scroll event after it", async () => {
+    const rows = Array.from({ length: 30 }, (_, index) =>
+      index === 3 ? cut(3) : row(index, "steered", { text: `row ${index}` }),
+    );
+    const { core } = await open([running(rows)]);
+    layout((key) => (key === "t1/3" && textOf(3) === output(3) ? 9000 : 100));
+    await writes(core, "Now ");
+    await scrollTo(1500);
+    const before = topOf("t1/16");
+    expect(await answer(core)).toBe(3);
+    expect(topOf("t1/3")).toBeLessThan(-9000);
+    expect(topOf("t1/16")).toBe(before);
+    await settle(() => fireEvent.scroll(box()));
+    expect(topOf("t1/16")).toBe(before);
+    expect(jump()).not.toBeNull();
+  });
+
+  test("the text that grows after a move with no scroll event yet keeps the new place", async () => {
+    const rows = Array.from({ length: 30 }, (_, index) =>
+      index === 3 ? cut(3) : row(index, "steered", { text: `row ${index}` }),
+    );
+    const { core } = await open([running(rows)]);
+    layout((key) => (key === "t1/3" && textOf(3) === output(3) ? 9000 : 100));
+    await writes(core, "Now ");
+    await scrollTo(1500);
+    // A browser moves the view first and sends the event later.
+    box().scrollTop = 1800;
+    const before = topOf("t1/19");
+    expect(await answer(core)).toBe(3);
+    expect(topOf("t1/3")).toBeLessThan(-9000);
+    expect(topOf("t1/19")).toBe(before);
+  });
+
+  test("a result above the limit of the driver has the true size of its missing part, in words", async () => {
+    const { core } = await open([running([cut(0)])]);
+    layout(() => 1000);
+    await writes(core, "Now ");
+    const limit = "y".repeat(262_144);
+    await settle(() =>
+      core.answer(
+        "readTurnRow",
+        row(0, "tool_result", { id: "x0", ok: true, summary: `${limit}\n[7654321 more bytes]` }),
+      ),
+    );
+    expect(textOf(0)).toBe(limit);
+    expect(box().textContent).toContain("7,654,321 bytes are not stored");
+    expect(box().textContent).not.toContain("more bytes]");
+  });
+
+  test("a late answer after a change of the agent does nothing, and a hidden view reads no row", async () => {
+    const { core, show } = await open([running([cut(0)])]);
+    layout(() => 1000);
+    await show(false);
+    await writes(core, "Now ");
+    await scrollTo(0);
+    expect(core.waiting).toEqual([]);
+    await show(true);
+    expect(core.waiting.map((item) => item.name)).toEqual(["readTurnRow"]);
+    cleanup();
+    await answer(core);
+    // `failOnConsoleErrors` sees each error.
+    expect(core.waiting).toEqual([]);
+  });
+
+  test("a whole result leaves the memory when its row leaves the page", async () => {
+    const big = (idx: number) => cutResult(idx, `x${idx}`, "z".repeat(262_144));
+    const { core } = await open([running([big(0), big(1), big(2), big(3)])]);
+    layout(() => 3000);
+    await writes(core, "Now ");
+    for (let step = 0; step < 10 && unitKeys()[0] !== "t1/head"; step += 1) await scrollTo(0);
+    const reads = () =>
+      core.calls.filter((item) => item.name === "readTurnRow" && item.args[2] === 0);
+    while (core.waiting.length > 0) await answer(core);
+    expect(reads()).toHaveLength(1);
+    const button = jump();
+    if (button === null) throw new Error("no button");
+    await settle(() => fireEvent.click(button));
+    expect(unitKeys()).not.toContain("t1/0");
+    for (let step = 0; step < 10 && unitKeys()[0] !== "t1/head"; step += 1) await scrollTo(0);
+    expect(reads()).toHaveLength(2);
   });
 });
 

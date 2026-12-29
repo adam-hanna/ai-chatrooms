@@ -1,0 +1,17 @@
+{
+  "cli": "codex",
+  "version": "codex-cli 0.177.4",
+  "recorded": "2026-12-29",
+  "what": "Issue #490: one turn with `summary: \"detailed\"` in `turn/start`. Eight `reasoning` items, one after the other. The summary of each comes in one or two parts: `item/reasoning/summaryTextDelta` with `summaryIndex` 0, `item/reasoning/summaryPartAdded` with `summaryIndex` 1 (no such line comes for the part 0), the delta of the part 1, then `item/completed` with each part in `summary`. Then the reply and one `turn/completed`.",
+  "program": "codex",
+  "args": [
+    "app-server"
+  ],
+  "launch": "model gpt-5.6-luna, `turn/start` with `summary: \"detailed\"`.",
+  "changes": [
+    "The copy holds the `turn/start` reply, `turn/started`, the items and `turn/completed`. The other lines (handshake, account, MCP status, rate limits, token use) are left out.",
+    "Of the text of the agent, the copy holds the first two deltas, and the completed item and `turn/completed` hold only their text.",
+    "Each thread, turn and item ID is a zero ID with a counter, and each time is 0."
+  ],
+  "stdout_lines": 39
+}

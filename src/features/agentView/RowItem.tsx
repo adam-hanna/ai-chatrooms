@@ -12,16 +12,23 @@
 // does not use `boxText` of the approvals tray: that function replaces a long
 // indent or some empty lines by a marker, and a file or a command output would
 // lose its form.
+//
+// The thinking summary (#490) is not Markdown. Markdown joins the lines of a
+// paragraph and drops the spaces at the start of a line, and it parses only a
+// finished text, so the live text would change its form when its row comes.
+// The view shows the text as it is, and only a line `**Title**` as a title.
 
 import {
   createContext,
   type JSX,
   memo,
   type ReactNode,
+  useCallback,
   useContext,
   useId,
   useMemo,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { visibleText } from "../approvals/inputView";
 import { Markdown } from "../markdown/Markdown";
@@ -30,11 +37,14 @@ import {
   type Missing,
   missingText,
   type PlanMark,
+  type Rest,
   type Row,
   type StoredText,
   sameRow,
   type ToolResult,
+  thinkingPieces,
 } from "./turnRows";
+import { rowIdText, type WholeResult, type WholeRows } from "./wholeRows";
 
 /** A block with more lines or more characters has a "Collapse" button. */
 export const LONG_LINES = 40;
@@ -48,6 +58,9 @@ const SHORT_VALUE = 100;
  * closes, so that it can keep the place of the reader.
  */
 export const BlockToggle = createContext<(element: HTMLElement) => void>(() => undefined);
+
+/** The whole results of the history (#490). */
+export const WholeResults = createContext<WholeRows | null>(null);
 
 export function resultLabel(result: ToolResult): string {
   return result.ok === null ? "Result" : result.ok ? "Succeeded" : "Failed";
@@ -102,8 +115,11 @@ export function TextBlock(props: {
   label: ReactNode;
   name: string;
   value: StoredText;
+  /** The element that shows the text: `Plain` when absent. */
+  body?: (props: { text: string }) => JSX.Element;
 }): JSX.Element {
   const { text, missing } = props.value;
+  const Body = props.body ?? Plain;
   const id = useId();
   const toggle = useContext(BlockToggle);
   const [open, setOpen] = useState(true);
@@ -131,7 +147,7 @@ export function TextBlock(props: {
       {open && (
         <div id={id}>
           {text.length > 0 ? (
-            <Plain text={text} />
+            <Body text={text} />
           ) : (
             missing === null && <p className="muted agent-empty">Empty.</p>
           )}
@@ -186,12 +202,67 @@ function FieldItem(props: { field: Field }): JSX.Element {
   );
 }
 
-/** The output of a tool. */
-function ResultBlock(props: { result: ToolResult }): JSX.Element {
-  const { result } = props;
-  const failed = result.ok === false;
+/** The words about the part of a result that the view reads by itself. */
+function RestNote(props: {
+  rest: Rest;
+  whole: WholeResult | undefined;
+  onRetry: () => void;
+}): JSX.Element {
+  const { whole } = props;
+  const size = `${props.rest.bytes.toLocaleString("en-US")} bytes`;
+  if (whole?.state !== "failed") {
+    return <p className="agent-rest muted">Loading the rest of this result: {size}.</p>;
+  }
   return (
-    <div className={`agent-result${failed ? " agent-result-failed" : ""}`}>
+    <p className="agent-rest agent-rest-failed">
+      The rest of this result ({size}) could not be read:{" "}
+      <span className="agent-untrusted" dir="auto">
+        {whole.error}
+      </span>{" "}
+      <button
+        type="button"
+        onClick={(event) => {
+          // The button goes away: the focus stays in the history.
+          event.currentTarget
+            .closest<HTMLElement>(".agent-history-scroll")
+            ?.focus({ preventScroll: true });
+          props.onRetry();
+        }}
+      >
+        Try again
+      </button>
+    </p>
+  );
+}
+
+const NO_UNSUBSCRIBE = () => undefined;
+
+/**
+ * The output of a tool. A page of the core has only the first part of a long
+ * output (`rest`). The history then reads the whole one when this block is near
+ * the visible area: it finds the block by `data-rest`.
+ */
+function ResultBlock(props: { result: ToolResult; turnId: string }): JSX.Element {
+  const { turnId } = props;
+  const { rest } = props.result;
+  const idx = rest?.idx ?? null;
+  const rows = useContext(WholeResults);
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      rows === null || idx === null ? NO_UNSUBSCRIBE : rows.subscribe({ turnId, idx }, listener),
+    [rows, turnId, idx],
+  );
+  const whole = useSyncExternalStore(subscribe, () =>
+    rows === null || idx === null ? undefined : rows.get({ turnId, idx }),
+  );
+  const result = whole?.state === "ready" ? whole.result : props.result;
+  const failed = result.ok === false;
+  const waits = rest !== null && whole?.state !== "ready";
+  return (
+    <div
+      className={`agent-result${failed ? " agent-result-failed" : ""}`}
+      data-rest={waits ? rowIdText({ turnId, idx: rest.idx }) : undefined}
+    >
       {result.output.text.length === 0 && result.output.missing === null ? (
         <p className="agent-block-label">
           {resultLabel(result)}
@@ -200,7 +271,29 @@ function ResultBlock(props: { result: ToolResult }): JSX.Element {
       ) : (
         <TextBlock label={resultLabel(result)} name="the result" value={result.output} />
       )}
+      {waits && (
+        <RestNote
+          rest={rest}
+          whole={whole}
+          onRetry={() => rows?.retry({ turnId, idx: rest.idx })}
+        />
+      )}
     </div>
+  );
+}
+
+/** A thinking summary: the text as it is, with each title in bold. */
+export function ThinkingText(props: { text: string; live?: boolean }): JSX.Element {
+  const { text, live } = props;
+  const pieces = useMemo(() => thinkingPieces(text, live), [text, live]);
+  return (
+    <p className="agent-thinking-text agent-untrusted" dir="auto">
+      {pieces.map((piece, index) => {
+        const shown = visibleText(piece.text);
+        // biome-ignore lint/suspicious/noArrayIndexKey: the pieces of one text
+        return piece.title ? <strong key={index}>{shown}</strong> : shown;
+      })}
+    </p>
   );
 }
 
@@ -221,16 +314,21 @@ function MessageCard(props: {
   );
 }
 
-/** One row of a turn. `name` is the name of the agent. A row renders again only when its stored rows change. */
+type RowProps = { row: Row; turnId: string; name: string };
+
+/**
+ * One row of the turn `turnId`. `name` is the name of the agent. A row renders
+ * again only when its stored rows change, or when its whole result comes.
+ */
 export const RowItem = memo(
-  function RowItem(props: { row: Row; name: string }): JSX.Element {
-    return <RowBody row={props.row} name={props.name} />;
+  function RowItem(props: RowProps): JSX.Element {
+    return <RowBody {...props} />;
   },
-  (a, b) => a.name === b.name && sameRow(a.row, b.row),
+  (a, b) => a.name === b.name && a.turnId === b.turnId && sameRow(a.row, b.row),
 );
 
-function RowBody(props: { row: Row; name: string }): JSX.Element {
-  const { row } = props;
+function RowBody(props: RowProps): JSX.Element {
+  const { row, turnId } = props;
   switch (row.kind) {
     case "text":
       return (
@@ -240,6 +338,17 @@ function RowBody(props: { row: Row; name: string }): JSX.Element {
           }
           value={row.text}
         />
+      );
+    case "thinking":
+      return (
+        <div className="agent-block agent-thinking">
+          <TextBlock
+            label={<span className="agent-row-label">Thinking (summary)</span>}
+            name="the thinking summary"
+            value={row.text}
+            body={ThinkingText}
+          />
+        </div>
       );
     case "tool":
       return (
@@ -258,7 +367,7 @@ function RowBody(props: { row: Row; name: string }): JSX.Element {
           {row.subagent.map((item) => (
             <MessageCard key={item.idx} header="Subagent" value={item.text} subagent />
           ))}
-          {row.result !== null && <ResultBlock result={row.result} />}
+          {row.result !== null && <ResultBlock result={row.result} turnId={turnId} />}
         </div>
       );
     case "result":
@@ -267,7 +376,7 @@ function RowBody(props: { row: Row; name: string }): JSX.Element {
           <p className="agent-block-title">
             <span className="agent-row-label">Tool result</span>
           </p>
-          <ResultBlock result={row.result} />
+          <ResultBlock result={row.result} turnId={turnId} />
         </div>
       );
     case "permission":

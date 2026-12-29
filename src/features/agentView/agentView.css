@@ -162,6 +162,17 @@
   margin-top: var(--space-2);
 }
 
+/*
+ * A change of one row is no work for the other rows. Without this rule, WebKit
+ * goes through each text of the page at each live text (#490: 91 ms with 8
+ * million characters in the page, 16 ms with it). No text can leave its row.
+ */
+.agent-rows > li,
+.agent-message-live,
+.agent-thinking-live {
+  contain: layout paint;
+}
+
 .agent-turns > li + li {
   margin-top: var(--space-6);
 }
@@ -352,6 +363,30 @@
   font-size: 0.8rem;
 }
 
+/*
+ * The thinking summary (#490) is quieter than a text of the agent: no card, a
+ * dotted line at its side, and the muted colour. A model of the vendor wrote it.
+ */
+.agent-block.agent-thinking {
+  padding-block: 0;
+  background: transparent;
+  border-inline-start: 3px dotted var(--color-border);
+  border-radius: 0;
+  color: var(--color-muted);
+}
+
+.agent-turn > .agent-thinking {
+  margin-top: var(--space-2);
+}
+
+.agent-thinking .agent-block-label-long {
+  background: var(--color-bg);
+}
+
+.agent-thinking-text {
+  margin: var(--space-1) 0 0;
+}
+
 /* The text itself: monospace, with its line breaks, and long lines wrap. */
 .agent-box {
   margin: var(--space-1) 0 0;
@@ -378,6 +413,15 @@
 
 .agent-result-failed .agent-box {
   border-color: var(--color-error);
+}
+
+/* The words about the part of a long result that the view reads now. */
+.agent-rest {
+  margin: var(--space-1) 0 0;
+}
+
+.agent-rest-failed {
+  color: var(--color-error);
 }
 
 /* The words about a part of a text that is not in the store. */

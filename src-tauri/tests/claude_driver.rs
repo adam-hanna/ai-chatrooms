@@ -1393,6 +1393,74 @@ async fn resume_passes_the_id_and_sends_session_ready() {
     driver.shutdown().await.unwrap();
 }
 
+/// #490: each start and each resume asks for the thinking summary. A CLI
+/// that refuses the option gets one new start with no option, and the agent
+/// runs a turn. The first process and its files are gone.
+#[tokio::test]
+async fn a_cli_that_refuses_the_thinking_option_still_runs_a_turn() {
+    for (scenario, resume) in [
+        ("normal", false),
+        ("old_cli", false),
+        ("old_cli", true),
+        ("old_value", false),
+    ] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events) = rig.driver(scenario).await;
+        let id = if resume {
+            let id = SessionId::from(SESSION);
+            driver.resume(&cfg(&rig.work()), &id).await.unwrap();
+            id
+        } else {
+            driver.start(&cfg(&rig.work())).await.unwrap()
+        };
+        // The refused process sent no event.
+        assert_eq!(
+            next(&mut events).await,
+            DriverEvent::SessionReady {
+                session_id: id,
+                route: Route::Subscription
+            }
+        );
+        let starts: Vec<String> = rig
+            .recorded()
+            .into_iter()
+            .filter(|line| line.starts_with("ARGS "))
+            .collect();
+        let option = " --thinking-display summarized";
+        let with: Vec<bool> = starts.iter().map(|args| args.contains(option)).collect();
+        if scenario == "normal" {
+            assert_eq!(with, [true]);
+        } else {
+            assert_eq!(with, [true, false], "{scenario}");
+            assert_eq!(starts[0].replace(option, "").contains("--resume"), resume);
+            assert_eq!(starts[1].contains("--resume"), resume);
+        }
+        assert_eq!(rig.manager.live_children().len(), 1, "{scenario}");
+        assert_eq!(rig.launch_dirs().len(), 1, "{scenario}");
+        driver.prompt(input("in-1", "hello")).await.unwrap();
+        let turn = until(&mut events, is_turn_end).await;
+        assert_eq!(turn_stop(&turn), Some(StopReason::Completed), "{scenario}");
+        driver.shutdown().await.unwrap();
+        assert_eq!(rig.fake_failures(), Vec::<String>::new(), "{scenario}");
+    }
+}
+
+/// #490: each other failure of a start gives no second start.
+#[tokio::test]
+async fn another_failed_start_gives_no_second_start() {
+    for scenario in ["exit_on_start", "bus_failed", "login_on_init"] {
+        let rig = Rig::new().await;
+        let (mut driver, _events) = rig.driver(scenario).await;
+        driver.start(&cfg(&rig.work())).await.unwrap_err();
+        let starts = rig
+            .recorded()
+            .iter()
+            .filter(|line| line.starts_with("ARGS "))
+            .count();
+        assert_eq!(starts, 1, "{scenario}");
+    }
+}
+
 #[tokio::test]
 async fn resume_of_an_unknown_session_is_unknown_session() {
     for scenario in ["unknown_session", "unknown_session_late"] {

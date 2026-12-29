@@ -3,26 +3,37 @@
 // only while the view "Agents" shows that agent. The UI holds no source of
 // truth: each turn and each row comes from the store of the core
 // (`read_transcript`, `read_turn`); the live tail is the text of the
-// `member://activity` events that the supervisor did not write as a row yet.
+// `member://activity` events that the view did not read as a row yet.
 //
-// The live tail and the stored rows. The supervisor writes the `text` row of
-// a part of the text (`flush_text`) only before a row of another kind or the
-// end of the turn, and then sends the last joined text of that part, then the
-// activity of the other kind. Thus:
+// The live tails and the stored rows. The agent writes its text and its
+// thinking summary (#490) in parts. The supervisor writes the row of a part
+// (`flush_text`) only before a row or a text of another kind, or at the end of
+// the turn. Then it sends the last joined text of that part, then the activity
+// of the other kind. So the thinking ends the text before it, and the text ends
+// the thinking before it. Thus:
 //
-// - An activity of another kind seals the tail: its text is in the store.
-//   The next `text` activity starts a new tail.
-// - A read that gives a new `text` row as the last row of the turn, with no
-//   activity of another kind during the read, stored the text of the open
-//   tail: the tail clears, and each `text` activity of that turn is dropped
-//   until the next activity of another kind (`textStored`). So the late last
-//   text of the part does not start a tail that repeats the row.
-// - A read that gives a new `text` row before other rows (an older part)
-//   does not clear an open tail: the tail is the text of a later part.
+// - An activity of another kind seals the open tail: its row is in the store.
+//   The next text starts a new tail. The sealed tail shows until a read gives
+//   its row. A list is necessary: the thinking can start before the read of the
+//   text before it ends.
+// - A sealed tail clears when a read gives a new row with its text, or at the
+//   end of each read of its turn that started after the seal. The second rule
+//   also clears a tail with a gap (a lost activity).
+// - The open tail clears when a read gives its row: a new row of its kind that
+//   holds its text, or that is the last row of the turn, with no activity of
+//   another kind during the read. Then each activity of that kind and that
+//   turn is dropped until the next activity of another kind (`storedPart`). So
+//   the late last text of the part does not start a tail that repeats the row.
+// - A read that gives a new row before other rows (an older part) does not
+//   clear an open tail: the tail is the text of a later part.
+// - A summary with no visible character has no row. Its tail clears at the seal.
 // - A `text` row with `parent` is the text of a subagent (#459, issue 5
-//   (c)). It has no activity and is not in the tail, so these rules ignore
+//   (c)). It has no activity and is not in a tail, so these rules ignore
 //   it. The supervisor writes a `plan` row with the activity `plan`, which
 //   seals the tail as each other kind does (review of PR #475, P2-1).
+// - The tails together hold at most `LIVE_LIMIT` characters. Above it, the
+//   oldest live text leaves the view, and `skipped` counts it, so that the view
+//   says it in words. The stored row shows the whole text.
 //
 // #459, issue 5 (d): the marks. The view keeps the room events of its
 // member that change its session or its turn (`MARK_KINDS`) and shows each
@@ -41,7 +52,7 @@ import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import type { CoreError } from "../../core/errors";
 import { clockTime } from "../members/memberText";
 import { eventParts, type Part } from "../timeline/describe";
-import { isSubagentText } from "./turnRows";
+import { type PartKind, partOf } from "./turnRows";
 
 export type HistoryState = {
   memberId: string;
@@ -49,16 +60,16 @@ export type HistoryState = {
   /** Oldest first, no duplicate `id`. */
   turns: TranscriptTurn[];
   fromStart: boolean;
-  /** The text of the running turn that has no stored `text` row yet. */
-  liveTail: LiveTail | null;
+  /** The parts of the running turn whose rows the view does not have yet, oldest first. Only the last one can be open. */
+  liveTails: readonly LiveTail[];
   /**
-   * The count of the activities of the member that are not `text`. A read
-   * takes it at its start: when it changed, an activity came during the
-   * read.
+   * The count of the ends of a part: each activity of the member that is not
+   * `text` or `thinking`, and each change between these two. A read takes it
+   * at its start: when it changed, a part ended during the read.
    */
   activitySeq: number;
-  /** The turn whose last `text` activities are in a stored row: they are dropped. */
-  textStored: string | null;
+  /** The part whose last activities are in a stored row: they are dropped. */
+  storedPart: { turnId: string; kind: PartKind } | null;
   /** `true`: new rows keep the newest row in view. */
   follow: boolean;
   /** The rows that came while `follow` was false. */
@@ -192,11 +203,55 @@ function mergeMarks(
   return changed ? [...byId.values()].sort((a, b) => a.id - b.id) : list;
 }
 
-/**
- * The text of a running turn that the store does not have yet. `sealed`: an
- * activity of another kind came after it, so its text is in the store.
- */
-export type LiveTail = { turnId: string; text: string; sealed: boolean };
+/** One part of the text or of the thinking summary of a running turn. */
+export type LiveTail = {
+  turnId: string;
+  kind: PartKind;
+  text: string;
+  /** `activitySeq` when the part ended: its row is in the store. `null`: the agent writes it now. */
+  sealedAt: number | null;
+  /** The count of the first characters that left the view (`LIVE_LIMIT`). */
+  skipped: number;
+};
+
+const NO_TAILS: readonly LiveTail[] = [];
+
+/** The most characters of the live tails together. */
+export const LIVE_LIMIT = 256 * 1024;
+
+/** The characters that leave in one step above `LIVE_LIMIT`, so that the text does not move at each activity. */
+export const LIVE_STEP = 64 * 1024;
+
+/** The tails with at most `LIVE_LIMIT` characters: the oldest text leaves first. */
+function boundTails(tails: readonly LiveTail[]): readonly LiveTail[] {
+  let extra = tails.reduce((sum, tail) => sum + tail.text.length, 0) - LIVE_LIMIT;
+  if (extra <= 0) return tails;
+  extra += LIVE_STEP;
+  return tails.map((tail) => {
+    let count = Math.min(extra, tail.text.length);
+    extra -= count;
+    // Not between the two halves of a character.
+    if (/^[\uDC00-\uDFFF]/.test(tail.text.slice(count, count + 1))) count += 1;
+    return count === 0
+      ? tail
+      : { ...tail, text: tail.text.slice(count), skipped: tail.skipped + count };
+  });
+}
+
+/** The tails after the end of the open part of `turnId` (each turn when `null`). */
+function sealTails(
+  tails: readonly LiveTail[],
+  turnId: string | null,
+  seq: number,
+): readonly LiveTail[] {
+  const open = tails.at(-1);
+  if (open === undefined || open.sealedAt !== null) return tails;
+  if (turnId !== null && open.turnId !== turnId) return tails;
+  const before = tails.slice(0, -1);
+  // The supervisor writes no row for a summary with no visible character.
+  if (open.kind === "thinking" && open.skipped === 0 && !/\S/.test(open.text)) return before;
+  return [...before, { ...open, sealedAt: seq }];
+}
 
 /** The count of newest turns that a follow read takes (section 4.2). */
 export const FOLLOW_PAGE = 5;
@@ -210,9 +265,9 @@ export function initialHistoryState(memberId: string): HistoryState {
     header: null,
     turns: [],
     fromStart: false,
-    liveTail: null,
+    liveTails: NO_TAILS,
     activitySeq: 0,
-    textStored: null,
+    storedPart: null,
     follow: true,
     unseen: 0,
     readError: null,
@@ -320,29 +375,35 @@ function mergeEvents(
   return [...byIdx.values()].sort((a, b) => a.idx - b.idx);
 }
 
+/** What a read gave for one turn: its new rows with a part of the agent, in order. */
+type Fresh = {
+  parts: TranscriptEvent[];
+  /** The last row of the turn, without the texts of subagents, when it is new and has a part. */
+  last: TranscriptEvent | null;
+};
+
 /**
  * The result of a merge: the new list (the same array when nothing
- * changed), the count of new rows, the turns with a new `text` row, and the
- * turns whose last row is a new `text` row.
+ * changed), the count of new rows, and what each turn of the read gave.
  */
 type Merged = {
   turns: TranscriptTurn[];
   added: number;
-  newText: Set<string>;
-  lastText: Set<string>;
+  read: Map<string, Fresh>;
 };
 
-/** Adds the counts of the new rows of `turn` (`old`: the turn of the list) to `merged`. */
-function countFresh(merged: Merged, turn: TranscriptTurn, old: TranscriptTurn | undefined): void {
-  const known = new Set(old?.events.map((event) => event.idx) ?? []);
-  const fresh = turn.events.filter((event) => !known.has(event.idx));
-  merged.added += fresh.length;
-  if (fresh.some(isAgentText)) merged.newText.add(turn.id);
+/** Tells if a row is the text of a subagent. */
+function isSubagentText(event: TranscriptEvent): boolean {
+  return event.kind === "text" && partOf(event) === null;
 }
 
-/** Tells if a row is a `text` row of the agent, not the text of a subagent. */
-function isAgentText(event: TranscriptEvent): boolean {
-  return event.kind === "text" && !isSubagentText(event);
+/** The new rows of `next` (`old`: the turn of the list before the read). */
+function freshOf(next: TranscriptTurn, old: TranscriptTurn | undefined): Fresh & { count: number } {
+  const known = new Set(old?.events.map((event) => event.idx) ?? []);
+  const rows = next.events.filter((event) => !known.has(event.idx));
+  const parts = rows.filter((event) => partOf(event) !== null);
+  const last = next.events.filter((event) => !isSubagentText(event)).at(-1) ?? null;
+  return { count: rows.length, parts, last: last !== null && parts.includes(last) ? last : null };
 }
 
 /**
@@ -352,27 +413,20 @@ function isAgentText(event: TranscriptEvent): boolean {
  * nothing gives the same array, so that the view renders nothing again.
  */
 function mergeTurns(list: TranscriptTurn[], incoming: readonly TranscriptTurn[]): Merged {
-  const merged: Merged = { turns: list, added: 0, newText: new Set(), lastText: new Set() };
+  const merged: Merged = { turns: list, added: 0, read: new Map() };
   let turns: TranscriptTurn[] | null = null;
   const at = new Map(list.map((turn, index) => [turn.id, index]));
   for (const turn of incoming) {
     const current = turns ?? list;
     const index = at.get(turn.id);
     const old = index === undefined ? undefined : current[index];
-    countFresh(merged, turn, old);
     const next =
       old === undefined
         ? { ...turn, events: mergeEvents([], turn.events) }
         : { ...turn, events: mergeEvents(old.events, turn.events) };
-    // The last row that is not the text of a subagent.
-    const last = next.events.filter((event) => !isSubagentText(event)).at(-1);
-    if (
-      last !== undefined &&
-      last.kind === "text" &&
-      !(old?.events.some((event) => event.idx === last.idx) ?? false)
-    ) {
-      merged.lastText.add(turn.id);
-    }
+    const { count, ...fresh } = freshOf(next, old);
+    merged.added += count;
+    merged.read.set(turn.id, fresh);
     if (old !== undefined && index !== undefined && sameTurn(old, next)) continue;
     turns ??= [...list];
     if (index === undefined) {
@@ -387,36 +441,92 @@ function mergeTurns(list: TranscriptTurn[], incoming: readonly TranscriptTurn[])
 }
 
 /**
- * The state after a merge: the list, the count of unseen rows, and the live
- * tail (the rules at the top of this file). `quiet`: no activity of another
- * kind came during the read.
+ * The live tails after a read that started at `seq` (the rules at the top of
+ * this file). The same array when nothing changes.
  */
-function afterMerge(state: HistoryState, merged: Merged, quiet: boolean): HistoryState {
-  const tail = state.liveTail;
-  let liveTail = tail;
-  if (tail !== null) {
+function tailsAfter(state: HistoryState, merged: Merged, seq: number): readonly LiveTail[] {
+  /** The new rows that no sealed tail has. */
+  const left = new Map([...merged.read].map(([id, fresh]) => [id, [...fresh.parts]]));
+  const tails = state.liveTails.filter((tail) => {
     const turn = merged.turns.find((item) => item.id === tail.turnId);
-    const ended = turn !== undefined && turn.endedAt !== null;
-    const stored =
-      merged.newText.has(tail.turnId) &&
-      (tail.sealed || (quiet && merged.lastText.has(tail.turnId)));
-    if (ended || stored) liveTail = null;
-  }
+    if (turn !== undefined && turn.endedAt !== null) return false;
+    const rows = left.get(tail.turnId);
+    if (rows === undefined) return true;
+    if (tail.sealedAt !== null) {
+      const at = rows.findIndex((event) => {
+        const part = partOf(event);
+        return part?.kind === tail.kind && part.text.endsWith(tail.text);
+      });
+      // The parts are in the order of the rows.
+      rows.splice(0, at + 1);
+      return at < 0 && tail.sealedAt > seq;
+    }
+    const last = merged.read.get(tail.turnId)?.last ?? null;
+    return !rows.some((event) => {
+      const part = partOf(event);
+      if (part?.kind !== tail.kind) return false;
+      return part.text.includes(tail.text) || (event === last && seq === state.activitySeq);
+    });
+  });
+  return tails.length === state.liveTails.length ? state.liveTails : tails;
+}
+
+/** The state after a merge: the list, the count of unseen rows, and the live tails. `seq`: `activitySeq` at the start of the read. */
+function afterMerge(state: HistoryState, merged: Merged, seq: number): HistoryState {
+  const liveTails = tailsAfter(state, merged, seq);
+  const before = state.liveTails.at(-1);
+  const isOpen = liveTails.at(-1)?.sealedAt === null;
   const newest = merged.turns.at(-1);
-  const textStored =
-    quiet && newest !== undefined && newest.endedAt === null && merged.lastText.has(newest.id)
-      ? newest.id
-      : state.textStored;
+  const last = newest === undefined ? null : (merged.read.get(newest.id)?.last ?? null);
+  const part = last === null ? null : partOf(last);
+  let { storedPart } = state;
+  if (!isOpen && newest !== undefined && newest.endedAt === null) {
+    if (before?.sealedAt === null && before.turnId === newest.id) {
+      storedPart = { turnId: newest.id, kind: before.kind };
+    } else if (part !== null && seq === state.activitySeq) {
+      storedPart = { turnId: newest.id, kind: part.kind };
+    }
+  }
   const unseen = state.follow ? 0 : state.unseen + merged.added;
   if (
     merged.turns === state.turns &&
-    liveTail === state.liveTail &&
-    textStored === state.textStored &&
+    liveTails === state.liveTails &&
+    storedPart === state.storedPart &&
     unseen === state.unseen
   ) {
     return state;
   }
-  return { ...state, turns: merged.turns, liveTail, textStored, unseen };
+  return { ...state, turns: merged.turns, liveTails, storedPart, unseen };
+}
+
+/** The state after the `text` or the `thinking` activity `event`. */
+function afterPart(
+  state: HistoryState,
+  kind: PartKind,
+  turnId: string | null,
+  text: string | null,
+): HistoryState {
+  if (turnId === null || text === null || text.length === 0) return state;
+  const ended = state.turns.find((turn) => turn.id === turnId)?.endedAt;
+  if (ended !== undefined && ended !== null) return state;
+  let { activitySeq, storedPart } = state;
+  let tails = state.liveTails.filter((tail) => tail.turnId === turnId);
+  let open = tails.at(-1);
+  if (open?.sealedAt !== null) open = undefined;
+  const stored = storedPart?.turnId === turnId ? storedPart.kind : null;
+  const before = open?.kind ?? stored;
+  if (before === kind && open === undefined) return state;
+  if (before !== null && before !== kind) {
+    activitySeq += 1;
+    storedPart = null;
+    tails = [...sealTails(tails, turnId, activitySeq)];
+    open = undefined;
+  }
+  tails =
+    open === undefined
+      ? [...tails, { turnId, kind, text, sealedAt: null, skipped: 0 }]
+      : [...tails.slice(0, -1), { ...open, text: open.text + text }];
+  return { ...state, activitySeq, storedPart, liveTails: boundTails(tails) };
 }
 
 export function reduceHistory(state: HistoryState, action: HistoryAction): HistoryState {
@@ -428,7 +538,6 @@ export function reduceHistory(state: HistoryState, action: HistoryAction): Histo
       if (state.header === null || action.member.id !== state.memberId) return state;
       return { ...state, header: { ...state.header, member: action.member } };
     case "page": {
-      const quiet = action.seq === state.activitySeq;
       let next: HistoryState;
       if (action.replace) {
         const fresh = mergeTurns([], action.turns);
@@ -438,10 +547,10 @@ export function reduceHistory(state: HistoryState, action: HistoryAction): Histo
             const old = state.turns[index];
             return old !== undefined && sameTurn(old, turn);
           });
-        next = same ? state : afterMerge({ ...state, turns: [] }, fresh, quiet);
+        next = same ? state : afterMerge({ ...state, turns: [] }, fresh, action.seq);
         if (next.fromStart !== action.fromStart) next = { ...next, fromStart: action.fromStart };
       } else {
-        next = afterMerge(state, mergeTurns(state.turns, action.turns), quiet);
+        next = afterMerge(state, mergeTurns(state.turns, action.turns), action.seq);
       }
       return next.readError === null ? next : { ...next, readError: null };
     }
@@ -455,42 +564,21 @@ export function reduceHistory(state: HistoryState, action: HistoryAction): Histo
       // Only a turn that the list has: a turn that is not there comes with
       // the next read of the newest turns, in its place.
       if (!state.turns.some((turn) => turn.id === action.turn.id)) return state;
-      return afterMerge(
-        state,
-        mergeTurns(state.turns, [action.turn]),
-        action.seq === state.activitySeq,
-      );
+      return afterMerge(state, mergeTurns(state.turns, [action.turn]), action.seq);
     }
     case "activity": {
       const event = action.activity;
       if (event.memberId !== state.memberId) return state;
-      if (event.kind !== "text") {
-        // The text before this activity is in the store.
-        const tail = state.liveTail;
-        let liveTail = tail;
-        if (event.kind === "turn_started") {
-          liveTail = null;
-        } else if (
-          tail !== null &&
-          !tail.sealed &&
-          (event.turnId === null || tail.turnId === event.turnId)
-        ) {
-          liveTail = { ...tail, sealed: true };
-        }
-        return { ...state, activitySeq: state.activitySeq + 1, liveTail, textStored: null };
+      if (event.kind === "text" || event.kind === "thinking") {
+        return afterPart(state, event.kind, event.turnId, event.text);
       }
-      if (event.turnId === null || event.text === null || event.text.length === 0) {
-        return state;
-      }
-      if (state.textStored === event.turnId) return state;
-      const ended = state.turns.find((turn) => turn.id === event.turnId)?.endedAt;
-      if (ended !== undefined && ended !== null) return state;
-      const tail = state.liveTail;
-      const text =
-        tail !== null && tail.turnId === event.turnId && !tail.sealed
-          ? tail.text + event.text
-          : event.text;
-      return { ...state, liveTail: { turnId: event.turnId, text, sealed: false } };
+      // The part before this activity is in the store.
+      const activitySeq = state.activitySeq + 1;
+      const liveTails =
+        event.kind === "turn_started"
+          ? NO_TAILS
+          : sealTails(state.liveTails, event.turnId, activitySeq);
+      return { ...state, activitySeq, liveTails, storedPart: null };
     }
     case "follow":
       if (state.follow === action.follow && (!action.follow || state.unseen === 0)) return state;

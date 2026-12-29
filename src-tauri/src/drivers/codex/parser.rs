@@ -12,6 +12,8 @@
 //! | --- | --- |
 //! | `turn/started` | `TurnStarted` |
 //! | `item/agentMessage/delta` | `TextDelta` |
+//! | `item/reasoning/summaryTextDelta` of the active turn (#490) | `ThinkingDelta`; `new_part` at each new item and each new `summaryIndex` |
+//! | `item/completed` of a `reasoning` item with no such delta (#490) | one `ThinkingDelta` for each part of its `summary` |
 //! | `item/started` of `commandExecution`, `fileChange`, `mcpToolCall` | `ToolCall` |
 //! | `item/started` of a kind of [`OTHER_ITEM_KINDS`] (#374) | `ToolCall` with the kind as the name and a small input |
 //! | `item/started` of an unknown kind (#374) | `ToolCall` "unknown tool item <kind>" with no input, at most [`MAX_UNKNOWN_ITEMS_PER_TURN`] in a turn |
@@ -44,7 +46,7 @@
 //! [`ThreadParser::fail_active_turn`]. The parser logs only method names and
 //! item types, at debug level.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Map, Value, json};
 
@@ -52,7 +54,7 @@ use super::protocol::{ProtocolError, redact_bus_url};
 use crate::bus_mcp::tokens::redact_json_texts;
 use crate::drivers::{
     CompactionCause, DriverEvent, ErrorKind, MAX_PLAN_STEPS, MAX_PLAN_TEXT_BYTES, PlanStatus,
-    PlanStep, StopReason,
+    PlanStep, StopReason, cut_tool_result,
 };
 use crate::model::{InputId, TurnId, UnixMillis};
 
@@ -61,7 +63,7 @@ use crate::model::{InputId, TurnId, UnixMillis};
 pub type TurnIdSource = Box<dyn FnMut() -> TurnId + Send>;
 
 /// The longest `ToolResult.summary`, in bytes. A command can print megabytes.
-pub const SUMMARY_MAX_BYTES: usize = 16 * 1024;
+pub const SUMMARY_MAX_BYTES: usize = crate::drivers::MAX_TOOL_RESULT_BYTES;
 
 /// The most tool items that wait for their `item/completed`. A command of an
 /// interrupted turn can stay alive (#10). Above the limit, the oldest item is
@@ -276,6 +278,12 @@ struct Turn {
     unknown_items: usize,
     /// #374 review (P3-4): the rows of [`OTHER_ITEM_KINDS`] in this turn.
     other_items: usize,
+    /// #490: the item ID and the `summaryIndex` of the last delta of a
+    /// thinking summary in this turn.
+    reasoning: Option<(String, u64)>,
+    /// #490: the open `reasoning` items that had a delta: the end of such an
+    /// item repeats its text.
+    reasoned: HashSet<String>,
 }
 
 impl Turn {
@@ -288,6 +296,8 @@ impl Turn {
             steers: Vec::new(),
             unknown_items: 0,
             other_items: 0,
+            reasoning: None,
+            reasoned: HashSet::new(),
         }
     }
 
@@ -727,6 +737,7 @@ impl ThreadParser {
             "turn/started" => self.turn_started(params),
             "turn/completed" => self.turn_completed(params),
             "item/agentMessage/delta" => self.text_delta(params),
+            "item/reasoning/summaryTextDelta" => Ok(self.reasoning_delta(params)),
             "item/started" => self.item_started(params),
             "item/completed" => self.item_completed(params),
             "thread/tokenUsage/updated" => self.usage(params),
@@ -1010,6 +1021,81 @@ impl ThreadParser {
         }])
     }
 
+    /// #490: a part of the thinking summary. Each delta names its item and its
+    /// part (`summaryIndex`), so the parser does not need
+    /// `item/reasoning/summaryPartAdded`. The recording of 0.177.4 has no such
+    /// notification for the first part. The summary is an extra: an unreadable
+    /// delta gives no event and does not fail the turn.
+    fn reasoning_delta(&mut self, params: &Value) -> Vec<DriverEvent> {
+        let field = |name: &str| params.get(name).and_then(Value::as_str);
+        let (Some(text), Some(item), Some(turn)) =
+            (field("delta"), field("itemId"), field("turnId"))
+        else {
+            tracing::debug!("a reasoning delta with no text, item or turn");
+            return Vec::new();
+        };
+        let part = params
+            .get("summaryIndex")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        // The thinking about a compaction summary is not work of the agent.
+        let in_compaction = self.in_compaction;
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| !in_compaction && active.vendor == turn)
+        else {
+            tracing::debug!("a reasoning delta of a turn that is not active");
+            return Vec::new();
+        };
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let new_part = !active
+            .reasoning
+            .as_ref()
+            .is_some_and(|(open, index)| open == item && *index == part);
+        if new_part {
+            active.reasoning = Some((item.to_owned(), part));
+            active.reasoned.insert(item.to_owned());
+        }
+        vec![DriverEvent::ThinkingDelta {
+            text: text.to_owned(),
+            new_part,
+        }]
+    }
+
+    /// #490: the end of a `reasoning` item. Its `summary` repeats the deltas,
+    /// so it gives events only when no delta of the item came. Codex 0.177.4
+    /// completes a reasoning item before the next item starts. The rule also
+    /// holds for an end that comes later.
+    fn reasoning_completed(&mut self, params: &Value, item: &Value) -> Vec<DriverEvent> {
+        let turn = params.get("turnId").and_then(Value::as_str);
+        let in_compaction = self.in_compaction;
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| !in_compaction && turn == Some(active.vendor.as_str()))
+        else {
+            return Vec::new();
+        };
+        let id = item.get("id").and_then(Value::as_str);
+        if id.is_some_and(|id| active.reasoned.remove(id)) {
+            return Vec::new();
+        }
+        item.get("summary")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| DriverEvent::ThinkingDelta {
+                text: text.to_owned(),
+                new_part: true,
+            })
+            .collect()
+    }
+
     /// #459, issue 5 (b): the whole plan of the turn (the tool
     /// `update_plan`). The shape is `TurnPlanUpdatedNotification` of the
     /// source at `rust-v0.177.4` (`app-server-protocol/src/protocol/v2/
@@ -1230,6 +1316,7 @@ impl ThreadParser {
                     before_tokens: self.last_context_tokens,
                 }]);
             }
+            "reasoning" => return Ok(self.reasoning_completed(params, item)),
             other if is_item_without_event(other) => return Ok(Vec::new()),
             // #374: the other kinds and the unknown kinds. Only an item with
             // an open `ToolCall` gives a result (below).
@@ -1251,7 +1338,7 @@ impl ThreadParser {
         Ok(vec![DriverEvent::ToolResult {
             id,
             ok,
-            summary: truncate(&redact_bus_url(&summary)),
+            summary: cut_tool_result(redact_bus_url(&summary), 0),
         }])
     }
 
@@ -1802,18 +1889,6 @@ fn status_text(status: &str) -> String {
     }
 }
 
-/// Cuts `text` to [`SUMMARY_MAX_BYTES`] at a character boundary.
-fn truncate(text: &str) -> String {
-    if text.len() <= SUMMARY_MAX_BYTES {
-        return text.to_owned();
-    }
-    let mut end = SUMMARY_MAX_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[{} more bytes]", &text[..end], text.len() - end)
-}
-
 /// At most 64 bytes of a name from the CLI, for a log line.
 fn short(text: &str) -> &str {
     let mut end = text.len().min(64);
@@ -1884,9 +1959,9 @@ fn is_known_without_event(method: &str) -> bool {
         || method.starts_with("item/reasoning/")
 }
 
-/// The item types that give no event: the user message, the text of the agent
-/// (its deltas give `TextDelta`) and the reasoning. Each other type gives a
-/// `ToolCall` (#374).
+/// The item types that give no event of their own: the user message, the text
+/// of the agent (its deltas give `TextDelta`) and the reasoning (its deltas
+/// give `ThinkingDelta`, #490). Each other type gives a `ToolCall` (#374).
 fn is_item_without_event(kind: &str) -> bool {
     matches!(kind, "userMessage" | "agentMessage" | "reasoning")
 }
@@ -3112,7 +3187,24 @@ mod tests {
                 "account/updated",
                 json!({ "authMode": "chatgpt", "planType": "PLAN" }),
             ),
+            // #490: with no item and no turn, or of another turn, or empty.
             ("item/reasoning/summaryTextDelta", json!({ "delta": "x" })),
+            (
+                "item/reasoning/summaryTextDelta",
+                json!({ "threadId": "t", "turnId": "v0", "itemId": "r1", "delta": "x",
+                    "summaryIndex": 0 }),
+            ),
+            (
+                "item/reasoning/summaryTextDelta",
+                json!({ "threadId": "t", "turnId": "v1", "itemId": "r1", "delta": "",
+                    "summaryIndex": 0 }),
+            ),
+            // The raw thinking is never read.
+            (
+                "item/reasoning/textDelta",
+                json!({ "threadId": "t", "turnId": "v1", "itemId": "r1", "delta": "raw",
+                    "contentIndex": 0 }),
+            ),
             ("warning", json!({ "message": "x" })),
             (
                 "turn/diff/updated",
@@ -4566,6 +4658,181 @@ mod tests {
                 ok: false,
                 summary: "the body is empty".into(),
             }])
+        );
+    }
+
+    /// #490, the recording of 29 December 2026 (codex-cli 0.177.4 with
+    /// `summary: "detailed"`, `codex-0.177.4/app-server-reasoning/lines.jsonl`,
+    /// IDs zeroed, times 0). The replay gives each part of the summary of each
+    /// `reasoning` item one time, as one new part, before the text.
+    #[test]
+    fn the_recorded_reasoning_gives_each_part_once() {
+        let path = fixtures_root().join("codex-0.177.4/app-server-reasoning/lines.jsonl");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(personal_data_in(&text), None);
+        let mut parser = counter_parser();
+        let mut events = Vec::new();
+        let mut parts = Vec::new();
+        for line in text.lines() {
+            let value: Value = serde_json::from_str(line).unwrap();
+            let item = &value["params"]["item"];
+            if value["method"] == "item/completed" && item["type"] == "reasoning" {
+                for part in item["summary"].as_array().unwrap() {
+                    parts.push(part.as_str().unwrap().to_owned());
+                }
+            }
+            match parse_line(line).unwrap() {
+                Incoming::Response {
+                    result: Ok(result), ..
+                } => {
+                    parser
+                        .on_turn_start_result(&input("in-1"), &result)
+                        .unwrap();
+                }
+                Incoming::Notification { method, params } => {
+                    events.extend(parser.on_notification(&method, &params).unwrap());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(parts.len(), 11);
+        let mut expected: Vec<DriverEvent> = parts
+            .into_iter()
+            .map(|text| DriverEvent::ThinkingDelta {
+                text,
+                new_part: true,
+            })
+            .collect();
+        for text in ["The", " integers"] {
+            expected.push(DriverEvent::TextDelta { text: text.into() });
+        }
+        assert_eq!(events[1..events.len() - 1], expected);
+        assert!(matches!(
+            events.last(),
+            Some(DriverEvent::TurnCompleted {
+                stop: StopReason::Completed,
+                ..
+            })
+        ));
+    }
+
+    /// #490: more deltas of one part join. The parts of the completed item
+    /// count only when no delta of the item came.
+    #[test]
+    fn a_reasoning_item_gives_its_summary_from_the_deltas_or_from_its_end() {
+        let mut parser = running();
+        let delta = |item: &str, index: u64, text: &str| {
+            json!({ "threadId": "t", "turnId": "v1", "itemId": item, "delta": text,
+                "summaryIndex": index })
+        };
+        let done = |item: &str, summary: Value| {
+            json!({ "threadId": "t", "turnId": "v1",
+                "item": { "type": "reasoning", "id": item, "summary": summary, "content": [] } })
+        };
+        let mut got = Vec::new();
+        for (method, params) in [
+            ("item/reasoning/summaryTextDelta", delta("r1", 0, "a")),
+            ("item/reasoning/summaryTextDelta", delta("r1", 0, "b")),
+            ("item/reasoning/summaryTextDelta", delta("r1", 1, "c")),
+            ("item/completed", done("r1", json!(["ab", "c"]))),
+            ("item/reasoning/summaryTextDelta", delta("r2", 0, "d")),
+            ("item/completed", done("r2", json!(["d"]))),
+            ("item/completed", done("r3", json!(["e", "", "f"]))),
+        ] {
+            for event in parser.on_notification(method, &params).unwrap() {
+                match event {
+                    DriverEvent::ThinkingDelta { text, new_part } => got.push((text, new_part)),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        let expected = [
+            ("a", true),
+            ("b", false),
+            ("c", true),
+            ("d", true),
+            ("e", true),
+            ("f", true),
+        ];
+        assert_eq!(
+            got,
+            expected.map(|(text, new_part)| (text.to_owned(), new_part))
+        );
+    }
+
+    /// The thinking texts of `events`. Another event fails the test.
+    fn thinking(parser: &mut ThreadParser, method: &str, params: &Value) -> Vec<String> {
+        let events = parser.on_notification(method, params).unwrap();
+        let text = |event| match event {
+            DriverEvent::ThinkingDelta { text, .. } => text,
+            other => panic!("{other:?}"),
+        };
+        events.into_iter().map(text).collect()
+    }
+
+    fn reasoning_delta(item: &str, text: &str) -> Value {
+        json!({ "threadId": "t", "turnId": "v1", "itemId": item, "delta": text,
+            "summaryIndex": 0 })
+    }
+
+    fn reasoning_item(item: &str, text: &str) -> Value {
+        json!({ "threadId": "t", "turnId": "v1",
+            "item": { "type": "reasoning", "id": item, "summary": [text], "content": [] } })
+    }
+
+    /// #490: the end of an item after the start of the next one does not
+    /// repeat its text. Codex 0.177.4 does not send this order.
+    #[test]
+    fn a_reasoning_item_that_ends_late_gives_its_text_once() {
+        let mut parser = running();
+        let mut got = Vec::new();
+        for (method, params) in [
+            (
+                "item/reasoning/summaryTextDelta",
+                reasoning_delta("r1", "a"),
+            ),
+            (
+                "item/reasoning/summaryTextDelta",
+                reasoning_delta("r2", "b"),
+            ),
+            ("item/completed", reasoning_item("r1", "a")),
+            ("item/completed", reasoning_item("r3", "c")),
+            ("item/completed", reasoning_item("r2", "b")),
+        ] {
+            got.extend(thinking(&mut parser, method, &params));
+        }
+        assert_eq!(got, ["a", "b", "c"]);
+    }
+
+    /// #490: the thinking about a compaction summary is not work of the
+    /// agent. It gives no event, from the deltas and from the end of an item.
+    #[test]
+    fn the_thinking_of_a_compaction_gives_no_event() {
+        let mut parser = running();
+        let compaction =
+            json!({ "turnId": "v1", "item": { "type": "contextCompaction", "id": "c" } });
+        let delta = "item/reasoning/summaryTextDelta";
+        let none: [&str; 0] = [];
+        assert_eq!(
+            thinking(&mut parser, delta, &reasoning_delta("r1", "a")),
+            ["a"]
+        );
+        let started = parser.on_notification("item/started", &compaction);
+        assert_eq!(started, Ok(vec![]));
+        assert_eq!(
+            thinking(&mut parser, delta, &reasoning_delta("r2", "b")),
+            none
+        );
+        for item in ["r2", "r3"] {
+            let item = reasoning_item(item, "b");
+            assert_eq!(thinking(&mut parser, "item/completed", &item), none);
+        }
+        parser
+            .on_notification("item/completed", &compaction)
+            .unwrap();
+        assert_eq!(
+            thinking(&mut parser, delta, &reasoning_delta("r4", "d")),
+            ["d"]
         );
     }
 

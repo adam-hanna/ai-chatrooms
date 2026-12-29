@@ -32,6 +32,17 @@ export function textRow(idx: number, text: string): TranscriptEvent {
   return row(idx, "text", { text });
 }
 
+export function thinkingRow(idx: number, text: string): TranscriptEvent {
+  return row(idx, "thinking", { text });
+}
+
+/** #490: a tool result as a page gives it: its first 16 KiB, and the count of the bytes after them. */
+export function cutResult(idx: number, id: string, output: string): TranscriptEvent {
+  const cutBytes = output.length - 16_384;
+  const summary = `${output.slice(0, 16_384)}\n[${cutBytes} more bytes]`;
+  return { ...row(idx, "tool_result", { id, ok: true, summary }), cutBytes };
+}
+
 /** A room event of the room of the tests. */
 export function roomEvent(id: number, createdAt: number, kind: RoomEventKind): RoomEventView {
   return { id, roomId: ROOM_ID, atSeq: 0, kind, createdAt };
@@ -40,7 +51,8 @@ export function roomEvent(id: number, createdAt: number, kind: RoomEventKind): R
 export type Call =
   | { name: "getAgent"; args: [string] }
   | { name: "readTranscript"; args: [string, string | null, number | null] }
-  | { name: "readTurn"; args: [string, string, number | null] };
+  | { name: "readTurn"; args: [string, string, number | null] }
+  | { name: "readTurnRow"; args: [string, string, number] };
 
 type Waiting = { call: Call; resolve: (value: unknown) => void; reject: (reason: unknown) => void };
 
@@ -72,6 +84,7 @@ export class FakeAgentCore {
     getAgent: (...args) => this.wait({ name: "getAgent", args }),
     readTranscript: (...args) => this.wait({ name: "readTranscript", args }),
     readTurn: (...args) => this.wait({ name: "readTurn", args }),
+    readTurnRow: (...args) => this.wait({ name: "readTurnRow", args }),
     readRoomEvents: async (roomId, afterId, beforeId, limit) => {
       this.eventReads.push([roomId, afterId, beforeId, limit]);
       if (this.eventsFailure !== null) throw this.eventsFailure;

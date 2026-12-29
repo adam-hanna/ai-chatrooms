@@ -10,7 +10,8 @@ import type { TurnId } from "./TurnId";
  */
 export type ActivityEvent = { roomId: RoomId, memberId: MemberId, turnId: TurnId | null, kind: ActivityKind, 
 /**
- * The text of `Text` (deltas joined for at most 50 ms) and of `Error`.
+ * The text of `Text` and of `Thinking` (deltas joined for at most
+ * 50 ms), and of `Error`.
  */
 text: string | null, 
 /**

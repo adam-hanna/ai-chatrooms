@@ -81,7 +81,8 @@ The PRD names in this section (`Capabilities`, `DriverEvent`, `StopReason`, `Dec
 | `Exited` | stdout closes and the process exits (#3) | The same. It applies to each thread of the process. (#8) |
 | `Plan` (#466) | none | `turn/plan/updated` of the active turn: the whole plan of the tool `update_plan` at each update. "History gaps (#466)" below. Recorded on 0.177.4 (`codex-0.177.4/app-server-plan/`). |
 | `SubagentText` (#466) | Each `text` block of an `assistant` event with a string `parent_tool_use_id`: the text of a subagent. Not from the stream deltas. "History gaps (#466)" below. Recorded on 2.1.356 (`claude-2.1.356/subagent-text/`). | none |
-| No event | `system/status`, `system/thinking_tokens`, `system/task_started`, `rate_limit_event`, `command_lifecycle`, a `thinking` block, the text blocks of an `assistant` event of the agent (the deltas give the text), the synthetic `user` events of a compaction, `system/permission_denied` (#3, #5, #6) | `thread/status/changed`, `item/*` for `userMessage`, `agentMessage` and `reasoning`, `account/*`, `mcpServer/startupStatus/updated`, `warning`, `deprecationNotice`, `serverRequest/resolved` (#8, #12, #374) |
+| `ThinkingDelta` (#490) | `stream_event` with `content_block_delta` and `thinking_delta` of the agent, with a text. `new_part` after a `content_block_start` of a `thinking` block. "The thinking summary (#490)" below. Recorded on 2.1.356 (`claude-2.1.356/thinking-summary/`). | `item/reasoning/summaryTextDelta` of the active turn. `new_part` at each new item and each new `summaryIndex`. Recorded on 0.177.4 (`codex-0.177.4/app-server-reasoning/`). |
+| No event | `system/status`, `system/thinking_tokens`, `system/task_started`, `rate_limit_event`, `command_lifecycle`, a `thinking` block (the deltas give its text), the text blocks of an `assistant` event of the agent (the deltas give the text), the synthetic `user` events of a compaction, `system/permission_denied` (#3, #5, #6) | `thread/status/changed`, `item/*` for `userMessage`, `agentMessage` and `reasoning`, `account/*`, `mcpServer/startupStatus/updated`, `warning`, `deprecationNotice`, `serverRequest/resolved` (#8, #12, #374) |
 
 ### Permission presets (PRD 6.4)
 
@@ -200,7 +201,7 @@ The `item/completed` of an `mcpToolCall` holds a copy of the result that Codex c
 
 Issue 5 of #459 (`docs/design-agent-view.md`, section 12) closes three gaps of the stored history of an agent. The window and `read_turns` read the rows.
 
-**(a) The limit of a tool result.** Both parsers cut the text of a tool result to 16 KiB (`MAX_SUMMARY_BYTES` of the Claude parser, `SUMMARY_MAX_BYTES` of the Codex parser). It was 4096 bytes. The redaction of the bus URL comes before the cut. The pruned parse of a Claude line keeps the first 32 KiB of each `text` of a tool result and of a `content` text (`MAX_KEPT_LONG_TEXT_BYTES`), so that the redaction and the cut see enough text. The memory test `claude_line_memory.rs` measures the cost: a line of 32 MiB with 2 044 results of 16 KiB had a peak of 33.3 MiB and kept 32.0 MiB (it was 17.5 MiB and 8.2 MiB with 4 KiB).
+**(a) The limit of a tool result.** #490 changed it to 256 KiB ("The thinking summary (#490)" below). At #466: both parsers cut the text of a tool result to 16 KiB (`MAX_SUMMARY_BYTES` of the Claude parser, `SUMMARY_MAX_BYTES` of the Codex parser). It was 4096 bytes. The redaction of the bus URL comes before the cut. The pruned parse of a Claude line keeps the first 32 KiB of each `text` of a tool result and of a `content` text (`MAX_KEPT_LONG_TEXT_BYTES`), so that the redaction and the cut see enough text. The memory test `claude_line_memory.rs` measures the cost: a line of 32 MiB with 2 044 results of 16 KiB had a peak of 33.3 MiB and kept 32.0 MiB (it was 17.5 MiB and 8.2 MiB with 4 KiB).
 
 **(b) The Codex plan.** The parser gives `DriverEvent::Plan` for each `turn/plan/updated` of the active turn. The shape comes from the source of codex-cli 0.177.4 (`app-server-protocol/src/protocol/v2/turn.rs`, `TurnPlanUpdatedNotification`): `{ "threadId", "turnId", "explanation": string or null, "plan": [{ "step", "status" }] }`, with the status `pending`, `inProgress` or `completed`. `bespoke_event_handling.rs` sends it at `EventMsg::PlanUpdate`, the event of the tool `update_plan`. Each update is the whole plan. **The tool is off by default:** codex-cli 0.158.0 and 0.177.4 register `update_plan` only when the configuration sets `tools.update_plan.enabled = true` (`resolve_update_plan_enabled` in `core/src/config/mod.rs`, `UpdatePlanToolConfig` in `config/src/config_toml.rs`, the source at `rust-v0.158.0` and `rust-v0.177.4`). Thus the driver sends `"tools.update_plan.enabled": true` in the thread `config` of each `thread/start` and `thread/resume` (`UPDATE_PLAN_KEY` in `protocol.rs`; proposed, #466). The handler only sends the plan to the client and answers "Plan updated" (`core/src/tools/handlers/plan.rs`); it refuses a call in the Plan collaboration mode. The parser keeps at most 50 steps and cuts the explanation and each step to 1 KiB, after the redaction. An unknown status and a step with no text are shape errors. Over the memory budget of its queue, the shared process drops a `Plan` as it drops a tool call (`Class::Droppable` in `server.rs`). The actor writes one `plan` row with the payload `{ "explanation", "steps": [{ "step", "status" }] }` (the status as `pending`, `in_progress` or `completed`). **The first recording (24 December 2026, codex-cli 0.177.4, `gpt-5.6-luna`, without the key):** no `turn/plan/updated`. The turn had 5 model requests: 5 `reasoning` items, then the reply `done`. The input of the requests grew by about 3 000, 2 200, 1 400 and 100 tokens, so the model called tools that make no item (the code mode tool `exec`, or `tool_search`); no item and no notification shows which. A successful `update_plan` call always sends `EventMsg::PlanUpdate` (the handler above), so the model did not call it: the tool did not exist. **The second recording (24 December 2026, codex-cli 0.177.4, `gpt-5.6-luna`, with the key):** the model called `update_plan`. The CLI sent one `turn/plan/updated` after the `reasoning` item, with `explanation: null` and the three steps with the status `completed`, `inProgress` and `pending`. The call has no item: no `item/started` and no `item/completed` came for it. Then the reply `done` and one `turn/completed` (`completed`). The fixture `codex-0.177.4/app-server-plan/lines.jsonl` holds the lines of the turn, and the test `the_recorded_plan_update_gives_one_plan_event` (`drivers/codex/parser.rs`) replays them through the pruned parse: one `Plan`, no `ToolCall`. **Open (#437):** the key is on for each Codex member, also for the moderator. The driver does not know the role of a member (`LaunchConfig` has no role), so it cannot turn the tool off only for the moderator. The tool does no repository work (it only sends the plan to the client), so it does not break the rule "You do no work in a repository" of the moderator card. But it is one more tool of a Codex moderator that is not a bus tool.
 
@@ -215,6 +216,52 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MO
 ```
 
 The test writes the scrubbed stdout of each CLI to `records/gaps_1_codex_plan.stdout.jsonl` and `records/gaps_2_claude_subagent.stdout.jsonl`, and the facts to `results.md`. Read each line before a copy goes into `tests/fixtures/`: the repository is public. The copies of the second recording are in `codex-0.177.4/app-server-plan/` and `claude-2.1.356/subagent-text/`, with the changes of the copy in their `meta.json`.
+
+### The thinking summary (#490)
+
+Both CLIs give a **summary** of the thinking of the model, and only when the app asks for it. Neither gives the full thinking. Measured on 29 December 2026:
+
+| CLI and model | Setting | Result |
+| --- | --- | --- |
+| Claude Code 2.1.356, haiku | none | A `thinking` block and its deltas with an empty text |
+| Claude Code 2.1.356, haiku | `--thinking-display summarized` | 53 `thinking_delta` events, 513 characters. The `thinking` block has the same text |
+| Claude Code 2.1.356, opus | `--thinking-display summarized` | 21 `thinking_delta` events, 263 characters |
+| codex-cli 0.177.4, `gpt-5.6-luna` | `summary: "detailed"` on `turn/start` | `item/reasoning/summaryTextDelta` with short titles: 8 `reasoning` items for 3 923 reasoning tokens |
+| codex-cli 0.177.4, `gpt-6.3-astra` | the same | One title |
+
+- **Claude Code.** `--thinking-display` accepts `summarized`, `omitted` and `highlights`. Another value is an error. `claude --help` does not show the option. The API documentation says that `display` does not change the cost. The `assistant` line with the `thinking` block comes before the `content_block_stop` of the block. A `system/thinking_tokens` line comes before each delta. The text can end with a blank line. The driver passes the option on each start and resume, and starts the CLI one more time with no option when the CLI refuses it (`docs/design-agent-view.md`, section 4.6).
+- **Codex.** The summary has parts. A delta names its item (`itemId`) and its part (`summaryIndex`). `item/reasoning/summaryPartAdded` comes before the part 1 and not before the part 0, so the parser does not use it. The completed item has each part in `summary`. A summary has one short title for each part, for example `**Checking composites in Euler polynomial range**`.
+- **Not tested:** the forwarded thinking of a subagent (it gives no event), `summary` with a model that has no reasoning, and a Codex service that refuses `summary: "detailed"` (for example on the API-key route). The driver has no second try for that.
+
+**The limit of a tool result is 256 KiB** (`MAX_TOOL_RESULT_BYTES`; it was 16 KiB, "History gaps (#466)", (a)). The pruned parse of a Claude line keeps the first 288 KiB of each result text (`MAX_KEPT_RESULT_BYTES`) and the count of the other bytes. The text blocks of an `assistant` line keep their 32 KiB. For Codex, the limit of an event was a second limit: `bound_event` cut each result to 8 KiB, also after #466. It now lets a result with its mark through.
+
+**The events that wait for the supervisor** (by calculation, not measured). The channel of one member holds 256 events, for both CLIs. 256 results of 256 KiB are 64 MiB. Before #490 they were 4 MiB for Claude Code (16 KiB each) and 2 MiB for Codex (8 KiB each). The highest bound of the channel does not change: a tool input can have 1 MiB, so it is 256 MiB. A Codex member also has its event queue before the channel. Its budget stays 8 MiB, which is 31 results of 256 KiB. The channel fills first. Thus the driver interrupts the turn (the rule for each flood of events) only when about 288 results of 256 KiB wait, not 32.
+
+Measured with `claude_line_memory.rs`, for the parse of **one** line, without the events that wait (a line has at most 32 MiB, so the kept bytes are never more than that):
+
+| Line | Peak | Kept |
+| --- | --- | --- |
+| One result of 32 MiB | 0.56 MiB | 0.25 MiB |
+| 62 results of 512 KiB | 17.7 MiB | 15.5 MiB |
+| 2 044 results of 16 KiB | 33.3 MiB | 32.0 MiB (as before) |
+| One result with 2 700 parts of 8 KB | 22.4 MiB | 0.25 MiB (0.02 MiB before) |
+| A thinking delta of 32 MiB | 32.0 MiB | 32.0 MiB (as a text delta) |
+
+The bounds of `codex_line_memory.rs` and `codex_queue_memory.rs` do not change. `codex_queue_memory.rs` measures tool inputs, not results of 256 KiB.
+
+**The live test.** `src-tauri/tests/live_thinking.rs` runs one room with one agent of each CLI. Each agent answers one question. The test checks that the store has a `thinking` row with text, before a `text` row. It takes 4 real turns (each agent took 2):
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_MODEL_CLAUDE=haiku AICHATROOMS_LIVE_MODEL_CODEX=gpt-5.6-luna \
+  pnpm --dir <worktree> test:rust --test live_thinking -- --nocapture --test-threads=1
+```
+
+| Run of 29 December 2026 | Claude Code | Codex | Result |
+| --- | --- | --- | --- |
+| 1, an easy question | `thinking` rows of 374 and 427 bytes | No `thinking` row: the CLI gave no summary | Failed |
+| 2, the question of the recording | `thinking` rows of 582 and 3 998 bytes, 4 584 bytes live | One row of 439 bytes, 439 bytes live | Passed in 70.6 s |
+
+Thus Codex can give no summary for a turn, also with `summary: "detailed"`. This is not an error.
 
 ### Contradictions between spikes
 

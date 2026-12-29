@@ -24,6 +24,13 @@
 // writes. Only the turn of the live text renders again (`TurnBlock` is a
 // `memo`), and in it only a row whose stored rows changed (`RowItem`).
 //
+// The whole tool results (#490, `wholeRows.ts`). A long result comes with only
+// its first part. After each render, each move and each change of a height, the
+// view asks for the whole row of each such result near the visible area
+// (`readNear`). The text then grows. The component notes the place just before
+// that and renders with it, so that `settle` runs in the same step: a scroll
+// event between the two would else take a new place in the text that grew.
+//
 // A compaction, a restart and a control of the moderator show as a mark line
 // after the turn that ran before it (`placeMarks`).
 
@@ -50,15 +57,19 @@ import { clockTime, ERROR_TEXT_LIMIT, firstChars } from "../members/memberText";
 import type { Part } from "../timeline/describe";
 import { type AgentViewApi, createHistoryController } from "./controller";
 import { headKey, isLargeWindow, rowKey, stepBefore, unitsOf, windowStart } from "./historyWindow";
-import { BlockToggle, RowItem, TextBlock } from "./RowItem";
-import { type HistoryState, markLook, markParts, placeMarks } from "./state";
+import { BlockToggle, RowItem, TextBlock, ThinkingText, WholeResults } from "./RowItem";
+import { type HistoryState, type LiveTail, markLook, markParts, placeMarks } from "./state";
 import { type Row, rowsOf, triggerLabel, turnStateLabel, usageText } from "./turnRows";
+import { createWholeRows, type RowId } from "./wholeRows";
 
 /** The distance from the bottom, in pixels, at which a move down starts the follow again. */
 export const BOTTOM_SLACK = 32;
 
 /** The distance from the top, in pixels, at which older rows come. */
 export const TOP_SLACK = 600;
+
+/** The distance from the visible area, in pixels, at which the whole text of a long result comes. */
+export const NEAR_SLACK = 2000;
 
 /** The time between two changes of the clock of the turn lines, in milliseconds. */
 export const CLOCK_STEP_MS = 60_000;
@@ -133,6 +144,26 @@ function fillsBox(
   return end - offset > box.clientHeight + TOP_SLACK;
 }
 
+/** The blocks near the visible area that show only the first part of their text, the nearest one first. */
+function nearRests(box: HTMLElement): RowId[] {
+  const top = box.getBoundingClientRect().top;
+  const bottom = top + box.clientHeight;
+  const near: { row: RowId; distance: number }[] = [];
+  for (const element of box.querySelectorAll<HTMLElement>("[data-rest]")) {
+    const rect = element.getBoundingClientRect();
+    const distance = Math.max(0, rect.top - bottom, top - rect.bottom);
+    const key = element.dataset.rest ?? "";
+    const slash = key.lastIndexOf("/");
+    if (distance <= NEAR_SLACK) {
+      near.push({
+        row: { turnId: key.slice(0, slash), idx: Number(key.slice(slash + 1)) },
+        distance,
+      });
+    }
+  }
+  return near.sort((a, b) => a.distance - b.distance).map((item) => item.row);
+}
+
 function distanceToEnd(box: HTMLElement): number {
   return box.scrollHeight - box.scrollTop - box.clientHeight;
 }
@@ -175,6 +206,22 @@ export function AgentHistory(props: {
   const place = useRef<Place | null>(null);
   const lastTop = useRef(0);
   const follow = useRef(state.follow);
+  const [wholeRows] = useState(() =>
+    createWholeRows(
+      ({ turnId, idx }) => props.api.readTurnRow(member.id, turnId, idx),
+      (text) => firstChars(text, ERROR_TEXT_LIMIT),
+    ),
+  );
+  useEffect(() => wholeRows.start(), [wholeRows]);
+  const onWholeRows = useCallback(
+    (listener: () => void) =>
+      wholeRows.subscribeAll(() => {
+        if (box.current !== null && !follow.current) place.current = placeOf(box.current);
+        listener();
+      }),
+    [wholeRows],
+  );
+  useSyncExternalStore(onWholeRows, wholeRows.version);
   // A block opened or closed: the view can now be at the end.
   const toggled = useRef(false);
   const loading = useRef(false);
@@ -241,14 +288,40 @@ export function AgentHistory(props: {
     if (!active || element === null || element.clientHeight === 0) return;
     if (element.scrollTop < TOP_SLACK && olderFailure === null) void showOlder();
   };
-  const nearTopRef = useRef(nearTop);
+  /** Reads the whole results near the visible area. */
+  const readNear = () => {
+    const element = box.current;
+    if (!active || element === null || element.clientHeight === 0) return;
+    wholeRows.want(nearRests(element));
+  };
+  const fill = () => {
+    nearTop();
+    readNear();
+  };
+  const fillRef = useRef(fill);
 
   // After each render: keep the place, then fill the part above the view.
   useLayoutEffect(() => {
-    nearTopRef.current = nearTop;
+    fillRef.current = fill;
     settle();
-    nearTop();
+    fill();
   });
+
+  // A row that left the page needs no whole result.
+  useEffect(() => {
+    const shown = new Set(units.slice(start).map((unit) => unit.key));
+    const owner = new Map<string, string>();
+    for (const turn of state.turns) {
+      for (const row of rowsOf(turn.events)) {
+        for (const event of row.sources) {
+          if (event.cutBytes !== undefined) {
+            owner.set(rowKey(turn.id, event), rowKey(turn.id, row));
+          }
+        }
+      }
+    }
+    wholeRows.retain((row) => shown.has(owner.get(rowKey(row.turnId, row)) ?? ""));
+  }, [units, start, state.turns, wholeRows]);
 
   // The first row of the window stays, so that new rows do not move it. At
   // the newest row, a window that grew too large drops its oldest rows. It
@@ -275,7 +348,7 @@ export function AgentHistory(props: {
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
       settle();
-      nearTopRef.current();
+      fillRef.current();
     });
     observer.observe(box.current);
     observer.observe(content.current);
@@ -294,7 +367,7 @@ export function AgentHistory(props: {
       setFollow(false);
     }
     place.current = placeOf(element);
-    nearTop();
+    fill();
   };
 
   const onToggle = useCallback(
@@ -322,8 +395,9 @@ export function AgentHistory(props: {
     () => placeMarks(state.turns, state.marks, state.fromStart),
     [state.turns, state.marks, state.fromStart],
   );
-  const tail = state.liveTail;
-  const tailTurnShown = tail !== null && state.turns.some((turn) => turn.id === tail.turnId);
+  const tails = state.liveTails;
+  // Each tail is of the same turn.
+  const tailTurn = tails[0]?.turnId ?? null;
 
   const turns: JSX.Element[] = [];
   let first = 0;
@@ -341,7 +415,7 @@ export function AgentHistory(props: {
             from={from}
             name={member.name}
             now={now}
-            tail={tail !== null && tail.turnId === turn.id ? tail.text : null}
+            tails={turn.id === tailTurn ? tails : NO_TAILS}
           />
           <Marks marks={placed.after.get(turn.id) ?? NO_MARKS} member={member} now={now} />
         </li>,
@@ -414,10 +488,14 @@ export function AgentHistory(props: {
               <Marks marks={placed.before} member={member} now={now} />
             </>
           )}
-          <BlockToggle value={onToggle}>
-            <ol className="agent-turns">{turns}</ol>
-          </BlockToggle>
-          {tail !== null && !tailTurnShown && <LiveText name={member.name} text={tail.text} />}
+          <WholeResults value={wholeRows}>
+            <BlockToggle value={onToggle}>
+              <ol className="agent-turns">{turns}</ol>
+            </BlockToggle>
+          </WholeResults>
+          {tailTurn !== null && !state.turns.some((turn) => turn.id === tailTurn) && (
+            <LiveTails name={member.name} tails={tails} />
+          )}
         </div>
       </section>
       {!state.follow && (
@@ -502,16 +580,64 @@ function Marks(props: {
   );
 }
 
-/** The text that the agent writes now. It is not a stored row yet, so it shows with no Markdown. */
-function LiveText(props: { name: string; text: string }): JSX.Element {
+const NO_TAILS: readonly LiveTail[] = [];
+
+/** The parts of the running turn that are not stored rows of the view yet. */
+function LiveTails(props: { name: string; tails: readonly LiveTail[] }): JSX.Element {
+  return (
+    <>
+      {props.tails.map((tail, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: a part has no ID, and only the last one changes
+        <LivePart key={index} name={props.name} tail={tail} />
+      ))}
+    </>
+  );
+}
+
+/**
+ * One part that the agent writes now, or that ended and whose row comes with
+ * the next read. The text of the agent shows with no Markdown until then. The
+ * thinking summary has the form of its row.
+ */
+function LivePart(props: { name: string; tail: LiveTail }): JSX.Element | null {
+  const { kind, text, sealedAt, skipped } = props.tail;
+  const live = sealedAt === null;
+  const name = (
+    <bdi className="agent-message-sender agent-untrusted">{visibleText(props.name)}</bdi>
+  );
+  const note = skipped > 0 && (
+    <p className="agent-missing">
+      The first {skipped.toLocaleString("en-US")} characters of this live text do not show here. The
+      whole text shows when the agent ends this part.
+    </p>
+  );
+  if (kind === "thinking") {
+    // No visible character: the store gets no row for it.
+    if (skipped === 0 && !/\S/.test(text)) return null;
+    return (
+      <div className="agent-block agent-thinking agent-thinking-live" aria-live="off">
+        <p className="agent-block-label">
+          <span>
+            {live ? (
+              <>{name} is thinking</>
+            ) : (
+              <span className="agent-row-label">Thinking (summary)</span>
+            )}
+          </span>
+        </p>
+        {note}
+        <ThinkingText text={text} live={live} />
+      </div>
+    );
+  }
   return (
     <div className="agent-message agent-message-live" aria-live="off">
       <p className="agent-message-header">
-        <bdi className="agent-message-sender agent-untrusted">{visibleText(props.name)}</bdi>{" "}
-        <span className="muted">is writing</span>
+        {name} {live && <span className="muted">is writing</span>}
       </p>
+      {note}
       <div className="agent-message-body">
-        <Markdown body={props.text} formatted={false} />
+        <Markdown body={text} formatted={false} />
       </div>
     </div>
   );
@@ -528,7 +654,7 @@ const TurnBlock = memo(function TurnBlock(props: {
   from: number;
   name: string;
   now: Date;
-  tail: string | null;
+  tails: readonly LiveTail[];
 }): JSX.Element {
   const { turn, rows, from } = props;
   const id = useId();
@@ -559,7 +685,7 @@ const TurnBlock = memo(function TurnBlock(props: {
           </div>
         )}
       </div>
-      {rows.length === 0 && props.tail === null && turn.endedAt !== null && (
+      {rows.length === 0 && props.tails.length === 0 && turn.endedAt !== null && (
         <p className="muted agent-empty">No rows.</p>
       )}
       {rows.length > 0 && (
@@ -567,12 +693,12 @@ const TurnBlock = memo(function TurnBlock(props: {
         <ul className="agent-rows" role="list">
           {rows.slice(Math.max(0, from - 1)).map((row) => (
             <li key={row.idx} data-unit={rowKey(turn.id, row)}>
-              <RowItem row={row} name={props.name} />
+              <RowItem row={row} turnId={turn.id} name={props.name} />
             </li>
           ))}
         </ul>
       )}
-      {props.tail !== null && <LiveText name={props.name} text={props.tail} />}
+      <LiveTails name={props.name} tails={props.tails} />
     </article>
   );
 });

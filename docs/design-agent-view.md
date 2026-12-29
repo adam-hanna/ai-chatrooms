@@ -103,6 +103,7 @@ pub struct AgentHeader {
 | `get_agent` | `memberId` | `AgentHeader`. A member that is not an agent gives `invalid`. A removed agent has an answer |
 | `read_turn` | `memberId`, `turnId`, `afterIdx: number \| null` | `TranscriptTurn` with only the rows with `idx > afterIdx` (each row when `null`). `NotFound` gives `invalid` when the turn row is not written yet |
 | `read_transcript` | `memberId`, `before`, `limit` | The turns before a turn, newest last, at most 50, with `sessionStart` |
+| `read_turn_row` | `memberId`, `turnId`, `idx` | #490: one whole row (`TranscriptEvent`), for a row with `cutBytes` (section 4.6). `invalid` when the agent has no such row |
 | `read_room_events` | `roomId`, `beforeId`, `afterId`, `limit` | The room events, for the marks of section 4.2 |
 | `stop_turn` | `memberId` | `()` |
 
@@ -115,7 +116,13 @@ pub struct AgentHeader {
   - At each `turn_started` activity, at `core://resync`, and at a `member://changed` of the member as the rule below says, the view reads the newest page `read_transcript(memberId, null, FOLLOW_PAGE)` (`FOLLOW_PAGE = 5`). It merges the page by turn ID: a turn that it has is replaced, a new turn is added at the end. Then it calls `read_turn` for the newest turn when that turn has no `endedAt`. The rule for `member://changed` (review of PR #470): when the newest turn of the view has no `endedAt`, the view reads only the new rows of that turn with `read_turn`, and then the newest page if that turn has ended and the member is still in a turn state. When no turn runs, it reads the newest page only if the member state changed or the member is in a turn state (`starting`, `running`, `needs_approval`, `compacting`). A change of only the pending count or the context reads nothing. No turn is lost: each new turn changes the member state, and `core://resync` follows a lost event.
   - At most one read runs at a time. A signal during a read starts one more read after it.
   - A steered row thus shows at the next signal of its turn, at the latest at the end of the turn.
-- **Streamed text.** The supervisor writes a `text` row only at the next tool call, tool result, error, plan (issue 5) or end of the turn (`flush_text`), and each of these has an activity after its row. Until then the view shows the text of the `text` activities of the turn as a live tail, with no cut. A read that gives a new `text` row of that turn clears the tail. A lost `text` activity leaves a gap in the tail only until that row is written. Issue 5: a `text` row with `parent` (the text of a subagent) has no activity, and these rules ignore it; the text of a subagent keeps the open text of the agent open. A `plan` row has the activity `plan` (`ActivityKind::Plan`, no text), which seals the tail as each kind other than `text` does, and makes the view read the turn at once (review P2-1 of PR #475).
+- **Streamed text.** The agent writes its text and its thinking summary (#490) in parts. The supervisor writes the row of a part only at the next tool call, tool result, error, plan (issue 5), text of the other kind or end of the turn (`flush_text`), and each of these has an activity after its row. Until then the view shows the text of the activities as a **live tail**.
+  - An activity of another kind ends the part and seals its tail. A change between `text` and `thinking` is such an end, and it also makes the view read the turn. The sealed tail shows until a read gives its row, so the thinking and the text after it can both show as tails (`liveTails`).
+  - A sealed tail clears when a read gives a new row with its text, or at the end of each read of its turn that started after the seal. The open tail clears when a read gives the row of its part. The late text of that part is then dropped.
+  - A summary with no visible character has no row. Its tail does not show.
+  - A lost activity leaves a gap in the tail only until its row is written. A row that a read gives before the view has the activities of that row can show two times, until the next read (milliseconds).
+  - The tails together hold at most 256 Ki characters (`LIVE_LIMIT`). Above it, the oldest live text leaves the view, and the view says in words how many characters do not show. The stored row shows the whole text.
+  - Issue 5: a `text` row with `parent` (the text of a subagent) has no activity, and these rules ignore it; the text of a subagent keeps the open text of the agent open. A `plan` row has the activity `plan` (`ActivityKind::Plan`, no text), which seals the tail and makes the view read the turn at once (review P2-1 of PR #475).
 - **Follow and jump.** When the view is at the bottom, new rows keep the bottom in view. When the user scrolls up, also by a small step, the view stays: the first row in view keeps its place when a row changes its height, when older rows load and when a block closes. The button "Jump to newest" shows the count of rows that came. The button scrolls to the bottom and turns follow on again.
 - A line "New session" comes before each turn with `sessionStart` (a restart with handoff, Start fresh, a new session after `UnknownSession`, a replace of the moderator).
 - **Marks (issue 5 (d)).** After the header and the first page, the view reads the newest 200 room events of its room (`read_room_events(roomId, null, null, 200)`), then the pages before them (`beforeId`) until the oldest event read is not later than the start of the first loaded turn, at most 5 pages. A load of older turns reads the older pages again by the same rule. A resync reads the events after the newest one read (`afterId`), at most 5 pages. Each read goes through the `EventGate`. `room://event` of the room adds each new event. The view keeps only the events of its member of the kinds `compacted`, `compaction_failed`, `restarted`, `restart_failed` and `moderator_control`, by `id`; a newer form of an event replaces the older one, but a `compacted` event with `afterTokens` never goes back to `null`. Each mark is a line after the last turn that started at or before the time of the event, with the timeline text (`eventParts`); a mark before the first loaded turn shows only when the list starts with the first turn of the member. A control of the moderator starts with "The moderator": the view knows only its own member.
@@ -128,12 +135,20 @@ export type HistoryState = {
   /** Oldest first, no duplicate `id`. */
   turns: TranscriptTurn[];
   fromStart: boolean;
-  /** The text of the running turn that has no stored `text` row yet. */
-  liveTail: { turnId: string; text: string; sealed: boolean } | null;
-  /** The count of the activities that are not `text`. */
+  /** The parts of the running turn whose rows the view does not have yet, oldest first. */
+  liveTails: {
+    turnId: string;
+    kind: "text" | "thinking";
+    text: string;
+    /** `activitySeq` at the end of the part, or `null` while the agent writes it. */
+    sealedAt: number | null;
+    /** The count of the first characters that left the view. */
+    skipped: number;
+  }[];
+  /** The count of the ends of a part. */
   activitySeq: number;
-  /** The turn whose last `text` activities are in a stored row. */
-  textStored: string | null;
+  /** The part whose last activities are in a stored row. */
+  storedPart: { turnId: string; kind: "text" | "thinking" } | null;
   /** `true`: new rows keep the newest row in view. */
   follow: boolean;
   /** The rows that came while `follow` was false. */
@@ -151,9 +166,10 @@ Owner decision of 28 December 2026 (#489): the look is the look of the chat, and
 
 - A turn starts with one line: the trigger, the state, the time and the usage (`usageText`). The turn input is below it, in full.
 - A text of the agent is a card with the name of the agent, as a message of the chat, with the same safe Markdown component. The live text is the same card with plain text and the label "<name> is writing".
+- A thinking summary (#490) is a block with no card: a dotted line at its side, the muted colour and the label "Thinking (summary)". It is open and whole, in its place in the stream. The live summary has the same form and the label "<name> is thinking", so the text does not change its form when its row comes. It is **not** Markdown: Markdown joins the lines of a paragraph and drops the spaces at the start of a line, and it parses only a finished text. The view shows the text as it is. Only a line that is `**Title**` (the form of Codex) shows as a bold title with no asterisks.
 - A tool call is a block in monospace: the name of the tool, then each field of the input on its own. A string shows with its real line breaks. A field in a list or an object has its path, for example `edits[0].new_string`. An input with more than 200 fields, or more than 6 levels deep, shows as formatted JSON, also in full. A bus tool has the label "Room tool" and its own colour.
 - The spaces, the tabs and the line breaks of each text stay (`white-space: pre-wrap`): an edit can change only an indent. A value of at most 100 characters with no line break shows on the line of its name. A value that starts or ends with white space, or that is only white space, shows in its own box.
-- The result is in the block of its call: "Succeeded" or "Failed", then the output in full.
+- The result is in the block of its call: "Succeeded" or "Failed", then the output in full. The rest of a result over 16 KiB loads by itself (section 4.6).
 - A `text` row with `parent` (issue 5 (c)) is a card "Subagent" in the block of the tool call with that ID. When the turn has no such call, it is a row of its own, "Subagent of tool call <ID>".
 - A `plan` row (issue 5 (b)) shows its explanation and each step with a mark and the status in words. Each plan of the turn is open.
 - An urgent message, an error and a row that this version cannot read are blocks with their full text. A permission is one line.
@@ -161,9 +177,9 @@ Owner decision of 28 December 2026 (#489): the look is the look of the chat, and
 - **Text only.** Each text from an agent or a tool shows as text, never as markup of the app, and each hidden character shows as `[U+XXXX]` (`visibleText`). The view does not use `boxText` of the approvals tray: that function replaces a long indent or empty lines by a marker, so a file would not show as it is.
 - **A part that the store does not have.** A driver cuts a text above its limit before the store gets it (section 4.5). The view finds the mark of the driver at the end of a text that has the size of a limit of its kind (`LIMITS` in `turnRows.ts`), takes the mark away, and says in words that the end is missing, with its size. When the driver did not store the size, the view says that. A text that only looks like a cut text shows as it is. A new limit of a driver needs one more entry in `LIMITS`; the older entries stay for the older rows.
 
-**To add a kind of row** (for example the thinking text of the model): add its form to `Row` and its `case` to `readPiece` in `turnRows.ts`, and its `case` to `RowBody` in `RowItem.tsx`. The type check fails while the last step is missing. The size, the window of rows and the place of the reader need no change.
+**To add a kind of row:** add its form to `Row` and its `case` to `readPiece` in `turnRows.ts`, and its `case` to `RowBody` in `RowItem.tsx`. The type check fails while the last step is missing. The size, the window of rows and the place of the reader need no change.
 
-Not possible from the store: ANSI colours and the widgets of a CLI (spinners, coloured diffs), the thinking of the model, and command output while it runs (section 4.5).
+Not possible from the store: ANSI colours and the widgets of a CLI (spinners, coloured diffs), the full thinking of the model (only its summary), and command output while it runs (section 4.5).
 
 ### 4.4 The window of the rows
 
@@ -173,6 +189,8 @@ A turn can hold many megabytes of text. The page holds whole rows from a start r
 - When the view follows and the page holds more than two steps, the oldest rows leave the page. They stay when the rows after them do not fill the box and the space where older rows come: after a collapse of a very long block, the older rows would else come and go at once. While the reader reads older rows, no row leaves the page.
 - A row is in the page in full, or it is not there. No text is cut.
 - A live text renders only the turn that runs, and in it only the rows whose stored rows changed.
+- The size of a long result counts whole, also before the view has its rest (#490), so a load does not change the window.
+- Each row has `contain: layout paint` (#490). Without it, WebKit goes through each text of the page at each live text.
 
 The numbers of 28 December 2026 are for one turn with 200 tool results of 16 KiB each (3.3 million characters) and a new live text each 50 ms, with the built UI and the CSP of the bundle, in a headless Chromium and in a `WKWebView` with no window, on one Mac with Apple silicon:
 
@@ -184,7 +202,18 @@ The numbers of 28 December 2026 are for one turn with 200 tool results of 16 KiB
 | One move up of 3,000 px (median, max) | 0.1 ms, 41 ms | 1 ms, 48 ms |
 | Frames in 5 s of live text (median, 95 %) | 16.7 ms, 18.4 ms, no task over 50 ms | not measured |
 
-So `content-visibility` is not necessary.
+The same with #490: 200 tool results, 20 of them with 256 KiB, and a new live thinking text each 50 ms. With each row in the page, the page has 8.2 million characters:
+
+| Measure | Chromium | WebKit |
+| --- | --- | --- |
+| Open the agent | 21 to 41 ms | 50 ms |
+| One live update, at the newest row (median, max) | 3.9 ms, 7 ms | 5 ms, 11 ms |
+| One live update, with each row in the page (median, max) | 5.3 ms, 8.1 ms | 21 ms, 36 ms (91 ms median with no `contain`) |
+| One move up of 3,000 px with the loads (median, max) | 0.9 ms, 33 ms, no task over 50 ms | 3 ms, 186 ms |
+| Changes of the place of the reader by a load | 0 of 20 loads | 0 of 20 loads |
+| One live update of a summary of 100 KiB (median) | 16 ms | 93 ms |
+
+The longest recorded summary has 4 KiB. So `content-visibility` is not necessary.
 
 **Search (proposed: out).** The first version has no search. A later issue can add a search of the loaded turns in the view (no core change), or a store scan of the rows of one member.
 
@@ -194,9 +223,9 @@ The view and `read_turns` show the rows of `turn_events` and the turn rows. Thes
 
 | Not stored | Where it goes | Source | After issue 5 |
 | --- | --- | --- | --- |
-| The thinking of the model | The drivers keep no text of a Claude `thinking` block and drop Codex `reasoning` items. The vendor gives little: in the recorded fixtures each Claude 2.1.335 `thinking` block has an empty text, and each Codex 0.177.4 reasoning item has `summary: []` | `drivers/claude/parser.rs` (`AssistantBlock::Thinking`), `drivers/codex/parser.rs` (`is_item_without_event`), `tests/fixtures/` | Stays missing: a vendor limit |
+| The thinking of the model | The drivers did not ask for it. With no option, each Claude `thinking` block has an empty text, and each Codex reasoning item has `summary: []` | `drivers/claude/parser.rs`, `drivers/codex/parser.rs`, `tests/fixtures/` | #490: the summary that the vendor gives is a `thinking` row (section 4.6). The full thinking stays missing: a vendor limit |
 | Command output while the command runs | Codex: `item/commandExecution/outputDelta` is dropped. Claude Code: headless mode gives no output before the `tool_result` | `drivers/codex/parser.rs` | Stays missing (Claude: a vendor limit; Codex: possible as a live tail only, not in this plan) |
-| A tool result over 4096 bytes | Cut to 4096 bytes (`MAX_SUMMARY_BYTES`, `SUMMARY_MAX_BYTES`) | both parsers | 16 KiB (issue 5, (a)) |
+| A tool result over 4096 bytes | Cut to 4096 bytes (`MAX_SUMMARY_BYTES`, `SUMMARY_MAX_BYTES`) | both parsers | 16 KiB (issue 5, (a)). #490: 256 KiB, with the count of the missing bytes (section 4.6). Rows of earlier versions keep their short result |
 | A tool input over 1 MiB | Cut with a mark (`MAX_KEPT_VALUE_BYTES`, `MAX_TOOL_INPUT_BYTES`) | both drivers | Stays (not worth the memory) |
 | The Codex plan (`turn/plan/updated`) and the joined turn diff (`turn/diff/updated`) | Dropped. The diff of each file is stored: it is in the `fileChange` tool input | `drivers/codex/parser.rs` | The plan is a row (issue 5, (b)). The joined diff stays out: the file diffs are there |
 | The progress of an MCP call (`item/mcpToolCall/progress`) | Dropped | `drivers/codex/parser.rs` | Stays |
@@ -213,19 +242,52 @@ The view and `read_turns` show the rows of `turn_events` and the turn rows. Thes
 | The rows of a deleted room | Deleted | PRD 12, "Delete room" | Stays: a rule |
 | ANSI colours and the widgets of a CLI | Not in the headless protocols | PRD 6.2 | Stays: a vendor limit |
 
-**The texts that the store holds only in part** (state of 28 December 2026, #489). The view says for each one that the end is missing (section 4.3). The size of the stored tool results is the subject of issue #490.
+**The texts that the store holds only in part** (state of 28 December 2026, #489 and #490). The view says for each one that the end is missing (section 4.3).
 
 | Text | Limit | Size of the missing part |
 | --- | --- | --- |
-| Tool result, Claude Code | 16 KiB (4 KiB in rows of earlier versions), ends with `…` | Not stored |
+| Tool result, both CLIs | 256 KiB (#490, section 4.6), ends with `[N more bytes]` | Stored |
+| Tool result, Claude Code, in rows of earlier versions | 16 KiB or 4 KiB, ends with `…` | Not stored |
 | Tool result, Codex, in rows of earlier versions | 4 KiB, ends with `[N more bytes]` | Stored |
-| Tool result, Codex | 8 KiB: the parser cuts to 16 KiB, then `bound_event` cuts to 8 KiB with the mark `…[cut: larger than the limit of the driver]` | Not stored: the second cut drops it |
+| Tool result, Codex, in rows between #466 and #490 | 8 KiB, the mark `…[cut: larger than the limit of the driver]` | Not stored |
 | Input and result of the small Codex items (web search, image view, subagent activity) | 1 KiB for each text, for example the query of a web search. Ends with `…` | Not stored |
 | Tool input over 1 MiB, both CLIs | 1 MiB for the call, the mark `…[cut: larger than the limit of the driver]` | Not stored |
 | One text of Codex over 1 MiB | 1 MiB, the same mark | Not stored |
 | Text of a subagent | 16 KiB for each block of text | Not stored |
 | Step or explanation of a plan | 1 KiB each, at most 50 steps | Not stored |
 | Error text | 1 KiB to 8 KiB, by the driver and the error | Not stored |
+
+### 4.6 The thinking summary and the large tool results (#490)
+
+**What the row holds.** A `thinking` row has the payload `{ "text": string }`. The text is a **summary that a model of the vendor writes**, not the full thinking. The label of the row says that it is a summary: "Thinking (summary)". The view does not say on each row who wrote it. Both vendors keep the full thinking to themselves.
+
+**The drivers** give `DriverEvent::ThinkingDelta { text, new_part }`. `new_part` is true for the first delta of a new part of the summary.
+
+- Claude Code: the driver passes `--thinking-display summarized` on each start and each resume. The event comes from the `thinking_delta` events of the agent. The `thinking` block of the `assistant` line repeats the text, so it gives no event. The thinking of a subagent gives no event: the CLI forwards it as a block with `parent_tool_use_id`, and it must not mix with the thinking of the agent (a known gap).
+- `claude --help` does not show the option, so an older CLI can refuse it. A start must never fail for this reason. When the process ends before it is ready and an `error:` line on stderr names `--thinking-display`, the driver starts the CLI **one** more time with no option. The agent then runs with no thinking text. The rule needs no version number, so it also holds for a later CLI that removes the option or its value. The option is not in `FLAGS`, so the check of the required flags does not ask for it.
+- Codex: the driver sends `summary: "detailed"` on each `turn/start`. The event comes from `item/reasoning/summaryTextDelta`. A part is one `summaryIndex` of one item. When a completed `reasoning` item has a `summary` and no delta of it came, each part of the summary gives one event. An item that had a delta gives no event at its end, also when the next item started before that end. The thinking during a compaction (from the start to the end of a `contextCompaction` item) gives no event: it is not work of the agent. The driver never reads `content` or `item/reasoning/textDelta` (the raw thinking).
+
+**The rows.** The actor joins the deltas of the agent as it joins its text: one row for the thinking between two other rows, with a blank line between two parts. At most one of the text and the thinking of the agent is open: each one writes the other one first. Thus the order in the store is the order of the stream, and the rules of the live tail (section 4.2) hold for both. The end of the turn writes what is open, also after a stop. A delta with no running turn gives nothing. A summary with no visible character gives no row.
+
+**No `thinking` row is normal** when the CLI gives no summary for a turn. Codex gave none for an easy question in a live run (`docs/drivers.md`, "The thinking summary (#490)"). The app shows no error and no empty row for it.
+
+**The live activity** has the kind `thinking` with the text of the delta (with the blank line between two parts). A change between text and thinking sends the open activity first.
+
+**The thinking is for the user only.** It is never in a message, in a handoff note, in the answer of `read_turns` (also not as a count), or in a log above debug level. The token redaction of each row and each activity applies to it. The export holds it, with its own kind `thinking`: the export is an action of the user.
+
+**Tool results.** Both drivers store up to 256 KiB of the text of a result (`MAX_TOOL_RESULT_BYTES` in `drivers/mod.rs`). A longer one ends with the line `[N more bytes]`. N counts each missing byte of the redacted text, also the bytes that the pruned parse of a Claude line did not keep.
+
+**The answers to the UI.** A page of `read_transcript` holds up to 50 turns with each of their rows, so it must not hold each whole result. `read_transcript` and `read_turn` give the first 16 KiB of a longer result (`RESULT_PREVIEW_BYTES`), the line `[N more bytes]`, and `cutBytes` on the row. The command `read_turn_row(memberId, turnId, idx)` gives the whole stored row. The store read makes the previews row by row (`Store::turns_map`), so the core never holds a whole page of large results. Measured (debug build, 50 turns with 20 results of 256 KiB each, 250 MiB in the store): the answer has 15.8 MiB, and the read takes 1.0 s.
+
+**The view reads the rest of a result by itself** (`wholeRows.ts`; owner decision: no cut text and no click).
+
+- It asks for the rows with `cutBytes` within 2,000 px of the visible area, the nearest one first, after each render, each move and each change of a height. At most 4 reads run at the same time (`MAX_LOADS`). A row that waited and is not near any more is not read. A hidden view reads nothing.
+- Until the rest comes, the block shows the first 16 KiB and "Loading the rest of this result: N bytes." After a failure it shows the error and "Try again". It never shows the mark `[N more bytes]`.
+- The view notes the place of the reader just before the text grows, and puts it back in the same step.
+- An answer after a change of the agent or the room does nothing. A whole result leaves the memory when its row leaves the page.
+- When the stored text itself is cut (over 256 KiB), the words of section 4.3 give the true size of the missing part.
+
+**Other costs, measured.** 1 000 results of 256 KiB make the database 248 MiB larger. The limits of `read_turns` do not change: `Store::turns_map` keeps only the part of a result that an answer can give. 20 turns with 20 results of 256 KiB each take 0.55 s (debug build), and the answer has 87 to 98 KiB. The export reads 10 turns for one page (it was 100), so its memory is 1.6 times the earlier bound (10 times 256 KiB in place of 100 times 16 KiB for each result of a turn).
 
 ## 5. The moderator read tool `read_turns` (R2)
 
@@ -278,6 +340,7 @@ The example is the answer to a call with `turns: 7`.
 - The short fields (`id` and `name` of a tool row, `tool`, `decision` and `by` of a permission row) are cut to 256 bytes of JSON. Their cut is not counted in `cut`. The budget counts them.
 - Issue 5 (c): a `text` row of a subagent also gives `parent`, the ID of the tool call that started it, as a short field.
 - Issue 5 (b): a `plan` row gives `explanation` (`null` when the plan has none) and `steps`, each with `step` and `status` (`pending`, `in_progress`, `completed`). The explanation and the steps share the cut of one field: their JSON together has at most 1 024 bytes (brief) or 16 384 bytes (full). Each text is redacted, then cut at a character boundary. The explanation comes first; a step goes in while at least its first character fits, and the last step that goes in can be cut. `cut` counts the bytes of the explanation and the step texts that the answer leaves out (also the steps that are left out whole), and `steps_left` (present only when it is more than 0) counts the steps that are left out whole. The status is a short field.
+- #490: a `thinking` row is never in an answer: the thinking summary is for the user only. `left_out` and `cut` do not count it. The rows keep their numbers, so `row` can have a gap.
 - An `error` row gives only `text` (the message of the row), not the error kind. A later issue can add the kind: it is an app text with no private data.
 - A permission row has no approval ID. A steered row has no input ID. These IDs mean nothing to the moderator.
 - `left_out` is present only when a part is left out. `left_out.turns` counts the turns of the read (at most `turns`) that the budget left out, as `left_out` of `read_log` does: it does not count the older turns after the count that the call asked for.
@@ -569,7 +632,7 @@ work of the room.
 
 ## 9. Schema
 
-No table and no column changes. One marker migration (`pnpm migration:new moderator_control`), `SELECT 1;` with a comment, as the migration of issue #447: an older build reads a `moderator_control` row as `StoreError::Corrupt` (`store/rows.rs`, `room_event_from_row`), so the version of the database must be newer than such a build (proposed). Issue 5 adds the row kind `plan` to `turn_events.type`. The column is text with no `CHECK`, so it needs no schema change, but an older build cannot read such a row: issue 5 adds its own marker migration.
+No table and no column changes. One marker migration (`pnpm migration:new moderator_control`), `SELECT 1;` with a comment, as the migration of issue #447: an older build reads a `moderator_control` row as `StoreError::Corrupt` (`store/rows.rs`, `room_event_from_row`), so the version of the database must be newer than such a build (proposed). Issue 5 adds the row kind `plan` to `turn_events.type`. The column is text with no `CHECK`, so it needs no schema change, but an older build cannot read such a row: issue 5 adds its own marker migration. #490 adds the row kind `thinking` and its own marker migration, for the same reason.
 
 ## 10. Changes to earlier contracts
 
@@ -695,7 +758,7 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
 - **Done when.** `pnpm check` and `pnpm bundle` pass. The parser tests replay a recorded Codex turn with a plan and a recorded Claude turn with a subagent. The window shows a plan, the text of a subagent under its tool call, a result of 16 KiB, and a compaction mark. `read_turns` gives the `plan` row and `parent`.
 - **Depends on.** Issues 2, 3 and 4 (it edits their files). **Size L. Live: yes, a recording of 2 real turns (one Codex turn with a plan, one Claude turn with a subagent), with the approval of the owner.** Not needed for a first usable version.
 
-**What stays missing after issue 5,** and why: the thinking of the model (the recorded output of both CLIs has no thinking text: a vendor limit, or a configuration of the vendor that is not tested), command output while it runs (Claude Code headless mode gives none before the `tool_result`; for Codex the deltas exist but are not in this plan), ANSI colours and the widgets of a CLI (not in the headless protocols), and the parts of section 4.5 that are rules (the "Never log" outputs, the compaction summary).
+**What stays missing after issue 5,** and why: the full thinking of the model (a vendor limit: each vendor gives only a summary; #490 stores that summary, section 4.6), the thinking of a Claude Code subagent (section 4.6), command output while it runs (Claude Code headless mode gives none before the `tool_result`; for Codex the deltas exist but are not in this plan), ANSI colours and the widgets of a CLI (not in the headless protocols), and the parts of section 4.5 that are rules (the "Never log" outputs, the compaction summary).
 
 ## 13. PRD changes
 
@@ -710,7 +773,7 @@ This PR makes these PRD edits, each one with the mark "(proposed, #459)": sectio
 - The view with a real CLI in the bundle: #489 checked it with a fake core, in a headless browser and in a `WKWebView` with no window. Side note, not caused by this design: the review of PR #461 found in the source of Tauri 2.13.0 that a desktop dev run sets no CSP, so the sentence "A dev run uses `devCsp`" of `AGENTS.md` may not be true.
 - Codex: only the start and the resume with the `tools` table are tested live (#397). The output limit of a direct call (`output_token_limit`) is not tested live (`docs/drivers.md`, "Size of a bus tool result (#415)"), for each name, also `read_turns`.
 - Issue 5: the second run of `live_history_gaps.rs` (24 December 2026, codex-cli 0.177.4 and Claude Code 2.1.356) recorded a plan and the text of a subagent (section 12, issue 5, "As built"). Not verified: the `tool_result` lines of the tools of a subagent and a forwarded `thinking` block (the subagent of the run used no tool and had no thinking); the text of a background subagent (after the `result` of its turn); a plan with an explanation or with more than one update in a turn; Claude Code 2.1.356 is not in `testedVersions`, and the Claude recording ran on it only.
-- Whether a newer Claude Code fills the `thinking` text, or a Codex configuration key gives a reasoning summary.
+- #490: whether a Claude Code version of the field refuses `--thinking-display`, and its exact text. The driver looks for `error:` at the start of a stderr line that names the option, the form of the option parser of the CLI. A test with a fake CLI covers the rule.
 - No moderator of a real CLI has used the new tools. The owner can approve a short live check after issue 4 (about 4 turns: one read, one stop of a running turn, one compaction, one restart).
 
 **Known limits of issue 4** (review of PR #469; each one is the rule until the owner decides):

@@ -11,7 +11,11 @@
 // limit before the supervisor writes the row. `storedText` finds the mark
 // of such a cut, and the view says it in words.
 //
-// To add a kind of row (for example the thinking text of a model):
+// A page of the core gives only the first part of a long tool result (#490).
+// `ToolResult.rest` then has the size of the other part, and the view reads the
+// whole row (`wholeRows.ts`).
+//
+// To add a kind of row:
 //
 // 1. Add its form to `Row`.
 // 2. Add its `case` to `readPiece`.
@@ -39,8 +43,14 @@ export type StoredText = { text: string; missing: Missing | null };
 /** One field of the input of a tool call. `name` is `null` for an input that is not an object. */
 export type Field = { name: string | null; value: StoredText };
 
-/** The result of a tool call. `ok` is `null` when the payload does not say. */
-export type ToolResult = { ok: boolean | null; output: StoredText };
+/**
+ * The part of a tool result that the store has and that the page of the core
+ * does not have: `idx` is the row to read, and `bytes` the size of the part.
+ */
+export type Rest = { idx: number; bytes: number };
+
+/** The result of a tool call. `ok` is `null` when the payload does not say. `rest`: `output` is only the first part. */
+export type ToolResult = { ok: boolean | null; output: StoredText; rest: Rest | null };
 
 /** The status of a step of a plan. `other` for a status that this version does not know. */
 export type PlanMark = "pending" | "in_progress" | "completed" | "other";
@@ -54,6 +64,8 @@ export type SubagentText = { idx: number; text: StoredText };
 type RowContent =
   /** The text of the agent. */
   | { kind: "text"; text: StoredText }
+  /** #490: the summary of the thinking of the model, that a model of the vendor wrote. */
+  | { kind: "thinking"; text: StoredText }
   | {
       kind: "tool";
       name: string;
@@ -110,11 +122,11 @@ const ELLIPSIS = "…";
  */
 export const LIMITS = {
   /**
-   * Tool results: 16 KiB, and 4 KiB in the rows of earlier versions. When a
-   * driver gets a new limit for results, add it here. The older limits stay,
-   * because the older rows stay in the store.
+   * Tool results: 256 KiB (#490), and 4 KiB and 16 KiB in the rows of earlier
+   * versions. When a driver gets a new limit for results, add it here. The
+   * older limits stay, because the older rows stay in the store.
    */
-  result: [4096, 16_384],
+  result: [4096, 16_384, 262_144],
   subagent: [16_384],
   error: [1024],
   plan: [1024],
@@ -152,13 +164,14 @@ function byteLength(text: string): number {
 /**
  * Tells if `text` has the size of a cut at one of `limits`. A cut is at a
  * character boundary (at most 3 bytes before the limit), and the limit counts
- * the mark `…` (3 bytes) or not.
+ * the mark `…` (3 bytes) or not. `share` permits a smaller text, as a part of
+ * the limit.
  */
-function atLimit(text: string, limits: Limits): boolean {
+function atLimit(text: string, limits: Limits, share = 0): boolean {
   // A character has one byte or more: a longer text is above each limit.
   if (text.length > Math.max(0, ...limits)) return false;
   const bytes = byteLength(text);
-  return limits.some((limit) => bytes >= limit - 6 && bytes <= limit);
+  return limits.some((limit) => bytes >= limit - Math.max(6, limit * share) && bytes <= limit);
 }
 
 /**
@@ -171,7 +184,11 @@ export function storedText(text: string, limits: Limits = NO_LIMITS): StoredText
   const bytes = BYTES_MARK.exec(text);
   if (bytes !== null) {
     const body = text.slice(0, bytes.index);
-    if (atLimit(body, limits)) return { text: body, missing: { bytes: Number(bytes[1]) } };
+    // The supervisor can replace a member token after the cut of the driver,
+    // which makes the text a little shorter.
+    if (atLimit(body, limits, 1 / 32)) {
+      return { text: body, missing: { bytes: Number(bytes[1]) } };
+    }
   }
   if (text.endsWith(CUT_MARK) && text.length >= CUT_MARK_MIN) {
     return { text: text.slice(0, -CUT_MARK.length), missing: { bytes: null } };
@@ -404,6 +421,8 @@ function readPiece(event: TranscriptEvent): Piece {
         ? only({ kind: "text", text })
         : { content: { kind: "subagent", parent, text }, callId: null, parent };
     }
+    case "thinking":
+      return only({ kind: "thinking", text: storedText(stringField(payload, "text") ?? "") });
     case "plan":
       return only(planPiece(payload));
     case "tool_call": {
@@ -424,18 +443,24 @@ function readPiece(event: TranscriptEvent): Piece {
         parent: null,
       };
     }
-    case "tool_result":
+    case "tool_result": {
+      const ok = typeof payload.ok === "boolean" ? payload.ok : null;
+      const text = jsonText(payload.summary);
+      const cut = event.cutBytes ?? null;
+      const result: ToolResult =
+        cut === null
+          ? { ok, output: storedText(text, LIMITS.result), rest: null }
+          : {
+              ok,
+              output: { text: text.replace(BYTES_MARK, ""), missing: null },
+              rest: { idx: event.idx, bytes: cut },
+            };
       return {
-        content: {
-          kind: "result",
-          result: {
-            ok: typeof payload.ok === "boolean" ? payload.ok : null,
-            output: storedText(jsonText(payload.summary), LIMITS.result),
-          },
-        },
+        content: { kind: "result", result },
         callId: stringField(payload, "id"),
         parent: null,
       };
+    }
     case "permission": {
       const tool = stringField(payload, "tool") ?? "unknown tool";
       return only({
@@ -460,12 +485,56 @@ function readPiece(event: TranscriptEvent): Piece {
   }
 }
 
+/** The kinds of the texts that the agent writes in parts, and that show live. */
+export type PartKind = "text" | "thinking";
+
 /**
- * Tells if a row is the text of a subagent (a `text` row with `parent`). It is
- * not the text of the agent, and the live tail ignores it.
+ * The part of the agent that a row holds, or `null` for each other row. The
+ * text of a subagent (a `text` row with `parent`) is not a part of the agent:
+ * the live tails ignore it.
  */
-export function isSubagentText(event: TranscriptEvent): boolean {
-  return event.kind === "text" && pieceOf(event).parent !== null;
+export function partOf(event: TranscriptEvent): { kind: PartKind; text: string } | null {
+  const { content } = pieceOf(event);
+  return content.kind === "text" || content.kind === "thinking"
+    ? { kind: content.kind, text: content.text.text }
+    : null;
+}
+
+/** #490: the result in a whole row (`read_turn_row`), or `null` for another row. The caller keeps it. */
+export function resultOf(event: TranscriptEvent): ToolResult | null {
+  const { content } = readPiece(event);
+  return content.kind === "result" ? content.result : null;
+}
+
+/** One piece of a thinking summary: a title, or the text between two titles. */
+export type ThinkingPiece = { title: boolean; text: string };
+
+/** A line that is only a bold text: the form of the titles of a summary. */
+const TITLE_LINE = /^([ \t]*)\*\*([^*\s](?:[^*]*[^*\s])?)\*\*([ \t]*)$/;
+
+/** A title whose end did not come yet. */
+const OPEN_TITLE_LINE = /^([ \t]*)\*\*([^*]*)\*?$/;
+
+/**
+ * The pieces of a thinking summary, in order. A line `**Title**` is a title,
+ * with no asterisks. Each other character stays as it is: also a space, a line
+ * break, and an asterisk in a line with other text. Only the line breaks at the
+ * end of the summary go away. `live`: the model writes the text now, so the
+ * last line can be the start of a title.
+ */
+export function thinkingPieces(text: string, live = false): ThinkingPiece[] {
+  const pieces: ThinkingPiece[] = [];
+  const lines = text.replace(/[\r\n]+$/, "").split("\n");
+  lines.forEach((line, index) => {
+    const isOpen = live && index === lines.length - 1;
+    const title = TITLE_LINE.exec(line) ?? (isOpen ? OPEN_TITLE_LINE.exec(line) : null);
+    const shown = title === null ? line : `${title[1]}${title[2]}${title[3] ?? ""}`;
+    const end = index < lines.length - 1 ? "\n" : "";
+    const last = pieces.at(-1);
+    if (title === null && last !== undefined && !last.title) last.text += line + end;
+    else pieces.push({ title: title !== null, text: shown + end });
+  });
+  return pieces;
 }
 
 /** The rows of a list of stored rows. The list of a turn is never changed, so it is read one time. */
@@ -493,9 +562,8 @@ function readRows(events: readonly TranscriptEvent[]): Row[] {
     const { content, callId, parent } = pieceOf(event);
     const call = calls.get(parent ?? callId ?? "");
     if (content.kind === "result" && call !== undefined && call.result === null) {
-      const { ok, output } = content.result;
       call.result = SMALL_TEXT_TOOLS.has(call.name)
-        ? { ok, output: smallText(output) }
+        ? { ...content.result, output: smallText(content.result.output) }
         : content.result;
       call.sources.push(event);
       continue;
@@ -527,9 +595,13 @@ export function sameRow(a: Row, b: Row): boolean {
   );
 }
 
-/** The size of a row for the window of the shown rows (`historyWindow.ts`), in characters. */
+/**
+ * The size of a row for the window of the shown rows (`historyWindow.ts`), in
+ * characters. It counts the rest of a long result before the view reads it, so
+ * that a load does not change the window.
+ */
 export function rowWeight(row: Row): number {
-  return row.sources.reduce((sum, event) => sum + event.payload.length, 0);
+  return row.sources.reduce((sum, event) => sum + event.payload.length + (event.cutBytes ?? 0), 0);
 }
 
 const TRIGGER_LABELS: Record<TurnTrigger, string> = {

@@ -307,6 +307,29 @@ async fn a_rate_limit_step_comes_before_the_failed_end_of_its_turn() {
     assert!(h.control.violations().is_empty());
 }
 
+/// #490: the step `Thinking` sends its event.
+#[tokio::test]
+async fn the_thinking_step_sends_its_event() {
+    let steps = vec![
+        FakeStep::Thinking {
+            text: "I read".into(),
+            new_part: true,
+        },
+        FakeStep::End(StopReason::Completed),
+    ];
+    let mut h = harness(turn(steps)).await;
+    started(&mut h).await;
+    h.driver.prompt(input("first turn")).await.unwrap();
+    let events = until_end(&mut h.events).await;
+    assert_eq!(
+        events[1],
+        DriverEvent::ThinkingDelta {
+            text: "I read".into(),
+            new_part: true,
+        }
+    );
+}
+
 /// #459, issue 5 (b) and (c): the steps `Plan` and `SubagentText` send their
 /// events in the order of the script.
 #[tokio::test]

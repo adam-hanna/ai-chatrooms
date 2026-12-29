@@ -3,7 +3,13 @@
 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { CoreResync } from "../../bindings/CoreResync";
-import { getAgent, readRoomEvents, readTranscript, readTurn } from "../../core/commands";
+import {
+  getAgent,
+  readRoomEvents,
+  readTranscript,
+  readTurn,
+  readTurnRow,
+} from "../../core/commands";
 import {
   type CoreEvent,
   EVENTS,
@@ -62,5 +68,6 @@ export const agentViewApi: AgentViewApi = {
   getAgent,
   readTranscript,
   readTurn,
+  readTurnRow,
   readRoomEvents,
 };

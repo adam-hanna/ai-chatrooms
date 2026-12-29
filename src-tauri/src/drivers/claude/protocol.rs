@@ -77,17 +77,22 @@ pub const MAX_ERROR_BYTES: usize = 1024;
 pub const MAX_LINE_VALUES: usize = 8192;
 
 /// The longest part of a text that the parse keeps when the parser only cuts
-/// the text: the `result` text, a control error text, an MCP server error
-/// text and each tool result text. It is longer than `MAX_SUMMARY_BYTES` and
-/// [`MAX_ERROR_BYTES`], so each cut still shows its mark.
+/// the text: the `result` text, a control error text and an MCP server error
+/// text. It is longer than [`MAX_ERROR_BYTES`], so each cut still shows its
+/// mark.
 pub const MAX_KEPT_TEXT_BYTES: usize = 8192;
 
 /// #459, issue 5 (`docs/design-agent-view.md`, section 12): the longest part
-/// of a long text that the parse keeps: each tool result text, and the text
-/// of each `text` block of an `assistant` line (the parser reads it only for
-/// a subagent). It is longer than `MAX_SUMMARY_BYTES` and
-/// `MAX_SUBAGENT_TEXT_BYTES`, so each cut still shows its mark.
+/// of the text of each `text` block of an `assistant` line (the parser reads
+/// it only for a subagent). It is longer than `MAX_SUBAGENT_TEXT_BYTES`, so
+/// each cut still shows its mark.
 pub const MAX_KEPT_LONG_TEXT_BYTES: usize = 32 * 1024;
+
+/// #490: the longest part of each tool result text that the parse keeps. It
+/// is longer than `MAX_TOOL_RESULT_BYTES`: the redaction makes a text
+/// shorter. The parse also keeps the count of the bytes that it leaves out
+/// ([`CutText::missing`]), so the mark of the cut tells the true size.
+pub const MAX_KEPT_RESULT_BYTES: usize = 288 * 1024;
 
 /// The bytes that the tool inputs of one line can take together, counted as
 /// the parsed value holds them in memory: 32 bytes for each value (also each
@@ -266,7 +271,12 @@ pub struct StreamEvent {
 pub enum Stream {
     /// `content_block_delta` with `text_delta`.
     TextDelta { text: String },
-    /// Each other event, for example `message_start` or a `thinking_delta`.
+    /// #490: `content_block_start` of a `thinking` block.
+    ThinkingStart,
+    /// #490: `content_block_delta` with `thinking_delta`: the thinking summary
+    /// of the vendor. The text is empty with no `--thinking-display`.
+    ThinkingDelta { text: String },
+    /// Each other event, for example `message_start`.
     Other,
 }
 
@@ -350,13 +360,27 @@ pub enum UserBlock {
     Other,
 }
 
+/// #490: a tool result text, or its first [`MAX_KEPT_RESULT_BYTES`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CutText {
+    pub text: String,
+    /// The bytes of the text that the parse did not keep.
+    pub missing: usize,
+}
+
+impl From<String> for CutText {
+    fn from(text: String) -> Self {
+        Self { text, missing: 0 }
+    }
+}
+
 /// `content` of a `tool_result` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolResultContent {
     /// No `content`, or `null`.
     Empty,
     /// A string, for example the text of a refused call.
-    Text(String),
+    Text(CutText),
     /// A list of blocks, for example the result of an MCP tool.
     Blocks(Vec<ResultBlock>),
 }
@@ -364,7 +388,7 @@ pub enum ToolResultContent {
 /// One block of a `tool_result` list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultBlock {
-    Text(String),
+    Text(CutText),
     /// The result of `ToolSearch`: the name of the loaded tool.
     ToolReference(String),
     /// Each other block type, for example an image. The name is a short plain
@@ -709,6 +733,11 @@ enum Text {
     Full,
     /// The first bytes, cut at a character boundary.
     Prefix(usize),
+    /// #490: as `Prefix`, but a cut text is an object with the kept text at
+    /// [`CUT_TEXT`] and the count of the other bytes at [`CUT_MISSING`]. No
+    /// object of the line looks like it: the parse keeps an object at the
+    /// place of a text empty. [`take_cut_text`] reads it.
+    Counted(usize),
     /// The first bytes, with each bus URL path replaced by `/mcp/<token>`: a
     /// text that can hold the member token.
     Redacted(usize),
@@ -734,6 +763,10 @@ enum Keep {
     Present,
 }
 
+/// The keys of a cut text ([`Text::Counted`]).
+const CUT_TEXT: &str = "text";
+const CUT_MISSING: &str = "missing";
+
 const S: Keep = Keep::Scalar(Text::Id);
 const KEPT_TEXT: Keep = Keep::Scalar(Text::Prefix(MAX_KEPT_TEXT_BYTES));
 const USAGE: Keep = Keep::Object(&[
@@ -743,7 +776,11 @@ const USAGE: Keep = Keep::Object(&[
     ("cache_creation_input_tokens", S),
 ]);
 const KEPT_LONG_TEXT: Keep = Keep::Scalar(Text::Prefix(MAX_KEPT_LONG_TEXT_BYTES));
-const RESULT_PART: Keep = Keep::Object(&[("type", S), ("text", KEPT_LONG_TEXT), ("tool_name", S)]);
+const RESULT_PART: Keep = Keep::Object(&[
+    ("type", S),
+    ("text", Keep::Scalar(Text::Counted(MAX_KEPT_RESULT_BYTES))),
+    ("tool_name", S),
+]);
 const BLOCK: Keep = Keep::Object(&[
     ("type", S),
     ("id", S),
@@ -753,7 +790,7 @@ const BLOCK: Keep = Keep::Object(&[
     ("is_error", S),
     (
         "content",
-        Keep::TextOrList(Text::Prefix(MAX_KEPT_LONG_TEXT_BYTES), &RESULT_PART),
+        Keep::TextOrList(Text::Counted(MAX_KEPT_RESULT_BYTES), &RESULT_PART),
     ),
     // #459, issue 5 (c): the text of a `text` block of an `assistant` line.
     // The parser reads it only for a subagent: the text of the agent comes
@@ -833,8 +870,15 @@ const LINE: Keep = Keep::Object(&[
             ("type", S),
             (
                 "delta",
-                Keep::Object(&[("type", S), ("text", Keep::Scalar(Text::Full))]),
+                Keep::Object(&[
+                    ("type", S),
+                    ("text", Keep::Scalar(Text::Full)),
+                    // #490: the text of a `thinking_delta`.
+                    ("thinking", Keep::Scalar(Text::Full)),
+                ]),
             ),
+            // #490: the type of the block that starts.
+            ("content_block", Keep::Object(&[("type", S)])),
         ]),
     ),
     ("parent_tool_use_id", S),
@@ -939,7 +983,7 @@ impl Prune {
 /// The bytes past a cut that [`Text::Redacted`] reads first: a whole token
 /// path (`/mcp/`, the token and one more byte), so that a token that the cut
 /// splits is still found.
-const REDACT_ROOM: usize =
+pub(super) const REDACT_ROOM: usize =
     crate::bus_mcp::tokens::PATH_PREFIX.len() + crate::bus_mcp::tokens::TOKEN_TEXT_LEN + 1;
 
 /// The first `max` bytes of `text`, cut at a character boundary.
@@ -1078,6 +1122,15 @@ impl Pruned<'_> {
             Text::Id if text.len() > MAX_KEPT_NAME_BYTES => Value::Array(Vec::new()),
             Text::Id | Text::Full => Value::String(text.into_owned()),
             Text::Prefix(max) => Value::String(prefix(text, max)),
+            Text::Counted(max) if text.len() > max => {
+                let bytes = text.len();
+                let kept = prefix(text, max);
+                let mut cut = Map::new();
+                cut.insert(CUT_MISSING.to_owned(), Value::from(bytes - kept.len()));
+                cut.insert(CUT_TEXT.to_owned(), Value::String(kept));
+                Value::Object(cut)
+            }
+            Text::Counted(_) => Value::String(text.into_owned()),
             // Issue #361: the redaction before the final cut, so that a cut
             // never leaves a part of a token. The first cut keeps room for a
             // whole token path, and keeps the memory bound of the parse.
@@ -1615,43 +1668,62 @@ fn parse_system(
 }
 
 fn parse_stream_event(map: &mut Map<String, Value>) -> Result<StreamEvent, ProtocolError> {
-    let (text_delta, parent_tool_use_id) = {
+    // The member of `delta` that holds the text of a text delta or of a
+    // thinking delta (#490).
+    const TEXT: &str = "text";
+    const THINKING: &str = "thinking";
+    let (text_member, thinking_start, parent_tool_use_id) = {
         let line = Fields::new(map, STREAM_EVENT);
         let event = line.obj("event")?;
-        let text_delta = match event.str("type")? {
+        let mut text_member = None;
+        let mut thinking_start = false;
+        match event.str("type")? {
             "content_block_delta" => {
                 let delta = event.obj("delta")?;
-                match delta.str("type")? {
+                text_member = match delta.str("type")? {
                     "text_delta" => {
-                        delta.str("text")?;
-                        true
+                        delta.str(TEXT)?;
+                        Some(TEXT)
                     }
-                    _ => false,
-                }
+                    // A thinking delta with no text is no problem of the line.
+                    "thinking_delta" if delta.str(THINKING).is_ok() => Some(THINKING),
+                    _ => None,
+                };
             }
-            _ => false,
-        };
+            // An unreadable block is no start: it only loses a blank line.
+            "content_block_start" => {
+                thinking_start = event
+                    .obj("content_block")
+                    .and_then(|block| Ok(block.str("type")? == THINKING))
+                    .unwrap_or(false);
+            }
+            _ => {}
+        }
         (
-            text_delta,
+            text_member,
+            thinking_start,
             line.opt_str("parent_tool_use_id")?.map(str::to_owned),
         )
     };
     // Move the text out of the parsed line: a text can be as long as the line.
-    let stream = if text_delta {
+    let stream = if let Some(member) = text_member {
         let text = map
             .get_mut("event")
             .and_then(|event| event.get_mut("delta"))
-            .and_then(|delta| delta.get_mut("text"))
+            .and_then(|delta| delta.get_mut(member))
             .map(Value::take);
         match text {
+            Some(Value::String(text)) if member == THINKING => Stream::ThinkingDelta { text },
             Some(Value::String(text)) => Stream::TextDelta { text },
             _ => {
                 return Err(ProtocolError::Shape {
                     what: STREAM_EVENT,
-                    field: "text",
+                    field: member,
                 });
             }
         }
+    } else if thinking_start {
+        Stream::ThinkingStart
     } else {
         Stream::Other
     };
@@ -1810,6 +1882,28 @@ fn take_string(item: &mut Value, key: &str) -> Option<String> {
     }
 }
 
+/// #490: takes a tool result text ([`Text::Counted`]): a string, or the object
+/// of a cut text. `None` for each other value.
+fn take_cut_text(value: &mut Value) -> Option<CutText> {
+    match value {
+        Value::String(text) => Some(CutText {
+            text: std::mem::take(text),
+            missing: 0,
+        }),
+        Value::Object(cut) => {
+            let missing = cut.get(CUT_MISSING)?.as_u64()?;
+            let Some(Value::String(text)) = cut.get_mut(CUT_TEXT) else {
+                return None;
+            };
+            Some(CutText {
+                text: std::mem::take(text),
+                missing: usize::try_from(missing).unwrap_or(usize::MAX),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn read_user_block(item: &mut Value, problems: &mut Problems) -> Result<UserBlock, ProtocolError> {
     match Fields::of(item, USER, "message.content")?.str("type")? {
         "tool_result" => {}
@@ -1821,14 +1915,20 @@ fn read_user_block(item: &mut Value, problems: &mut Problems) -> Result<UserBloc
         .and_then(|block| block.get_mut("content"))
     {
         None | Some(Value::Null) => ToolResultContent::Empty,
-        Some(Value::String(text)) => ToolResultContent::Text(std::mem::take(text)),
         Some(Value::Array(parts)) => {
             ToolResultContent::Blocks(each_mut(parts, problems, |part, _| {
                 let kind = Fields::of(part, USER, "tool_result.content")?.str("type")?;
                 Ok(match kind {
                     "text" => {
-                        Fields::of(part, USER, "tool_result.content")?.str("text")?;
-                        ResultBlock::Text(take_string(part, "text").unwrap_or_default())
+                        let text = part
+                            .as_object_mut()
+                            .and_then(|part| part.get_mut("text"))
+                            .and_then(take_cut_text)
+                            .ok_or(ProtocolError::Shape {
+                                what: USER,
+                                field: "text",
+                            })?;
+                        ResultBlock::Text(text)
                     }
                     "tool_reference" => ResultBlock::ToolReference(
                         Fields::of(part, USER, "tool_result.content")?
@@ -1839,13 +1939,16 @@ fn read_user_block(item: &mut Value, problems: &mut Problems) -> Result<UserBloc
                 })
             }))
         }
-        Some(_) => {
-            problems.push(ProtocolError::Shape {
-                what: USER,
-                field: "tool_result.content",
-            });
-            ToolResultContent::Empty
-        }
+        Some(value) => match take_cut_text(value) {
+            Some(text) => ToolResultContent::Text(text),
+            None => {
+                problems.push(ProtocolError::Shape {
+                    what: USER,
+                    field: "tool_result.content",
+                });
+                ToolResultContent::Empty
+            }
+        },
     };
     let block = Fields::of(item, USER, "message.content")?;
     // An unreadable `is_error` is an error result: never a good result by
@@ -2313,7 +2416,9 @@ mod tests {
             vec![UserBlock::ToolResult {
                 tool_use_id: "a".into(),
                 is_error: true,
-                content: ToolResultContent::Blocks(vec![ResultBlock::Text("kept".into())]),
+                content: ToolResultContent::Blocks(vec![ResultBlock::Text(
+                    "kept".to_owned().into()
+                )]),
             }]
         );
         assert_eq!(fields(problems), ["tool_use_id", "text", "is_error"]);
@@ -2455,7 +2560,7 @@ mod tests {
             vec![UserBlock::ToolResult {
                 tool_use_id: "t1".into(),
                 is_error: false,
-                content: ToolResultContent::Text("refused".into())
+                content: ToolResultContent::Text("refused".to_owned().into())
             }]
         );
         assert_eq!(
@@ -2469,7 +2574,7 @@ mod tests {
                 tool_use_id: "t1".into(),
                 is_error: false,
                 content: ToolResultContent::Blocks(vec![
-                    ResultBlock::Text("a".into()),
+                    ResultBlock::Text("a".to_owned().into()),
                     ResultBlock::Other("image".into())
                 ])
             }]
@@ -2595,7 +2700,7 @@ mod tests {
             [UserBlock::ToolResult {
                 tool_use_id: "t".into(),
                 is_error: false,
-                content: ToolResultContent::Text("ok".into())
+                content: ToolResultContent::Text("ok".to_owned().into())
             }]
         );
     }
@@ -3041,10 +3146,10 @@ mod tests {
     /// start of the character, at each limit.
     #[test]
     fn a_cut_inside_a_character_keeps_whole_characters() {
-        // `€` has 3 bytes: neither 32 768 nor the budget is a multiple of 3.
-        // #459, issue 5 (a): a tool result text keeps
-        // `MAX_KEPT_LONG_TEXT_BYTES`.
-        let euros = "€".repeat(MAX_KEPT_LONG_TEXT_BYTES);
+        // `€` has 3 bytes: no kept size here but one is a multiple of 3.
+        // #490: a tool result text keeps `MAX_KEPT_RESULT_BYTES` and the count
+        // of the other bytes. The `x` moves the cut into a character.
+        let euros = format!("x{}", "€".repeat(MAX_KEPT_RESULT_BYTES));
         let line = json!({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "t", "content": euros}]}});
         let (inbound, _) = read_line(&line.to_string()).unwrap();
@@ -3059,9 +3164,10 @@ mod tests {
             panic!("{user:?}");
         };
         assert!(
-            kept.len() <= MAX_KEPT_LONG_TEXT_BYTES && kept.len() > MAX_KEPT_LONG_TEXT_BYTES - 3
+            kept.text.len() < MAX_KEPT_RESULT_BYTES && kept.text.len() > MAX_KEPT_RESULT_BYTES - 3
         );
-        assert!(euros.starts_with(kept.as_str()));
+        assert_eq!(kept.text.len() + kept.missing, euros.len());
+        assert!(euros.starts_with(kept.text.as_str()));
         let big = "€".repeat(MAX_KEPT_VALUE_BYTES);
         let line = json!({"type": "assistant", "message": {"id": "m", "content": [
             {"type": "tool_use", "id": "t", "name": "B", "input": [big]}]}});

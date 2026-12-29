@@ -181,6 +181,10 @@ enum EventJson<'a> {
     Steered {
         text: &'a str,
     },
+    /// #490: the thinking summary of the vendor, not text of the agent.
+    Thinking {
+        text: &'a str,
+    },
     /// #459, issue 5 (b).
     Plan {
         explanation: Option<&'a str>,
@@ -207,6 +211,7 @@ impl<'a> From<Item<'a>> for EventJson<'a> {
             Item::Error { message } => Self::Error { message },
             Item::Permission { tool, decision, by } => Self::Permission { tool, decision, by },
             Item::Steered { text } => Self::Steered { text },
+            Item::Thinking { text } => Self::Thinking { text },
             Item::Plan { explanation, steps } => Self::Plan {
                 explanation,
                 steps: steps

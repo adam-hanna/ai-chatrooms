@@ -332,6 +332,11 @@ impl MarkdownWriter {
                     out.push_str("Urgent message:\n\n");
                     out.push_str(&fenced(text, ""));
                 }
+                // #490.
+                Item::Thinking { text } => {
+                    out.push_str("Thinking (summary):\n\n");
+                    out.push_str(&fenced(text, ""));
+                }
                 // #459, issue 5 (b).
                 Item::Plan { explanation, steps } => {
                     out.push_str("Plan:\n\n");

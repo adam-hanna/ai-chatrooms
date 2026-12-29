@@ -26,6 +26,7 @@ import { header, row } from "./features/agentView/testing";
 import { MARK_READ_INTERVAL_MS } from "./state/controller";
 import { AGENT_DEFAULTS, type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
+  activity,
   appended,
   approval,
   approvalChanged,
@@ -176,6 +177,7 @@ const AGENT_API: AgentViewApi = {
       }),
     ]),
   readTurn: () => Promise.resolve(turn("t1")),
+  readTurnRow: () => Promise.resolve(row(0, "plan", {})),
   readRoomEvents: () => Promise.resolve([]),
 };
 
@@ -340,6 +342,11 @@ describe("the chat behind Agents in the app (#489)", () => {
       core.emit(appended(message(3, { from: MOD.id, to: [HUMAN.id] })));
       core.emit(roomChanged(roomWith({ lastSeq: 3, readSeq: 1, closeProposal: 3 })));
       core.emit(approvalChanged(approval("a")));
+      // #490: the thinking of an agent is no message.
+      core.emit({
+        name: "member://activity",
+        payload: activity(IMPL.id, "thinking", { turnId: "t1", text: "I look." }),
+      });
     });
     expect(chat().textContent).toContain("2 new");
     expect(chat().textContent).toContain("close proposed");

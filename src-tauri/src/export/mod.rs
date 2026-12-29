@@ -54,13 +54,15 @@ pub const FORMAT_NAME: &str = "aichatrooms.room-export";
 /// The value of the field `version` of an export. Version 2 (M5) adds
 /// `prompt` to each agent row, `noticeSeq` to each decision, and the counts
 /// of turns to the room. The other fields of version 1 stay. #459, issue 5
-/// adds the event kinds `plan` and `subagent_text` to version 2 and changes
-/// no field of an earlier kind. A reader skips each event kind that it does
-/// not know.
+/// adds the event kinds `plan` and `subagent_text` to version 2, and #490 adds
+/// `thinking`. They change no field of an earlier kind. A reader skips each
+/// event kind that it does not know.
 pub const FORMAT_VERSION: u32 = 2;
 
-/// The turns of one read of the transcripts (section 8.1).
-pub const PAGE_TURNS: u32 = 100;
+/// The turns of one read of the transcripts (section 8.1). #490: 10, it was
+/// 100. The export holds one page in memory, and a tool result can now have
+/// 256 KiB in place of 16 KiB.
+pub const PAGE_TURNS: u32 = 10;
 
 /// The start of the name of the temporary file of an export
 /// (`.aichatrooms-export.<16 hex digits>.part`, in the folder of the target).
@@ -239,6 +241,10 @@ pub enum Item<'a> {
     Steered {
         text: &'a str,
     },
+    /// #490: the thinking summary that the vendor makes.
+    Thinking {
+        text: &'a str,
+    },
     /// #459, issue 5 (b): the plan of the agent. Each step is its text and
     /// its status.
     Plan {
@@ -291,6 +297,7 @@ impl<'a> Item<'a> {
                 by: text("by"),
             },
             TurnEventKind::Steered => Self::Steered { text: text("text") },
+            TurnEventKind::Thinking => Self::Thinking { text: text("text") },
             TurnEventKind::Plan => Self::Plan {
                 explanation: row
                     .payload

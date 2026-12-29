@@ -383,6 +383,33 @@ pub const MAX_PLAN_TEXT_BYTES: usize = 1024;
 /// [`DriverEvent::SubagentText`]. A driver redacts the text, then cuts it.
 pub const MAX_SUBAGENT_TEXT_BYTES: usize = 16 * 1024;
 
+/// #490: the most bytes of a [`DriverEvent::ToolResult`] summary, besides
+/// the mark of a cut ([`cut_tool_result`]).
+pub const MAX_TOOL_RESULT_BYTES: usize = 256 * 1024;
+
+/// #490: the most bytes of the mark that [`cut_tool_result`] adds.
+pub const TOOL_RESULT_MARK_BYTES: usize = 64;
+
+/// #490: the summary of a tool result: `text`, or its first
+/// [`MAX_TOOL_RESULT_BYTES`] at a character boundary and then a line that
+/// tells how many bytes are not in it. `missing`: the bytes of the result
+/// after `text` that the driver did not keep. The caller redacts `text`
+/// first, so that a cut never leaves a part of a token.
+pub fn cut_tool_result(mut text: String, missing: usize) -> String {
+    let mut end = text.len().min(MAX_TOOL_RESULT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let missing = missing.saturating_add(text.len() - end);
+    if missing == 0 {
+        return text;
+    }
+    text.truncate(end);
+    text.push_str(&format!("\n[{missing} more bytes]"));
+    text.shrink_to_fit();
+    text
+}
+
 /// #459, issue 5 (b): the state of one step of a plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanStatus {
@@ -435,6 +462,18 @@ pub enum DriverEvent {
     },
     TextDelta {
         text: String,
+    },
+    /// #490 (`docs/design-agent-view.md`, section 4.6): text of the thinking
+    /// summary that the vendor makes of the thinking of the agent. `text` is
+    /// never empty. `new_part`: a new part starts (a new block or a new
+    /// summary part), so the supervisor puts a blank line before it when it
+    /// joins it to an earlier part. The supervisor joins the text and writes
+    /// a `thinking` row. It is for the user only: never a part of a handoff
+    /// note, of `read_turns` or of a message, and never in a log above debug.
+    /// A driver never gives the thinking of a subagent.
+    ThinkingDelta {
+        text: String,
+        new_part: bool,
     },
     ToolCall {
         id: String,

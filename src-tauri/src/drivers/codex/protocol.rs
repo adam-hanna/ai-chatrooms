@@ -489,6 +489,9 @@ const ITEM: Keep = Keep::Object(
             ),
         ),
         ("text", TEXT),
+        // #490: the parts of the summary of a `reasoning` item. Its `content`
+        // (the full thinking) is not kept.
+        ("summary", Keep::List(&TEXT)),
         // M4: the `userMessage` item of a steered input (#315).
         ("clientId", TEXT),
         // #374: the small input of the other tool item kinds
@@ -543,6 +546,8 @@ const PARAMS: Keep = Keep::Object(
         ),
         ("itemId", ID),
         ("delta", TEXT),
+        // `item/reasoning/summaryTextDelta` (#490).
+        ("summaryIndex", NUMBER),
         ("item", ITEM),
         (
             "tokenUsage",
@@ -2150,7 +2155,12 @@ pub fn turn_start_params(thread: &SessionId, input: &TurnInput) -> Value {
     })
 }
 
-/// [`turn_start_params`] with the settings of the driver: `approvalPolicy`
+/// #490: the value of `summary` on each `turn/start`: Codex then sends the
+/// summary of the thinking (`docs/drivers.md`, "The thinking summary (#490)").
+pub const REASONING_SUMMARY: &str = "detailed";
+
+/// [`turn_start_params`] with the settings of the driver: `summary` (#490),
+/// `approvalPolicy`
 /// and `sandboxPolicy` of the preset on each `turn/start`, and `model` and
 /// `effort` when they are known (#10, #12; design-m3 5.3). A thread with the
 /// read limit gets no `sandboxPolicy` (issue #422): the legacy policy would
@@ -2164,6 +2174,7 @@ pub fn turn_start_params_with(
     let mut params = turn_start_params(thread, input);
     params["approvalPolicy"] = json!(approval_policy);
     params["approvalsReviewer"] = json!(APPROVALS_REVIEWER);
+    params["summary"] = json!(REASONING_SUMMARY);
     if !settings.read_limit {
         params["sandboxPolicy"] = sandbox_policy(settings.preset);
     }
@@ -4124,9 +4135,10 @@ mod tests {
             read_limit: false,
         };
         // The recording sent no `approvalsReviewer`; the driver sends `user`
-        // on each `turn/start` (#368 review).
+        // on each `turn/start` (#368 review), and `summary` (#490).
         let mut expected = recorded;
         expected["approvalsReviewer"] = json!("user");
+        expected["summary"] = json!("detailed");
         assert_eq!(turn_start_params_with(&thread, &input, &settings), expected);
     }
 
@@ -6835,6 +6847,18 @@ mod tests {
                     "plan": [{ "step": "a", "status": "inProgress" }] } }),
             json!({ "method": "item/agentMessage/delta",
                 "params": { "threadId": "t", "turnId": "v1", "itemId": "msg", "delta": "hi" } }),
+            // #490: the shapes of the recording of 0.177.4.
+            json!({ "method": "item/reasoning/summaryTextDelta",
+                "params": { "threadId": "t", "turnId": "v1", "itemId": "rs",
+                    "delta": "**Reading**", "summaryIndex": 1 } }),
+            note(
+                "item/completed",
+                item(
+                    "reasoning",
+                    "rs2",
+                    json!({ "summary": ["**Checking**"], "content": ["raw"] }),
+                ),
+            ),
             note(
                 "item/started",
                 item(

@@ -9,11 +9,12 @@ import {
   initialHistoryState,
   isMark,
   joins,
+  LIVE_LIMIT,
   lastIdx,
   placeMarks,
   reduceHistory,
 } from "./state";
-import { header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
+import { header, MEMBER_ID, roomEvent, row, textRow, thinkingRow } from "./testing";
 
 function run(actions: HistoryAction[], from = initialHistoryState(MEMBER_ID)): HistoryState {
   return actions.reduce(reduceHistory, from);
@@ -28,23 +29,30 @@ const loaded = (turns = [turn("t1", { events: [textRow(0, "a")] })]): HistorySta
 const text = (turnId: string, value: string) =>
   ({ type: "activity", activity: activity(MEMBER_ID, "text", { turnId, text: value }) }) as const;
 
+/** The newest live tail. */
+function tailOf(state: HistoryState) {
+  const tail = state.liveTails.at(-1);
+  if (tail === undefined) return null;
+  return { turnId: tail.turnId, text: tail.text, sealed: tail.sealedAt !== null };
+}
+
 describe("the live tail", () => {
   test("grows with the text activities of the running turn", () => {
     const state = run(
       [text("t2", "Hello"), text("t2", ", world")],
       loaded([turn("t2", { endedAt: null, state: "running" })]),
     );
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "Hello, world", sealed: false });
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "Hello, world", sealed: false });
   });
 
   test("starts again for another turn, and clears at turn_started", () => {
     let state = run([text("t2", "a"), text("t3", "b")], loaded([]));
-    expect(state.liveTail).toEqual({ turnId: "t3", text: "b", sealed: false });
+    expect(tailOf(state)).toEqual({ turnId: "t3", text: "b", sealed: false });
     state = reduceHistory(state, {
       type: "activity",
       activity: activity(MEMBER_ID, "turn_started", { turnId: "t4" }),
     });
-    expect(state.liveTail).toBeNull();
+    expect(tailOf(state)).toBeNull();
   });
 
   test("clears when a read gives a new text row of its turn", () => {
@@ -61,13 +69,13 @@ describe("the live tail", () => {
       turn: { ...running, events: [row(1, "tool_call", { id: "c1", name: "Bash", input: {} })] },
       seq: 0,
     });
-    expect(state.liveTail?.text).toBe("partial");
+    expect(tailOf(state)?.text).toBe("partial");
     state = reduceHistory(state, {
       type: "turn",
       turn: { ...running, events: [textRow(2, "partial and more")] },
       seq: 0,
     });
-    expect(state.liveTail).toBeNull();
+    expect(tailOf(state)).toBeNull();
     expect(state.turns[0]?.events.map((event) => event.idx)).toEqual([0, 1, 2]);
   });
 
@@ -79,9 +87,9 @@ describe("the live tail", () => {
       turn: { ...running, endedAt: 9, state: "completed" },
       seq: 0,
     });
-    expect(state.liveTail).toBeNull();
+    expect(tailOf(state)).toBeNull();
     // A late text activity of an ended turn makes no tail.
-    expect(reduceHistory(state, text("t2", "late")).liveTail).toBeNull();
+    expect(tailOf(reduceHistory(state, text("t2", "late")))).toBeNull();
   });
 
   test("ignores the activity of another member", () => {
@@ -89,7 +97,7 @@ describe("the live tail", () => {
       type: "activity",
       activity: activity("m2", "text", { turnId: "t1", text: "x" }),
     });
-    expect(state.liveTail).toBeNull();
+    expect(tailOf(state)).toBeNull();
   });
 });
 
@@ -98,8 +106,8 @@ describe("the live tail and the stored text rows", () => {
   test("after the first page, a turn whose last row is text drops its late text", () => {
     const stored = turn("t2", { endedAt: null, state: "running", events: [textRow(0, "Hello")] });
     const state = run([text("t2", "lo")], loaded([stored]));
-    expect(state.textStored).toBe("t2");
-    expect(state.liveTail).toBeNull();
+    expect(state.storedPart?.turnId ?? null).toBe("t2");
+    expect(tailOf(state)).toBeNull();
   });
 
   const running = turn("t2", {
@@ -119,21 +127,21 @@ describe("the live tail and the stored text rows", () => {
     let state = run([text("t2", "Hello")], loaded([running]));
     // The read gives the text row first, then the last joined text comes.
     state = reduceHistory(state, read([textRow(1, "Hello, world")], state.activitySeq));
-    expect(state.liveTail).toBeNull();
-    expect(state.textStored).toBe("t2");
+    expect(tailOf(state)).toBeNull();
+    expect(state.storedPart?.turnId ?? null).toBe("t2");
     state = reduceHistory(state, text("t2", ", world"));
-    expect(state.liveTail).toBeNull();
+    expect(tailOf(state)).toBeNull();
     // The activity of the tool call ends the part: new text makes a tail again.
     state = run([other("tool_call"), text("t2", "Next")], state);
-    expect(state.textStored).toBeNull();
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "Next", sealed: false });
+    expect(state.storedPart?.turnId ?? null).toBeNull();
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "Next", sealed: false });
   });
 
   test("an activity of another kind seals the tail, and the next text starts a new tail", () => {
     let state = run([text("t2", "part one"), other("tool_call")], loaded([running]));
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "part one", sealed: true });
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "part one", sealed: true });
     state = reduceHistory(state, text("t2", "part two"));
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "part two", sealed: false });
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "part two", sealed: false });
   });
 
   test("a read of an older part keeps the text of the part that streams now", () => {
@@ -152,8 +160,8 @@ describe("the live tail and the stored text rows", () => {
         state.activitySeq,
       ),
     );
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "two", sealed: false });
-    expect(state.textStored).toBeNull();
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "two", sealed: false });
+    expect(state.storedPart?.turnId ?? null).toBeNull();
   });
 
   test("a read that an activity passed does not clear the open tail or drop text", () => {
@@ -162,9 +170,9 @@ describe("the live tail and the stored text rows", () => {
     // The read starts; then the tool call and the next text come.
     state = run([other("tool_call"), text("t2", "two")], state);
     state = reduceHistory(state, read([textRow(1, "one")], seq));
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "two", sealed: false });
-    expect(state.textStored).toBeNull();
-    expect(reduceHistory(state, text("t2", " more")).liveTail?.text).toBe("two more");
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "two", sealed: false });
+    expect(state.storedPart?.turnId ?? null).toBeNull();
+    expect(tailOf(reduceHistory(state, text("t2", " more")))?.text).toBe("two more");
   });
 
   // Review P2-1 of PR #475, the Codex case: a preamble, then a plan. The
@@ -175,7 +183,7 @@ describe("the live tail and the stored text rows", () => {
       type: "activity",
       activity: activity(MEMBER_ID, "plan", { turnId: "t2" }),
     });
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "I make a plan.", sealed: true });
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "I make a plan.", sealed: true });
     state = reduceHistory(
       state,
       read(
@@ -183,11 +191,11 @@ describe("the live tail and the stored text rows", () => {
         state.activitySeq,
       ),
     );
-    expect(state.liveTail).toBeNull();
+    expect(tailOf(state)).toBeNull();
     state = reduceHistory(state, text("t2", " Now I work."));
-    expect(state.liveTail).toEqual({ turnId: "t2", text: " Now I work.", sealed: false });
-    // A read before the activity `plan` (the last row is the plan): the
-    // tail stays, and `plan` then seals it.
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: " Now I work.", sealed: false });
+    // A read before the activity `plan` (the last row is the plan) gives the
+    // text of the open tail: the tail clears, and its late text is dropped.
     let early = run([text("t2", "Before.")], loaded([running]));
     early = reduceHistory(
       early,
@@ -196,15 +204,16 @@ describe("the live tail and the stored text rows", () => {
         early.activitySeq,
       ),
     );
-    expect(early.textStored).toBeNull();
+    expect(tailOf(early)).toBeNull();
     early = run(
       [
+        text("t2", "ore."),
         { type: "activity", activity: activity(MEMBER_ID, "plan", { turnId: "t2" }) },
         text("t2", "After."),
       ],
       early,
     );
-    expect(early.liveTail).toEqual({ turnId: "t2", text: "After.", sealed: false });
+    expect(tailOf(early)).toEqual({ turnId: "t2", text: "After.", sealed: false });
   });
 
   // Review P2-1 of PR #475, the Claude case: the text of a subagent is no
@@ -215,25 +224,26 @@ describe("the live tail and the stored text rows", () => {
       state,
       read([row(1, "text", { text: "S", parent: "toolu_1" })], state.activitySeq),
     );
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "A", sealed: false });
-    expect(state.textStored).toBeNull();
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "A", sealed: false });
+    expect(state.storedPart?.turnId ?? null).toBeNull();
     state = reduceHistory(state, text("t2", " B"));
-    expect(state.liveTail).toEqual({ turnId: "t2", text: "A B", sealed: false });
+    expect(tailOf(state)).toEqual({ turnId: "t2", text: "A B", sealed: false });
     // A sealed tail does not clear at a text row of a subagent either.
     let sealed = run([text("t2", "one"), other("tool_call")], loaded([running]));
     sealed = reduceHistory(
       sealed,
-      read([row(1, "text", { text: "S", parent: "toolu_1" })], sealed.activitySeq),
+      // The read started before the tool call.
+      read([row(1, "text", { text: "S", parent: "toolu_1" })], 0),
     );
-    expect(sealed.liveTail).toEqual({ turnId: "t2", text: "one", sealed: true });
+    expect(tailOf(sealed)).toEqual({ turnId: "t2", text: "one", sealed: true });
     // The text row of the agent before a subagent row is the last text row.
     let stored = run([text("t2", "A")], loaded([running]));
     stored = reduceHistory(
       stored,
       read([textRow(1, "A"), row(2, "text", { text: "S", parent: "toolu_1" })], stored.activitySeq),
     );
-    expect(stored.liveTail).toBeNull();
-    expect(stored.textStored).toBe("t2");
+    expect(tailOf(stored)).toBeNull();
+    expect(stored.storedPart?.turnId ?? null).toBe("t2");
   });
 
   test("a sealed tail clears at a new text row also when other rows follow it", () => {
@@ -242,7 +252,109 @@ describe("the live tail and the stored text rows", () => {
       state,
       read([textRow(1, "one"), row(2, "tool_call", { id: "c", name: "Bash", input: {} })], 0),
     );
-    expect(state.liveTail).toBeNull();
+    expect(tailOf(state)).toBeNull();
+  });
+});
+
+// #490: the thinking summary streams as the text does.
+describe("the live thinking", () => {
+  const running = turn("t2", { endedAt: null, state: "running", events: [] });
+  const thinking = (value: string) =>
+    ({
+      type: "activity",
+      activity: activity(MEMBER_ID, "thinking", { turnId: "t2", text: value }),
+    }) as const;
+  const toolCall = {
+    type: "activity",
+    activity: activity(MEMBER_ID, "tool_call", { turnId: "t2" }),
+  } as const;
+  const read = (events: ReturnType<typeof row>[], seq: number): HistoryAction => ({
+    type: "turn",
+    turn: { ...running, events },
+    seq,
+  });
+  const shown = (state: HistoryState) =>
+    state.liveTails.map((tail) => [tail.kind, tail.text, tail.sealedAt !== null]);
+
+  test("the text ends the thinking, and both show until the row of the thinking comes", () => {
+    let state = run([thinking("I look "), thinking("first."), text("t2", "I ")], loaded([running]));
+    expect(shown(state)).toEqual([
+      ["thinking", "I look first.", true],
+      ["text", "I ", false],
+    ]);
+    // The change is the end of a part: a read that started before it is old.
+    expect(state.activitySeq).toBe(1);
+    state = reduceHistory(state, read([thinkingRow(0, "I look first.")], 1));
+    expect(shown(state)).toEqual([["text", "I ", false]]);
+    state = reduceHistory(state, text("t2", "start."));
+    expect(shown(state)).toEqual([["text", "I start.", false]]);
+  });
+
+  test("a read that started before the end of the thinking and has no row keeps it", () => {
+    const state = run([thinking("I look."), text("t2", "I "), read([], 0)], loaded([running]));
+    expect(shown(state)).toEqual([
+      ["thinking", "I look.", true],
+      ["text", "I ", false],
+    ]);
+    // A read that started after the end has the row, also when the live text had a gap.
+    expect(
+      shown(reduceHistory(state, read([thinkingRow(0, "I had a long look.")], state.activitySeq))),
+    ).toEqual([["text", "I ", false]]);
+  });
+
+  test("the late thinking after its stored row is dropped, and the next thinking shows", () => {
+    let state = run([thinking("I look")], loaded([running]));
+    state = reduceHistory(state, read([thinkingRow(0, "I look first.")], state.activitySeq));
+    state = reduceHistory(state, thinking(" first."));
+    expect(shown(state)).toEqual([]);
+    state = run([toolCall, thinking("Now I plan.")], state);
+    expect(shown(state)).toEqual([["thinking", "Now I plan.", false]]);
+  });
+
+  test("a stored text row does not drop the thinking after it, and has no share in its tail", () => {
+    let state = run([text("t2", "Done.")], loaded([running]));
+    state = reduceHistory(state, read([textRow(0, "Done.")], state.activitySeq));
+    state = reduceHistory(state, thinking("Done. Is it?"));
+    expect(shown(state)).toEqual([["thinking", "Done. Is it?", false]]);
+    // An old text row with the same words is no row of the thinking.
+    state = run([thinking("One."), read([textRow(0, "One.")], 0)], loaded([running]));
+    expect(shown(state)).toEqual([["thinking", "One.", false]]);
+  });
+
+  test("a summary with no visible character leaves with no row", () => {
+    const state = run([thinking("\n "), text("t2", "I start.")], loaded([running]));
+    expect(shown(state)).toEqual([["text", "I start.", false]]);
+  });
+
+  test("above the limit, the oldest live text leaves the view with its count, and nothing else", () => {
+    const part = "0123456789abcdef".repeat(4096);
+    let state = loaded([running]);
+    let all = "";
+    for (let index = 0; index < 40; index += 1) {
+      state = reduceHistory(state, thinking(part));
+      all += part;
+      const tail = state.liveTails[0];
+      expect(tail?.text.length).toBeLessThanOrEqual(LIVE_LIMIT);
+      expect(all.slice(tail?.skipped)).toBe(tail?.text);
+    }
+    // The parts that wait for their rows count too.
+    state = reduceHistory(state, text("t2", part.repeat(3)));
+    const total = state.liveTails.reduce((sum, tail) => sum + tail.text.length, 0);
+    expect(total).toBeLessThanOrEqual(LIVE_LIMIT);
+    expect(state.liveTails.map((tail) => tail.text.length + tail.skipped)).toEqual([
+      all.length,
+      3 * part.length,
+    ]);
+    // The row still ends the sealed part.
+    state = reduceHistory(state, read([thinkingRow(0, all)], 0));
+    expect(state.liveTails.map((tail) => tail.kind)).toEqual(["text"]);
+  });
+
+  test("the cut of the live text is not in the middle of a character", () => {
+    const state = run([thinking(`a${"😀".repeat(LIVE_LIMIT / 2)}`)], loaded([running]));
+    const tail = state.liveTails[0];
+    expect(tail?.text.startsWith("😀")).toBe(true);
+    expect((tail?.text.length ?? 0) + (tail?.skipped ?? 0)).toBe(LIVE_LIMIT + 1);
   });
 });
 

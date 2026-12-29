@@ -1032,6 +1032,8 @@ fn valid_args(command: &str) -> Value {
         // #459 (`docs/design-agent-view.md`, section 4.1).
         "get_agent" => json!({ "memberId": REVIEWER }),
         "read_turn" => json!({ "memberId": REVIEWER, "turnId": "t1", "afterIdx": null }),
+        // #490 (`docs/design-agent-view.md`, section 4.6).
+        "read_turn_row" => json!({ "memberId": REVIEWER, "turnId": "t1", "idx": 0 }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }

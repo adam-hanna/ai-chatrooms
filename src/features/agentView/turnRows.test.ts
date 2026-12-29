@@ -3,20 +3,25 @@
 // full, and the words about a part that is not in the store.
 
 import { describe, expect, test } from "vitest";
+import driversRs from "../../../src-tauri/src/drivers/mod.rs?raw";
 import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import { turn } from "../../state/testing";
+import { cutResult } from "./testing";
 import {
   CUT_MARK,
   inputFields,
-  isSubagentText,
   LIMITS,
   MAX_FIELDS,
   missingText,
+  partOf,
   permissionText,
   type Row,
+  resultOf,
   rowsOf,
+  rowWeight,
   sameRow,
   storedText,
+  thinkingPieces,
   usageText,
 } from "./turnRows";
 
@@ -107,8 +112,8 @@ describe("rowsOf", () => {
   test("the text of a subagent with no call in the turn is a row of its own", () => {
     const own = event(0, "text", { parent: "gone", text: "I looked." });
     expect(rowsOf([own])[0]).toMatchObject({ kind: "subagent", parent: "gone" });
-    expect(isSubagentText(own)).toBe(true);
-    expect(isSubagentText(event(1, "text", { text: "I" }))).toBe(false);
+    expect(partOf(own)).toBeNull();
+    expect(partOf(event(1, "text", { text: "I" }))).toEqual({ kind: "text", text: "I" });
   });
 
   test("a new result changes only the row of its call", () => {
@@ -124,6 +129,83 @@ describe("rowsOf", () => {
     // The rows of the first list stay as they are.
     expect(tool(before[1]).result).toBeNull();
     expect(tool(after[1]).result).not.toBeNull();
+  });
+});
+
+// #490.
+describe("a tool result with only its first part in the page", () => {
+  const output = "0123456789abcde\n".repeat(12_000);
+  const page = cutResult(1, "c", output);
+
+  test("the first part has no mark, and the rest has its row and its size", () => {
+    const rows = rowsOf([event(0, "tool_call", { id: "c", name: "Read", input: {} }), page]);
+    expect(tool(rows[0]).result).toEqual({
+      ok: true,
+      output: { text: output.slice(0, 16_384), missing: null },
+      rest: { idx: 1, bytes: output.length - 16_384 },
+    });
+    // The size of the whole text, so that a load does not change the window.
+    expect(rowWeight(rows[0] as Row)).toBeGreaterThan(output.length);
+  });
+
+  test("the limits of the results have the limit of the drivers", () => {
+    const limit = /MAX_TOOL_RESULT_BYTES: usize = (\d+) \* 1024;/.exec(driversRs)?.[1];
+    expect(LIMITS.result.map((size) => size / 1024)).toContain(Number(limit));
+  });
+
+  test("the whole row has the whole text, and a longer one the true size of its missing part", () => {
+    const whole = (summary: string) =>
+      resultOf(event(1, "tool_result", { id: "c", ok: true, summary }));
+    expect(whole(output)).toEqual({
+      ok: true,
+      output: { text: output, missing: null },
+      rest: null,
+    });
+    const limit = "x".repeat(262_144);
+    const missing = { bytes: 1_234_567 };
+    expect(whole(`${limit}\n[1234567 more bytes]`)?.output).toEqual({ text: limit, missing });
+    // A token that the supervisor replaced after the cut makes the text shorter.
+    const short = limit.slice(300);
+    expect(whole(`${short}\n[1234567 more bytes]`)?.output).toEqual({ text: short, missing });
+    expect(resultOf(event(0, "text", { text: "a" }))).toBeNull();
+  });
+});
+
+describe("the thinking summary", () => {
+  const shown = (text: string, live = false) =>
+    thinkingPieces(text, live).map((piece) => (piece.title ? `T:${piece.text}` : piece.text));
+
+  test("is a row of its own, in the order of the stream, with the whole text", () => {
+    const long = "I look at it.\n".repeat(20_000);
+    const rows = rowsOf([
+      event(0, "thinking", { text: long }),
+      event(1, "text", { text: "Done." }),
+      event(2, "thinking", { text: "Again." }),
+    ]);
+    expect(rows).toMatchObject([
+      { kind: "thinking", text: { text: long, missing: null } },
+      { kind: "text" },
+      { kind: "thinking", text: { text: "Again.", missing: null } },
+    ]);
+  });
+
+  test("a line that is only a bold text is a title, and each other character stays", () => {
+    expect(shown("**Check the range**\n\nI  read\n    it.\n\n**Write the *fix***\n\n")).toEqual([
+      "T:Check the range\n",
+      "\nI  read\n    it.\n\n**Write the *fix***",
+    ]);
+    expect(shown("**One**\n\n**Two**")).toEqual(["T:One\n", "\n", "T:Two"]);
+    for (const text of ["a **b** c", "**a** and **b**", "****", "2 ** 3", "* a\n* b", "** a **"]) {
+      expect(shown(text)).toEqual([text]);
+    }
+  });
+
+  test("a title that the model writes now has no asterisks", () => {
+    for (const text of ["**Che", "**Check*", "**Check**"]) {
+      expect(shown(`I read.\n${text}`, true).at(-1)).toMatch(/^T:Chec?k?$/);
+    }
+    expect(shown("**Che")).toEqual(["**Che"]);
+    expect(shown("**Che\nck", true)).toEqual(["**Che\nck"]);
   });
 });
 

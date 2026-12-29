@@ -19,6 +19,11 @@
 //!   of the main agent. The process must have `--include-partial-messages`.
 //!   The `assistant` event repeats the text, so the parser never takes text
 //!   from it.
+//! - #490: the thinking summary comes only from `thinking_delta` of the main
+//!   agent, by the same rule: the `thinking` block of the `assistant` event
+//!   repeats it, and the pruned parse does not keep it. An empty delta gives
+//!   no event (the CLI sends it with no `--thinking-display`). The thinking
+//!   of a subagent gives no event.
 //! - One `ToolCall` for each `tool_use` block. The CLI sends one `assistant`
 //!   event for each content block, and the blocks of one reply have the same
 //!   `message.id`. Thus the parser removes duplicates by the ID of the
@@ -64,19 +69,20 @@ use tracing::debug;
 
 use super::protocol::{
     Assistant, AssistantBlock, CommandLifecycle, CompactTrigger, ControlRequest, ControlResponse,
-    Fields, Inbound, LifecycleState, McpServer, ProtocolError, RESULT_LINE, RateLimitInfo,
-    ResultBlock, Stream, StreamEvent, System, SystemInit, ToolResultContent, TurnResult, User,
-    UserBlock, plain_name, read_line_counted, read_mcp_servers, redact_token_paths, truncate,
+    CutText, Fields, Inbound, LifecycleState, MAX_KEPT_RESULT_BYTES, McpServer, ProtocolError,
+    REDACT_ROOM, RESULT_LINE, RateLimitInfo, ResultBlock, Stream, StreamEvent, System, SystemInit,
+    ToolResultContent, TurnResult, User, UserBlock, plain_name, read_line_counted,
+    read_mcp_servers, redact_token_paths, truncate,
 };
 use crate::bus_mcp::tokens::redact_json_texts;
 use crate::drivers::{
     CompactionCause, DriverError, DriverEvent, DriverResult, ErrorKind, MAX_SUBAGENT_TEXT_BYTES,
-    ModelInfo, StopReason,
+    ModelInfo, StopReason, cut_tool_result,
 };
 use crate::model::{Effort, InputId, Route, SessionId, TurnId, UnixMillis};
 
 /// The longest `ToolResult.summary`, in bytes.
-pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
+pub const MAX_SUMMARY_BYTES: usize = crate::drivers::MAX_TOOL_RESULT_BYTES;
 
 /// The longest `Error.message` and bus error text, in bytes.
 pub use super::protocol::MAX_ERROR_BYTES;
@@ -597,6 +603,8 @@ pub struct StreamParser {
     /// holds the home directory. Thus no text and no tool call in this time.
     /// See [`StreamParser::is_compacting`] for what ends it.
     compacting: bool,
+    /// #490: a `thinking` block started, and no text of it came yet.
+    thinking_start: bool,
     /// The problems that `on_line` did not give as `Parsed::Invalid`.
     dropped_problems: u64,
     /// The driver wrote a slash command, and its `result` did not come yet
@@ -920,11 +928,13 @@ impl StreamParser {
     ///   cut gives `Invalid(Cut)`.
     /// - An ID, a type or a name: at most 256 bytes. A longer one is refused
     ///   (its block or its line is unreadable), never cut.
-    /// - `ToolResult.summary`: at most `MAX_SUMMARY_BYTES` (16 KiB) each.
+    /// - `ToolResult.summary`: at most `MAX_SUMMARY_BYTES` (256 KiB, #490)
+    ///   and the mark of a cut each.
     ///   `SubagentText`: one for each `text` block of a subagent, at most
     ///   `MAX_SUBAGENT_TEXT_BYTES` (16 KiB) each.
     ///   `Error.message`: at most `MAX_ERROR_BYTES`.
-    /// - `TextDelta`: one for each line, at most the size of the line.
+    /// - `TextDelta` or `ThinkingDelta`: one for each line, at most the size
+    ///   of the line.
     /// - `Control`: only the payload keys that a reader uses.
     /// - `TurnStarted`, `Usage`, `TurnCompleted`, `Compacted`,
     ///   `InputsCancelled`: at most one each. `Error`: at most two for one `result`. `TurnCompleted.inputs`
@@ -1189,10 +1199,19 @@ impl StreamParser {
     }
 
     fn on_stream_event(&mut self, event: StreamEvent, out: &mut Vec<Parsed>) {
-        let Stream::TextDelta { text } = event.event else {
+        if event.parent_tool_use_id.is_some() {
             return;
+        }
+        let (text, thinking) = match event.event {
+            Stream::TextDelta { text } => (text, false),
+            Stream::ThinkingDelta { text } => (text, true),
+            Stream::ThinkingStart => {
+                self.thinking_start = true;
+                return;
+            }
+            Stream::Other => return,
         };
-        if event.parent_tool_use_id.is_some() || text.is_empty() {
+        if text.is_empty() {
             return;
         }
         if self.compacting {
@@ -1203,7 +1222,14 @@ impl StreamParser {
             debug!("claude: ignored text with no running turn");
             return;
         }
-        out.push(Parsed::Event(DriverEvent::TextDelta { text }));
+        out.push(Parsed::Event(if thinking {
+            DriverEvent::ThinkingDelta {
+                text,
+                new_part: std::mem::take(&mut self.thinking_start),
+            }
+        } else {
+            DriverEvent::TextDelta { text }
+        }));
     }
 
     fn on_assistant(&mut self, assistant: Assistant, out: &mut Vec<Parsed>) {
@@ -1622,44 +1648,63 @@ fn on_user(user: User, out: &mut Vec<Parsed>) {
             out.push(Parsed::Event(DriverEvent::ToolResult {
                 id: tool_use_id,
                 ok: !is_error,
-                summary: summary(&content),
+                summary: summary(content),
             }));
         }
     }
 }
 
 /// The text of a tool result for the transcript, at most
-/// [`MAX_SUMMARY_BYTES`]. Issue #361: with no member token. The redaction
-/// comes before the cut, so that a cut never leaves a part of a token.
-fn summary(content: &ToolResultContent) -> String {
+/// [`MAX_SUMMARY_BYTES`] and the mark of a cut (#490: the mark tells the count
+/// of the missing bytes, also of those that the parse did not keep). Issue
+/// #361: with no member token. The redaction comes before the cut, so that a
+/// cut never leaves a part of a token.
+fn summary(content: ToolResultContent) -> String {
     match content {
         ToolResultContent::Empty => String::new(),
-        ToolResultContent::Text(text) => truncate(&redact_token_paths(text), MAX_SUMMARY_BYTES),
+        ToolResultContent::Text(text) => cut_summary(text),
         ToolResultContent::Blocks(blocks) => {
             // Join the parts only up to one byte past the limit, so that the
             // cut shows its mark: a list can have many parts.
-            let mut text = String::new();
-            for (index, block) in blocks.iter().enumerate() {
-                if text.len() > MAX_SUMMARY_BYTES {
-                    break;
+            // The bytes of the other parts only count.
+            let mut joined = CutText::default();
+            for (index, block) in blocks.into_iter().enumerate() {
+                let part = match block {
+                    ResultBlock::Text(part) => part,
+                    ResultBlock::ToolReference(name) => name.into(),
+                    ResultBlock::Other(kind) => format!("[{kind}]").into(),
+                };
+                let line_end = usize::from(index > 0);
+                if joined.missing > 0 || joined.text.len() > MAX_KEPT_RESULT_BYTES {
+                    joined.missing += line_end + part.text.len() + part.missing;
+                    continue;
                 }
-                if index > 0 {
-                    text.push('\n');
+                if line_end > 0 {
+                    joined.text.push('\n');
                 }
-                match block {
-                    ResultBlock::Text(part) | ResultBlock::ToolReference(part) => {
-                        text.push_str(part);
-                    }
-                    ResultBlock::Other(kind) => {
-                        text.push('[');
-                        text.push_str(kind);
-                        text.push(']');
-                    }
-                }
+                joined.text.push_str(&part.text);
+                joined.missing = part.missing;
             }
-            truncate(&redact_token_paths(&text), MAX_SUMMARY_BYTES)
+            cut_summary(joined)
         }
     }
+}
+
+/// The redaction and the cut of a tool result text ([`summary`]). The end of
+/// a text that the parse cut can hold the start of a token, which the
+/// redaction does not find: it is dropped, and counts as missing.
+fn cut_summary(content: CutText) -> String {
+    let CutText { text, mut missing } = content;
+    let mut text = redact_token_paths(&text);
+    if missing > 0 {
+        let mut end = text.len().saturating_sub(REDACT_ROOM);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        missing += text.len() - end;
+        text.truncate(end);
+    }
+    cut_tool_result(text, missing)
 }
 
 /// `RateLimited` when a `rate_limit_event` of the turn refused a request,
@@ -5037,6 +5082,146 @@ mod tests {
         );
     }
 
+    /// #490: a `thinking_delta` line, or the start of a `thinking` block.
+    fn thinking_line(delta: Option<&str>) -> Value {
+        let event = match delta {
+            Some(text) => json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": text, "estimated_tokens": null}}),
+            None => json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        };
+        json!({"type": "stream_event", "event": event, "parent_tool_use_id": null})
+    }
+
+    fn thinking(text: &str, new_part: bool) -> DriverEvent {
+        DriverEvent::ThinkingDelta {
+            text: text.into(),
+            new_part,
+        }
+    }
+
+    /// #490: the deltas of the agent are the one source of its thinking. The
+    /// `thinking` block repeats them, an empty delta (no
+    /// `--thinking-display`) and a subagent give nothing, and a new block is
+    /// a new part.
+    #[test]
+    fn thinking_deltas_of_the_agent_give_thinking_events() {
+        let (mut parser, _) = running();
+        let one = |parser: &mut StreamParser, line: Value| {
+            let parsed = feed(parser, line);
+            events(&parsed)
+        };
+        assert_eq!(one(&mut parser, thinking_line(None)), []);
+        assert_eq!(one(&mut parser, thinking_line(Some(""))), []);
+        assert_eq!(
+            one(&mut parser, thinking_line(Some("I start"))),
+            [thinking("I start", true)]
+        );
+        assert_eq!(
+            one(&mut parser, thinking_line(Some(" here"))),
+            [thinking(" here", false)]
+        );
+        let block = json!([{"type": "thinking", "thinking": "I start here", "signature": "s"}]);
+        assert_eq!(one(&mut parser, assistant_line("msg_1", block, None)), []);
+        // A subagent: neither its start nor its delta counts.
+        for line in [thinking_line(None), thinking_line(Some("private"))] {
+            let mut line = line;
+            line["parent_tool_use_id"] = json!("toolu_task");
+            assert_eq!(one(&mut parser, line), []);
+        }
+        assert_eq!(
+            one(&mut parser, thinking_line(Some("."))),
+            [thinking(".", false)]
+        );
+        // The second block of the turn.
+        assert_eq!(one(&mut parser, thinking_line(None)), []);
+        assert_eq!(
+            one(&mut parser, thinking_line(Some("Next"))),
+            [thinking("Next", true)]
+        );
+        // A delta with no text is no problem of the line.
+        let mut bad = thinking_line(Some("x"));
+        bad["event"]["delta"] = json!({"type": "thinking_delta"});
+        assert_eq!(feed(&mut parser, bad), [Parsed::Ignore]);
+        // While a compaction runs and after the end of the turn: nothing.
+        feed(
+            &mut parser,
+            json!({"type": "system", "subtype": "status", "status": "compacting"}),
+        );
+        assert_eq!(one(&mut parser, thinking_line(Some("the summary"))), []);
+        let mut parser = running().0;
+        feed(&mut parser, result_line(json!({})));
+        assert_eq!(one(&mut parser, thinking_line(Some("late"))), []);
+    }
+
+    /// #490, the recording of 29 December 2026 (Claude Code 2.1.356 with
+    /// `--thinking-display summarized`,
+    /// `claude-2.1.356/thinking-summary/lines.jsonl`, IDs zeroed, times
+    /// fixed). The replay gives the text of the `thinking` block one time, as
+    /// one part, before the text of the agent. Each line is a known type.
+    #[test]
+    fn the_recorded_thinking_gives_the_text_of_its_block_once() {
+        let path = fixtures_root().join("claude-2.1.356/thinking-summary/lines.jsonl");
+        let lines = read_lines(&path);
+        let block = lines
+            .iter()
+            .filter_map(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                let block = &value["message"]["content"][0];
+                (value["type"] == "assistant" && block["type"] == "thinking")
+                    .then(|| block["thinking"].as_str().unwrap().to_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(block.len(), 1);
+        assert!(!block[0].trim().is_empty());
+        let mut parser = StreamParser::new();
+        parser.on_prompt_started(&InputId::from("in-1")).unwrap();
+        let mut got = Vec::new();
+        for line in &lines {
+            assert!(!matches!(
+                parse_line(line).unwrap(),
+                Inbound::Unknown { .. }
+            ));
+            for parsed in parser.on_line(line) {
+                match parsed {
+                    Parsed::Invalid(error) => panic!("{error}"),
+                    Parsed::Event(event) => got.push(event),
+                    _ => {}
+                }
+            }
+        }
+        let parts: Vec<(&str, bool)> = got
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::ThinkingDelta { text, new_part } => Some((text.as_str(), *new_part)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(parts.len(), 21);
+        assert_eq!(
+            parts.iter().map(|(text, _)| *text).collect::<String>(),
+            block[0]
+        );
+        assert_eq!(parts.iter().filter(|(_, new)| *new).count(), 1);
+        assert!(parts[0].1);
+        let first_text = got
+            .iter()
+            .position(|event| matches!(event, DriverEvent::TextDelta { .. }))
+            .unwrap();
+        let last_thinking = got
+            .iter()
+            .rposition(|event| matches!(event, DriverEvent::ThinkingDelta { .. }))
+            .unwrap();
+        assert!(last_thinking < first_text);
+        assert!(matches!(
+            got.last(),
+            Some(DriverEvent::TurnCompleted {
+                stop: StopReason::Completed,
+                ..
+            })
+        ));
+    }
+
     /// #459, issue 5 (c): the text of a `text` block of a subagent is a
     /// `SubagentText` with the ID of its tool call, redacted, then cut. The
     /// text block of the agent and a text delta of a subagent give nothing:
@@ -5115,7 +5300,8 @@ mod tests {
             "content": [{"type": "text", "text": "old"}]}});
         assert_eq!(subagent_texts(&feed(&mut parser, synthetic)), []);
         // A thinking block of a subagent (`--forward-subagent-text` forwards
-        // text and thinking) gives no event: the design stores no thinking.
+        // text and thinking) gives no event: the app stores only the thinking
+        // summary of the agent (#490).
         let mut line = assistant_line(
             "msg_4",
             json!([{"type": "thinking", "thinking": "private", "signature": "s"},
@@ -5555,14 +5741,50 @@ mod tests {
         );
         let long = "é".repeat(MAX_SUMMARY_BYTES);
         let (cut, _) = summary(feed(&mut parser, line(json!(long), None)));
-        assert!(cut.len() <= MAX_SUMMARY_BYTES, "{}", cut.len());
-        assert!(cut.ends_with('…'));
-        assert!(long.starts_with(cut.trim_end_matches('…')));
+        // #490: the mark tells the bytes that are missing, also those that the
+        // parse did not keep: the text before the mark and they are the whole.
+        let whole = |cut: &str, long: &str| {
+            let (kept, mark) = cut.rsplit_once('\n').unwrap();
+            assert!(kept.len() <= MAX_SUMMARY_BYTES, "{}", kept.len());
+            assert!(kept.len() > MAX_SUMMARY_BYTES - 4, "{}", kept.len());
+            assert!(long.starts_with(kept));
+            let missing = long.len() - kept.len();
+            assert_eq!(mark, format!("[{missing} more bytes]"));
+        };
+        whole(&cut, &long);
+        // 200 KiB stay whole, and a text up to the limit has no mark.
+        for bytes in [200 * 1024, MAX_SUMMARY_BYTES] {
+            let long = "x".repeat(bytes);
+            let (got, _) = summary(feed(&mut parser, line(json!(long), None)));
+            assert!(got == long, "{bytes}: {}", got.len());
+        }
+        // Over the limit in the parts of a list, below it in each part.
+        let part = "p".repeat(MAX_SUMMARY_BYTES - 10);
+        let parts: Vec<Value> = (0..4)
+            .map(|_| json!({"type": "text", "text": part}))
+            .collect();
+        let (cut, _) = summary(feed(&mut parser, line(json!(parts), None)));
+        whole(&cut, &vec![part; 4].join("\n"));
         // A tool result after the end of the turn is still sent (PRD 6.1).
         feed(&mut parser, result_line(json!({})));
         assert_eq!(
             summary(feed(&mut parser, line(json!("late"), None))),
             ("late".to_owned(), true)
+        );
+    }
+
+    /// #490: the parse can cut a result in the middle of a token, and the
+    /// redaction does not find that part. The end of the text is dropped and
+    /// counts as missing, also when the text is below the limit of a result
+    /// (the redaction made it shorter).
+    #[test]
+    fn a_result_that_the_parse_cut_in_a_token_shows_no_part_of_it() {
+        let part = format!("/mcp/{}", "ab".repeat(20));
+        let text = format!("{}{part}", "x".repeat(200));
+        let kept = text.len() - REDACT_ROOM;
+        assert_eq!(
+            cut_summary(CutText { text, missing: 10 }),
+            format!("{}\n[{} more bytes]", "x".repeat(kept), 10 + REDACT_ROOM)
         );
     }
 
