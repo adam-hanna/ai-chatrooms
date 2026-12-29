@@ -613,6 +613,14 @@ The build jobs (`macos`, `windows`, `linux`) stay as they are: `contents: read` 
 
 Then the three update files get a signature, `latest.json` is written, and both are added to the draft (section 10.2). **Only a release from a tag `v*` gets update signatures.** A draft run from `develop` or `main` has the update files and no signature. The reason: a signed package stays valid for its version for ever, also after its draft is deleted (section 11, T2). With D10, the same rule applies to the certificate signature of the app.
 
+**How a release from a tag starts** (the workflow of PR #503, issue #497). No tag starts the workflow. For a release that apps update to:
+
+1. Raise `version` in `src-tauri/Cargo.toml` (and `Cargo.lock`) with a PR. A pre-release has a version of the form `0.2.0-rc.1`.
+2. Push the tag `v<version>` on the merged commit. The tag ruleset lets only the owner do this.
+3. Start the run from the tag: `gh workflow run release.yml --ref v<version> -f draft_release=true`.
+
+The first job `version` of #503 accepts this run: the version has no published release, and the run is from its tag. The condition `startsWith(github.ref, 'refs/tags/v')` of the jobs `sign` and `macos-sign` holds for it. A run from `develop` makes a draft with no update signature and no `latest.json`: use it only for a look. If such a draft is published, no app sees it as an update, and no app sees an update until the next release from a tag.
+
 `scripts/write-latest-json.mjs` writes `latest.json` from the version, the notes file and the three `.sig` files. It uses no key. `scripts/verify-update-files.mjs` checks the result (section 10.5).
 
 Before each release from a tag, the release workflow also checks that `plugins.updater.pubkey` in `tauri.conf.json` equals the repository variable `UPDATER_PUBKEY` that the owner sets in S3. A missing `plugins.updater` fails a release from version 0.2.0 on. So no release ships a public key that the owner does not hold (section 3).
@@ -626,7 +634,7 @@ The owner decided on 29 December 2026 that the key is a GitHub secret. The alter
 - The update signing key (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) and, with D10, the certificate (`MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`) are secrets of the GitHub environment `release-signing`, not of the repository.
 - The environment permits only tags `v*`. A ruleset on the tags `v*` lets only the owner create, change or delete them.
 - Decision D4: the environment has the owner as the required reviewer, so each release needs one click.
-- **What the approval does:** it stops a run that the owner did not expect, for example a tag that was pushed by mistake. **What it does not do:** it does not stop a tool that acts with the owner's GitHub login. Such a tool can also push a tag and approve the deployment. Agents of this app run as the owner's user, so a login that they can use gives them this access. Then the tool can also change a workflow file and use or copy the key.
+- **What the approval does:** it stops a run that the owner did not expect, for example a run that was started from a wrong tag by mistake. **What it does not do:** it does not stop a tool that acts with the owner's GitHub login. Such a tool can also push a tag and approve the deployment. Agents of this app run as the owner's user, so a login that they can use gives them this access. Then the tool can also change a workflow file and use or copy the key.
 - Before each approval, the owner compares the workflow files with the last signed release (`<last tag>` is the tag of that release):
 
   ```sh
@@ -744,7 +752,7 @@ Run it before each release that changes the updater, Tauri or the plugin.
 
 `v0.2.0` is the first version with the updater. If its updater does not work, each user must install by hand again. So prove it before `v0.2.0` is public, with two pre-releases (decision D5):
 
-1. Push the tags `v0.2.0-rc.1` and `v0.2.0-rc.2`. The release workflow makes a draft for each. A draft run from `develop` has no signature, so the proof uses these tags.
+1. Make the two pre-releases by the steps of section 10.1: a PR that raises the version to `0.2.0-rc.1`, the tag `v0.2.0-rc.1`, and a run from that tag; then the same for `0.2.0-rc.2`. A draft run from `develop` has no signature, so the proof uses these tags.
 2. Approve the job `sign` for both (section 10.2), and publish both as pre-releases. `releases/latest` does not give them, so no user sees them. Their versions are older than `0.2.0`, so no app takes them after `0.2.0` is out (T3).
 3. Install rc.1 from the browser, as a user does.
 4. Start it with a throwaway data directory and the endpoint of rc.2. On macOS:
@@ -760,7 +768,7 @@ Run it before each release that changes the updater, Tauri or the plugin.
 6. Check: the question names the agent; "Restart when they finish" waits; the app starts again as rc.2; before you use the room, the log line "data directory" of the new start names the throwaway folder; the room goes on; the settings show rc.2; no process of rc.1 is left; the agent can still read its CLI login; a database copy for rc.2 exists.
 7. Do it one time with "Restart now", and one time with the network off during the download.
 8. Do steps 3 to 6 on macOS, on Windows and with the AppImage. The `.deb` must open the release page.
-9. Write the result in `docs/drivers.md`. Then make and publish `v0.2.0`. Delete the pre-releases.
+9. Write the result in `docs/drivers.md`. Then raise the version to `0.2.0`, make the release from its tag (section 10.1), and publish it. Delete the pre-releases.
 
 The run from rc.1 to rc.2 is a true update between two published releases, with the real key and the real files of GitHub. So it gives the last line of "Done when" of #485, if the owner accepts it. Only the endpoint differs from a user's update.
 
@@ -818,7 +826,7 @@ Do this in your own terminal, with AI Chatrooms and each other tool that runs ag
 3. `base64 -i cert.p12 | gh secret set MACOS_CERT_P12 --env release-signing --repo adam-hanna/ai-chatrooms`, then `gh secret set MACOS_CERT_PASSWORD --env release-signing --repo adam-hanna/ai-chatrooms`.
 4. Send `cert.pem` (public) to the agent of U10. Delete `~/aichatrooms-keys`.
 
-**At each release:** compare the workflow files (section 10.2), then open the run and click **Review deployments**, **Approve**.
+**At each release:** raise the version with a PR, push the tag `v<version>` on the merged commit, and start the run with `gh workflow run release.yml --ref v<version> -f draft_release=true` (section 10.1). When the run waits at `sign`, compare the workflow files (section 10.2), then open the run and click **Review deployments**, **Approve**.
 
 ## 14. Differences from vibe-code
 
@@ -927,8 +935,8 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 ### U6 The release workflow and the scripts
 
 - **Goal.** Section 10.
-- **Read first.** Sections 10, 11 and 13; the head of `release.yml`; `scripts/release-linux.mjs` (the checked downloads).
-- **Build.** The update file of macOS; the notes file; the check of `UPDATER_PUBKEY`; `scripts/write-latest-json.mjs` and `scripts/verify-update-files.mjs` with their tests; the pre-release rule; the jobs `sign` and `verify` and the conditions of `attest` and `release`. After S3, in one small commit: `plugins.updater` with the public key of the owner in `tauri.conf.json`, and the configuration test of 12.1 on it.
+- **Read first.** Sections 10, 11 and 13; the head of `release.yml`; `scripts/release-linux.mjs` (the checked downloads). **U6 builds on the workflow of PR #503** (issue #497): no tag trigger, a run by hand from the tag, and the first job `version`. Read its diff (`gh pr diff 503 --repo adam-hanna/ai-chatrooms`).
+- **Build.** An output `version` of the job `version`, which the job `sign` checks against its pattern; in a run from a tag, the job `version` also refuses a version outside the pattern `MAJOR.MINOR.PATCH` with an optional `-rc.N`; the update file of macOS; the notes file; the check of `UPDATER_PUBKEY`; `scripts/write-latest-json.mjs` and `scripts/verify-update-files.mjs` with their tests; the pre-release rule; the jobs `sign` and `verify` and the conditions of `attest` and `release`. After S3, in one small commit: `plugins.updater` with the public key of the owner in `tauri.conf.json`, and the configuration test of 12.1 on it.
 - **Owns.** `.github/workflows/release.yml`, `scripts/write-latest-json.mjs`, `scripts/verify-update-files.mjs` and their tests, `docs/releases/**`, `tauri.conf.json` (`plugins.updater` only).
 - **Acceptance.** **Before the merge, one run on the branch signs the three update files with a throwaway key made in the job, with no environment, and runs `write-latest-json` and `verify` on them.** This run uses the steps of `sign` with the throwaway key in place of the secrets. A run from the branch with `draft_release` off passes, and no signature is made. The verify script refuses: a changed file, another key, no version, a wrong version, a fourth platform key, a URL of another repository, a changed `pubkey`. No step but one names a secret of the key, no `run:` script of `sign` has `${{ needs.`, and each action of `sign` is pinned by its commit hash.
 - **Wave 3, size M, high risk. Live: no.**
