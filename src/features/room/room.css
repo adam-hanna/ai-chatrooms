@@ -60,7 +60,16 @@
 
 .room-switch button {
   border-radius: 0;
-  white-space: nowrap;
+}
+
+/* The signs of the button Chat can take a second line in a narrow window. A sign itself does not break. */
+.room-switch button:first-child {
+  text-align: start;
+}
+
+.room-switch-sign {
+  display: inline-block;
+  white-space: pre;
 }
 
 .room-switch button:first-child {
@@ -87,7 +96,7 @@
   z-index: 1;
 }
 
-.room-switch-waiting {
+.room-switch-sign {
   color: var(--color-warning);
   font-weight: 600;
 }

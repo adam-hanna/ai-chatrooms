@@ -66,9 +66,14 @@
   }
 }
 
+/*
+ * Each text of an agent or a tool: its spaces, tabs and line breaks stay. An
+ * edit can change only an indent, so a lost space is a lost text.
+ */
 .agent-untrusted {
   unicode-bidi: isolate;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .agent-history {

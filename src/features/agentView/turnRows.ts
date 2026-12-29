@@ -102,12 +102,42 @@ export const CUT_MARK = "…[cut: larger than the limit of the driver]";
 const ELLIPSIS = "…";
 
 /**
- * The limits of the drivers in UTF-8 bytes: errors and the texts of a plan
- * (1024), tool results of earlier versions (4096), tool results and texts of
- * a subagent (16384). A text that ends with `…` is a cut text only when it has
- * the size of one of them: an agent can also write `…`.
+ * The limits of the drivers in UTF-8 bytes, for each kind of text. A text that
+ * ends with `…` or with `[N more bytes]` is a cut text only when it has the
+ * size of a limit of its kind: an agent can also write these characters. A
+ * kind with no limit here (the text of the agent, an urgent message) keeps
+ * each character.
  */
-const LIMITS = [1024, 4096, 16_384] as const;
+export const LIMITS = {
+  /**
+   * Tool results: 16 KiB, and 4 KiB in the rows of earlier versions. When a
+   * driver gets a new limit for results, add it here. The older limits stay,
+   * because the older rows stay in the store.
+   */
+  result: [4096, 16_384],
+  subagent: [16_384],
+  error: [1024],
+  plan: [1024],
+  /** The texts of the calls and the results of `SMALL_TEXT_TOOLS`. */
+  small: [1024],
+} as const;
+
+type Limits = readonly number[];
+const NO_LIMITS: Limits = [];
+
+/**
+ * The tools whose input and result have only small texts: the driver cuts each
+ * of them to 1 KiB (`OTHER_TEXT_MAX_BYTES`), for example the query of a web
+ * search.
+ */
+const SMALL_TEXT_TOOLS: ReadonlySet<string> = new Set([
+  "collabAgentToolCall",
+  "dynamicToolCall",
+  "functionCallOutput",
+  "imageView",
+  "subAgentActivity",
+  "webSearch",
+]);
 
 /** The smallest text that can end with `CUT_MARK` (the limit of the driver is 8 KiB or more). */
 const CUT_MARK_MIN = 8000;
@@ -115,43 +145,47 @@ const CUT_MARK_MIN = 8000;
 /** The smallest payload of a tool call whose input can be cut (the limit is 1 MiB with the cost of each value). */
 const CUT_INPUT_MIN = 64 * 1024;
 
-/** The largest text that the check of the size must encode. */
-const LARGEST = 16_384 + 64;
-
 function byteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
 /**
- * Tells if a text of `text` has the size of a cut at one of `LIMITS`. A cut is at a character
- * boundary (at most 3 bytes before the limit), and the limit counts the
- * mark `…` (3 bytes) or not.
+ * Tells if `text` has the size of a cut at one of `limits`. A cut is at a
+ * character boundary (at most 3 bytes before the limit), and the limit counts
+ * the mark `…` (3 bytes) or not.
  */
-function atLimit(text: string): boolean {
-  if (text.length > LARGEST) return false;
+function atLimit(text: string, limits: Limits): boolean {
+  // A character has one byte or more: a longer text is above each limit.
+  if (text.length > Math.max(0, ...limits)) return false;
   const bytes = byteLength(text);
-  return LIMITS.some((limit) => bytes >= limit - 6 && bytes <= limit);
+  return limits.some((limit) => bytes >= limit - 6 && bytes <= limit);
 }
 
 /**
  * A text of the store, with no mark of a cut, and the size of the part that
- * is not in the store. A text that only looks like a cut text keeps each of
- * its characters.
+ * is not in the store. `limits` are the limits of the kind of the text
+ * (`LIMITS`). A text that only looks like a cut text keeps each of its
+ * characters.
  */
-export function storedText(text: string): StoredText {
+export function storedText(text: string, limits: Limits = NO_LIMITS): StoredText {
   const bytes = BYTES_MARK.exec(text);
   if (bytes !== null) {
     const body = text.slice(0, bytes.index);
-    if (atLimit(body)) return { text: body, missing: { bytes: Number(bytes[1]) } };
+    if (atLimit(body, limits)) return { text: body, missing: { bytes: Number(bytes[1]) } };
   }
   if (text.endsWith(CUT_MARK) && text.length >= CUT_MARK_MIN) {
     return { text: text.slice(0, -CUT_MARK.length), missing: { bytes: null } };
   }
   if (text.endsWith(ELLIPSIS)) {
     const body = text.slice(0, -ELLIPSIS.length);
-    if (atLimit(body)) return { text: body, missing: { bytes: null } };
+    if (atLimit(body, limits)) return { text: body, missing: { bytes: null } };
   }
   return { text, missing: null };
+}
+
+/** A text of a call or a result of `SMALL_TEXT_TOOLS`. */
+function smallText(value: StoredText): StoredText {
+  return value.missing === null ? storedText(value.text, LIMITS.small) : value;
 }
 
 /** The words about the part of a text that is not in the store. */
@@ -318,9 +352,15 @@ function planPiece(payload: Record<string, unknown>): Extract<RowContent, { kind
   const raw = Array.isArray(payload.steps) ? payload.steps : [];
   return {
     kind: "plan",
-    explanation: explanation === null || explanation.length === 0 ? null : storedText(explanation),
+    explanation:
+      explanation === null || explanation.length === 0
+        ? null
+        : storedText(explanation, LIMITS.plan),
     steps: raw.map((item) => ({
-      step: storedText(isObject(item) ? (stringField(item, "step") ?? "") : jsonText(item)),
+      step: storedText(
+        isObject(item) ? (stringField(item, "step") ?? "") : jsonText(item),
+        LIMITS.plan,
+      ),
       status: isObject(item) ? planMark(item.status) : "other",
     })),
   };
@@ -355,8 +395,11 @@ function readPiece(event: TranscriptEvent): Piece {
   if (payload === null) return other();
   switch (event.kind) {
     case "text": {
-      const text = storedText(stringField(payload, "text") ?? "");
       const parent = stringField(payload, "parent");
+      const text = storedText(
+        stringField(payload, "text") ?? "",
+        parent === null ? NO_LIMITS : LIMITS.subagent,
+      );
       return parent === null
         ? only({ kind: "text", text })
         : { content: { kind: "subagent", parent, text }, callId: null, parent };
@@ -365,12 +408,15 @@ function readPiece(event: TranscriptEvent): Piece {
       return only(planPiece(payload));
     case "tool_call": {
       const name = stringField(payload, "name") ?? "unknown tool";
+      const input = inputFields(payload.input, event.payload.length);
       return {
         content: {
           kind: "tool",
           name,
           bus: name.startsWith(BUS_PREFIX),
-          input: inputFields(payload.input, event.payload.length),
+          input: SMALL_TEXT_TOOLS.has(name)
+            ? input.map((field) => ({ ...field, value: smallText(field.value) }))
+            : input,
           result: null,
           subagent: [],
         },
@@ -384,7 +430,7 @@ function readPiece(event: TranscriptEvent): Piece {
           kind: "result",
           result: {
             ok: typeof payload.ok === "boolean" ? payload.ok : null,
-            output: storedText(jsonText(payload.summary)),
+            output: storedText(jsonText(payload.summary), LIMITS.result),
           },
         },
         callId: stringField(payload, "id"),
@@ -407,7 +453,7 @@ function readPiece(event: TranscriptEvent): Piece {
     case "error":
       return only({
         kind: "error",
-        text: storedText(stringField(payload, "message") ?? jsonText(payload)),
+        text: storedText(stringField(payload, "message") ?? jsonText(payload), LIMITS.error),
       });
     default:
       return other();
@@ -447,7 +493,10 @@ function readRows(events: readonly TranscriptEvent[]): Row[] {
     const { content, callId, parent } = pieceOf(event);
     const call = calls.get(parent ?? callId ?? "");
     if (content.kind === "result" && call !== undefined && call.result === null) {
-      call.result = content.result;
+      const { ok, output } = content.result;
+      call.result = SMALL_TEXT_TOOLS.has(call.name)
+        ? { ok, output: smallText(output) }
+        : content.result;
       call.sources.push(event);
       continue;
     }

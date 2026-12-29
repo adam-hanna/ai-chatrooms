@@ -1,6 +1,7 @@
 // The view "Agents" (docs/design-agent-view.md, section 3).
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { type JSX, useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { MemberView } from "../../bindings/MemberView";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
@@ -44,12 +45,20 @@ function fakeApi(): AgentViewApi & { reads: string[] } {
 
 type Props = Parameters<typeof AgentView>[0];
 
+/** Holds the selection, as `RoomView` does. */
+let choose: (id: string | null) => void = () => undefined;
+function Host(props: Props): JSX.Element {
+  const [selected, setSelected] = useState(props.selected);
+  choose = setSelected;
+  return <AgentView {...props} selected={selected} />;
+}
+
 async function open(change: Partial<Props> = {}) {
   let props: Props = {
     members: MEMBERS,
     active: true,
     selected: null,
-    onSelect: vi.fn((id: string) => void update({ selected: id })),
+    onSelect: vi.fn((id: string) => choose(id)),
     focusKey: 0,
     api: fakeApi(),
     onMessage: vi.fn(),
@@ -59,10 +68,11 @@ async function open(change: Partial<Props> = {}) {
   let view: ReturnType<typeof render> | null = null;
   const update = (next: Partial<Props>) => {
     props = { ...props, ...next };
-    view?.rerender(<AgentView {...props} />);
+    if (next.selected !== undefined) choose(next.selected);
+    view?.rerender(<Host {...props} />);
   };
   await settle(() => {
-    view = render(<AgentView {...props} />);
+    view = render(<Host {...props} />);
   });
   return { props, update: (next: Partial<Props>) => settle(() => update(next)) };
 }
@@ -111,6 +121,22 @@ describe("the select", () => {
     expect(screen.queryByRole("button", { name: "Message this agent" })).toBeNull();
   });
 
+  test("the shown agent stays when a new agent comes before it in the list", async () => {
+    const { props, update } = await open({ members: [HUMAN, impl, rev] });
+    expect(select().value).toBe("impl");
+    expect(props.onSelect).toHaveBeenCalledWith("impl");
+    await update({ members: MEMBERS });
+    expect(options()[0]).toBe("lead (moderator) · Ready");
+    expect(select().value).toBe("impl");
+    expect(screen.getByText("I am impl.")).toBeTruthy();
+  });
+
+  test("a selected agent stays after its removal, also when it has no turns", async () => {
+    await open({ selected: "never" });
+    expect(select().value).toBe("never");
+    expect(options()).toContain("helper (removed)");
+  });
+
   test("a removed agent whose read fails is in the list", async () => {
     const api = fakeApi();
     const read = api.readTranscript;
@@ -142,6 +168,31 @@ describe("the actions", () => {
     const { props } = await open({ selected: "rev" });
     fireEvent.click(screen.getByRole("button", { name: "Message this agent" }));
     expect(props.onMessage).toHaveBeenCalledWith("reviewer");
+  });
+
+  test("Stop turn shows also while the agent waits for an approval", async () => {
+    const asks = MEMBERS.map(
+      (item): MemberView => (item.id === "impl" ? { ...item, state: "needs_approval" } : item),
+    );
+    await open({ selected: "impl", members: asks });
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBeTruthy();
+  });
+
+  test("Stop turn gives its focus to Message this agent when the turn ends", async () => {
+    const { update } = await open({ selected: "impl" });
+    const idle = MEMBERS.map(
+      (item): MemberView => (item.id === "impl" ? { ...item, state: "idle" } : item),
+    );
+    const stop = screen.getByRole("button", { name: "Stop turn" });
+    await settle(() => stop.focus());
+    await update({ members: idle });
+    expect(stop.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Message this agent" }));
+    // With the focus elsewhere, it stays there.
+    await update({ members: MEMBERS });
+    await settle(() => select().focus());
+    await update({ members: idle });
+    expect(document.activeElement).toBe(select());
   });
 
   test("Stop turn shows only while a turn runs, and shows a failure", async () => {

@@ -17,19 +17,25 @@
 // around the text.
 
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
 import type { MemberView } from "./bindings/MemberView";
 import type { RoomSummary } from "./bindings/RoomSummary";
 import type { AgentViewApi } from "./features/agentView/controller";
 import { header, row } from "./features/agentView/testing";
+import { MARK_READ_INTERVAL_MS } from "./state/controller";
 import { AGENT_DEFAULTS, type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
+  appended,
+  approval,
+  approvalChanged,
   flushPromises,
   HUMAN,
   member,
   message,
   provider,
+  ROOM_ID,
+  roomChanged,
   snapshot,
   summary,
   turn,
@@ -39,6 +45,7 @@ import { failOnConsoleErrors, settle, settledScreen } from "./state/testingDom";
 failOnConsoleErrors();
 
 afterEach(async () => {
+  vi.useRealTimers();
   cleanup();
   await flushPromises();
 });
@@ -312,6 +319,56 @@ describe("the switch in the app (#489)", () => {
     await settle(() => fireEvent.click(screen.getByRole("button", { name: /^Chat/ })));
     expect(screen.getByLabelText("Message")).toBe(box);
     expect(box.value).toBe("a draft");
+  });
+});
+
+describe("the chat behind Agents in the app (#489)", () => {
+  const roomWith = (change: Partial<RoomSummary> = {}) =>
+    summary({ hasModerator: true, lastSeq: 1, ...change });
+  const MEMBERS = [HUMAN, MOD, IMPL, REV];
+
+  test("a message and a close proposal show on the button Chat, and are read when the chat shows", async () => {
+    const { core, screen } = await startRoom(roomWith(), MEMBERS);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const chat = () => screen.getByRole("button", { name: /^Chat/ });
+    expect(core.answered.markRoomRead).toEqual([[ROOM_ID, 1]]);
+    await settle(() => core.emit(roomChanged(roomWith({ readSeq: 1 }))));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Agents" })));
+    expect(chat().textContent).toBe("Chat");
+    await settle(() => {
+      core.emit(appended(message(2, { from: IMPL.id, to: [HUMAN.id], body: "I need you." })));
+      core.emit(appended(message(3, { from: MOD.id, to: [HUMAN.id] })));
+      core.emit(roomChanged(roomWith({ lastSeq: 3, readSeq: 1, closeProposal: 3 })));
+      core.emit(approvalChanged(approval("a")));
+    });
+    expect(chat().textContent).toContain("2 new");
+    expect(chat().textContent).toContain("close proposed");
+    // The approvals tray is in the header of the app: it shows in both views.
+    expect(screen.getByRole("button", { name: /approval/i })).toBeTruthy();
+    // The time between two calls is over, and still nothing is read.
+    await settle(() => vi.advanceTimersByTimeAsync(2 * MARK_READ_INTERVAL_MS));
+    expect(core.answered.markRoomRead).toHaveLength(1);
+    await settle(() => fireEvent.click(chat()));
+    expect(core.answered.markRoomRead).toEqual([
+      [ROOM_ID, 1],
+      [ROOM_ID, 3],
+    ]);
+    expect(chat().textContent).toBe("Chat");
+  });
+
+  test("a change of the room while Agents shows starts with the chat of the new room", async () => {
+    const { core, screen } = await startRoom(roomWith(), MEMBERS);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Agents" })));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: /Second room/ })));
+    const second = { ...summary({ id: "room-2", name: "Second room", lastSeq: 1 }) };
+    await settle(() => {
+      core.resolve("getRoom", { room: second, members: [{ ...HUMAN, roomId: "room-2" }] });
+      core.resolve("readMessages", [message(1, { roomId: "room-2" })]);
+    });
+    expect(screen.getByRole("button", { name: /^Chat/ }).getAttribute("aria-pressed")).toBe("true");
+    await settle(() => vi.advanceTimersByTimeAsync(2 * MARK_READ_INTERVAL_MS));
+    expect(core.answered.markRoomRead?.at(-1)).toEqual(["room-2", 1]);
   });
 });
 

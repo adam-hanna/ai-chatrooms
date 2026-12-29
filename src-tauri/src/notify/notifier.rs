@@ -336,8 +336,8 @@ async fn run(
                 let Some(draft) = decide(&mut rules, &signal) else {
                     continue;
                 };
-                // The window is in front: the badges of the UI show the
-                // same fact (section 10).
+                // The window is in front: the UI shows the same fact, also
+                // while the view "Agents" hides the chat (section 10.1).
                 if focus.is_focused(&shared).await {
                     tracing::debug!(kind = ?draft.kind, "no notice: the main window has the focus");
                     continue;

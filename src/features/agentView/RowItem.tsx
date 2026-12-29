@@ -142,15 +142,24 @@ export function TextBlock(props: {
   );
 }
 
-/** One field of the input of a tool call. */
-function FieldItem(props: { field: Field }): JSX.Element {
-  const { name, value } = props.field;
-  const short =
+/**
+ * Tells if a value shows on the line of its name. A value that starts or ends
+ * with white space, or that is only white space, shows in its own box: there
+ * the reader sees the indent.
+ */
+function isShort(value: StoredText): boolean {
+  return (
     value.missing === null &&
     value.text.length > 0 &&
     value.text.length <= SHORT_VALUE &&
-    !/[\r\n]/.test(value.text);
-  if (name !== null && short) {
+    !/[\r\n]|^\s|\s$/.test(value.text)
+  );
+}
+
+/** One field of the input of a tool call. */
+function FieldItem(props: { field: Field }): JSX.Element {
+  const { name, value } = props.field;
+  if (name !== null && isShort(value)) {
     return (
       <p className="agent-field-short">
         <span className="agent-field-name">

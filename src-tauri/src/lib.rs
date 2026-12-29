@@ -70,13 +70,8 @@ pub fn run() {
         .build(tauri::generate_context!());
 
     match app {
-        // A close of the main window ends the app: it is the only window, and
-        // Tauri asks for the exit when the last window closes.
-        // `ExitRequested` comes first. `Exit` also comes after an exit that
-        // was not requested; the second call of `Core::shutdown` returns at
-        // once.
         Ok(app) => app.run(|app, event| {
-            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            if ends_core(&event) {
                 shutdown(app);
             }
         }),
@@ -85,6 +80,18 @@ pub fn run() {
             std::process::exit(1);
         }
     }
+}
+
+/// Tells if the core stops at this event, so that no agent runs on with no UI
+/// (`docs/design-agent-view.md`, section 3.3).
+///
+/// A close of the main window ends the app: it is the only window, and Tauri
+/// asks for the exit when the last window closes. `ExitRequested` comes first.
+/// `Exit` also comes after an exit that was not requested; the second call of
+/// `Core::shutdown` returns at once.
+#[must_use]
+pub fn ends_core(event: &RunEvent) -> bool {
+    matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit)
 }
 
 fn setup<R: Runtime>(app: &App<R>) {

@@ -1251,6 +1251,7 @@ Panel actions: Add agent, Pause or Resume room, Close room, Room settings, Save 
 Owner decision of 28 December 2026 (#489; `docs/design-agent-view.md`, sections 3 and 4). This view replaces the transcript drawer and the separate window of each agent (#459).
 
 - The switch in the middle of the room shows Chat or Agents. Agents uses the full space of the chat. A list at its top selects the agent: each agent of the room with its state, the moderator first, and at the end each removed agent that has turns, with the mark "removed". The members panel, the approvals tray, the banners and the room controls show in both views.
+- While Agents shows, no message of the chat becomes read. The button Chat shows the count of new messages, the count of messages that wait for a decision and an open close proposal.
 - The app keeps the place of the reader in each view, the selected agent and a draft of the composer while the room is open.
 - The history has each turn of each session of the agent that the store holds, the oldest at the top and the newest at the bottom, as the chat. Older turns load when the user scrolls to the top. It follows a running turn live, and it keeps its place when the user scrolls up, with "Jump to newest".
 - The look is the look of the chat. The text of the agent shows as a message. A tool call and its result are blocks in monospace between the texts. Each turn has its token usage.
@@ -1313,7 +1314,7 @@ The settings are one page with these groups. The design of this page needs its o
 - **Notifications** (`docs/design-m4.md`, section 10, decision 6). A toggle for each kind, and "Send a test notification":
   - Approval needed (on), agent error (on), guardrail hit (on), an agent now uses your API key (on, section 5 (e)), room quiet (off).
   - A notification holds only the room name, the agent name and the kind. It never holds a message body, a tool input, a path, model output or a token.
-  - The app sends no notification while its main window is in front: the badges of the UI show the same facts.
+  - The app sends no notification while its main window is in front: the badges of the UI show the same facts. While the view "Agents" shows, the button Chat has them for the chat (section 11.5).
   - At most one notification for each room and kind in 10 seconds. More events in that time make one notification with a count.
 - **Data** (`docs/design-m4.md`, sections 8 and 9). The location and size of the database, the log folder, and Export room as Markdown or JSON. Before the save panel opens, the export shows this warning: "The export holds the full transcripts of the agents: file contents, command output, paths and branch names. It can hold secrets, for example keys in a file that an agent read. Check it before you share it." (M5, proposed; `docs/design-m5.md`, section 12.1) The export then also holds the prompt of each agent, and the warning says so: "The export holds the full transcripts of the agents and the prompt of each agent: …". Section 12, "Data at rest", gives the content of an export.
 

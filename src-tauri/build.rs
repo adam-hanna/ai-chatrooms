@@ -18,6 +18,11 @@ include!("src/command_list.rs");
 /// commands.
 const COMMANDS_CAPABILITY: &str = "capabilities/commands.json";
 
+/// The generated capability of the agent windows, which the app had before
+/// #489. A tree that built such a version still has the file. git does not
+/// ignore it now, and a test permits only the two files above.
+const OLD_CAPABILITY: &str = "capabilities/agent-commands.json";
+
 /// Returns the JSON of the commands capability.
 fn commands_capability() -> String {
     let permissions: Vec<String> = COMMANDS
@@ -89,6 +94,10 @@ fn main() {
     // `sqlx::migrate!` embeds the migrations at compile time. Rebuild when they change.
     println!("cargo:rerun-if-changed=migrations");
     println!("cargo:rerun-if-changed=src/command_list.rs");
+
+    // In most trees the file is not there. A file that stays does no harm to
+    // the app: `tauri.conf.json` names the capabilities that count.
+    let _ = std::fs::remove_file(OLD_CAPABILITY);
 
     // Write the file only when it changes, so that the `tauri dev` watcher does
     // not see a change at each build.

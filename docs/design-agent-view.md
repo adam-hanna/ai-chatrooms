@@ -49,7 +49,8 @@ Owner decision of 28 December 2026 (#489).
 - The middle of the room has a switch with two views: **Chat** (the timeline and the composer) and **Agents**. The switch is a group of two buttons with `aria-pressed`. The room starts with Chat.
 - Both views stay in the page while the room is open. They lie in the same grid cell. The view that does not show has the attribute `hidden`, and `room.css` gives it `visibility: hidden` in place of `display: none`: so it keeps its layout and its scroll position, and it takes no focus. Thus the place in the chat, the draft in the composer, the selected agent and the place in its history stay. The view "Agents" starts at its first open: before that it makes no read.
 - The room head, the room controls, the gate banners, the approvals tray and the members panel show in both views.
-- While Agents shows, the button Chat has the count of the messages that wait for a decision.
+- **What the chat has while Agents shows.** The button Chat has the count of the new messages ("2 new"), the count of the messages that wait for a decision ("1 waiting") and a sign for an open close proposal ("close proposed"). Each one has its full words in a title and for a screen reader, and a polite live region says them. The core sends no desktop notice while the main window has the focus (`docs/design-m4.md`, section 10.1), so this button is the replacement of that notice.
+- **No message is read while the chat is behind Agents.** `RoomView` tells the controller which view shows (`setChatShown`), and the controller calls `mark_room_read` only while the chat shows (`docs/design-m2.md`, section 11.3). The hidden timeline does not go to its end for a new message. When Chat shows again, the messages are read, the place of the reader is the same, and "N new messages below" goes to the new ones.
 - A button "Transcript" on each member card shows Agents with that agent and moves the focus to the select. "Message this agent" shows Chat, puts `@name` into the draft and moves the focus to the composer.
 - The view exists only while its room is open. A change of the room or a start of the app begins with Chat again.
 
@@ -57,8 +58,8 @@ Owner decision of 28 December 2026 (#489).
 
 - The head of the view has a native `<select>` with the label "Agent", so the keyboard and a screen reader work as in each other form of the app. Each option has the name and the state of the agent, for example `impl · Working`. The moderator is the first option, with "(moderator)". The other agents have the order of the members panel.
 - A removed agent that has turns is in the list after the others, with "(removed)". The view finds them with one `read_transcript(memberId, null, 1)` for each removed agent. When that read fails, the agent stays in the list. An agent that is removed while it is selected stays selected, and the view says "This agent was removed."
-- With no selection, the view shows the first option.
-- "Message this agent" and "Stop turn" (only while a turn runs) are next to the select. "Stop turn" is the `stop_turn` of the human. An error shows below the head.
+- With no selection, the view shows the first option, and that agent becomes the selection. So the view does not change to a moderator that the human adds later.
+- "Message this agent" and "Stop turn" (only while a turn runs) are next to the select. "Stop turn" is the `stop_turn` of the human. An error shows below the head. When the turn ends while "Stop turn" has the focus, the focus moves to "Message this agent".
 - A change of the agent starts a new history: its place starts at the newest row.
 
 ### 3.3 Commands, events and the close of the app
@@ -67,7 +68,7 @@ Owner decision of 28 December 2026 (#489).
 - The history listens to `member://activity`, `member://changed`, `core://resync`, `room://deleted` and `room://event`. It ignores each event of another member or room. It has its own small store in `src/features/agentView/`, with its own reducer, and its own listeners. It follows the rules of `docs/design.md`, section 8.2: listen first, then read; hold the events that come during a read (`EventGate` of `src/state/gate.ts`); read again at `core://resync`. It exists only for the selected agent.
 - While Chat shows, the history of the selected agent reads on, and the page does not change. The page takes the new state when Agents shows again.
 - The provider-name test of `src/core/providerNames.test.ts` scans `src/features/**`, so it also covers the view.
-- A close of the main window ends the app: it is the only window, and Tauri asks for the exit when the last window closes (`RunEvent::ExitRequested`). `lib.rs` runs `Core::shutdown` for `ExitRequested` and for `Exit`. `tests/agent_view.rs` has a test of this rule.
+- A close of the main window ends the app: it is the only window, and Tauri asks for the exit when the last window closes (`RunEvent::ExitRequested`). `lib.rs` runs `Core::shutdown` for each event that `ends_core` names: `ExitRequested` and `Exit`. `tests/agent_view.rs` closes the main window and asks `ends_core` for each event.
 
 ### 3.4 Access
 
@@ -149,15 +150,16 @@ export const FOLLOW_PAGE = 5;
 Owner decision of 28 December 2026 (#489): the look is the look of the chat, and each text shows in full. No text has a cut, "…", "Show input" or "+N lines". The view has no knowledge of a provider.
 
 - A turn starts with one line: the trigger, the state, the time and the usage (`usageText`). The turn input is below it, in full.
-- A text of the agent is a card with the name of the agent, as a message of the chat, with the same safe Markdown component. The live text is the same card with plain text.
+- A text of the agent is a card with the name of the agent, as a message of the chat, with the same safe Markdown component. The live text is the same card with plain text and the label "<name> is writing".
 - A tool call is a block in monospace: the name of the tool, then each field of the input on its own. A string shows with its real line breaks. A field in a list or an object has its path, for example `edits[0].new_string`. An input with more than 200 fields, or more than 6 levels deep, shows as formatted JSON, also in full. A bus tool has the label "Room tool" and its own colour.
+- The spaces, the tabs and the line breaks of each text stay (`white-space: pre-wrap`): an edit can change only an indent. A value of at most 100 characters with no line break shows on the line of its name. A value that starts or ends with white space, or that is only white space, shows in its own box.
 - The result is in the block of its call: "Succeeded" or "Failed", then the output in full.
 - A `text` row with `parent` (issue 5 (c)) is a card "Subagent" in the block of the tool call with that ID. When the turn has no such call, it is a row of its own, "Subagent of tool call <ID>".
 - A `plan` row (issue 5 (b)) shows its explanation and each step with a mark and the status in words. Each plan of the turn is open.
 - An urgent message, an error and a row that this version cannot read are blocks with their full text. A permission is one line.
 - A block of more than 40 lines or 4,000 characters has a "Collapse" button. It starts open. Its label line stays in view while the block scrolls.
 - **Text only.** Each text from an agent or a tool shows as text, never as markup of the app, and each hidden character shows as `[U+XXXX]` (`visibleText`). The view does not use `boxText` of the approvals tray: that function replaces a long indent or empty lines by a marker, so a file would not show as it is.
-- **A part that the store does not have.** A driver cuts a text above its limit before the store gets it (section 4.5). The view finds the mark of the driver at the end of a text that has the size of a limit, takes the mark away, and says in words that the end is missing, with its size. When the driver did not store the size, the view says that. A text that only looks like a cut text shows as it is.
+- **A part that the store does not have.** A driver cuts a text above its limit before the store gets it (section 4.5). The view finds the mark of the driver at the end of a text that has the size of a limit of its kind (`LIMITS` in `turnRows.ts`), takes the mark away, and says in words that the end is missing, with its size. When the driver did not store the size, the view says that. A text that only looks like a cut text shows as it is. A new limit of a driver needs one more entry in `LIMITS`; the older entries stay for the older rows.
 
 **To add a kind of row** (for example the thinking text of the model): add its form to `Row` and its `case` to `readPiece` in `turnRows.ts`, and its `case` to `RowBody` in `RowItem.tsx`. The type check fails while the last step is missing. The size, the window of rows and the place of the reader need no change.
 
@@ -168,7 +170,7 @@ Not possible from the store: ANSI colours and the widgets of a CLI (spinners, co
 A turn can hold many megabytes of text. The page holds whole rows from a start row to the newest one (`historyWindow.ts`):
 
 - One step is 256 Ki characters of stored text, or 256 rows. The view starts with one step. When the reader comes near the top, one more step shows, and after the first loaded row the next page of turns loads.
-- When the view follows and the page holds more than two steps, the oldest rows leave the page. While the reader reads older rows, no row leaves the page.
+- When the view follows and the page holds more than two steps, the oldest rows leave the page. They stay when the rows after them do not fill the box and the space where older rows come: after a collapse of a very long block, the older rows would else come and go at once. While the reader reads older rows, no row leaves the page.
 - A row is in the page in full, or it is not there. No text is cut.
 - A live text renders only the turn that runs, and in it only the rows whose stored rows changed.
 
@@ -211,12 +213,14 @@ The view and `read_turns` show the rows of `turn_events` and the turn rows. Thes
 | The rows of a deleted room | Deleted | PRD 12, "Delete room" | Stays: a rule |
 | ANSI colours and the widgets of a CLI | Not in the headless protocols | PRD 6.2 | Stays: a vendor limit |
 
-**The texts that the store holds only in part** (state of 28 December 2026, #489). The view says for each one that the end is missing (section 4.3). The size of the stored tool results is the subject of the next issue.
+**The texts that the store holds only in part** (state of 28 December 2026, #489). The view says for each one that the end is missing (section 4.3). The size of the stored tool results is the subject of issue #490.
 
 | Text | Limit | Size of the missing part |
 | --- | --- | --- |
 | Tool result, Claude Code | 16 KiB (4 KiB in rows of earlier versions), ends with `…` | Not stored |
-| Tool result, Codex | 16 KiB (4 KiB in rows of earlier versions), ends with `[N more bytes]` | Stored |
+| Tool result, Codex, in rows of earlier versions | 4 KiB, ends with `[N more bytes]` | Stored |
+| Tool result, Codex | 8 KiB: the parser cuts to 16 KiB, then `bound_event` cuts to 8 KiB with the mark `…[cut: larger than the limit of the driver]` | Not stored: the second cut drops it |
+| Input and result of the small Codex items (web search, image view, subagent activity) | 1 KiB for each text, for example the query of a web search. Ends with `…` | Not stored |
 | Tool input over 1 MiB, both CLIs | 1 MiB for the call, the mark `…[cut: larger than the limit of the driver]` | Not stored |
 | One text of Codex over 1 MiB | 1 MiB, the same mark | Not stored |
 | Text of a subagent | 16 KiB for each block of text | Not stored |
@@ -416,7 +420,7 @@ pub const MAX_CONTROLS_PER_ROOM_HOUR: u32 = 30;
 | `moderator_control`, `restart` | `lead asked to restart impl with a handoff note.` |
 | `compacted`, `compaction_failed`, `restarted` with the trigger `moderator` | The texts of today, with ` (the moderator asked)` |
 
-The names are the names of the member rows, as the other room events show them. The keep text is not in the event. The user reads it in the tool call row of the moderator, in the window of the moderator. A stopped turn shows the state "Stopped" in the window of its agent.
+The names are the names of the member rows, as the other room events show them. The keep text is not in the event. The user reads it in the tool call row of the moderator, in the view "Agents" with the moderator selected. A stopped turn shows the state "Stopped" in the view "Agents" of its agent.
 
 ### 6.8 `request_compact`
 
@@ -589,7 +593,7 @@ All with `FakeDriver` and the stand-ins. No real CLI.
 
 - **Store.** `turns_from` for each cursor: no gap and no repeat between pages, `from_idx` and `to_idx`, `NotFound` for a turn of another member, `session_start` on the first turn of each session row and false on the others. `control_count` with and without a member, and the hour edge.
 - **View, core** (`tests/agent_view.rs`, `tests/ipc.rs`, `tests/tauri_hardening.rs`). `get_agent` for a member that is not an agent gives `invalid`. `read_turn` with `afterIdx` `null` and a number. Only the main window can call an app command. A close of the main window ends the app.
-- **View, UI** (`src/features/agentView/`, `src/features/room/RoomView.m3.test.tsx`, `src/App.layout.test.tsx`). The switch: the elements and the draft of the chat stay, the selected agent stays, the button of a member card. The select: its order, its states, a removed agent with turns. Listen before read; the live tail grows with `text` activities and clears at a new `text` row; one read at a time and one read after a signal during a read; **a lost `turn_started`: the next `member://changed` reads the newest page and adds the turn**; a merge of the newest page replaces a turn with the same ID. Each kind of row with a long text shows it in full; a sent message shows with its line breaks and no click; a missing part shows in words; a text is never markup. The place of the reader: the follow, a small move up, a row that changes its height, older turns, the window of the rows, a collapse, "Jump to newest" with the count.
+- **View, UI** (`src/features/agentView/`, `src/features/room/RoomView.m3.test.tsx`, `src/App.layout.test.tsx`). The switch: the elements and the draft of the chat stay, the selected agent stays, the button of a member card. The select: its order, its states, a removed agent with turns. While Agents shows: no `mark_room_read` (a new message, a close proposal, a resync, a call that waits for its second, a hidden window, a change of the room), the signs of the button Chat, and the place and the "new messages" button of the timeline after it. Listen before read; the live tail grows with `text` activities and clears at a new `text` row; one read at a time and one read after a signal during a read; **a lost `turn_started`: the next `member://changed` reads the newest page and adds the turn**; a merge of the newest page replaces a turn with the same ID. Each kind of row with a long text shows it in full; a sent message shows with its line breaks and no click; a missing part shows in words; a text is never markup. `agentViewCss.test.ts` reads the CSS as text: no rule hides, clips or cuts a text, and each space stays. The place of the reader: the follow, a small move up, a row that changes its height, older turns, the window of the rows, a collapse, "Jump to newest" with the count.
 - **`read_turns`.** Each argument error; `NotModerator`; `SessionReplaced`; `UnknownMember`; self read; each cursor; the cuts of `brief` and `full` with the JSON size of a field of only control characters; **20 `full` turns that each have an input of 32 KiB: the answer is within `MAX_RESULT_BYTES`, has at least one head and one row, and the notes read the rest with no repeat and no gap**; a newest turn that does not fit gives its last rows and a note with `to_row`; a forward cut gives a note with `from_row`; each answer within `MAX_RESULT_BYTES`; a live token with no path in a turn input and in a steered row is replaced; `read_turns` is in `LARGE_RESULT_TOOLS` and the `tools/list` meta and the Codex `tools` table have it.
 - **Control, hub.** Each check of section 6.3 in its order, with a test name for each; `not_running`, `already_queued` for a queued request and `already_queued` in `compacting` write no event and count nothing; the event comes before the signal; a failed event write fails the call; the guardrail at 6 for one agent and at 30 for the room (each count limit of PRD 7.5 has a unit test); the events of a replaced moderator count; `request_compact` gives the unknown-tool text with the list.
 - **Control, bus.** A keep text over 4 096 bytes and a keep text with a refused character get the texts of `check_keep_text`; a keep text of 4 096 bytes of multi-byte characters passes; a keep text with no visible character is no keep text.

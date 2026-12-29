@@ -12,6 +12,7 @@ import { AgentHistory, TEXTS } from "./AgentHistory";
 import { LONG_LINES } from "./RowItem";
 import { PAGE_LIMIT } from "./state";
 import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
+import { CUT_MARK } from "./turnRows";
 
 failOnConsoleErrors();
 
@@ -131,6 +132,84 @@ describe("the full text", () => {
     expect(box().textContent).not.toContain("…");
   });
 
+  test("a long live text, a plan of 50 steps, a permission and an unknown row show whole", async () => {
+    const steps = Array.from({ length: 50 }, (_, index) => ({
+      step: `Step ${index} ${"s".repeat(900)}`,
+      status: "pending",
+    }));
+    const unknown = { data: "u".repeat(20_000) };
+    const { core } = await open([
+      running([
+        row(0, "plan", { explanation: null, steps }),
+        row(1, "permission", { approval: "a", tool: "Bash", decision: "denied", by: "human" }),
+        row(2, "later_kind" as TranscriptEvent["kind"], unknown),
+        call(3),
+      ]),
+    ]);
+    const live = Array.from({ length: 3000 }, (_, index) => `line ${index}`).join("\n");
+    await writes(core, live);
+    const shown = [...box().querySelectorAll(".agent-plan-step bdi")].map(
+      (item) => item.textContent,
+    );
+    expect(shown).toEqual(steps.map((item) => item.step));
+    expect(box().querySelector('[data-unit="t1/1"]')?.textContent).toBe(
+      "Permission Bash: denied by you",
+    );
+    expect(box().querySelector('[data-unit="t1/2"] pre')?.textContent).toBe(
+      JSON.stringify(unknown),
+    );
+    expect(box().querySelector(".agent-message-live .agent-message-body")?.textContent).toBe(live);
+  });
+
+  test("the words about a missing part show for each kind of text", async () => {
+    const cut = `${"x".repeat(1024)}…`;
+    await open([
+      turn("t1", {
+        input: "",
+        events: [
+          row(0, "text", { text: `${"x".repeat(9000)}${CUT_MARK}` }),
+          row(1, "text", { parent: "none", text: `${"x".repeat(16_381)}…` }),
+          row(2, "plan", { explanation: cut, steps: [{ step: cut, status: "pending" }] }),
+          row(3, "error", { message: cut }),
+          row(4, "tool_call", { id: "c", name: "webSearch", input: { query: cut } }),
+        ],
+      }),
+    ]);
+    const words = (key: string) =>
+      box().querySelectorAll(`[data-unit="${key}"] .agent-missing`).length;
+    expect(["t1/0", "t1/1", "t1/2", "t1/3", "t1/4"].map(words)).toEqual([1, 1, 2, 1, 1]);
+  });
+
+  test("a short value with white space at its start or its end has its own box, with each space", async () => {
+    await open([
+      turn("t1", {
+        input: "",
+        events: [
+          row(0, "tool_call", {
+            id: "c",
+            name: "Edit",
+            input: {
+              old_string: "        return total",
+              new_string: "    return total",
+              only_spaces: "    ",
+              tab: "\t",
+              end: "return ",
+              inside: "a  =  1",
+            },
+          }),
+        ],
+      }),
+    ]);
+    expect([...box().querySelectorAll("pre")].map((item) => item.textContent)).toEqual([
+      "        return total",
+      "    return total",
+      "    ",
+      "\t",
+      "return ",
+    ]);
+    expect(box().querySelector(".agent-field-value")?.textContent).toBe("a  =  1");
+  });
+
   test("a very long block starts open, and Collapse and Expand hide and show it", async () => {
     const long = "line\n".repeat(LONG_LINES + 1);
     await open([
@@ -192,7 +271,7 @@ describe("the live follow", () => {
     await writes(core, "Now I ");
     await writes(core, "write.");
     const live = box().querySelector(".agent-message-live");
-    expect(live?.textContent).toContain("Now I write.");
+    expect(live?.textContent).toBe("impl is writingNow I write.");
     expect(live?.getAttribute("aria-live")).toBe("off");
     await addRows(core, [textRow(2, "Now I write."), call(3)]);
     expect(box().querySelector(".agent-message-live")).toBeNull();
@@ -288,22 +367,31 @@ function layout(heightOf: (key: string) => number = () => 100): HTMLElement {
   let top = 0;
   const units = () => [...element.querySelectorAll<HTMLElement>("[data-unit]")];
   const height = () => units().reduce((sum, item) => sum + heightOf(item.dataset.unit ?? ""), 40);
+  const end = () => Math.max(0, height() - 500);
   Object.defineProperties(element, {
     scrollHeight: { configurable: true, get: height },
     clientHeight: { configurable: true, get: () => 500 },
     scrollTop: {
       configurable: true,
-      get: () => top,
+      // A browser moves the view when the content gets shorter.
+      get: () => {
+        top = Math.min(top, end());
+        return top;
+      },
       set: (value: number) => {
-        top = Math.min(Math.max(0, value), Math.max(0, height() - 500));
+        top = Math.min(Math.max(0, value), end());
       },
     },
   });
   vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
     let y = 0;
     let size = 500;
+    if (this === element.firstElementChild) {
+      y = -element.scrollTop;
+      size = height();
+    }
     if (this instanceof HTMLElement && this.dataset.unit !== undefined) {
-      y = 40 - top;
+      y = 40 - element.scrollTop;
       for (const item of units()) {
         size = heightOf(item.dataset.unit ?? "");
         if (item === this) break;
@@ -387,7 +475,7 @@ describe("the place of the reader", () => {
     expect(core.waiting).toEqual([
       { name: "readTranscript", args: [MEMBER_ID, "t1000", PAGE_LIMIT] },
     ]);
-    expect(screen.getByRole("button", { name: "Loading…" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: TEXTS.loading })).toBeTruthy();
     const before = topOf("t1005/head");
     await settle(() => core.answer("readTranscript", page(950).slice(10)));
     expect(topOf("t1005/head")).toBe(before);
@@ -437,6 +525,45 @@ describe("the place of the reader", () => {
     }
   });
 
+  test("after a collapse of a large last block, the older rows come and stay", async () => {
+    const write = (idx: number) =>
+      row(idx, "tool_call", {
+        id: `c${idx}`,
+        name: "Write",
+        input: { content: `${idx}`.repeat(300_000) },
+      });
+    const { core } = await open([running([write(0), write(1)])]);
+    expect(unitKeys()).toEqual(["t1/1"]);
+    const isOpen = (key: string) =>
+      box().querySelector(`[data-unit="${key}"] .agent-collapse[aria-expanded="true"]`) !== null;
+    layout((key) => (isOpen(key) ? 5000 : 60));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Collapse content" })));
+    // The page is shorter than the box, so the older row comes with no click.
+    expect(unitKeys()).toContain("t1/0");
+    await writes(core, "Now ");
+    await scrollTo(box().scrollHeight);
+    await writes(core, "I write.");
+    expect(jump()).toBeNull();
+    expect(unitKeys()).toContain("t1/0");
+    expect(topOf("t1/0")).toBeLessThan(0);
+  });
+
+  test("Jump to newest drops the old rows of a long turn", async () => {
+    const big = Array.from({ length: 60 }, (_, index) =>
+      row(index, "tool_result", { id: `x${index}`, ok: true, summary: "x".repeat(16_000) }),
+    );
+    await open([running(big)]);
+    const first = unitKeys()[0];
+    layout(() => 1000);
+    for (let step = 0; step < 10 && unitKeys()[0] !== "t1/head"; step += 1) await scrollTo(0);
+    expect(unitKeys()).toHaveLength(61);
+    const button = jump();
+    if (button === null) throw new Error("no button");
+    await settle(() => fireEvent.click(button));
+    expect(unitKeys()[0]).toBe(first);
+    expect(box().scrollTop).toBe(box().scrollHeight - 500);
+  });
+
   test("a collapse of a block that starts above the view brings its row to the top", async () => {
     const long = "line\n".repeat(LONG_LINES + 1);
     // jsdom has no ResizeObserver: the test calls the callback itself.
@@ -468,7 +595,42 @@ describe("the place of the reader", () => {
   });
 });
 
+describe("the reads", () => {
+  test("another agent ends the listener of the first one", async () => {
+    const stop = vi.fn();
+    const core = new FakeAgentCore();
+    const api = { ...core.api, onCoreEvent: () => Promise.resolve(stop) };
+    const view = render(<AgentHistory key="a" member={IMPL} active={true} api={api} />);
+    await settle();
+    expect(stop).not.toHaveBeenCalled();
+    view.rerender(<AgentHistory key="b" member={IMPL} active={true} api={api} />);
+    await settle();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  test("the focus of the window reads the history again", async () => {
+    const { core } = await open([turn("t1")]);
+    expect(core.waiting).toEqual([]);
+    await settle(() => fireEvent.focus(window));
+    expect(core.waiting.map((item) => item.name)).toEqual(["getAgent"]);
+    await settle(() => core.answer("getAgent", header()));
+    expect(core.waiting.map((item) => item.name)).toEqual(["readTranscript"]);
+  });
+});
+
 describe("a view that does not show", () => {
+  test("older turns do not load while the chat shows", async () => {
+    const page = Array.from({ length: PAGE_LIMIT }, (_, index) => turn(`t${index + 100}`));
+    const { core, show } = await open(page);
+    layout();
+    await scrollTo(3000);
+    await show(false);
+    await scrollTo(100);
+    expect(core.waiting).toEqual([]);
+    await show(true);
+    expect(core.waiting.map((item) => item.name)).toEqual(["readTranscript"]);
+  });
+
   test("the reads go on, and the page changes when the view shows again", async () => {
     const { core, show } = await open([running([textRow(0, "I start.")])]);
     await show(false);

@@ -203,6 +203,7 @@ export function App(props: { api?: CoreApi; agentApi?: AgentViewApi }): JSX.Elem
         providersError={state.readErrors.providers}
         roomError={state.readErrors.room ?? state.readErrors.rooms}
         onLoadOlder={actions.loadOlder}
+        onChatShown={actions.setChatShown}
         onSend={actions.postMessage}
         onRetry={actions.retryMember}
         onReload={actions.reload}

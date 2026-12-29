@@ -685,7 +685,8 @@ test.each(GROUPS)(
 // step: `lastSeq` and `readSeq` never go back, the cache holds only the
 // active room, and its events are in `id` order with no duplicate. Each
 // `mark_room_read` is for the room that shows, with a `seq` that its cache
-// holds. At the end: the cache equals the truth of the active room (messages
+// holds, and its chat shows (a step can hide the chat behind the view
+// "Agents" and show it again). At the end: the cache equals the truth of the active room (messages
 // and events), each summary equals the truth, and the active room is read.
 //
 // The paged mode (#260): the core gives pages of 4 messages and the controller
@@ -736,6 +737,8 @@ async function runSwitches(
   const problems: string[] = [];
   /** The listener of the controller (a holder: the callbacks set it). */
   const core: { handler: ((event: CoreEvent) => void) | null } = { handler: null };
+  /** The room whose chat is behind the view "Agents". */
+  let hidden: string | null = null;
   let lostPending = false;
   /** An event was lost in this run. Until then, the cache has no gap at each step. */
   let lostEver = false;
@@ -768,6 +771,9 @@ async function runSwitches(
         (state.room?.messages.at(-1)?.seq ?? 0) < seq
       ) {
         problems.push(`markRoomRead(${id}, ${seq}) for a room that does not show it`);
+      }
+      if (hidden === id) {
+        problems.push(`markRoomRead(${id}, ${seq}) while its chat does not show`);
       }
       return ask("markRoomRead", id, seq);
     },
@@ -917,7 +923,13 @@ async function runSwitches(
       current.events.push(event);
       send({ name: "room://event", payload: event }, true);
     } else if (r < 0.42) {
-      controller.selectRoom(pick(SWITCH_IDS));
+      const id = pick(SWITCH_IDS);
+      if (id !== controller.getState().activeRoomId) {
+        controller.selectRoom(id);
+        // The view of another room starts with its chat.
+        hidden = null;
+        controller.setChatShown(id, true);
+      }
     } else if (r < 0.46) {
       void controller.resync();
     } else if (r < 0.49) {
@@ -929,6 +941,13 @@ async function runSwitches(
       });
     } else if (r < 0.9 && waiting.length > 0) {
       answer(Math.floor(next() * waiting.length), true);
+    } else if (r > 0.94) {
+      const { activeRoomId, room: cache, view } = controller.getState();
+      if (activeRoomId !== null && cache !== null && view === "room") {
+        const show: boolean = hidden !== null;
+        hidden = show ? null : activeRoomId;
+        controller.setChatShown(activeRoomId, show);
+      }
     }
     if (lostPending && next() < 0.5) {
       lostPending = false;
@@ -977,6 +996,8 @@ async function runSwitches(
     core.handler?.({ name: "core://resync", payload: { lost: 1 } });
   }
   controller.closeWizard();
+  hidden = null;
+  controller.setChatShown(controller.getState().activeRoomId ?? "", true);
   for (const last of [false, true]) {
     if (last) void controller.resync();
     for (let round = 0; round < 50; round += 1) {

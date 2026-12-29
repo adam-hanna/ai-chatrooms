@@ -212,6 +212,13 @@ export type CoreActions = {
    * room and reads the new room. It never rejects.
    */
   selectRoom(roomId: string): void;
+  /**
+   * Tells if the chat of a room is on the screen. It is not there while the
+   * view "Agents" shows: a new message is then not read
+   * (docs/design-m2.md, 11.3). A room shows its chat until this call says
+   * something else.
+   */
+  setChatShown(roomId: string, shown: boolean): void;
   /** Shows the New room wizard and reads the templates. */
   openWizard(): void;
   /** Shows the active room again. */
@@ -481,6 +488,8 @@ export function createCoreController(
    * answers. The summary then carries it as `readSeq`.
    */
   const sentRead = new Map<string, number>();
+  /** The room whose chat does not show (`setChatShown`). `null`: the chat of the active room shows. */
+  let chatHidden: string | null = null;
   /** The templates read: a later read wins. */
   let templatesTicket = 0;
   let templatesApplied = 0;
@@ -619,8 +628,8 @@ export function createCoreController(
 
   /**
    * Calls `mark_room_read` with the last cached `seq` of the active room,
-   * while the room shows and the window is visible, at most once each
-   * `markReadInterval` (docs/design-m2.md, 11.3). A call that comes too soon
+   * while the chat of the room shows and the window is visible, at most once
+   * each `markReadInterval` (docs/design-m2.md, 11.3). A call that comes too soon
    * waits for a timer. A failed call is tried again at the next change of the
    * state after the interval.
    */
@@ -630,7 +639,13 @@ export function createCoreController(
     }
     const roomId = state.activeRoomId;
     const seq = state.room?.messages.at(-1)?.seq;
-    if (roomId === null || seq === undefined || state.view !== "room" || !isVisible()) {
+    if (
+      roomId === null ||
+      seq === undefined ||
+      state.view !== "room" ||
+      chatHidden === roomId ||
+      !isVisible()
+    ) {
       return;
     }
     const read = state.rooms[roomId]?.readSeq ?? 0;
@@ -1278,6 +1293,11 @@ export function createCoreController(
     dispatch({ type: "select", roomId });
   }
 
+  function setChatShown(roomId: string, shown: boolean): void {
+    chatHidden = shown ? null : roomId;
+    markRead();
+  }
+
   const wizardApi: WizardApi = {
     inspectRepo: (path) => call(() => api.inspectRepo(path)),
     getRepoTrust: (path) => call(() => api.getRepoTrust(path)),
@@ -1307,6 +1327,7 @@ export function createCoreController(
     resync,
     loadOlder,
     selectRoom,
+    setChatShown,
     openWizard: () => dispatch({ type: "view", view: "wizard" }),
     closeWizard: () => dispatch({ type: "view", view: "room" }),
     wizardApi,

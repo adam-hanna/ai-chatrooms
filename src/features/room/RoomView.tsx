@@ -45,7 +45,15 @@ import {
 } from "../trust/RepoTrust";
 import { gateBanner, ModeratorBanner, NoModeratorBanner } from "./GateBanners";
 import { RoomControls } from "./RoomControls";
-import { pauseReasonText, roomStateLabel } from "./roomText";
+import {
+  CLOSE_PROPOSED_SIGN,
+  CLOSE_PROPOSED_TEXT,
+  hasOpenProposal,
+  newMessagesText,
+  pauseReasonText,
+  roomStateLabel,
+  unreadCount,
+} from "./roomText";
 import "./room.css";
 
 /**
@@ -179,6 +187,12 @@ export type RoomViewProps = {
   roomError: CoreError | null;
   /** Reads the page before the oldest cached message. */
   onLoadOlder: () => Promise<void>;
+  /**
+   * Gets `false` when the view "Agents" replaces the chat, and `true` when the
+   * chat shows: at the start and when it comes back. The app marks messages
+   * as read only while the chat shows (docs/design-m2.md, section 11.3).
+   */
+  onChatShown?: (roomId: string, shown: boolean) => void;
   onSend: (draft: MessageDraft) => Promise<unknown>;
   onRetry: (memberId: string) => Promise<void>;
   /** Does each failed read again. */
@@ -197,6 +211,9 @@ export type RoomViewProps = {
 
 /** The two views in the middle of the room (docs/design-agent-view.md, section 3.1). */
 type MiddleView = "chat" | "agents";
+
+/** One fact of the chat on the button Chat: the words that show, and the full text. */
+type ChatSign = { short: string; long: string };
 
 const NO_NAMES: readonly string[] = [];
 
@@ -376,7 +393,24 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     setMiddle("chat");
     setMention((current) => ({ name, key: (current?.key ?? 0) + 1 }));
   }, []);
+  // While Agents shows, the button Chat says what the human does not see in
+  // the timeline: the new messages, the messages that wait for a decision,
+  // and an open close proposal. The core sends no desktop notice while the
+  // window has the focus, so this button is the only sign.
+  const { onChatShown } = props;
+  useEffect(() => {
+    onChatShown?.(summary.id, middle === "chat");
+  }, [middle, onChatShown, summary.id]);
   const waiting = waitingCount(summary);
+  const signs: ChatSign[] = [];
+  if (middle === "agents") {
+    const unread = unreadCount(summary);
+    if (unread > 0) signs.push({ short: `${unread} new`, long: newMessagesText(unread) });
+    if (waiting > 0) signs.push({ short: `${waiting} waiting`, long: waitingCountText(waiting) });
+    if (hasOpenProposal(summary)) {
+      signs.push({ short: CLOSE_PROPOSED_SIGN, long: CLOSE_PROPOSED_TEXT });
+    }
+  }
   const pauseReason = summary.state === "paused" ? pauseReasonText(summary.pauseReason) : null;
   // A closed room has no settings: `update_room` needs `running` or `paused`.
   const showSettings = settingsOpen && summary.state !== "closed";
@@ -511,17 +545,21 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         <div className="room-switch" role="group" aria-label="View">
           <button type="button" aria-pressed={middle === "chat"} onClick={() => setMiddle("chat")}>
             Chat
-            {/* The timeline shows this count itself. */}
-            {middle === "agents" && waiting > 0 && (
-              <span className="room-switch-waiting" title={waitingCountText(waiting)}>
-                <span aria-hidden="true"> · {waiting} waiting</span>
-                <span className="room-sr-only">, {waitingCountText(waiting)}</span>
+            {/* The timeline shows these facts itself. */}
+            {signs.map((sign) => (
+              <span key={sign.short} className="room-switch-sign" title={sign.long}>
+                <span aria-hidden="true"> · {sign.short}</span>
+                <span className="room-sr-only">, {sign.long}</span>
               </span>
-            )}
+            ))}
           </button>
           <button type="button" aria-pressed={middle === "agents"} onClick={showAgents}>
             Agents
           </button>
+          {/* The live region of the timeline is hidden with the chat. */}
+          <span className="room-sr-only" aria-live="polite">
+            {signs.length > 0 && `Chat: ${signs.map((sign) => sign.long).join(", ")}`}
+          </span>
         </div>
         <div className="room-views">
           <div className="room-view" hidden={middle !== "chat"}>
@@ -529,6 +567,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
               <Timeline
                 messages={room.messages}
                 members={room.members}
+                active={middle === "chat"}
                 {...paging}
                 {...timelineRoom}
               />

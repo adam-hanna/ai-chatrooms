@@ -68,8 +68,9 @@ export const TEXTS = {
   newSession: "New session",
   jump: "Jump to newest",
   loadOlder: "Load older turns",
+  loading: "Loading older turns",
   noTurns: "This agent has no turns yet.",
-  reading: "Reading the history…",
+  reading: "Reading the history",
   firstTurn: "The first turn of the agent.",
   partOfTurn: "Earlier rows of this turn show when you scroll up.",
   turnEnded: "The turn ended.",
@@ -117,6 +118,19 @@ function offsetOf(box: HTMLElement, key: string): number | null {
   return element === undefined
     ? null
     : element.getBoundingClientRect().top - box.getBoundingClientRect().top;
+}
+
+/** Tells if the rows from the unit `key` to the end fill the box and the space where older rows come. */
+function fillsBox(
+  box: HTMLElement | null,
+  content: HTMLElement | null,
+  key: string | undefined,
+): boolean {
+  if (box === null || content === null || key === undefined) return false;
+  const offset = offsetOf(box, key);
+  if (offset === null) return false;
+  const end = content.getBoundingClientRect().bottom - box.getBoundingClientRect().top;
+  return end - offset > box.clientHeight + TOP_SLACK;
 }
 
 function distanceToEnd(box: HTMLElement): number {
@@ -237,13 +251,21 @@ export function AgentHistory(props: {
   });
 
   // The first row of the window stays, so that new rows do not move it. At
-  // the newest row, a window that grew too large drops its oldest rows.
+  // the newest row, a window that grew too large drops its oldest rows. It
+  // keeps them when the rows after them do not fill the box: "Load older
+  // turns" would else add rows that leave the page at once (a collapsed row
+  // is large and low).
   useLayoutEffect(() => {
     if (units.length === 0) return;
     const first = windowStart(units, startKey);
-    const next =
-      state.follow && isLargeWindow(units, first) ? stepBefore(units, units.length) : first;
-    setStartKey(units[next]?.key ?? null);
+    let next = first;
+    if (state.follow && isLargeWindow(units, first)) {
+      const last = stepBefore(units, units.length);
+      if (fillsBox(box.current, content.current, units[last]?.key)) next = last;
+    }
+    const key = units[next]?.key ?? null;
+    // `nearTop` can have set an older start in this same commit: that one stays.
+    setStartKey((current) => (current === startKey ? key : current));
   }, [units, startKey, state.follow]);
 
   // A height can change with no render of this component: the Markdown of a
@@ -369,7 +391,7 @@ export function AgentHistory(props: {
                   void showOlder();
                 }}
               >
-                {isLoading ? "Loading…" : TEXTS.loadOlder}
+                {isLoading ? TEXTS.loading : TEXTS.loadOlder}
               </button>
               {olderFailure !== null && (
                 <p className="field-error" role="alert">
@@ -486,7 +508,7 @@ function LiveText(props: { name: string; text: string }): JSX.Element {
     <div className="agent-message agent-message-live" aria-live="off">
       <p className="agent-message-header">
         <bdi className="agent-message-sender agent-untrusted">{visibleText(props.name)}</bdi>{" "}
-        <span className="muted">writes…</span>
+        <span className="muted">is writing</span>
       </p>
       <div className="agent-message-body">
         <Markdown body={props.text} formatted={false} />

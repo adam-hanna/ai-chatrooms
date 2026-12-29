@@ -396,8 +396,8 @@ fn read_transcript_fills_session_start() {
 /// A close of the main window ends the app, so that the core stops and no
 /// agent runs on with no UI (`docs/design-agent-view.md`, section 3.3). Tauri
 /// asks for the exit when the last window closes, and the main window is the
-/// only window of `tauri.conf.json`. `run` stops the core at `ExitRequested`
-/// and at `Exit`.
+/// only window of `tauri.conf.json`. `run` stops the core at each event that
+/// `ends_core` names, so the test asks it for each event of the close.
 ///
 /// When the app does not end, `app.run` does not return: a watchdog thread
 /// then asks each window that is left to close, and the test fails.
@@ -405,7 +405,7 @@ fn read_transcript_fills_session_start() {
 fn a_close_of_the_main_window_ends_the_app() {
     const LIMIT: Duration = Duration::from_secs(5);
     let app = app();
-    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
     let record = Arc::clone(&seen);
     let timed_out = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&timed_out);
@@ -420,8 +420,10 @@ fn a_close_of_the_main_window_ends_the_app() {
         }
     });
     app.run(move |handle, event| {
+        let ends_core = ai_chatrooms::ends_core(&event);
         let name = match event {
             tauri::RunEvent::Ready => {
+                assert!(!ends_core, "the core must run after the start");
                 // The setup made each window of `tauri.conf.json`.
                 let windows = handle.webview_windows();
                 assert_eq!(windows.keys().collect::<Vec<_>>(), [MAIN_WINDOW]);
@@ -435,10 +437,11 @@ fn a_close_of_the_main_window_ends_the_app() {
             } => format!("close {label}"),
             tauri::RunEvent::ExitRequested { .. } => "exit requested".to_owned(),
             tauri::RunEvent::Exit => "exit".to_owned(),
+            _ if ends_core => "another event".to_owned(),
             _ => return,
         };
         let ended = name == "exit";
-        record.lock().unwrap().push(name);
+        record.lock().unwrap().push((name, ends_core));
         if ended {
             let _ = done_tx.send(());
         }
@@ -450,6 +453,11 @@ fn a_close_of_the_main_window_ends_the_app() {
     );
     assert_eq!(
         *seen.lock().unwrap(),
-        ["close main", "exit requested", "exit"]
+        [
+            ("close main".to_owned(), false),
+            ("exit requested".to_owned(), true),
+            ("exit".to_owned(), true),
+        ],
+        "the events of the close, and if the core stops at each one"
     );
 }

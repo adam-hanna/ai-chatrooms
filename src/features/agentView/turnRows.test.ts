@@ -9,6 +9,7 @@ import {
   CUT_MARK,
   inputFields,
   isSubagentText,
+  LIMITS,
   MAX_FIELDS,
   missingText,
   permissionText,
@@ -191,20 +192,30 @@ describe("inputFields", () => {
 describe("storedText", () => {
   test("the mark with a size at the limit of the driver", () => {
     const body = "x".repeat(16_384);
-    expect(storedText(`${body}\n[48211 more bytes]`)).toEqual({
+    expect(storedText(`${body}\n[48211 more bytes]`, LIMITS.result)).toEqual({
       text: body,
       missing: { bytes: 48_211 },
     });
     // The driver counts bytes, not characters.
     const wide = "é".repeat(8192);
-    expect(storedText(`${wide}\n[1 more bytes]`).missing).toEqual({ bytes: 1 });
-    expect(storedText(`${"x".repeat(4096)}\n[7 more bytes]`).missing).toEqual({ bytes: 7 });
+    expect(storedText(`${wide}\n[1 more bytes]`, LIMITS.result).missing).toEqual({ bytes: 1 });
+    expect(storedText(`${"x".repeat(4096)}\n[7 more bytes]`, LIMITS.result).missing).toEqual({
+      bytes: 7,
+    });
   });
 
   test("the mark with no size at a limit of a driver", () => {
-    for (const size of [1021, 1024, 4093, 16_381, 16_384]) {
+    for (const [size, limits] of [
+      [1021, LIMITS.error],
+      [1024, LIMITS.plan],
+      [1024, LIMITS.small],
+      [4093, LIMITS.result],
+      [16_381, LIMITS.result],
+      [16_384, LIMITS.subagent],
+    ] as const) {
       const body = "x".repeat(size);
-      expect(storedText(`${body}…`), `${size}`).toEqual({ text: body, missing: { bytes: null } });
+      const want = { text: body, missing: { bytes: null } };
+      expect(storedText(`${body}…`, limits), `${size}`).toEqual(want);
     }
     const long = "x".repeat(8192);
     expect(storedText(`${long}${CUT_MARK}`)).toEqual({ text: long, missing: { bytes: null } });
@@ -219,8 +230,49 @@ describe("storedText", () => {
       `${"x".repeat(20_000)}…`,
       "",
     ]) {
-      expect(storedText(text)).toEqual({ text, missing: null });
+      for (const limits of Object.values(LIMITS)) {
+        expect(storedText(text, limits)).toEqual({ text, missing: null });
+      }
     }
+  });
+
+  test("only a kind of text with the limit has the words: a text of the agent keeps its last character", () => {
+    const text = `${"x".repeat(1024)}…`;
+    const cut = { text: "x".repeat(1024), missing: { bytes: null } };
+    const whole = { text, missing: null };
+    const rows = rowsOf([
+      event(0, "text", { text }),
+      event(1, "text", { text: `${"x".repeat(16_381)}…` }),
+      event(2, "steered", { text }),
+      event(3, "error", { message: text }),
+      event(4, "plan", { explanation: text, steps: [{ step: text, status: "pending" }] }),
+      event(5, "tool_result", { id: "none", ok: true, summary: text }),
+    ]);
+    expect(rows).toMatchObject([
+      { kind: "text", text: whole },
+      { kind: "text", text: { missing: null } },
+      { kind: "steered", text: whole },
+      { kind: "error", text: cut },
+      { kind: "plan", explanation: cut, steps: [{ step: cut }] },
+      { kind: "result", result: { output: whole } },
+    ]);
+  });
+
+  test("the query and the result of a web search are cut at 1 KiB, and a call of another tool is not", () => {
+    const query = `${"q".repeat(1024)}…`;
+    const cut = { text: "q".repeat(1024), missing: { bytes: null } };
+    const whole = { text: query, missing: null };
+    const of = (name: string) =>
+      rowsOf([
+        event(0, "tool_call", { id: "c", name, input: { query } }),
+        event(1, "tool_result", { id: "c", ok: true, summary: query }),
+      ]);
+    expect(of("webSearch")).toMatchObject([
+      { input: [{ name: "query", value: cut }], result: { output: cut } },
+    ]);
+    expect(of("Bash")).toMatchObject([
+      { input: [{ name: "query", value: whole }], result: { output: whole } },
+    ]);
   });
 
   test("the words name the size of the missing part, or say that it is not known", () => {

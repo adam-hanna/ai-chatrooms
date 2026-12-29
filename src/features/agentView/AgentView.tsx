@@ -3,7 +3,15 @@
 // lists each agent of the room, and the two actions "Message this agent" and
 // "Stop turn".
 
-import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type JSX,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { MemberView } from "../../bindings/MemberView";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
@@ -91,6 +99,13 @@ export function AgentView(props: {
   useEffect(() => {
     if (focusKey > 0) select.current?.focus();
   }, [focusKey]);
+  // The list can get an agent before the shown one (the human adds a
+  // moderator). The shown agent stays: it becomes the selection.
+  const { onSelect } = props;
+  const shown = agent?.id ?? null;
+  useEffect(() => {
+    if (selected === null && shown !== null) onSelect(shown);
+  }, [selected, shown, onSelect]);
   if (agent === null) {
     return <p className="muted agent-view-none">This room has no agents.</p>;
   }
@@ -102,7 +117,7 @@ export function AgentView(props: {
           <select
             ref={select}
             value={agent.id}
-            onChange={(event) => props.onSelect(event.currentTarget.value)}
+            onChange={(event) => onSelect(event.currentTarget.value)}
           >
             {agents.map((member) => (
               <option key={member.id} value={member.id}>
@@ -138,6 +153,16 @@ function AgentActions(props: {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const running = member.state === "running" || member.state === "needs_approval";
+  const messageButton = useRef<HTMLButtonElement>(null);
+  // "Stop turn" goes away at the end of the turn. When it has the focus, the
+  // focus moves to the button that stays, and not to the page.
+  const stopFocused = useRef(false);
+  useLayoutEffect(() => {
+    if (!running && stopFocused.current) {
+      stopFocused.current = false;
+      messageButton.current?.focus();
+    }
+  }, [running]);
   const stop = useCallback(async () => {
     setBusy(true);
     setFailure(null);
@@ -154,6 +179,12 @@ function AgentActions(props: {
       {running && (
         <button
           type="button"
+          onFocus={() => {
+            stopFocused.current = true;
+          }}
+          onBlur={() => {
+            stopFocused.current = false;
+          }}
           aria-disabled={busy}
           onClick={() => {
             if (!busy) void stop();
@@ -162,7 +193,7 @@ function AgentActions(props: {
           Stop turn
         </button>
       )}
-      <button type="button" onClick={() => props.onMessage(member.name)}>
+      <button ref={messageButton} type="button" onClick={() => props.onMessage(member.name)}>
         Message this agent
       </button>
       {failure !== null && (

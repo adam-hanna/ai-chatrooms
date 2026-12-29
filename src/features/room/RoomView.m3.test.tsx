@@ -1,7 +1,7 @@
 // The M3 props of RoomView (docs/design-m3.md, sections 13.3 to 13.5): the
 // member calls of MembersPanel, the switch "Chat" and "Agents"
-// (docs/design-agent-view.md, section 3.1) and "Message this agent". This test checks the props that RoomView gives, not the output of
-// the parts.
+// (docs/design-agent-view.md, section 3.1) and "Message this agent". This test
+// checks the props that RoomView gives, not the output of the parts.
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -46,7 +46,9 @@ function cache(): RoomCache {
   };
 }
 
-function renderRoom(change: Partial<RoomViewProps> = {}): RoomViewProps {
+function renderRoom(change: Partial<RoomViewProps> = {}): RoomViewProps & {
+  rerenderRoom: (next: Partial<RoomViewProps>) => void;
+} {
   const props: RoomViewProps = {
     summary: summary(),
     room: cache(),
@@ -61,8 +63,8 @@ function renderRoom(change: Partial<RoomViewProps> = {}): RoomViewProps {
     calls: fakeRoomCalls(),
     ...change,
   };
-  render(<RoomView {...props} />);
-  return props;
+  const view = render(<RoomView {...props} />);
+  return { ...props, rerenderRoom: (next) => view.rerender(<RoomView {...props} {...next} />) };
 }
 
 describe("MembersPanel", () => {
@@ -188,6 +190,44 @@ describe("the switch Chat and Agents", () => {
     fireEvent.click(button(/^Agents/));
     expect(button(/^Chat/).textContent).toContain("3 waiting");
     expect(button(/3 messages wait for a decision/)).toBe(button(/^Chat/));
+  });
+
+  test("while Agents shows, the button Chat has the count of the new messages and a close proposal", () => {
+    const first = summary({ lastSeq: 3, readSeq: 3 });
+    const { rerenderRoom } = renderRoom({ summary: first });
+    fireEvent.click(button(/^Agents/));
+    expect(button(/^Chat/).textContent).toBe("Chat");
+    rerenderRoom({ summary: { ...first, lastSeq: 4, readSeq: 3 } });
+    expect(button(/^Chat, 1 new message$/).textContent).toContain(" · 1 new");
+    const all = { ...first, lastSeq: 5, readSeq: 3, needsRouting: 1, closeProposal: 5 };
+    rerenderRoom({ summary: all });
+    expect(button(/^Chat/).textContent).toContain(" · close proposed");
+    const name =
+      /^Chat, 2 new messages, 1 message waits for a decision, the moderator proposes to close the room$/;
+    expect(button(name)).toBe(button(/^Chat/));
+    // The human closed the room: nothing waits for an answer.
+    rerenderRoom({ summary: { ...all, state: "closed" } });
+    expect(button(/^Chat/).textContent).not.toContain("close proposed");
+    rerenderRoom({ summary: all });
+    fireEvent.click(button(/^Chat/));
+    expect(button(/^Chat/).textContent).toBe("Chat");
+  });
+
+  test("the app and the timeline get to know if the chat shows", () => {
+    const onChatShown = vi.fn();
+    const { rerenderRoom } = renderRoom({ onChatShown });
+    expect(onChatShown.mock.calls).toEqual([["room-1", true]]);
+    expect(seen.timeline?.active).toBe(true);
+    fireEvent.click(button(/^Agents/));
+    expect(seen.timeline?.active).toBe(false);
+    rerenderRoom({ summary: summary({ lastSeq: 9 }) });
+    act(() => seen.members?.onOpenAgent("rev"));
+    fireEvent.click(button(/^Chat/));
+    expect(seen.timeline?.active).toBe(true);
+    expect(onChatShown.mock.calls.slice(1)).toEqual([
+      ["room-1", false],
+      ["room-1", true],
+    ]);
   });
 
   test("Message this agent shows the chat and gives the composer the name, with a new key each time", () => {
