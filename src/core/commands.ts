@@ -430,8 +430,8 @@ export function readTurnRow(
  * It comes as a `member://activity` with `whole`, in the order of the other
  * activities. With no such text, nothing comes.
  */
-export function sendOpenPart(memberId: MemberId): Promise<void> {
-  return call<void>(COMMANDS.sendOpenPart, { memberId });
+export async function sendOpenPart(memberId: MemberId): Promise<void> {
+  await call<null>(COMMANDS.sendOpenPart, { memberId });
 }
 
 /** Returns the defaults for new agents. */
