@@ -1,14 +1,13 @@
 // The M3 props of RoomView (docs/design-m3.md, sections 13.3 to 13.5): the
-// member calls of MembersPanel, the transcript drawer and "Message this
-// agent". This test checks the props that RoomView gives, not the output of
-// the parts.
+// member calls of MembersPanel, the switch "Chat" and "Agents"
+// (docs/design-agent-view.md, section 3.1) and "Message this agent". This test
+// checks the props that RoomView gives, not the output of the parts.
 
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { CoreError } from "../../core/errors";
 import { AGENT_DEFAULTS } from "../../state/fakeCore";
 import type { RoomCache } from "../../state/reducer";
-import { HUMAN, member, messages, provider, summary, turns } from "../../state/testing";
+import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
 import { RoomView, type RoomViewProps } from "./RoomView";
 import { fakeRoomCalls, resetSeen, seen } from "./testDoubles";
@@ -22,8 +21,8 @@ vi.mock("../composer/Composer", async () => ({
 vi.mock("../members/MembersPanel", async () => ({
   MembersPanel: (await import("./testDoubles")).MembersPanelDouble,
 }));
-vi.mock("../transcript/TranscriptDrawer", async () => ({
-  TranscriptDrawer: (await import("./testDoubles")).TranscriptDrawerDouble,
+vi.mock("../agentView/AgentView", async () => ({
+  AgentView: (await import("./testDoubles")).AgentViewDouble,
 }));
 
 beforeEach(() => {
@@ -47,7 +46,9 @@ function cache(): RoomCache {
   };
 }
 
-function renderRoom(change: Partial<RoomViewProps> = {}): RoomViewProps {
+function renderRoom(change: Partial<RoomViewProps> = {}): RoomViewProps & {
+  rerenderRoom: (next: Partial<RoomViewProps>) => void;
+} {
   const props: RoomViewProps = {
     summary: summary(),
     room: cache(),
@@ -62,8 +63,8 @@ function renderRoom(change: Partial<RoomViewProps> = {}): RoomViewProps {
     calls: fakeRoomCalls(),
     ...change,
   };
-  render(<RoomView {...props} />);
-  return props;
+  const view = render(<RoomView {...props} />);
+  return { ...props, rerenderRoom: (next) => view.rerender(<RoomView {...props} {...next} />) };
 }
 
 describe("MembersPanel", () => {
@@ -71,7 +72,6 @@ describe("MembersPanel", () => {
     const calls = fakeRoomCalls({
       stopTurn: vi.fn(() => Promise.resolve()),
       compactMember: vi.fn(() => Promise.resolve()),
-      openTranscript: vi.fn(),
       listSessions: vi.fn(() => Promise.resolve([])),
       revokeRule: vi.fn(() => Promise.resolve()),
     });
@@ -79,12 +79,10 @@ describe("MembersPanel", () => {
     const panel = seen.members;
     await panel?.onStopTurn("impl");
     await panel?.onCompact("impl", "keep the plan");
-    panel?.onOpenTranscript("impl");
     await panel?.sessions.listSessions("room-1", "a");
     await panel?.rules.revokeRule("rule-1");
     expect(calls.stopTurn).toHaveBeenCalledWith("impl");
     expect(calls.compactMember).toHaveBeenCalledWith("impl", "keep the plan");
-    expect(calls.openTranscript).toHaveBeenCalledWith("impl");
     expect(calls.listSessions).toHaveBeenCalledWith("a");
     expect(calls.revokeRule).toHaveBeenCalledWith("rule-1");
     expect(panel?.defaults).toEqual(AGENT_DEFAULTS);
@@ -119,62 +117,128 @@ describe("MembersPanel", () => {
   });
 });
 
-describe("the transcript drawer", () => {
-  test("shows no drawer when the transcript is closed", () => {
+describe("the switch Chat and Agents", () => {
+  const button = (name: RegExp) => screen.getByRole("button", { name });
+  /** The box of a view: the parent of its double. A box with `hidden` keeps its layout (room.css). */
+  const isHidden = (testId: string) =>
+    screen.getByTestId(testId).closest(".room-view")?.hasAttribute("hidden");
+
+  test("the room starts with the chat, and reads no agent before the first open", () => {
     renderRoom();
-    expect(seen.transcript).toBeNull();
+    expect(screen.getByRole("group", { name: "View" })).toBeTruthy();
+    expect(button(/^Chat/).getAttribute("aria-pressed")).toBe("true");
+    expect(button(/^Agents/).getAttribute("aria-pressed")).toBe("false");
+    expect(isHidden("timeline-double")).toBe(false);
+    expect(seen.agents).toBeNull();
   });
 
-  test("shows the drawer of a member of the room with its turns and its activity", () => {
-    const calls = fakeRoomCalls({ closeTranscript: vi.fn(), loadOlderTurns: vi.fn() });
-    renderRoom({ calls, transcript: { memberId: "impl", turns: turns(1, 2), fromStart: true } });
-    expect(seen.transcript?.member.id).toBe("impl");
-    expect(seen.transcript?.turns.map((item) => item.id)).toEqual(["t1", "t2"]);
-    expect(seen.transcript?.fromStart).toBe(true);
-    expect(seen.transcript?.activity?.text).toBe("Working");
-    seen.transcript?.onClose();
-    void seen.transcript?.onLoadOlder();
-    expect(calls.closeTranscript).toHaveBeenCalledTimes(1);
-    expect(calls.loadOlderTurns).toHaveBeenCalledTimes(1);
+  test("Agents shows the agents, and the chat keeps its elements", () => {
+    const calls = fakeRoomCalls();
+    renderRoom({ calls });
+    const timeline = screen.getByTestId("timeline-double");
+    const composer = screen.getByTestId("composer-double");
+    fireEvent.click(button(/^Agents/));
+    expect(button(/^Agents/).getAttribute("aria-pressed")).toBe("true");
+    expect(isHidden("timeline-double")).toBe(true);
+    expect(isHidden("agents-double")).toBe(false);
+    expect(seen.agents?.active).toBe(true);
+    expect(seen.agents?.selected).toBeNull();
+    expect(seen.agents?.focusKey).toBe(0);
+    expect(seen.agents?.members.map((item) => item.id)).toEqual(["human", "impl", "rev"]);
+    expect(seen.agents?.onStopTurn).toBe(calls.stopTurn);
+    const agents = screen.getByTestId("agents-double");
+    fireEvent.click(button(/^Chat/));
+    expect(isHidden("timeline-double")).toBe(false);
+    expect(isHidden("agents-double")).toBe(true);
+    expect(seen.agents?.active).toBe(false);
+    // The same elements: the scroll position and the draft stay.
+    expect(screen.getByTestId("timeline-double")).toBe(timeline);
+    expect(screen.getByTestId("composer-double")).toBe(composer);
+    expect(screen.getByTestId("agents-double")).toBe(agents);
   });
 
-  test("the covered members panel leaves the tab order while the drawer is open", () => {
-    renderRoom({ transcript: { memberId: "impl", turns: [], fromStart: true } });
-    expect(
-      screen.getByRole("complementary", { name: "Members", hidden: true }).hasAttribute("inert"),
-    ).toBe(true);
-  });
-
-  test("the members panel is active with no drawer", () => {
+  test("Transcript of a member card shows Agents with that agent, and asks for the focus", () => {
     renderRoom();
-    expect(screen.getByRole("complementary", { name: "Members" }).hasAttribute("inert")).toBe(
-      false,
-    );
+    act(() => seen.members?.onOpenAgent("rev"));
+    expect(isHidden("agents-double")).toBe(false);
+    expect(seen.agents?.selected).toBe("rev");
+    const key = seen.agents?.focusKey;
+    expect(key).toBeGreaterThan(0);
+    act(() => seen.members?.onOpenAgent("rev"));
+    expect(seen.agents?.focusKey).not.toBe(key);
   });
 
-  test("a member that the room does not hold shows no drawer", () => {
-    renderRoom({ transcript: { memberId: "gone", turns: [], fromStart: false } });
-    expect(seen.transcript).toBeNull();
+  test("the selected agent stays when the chat shows in between", () => {
+    renderRoom();
+    fireEvent.click(button(/^Agents/));
+    act(() => seen.agents?.onSelect("rev"));
+    fireEvent.click(button(/^Chat/));
+    fireEvent.click(button(/^Agents/));
+    expect(seen.agents?.selected).toBe("rev");
   });
 
-  test("a read error shows near the drawer with Read again", () => {
-    const props = renderRoom({
-      transcript: { memberId: "impl", turns: [], fromStart: false },
-      transcriptError: new CoreError("internal", "the read failed"),
-    });
-    const alert = screen.getByRole("alert");
-    expect(alert.textContent).toContain("The transcript could not be read: the read failed");
-    act(() => alert.querySelector("button")?.click());
-    expect(props.onReload).toHaveBeenCalledTimes(1);
+  test("the members panel shows in both views", () => {
+    renderRoom();
+    fireEvent.click(button(/^Agents/));
+    expect(screen.getByRole("complementary", { name: "Members" })).toBeTruthy();
+    expect(screen.getByTestId("members-double")).toBeTruthy();
   });
 
-  test("Message this agent gives the composer the name, with a new key each time", () => {
-    renderRoom({ transcript: { memberId: "impl", turns: [], fromStart: true } });
+  test("while Agents shows, the button Chat has the count of the messages that wait", () => {
+    renderRoom({ summary: summary({ waiting: 2, needsRouting: 1 }) });
+    expect(button(/^Chat/).textContent).toBe("Chat");
+    fireEvent.click(button(/^Agents/));
+    expect(button(/^Chat/).textContent).toContain("3 waiting");
+    expect(button(/3 messages wait for a decision/)).toBe(button(/^Chat/));
+  });
+
+  test("while Agents shows, the button Chat has the count of the new messages and a close proposal", () => {
+    const first = summary({ lastSeq: 3, readSeq: 3 });
+    const { rerenderRoom } = renderRoom({ summary: first });
+    fireEvent.click(button(/^Agents/));
+    expect(button(/^Chat/).textContent).toBe("Chat");
+    rerenderRoom({ summary: { ...first, lastSeq: 4, readSeq: 3 } });
+    expect(button(/^Chat, 1 new message$/).textContent).toContain(" · 1 new");
+    const all = { ...first, lastSeq: 5, readSeq: 3, needsRouting: 1, closeProposal: 5 };
+    rerenderRoom({ summary: all });
+    expect(button(/^Chat/).textContent).toContain(" · close proposed");
+    const name =
+      /^Chat, 2 new messages, 1 message waits for a decision, the moderator proposes to close the room$/;
+    expect(button(name)).toBe(button(/^Chat/));
+    // The human closed the room: nothing waits for an answer.
+    rerenderRoom({ summary: { ...all, state: "closed" } });
+    expect(button(/^Chat/).textContent).not.toContain("close proposed");
+    rerenderRoom({ summary: all });
+    fireEvent.click(button(/^Chat/));
+    expect(button(/^Chat/).textContent).toBe("Chat");
+  });
+
+  test("the app and the timeline get to know if the chat shows", () => {
+    const onChatShown = vi.fn();
+    const { rerenderRoom } = renderRoom({ onChatShown });
+    expect(onChatShown.mock.calls).toEqual([["room-1", true]]);
+    expect(seen.timeline?.active).toBe(true);
+    fireEvent.click(button(/^Agents/));
+    expect(seen.timeline?.active).toBe(false);
+    rerenderRoom({ summary: summary({ lastSeq: 9 }) });
+    act(() => seen.members?.onOpenAgent("rev"));
+    fireEvent.click(button(/^Chat/));
+    expect(seen.timeline?.active).toBe(true);
+    expect(onChatShown.mock.calls.slice(1)).toEqual([
+      ["room-1", false],
+      ["room-1", true],
+    ]);
+  });
+
+  test("Message this agent shows the chat and gives the composer the name, with a new key each time", () => {
+    renderRoom();
+    fireEvent.click(button(/^Agents/));
     expect(seen.composer?.mention).toBeNull();
-    act(() => seen.transcript?.onMessage("impl"));
+    act(() => seen.agents?.onMessage("impl"));
+    expect(isHidden("composer-double")).toBe(false);
     const first = seen.composer?.mention;
     expect(first?.name).toBe("impl");
-    act(() => seen.transcript?.onMessage("impl"));
+    act(() => seen.agents?.onMessage("impl"));
     expect(seen.composer?.mention?.name).toBe("impl");
     expect(seen.composer?.mention?.key).not.toBe(first?.key);
   });

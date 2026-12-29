@@ -1,14 +1,18 @@
-// The controller of the agent window (#459, docs/design-agent-view.md,
+// The controller of the agent view (#459, docs/design-agent-view.md,
 // sections 3.3 and 4.2): listen first, then read; one read at a time; the
 // live follow that does not miss a turn.
 
 import { describe, expect, test } from "vitest";
+import type { ActivityEvent } from "../../bindings/ActivityEvent";
+import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
+import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { CoreError } from "../../core/errors";
 import { ROOM_EVENTS_LIMIT } from "../../state/controller";
-import { activity, flushPromises, member, ROOM_ID, summary, turn } from "../../state/testing";
-import { type AgentWindowController, createAgentWindowController, EVENT_PAGE } from "./controller";
+import { activity, flushPromises, member, ROOM_ID, turn } from "../../state/testing";
+import { createHistoryController, EVENT_PAGE, type HistoryController } from "./controller";
 import { FOLLOW_PAGE, PAGE_LIMIT } from "./state";
-import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow } from "./testing";
+import { FakeAgentCore, header, MEMBER_ID, roomEvent, row, textRow, thinkingRow } from "./testing";
+import { partOf } from "./turnRows";
 
 const moderationRs: string =
   Object.values(
@@ -22,9 +26,9 @@ const moderationRs: string =
 /** A controller that listens and has its first header and page. */
 async function started(
   first = [turn("t1", { events: [textRow(0, "a")] })],
-): Promise<{ core: FakeAgentCore; controller: AgentWindowController; stop: () => void }> {
+): Promise<{ core: FakeAgentCore; controller: HistoryController; stop: () => void }> {
   const core = new FakeAgentCore();
-  const controller = createAgentWindowController(MEMBER_ID, core.api);
+  const controller = createHistoryController(MEMBER_ID, core.api);
   const stop = controller.start();
   core.listen();
   await flushPromises();
@@ -35,14 +39,14 @@ async function started(
   return { core, controller, stop };
 }
 
-function ids(controller: AgentWindowController): string[] {
+function ids(controller: HistoryController): string[] {
   return controller.getState().turns.map((item) => item.id);
 }
 
 describe("the start", () => {
   test("listens first, then reads the header, then the newest page of 50 turns", async () => {
     const core = new FakeAgentCore();
-    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    const controller = createHistoryController(MEMBER_ID, core.api);
     controller.start();
     await flushPromises();
     // No read before the listeners exist.
@@ -62,7 +66,7 @@ describe("the start", () => {
 
   test("an event of the member during the header read applies after the answer", async () => {
     const core = new FakeAgentCore();
-    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    const controller = createHistoryController(MEMBER_ID, core.api);
     controller.start();
     core.listen();
     await flushPromises();
@@ -75,12 +79,115 @@ describe("the start", () => {
 
   test("a stop before the listeners exist removes them and reads nothing", async () => {
     const core = new FakeAgentCore();
-    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    const controller = createHistoryController(MEMBER_ID, core.api);
     const stop = controller.start();
     stop();
     core.listen();
     await flushPromises();
     expect(core.log).toEqual(["listen", "unlisten"]);
+  });
+});
+
+/**
+ * A model of the supervisor and of the two lanes to the UI. The agent writes
+ * its text and its thinking in words that are all different, and it calls
+ * tools. The row of a part is in the store before the next activity goes out.
+ * The activities come later, in their order. The answer of a read is the store
+ * at any time between the call and the answer.
+ */
+async function streamRun(seed: number): Promise<void> {
+  let value = seed;
+  const next = () => {
+    value = (value * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return value / 2_147_483_648;
+  };
+  const { core, controller } = await started([turn("t1", { endedAt: null, state: "running" })]);
+  const rows: TranscriptEvent[] = [];
+  const events: ActivityEvent[] = [];
+  let open: { kind: "text" | "thinking"; text: string } | null = null;
+  let words = 0;
+  let answer: TranscriptTurn | null = null;
+  const flush = () => {
+    if (open !== null && (open.kind === "text" || open.text.trim().length > 0)) {
+      rows.push(row(rows.length, open.kind, { text: open.text }));
+    }
+    open = null;
+  };
+  const write = () => {
+    const r = next();
+    if (r < 0.15) {
+      flush();
+      rows.push(row(rows.length, "tool_call", { id: `c${rows.length}`, name: "Bash", input: {} }));
+      events.push(activity(MEMBER_ID, "tool_call", { turnId: "t1" }));
+      return;
+    }
+    const kind = r < 0.55 ? "text" : "thinking";
+    if (open?.kind !== kind) flush();
+    // At times the thinking has no visible character.
+    const blank = kind === "thinking" && open === null && next() < 0.3;
+    if (!blank) words += 1;
+    const text = blank ? "\n\n" : `w${words} `;
+    open = { kind, text: (open?.text ?? "") + text };
+    events.push(activity(MEMBER_ID, kind, { turnId: "t1", text }));
+  };
+  const shown = () => {
+    const state = controller.getState();
+    const stored = (state.turns[0]?.events ?? []).map((event) => partOf(event)?.text ?? "");
+    return [...stored, ...state.liveTails.map((tail) => tail.text)].join("").match(/w\d+/g) ?? [];
+  };
+  let seen: string[] = [];
+  const check = () => {
+    const now = shown();
+    // No text that showed goes away.
+    expect(now).toEqual(expect.arrayContaining(seen));
+    seen = now;
+    // With no activity and no read on its way, each word shows one time, in its
+    // order. Before that, a row that a read gave before its activities can show
+    // two times.
+    if (events.length === 0 && core.waiting.length === 0) {
+      expect(now).toEqual(Array.from({ length: words }, (_, index) => `w${index + 1}`));
+    }
+  };
+  const deliver = async () => {
+    const payload = events.shift();
+    if (payload !== undefined) core.emit({ name: "member://activity", payload });
+    await flushPromises();
+  };
+  /** Takes the answer of the waiting read from the store, then gives it. */
+  const step = async (give: boolean) => {
+    const [call] = core.waiting;
+    if (call?.name !== "readTurn") return;
+    const after = call.args[2] ?? -1;
+    answer ??= turn("t1", {
+      endedAt: null,
+      state: "running",
+      events: rows.filter((event) => event.idx > after),
+    });
+    if (!give) return;
+    core.answer("readTurn", answer);
+    answer = null;
+    await flushPromises();
+  };
+  await step(true);
+  for (let count = 0; count < 120; count += 1) {
+    const r = next();
+    if (r < 0.4) write();
+    else if (r < 0.75) await deliver();
+    else await step(next() < 0.5);
+    if (r >= 0.4) check();
+  }
+  while (events.length > 0) await deliver();
+  while (core.waiting.length > 0) await step(true);
+  check();
+}
+
+describe("the live text and the stored rows", () => {
+  test("no order of the activities and the reads loses a text or shows it two times", async () => {
+    for (let seed = 1; seed <= 150; seed += 1) {
+      await streamRun(seed).catch((reason: unknown) => {
+        throw new Error(`seed ${seed}: ${String(reason)}`);
+      });
+    }
   });
 });
 
@@ -101,7 +208,7 @@ describe("the live follow", () => {
   });
 
   // #459, issue 5 (b), review P2-1 of PR #475: the activity `plan` comes
-  // after the plan row, so the window reads the plan at once.
+  // after the plan row, so the view reads the plan at once.
   test("a plan activity reads the rows after the last row", async () => {
     const { core } = await started([
       turn("t1", { endedAt: null, state: "running", events: [textRow(0, "a")] }),
@@ -114,6 +221,33 @@ describe("the live follow", () => {
     });
     await flushPromises();
     expect(core.waiting).toEqual([{ name: "readTurn", args: [MEMBER_ID, "t1", 0] }]);
+  });
+
+  // #490: the supervisor writes the row of a part before the first activity of
+  // the other kind.
+  test("a change between text and thinking reads the rows, and more of the same kind does not", async () => {
+    const { core, controller } = await started([turn("t1", { endedAt: null, state: "running" })]);
+    core.answer("readTurn", turn("t1", { endedAt: null, state: "running", events: [] }));
+    await flushPromises();
+    const part = async (kind: "text" | "thinking", text: string) => {
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, kind, { turnId: "t1", text }),
+      });
+      await flushPromises();
+    };
+    await part("thinking", "I ");
+    await part("thinking", "look.");
+    expect(core.waiting).toEqual([]);
+    await part("text", "I start.");
+    expect(core.waiting).toEqual([{ name: "readTurn", args: [MEMBER_ID, "t1", null] }]);
+    core.answer(
+      "readTurn",
+      turn("t1", { endedAt: null, state: "running", events: [thinkingRow(0, "I look.")] }),
+    );
+    await flushPromises();
+    expect(controller.getState().liveTails.map((tail) => tail.text)).toEqual(["I start."]);
+    expect(core.waiting).toEqual([]);
   });
 
   test("one read at a time, and signals during a read give one more read", async () => {
@@ -162,7 +296,7 @@ describe("the live follow", () => {
 
   test("a lost turn_started: the next member://changed reads the newest page and adds the turn", async () => {
     const { core, controller } = await started([turn("t1")]);
-    // `turn_started` of t2 is lost. A row signal of t2 comes: the window
+    // `turn_started` of t2 is lost. A row signal of t2 comes: the view
     // does not have t2, so it reads the newest page.
     core.emit({
       name: "member://activity",
@@ -253,7 +387,7 @@ describe("the live follow", () => {
     expect(core.waiting).toEqual([]);
   });
 
-  test("a page that does not join the window is read again with 50 turns", async () => {
+  test("a page that does not join the view is read again with 50 turns", async () => {
     const { core, controller } = await started([turn("t1")]);
     core.emit({ name: "core://resync", payload: { lost: 9 } });
     await flushPromises();
@@ -302,23 +436,15 @@ describe("the live follow", () => {
       payload: activity("m2", "turn_started", { turnId: "x" }),
     });
     core.emit({ name: "member://changed", payload: member("m2") });
-    core.emit({ name: "room://changed", payload: summary({ id: "room-2", state: "paused" }) });
     core.emit({ name: "room://deleted", payload: { roomId: "room-2" } });
     await flushPromises();
     expect(core.waiting).toEqual([]);
     expect(controller.getState()).toBe(before);
   });
 
-  test("room://changed updates the room state of the header", async () => {
-    const { core, controller } = await started();
-    core.emit({ name: "room://changed", payload: summary({ id: ROOM_ID, state: "paused" }) });
-    expect(controller.getState().header?.roomState).toBe("paused");
-  });
-
   test("room://deleted of the room ends each read", async () => {
-    const { core, controller } = await started();
+    const { core } = await started();
     core.emit({ name: "room://deleted", payload: { roomId: ROOM_ID } });
-    expect(controller.getState().gone).toBe("roomDeleted");
     core.emit({ name: "member://changed", payload: member(MEMBER_ID) });
     core.emit({ name: "core://resync", payload: { lost: 1 } });
     await flushPromises();
@@ -372,22 +498,13 @@ describe("the actions", () => {
     expect(ids(controller).slice(0, 3)).toEqual(["t8", "t9", "t10"]);
     expect(controller.getState().fromStart).toBe(true);
   });
-
-  test("stopTurn calls stop_turn for the member and rejects with a CoreError", async () => {
-    const { core, controller } = await started();
-    const done = controller.stopTurn();
-    await flushPromises();
-    core.fail("stopTurn", { kind: "invalid", message: "no turn runs" });
-    await expect(done).rejects.toBeInstanceOf(CoreError);
-    expect(core.calls.at(-1)).toEqual({ name: "stopTurn", args: [MEMBER_ID] });
-  });
 });
 
 // #459, issue 5 (d): the marks of compaction, restart and moderator control.
 describe("the marks", () => {
-  // Review P3-4 of PR #475: a page of the window has the size of a page of
-  // the core. A shorter page tells the window that it read the first event.
-  test("EVENT_PAGE is READ_ROOM_EVENTS_LIMIT of the core and ROOM_EVENTS_LIMIT of the main window", () => {
+  // Review P3-4 of PR #475: a page of the view has the size of a page of
+  // the core. A shorter page tells the view that it read the first event.
+  test("EVENT_PAGE is READ_ROOM_EVENTS_LIMIT of the core and ROOM_EVENTS_LIMIT of the app store", () => {
     const found = /pub const READ_ROOM_EVENTS_LIMIT: u32 = ([0-9_]+);/.exec(moderationRs);
     expect(found?.[1]).toBeDefined();
     expect(EVENT_PAGE).toBe(Number(found?.[1]?.replaceAll("_", "")));
@@ -419,7 +536,7 @@ describe("the marks", () => {
         keep: false,
       }),
     ];
-    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    const controller = createHistoryController(MEMBER_ID, core.api);
     controller.start();
     core.listen();
     await flushPromises();
@@ -451,7 +568,7 @@ describe("the marks", () => {
     const core = new FakeAgentCore();
     // 450 events: the newest page of 200 starts at time 251, after the turn.
     core.events = Array.from({ length: 450 }, (_, index) => compacted(index + 1, index + 1));
-    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    const controller = createHistoryController(MEMBER_ID, core.api);
     controller.start();
     core.listen();
     await flushPromises();
@@ -497,7 +614,7 @@ describe("the marks", () => {
     const core = new FakeAgentCore();
     core.events = [compacted(1, 5)];
     const many = Array.from({ length: PAGE_LIMIT }, (_, index) => turn(`t${index + 10}`));
-    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    const controller = createHistoryController(MEMBER_ID, core.api);
     controller.start();
     core.listen();
     await flushPromises();
@@ -506,7 +623,7 @@ describe("the marks", () => {
     core.answer("readTranscript", many);
     await flushPromises();
     expect(controller.getState().marks.map((mark) => mark.id)).toEqual([1]);
-    // An event that the window does not get (a lost event), then the
+    // An event that the view does not get (a lost event), then the
     // older page and the resync at the same time.
     core.events.push(compacted(2, 6));
     const done = controller.loadOlder();
@@ -527,7 +644,7 @@ describe("the marks", () => {
   test("a failed read of the events shows the error", async () => {
     const core = new FakeAgentCore();
     core.eventsFailure = new CoreError("unavailable", "no core");
-    const controller = createAgentWindowController(MEMBER_ID, core.api);
+    const controller = createHistoryController(MEMBER_ID, core.api);
     controller.start();
     core.listen();
     await flushPromises();

@@ -275,6 +275,80 @@ describe("mark_room_read", () => {
     expect(core.answered.markRoomRead).toEqual([[ROOM_ID, 4]]);
   });
 
+  test("no call for a message that comes while the chat is behind Agents; the call comes when the chat shows", async () => {
+    const { core, controller } = await started({ markReadIntervalMs: 0 }, false);
+    expect(core.answered.markRoomRead).toEqual([[ROOM_ID, 3]]);
+    controller.setChatShown(ROOM_ID, false);
+    core.emit(appended(message(4)));
+    await flush();
+    // A close proposal is a message with a summary.
+    core.emit(appended(message(5, { kind: "decision" })));
+    core.emit(roomChanged(summary({ lastSeq: 5, readSeq: 3, closeProposal: 5 })));
+    await flush();
+    // A resync reads the messages again: they are still not read.
+    const room = summary({ lastSeq: 5, readSeq: 3, closeProposal: 5 });
+    void controller.resync();
+    await flush();
+    core.resolve("listProviders", [provider("a")]);
+    core.resolve("listRooms", [room, OTHER_SUMMARY]);
+    await flush();
+    core.resolve("getRoom", { ...snapshot(), room });
+    core.resolve("readMessages", messages(1, 5));
+    await flush();
+    expect(controller.getState().room?.messages).toHaveLength(5);
+    expect(core.answered.markRoomRead).toHaveLength(1);
+    controller.setChatShown(ROOM_ID, true);
+    await flush();
+    expect(core.answered.markRoomRead).toEqual([
+      [ROOM_ID, 3],
+      [ROOM_ID, 5],
+    ]);
+  });
+
+  test("a call that waits for its interval is dropped when the chat goes behind Agents", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const { core, controller } = await started({}, false);
+    core.emit(appended(message(4)));
+    await flush();
+    controller.setChatShown(ROOM_ID, false);
+    await vi.advanceTimersByTimeAsync(5 * MARK_READ_INTERVAL_MS);
+    expect(core.answered.markRoomRead).toEqual([[ROOM_ID, 3]]);
+    controller.setChatShown(ROOM_ID, true);
+    expect(core.answered.markRoomRead).toEqual([
+      [ROOM_ID, 3],
+      [ROOM_ID, 4],
+    ]);
+  });
+
+  test("the chat of a hidden window marks nothing when it shows", async () => {
+    let visible = true;
+    const { core, controller } = await started(
+      { markReadIntervalMs: 0, isVisible: () => visible },
+      false,
+    );
+    controller.setChatShown(ROOM_ID, false);
+    core.emit(appended(message(4)));
+    visible = false;
+    controller.setChatShown(ROOM_ID, true);
+    await flush();
+    expect(core.answered.markRoomRead).toHaveLength(1);
+    visible = true;
+    core.emit(appended(message(5)));
+    await flush();
+    expect(core.answered.markRoomRead?.at(-1)).toEqual([ROOM_ID, 5]);
+  });
+
+  test("another room starts with its chat: its messages are read", async () => {
+    const { core, controller } = await started({ markReadIntervalMs: 0 }, false);
+    controller.setChatShown(ROOM_ID, false);
+    controller.selectRoom(OTHER);
+    await flush();
+    core.resolve("getRoom", OTHER_SNAPSHOT);
+    core.resolve("readMessages", [message(1, { roomId: OTHER })]);
+    await flush();
+    expect(core.answered.markRoomRead?.at(-1)).toEqual([OTHER, 1]);
+  });
+
   test("a failed call is sent again at a later change of the state", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const core = new FakeCore();

@@ -215,7 +215,7 @@ export const roomDeleted = (roomId: string): CoreEvent => ({
   payload: { roomId },
 });
 
-/** One turn of the transcript drawer. */
+/** One turn of an agent. */
 export function turn(id: string, change: Partial<TranscriptTurn> = {}): TranscriptTurn {
   return {
     id,
@@ -231,15 +231,6 @@ export function turn(id: string, change: Partial<TranscriptTurn> = {}): Transcri
     sessionStart: false,
     ...change,
   };
-}
-
-/** The turns `t<first>` to `t<last>`, oldest first. */
-export function turns(first: number, last: number): TranscriptTurn[] {
-  const list: TranscriptTurn[] = [];
-  for (let index = first; index <= last; index += 1) {
-    list.push(turn(`t${index}`, { startedAt: index }));
-  }
-  return list;
 }
 
 /**

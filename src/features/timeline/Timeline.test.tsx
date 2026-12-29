@@ -47,8 +47,8 @@ function fromImpl(seq: number, change: Partial<MessageView> = {}): MessageView {
 
 function renderTimeline(messages: MessageView[], members = MEMBERS) {
   const view = render(<Timeline {...M2_PROPS} messages={messages} members={members} />);
-  const update = (next: MessageView[], nextMembers = members) => {
-    view.rerender(<Timeline {...M2_PROPS} messages={next} members={nextMembers} />);
+  const update = (next: MessageView[], nextMembers = members, active = true) => {
+    view.rerender(<Timeline {...M2_PROPS} messages={next} members={nextMembers} active={active} />);
   };
   return { ...view, update };
 }
@@ -282,6 +282,63 @@ describe("scrolling", () => {
     expect(layout.top()).toBe(layout.maxTop());
     expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
     expect(document.activeElement).toBe(layout.box());
+  });
+
+  test("behind Agents, new messages do not move the view, and they are new when the chat shows", () => {
+    const list = range(1, 10).map((item) => fromImpl(item.seq));
+    const { update } = renderTimeline(list);
+    const end = layout.top();
+    update(list, MEMBERS, false);
+    update([...list, fromImpl(11)], MEMBERS, false);
+    const three = [...list, fromImpl(11), fromImpl(12), fromImpl(13)];
+    update(three, MEMBERS, false);
+    expect(layout.top()).toBe(end);
+    update(three, MEMBERS, true);
+    // The first new message starts at the end of the view.
+    expect(layout.top()).toBe(end);
+    expect(layout.offsetOf(11)).toBe(300);
+    fireEvent.click(screen.getByRole("button", { name: "3 new messages below" }));
+    expect(layout.top()).toBe(layout.maxTop());
+    expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+    // The view is at the end again: it follows.
+    update([...three, fromImpl(14)], MEMBERS, true);
+    expect(layout.top()).toBe(layout.maxTop());
+  });
+
+  test("behind Agents, the place of a reader who scrolled up stays, also after a resync", () => {
+    const list = range(1, 10).map((item) => fromImpl(item.seq));
+    const { update } = renderTimeline(list);
+    layout.scrollTo(250);
+    const before = layout.offsetOf(5);
+    // A resync: new objects, no old message, and two new ones.
+    const later = range(2, 12).map((item) => fromImpl(item.seq));
+    update(later, MEMBERS, false);
+    update(later, MEMBERS, true);
+    expect(layout.offsetOf(5)).toBe(before);
+    expect(screen.getByRole("button", { name: "2 new messages below" })).toBeTruthy();
+  });
+
+  test("behind Agents, messages that fill a short view are all new when the chat shows", () => {
+    const { update } = renderTimeline([fromImpl(1)]);
+    // Message 2 still fits the view: nobody saw it.
+    update([fromImpl(1), fromImpl(2)], MEMBERS, false);
+    const all = range(1, 5).map((item) => fromImpl(item.seq));
+    update(all, MEMBERS, false);
+    update(all, MEMBERS, true);
+    expect(layout.top()).toBe(0);
+    expect(screen.getByRole("button", { name: "4 new messages below" })).toBeTruthy();
+  });
+
+  test("messages that all fit the view are seen when the chat shows", () => {
+    const { update } = renderTimeline([fromImpl(1)]);
+    update([fromImpl(1), fromImpl(2)], MEMBERS, false);
+    update([fromImpl(1), fromImpl(2)], MEMBERS, true);
+    expect(screen.queryByRole("button", { name: /new message/ })).toBeNull();
+    layout.setRowHeight(() => 200);
+    layout.scrollTo(0);
+    update([fromImpl(1), fromImpl(2), fromImpl(3)], MEMBERS, true);
+    // Only message 3 is new: message 2 was seen.
+    expect(screen.getByRole("button", { name: "1 new message below" })).toBeTruthy();
   });
 
   test("scrolled up, a change of a message above keeps the view in place", () => {

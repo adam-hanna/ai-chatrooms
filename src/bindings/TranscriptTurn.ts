@@ -5,7 +5,7 @@ import type { TurnState } from "./TurnState";
 import type { TurnTrigger } from "./TurnTrigger";
 
 /**
- * One turn of the transcript drawer (PRD 11.5), with its rows.
+ * One turn of an agent, with its rows (the view "Agents", PRD 11.5).
  */
 export type TranscriptTurn = { id: TurnId, trigger: TurnTrigger, state: TurnState, 
 /**

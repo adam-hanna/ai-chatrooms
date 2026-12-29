@@ -2517,8 +2517,8 @@ impl Actor {
             // activity: it is not a part of the live tail. The open text of
             // the agent stays open: a `text` row of the agent comes only
             // before a row with an activity (the rule of the live tail of the
-            // agent window, `docs/design-agent-view.md`, section 4.2). The
-            // window ignores a `text` row with `parent` in that rule.
+            // agent view, `docs/design-agent-view.md`, section 4.2). The
+            // view ignores a `text` row with `parent` in that rule.
             DriverEvent::SubagentText { parent, text } => {
                 if self
                     .subagent
@@ -2533,8 +2533,8 @@ impl Actor {
                 }
             }
             // #459, issue 5 (b): one row for each plan, then the activity
-            // `Plan`. The activity seals the live tail of the agent window
-            // (the text before the plan is in the store), and the window
+            // `Plan`. The activity seals the live tail of the agent view
+            // (the text before the plan is in the store), and the view
             // reads the plan row at once.
             DriverEvent::Plan { explanation, steps } => {
                 self.flush_text().await;

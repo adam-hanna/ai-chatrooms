@@ -47,7 +47,7 @@ function renderPanel(change: Partial<PanelProps> = {}) {
     onStartFresh: vi.fn(() => Promise.resolve()),
     onEdit: vi.fn(() => Promise.resolve()),
     readSettings: () => new Promise<never>(() => undefined),
-    onOpenTranscript: vi.fn(),
+    onOpenAgent: vi.fn(),
     defaults: AGENT_DEFAULTS,
     sessions: {
       listSessions: () => Promise.resolve([]),
@@ -228,7 +228,7 @@ describe("the actions follow the state and the capabilities", () => {
       onStopTurn: undefined,
       onStartFresh: undefined,
       onEdit: undefined,
-      onOpenTranscript: undefined,
+      onOpenAgent: undefined,
     });
     expect(names(card("impl"))).toEqual(["Remove"]);
   });
@@ -405,27 +405,11 @@ describe("Transcript and Edit", () => {
     compactThreshold: 80,
   };
 
-  // #459 (docs/design-agent-view.md, A2).
-  test("Open in window opens the agent window of the member, and shows a failure", async () => {
-    const onOpenWindow = vi.fn(() => Promise.reject(new CoreError("internal", "no window")));
-    renderPanel({ onOpenWindow });
-    await settle(() =>
-      fireEvent.click(screen.getByRole("button", { name: "Open the window of impl" })),
-    );
-    expect(onOpenWindow).toHaveBeenCalledWith("impl");
-    expect(screen.getByRole("alert").textContent).toBe("The window could not open: no window");
-  });
-
-  test("no Open in window without the call", () => {
-    renderPanel();
-    expect(screen.queryByRole("button", { name: "Open the window of impl" })).toBeNull();
-  });
-
-  test("Transcript opens the drawer of the member", () => {
-    const onOpenTranscript = vi.fn();
-    renderPanel({ onOpenTranscript });
+  test("Transcript shows the output of the member", () => {
+    const onOpenAgent = vi.fn();
+    renderPanel({ onOpenAgent });
     fireEvent.click(screen.getByRole("button", { name: "Open the transcript of impl" }));
-    expect(onOpenTranscript).toHaveBeenCalledWith("impl");
+    expect(onOpenAgent).toHaveBeenCalledWith("impl");
   });
 
   test("Edit reads the current prompt first; the form and Save come after the read", async () => {

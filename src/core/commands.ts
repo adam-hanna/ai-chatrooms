@@ -90,7 +90,6 @@ export const COMMANDS = {
   listSessions: "list_sessions",
   listTemplates: "list_templates",
   markRoomRead: "mark_room_read",
-  openAgentWindow: "open_agent_window",
   postMessage: "post_message",
   readMessages: "read_messages",
   readRoomEvents: "read_room_events",
@@ -117,20 +116,6 @@ export const COMMANDS = {
   stopTurn: "stop_turn",
   updateRoom: "update_room",
   worktreeStatus: "worktree_status",
-} as const;
-
-/**
- * #459 (docs/design-agent-view.md, section 3.2): the commands that an agent
- * window can call. Keep them equal to the `agent_window_commands!` list in
- * src-tauri/src/command_list.rs. A test checks it. Each one is also in
- * `COMMANDS`. Keep one entry on each line, in alphabetical order.
- */
-export const AGENT_WINDOW_COMMANDS = {
-  getAgent: COMMANDS.getAgent,
-  readRoomEvents: COMMANDS.readRoomEvents,
-  readTranscript: COMMANDS.readTranscript,
-  readTurn: COMMANDS.readTurn,
-  stopTurn: COMMANDS.stopTurn,
 } as const;
 
 type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
@@ -409,21 +394,13 @@ export function readTranscript(
   return call<TranscriptTurn[]>(COMMANDS.readTranscript, { memberId, beforeTurnId, limit });
 }
 
-/**
- * #459: makes the agent window of a member, or focuses it when it exists.
- * The main window only.
- */
-export async function openAgentWindow(memberId: MemberId): Promise<void> {
-  await call<null>(COMMANDS.openAgentWindow, { memberId });
-}
-
-/** #459: the header of the agent window, the member and its room. */
+/** An agent and its room (docs/design-agent-view.md, section 4.1). */
 export function getAgent(memberId: MemberId): Promise<AgentHeader> {
   return call<AgentHeader>(COMMANDS.getAgent, { memberId });
 }
 
 /**
- * #459: one turn of a member with only the rows with `idx > afterIdx` (each
+ * One turn of a member with only the rows with `idx > afterIdx` (each
  * row when `afterIdx` is `null`).
  */
 export function readTurn(

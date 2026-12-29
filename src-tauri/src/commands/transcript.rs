@@ -1,38 +1,43 @@
-//! The transcript drawer (`docs/design-m3.md`, section 13.1; PRD 11.5). The
-//! command reads the store.
+//! The history of an agent for the view "Agents" of a room (PRD 11.5;
+//! `docs/design-agent-view.md`, section 4.1; `docs/design-m3.md`, section
+//! 13.1). Each command reads the store.
 
-use tauri::{Runtime, State, Webview};
+use tauri::State;
 
-use super::agent_window::check_caller;
 use super::support::{ready, store_error};
 use crate::error::{CommandError, ErrorKind};
-use crate::model::{MemberId, TranscriptEvent, TranscriptTurn, TurnEventKind, TurnId};
+use crate::model::{
+    AgentHeader, Member, MemberId, MemberKind, MemberView, TranscriptEvent, TranscriptTurn,
+    TurnEventKind, TurnId,
+};
 use crate::state::{Core, CoreState};
 use crate::store::{StoreError, TurnCursor, TurnEventRow, TurnPage};
 
 /// The most turns of one page.
 pub const TRANSCRIPT_PAGE_LIMIT: u32 = 50;
 
+/// The error text of a member that is not an agent of a room that exists.
+pub const NOT_AN_AGENT: &str = "this member is not an agent of a room";
+
 /// The last turns of a member before `before_turn_id`, newest last.
-///
-/// #459 (`docs/design-agent-view.md`, section 3.2): an agent window reads
-/// only the transcript of its own member (`check_window`).
 ///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
 #[tauri::command]
-pub async fn read_transcript<R: Runtime>(
-    webview: Webview<R>,
+pub async fn read_transcript(
     core: State<'_, CoreState>,
     member_id: MemberId,
     before_turn_id: Option<TurnId>,
     limit: Option<u32>,
 ) -> Result<Vec<TranscriptTurn>, CommandError> {
-    const COMMAND: &str = "read_transcript";
-    let core = ready(&core, COMMAND).await?;
-    check_caller(&webview, COMMAND, &member_id)?;
-    read_transcript_with(&core, member_id, before_turn_id, limit).await
+    read_transcript_with(
+        &*ready(&core, "read_transcript").await?,
+        member_id,
+        before_turn_id,
+        limit,
+    )
+    .await
 }
 
 /// The body of [`read_transcript`]. At most [`TRANSCRIPT_PAGE_LIMIT`] turns.
@@ -63,7 +68,7 @@ pub async fn read_transcript_with(
 }
 
 /// #490: the most bytes of a tool result in the rows of [`read_transcript`]
-/// and of `read_turn`. A page holds up to 50 turns with each of their rows,
+/// and of [`read_turn`]. A page holds up to 50 turns with each of their rows,
 /// and a stored result can have 256 KiB. A longer result has its first part,
 /// a line with the count of the missing bytes, and `cut_bytes`.
 /// [`read_turn_row`] gives the whole result.
@@ -72,7 +77,7 @@ pub const RESULT_PREVIEW_BYTES: usize = 16 * 1024;
 /// The view of one row for a page: a long tool result is cut to
 /// [`RESULT_PREVIEW_BYTES`]. The supervisor redacted the stored text, so the
 /// cut can only split the mark of a token, never a token.
-pub(super) fn transcript_event(mut row: TurnEventRow) -> TranscriptEvent {
+fn transcript_event(mut row: TurnEventRow) -> TranscriptEvent {
     let mut cut_bytes = None;
     if row.kind == TurnEventKind::ToolResult
         && let Some(serde_json::Value::String(summary)) = row.payload.get_mut("summary")
@@ -158,7 +163,7 @@ pub async fn read_turn_row_with(
 }
 
 /// The view of one turn page of the store.
-pub(super) fn transcript_turn(page: TurnPage<TranscriptEvent>) -> TranscriptTurn {
+fn transcript_turn(page: TurnPage<TranscriptEvent>) -> TranscriptTurn {
     let TurnPage {
         turn,
         session_start,
@@ -177,4 +182,152 @@ pub(super) fn transcript_turn(page: TurnPage<TranscriptEvent>) -> TranscriptTurn
         events,
         session_start,
     }
+}
+
+/// The member row of an agent of a room that exists, also a removed agent
+/// (its history stays). The moderator is an agent.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]: `invalid` for each other member.
+pub async fn agent_member_with(
+    core: &Core,
+    command: &'static str,
+    member_id: &MemberId,
+) -> Result<Member, CommandError> {
+    let member = core
+        .store()
+        .member(member_id)
+        .await
+        .map_err(|error| store_error(command, error))?;
+    match member {
+        Some(member) if member.kind == MemberKind::Agent => Ok(member),
+        _ => {
+            tracing::debug!(command, member = %member_id, "not an agent");
+            Err(CommandError::new(ErrorKind::Invalid, NOT_AN_AGENT))
+        }
+    }
+}
+
+/// The agent and its room (`docs/design-agent-view.md`, section 4.1).
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn get_agent(
+    core: State<'_, CoreState>,
+    member_id: MemberId,
+) -> Result<AgentHeader, CommandError> {
+    get_agent_with(&*ready(&core, "get_agent").await?, member_id).await
+}
+
+/// The body of [`get_agent`]. The room, its members and their pending counts
+/// come from one read transaction (`Store::room_snapshot`).
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]: `invalid` when the member is not an agent of
+/// a room that exists.
+pub async fn get_agent_with(core: &Core, member_id: MemberId) -> Result<AgentHeader, CommandError> {
+    const COMMAND: &str = "get_agent";
+    tracing::debug!(command = COMMAND, member = %member_id, "command");
+    let member = agent_member_with(core, COMMAND, &member_id).await?;
+    let snapshot = core
+        .store()
+        .room_snapshot(&member.room_id)
+        .await
+        .map_err(|error| store_error(COMMAND, error))?;
+    let Some(rows) = snapshot else {
+        return Err(CommandError::new(ErrorKind::Invalid, NOT_AN_AGENT));
+    };
+    // The row of the snapshot: the same point in time as the room.
+    let Some(member) = rows.members.iter().find(|row| row.id == member_id) else {
+        return Err(CommandError::new(ErrorKind::Invalid, NOT_AN_AGENT));
+    };
+    let pending = rows
+        .pending
+        .iter()
+        .find_map(|(id, count)| (*id == member_id).then_some(*count))
+        .unwrap_or(0);
+    Ok(AgentHeader {
+        member: MemberView::from_member(member, pending),
+        room_id: rows.room.id,
+        room_name: rows.room.name,
+        room_state: rows.room.state,
+    })
+}
+
+/// One turn of `member_id` with only the rows with `idx > after_idx` (each
+/// row when `None`; `docs/design-agent-view.md`, section 4.1).
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn read_turn(
+    core: State<'_, CoreState>,
+    member_id: MemberId,
+    turn_id: TurnId,
+    after_idx: Option<u32>,
+) -> Result<TranscriptTurn, CommandError> {
+    read_turn_with(
+        &*ready(&core, "read_turn").await?,
+        member_id,
+        turn_id,
+        after_idx,
+    )
+    .await
+}
+
+/// The error text of a turn that is not a turn of the member, or that the
+/// supervisor did not write yet.
+pub const NO_SUCH_TURN: &str = "this turn is not a turn of this agent";
+
+/// The body of [`read_turn`].
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]: `invalid` when the turn row is not a turn of
+/// the member (also when it is not written yet).
+pub async fn read_turn_with(
+    core: &Core,
+    member_id: MemberId,
+    turn_id: TurnId,
+    after_idx: Option<u32>,
+) -> Result<TranscriptTurn, CommandError> {
+    const COMMAND: &str = "read_turn";
+    tracing::debug!(command = COMMAND, member = %member_id, turn = %turn_id, "command");
+    // `idx > after_idx`. No row has the index `u32::MAX + 1`, so a cursor
+    // at `u32::MAX` gives no row.
+    let (from_idx, to_idx) = match after_idx {
+        None => (0, None),
+        Some(after) => match after.checked_add(1) {
+            Some(from) => (from, None),
+            None => (0, Some(0)),
+        },
+    };
+    let pages = core
+        .store()
+        .turns_map(
+            &member_id,
+            &TurnCursor::At(turn_id),
+            1,
+            from_idx,
+            to_idx,
+            transcript_event,
+        )
+        .await
+        .map_err(|error| match error {
+            StoreError::NotFound(detail) => {
+                tracing::debug!(command = COMMAND, %detail, "no such turn");
+                CommandError::new(ErrorKind::Invalid, NO_SUCH_TURN)
+            }
+            other => store_error(COMMAND, other),
+        })?;
+    pages
+        .into_iter()
+        .next()
+        .map(transcript_turn)
+        .ok_or_else(|| CommandError::new(ErrorKind::Invalid, NO_SUCH_TURN))
 }

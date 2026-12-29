@@ -3018,7 +3018,7 @@ fn kinds(activity: &[ActivityEvent]) -> Vec<ActivityKind> {
 /// no activity event, also when the text deltas cut it in parts. The
 /// supervisor redacts with `BusEndpoints::redact`: a token path in the
 /// token format, and each live token of the bus also with no path. Normal
-/// paths with `/mcp/` do not change. The drawer and the export read these
+/// paths with `/mcp/` do not change. The agent view and the export read these
 /// rows. Issue #425: the moderator of the room starts at the same time as
 /// `a`, so the test bus can give either one its first token. The test thus
 /// reads the token of `a` after the start, and only then gives `a` the

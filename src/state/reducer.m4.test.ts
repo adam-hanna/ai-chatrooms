@@ -16,7 +16,6 @@ import {
   roomDeleted,
   snapshot,
   summary,
-  turns,
 } from "./testing";
 
 const OTHER_ID = "room-2";
@@ -25,7 +24,7 @@ function run(state: UiState, ...actions: Action[]): UiState {
   return actions.reduce(reduce, state);
 }
 
-/** Two rooms; the room `ROOM_ID` shows with its messages, members, requests and a transcript. */
+/** Two rooms; the room `ROOM_ID` shows with its messages, members and requests. */
 function twoRooms(): UiState {
   return run(
     initialState,
@@ -36,8 +35,6 @@ function twoRooms(): UiState {
     { type: "snapshot", snapshot: snapshot(), messages: messages(1, 3), events: [] },
     { type: "event", event: approvalChanged(approval("a")) },
     { type: "event", event: approvalChanged(approval("b", { roomId: OTHER_ID })) },
-    { type: "openTranscript", memberId: "impl" },
-    { type: "transcript", memberId: "impl", turns: turns(1, 2), fromStart: true, older: false },
   );
 }
 
@@ -46,14 +43,12 @@ describe("room://deleted", () => {
     const before = twoRooms();
     expect(before.activeRoomId).toBe(ROOM_ID);
     expect(before.room).not.toBeNull();
-    expect(before.transcript).not.toBeNull();
     const state = reduce(before, { type: "event", event: roomDeleted(ROOM_ID) });
     expect(Object.keys(state.rooms)).toEqual([OTHER_ID]);
     expect(state.lastSeqs[ROOM_ID]).toBeUndefined();
     expect(state.approvals.map((item) => item.id)).toEqual(["b"]);
     expect(state.activeRoomId).toBe(OTHER_ID);
     expect(state.room).toBeNull();
-    expect(state.transcript).toBeNull();
     expect(state.view).toBe("room");
   });
 
@@ -65,7 +60,6 @@ describe("room://deleted", () => {
     expect(state.approvals.map((item) => item.id)).toEqual(["a"]);
     expect(state.activeRoomId).toBe(ROOM_ID);
     expect(state.room).toBe(before.room);
-    expect(state.transcript).toBe(before.transcript);
   });
 
   test("the last room goes: the New room wizard opens", () => {

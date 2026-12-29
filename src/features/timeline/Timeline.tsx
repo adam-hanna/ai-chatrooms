@@ -90,6 +90,11 @@ export const TIMELINE_ERROR_TEXT =
 type TimelineProps = {
   messages: MessageView[];
   members: Record<string, MemberView>;
+  /**
+   * The timeline is on the screen. `false`: the room shows the view "Agents",
+   * and the timeline keeps the place of the reader. Default `true`.
+   */
+  active?: boolean;
   /** Reads the page before the first message (design 8.4). Rejects with a `CoreError`. */
   onLoadOlder?: () => Promise<void>;
   /** `true` when the core has messages before the first one in `messages`. */
@@ -283,6 +288,20 @@ function TimelineView(props: TimelineProps): JSX.Element {
   // human uses the button.
   const autoLoad = useRef<() => void>(() => undefined);
   const [seenSeq, setSeenSeq] = useState(lastSeq);
+  // While the room shows the view "Agents", nobody sees a new message: the
+  // timeline does not go to its end then, and the message stays "new"
+  // (docs/design-agent-view.md, section 3.1).
+  const active = props.active !== false;
+  const activeRef = useRef(active);
+  const seenRef = useRef(seenSeq);
+  useLayoutEffect(() => {
+    activeRef.current = active;
+    seenRef.current = seenSeq;
+  }, [active, seenSeq]);
+  const canFollow = useCallback(
+    () => stick.current && (activeRef.current || lastSeqRef.current <= seenRef.current),
+    [],
+  );
   const unseen = atBottom ? 0 : countOwnedByOthersAfter(messages, seenSeq, members);
 
   const onScroll = useCallback(() => {
@@ -298,7 +317,7 @@ function TimelineView(props: TimelineProps): JSX.Element {
     stick.current = bottom;
     anchor.current = findAnchor(element);
     setAtBottom(bottom);
-    if (bottom) {
+    if (bottom && activeRef.current) {
       setSeenSeq(lastSeqRef.current);
     }
   }, []);
@@ -316,7 +335,7 @@ function TimelineView(props: TimelineProps): JSX.Element {
   }, [atBottom, windowStart, shown]);
 
   // `seen` changes the height of rows (Markdown in place of plain text): keep the view.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: run also after a row gets its Markdown.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: run also after a row gets its Markdown, and when the timeline shows again.
   useLayoutEffect(() => {
     const element = scroller.current;
     if (element === null) {
@@ -335,7 +354,7 @@ function TimelineView(props: TimelineProps): JSX.Element {
     if (targetElement !== null) {
       scrollToMessage(element, targetElement);
       targetElement.focus({ preventScroll: true });
-    } else if (sentByHuman || (stick.current && !keepAnchor.current)) {
+    } else if ((sentByHuman && active) || (canFollow() && !keepAnchor.current)) {
       element.scrollTop = element.scrollHeight;
     } else if (anchor.current !== null && !restoreAnchor(element, anchor.current)) {
       // The message of the view left `messages`. After a change of the
@@ -352,10 +371,10 @@ function TimelineView(props: TimelineProps): JSX.Element {
     stick.current = isAtBottom(element);
     anchor.current = findAnchor(element);
     setAtBottom(stick.current);
-    if (stick.current) {
+    if (stick.current && active) {
       setSeenSeq(lastSeqRef.current);
     }
-  }, [shown, members, seen, shownEvents, room.closeProposal, room.state]);
+  }, [shown, members, seen, shownEvents, room.closeProposal, room.state, active, canFollow]);
 
   // Each row that comes near the view gets its Markdown (a margin of one view
   // above and below). jsdom has no IntersectionObserver: there only the last
@@ -427,13 +446,13 @@ function TimelineView(props: TimelineProps): JSX.Element {
       return;
     }
     const observer = new ResizeObserver(() => {
-      if (stick.current) {
+      if (canFollow()) {
         element.scrollTop = element.scrollHeight;
       }
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [canFollow]);
 
   // The live region: new messages from others, and new failed deliveries.
   // The filters do not change what it says.

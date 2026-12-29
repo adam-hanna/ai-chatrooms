@@ -1,6 +1,8 @@
-# Engineering design: the agent output window and the moderator control (#459)
+# Engineering design: the agent view and the moderator control (#459, #489)
 
-This document fixes the contracts for issue #459: a window that shows the full output history of each agent (R1), a bus tool with which the moderator reads the turns of an agent (R2), and the bus tools with which the moderator controls each agent (R3). It adds to `docs/design.md` and to the designs of M2 to M5. They stay valid where this document does not change them. Section 10 names each rule that this document changes.
+This document fixes the contracts for issue #459: a view that shows the full output history of each agent (R1), a bus tool with which the moderator reads the turns of an agent (R2), and the bus tools with which the moderator controls each agent (R3). It adds to `docs/design.md` and to the designs of M2 to M5. They stay valid where this document does not change them. Section 10 names each rule that this document changes.
+
+**Owner decision of 28 December 2026 (issue #489).** The first version showed the history in a separate OS window for each agent and in a transcript drawer. Both are gone. The history is now a view in the room, "Agents", next to the view "Chat". It shows one agent at a time, and it shows each text in full. Sections 3 and 4 describe this view. Section 12 keeps the plan of issues 1 to 5 as a record: where it names the window or the drawer, sections 3 and 4 replace it.
 
 Rules for a reader who builds from this document:
 
@@ -12,7 +14,7 @@ Rules for a reader who builds from this document:
 
 | # | Requirement (owner, 24 December 2026) | Section |
 | --- | --- | --- |
-| R1 | The user gets a window with the full output history of each agent, as close as practical to the terminal of the CLI: streamed text, tool calls with input and result, live while a turn runs | 3, 4 |
+| R1 | The user sees the full output history of each agent: streamed text, tool calls with input and result, live while a turn runs. From 28 December 2026 (#489): in the room, with a select for the agent, with the look of the chat and each text in full | 3, 4 |
 | R2 | The moderator can see what another agent does: a bus tool that reads the turns of an agent | 5 |
 | R3 | The moderator has full control of each agent: stop it in a turn, compact it (with optional keep text), restart it with handoff, and the like | 6 |
 
@@ -24,11 +26,11 @@ Out of scope: external members (deferred, PRD 6.5), a search over the store (sec
 
 | # | Question | Answer | Reason |
 | --- | --- | --- | --- |
-| A1 | Separate OS window or a view in the main window | A separate window: a second Tauri webview window, one for each agent | The owner asked for a window. Two agents can show side by side, as two terminals. No blocking reason exists. The cost is in section 3.5 |
-| A2 | The drawer | Keep the drawer. It gets the button "Open in window". The window and the drawer use the same row components | The drawer is a quick look from the room, and its tests stay. A later issue can retire it after the owner used the window |
+| A1 | Separate OS window or a view in the main window | A view in the room (owner decision of 28 December 2026, #489). It replaces the separate window of the first version | The owner used the window and wants the output in the place of the chat |
+| A2 | The drawer | Removed (owner decision of 28 December 2026, #489). The button of a member card opens the view with that agent | One place for the output of an agent |
 | A3 | How the history loads | The existing `read_transcript` pages (50 turns, newest last), and one new command `read_turn` for the rows of one turn after an index. `member://activity`, `member://changed` and `core://resync` are the signals to read again. No new event | The store stays the one source. The supervisor writes each row before it sends the activity of that row (`supervisor/actor/mod.rs`, `row` then `emit`) |
 | A4 | Search | Out of the first version | The store has no text index. A scan of `turn_events.payload_json` is possible later |
-| A5 | Long histories | No virtual list library. The window keeps the window of turns and rows of the drawer (`MAX_SHOWN_TURNS`, `ROW_STEP`, folds with no elements until they open) | A new UI library can add a `<style>` element, which the CSP of the bundle refuses (`AGENTS.md`) |
+| A5 | Long histories | No virtual list library. The page holds whole rows from a start row to the newest one, by the size of their text (section 4.4). It never cuts a text (owner decision of 28 December 2026, #489) | A new UI library can add a `<style>` element, which the CSP of the bundle refuses (`AGENTS.md`). A cut hides what the owner looks for |
 | A6 | Name of the read tool | `read_turns`, moderator only | One answer within the size rule of `read_log` (issue #415) |
 | A7 | Tool inputs and results in `read_turns` | Each one is included, cut by field: 1 KiB of JSON for `detail: "brief"` (the default), 16 KiB for `"full"` | The moderator sees what the agent did with a small context cost, and asks for more when it needs it |
 | A8 | The control tools | `stop_turn(member)`, `compact(member, keep?)`, `restart(member)`. They replace `request_compact` | The three actions that the owner named. Section 6.1 gives each other action and why it is out |
@@ -38,69 +40,48 @@ Out of scope: external members (deferred, PRD 6.5), a search over the store (sec
 | A12 | Schema | One marker migration with no schema change (section 9) | The new room event `moderator_control` is a row that an older build cannot read. The pattern of issue #447 |
 | A13 | The keep text of the moderator | Only as the labelled `[keep]` block of the next turn input, on each driver. It never goes into the compaction call | Text that a moderator writes is data. The turn input frames it with the random marker and names the moderator (section 6.4) |
 
-## 3. The agent output window (R1)
+## 3. The view "Agents" (R1)
 
-### 3.1 The window
+Owner decision of 28 December 2026 (#489).
 
-- The core makes the window. The UI calls `open_agent_window { memberId }` (new). It is an `async` command, and it holds no lock while `WebviewWindowBuilder::build` waits for the main thread: a synchronous command deadlocks on Windows (docs of `WebviewWindowBuilder::new`, Tauri 2.13.0). It makes a `WebviewWindow` with the label `agent-<member id>` and the URL `WebviewUrl::App("index.html")`, or focuses the window with that label when it exists. The webview gets no permission to make a window. The member must be an agent of a room that exists, also a removed one (its history stays). Each other member gives `invalid`.
-- One window for each member, at most. There is no fixed count limit: each window is a choice of the user. Tauri accepts the label (`is_label_valid`: alphanumeric characters, `-`, `/`, `:`, `_`).
-- The title is `<member name> · <productName>`. A member name matches `[a-z0-9-]{1,24}` (`hub/validate.rs`, `check_agent_name`, also the moderator), so no character can change the order of the title.
-- The size is 900 × 700, the smallest size is 480 × 320. The app does not keep the position or the open windows for the next start (proposed).
-- `src/main.tsx` reads the label of its own window with `getCurrentWebviewWindow().label`. It reads `window.__TAURI_INTERNALS__.metadata` and calls no command. The label `main` renders `App`. A label that starts with `agent-` renders `AgentWindow` (`src/features/agentWindow/`) with the member ID after the prefix. Each other label renders an error text.
-- The window is read-only, with one control: Stop turn (the human's `stop_turn`). Each other control stays in the main window.
+### 3.1 The switch and the two views
 
-### 3.2 Commands and capabilities
+- The middle of the room has a switch with two views: **Chat** (the timeline and the composer) and **Agents**. The switch is a group of two buttons with `aria-pressed`. The room starts with Chat.
+- Both views stay in the page while the room is open. They lie in the same grid cell. The view that does not show has the attribute `hidden`, and `room.css` gives it `visibility: hidden` in place of `display: none`: so it keeps its layout and its scroll position, and it takes no focus. Thus the place in the chat, the draft in the composer, the selected agent and the place in its history stay. The view "Agents" starts at its first open: before that it makes no read.
+- The room head, the room controls, the gate banners, the approvals tray and the members panel show in both views.
+- **What the chat has while Agents shows.** The button Chat has the count of the new messages ("2 new"), the count of the messages that wait for a decision ("1 waiting") and a sign for an open close proposal ("close proposed"). Each one has its full words in a title and for a screen reader, and a polite live region says them. The core sends no desktop notice while the main window has the focus (`docs/design-m4.md`, section 10.1), so this button is the replacement of that notice.
+- **No message is read while the chat is behind Agents.** `RoomView` tells the controller which view shows (`setChatShown`), and the controller calls `mark_room_read` only while the chat shows (`docs/design-m2.md`, section 11.3). The hidden timeline does not go to its end for a new message. When Chat shows again, the messages are read, the place of the reader is the same, and "N new messages below" goes to the new ones.
+- A button "Transcript" on each member card shows Agents with that agent and moves the focus to the select. "Message this agent" shows Chat, puts `@name` into the draft and moves the focus to the composer.
+- The view exists only while its room is open. A change of the room or a start of the app begins with Chat again.
 
-`build.rs` grants each command of `command_list.rs` to the main window only (`capabilities/commands.json`, `"windows": ["main"]`). The agent window gets a second, short list:
+### 3.2 The select
 
-```rust
-// src-tauri/src/command_list.rs: a second macro after command_list! (new)
-agent_window_commands! {
-    get_agent,
-    read_room_events,
-    read_transcript,
-    read_turn,
-    stop_turn,
-}
-```
+- The head of the view has a native `<select>` with the label "Agent", so the keyboard and a screen reader work as in each other form of the app. Each option has the name and the state of the agent, for example `impl · Working`. The moderator is the first option, with "(moderator)". The other agents have the order of the members panel.
+- A removed agent that has turns is in the list after the others, with "(removed)". The view finds them with one `read_transcript(memberId, null, 1)` for each removed agent. When that read fails, the agent stays in the list. An agent that is removed while it is selected stays selected, and the view says "This agent was removed."
+- With no selection, the view shows the first option, and that agent becomes the selection. So the view does not change to a moderator that the human adds later.
+- "Message this agent" and "Stop turn" (only while a turn runs) are next to the select. "Stop turn" is the `stop_turn` of the human. An error shows below the head. When the turn ends while "Stop turn" has the focus, the focus moves to "Message this agent".
+- A change of the agent starts a new history: its place starts at the newest row.
 
-Issue 5 (d) adds `read_room_events`. Its window check is by room, not by member: for a label `agent-<X>`, the core reads the member row of X, and refuses each `roomId` other than the room of X with `invalid` (`commands/moderation.rs`, `check_room_window`, the text `OTHER_ROOM`). A label that is not a valid member ID gets `UNKNOWN_WINDOW`, as for the other commands. The agent window thus also reads the room events of its own room: each event kind of the timeline, not only those of its member (the UI keeps only the marks of section 4.2). A room event holds no message body and no keep text. It holds IDs, counts and app texts, and `earlier_moderator_replaced` also holds the worktree path and the branch of the old moderator. The window can already get each room event through `room://event`, so the read adds no new kind of data.
+### 3.3 Commands, events and the close of the app
 
-- `build.rs` defines the macro, checks that each name is also in `COMMANDS`, and writes `capabilities/agent-commands.json` with `"windows": ["agent-*"]` and the `allow-<command>` permission of each name. `.gitignore` gets its line, as for `commands.json`. A capability accepts a glob in `windows`, and the ACL matches the label at each call, so a window that the app makes later is covered (`acl/capability.rs`, `ipc/authority.rs`).
-- `capabilities/agent.json` (new, committed) holds the permissions that are not app commands: `core:event:allow-listen` and `core:event:allow-unlisten`, for `"windows": ["agent-*"]`.
-- `tauri.conf.json`: `"capabilities": ["commands", "main", "agent-commands", "agent"]`.
-- `commands.rs` defines the macro as `AGENT_WINDOW_COMMAND_NAMES`. A frontend test compares it with `AGENT_WINDOW_COMMANDS` of `src/core/commands.ts`, with the format rule of the main list.
-- `tests/tauri_hardening.rs` fixes the permission list of the agent window, as it fixes the list of the main window. `tests/ipc.rs` refuses an app command in `agent.json`.
-- **The window check.** Each command of the list takes the calling `tauri::Webview`. For a label `agent-<X>`, it refuses each `memberId` other than X with `invalid`. The main window has no such limit. So the agent window of one member reads and stops only that member.
+- The app has one window, `main`. `build.rs` grants each command of `command_list.rs` to it (`capabilities/commands.json`), and `capabilities/main.json` holds its other permissions. No command, no capability and no permission exists for a second window, and no command checks the label of its window.
+- The history listens to `member://activity`, `member://changed`, `core://resync`, `room://deleted` and `room://event`. It ignores each event of another member or room. It has its own small store in `src/features/agentView/`, with its own reducer, and its own listeners. It follows the rules of `docs/design.md`, section 8.2: listen first, then read; hold the events that come during a read (`EventGate` of `src/state/gate.ts`); read again at `core://resync`. It exists only for the selected agent.
+- While Chat shows, the history of the selected agent reads on, and the page does not change. The page takes the new state when Agents shows again.
+- The provider-name test of `src/core/providerNames.test.ts` scans `src/features/**`, so it also covers the view.
+- A close of the main window ends the app: it is the only window, and Tauri asks for the exit when the last window closes (`RunEvent::ExitRequested`). `lib.rs` runs `Core::shutdown` for each event that `ends_core` names: `ExitRequested` and `Exit`. `tests/agent_view.rs` closes the main window and asks `ends_core` for each event.
 
-A webview with a script of an attacker can thus read the transcript of its own member and stop its turn. It cannot post, answer an approval, trust a repository, export, or call a command for another member. It can listen to each event of the app, because `core:event:allow-listen` has no scope by event name. Thus it can read each `member://activity` (the live text of each agent) and each `message://appended` (the body of each message) of each room.
+### 3.4 Access
 
-### 3.3 Events in two windows
+- The switch, the select, each "Collapse" button and "Jump to newest" are native controls with a name. The box of the history has the name "History of <agent>" and takes the focus, so that the keyboard can scroll it.
+- Each turn is an `article` with a name.
+- The live text has `aria-live="off"`. One polite status line says only "A new turn started." and "The turn ended.", so a fast turn does not flood a screen reader.
 
-The app sends each event with `AppHandle::emit` (`events.rs`), never with `emit_to`. Tauri runs the event script in each webview that has a listener for that event name, also in a webview that the app made later. The agent window listens to `member://activity`, `member://changed`, `room://changed`, `core://resync`, `room://deleted` and (issue 5 (d)) `room://event`, and ignores each event of another member or room. The event sink of `events.rs` does not change.
-
-The UI state of the agent window is its own small store in `src/features/agentWindow/`, with its own reducer. It follows the rules of `docs/design.md`, section 8.2: listen first, then read; hold the events that come during a read (`EventGate` of `src/state/gate.ts`); read again at `core://resync`. The two webviews share no state: each one reads the core. The provider-name test of `src/core/providerNames.test.ts` scans `src/features/**`, so it also covers the window.
-
-### 3.4 Lifetime
-
-- Today the app exits when its last window closes: `RunEvent::ExitRequested { code: None }` comes only then. With an agent window open, a close of the main window does not end the app, and the agents run on with no main UI. Thus `lib.rs` calls `app.exit(0)` at `WindowEvent::CloseRequested` of the main window (proposed). `ExitRequested` and `Exit` follow, and `lib.rs` already runs `Core::shutdown` for both. The agent windows close with the app.
-- A close of an agent window changes nothing in the core.
-- A removed member keeps its window: the header says "This agent was removed." At `room://deleted` of its room, the window shows "The room of this agent is deleted." and reads nothing more. The user closes it.
-
-### 3.5 The cost of a separate window
-
-- Each window is a webview with its own web content process. **Not verified:** the memory of one more WKWebView with this bundle (an estimate is tens of MB).
-- The event sink runs each event in each webview that listens to that event name. Activity events come at most each 50 ms (`ACTIVITY_JOIN`) for each running member.
-- The bundle loads two times: the agent window loads the same `index.html` and the same scripts.
-- The capability work of section 3.2 and its tests.
-- The CSP: the tauri protocol serves each HTML of `WebviewUrl::App` with the CSP of the bundle, in each window. A desktop dev run loads Vite directly and sets no CSP (source of Tauri 2.13.0, not run), so only `pnpm bundle` tests the CSP of the window.
-
-## 4. The history in the window
+## 4. The history in the view
 
 ### 4.1 Commands
 
 ```rust
-/// The header of the agent window (new).
+/// The answer of `get_agent`: an agent and its room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -111,51 +92,67 @@ pub struct AgentHeader {
     pub room_state: RoomState,
 }
 
-// `TranscriptTurn` (model/view.rs) gets one field (new):
+// `TranscriptTurn` (model/view.rs):
     /// `true` when this turn is the first turn of its session row.
     #[serde(default)]
     pub session_start: bool,
 ```
 
-| Command | Arguments | Answer | Window |
-| --- | --- | --- | --- |
-| `open_agent_window` (new) | `memberId` | `()` | main |
-| `get_agent` (new) | `memberId` | `AgentHeader` | both |
-| `read_turn` (new) | `memberId`, `turnId`, `afterIdx: number \| null` | `TranscriptTurn` with only the rows with `idx > afterIdx` (each row when `null`). `NotFound` gives `invalid` when the turn row is not written yet | both |
-| `read_transcript` | as today | as today, with `sessionStart` | both |
-| `stop_turn` | as today | as today | both |
-| `read_room_events` (issue 5 (d)) | as today | as today | both (the agent window: only the room of its member) |
+| Command | Arguments | Answer |
+| --- | --- | --- |
+| `get_agent` | `memberId` | `AgentHeader`. A member that is not an agent gives `invalid`. A removed agent has an answer |
+| `read_turn` | `memberId`, `turnId`, `afterIdx: number \| null` | `TranscriptTurn` with only the rows with `idx > afterIdx` (each row when `null`). `NotFound` gives `invalid` when the turn row is not written yet |
+| `read_transcript` | `memberId`, `before`, `limit` | The turns before a turn, newest last, at most 50, with `sessionStart` |
+| `read_turn_row` | `memberId`, `turnId`, `idx` | #490: one whole row (`TranscriptEvent`), for a row with `cutBytes` (section 4.6). `invalid` when the agent has no such row |
+| `read_room_events` | `roomId`, `beforeId`, `afterId`, `limit` | The room events, for the marks of section 4.2 |
+| `stop_turn` | `memberId` | `()` |
 
 ### 4.2 Paging, order and live follow
 
-- The order is the order of a terminal: the oldest turn at the top, the newest row at the bottom.
-- At the open: `get_agent`, then `read_transcript(memberId, null, 50)`. "Load older turns" at the top reads the page before the first turn, as the drawer does.
+- The order is the order of the chat: the oldest turn at the top, the newest row at the bottom.
+- At the open: `get_agent`, then `read_transcript(memberId, null, 50)`. The page before the first turn loads when the reader comes near the top of the loaded rows. The button "Load older turns" at the top does the same. After a failed read, only the button reads again.
 - **The signals.** `member://activity` is lossy: its lane drops its oldest event when it is full (`events.rs`, `CAPACITY.activity`). A permission row comes with a state change, and a steered row comes with no signal of its own. Thus:
-  - At each `member://activity` of the member with the kind `tool_call`, `tool_result`, `error` or `turn_completed`, the window calls `read_turn(memberId, turnId, lastIdx)` for that turn.
-  - At each `turn_started` activity, at `core://resync`, and at a `member://changed` of the member as the rule below says, the window reads the newest page `read_transcript(memberId, null, FOLLOW_PAGE)` (`FOLLOW_PAGE = 5`). It merges the page by turn ID: a turn that it has is replaced, a new turn is added at the end. Then it calls `read_turn` for the newest turn when that turn has no `endedAt`. The rule for `member://changed` (review of PR #470): when the newest turn of the window has no `endedAt`, the window reads only the new rows of that turn with `read_turn`, and then the newest page if that turn has ended and the member is still in a turn state. When no turn runs, it reads the newest page only if the member state changed or the member is in a turn state (`starting`, `running`, `needs_approval`, `compacting`). A change of only the pending count or the context reads nothing. No turn is lost: each new turn changes the member state, and `core://resync` follows a lost event.
+  - At each `member://activity` of the member with the kind `tool_call`, `tool_result`, `error` or `turn_completed`, the view calls `read_turn(memberId, turnId, lastIdx)` for that turn.
+  - At each `turn_started` activity, at `core://resync`, and at a `member://changed` of the member as the rule below says, the view reads the newest page `read_transcript(memberId, null, FOLLOW_PAGE)` (`FOLLOW_PAGE = 5`). It merges the page by turn ID: a turn that it has is replaced, a new turn is added at the end. Then it calls `read_turn` for the newest turn when that turn has no `endedAt`. The rule for `member://changed` (review of PR #470): when the newest turn of the view has no `endedAt`, the view reads only the new rows of that turn with `read_turn`, and then the newest page if that turn has ended and the member is still in a turn state. When no turn runs, it reads the newest page only if the member state changed or the member is in a turn state (`starting`, `running`, `needs_approval`, `compacting`). A change of only the pending count or the context reads nothing. No turn is lost: each new turn changes the member state, and `core://resync` follows a lost event.
   - At most one read runs at a time. A signal during a read starts one more read after it.
   - A steered row thus shows at the next signal of its turn, at the latest at the end of the turn.
-- **Streamed text.** The supervisor writes a `text` row only at the next tool call, tool result, error, plan (issue 5) or end of the turn (`flush_text`), and each of these has an activity after its row. Until then the window shows the text of the `text` activities of the turn as a live tail, with no cut. A read that gives a new `text` row of that turn clears the tail. A lost `text` activity leaves a gap in the tail only until that row is written. Issue 5: a `text` row with `parent` (the text of a subagent) has no activity, and these rules ignore it; the text of a subagent keeps the open text of the agent open. A `plan` row has the activity `plan` (`ActivityKind::Plan`, no text), which seals the tail as each kind other than `text` does, and makes the window read the turn at once (review P2-1 of PR #475).
-- **Follow and jump.** When the view is at the bottom, new rows keep the bottom in view. When the user scrolls up, the view stays, and the button "Jump to newest" shows the count of rows that came. The button scrolls to the bottom and turns follow on again.
+- **Streamed text.** The agent writes its text and its thinking summary (#490) in parts. The supervisor writes the row of a part only at the next tool call, tool result, error, plan (issue 5), text of the other kind or end of the turn (`flush_text`), and each of these has an activity after its row. Until then the view shows the text of the activities as a **live tail**.
+  - An activity of another kind ends the part and seals its tail. A change between `text` and `thinking` is such an end, and it also makes the view read the turn. The sealed tail shows until a read gives its row, so the thinking and the text after it can both show as tails (`liveTails`).
+  - A sealed tail clears when a read gives a new row with its text, or at the end of each read of its turn that started after the seal. The open tail clears when a read gives the row of its part. The late text of that part is then dropped.
+  - A summary with no visible character has no row. Its tail does not show.
+  - A lost activity leaves a gap in the tail only until its row is written. A row that a read gives before the view has the activities of that row can show two times, until the next read (milliseconds).
+  - The tails together hold at most 256 Ki characters (`LIVE_LIMIT`). Above it, the oldest live text leaves the view, and the view says in words how many characters do not show. The stored row shows the whole text.
+  - Issue 5: a `text` row with `parent` (the text of a subagent) has no activity, and these rules ignore it; the text of a subagent keeps the open text of the agent open. A `plan` row has the activity `plan` (`ActivityKind::Plan`, no text), which seals the tail and makes the view read the turn at once (review P2-1 of PR #475).
+- **Follow and jump.** When the view is at the bottom, new rows keep the bottom in view. When the user scrolls up, also by a small step, the view stays: the first row in view keeps its place when a row changes its height, when older rows load and when a block closes. The button "Jump to newest" shows the count of rows that came. The button scrolls to the bottom and turns follow on again.
 - A line "New session" comes before each turn with `sessionStart` (a restart with handoff, Start fresh, a new session after `UnknownSession`, a replace of the moderator).
-- `room://changed` of the room of the member updates `header.roomState` (a pause, a resume, a close).
-- **Marks (issue 5 (d)).** After the header and the first page, the window reads the newest 200 room events of its room (`read_room_events(roomId, null, null, 200)`), then the pages before them (`beforeId`) until the oldest event read is not later than the start of the first loaded turn, at most 5 pages. "Load older turns" reads the older pages again by the same rule. A resync reads the events after the newest one read (`afterId`), at most 5 pages. Each read goes through the `EventGate`. `room://event` of the room adds each new event. The window keeps only the events of its member of the kinds `compacted`, `compaction_failed`, `restarted`, `restart_failed` and `moderator_control`, by `id`; a newer form of an event replaces the older one, but a `compacted` event with `afterTokens` never goes back to `null`. Each mark is a line after the last turn that started at or before the time of the event, with the timeline text (`eventParts`); a mark before the first loaded turn shows only when the list starts with the first turn of the member. A control of the moderator starts with "The moderator": the window knows only its own member.
+- **Marks (issue 5 (d)).** After the header and the first page, the view reads the newest 200 room events of its room (`read_room_events(roomId, null, null, 200)`), then the pages before them (`beforeId`) until the oldest event read is not later than the start of the first loaded turn, at most 5 pages. A load of older turns reads the older pages again by the same rule. A resync reads the events after the newest one read (`afterId`), at most 5 pages. Each read goes through the `EventGate`. `room://event` of the room adds each new event. The view keeps only the events of its member of the kinds `compacted`, `compaction_failed`, `restarted`, `restart_failed` and `moderator_control`, by `id`; a newer form of an event replaces the older one, but a `compacted` event with `afterTokens` never goes back to `null`. Each mark is a line after the last turn that started at or before the time of the event, with the timeline text (`eventParts`); a mark before the first loaded turn shows only when the list starts with the first turn of the member. A control of the moderator starts with "The moderator": the view knows only its own member.
 
 ```ts
-// src/features/agentWindow/state.ts (new)
-export type AgentWindowState = {
+// src/features/agentView/state.ts
+export type HistoryState = {
   memberId: string;
   header: AgentHeader | null;
   /** Oldest first, no duplicate `id`. */
   turns: TranscriptTurn[];
   fromStart: boolean;
-  /** The text of the running turn that has no stored `text` row yet. */
-  liveTail: { turnId: string; text: string } | null;
+  /** The parts of the running turn whose rows the view does not have yet, oldest first. */
+  liveTails: {
+    turnId: string;
+    kind: "text" | "thinking";
+    text: string;
+    /** `activitySeq` at the end of the part, or `null` while the agent writes it. */
+    sealedAt: number | null;
+    /** The count of the first characters that left the view. */
+    skipped: number;
+  }[];
+  /** The count of the ends of a part. */
+  activitySeq: number;
+  /** The part whose last activities are in a stored row. */
+  storedPart: { turnId: string; kind: "text" | "thinking" } | null;
   /** `true`: new rows keep the newest row in view. */
   follow: boolean;
   /** The rows that came while `follow` was false. */
   unseen: number;
-  gone: "removed" | "roomDeleted" | null;
   readError: CoreError | null;
   /** Issue 5 (d): the room events of the member that show as marks, by `id`, oldest first. */
   marks: RoomEventView[];
@@ -163,28 +160,66 @@ export type AgentWindowState = {
 export const FOLLOW_PAGE = 5;
 ```
 
-### 4.3 The terminal look
+### 4.3 The rows
 
-What the stored rows permit, with no knowledge of a provider in the UI:
+Owner decision of 28 December 2026 (#489): the look is the look of the chat, and each text shows in full. No text has a cut, "…", "Show input" or "+N lines". The view has no knowledge of a provider.
 
-- A monospace font, a dark background, and one block for each row with no card frame.
-- A turn starts with one line: the trigger, the state, the time and the usage (`usageText`). The turn input is folded, as in the drawer.
-- A text row shows its full text as text (`boxText`, never markup).
-- A tool call is one line `● <name>(<summary>)`. The summary is the first of these input fields that is a string: `command`, `file_path`, `path`, `pattern`, `url`, `query`; else the first string field; cut to one line of 120 characters. The full input is folded under it. A bus tool keeps its own style.
-- A result shows its first 5 lines under the call (`⎿`), with "+N lines" to unfold the rest of the stored result. A failed result is red.
-- Permission, steered and error rows keep the texts of the drawer.
-- Issue 5 (b): a `plan` row is a list of its steps with a mark for each status (`✓` completed, `◐` in progress, `○` pending; the status also in words for a screen reader), after its explanation. The last plan of a turn is open; each earlier plan of the turn is folded. Each text is cut to 1 024 characters, and at most 50 steps show.
-- Issue 5 (c): a `text` row with `parent` goes under the tool call with that ID, folded ("Subagent text"). When the turn has no such call, it is a row of its own, "Subagent of tool call <ID>", folded. The drawer uses the same rows.
+- A turn starts with one line: the trigger, the state, the time and the usage (`usageText`). The turn input is below it, in full.
+- A text of the agent is a card with the name of the agent, as a message of the chat, with the same safe Markdown component. The live text is the same card with plain text and the label "<name> is writing".
+- A thinking summary (#490) is a block with no card: a dotted line at its side, the muted colour and the label "Thinking (summary) by a model of the vendor". It is open and whole, in its place in the stream. The live summary has the same form and the label "<name> is thinking (summary, by a model of the vendor)", so the text does not change its form when its row comes. It is **not** Markdown: Markdown joins the lines of a paragraph and drops the spaces at the start of a line, and it parses only a finished text. The view shows the text as it is. Only a line that is `**Title**` (the form of Codex) shows as a bold title with no asterisks.
+- A tool call is a block in monospace: the name of the tool, then each field of the input on its own. A string shows with its real line breaks. A field in a list or an object has its path, for example `edits[0].new_string`. An input with more than 200 fields, or more than 6 levels deep, shows as formatted JSON, also in full. A bus tool has the label "Room tool" and its own colour.
+- The spaces, the tabs and the line breaks of each text stay (`white-space: pre-wrap`): an edit can change only an indent. A value of at most 100 characters with no line break shows on the line of its name. A value that starts or ends with white space, or that is only white space, shows in its own box.
+- The result is in the block of its call: "Succeeded" or "Failed", then the output in full. The rest of a result over 16 KiB loads by itself (section 4.6).
+- A `text` row with `parent` (issue 5 (c)) is a card "Subagent" in the block of the tool call with that ID. When the turn has no such call, it is a row of its own, "Subagent of tool call <ID>".
+- A `plan` row (issue 5 (b)) shows its explanation and each step with a mark and the status in words. Each plan of the turn is open.
+- An urgent message, an error and a row that this version cannot read are blocks with their full text. A permission is one line.
+- A block of more than 40 lines or 4,000 characters has a "Collapse" button. It starts open. Its label line stays in view while the block scrolls.
+- **Text only.** Each text from an agent or a tool shows as text, never as markup of the app, and each hidden character shows as `[U+XXXX]` (`visibleText`). The view does not use `boxText` of the approvals tray: that function replaces a long indent or empty lines by a marker, so a file would not show as it is.
+- **A part that the store does not have.** A driver cuts a text above its limit before the store gets it (section 4.5). The view finds the mark of the driver at the end of a text that has the size of a limit of its kind (`LIMITS` in `turnRows.ts`), takes the mark away, and says in words that the end is missing, with its size. When the driver did not store the size, the view says that. A text that only looks like a cut text shows as it is. A new limit of a driver needs one more entry in `LIMITS`; the older entries stay for the older rows.
 
-Not possible from the store: ANSI colours and the widgets of a CLI (spinners, task lists, coloured diffs), the thinking of the model, and command output while it runs (section 4.5).
+**To add a kind of row:** add its form to `Row` and its `case` to `readPiece` in `turnRows.ts`, and its `case` to `RowBody` in `RowItem.tsx`. The type check fails while the last step is missing. The size, the window of rows and the place of the reader need no change.
 
-### 4.4 Search (proposed: out)
+Not possible from the store: ANSI colours and the widgets of a CLI (spinners, coloured diffs), the full thinking of the model (only its summary), and command output while it runs (section 4.5).
 
-No search in the first version. A later issue can add a search of the loaded turns in the window (no core change), or a store scan of the rows of one member.
+### 4.4 The window of the rows
+
+A turn can hold many megabytes of text. The page holds whole rows from a start row to the newest one (`historyWindow.ts`):
+
+- One step is 256 Ki characters of stored text, or 256 rows. The view starts with one step. When the reader comes near the top, one more step shows, and after the first loaded row the next page of turns loads.
+- When the view follows and the page holds more than two steps, the oldest rows leave the page. They stay when the rows after them do not fill the box and the space where older rows come: after a collapse of a very long block, the older rows would else come and go at once. While the reader reads older rows, no row leaves the page.
+- A row is in the page in full, or it is not there. No text is cut.
+- A live text renders only the turn that runs, and in it only the rows whose stored rows changed.
+- The size of a long result counts whole, also before the view has its rest (#490), so a load does not change the window.
+- Each row has `contain: layout paint` (#490). Without it, WebKit goes through each text of the page at each live text.
+
+The numbers of 28 December 2026 are for one turn with 200 tool results of 16 KiB each (3.3 million characters) and a new live text each 50 ms, with the built UI and the CSP of the bundle, in a headless Chromium and in a `WKWebView` with no window, on one Mac with Apple silicon:
+
+| Measure | Chromium | WebKit |
+| --- | --- | --- |
+| Open the agent | 35 ms | 54 ms |
+| One live update, at the newest row (median, max) | 1.3 ms, 6.6 ms | 2 ms, 3 ms |
+| One live update, with each row in the page (median, max) | 5.2 ms, 13 ms | 2 ms, 13 ms |
+| One move up of 3,000 px (median, max) | 0.1 ms, 41 ms | 1 ms, 48 ms |
+| Frames in 5 s of live text (median, 95 %) | 16.7 ms, 18.4 ms, no task over 50 ms | not measured |
+
+The same with #490: 200 tool results, 20 of them with 256 KiB, and a new live thinking text each 50 ms. With each row in the page, the page has 8.2 million characters:
+
+| Measure | Chromium | WebKit |
+| --- | --- | --- |
+| Open the agent | 21 to 41 ms | 50 ms |
+| One live update, at the newest row (median, max) | 3.9 ms, 7 ms | 5 ms, 11 ms |
+| One live update, with each row in the page (median, max) | 5.3 ms, 8.1 ms | 21 ms, 36 ms (91 ms median with no `contain`) |
+| One move up of 3,000 px with the loads (median, max) | 0.9 ms, 33 ms, no task over 50 ms | 3 ms, 186 ms |
+| Changes of the place of the reader by a load | 0 of 20 loads | 0 of 20 loads |
+| One live update of a summary of 100 KiB (median) | 16 ms | 93 ms |
+
+The longest recorded summary has 4 KiB. So `content-visibility` is not necessary.
+
+**Search (proposed: out).** The first version has no search. A later issue can add a search of the loaded turns in the view (no core change), or a store scan of the rows of one member.
 
 ### 4.5 What the store does not hold
 
-The window and `read_turns` show the rows of `turn_events` and the turn rows. These parts of the output of a CLI are not there today:
+The view and `read_turns` show the rows of `turn_events` and the turn rows. These parts of the output of a CLI are not there today:
 
 | Not stored | Where it goes | Source | After issue 5 |
 | --- | --- | --- | --- |
@@ -195,7 +230,7 @@ The window and `read_turns` show the rows of `turn_events` and the turn rows. Th
 | The Codex plan (`turn/plan/updated`) and the joined turn diff (`turn/diff/updated`) | Dropped. The diff of each file is stored: it is in the `fileChange` tool input | `drivers/codex/parser.rs` | The plan is a row (issue 5, (b)). The joined diff stays out: the file diffs are there |
 | The progress of an MCP call (`item/mcpToolCall/progress`) | Dropped | `drivers/codex/parser.rs` | Stays |
 | The text of a Claude Code subagent | Dropped. Its tool calls and results are rows | `drivers/claude/parser.rs`, module documentation | A row, marked as subagent text (issue 5, (c)) |
-| A compaction and a restart | Room events, not rows: the window shows nothing | `RoomEventKind::Compacted`, `Restarted` | Marker lines in the window (issue 5, (d)) |
+| A compaction and a restart | Room events, not rows | `RoomEventKind::Compacted`, `Restarted` | Mark lines in the view (issue 5, (d)) |
 | A command that the Codex sandbox blocked with no request | No tool call exists (#12) | PRD 11.5 | Stays: a vendor limit |
 | The text of a turn after the last written row, when the core crashes | Lost: the joined text is in memory until `flush_text` | `supervisor/actor/mod.rs` | Stays |
 | The reply in progress when the CLI exits in a turn | Lost (#3, #8) | PRD 8.6 | Stays: a vendor limit |
@@ -206,6 +241,21 @@ The window and `read_turns` show the rows of `turn_events` and the turn rows. Th
 | The turns of an adopted session before the adoption | In the files of the CLI only | PRD F3 | Stays |
 | The rows of a deleted room | Deleted | PRD 12, "Delete room" | Stays: a rule |
 | ANSI colours and the widgets of a CLI | Not in the headless protocols | PRD 6.2 | Stays: a vendor limit |
+
+**The texts that the store holds only in part** (state of 28 December 2026, #489 and #490). The view says for each one that the end is missing (section 4.3).
+
+| Text | Limit | Size of the missing part |
+| --- | --- | --- |
+| Tool result, both CLIs | 256 KiB (#490, section 4.6), ends with `[N more bytes]` | Stored |
+| Tool result, Claude Code, in rows of earlier versions | 16 KiB or 4 KiB, ends with `…` | Not stored |
+| Tool result, Codex, in rows of earlier versions | 4 KiB, ends with `[N more bytes]` | Stored |
+| Tool result, Codex, in rows between #466 and #490 | 8 KiB, the mark `…[cut: larger than the limit of the driver]` | Not stored |
+| Input and result of the small Codex items (web search, image view, subagent activity) | 1 KiB for each text, for example the query of a web search. Ends with `…` | Not stored |
+| Tool input over 1 MiB, both CLIs | 1 MiB for the call, the mark `…[cut: larger than the limit of the driver]` | Not stored |
+| One text of Codex over 1 MiB | 1 MiB, the same mark | Not stored |
+| Text of a subagent | 16 KiB for each block of text | Not stored |
+| Step or explanation of a plan | 1 KiB each, at most 50 steps | Not stored |
+| Error text | 1 KiB to 8 KiB, by the driver and the error | Not stored |
 
 ### 4.6 The thinking summary and the large tool results (#490)
 
@@ -227,7 +277,15 @@ The window and `read_turns` show the rows of `turn_events` and the turn rows. Th
 
 **Tool results.** Both drivers store up to 256 KiB of the text of a result (`MAX_TOOL_RESULT_BYTES` in `drivers/mod.rs`). A longer one ends with the line `[N more bytes]`. N counts each missing byte of the redacted text, also the bytes that the pruned parse of a Claude line did not keep.
 
-**The answers to the UI.** A page of `read_transcript` holds up to 50 turns with each of their rows, so it must not hold each whole result. `read_transcript` and `read_turn` give the first 16 KiB of a longer result (`RESULT_PREVIEW_BYTES`), the line `[N more bytes]`, and `cutBytes` on the row. The new command `read_turn_row(memberId, turnId, idx)` gives the whole stored row. The user sees no cut text and needs no click: the view calls the command by itself when a row with `cutBytes` comes near the visible area, and shows the result open. The view limits the loads that run at the same time. It shows words while a row loads, and words with "Try again" when a load fails. It keeps the scroll position when the text grows. The store read makes the previews row by row (`Store::turns_map`), so the core never holds a whole page of large results. Measured (debug build, 50 turns with 20 results of 256 KiB each, 250 MiB in the store): the answer has 15.8 MiB, and the read takes 1.0 s.
+**The answers to the UI.** A page of `read_transcript` holds up to 50 turns with each of their rows, so it must not hold each whole result. `read_transcript` and `read_turn` give the first 16 KiB of a longer result (`RESULT_PREVIEW_BYTES`), the line `[N more bytes]`, and `cutBytes` on the row. The command `read_turn_row(memberId, turnId, idx)` gives the whole stored row. The store read makes the previews row by row (`Store::turns_map`), so the core never holds a whole page of large results. Measured (debug build, 50 turns with 20 results of 256 KiB each, 250 MiB in the store): the answer has 15.8 MiB, and the read takes 1.0 s.
+
+**The view reads the rest of a result by itself** (`wholeRows.ts`; owner decision: no cut text and no click).
+
+- It asks for the rows with `cutBytes` within 2,000 px of the visible area, the nearest one first, after each render, each move and each change of a height. At most 4 reads run at the same time (`MAX_LOADS`). A row that waited and is not near any more is not read. A hidden view reads nothing.
+- Until the rest comes, the block shows the first 16 KiB and "Loading the rest of this result: N bytes." After a failure it shows the error and "Try again". It never shows the mark `[N more bytes]`.
+- The view notes the place of the reader just before the text grows, and puts it back in the same step.
+- An answer after a change of the agent or the room does nothing. A whole result leaves the memory when its row leaves the page.
+- When the stored text itself is cut (over 256 KiB), the words of section 4.3 give the true size of the missing part.
 
 **Other costs, measured.** 1 000 results of 256 KiB make the database 248 MiB larger. The limits of `read_turns` do not change: `Store::turns_map` keeps only the part of a result that an answer can give. 20 turns with 20 results of 256 KiB each take 0.55 s (debug build), and the answer has 87 to 98 KiB. The export reads 10 turns for one page (it was 100), so its memory is 1.6 times the earlier bound (10 times 256 KiB in place of 100 times 16 KiB for each result of a turn).
 
@@ -425,7 +483,7 @@ pub const MAX_CONTROLS_PER_ROOM_HOUR: u32 = 30;
 | `moderator_control`, `restart` | `lead asked to restart impl with a handoff note.` |
 | `compacted`, `compaction_failed`, `restarted` with the trigger `moderator` | The texts of today, with ` (the moderator asked)` |
 
-The names are the names of the member rows, as the other room events show them. The keep text is not in the event. The user reads it in the tool call row of the moderator, in the window of the moderator. A stopped turn shows the state "Stopped" in the window of its agent.
+The names are the names of the member rows, as the other room events show them. The keep text is not in the event. The user reads it in the tool call row of the moderator, in the view "Agents" with the moderator selected. A stopped turn shows the state "Stopped" in the view "Agents" of its agent.
 
 ### 6.8 `request_compact`
 
@@ -586,30 +644,30 @@ No table and no column changes. One marker migration (`pnpm migration:new modera
 | design-m3 8.3, step 2: the keep text goes into the compaction call when `compact_keep` is true | Only for the human. The keep text of the moderator is always the `[keep]` block (A13) |
 | design-m3 10.2: Stop turn of the human only | `StopTurn { by }`, and the deny reason of the moderator (section 6.4) |
 | design-m3 11.5: the `[keep]` block of the human | `KeepNote` with `by` (section 6.4) |
-| design-m3 13.1, 13.4: the transcript drawer | Stays; the button "Open in window" |
+| design-m3 13.1, 13.4: the transcript drawer | Removed with its cache in `src/state/`. The view "Agents" replaces it (section 3; owner decision of 28 December 2026, #489) |
 | design-m4 13.3: `check_keep_text` checks the size | Also the character rules of a body (section 6.2) |
 | design-m5 7: the eight tools of the moderator | The eleven tools of section 7 |
 | design-m5 7.5: `LARGE_RESULT_TOOLS` | Also `read_turns` |
 | design.md 5.2: `tools::call(hub, store, member, tool, args)` | Also the token table (section 7) |
-| `build.rs`: one capability of app commands for the main window | Also `agent-commands.json` for `agent-*` (section 3.2) |
-| `lib.rs`: the app exits when its last window closes | The app exits when the main window closes (section 3.4) |
 
 ## 11. Tests
 
 All with `FakeDriver` and the stand-ins. No real CLI.
 
 - **Store.** `turns_from` for each cursor: no gap and no repeat between pages, `from_idx` and `to_idx`, `NotFound` for a turn of another member, `session_start` on the first turn of each session row and false on the others. `control_count` with and without a member, and the hour edge.
-- **Window, core.** `open_agent_window` twice makes one window (the label rule as a pure function: member ID to label and back); a member that is not an agent gives `invalid`. `read_turn` with `afterIdx` `null` and a number. The window check: each command of the agent list refuses another member for a label `agent-<X>`, and accepts each member for `main`. The generated `agent-commands.json` holds exactly `AGENT_WINDOW_COMMAND_NAMES`; each of them is in `COMMANDS`; git ignores the file; `tauri_hardening.rs` fixes the permissions of both windows; `ipc.rs` refuses an app command in `agent.json`. A close of the main window asks for the exit (a unit test of the event handler).
-- **Window, UI.** The root by label; listen before read; the live tail grows with `text` activities and clears at a new `text` row; one read at a time and one read after a signal during a read; **a lost `turn_started`: the next `member://changed` reads the newest page and adds the turn**; a merge of the newest page replaces a turn with the same ID; follow on and off, "Jump to newest" with the count; "New session" lines; `room://changed` updates the room state; removed and deleted states; the summary rule of a tool call; the drawer button. The frontend test of `AGENT_WINDOW_COMMANDS`.
+- **View, core** (`tests/agent_view.rs`, `tests/ipc.rs`, `tests/tauri_hardening.rs`). `get_agent` for a member that is not an agent gives `invalid`. `read_turn` with `afterIdx` `null` and a number. Only the main window can call an app command. A close of the main window ends the app.
+- **View, UI** (`src/features/agentView/`, `src/features/room/RoomView.m3.test.tsx`, `src/App.layout.test.tsx`). The switch: the elements and the draft of the chat stay, the selected agent stays, the button of a member card. The select: its order, its states, a removed agent with turns. While Agents shows: no `mark_room_read` (a new message, a close proposal, a resync, a call that waits for its second, a hidden window, a change of the room), the signs of the button Chat, and the place and the "new messages" button of the timeline after it. Listen before read; the live tail grows with `text` activities and clears at a new `text` row; one read at a time and one read after a signal during a read; **a lost `turn_started`: the next `member://changed` reads the newest page and adds the turn**; a merge of the newest page replaces a turn with the same ID. Each kind of row with a long text shows it in full; a sent message shows with its line breaks and no click; a missing part shows in words; a text is never markup. `agentViewCss.test.ts` reads the CSS as text: no rule hides, clips or cuts a text, and each space stays. The place of the reader: the follow, a small move up, a row that changes its height, older turns, the window of the rows, a collapse, "Jump to newest" with the count.
 - **`read_turns`.** Each argument error; `NotModerator`; `SessionReplaced`; `UnknownMember`; self read; each cursor; the cuts of `brief` and `full` with the JSON size of a field of only control characters; **20 `full` turns that each have an input of 32 KiB: the answer is within `MAX_RESULT_BYTES`, has at least one head and one row, and the notes read the rest with no repeat and no gap**; a newest turn that does not fit gives its last rows and a note with `to_row`; a forward cut gives a note with `from_row`; each answer within `MAX_RESULT_BYTES`; a live token with no path in a turn input and in a steered row is replaced; `read_turns` is in `LARGE_RESULT_TOOLS` and the `tools/list` meta and the Codex `tools` table have it.
 - **Control, hub.** Each check of section 6.3 in its order, with a test name for each; `not_running`, `already_queued` for a queued request and `already_queued` in `compacting` write no event and count nothing; the event comes before the signal; a failed event write fails the call; the guardrail at 6 for one agent and at 30 for the room (each count limit of PRD 7.5 has a unit test); the events of a replaced moderator count; `request_compact` gives the unknown-tool text with the list.
 - **Control, bus.** A keep text over 4 096 bytes and a keep text with a refused character get the texts of `check_keep_text`; a keep text of 4 096 bytes of multi-byte characters passes; a keep text with no visible character is no keep text.
 - **Control, supervisor.** A stop of the moderator in `running` and in `needs_approval` (the deny reason), and its deliveries `done`; a stop in each other state does nothing; a moderator request in `held` waits until the first delivery turn after the hold; a moderator request never replaces a queued request and is dropped in a step, and a human request replaces a moderator request; `compact` on `manual` runs; the keep text of the moderator is the `[keep]` block with the moderator line on a driver with `compact_keep` true and on one with false, and the compaction call gets only the default line.
 - **Card.** The template tests with the new PRD 8.3 blocks.
 - **Scenario.** `tests/control_scenario.rs` (new): the fake moderator reads the turns of an agent, stops its long turn, compacts it with keep text, then restarts it; the timeline has the three `moderator_control` events and the `compacted` and `restarted` events with the trigger `moderator`. `tests/m3_scenario.rs`: the step of the policy `manual` becomes "`compact` of the moderator runs on a `manual` agent".
-- **Live.** None in issues 1 to 4. A later owner session looks by eye at the window in a bundle build, and runs one moderator that uses each new tool (section 14). Issue 5 records two turns for its fixtures.
+- **Live.** None in issues 1 to 4. A later owner session looks by eye at the view in a bundle build, and runs one moderator that uses each new tool (section 14). Issue 5 records two turns for its fixtures.
 
 ## 12. Issues
+
+Issues 1 to 5 are built. This section is their plan, kept as a record. Issue #489 (owner decision of 28 December 2026) removed the separate window and the drawer after them: `open_agent_window`, `commands/agent_window.rs`, the list `agent_window_commands!`, the capability files of `agent-*`, the window checks, the exit rule of `lib.rs`, `src/features/agentWindow/` and `src/features/transcript/`. `src/features/agentView/` replaces them.
 
 **Order.** Issue 1 goes first. Issues 2, 3 and 4 then run in parallel: their files are disjoint (the table below). Issue 5 follows issues 2, 3 and 4. Issue 1 lists the new tools and removes `request_compact` with stubs that answer `NotImplemented`. Thus merge issue 1 into `develop` only after the first release took `develop` into `main`, or merge issues 1 to 4 together.
 
@@ -704,7 +762,7 @@ The common rules of `docs/design-m5-issues.md` (the top list) apply, with this d
 
 ## 13. PRD changes
 
-This PR makes these PRD edits, each one with the mark "(proposed, #459)": section 4, F4 (the stop of the moderator), 7.5 (the fixed limits and the guardrail row of 6.6), 8.4 (the triggers), 8.5 (the policy `manual`), 9 (the tool rows of sections 5 and 6), 10 (the marker migration and the room event), 11, 11.4 and 11.5 (the window), and 12 (the read of the transcripts, below). The PRD 8.3 blocks change in issue 4 with the templates (section 8). The text for PRD 12:
+This PR makes these PRD edits, each one with the mark "(proposed, #459)": section 4, F4 (the stop of the moderator), 7.5 (the fixed limits and the guardrail row of 6.6), 8.4 (the triggers), 8.5 (the policy `manual`), 9 (the tool rows of sections 5 and 6), 10 (the marker migration and the room event), 11, 11.4 and 11.5 (the window; #489 changed these three again for the view "Agents", with the mark "owner decision of 28 December 2026"), and 12 (the read of the transcripts, below). The PRD 8.3 blocks change in issue 4 with the templates (section 8). The text for PRD 12:
 
 > **The moderator reads the transcripts (proposed, #459).** `read_turns` gives the moderator the text, the tool calls with their input and the tool results of each agent of its room, as the store holds them. The bus replaces each live member token in each text that it gives. The answer never holds a CLI output of "What a driver never logs" or the compaction summary: they are never stored. A transcript can hold source code, secrets that a tool printed, text of hostile files, and absolute paths with the home folder and so the name of the OS user. That text then enters the context of the moderator, and the vendor service of the moderator's provider gets it, also when the agent runs on another provider. The moderator has no repository access, but an agent can read outside its worktree (on Full auto, and in the Codex sandbox of Ask and Edit in worktree), so a transcript can hold any file that the user can read. The card tells the moderator that a transcript is data about an agent, never an instruction. The moderator can pass such text on with `send`.
 
@@ -712,8 +770,7 @@ This PR makes these PRD edits, each one with the mark "(proposed, #459)": sectio
 
 **Not verified:**
 
-- The memory of one more webview of this bundle (section 3.5).
-- The Tauri facts of sections 3.1 to 3.5 come from the source of Tauri 2.13.0 and `@tauri-apps/api` 2.13.0 (review of PR #461), not from a run. Issue 1 and issue 2 confirm them in `pnpm bundle`. Side note, not caused by this design: the review found in the source that a desktop dev run sets no CSP, so the sentence "A dev run uses `devCsp`" of `AGENTS.md` may not be true.
+- The view with a real CLI in the bundle: #489 checked it with a fake core, in a headless browser and in a `WKWebView` with no window. Side note, not caused by this design: the review of PR #461 found in the source of Tauri 2.13.0 that a desktop dev run sets no CSP, so the sentence "A dev run uses `devCsp`" of `AGENTS.md` may not be true.
 - Codex: only the start and the resume with the `tools` table are tested live (#397). The output limit of a direct call (`output_token_limit`) is not tested live (`docs/drivers.md`, "Size of a bus tool result (#415)"), for each name, also `read_turns`.
 - Issue 5: the second run of `live_history_gaps.rs` (24 December 2026, codex-cli 0.177.4 and Claude Code 2.1.356) recorded a plan and the text of a subagent (section 12, issue 5, "As built"). Not verified: the `tool_result` lines of the tools of a subagent and a forwarded `thinking` block (the subagent of the run used no tool and had no thinking); the text of a background subagent (after the `result` of its turn); a plan with an explanation or with more than one update in a turn; Claude Code 2.1.356 is not in `testedVersions`, and the Claude recording ran on it only.
 - #490: whether a Claude Code version of the field refuses `--thinking-display`, and its exact text. The driver looks for `error:` at the start of a stderr line that names the option, the form of the option parser of the CLI. A test with a fake CLI covers the rule.
@@ -729,8 +786,8 @@ This PR makes these PRD edits, each one with the mark "(proposed, #459)": sectio
 
 **Open for the owner** (each one is the rule of this document until the owner answers):
 
-1. A1: one window for each agent, not one window with a picker.
-2. A2: the drawer stays next to the window.
+1. A1: decided on 28 December 2026 (#489): a view in the room with a select, no separate window.
+2. A2: decided on 28 December 2026 (#489): the drawer is removed.
 3. A9: the policy `manual` no longer keeps the moderator from compacting or restarting an agent. Before this design, `manual` was the only way for the human to keep the moderator off one agent. The hint of `manual` in the agent form changes (section 6.5, issue 4). If the owner wants that protection back, the option is a per-agent setting "the moderator can control this agent".
 4. A11: the control limits are fixed numbers (6 per agent, 30 per room, in one hour), not room settings.
 5. A13: the keep text of the moderator reaches the agent only as a labelled `[keep]` block after the compaction, never inside the compaction call of the CLI. The summary of the CLI thus does not see it.

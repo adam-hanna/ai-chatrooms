@@ -19,7 +19,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
-import { isRemoved } from "../../state/members";
+import { isRemoved, memberOrder } from "../../state/members";
 import type { MemberActivity } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
 import { SaveTemplateDialog } from "../templates/SaveTemplateDialog";
@@ -111,9 +111,7 @@ export function MembersPanel(
     onEdit?: ((memberId: string, settings: AgentSettings) => Promise<void>) | undefined;
     /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
     readSettings?: ((memberId: string) => Promise<AgentSettings>) | undefined;
-    onOpenTranscript?: ((memberId: string) => void) | undefined;
-    /** #459: opens the agent window of a member. `undefined`: no "Open in window". */
-    onOpenWindow?: ((memberId: string) => Promise<void>) | undefined;
+    onOpenAgent?: ((memberId: string) => void) | undefined;
     /** The defaults for new agents, or `undefined` before the first read. */
     defaults?: AgentDefaults | undefined;
     /** The last read of the defaults failed. */
@@ -191,7 +189,7 @@ export function MembersPanel(
     onRestart: props.onRestart,
     onStopTurn: props.onStopTurn,
     onStartFresh: props.onStartFresh,
-    onOpenTranscript: props.onOpenTranscript,
+    onOpenAgent: props.onOpenAgent,
     onOpenEdit: canEdit ? openEdit : undefined,
   };
 
@@ -337,7 +335,6 @@ export function MembersPanel(
                   onReplace={
                     canEdit && props.onSetModerator !== undefined ? openReplace : undefined
                   }
-                  onOpenWindow={props.onOpenWindow}
                   {...m3}
                 />
               </li>
@@ -355,24 +352,6 @@ export function MembersPanel(
       <ProviderList providers={providers} />
     </div>
   );
-}
-
-/**
- * The order of the list (design-m5 15.2): the moderator, the other agents by
- * join, the human, the removed members. The sort is stable, so members of
- * one group with the same join keep the order of the snapshot.
- */
-export function memberOrder(members: readonly MemberView[]): MemberView[] {
-  const group = (member: MemberView): number => {
-    if (isRemoved(member)) return 3;
-    if (member.isModerator) return 0;
-    return member.kind === "human" ? 2 : 1;
-  };
-  return [...members].sort((a, b) => {
-    const order = group(a) - group(b);
-    if (order !== 0) return order;
-    return group(a) === 1 ? a.joinedSeq - b.joinedSeq : 0;
-  });
 }
 
 /** How a member shows in the list. */
@@ -415,7 +394,6 @@ function MemberRow(
     onFocusLost: () => void;
     waiting: number | undefined;
     onReplace: ((memberId: string) => void) | undefined;
-    onOpenWindow?: ((memberId: string) => Promise<void>) | undefined;
   } & MemberM3Calls,
 ): JSX.Element {
   const { member } = props;
@@ -453,9 +431,8 @@ function MemberRow(
           onRestart={props.onRestart}
           onStopTurn={props.onStopTurn}
           onStartFresh={props.onStartFresh}
-          onOpenTranscript={props.onOpenTranscript}
+          onOpenAgent={props.onOpenAgent}
           onOpenEdit={props.onOpenEdit}
-          onOpenWindow={props.onOpenWindow}
         />
       );
     case "you":
