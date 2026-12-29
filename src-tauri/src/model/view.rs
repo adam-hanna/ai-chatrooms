@@ -541,6 +541,13 @@ pub struct TranscriptEvent {
     pub kind: TurnEventKind,
     /// The payload as JSON text.
     pub payload: String,
+    /// #490: `payload` is not the whole stored row: its `summary` (a long
+    /// tool result) has only its first part and a mark, and this many bytes
+    /// are missing. `read_turn_row` gives the whole row. Absent: the row is
+    /// whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub cut_bytes: Option<u32>,
 }
 
 /// The input of `update_room`. `None`: no change of that part.
@@ -689,6 +696,10 @@ pub enum ActivityKind {
     /// It seals the live tail of the agent window, as each kind that is not
     /// `Text` does (`docs/design-agent-view.md`, section 4.2).
     Plan,
+    /// #490: text of the thinking summary of the model, joined as `Text`.
+    /// The supervisor wrote the text of the agent before it as a row
+    /// (`docs/design-agent-view.md`, section 4.6).
+    Thinking,
 }
 
 /// One driver event of a turn, for the UI (`member://activity`).
@@ -700,7 +711,8 @@ pub struct ActivityEvent {
     pub member_id: MemberId,
     pub turn_id: Option<TurnId>,
     pub kind: ActivityKind,
-    /// The text of `Text` (deltas joined for at most 50 ms) and of `Error`.
+    /// The text of `Text` and of `Thinking` (deltas joined for at most
+    /// 50 ms), and of `Error`.
     pub text: Option<String>,
     /// The tool name of `ToolCall` and `ToolResult`.
     pub tool: Option<String>,

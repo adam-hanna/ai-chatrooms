@@ -1171,6 +1171,11 @@ impl fmt::Debug for RedactedEvent<'_> {
                 .debug_struct("Plan")
                 .field("steps", &steps.len())
                 .finish_non_exhaustive(),
+            DriverEvent::ThinkingDelta { text, new_part } => f
+                .debug_struct("ThinkingDelta")
+                .field("bytes", &text.len())
+                .field("new_part", new_part)
+                .finish(),
             DriverEvent::SubagentText { parent, text } => f
                 .debug_struct("SubagentText")
                 .field("parent", &SafeId(parent))
@@ -1549,6 +1554,7 @@ fn event_name(event: &DriverEvent) -> &'static str {
         DriverEvent::StoppedByApp => "StoppedByApp",
         DriverEvent::Plan { .. } => "Plan",
         DriverEvent::SubagentText { .. } => "SubagentText",
+        DriverEvent::ThinkingDelta { .. } => "ThinkingDelta",
     }
 }
 
@@ -3424,12 +3430,14 @@ impl Machine {
                 self.transcript(event, out);
             }
             // #459, issue 5: a plan and the text of a subagent are rows. The
-            // text of a subagent is never a part of a handoff note.
+            // text of a subagent is never a part of a handoff note. #490: nor
+            // is the thinking summary, which is for the user only.
             DriverEvent::Error { .. }
             | DriverEvent::ToolCall { .. }
             | DriverEvent::ToolResult { .. }
             | DriverEvent::Plan { .. }
-            | DriverEvent::SubagentText { .. } => self.transcript(event, out),
+            | DriverEvent::SubagentText { .. }
+            | DriverEvent::ThinkingDelta { .. } => self.transcript(event, out),
             // M3: the hook files (`docs/design-m3.md`, section 6.3).
             DriverEvent::Usage { .. } => self.on_usage(event, out),
             DriverEvent::PermissionRequest(_) | DriverEvent::PermissionClosed { .. } => {

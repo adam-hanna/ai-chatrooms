@@ -786,12 +786,16 @@ struct Actor {
     turn_logs: VecDeque<TurnLog>,
     /// The joined text deltas of the transcript.
     text: Option<(TurnId, String)>,
+    /// #490: the joined thinking summary. At most one of `text` and
+    /// `thinking` is open: each one writes the other one first.
+    thinking: Option<(TurnId, String)>,
     /// #459, issue 5 (c): the joined text of a subagent: its turn, the ID of
     /// the tool call that started the subagent, and the text. A text of the
     /// agent writes it first; it keeps `text` open (`flush_text`).
     subagent: Option<(TurnId, String, String)>,
-    /// The joined text deltas of the activity, with the time to emit them.
-    activity: Option<(TurnId, String, Duration)>,
+    /// The joined deltas of the activity (`Text` or `Thinking`), with the time
+    /// to emit them.
+    activity: Option<JoinedActivity>,
     /// Issue #361: the length of the activity text that the last join time
     /// kept back (`flush_activity_due`), or 0. When no text came since
     /// then, the next join time emits it whole.
@@ -1056,6 +1060,7 @@ pub(crate) async fn run_actor(
         turn_logs: VecDeque::new(),
         text: None,
         subagent: None,
+        thinking: None,
         activity: None,
         activity_held: 0,
         tools: VecDeque::new(),
@@ -1224,7 +1229,7 @@ impl Actor {
 
     fn next_deadline(&self) -> Option<Duration> {
         let delayed = self.delayed.iter().map(|(deadline, _)| *deadline);
-        let activity = self.activity.as_ref().map(|(_, _, deadline)| *deadline);
+        let activity = self.activity.as_ref().map(|open| open.deadline);
         let wake = self.wake.as_ref().map(|wake| wake.deadline);
         delayed.chain(activity).chain(wake).min()
     }
@@ -1278,7 +1283,7 @@ impl Actor {
         if self
             .activity
             .as_ref()
-            .is_some_and(|(_, _, deadline)| *deadline <= now)
+            .is_some_and(|open| open.deadline <= now)
         {
             self.flush_activity_due();
         }
@@ -2418,7 +2423,9 @@ impl Actor {
         let TranscriptItem { turn, event } = item;
         match event {
             DriverEvent::TextDelta { text } => {
-                // The text of a subagent before this text comes first.
+                // The thinking and the text of a subagent before this text
+                // come first. When both wait, the thinking is the older one.
+                self.flush_thinking().await;
                 self.flush_subagent_text().await;
                 if self.text.as_ref().is_some_and(|(open, _)| *open != turn) {
                     self.flush_main_text().await;
@@ -2427,20 +2434,41 @@ impl Actor {
                     Some((_, joined)) => joined.push_str(&text),
                     None => self.text = Some((turn.clone(), text.clone())),
                 }
+                self.join_activity(turn, ActivityKind::Text, text);
+            }
+            // #490 (`docs/design-agent-view.md`, section 4.6): joined as the
+            // text of the agent, in a row and an activity of its own kind.
+            // The row of the text before it is in the store before the first
+            // activity of the thinking.
+            DriverEvent::ThinkingDelta { text, new_part } => {
+                self.flush_main_text().await;
+                self.flush_subagent_text().await;
                 if self
-                    .activity
+                    .thinking
                     .as_ref()
-                    .is_some_and(|(open, _, _)| *open != turn)
+                    .is_some_and(|(open, _)| *open != turn)
                 {
-                    self.flush_activity();
+                    self.flush_thinking().await;
                 }
-                match &mut self.activity {
-                    Some((_, joined, _)) => joined.push_str(&text),
-                    None => {
-                        let deadline = self.ctx.clock.now() + ACTIVITY_JOIN;
-                        self.activity = Some((turn, text, deadline));
+                let text = match &mut self.thinking {
+                    Some((_, joined)) => {
+                        let text = if new_part {
+                            // A part can end with the blank line.
+                            let ends = joined.len() - joined.trim_end_matches('\n').len();
+                            let missing = THINKING_PART_BREAK.get(ends..).unwrap_or_default();
+                            format!("{missing}{text}")
+                        } else {
+                            text
+                        };
+                        joined.push_str(&text);
+                        text
                     }
-                }
+                    None => {
+                        self.thinking = Some((turn.clone(), text.clone()));
+                        text
+                    }
+                };
+                self.join_activity(turn, ActivityKind::Thinking, text);
             }
             DriverEvent::ToolCall { id, name, input } => {
                 self.flush_text().await;
@@ -2619,13 +2647,31 @@ impl Actor {
         }
     }
 
-    /// Writes the joined text of the transcript: of the agent, and of a
+    /// Writes the joined text of the transcript: of the agent (its text or
+    /// its thinking summary, #490), and of a
     /// subagent (#459, issue 5 (c)). Both can wait: a text of the agent
     /// writes the text of a subagent before it, but a text of a subagent
     /// keeps the text of the agent open.
     async fn flush_text(&mut self) {
         self.flush_main_text().await;
+        self.flush_thinking().await;
         self.flush_subagent_text().await;
+    }
+
+    /// #490: writes the joined thinking summary as a `thinking` row. A summary
+    /// with no visible character gives no row.
+    async fn flush_thinking(&mut self) {
+        if let Some((turn, text)) = self.thinking.take()
+            && !text.trim().is_empty()
+        {
+            let payload = json!({ "text": text });
+            let event = DriverEvent::ThinkingDelta {
+                text,
+                new_part: false,
+            };
+            self.row(&turn, TurnEventKind::Thinking, payload, event)
+                .await;
+        }
     }
 
     /// Writes the joined text of the agent.
@@ -2647,13 +2693,40 @@ impl Actor {
         }
     }
 
+    /// Joins `text` to the activity that waits. An activity of another turn
+    /// or of another kind goes out first.
+    fn join_activity(&mut self, turn: TurnId, kind: ActivityKind, text: String) {
+        if self
+            .activity
+            .as_ref()
+            .is_some_and(|open| open.turn != turn || open.kind != kind)
+        {
+            self.flush_activity();
+        }
+        match &mut self.activity {
+            Some(open) => open.text.push_str(&text),
+            None => {
+                let deadline = self.ctx.clock.now() + ACTIVITY_JOIN;
+                self.activity = Some(JoinedActivity {
+                    turn,
+                    kind,
+                    text,
+                    deadline,
+                });
+            }
+        }
+    }
+
     /// Emits the joined text of the activity.
     fn flush_activity(&mut self) {
         self.activity_held = 0;
-        if let Some((turn, text, _)) = self.activity.take() {
+        if let Some(JoinedActivity {
+            turn, kind, text, ..
+        }) = self.activity.take()
+        {
             self.send_activity(
                 Some(turn),
-                ActivityKind::Text,
+                kind,
                 Activity {
                     text: Some(text),
                     ..Activity::default()
@@ -2669,7 +2742,13 @@ impl Actor {
     /// A new text that is only such an end goes at once, and so does a kept
     /// end when no text came during its join time: nothing waits for ever.
     fn flush_activity_due(&mut self) {
-        let Some((turn, mut text, _)) = self.activity.take() else {
+        let Some(JoinedActivity {
+            turn,
+            kind,
+            mut text,
+            ..
+        }) = self.activity.take()
+        else {
             return;
         };
         let open = crate::bus_mcp::tokens::open_token_end(&text);
@@ -2687,14 +2766,19 @@ impl Actor {
         if held > 0 {
             let kept = text.split_off(text.len() - held);
             let deadline = self.ctx.clock.now() + ACTIVITY_JOIN;
-            self.activity = Some((turn.clone(), kept, deadline));
+            self.activity = Some(JoinedActivity {
+                turn: turn.clone(),
+                kind,
+                text: kept,
+                deadline,
+            });
         }
         if text.is_empty() {
             return;
         }
         self.send_activity(
             Some(turn),
-            ActivityKind::Text,
+            kind,
             Activity {
                 text: Some(text),
                 ..Activity::default()
@@ -2736,6 +2820,19 @@ fn plan_payload(
         .map(|step| json!({ "step": step.step, "status": step.status.as_str() }))
         .collect();
     json!({ "explanation": explanation, "steps": steps })
+}
+
+/// #490: the text between two parts of a thinking summary in one row.
+const THINKING_PART_BREAK: &str = "\n\n";
+
+/// The joined deltas of one activity that waits.
+struct JoinedActivity {
+    turn: TurnId,
+    /// `Text` or `Thinking`.
+    kind: ActivityKind,
+    text: String,
+    /// The time to emit it.
+    deadline: Duration,
 }
 
 /// The optional fields of one activity.
@@ -3411,6 +3508,7 @@ pub(crate) mod tests {
             turn_logs: VecDeque::new(),
             text: None,
             subagent: None,
+            thinking: None,
             activity: None,
             activity_held: 0,
             tools: VecDeque::new(),

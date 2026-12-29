@@ -407,6 +407,11 @@ pub enum TurnEventKind {
     /// such a row: the marker migration `history_gaps` keeps it from the
     /// database.
     Plan,
+    /// #490: the thinking summary of the model, `{ "text" }`
+    /// (`docs/design-agent-view.md`, section 4.6). For the user only: never
+    /// in `read_turns`, a handoff note or a message. The marker migration
+    /// `thinking_rows` keeps an older build from the database.
+    Thinking,
 }
 text_enum!(TurnEventKind {
     Text => "text",
@@ -416,6 +421,7 @@ text_enum!(TurnEventKind {
     Permission => "permission",
     Steered => "steered",
     Plan => "plan",
+    Thinking => "thinking",
 });
 
 /// Why a child process row ended: the column `child_processes.end_reason`

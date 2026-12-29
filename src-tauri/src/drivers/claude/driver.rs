@@ -96,6 +96,11 @@ const UNKNOWN_SESSION_TEXT: &str = "No conversation found with session ID";
 /// The stderr text of a new session with an ID that the CLI knows.
 const SESSION_IN_USE_TEXT: &str = "is already in use";
 
+/// #490: the start of the stderr line of a CLI that refuses an option or its
+/// value, for example `error: unknown option '--x'`. The CLI then ends before
+/// it makes a session.
+const OPTION_ERROR_START: &str = "error:";
+
 /// The texts that mean "login needed" (PRD 6.1, `Error.kind`).
 const LOGIN_TEXTS: &[&str] = &[
     "Not logged in",
@@ -330,6 +335,8 @@ struct StderrFacts {
     tail: VecDeque<String>,
     unknown_session: bool,
     session_in_use: bool,
+    /// #490: an error line names `--thinking-display`.
+    thinking_refused: bool,
     login_needed: bool,
 }
 
@@ -1041,6 +1048,12 @@ impl Session {
         DriverError::Exited { code }
     }
 
+    /// #490: the process ended, and it refused `--thinking-display`.
+    fn refused_thinking(&self) -> bool {
+        let state = self.shared.lock();
+        state.exited.is_some() && state.stderr.thinking_refused
+    }
+
     /// Closes the state, stops the process with its limit, and ends each
     /// task. The launch files go when the session is dropped.
     async fn shutdown(mut self, limits: &Limits) {
@@ -1150,6 +1163,9 @@ async fn read_stderr(shared: Arc<Shared>, stderr: ChildStderr, done: oneshot::Se
         }
         if LOGIN_TEXTS.iter().any(|login| text.contains(login)) {
             facts.login_needed = true;
+        }
+        if text.starts_with(OPTION_ERROR_START) && text.contains(launch::THINKING_DISPLAY_FLAG) {
+            facts.thinking_refused = true;
         }
         if facts.tail.len() == STDERR_TAIL_LINES {
             facts.tail.pop_front();
@@ -2201,7 +2217,20 @@ impl ClaudeDriver {
         self.model = cfg.model.clone();
         self.effort = cfg.effort;
         let deadline = Instant::now() + self.limits.open;
-        let result = self.open_checked(cfg, session, deadline).await;
+        let mut result = self.open_checked(cfg, session, deadline, true).await;
+        // #490: this CLI refuses `--thinking-display`. One new start with no
+        // option: the agent runs, and its thinking has no text.
+        if result.is_err()
+            && let Some(refused) = self.session.take_if(|session| session.refused_thinking())
+        {
+            tracing::info!(
+                member = %self.member,
+                "claude: this CLI does not know --thinking-display; the agent starts with no \
+                 thinking summary"
+            );
+            refused.shutdown(&self.limits).await;
+            result = self.open_checked(cfg, session, deadline, false).await;
+        }
         if let Err(error) = &result {
             // Issue #471: the folder, with the home as `~`, and the kind of
             // the error. The text of the error can hold the text of the CLI
@@ -2227,6 +2256,7 @@ impl ClaudeDriver {
         cfg: &LaunchConfig,
         session: SessionArg<'_>,
         deadline: Instant,
+        thinking_display: bool,
     ) -> DriverResult<()> {
         let (id, resume) = match session {
             SessionArg::New(id) => (id.clone(), None),
@@ -2241,7 +2271,11 @@ impl ClaudeDriver {
             instructions: dir.join(launch::INSTRUCTIONS_FILE),
         };
         // Each check of the configuration before the files and the process.
-        let Launch { args, extra_env } = launch::launch(cfg, session, &files)?;
+        let mut built = launch::launch(cfg, session, &files)?;
+        if thinking_display {
+            built = built.with_thinking_display();
+        }
+        let Launch { args, extra_env } = built;
         launch::write_launch_files(&dir, cfg).map_err(|error| {
             remove_launch_dir(&dir);
             DriverError::Process(ProcessError::Io(error))

@@ -44,6 +44,7 @@ import type { SessionId } from "../bindings/SessionId";
 import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateId } from "../bindings/TemplateId";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { TranscriptEvent } from "../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { TurnId } from "../bindings/TurnId";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
@@ -95,6 +96,7 @@ export const COMMANDS = {
   readRoomEvents: "read_room_events",
   readTranscript: "read_transcript",
   readTurn: "read_turn",
+  readTurnRow: "read_turn_row",
   removeMember: "remove_member",
   restartMember: "restart_member",
   retryMember: "retry_member",
@@ -430,6 +432,19 @@ export function readTurn(
   afterIdx: number | null,
 ): Promise<TranscriptTurn> {
   return call<TranscriptTurn>(COMMANDS.readTurn, { memberId, turnId, afterIdx });
+}
+
+/**
+ * #490: one whole row of a turn, for a row of `readTranscript` or `readTurn`
+ * with `cutBytes`: these answers hold only the first part of a long tool
+ * result.
+ */
+export function readTurnRow(
+  memberId: MemberId,
+  turnId: TurnId,
+  idx: number,
+): Promise<TranscriptEvent> {
+  return call<TranscriptEvent>(COMMANDS.readTurnRow, { memberId, turnId, idx });
 }
 
 /** Returns the defaults for new agents. */

@@ -35,6 +35,11 @@
 //!   sends that record on each resume until a compaction. A changed protocol
 //!   card on `--resume` then has no effect (#196; `docs/drivers.md`,
 //!   "Protocol card").
+//! - #490: `--thinking-display summarized` on each start and each resume
+//!   ([`Launch::with_thinking_display`]): the CLI then streams a summary of
+//!   the thinking. `claude --help` does not show the option, and an older CLI
+//!   can refuse it. It is thus not in [`FLAGS`], and the driver starts the
+//!   CLI one more time with no option when a start ends with that error.
 //! - The turn input goes on stdin, never into an argument.
 //! - `--mcp-config` and `--allowedTools` are variadic: a different flag
 //!   follows each of them.
@@ -176,6 +181,11 @@ pub const FLAGS: &[&str] = &[
     "--effort",
 ];
 
+/// #490: the option that asks the CLI for a summary of the thinking, and its
+/// value (`docs/drivers.md`, "The thinking summary (#490)").
+pub const THINKING_DISPLAY_FLAG: &str = "--thinking-display";
+pub const THINKING_DISPLAY: &str = "summarized";
+
 /// How the process opens its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionArg<'a> {
@@ -199,6 +209,16 @@ pub struct LaunchFiles {
 pub struct Launch {
     pub args: Vec<OsString>,
     pub extra_env: Vec<(String, String)>,
+}
+
+impl Launch {
+    /// #490: the same launch with [`THINKING_DISPLAY_FLAG`].
+    #[must_use]
+    pub fn with_thinking_display(mut self) -> Self {
+        self.args.push(THINKING_DISPLAY_FLAG.into());
+        self.args.push(THINKING_DISPLAY.into());
+        self
+    }
 }
 
 impl std::fmt::Debug for Launch {

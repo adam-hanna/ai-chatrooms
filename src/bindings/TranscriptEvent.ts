@@ -8,4 +8,11 @@ export type TranscriptEvent = { idx: number, kind: TurnEventKind,
 /**
  * The payload as JSON text.
  */
-payload: string, };
+payload: string, 
+/**
+ * #490: `payload` is not the whole stored row: its `summary` (a long
+ * tool result) has only its first part and a mark, and this many bytes
+ * are missing. `read_turn_row` gives the whole row. Absent: the row is
+ * whole.
+ */
+cutBytes?: number, };

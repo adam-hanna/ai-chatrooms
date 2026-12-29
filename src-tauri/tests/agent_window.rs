@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
 use ai_chatrooms::commands::{
-    self, AGENT_WINDOW_COMMAND_NAMES, NO_SUCH_TURN, NOT_AN_AGENT, OTHER_MEMBER, OTHER_ROOM,
-    OpeningWindows, UNKNOWN_WINDOW,
+    self, AGENT_WINDOW_COMMAND_NAMES, NO_SUCH_ROW, NO_SUCH_TURN, NOT_AN_AGENT, OTHER_MEMBER,
+    OTHER_ROOM, OpeningWindows, RESULT_PREVIEW_BYTES, UNKNOWN_WINDOW,
 };
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
@@ -221,7 +221,7 @@ async fn turn(store: &Store, member: &str, session: &str, id: &str, rows: u32, e
 struct Harness {
     app: App<MockRuntime>,
     main: WebviewWindow<MockRuntime>,
-    _core: Arc<Core>,
+    core: Arc<Core>,
     _dir: TempDir,
 }
 
@@ -283,7 +283,7 @@ impl Harness {
         Self {
             app,
             main,
-            _core: core,
+            core,
             _dir: dir,
         }
     }
@@ -599,6 +599,139 @@ fn read_turn_refuses_a_turn_of_another_member_and_an_unknown_turn() {
         assert_eq!(kind(&error), "invalid", "{turn}: {error}");
         assert_eq!(message(&error), NO_SUCH_TURN, "{turn}: {error}");
     }
+}
+
+/// #490 (`docs/design-agent-view.md`, section 4.6): `read_transcript` and
+/// `read_turn` give the first part of a long tool result and the count of the
+/// missing bytes, and `read_turn_row` gives the whole row. A short result, and
+/// a long text of the agent, are whole.
+#[test]
+fn a_long_tool_result_is_cut_in_a_page_and_read_turn_row_gives_the_whole_row() {
+    let harness = Harness::new();
+    let long = format!("a{}", "é".repeat(100 * 1024));
+    let short = "s".repeat(RESULT_PREVIEW_BYTES);
+    let result = |summary: &str| json!({ "id": "t", "ok": true, "summary": summary });
+    let rows = [
+        (TurnEventKind::ToolResult, result(&long)),
+        (TurnEventKind::ToolResult, result(&short)),
+        (TurnEventKind::Text, json!({ "text": long })),
+        (TurnEventKind::Thinking, json!({ "text": "I read" })),
+    ];
+    tauri::async_runtime::block_on(async {
+        for (idx, (kind, payload)) in (1..).zip(&rows) {
+            harness
+                .core
+                .store()
+                .supervisor()
+                .append_turn_event(&TurnId::from(TURN_3), idx, *kind, payload)
+                .await
+                .unwrap();
+        }
+    });
+    let page = invoke(
+        &harness.main,
+        "read_transcript",
+        json!({ "memberId": IMPL, "beforeTurnId": null, "limit": 1 }),
+    )
+    .unwrap();
+    let turn = invoke(
+        &harness.main,
+        "read_turn",
+        json!({ "memberId": IMPL, "turnId": TURN_3, "afterIdx": null }),
+    )
+    .unwrap();
+    assert_eq!(page[0], turn);
+    let events = turn["events"].as_array().unwrap();
+    let payload = |event: &Value| -> Value {
+        serde_json::from_str(event["payload"].as_str().unwrap()).unwrap()
+    };
+    let cut = payload(&events[1])["summary"].as_str().unwrap().to_owned();
+    let (kept, mark) = cut.rsplit_once('\n').unwrap();
+    // The limit is in a character: the cut goes before it.
+    assert_eq!(kept.len(), RESULT_PREVIEW_BYTES - 1);
+    assert!(long.starts_with(kept));
+    let missing = long.len() - kept.len();
+    assert_eq!(events[1]["cutBytes"], missing);
+    assert_eq!(mark, format!("[{missing} more bytes]"));
+    for (event, (_, stored)) in events[2..].iter().zip(&rows[1..]) {
+        assert_eq!(event.get("cutBytes"), None);
+        assert_eq!(payload(event), *stored);
+    }
+    let read = |member: &str, turn: &str, idx: u32| {
+        invoke(
+            &harness.main,
+            "read_turn_row",
+            json!({ "memberId": member, "turnId": turn, "idx": idx }),
+        )
+    };
+    let whole = read(IMPL, TURN_3, 1).unwrap();
+    assert_eq!(whole["idx"], 1);
+    assert_eq!(whole["kind"], "tool_result");
+    assert_eq!(whole.get("cutBytes"), None);
+    assert!(payload(&whole) == rows[0].1);
+    // No such row, a turn of another member, and an unknown turn.
+    for (member, turn, idx) in [
+        (IMPL, TURN_3, 5),
+        (IMPL, TURN_3, u32::MAX),
+        (REVIEWER, TURN_3, 1),
+        (IMPL, "t-unknown", 0),
+    ] {
+        let error = read(member, turn, idx).unwrap_err();
+        assert_eq!(kind(&error), "invalid", "{error}");
+        assert_eq!(message(&error), NO_SUCH_ROW, "{error}");
+    }
+}
+
+/// #490: the size of a page of 50 turns that each have 20 tool results of
+/// 256 KiB (250 MiB in the store). The bound of the page is the preview of
+/// each result, not the stored size.
+#[test]
+fn a_page_with_many_large_results_has_its_bound() {
+    const TURNS: usize = 50;
+    const RESULTS: u32 = 20;
+    let harness = Harness::new();
+    let summary = "x".repeat(ai_chatrooms::drivers::MAX_TOOL_RESULT_BYTES);
+    let payload = json!({ "id": "t", "ok": true, "summary": summary });
+    tauri::async_runtime::block_on(async {
+        let store = harness.core.store();
+        for index in 0..TURNS {
+            let id = format!("t-big-{index:02}");
+            turn(store, REVIEWER, "s-r", &id, 0, false).await;
+            for idx in 0..RESULTS {
+                store
+                    .supervisor()
+                    .append_turn_event(
+                        &TurnId::from(id.as_str()),
+                        idx,
+                        TurnEventKind::ToolResult,
+                        &payload,
+                    )
+                    .await
+                    .unwrap();
+            }
+            store
+                .supervisor()
+                .end_turn(&TurnId::from(id.as_str()), StopReason::Completed, None)
+                .await
+                .unwrap();
+        }
+    });
+    let started = std::time::Instant::now();
+    let page = invoke(
+        &harness.main,
+        "read_transcript",
+        json!({ "memberId": REVIEWER, "beforeTurnId": null, "limit": 50 }),
+    )
+    .unwrap();
+    let took = started.elapsed();
+    assert_eq!(page.as_array().unwrap().len(), TURNS);
+    let bytes = page.to_string().len();
+    let stored = TURNS * usize::try_from(RESULTS).unwrap() * summary.len();
+    println!("page of {TURNS} turns: {stored} bytes stored, {bytes} bytes in the answer, {took:?}");
+    assert!(
+        bytes < TURNS * usize::try_from(RESULTS).unwrap() * (RESULT_PREVIEW_BYTES + 256),
+        "{bytes}"
+    );
 }
 
 #[test]

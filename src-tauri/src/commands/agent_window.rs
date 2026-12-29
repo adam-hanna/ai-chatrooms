@@ -19,7 +19,7 @@ use std::sync::{Mutex, PoisonError};
 use tauri::{AppHandle, Manager, Runtime, State, Webview, WebviewUrl, WebviewWindowBuilder};
 
 use super::support::{ready, store_error};
-use super::transcript::transcript_turn;
+use super::transcript::{transcript_event, transcript_turn};
 use crate::MAIN_WINDOW;
 use crate::error::{CommandError, ErrorKind};
 use crate::model::{AgentHeader, Member, MemberId, MemberKind, MemberView, TranscriptTurn, TurnId};
@@ -381,7 +381,14 @@ pub async fn read_turn_with(
     };
     let pages = core
         .store()
-        .turns_from(&member_id, &TurnCursor::At(turn_id), 1, from_idx, to_idx)
+        .turns_map(
+            &member_id,
+            &TurnCursor::At(turn_id),
+            1,
+            from_idx,
+            to_idx,
+            transcript_event,
+        )
         .await
         .map_err(|error| match error {
             StoreError::NotFound(detail) => {

@@ -117,7 +117,8 @@ use super::protocol::{
 };
 use crate::bus_mcp::SERVER_NAME;
 use crate::drivers::{
-    DriverError, DriverEvent, DriverResult, ErrorKind, PermissionRequest, StopReason, TurnInput,
+    DriverError, DriverEvent, DriverResult, ErrorKind, MAX_TOOL_RESULT_BYTES, PermissionRequest,
+    StopReason, TOOL_RESULT_MARK_BYTES, TurnInput,
 };
 use crate::model::{InputId, PermissionId, SessionId, TurnId, UnixMillis};
 use crate::process::{ChildControl, ChildSpec, ExitInfo, ManagedChild, ProcessSpawner};
@@ -389,7 +390,7 @@ enum Class {
     /// An `Error` of kind `RateLimited` (#217).
     RateLimited,
     /// Dropped over the budget: `ToolCall`, `ToolResult`, `Plan`,
-    /// `SubagentText`, a recoverable `Error`.
+    /// `SubagentText`, `ThinkingDelta`, a recoverable `Error`.
     Droppable,
 }
 
@@ -512,12 +513,14 @@ impl EventQueue {
                 recoverable: false, ..
             } => Class::Fatal,
             // #459, issue 5 (b): a plan is a row as a tool call is. Codex
-            // never gives `SubagentText`.
+            // never gives `SubagentText`. #490: over the budget, the thinking
+            // summary goes before the text of the agent.
             DriverEvent::Error { .. }
             | DriverEvent::ToolCall { .. }
             | DriverEvent::ToolResult { .. }
             | DriverEvent::Plan { .. }
-            | DriverEvent::SubagentText { .. } => Class::Droppable,
+            | DriverEvent::SubagentText { .. }
+            | DriverEvent::ThinkingDelta { .. } => Class::Droppable,
         }
     }
 
@@ -917,7 +920,9 @@ pub fn event_memory(event: &DriverEvent) -> usize {
         + match event {
             DriverEvent::SessionReady { session_id, .. } => session_id.as_str().len(),
             DriverEvent::TurnStarted { turn_id } => turn_id.as_str().len(),
-            DriverEvent::TextDelta { text } => text.capacity(),
+            DriverEvent::TextDelta { text } | DriverEvent::ThinkingDelta { text, .. } => {
+                text.capacity()
+            }
             DriverEvent::ToolCall { id, name, input } => {
                 id.capacity() + name.capacity() + value_memory(input)
             }
@@ -1082,7 +1087,9 @@ pub fn bound_event(event: DriverEvent) -> DriverEvent {
         DriverEvent::ToolResult { id, ok, summary } => DriverEvent::ToolResult {
             id: cut_text(id, MAX_TEXT_BYTES),
             ok,
-            summary: cut_text(summary, MAX_TEXT_BYTES),
+            // #490: the parser cut the summary and put its mark. An earlier
+            // limit of 8 KiB here cut each result of more than 8 KiB again.
+            summary: cut_text(summary, MAX_TOOL_RESULT_BYTES + TOOL_RESULT_MARK_BYTES),
         },
         DriverEvent::Error {
             message,
@@ -1095,6 +1102,10 @@ pub fn bound_event(event: DriverEvent) -> DriverEvent {
         },
         DriverEvent::TextDelta { text } => DriverEvent::TextDelta {
             text: cut_text(text, MAX_TOOL_INPUT_BYTES),
+        },
+        DriverEvent::ThinkingDelta { text, new_part } => DriverEvent::ThinkingDelta {
+            text: cut_text(text, MAX_TOOL_INPUT_BYTES),
+            new_part,
         },
         other => other,
     }
@@ -4739,6 +4750,15 @@ mod tests {
         };
         assert!(message.ends_with(CUT_MARK));
         assert!(message.len() <= MAX_TEXT_BYTES + CUT_MARK.len());
+        // #490: a tool result that the parser cut, with its mark, stays whole.
+        let summary =
+            crate::drivers::cut_tool_result("x".repeat(MAX_TOOL_RESULT_BYTES), 9_000_000_000);
+        let event = DriverEvent::ToolResult {
+            id: "c".into(),
+            ok: true,
+            summary,
+        };
+        assert!(bound_event(event.clone()) == event);
         // A small input stays as it is.
         let small = json!({ "to": ["a"], "body": "b" });
         assert_eq!(bound_value(small.clone(), MAX_TOOL_INPUT_BYTES), small);

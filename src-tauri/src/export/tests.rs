@@ -548,18 +548,24 @@ fn a_payload_with_no_field_gives_empty_fields() {
 /// full.
 #[test]
 fn a_page_that_does_not_move_is_an_error() {
-    let full: Vec<TurnExport> = (0..PAGE_TURNS)
-        .map(|index| turn(&format!("t{index:03}"), "m-impl", Vec::new()))
+    let name = |index: usize| format!("t{index:03}");
+    let count = usize::try_from(PAGE_TURNS).unwrap();
+    let full: Vec<TurnExport> = (0..count)
+        .map(|index| turn(&name(index), "m-impl", Vec::new()))
         .collect();
-    assert_eq!(next_page(&full, None).unwrap(), Some(TurnId::from("t099")));
+    let last = name(count - 1);
     assert_eq!(
-        next_page(&full[..10], Some(&TurnId::from("x"))).unwrap(),
+        next_page(&full, None).unwrap(),
+        Some(TurnId::from(last.as_str()))
+    );
+    assert_eq!(
+        next_page(&full[..count - 1], Some(&TurnId::from("x"))).unwrap(),
         None
     );
     assert_eq!(next_page(&[], Some(&TurnId::from("x"))).unwrap(), None);
-    for after in ["t000", "t050", "t099"] {
+    for after in [name(0), name(count / 2), last] {
         assert!(matches!(
-            next_page(&full, Some(&TurnId::from(after))),
+            next_page(&full, Some(&TurnId::from(after.as_str()))),
             Err(ExportError::NoProgress(turn)) if turn.as_str() == after
         ));
     }
@@ -1097,5 +1103,30 @@ fn the_export_writes_a_plan_and_the_text_of_a_subagent() {
                 { "step": "write `x`", "status": "in_progress" }] },
             { "kind": "plan", "explanation": null, "steps": [] },
         ])
+    );
+}
+
+/// #490: the thinking summary of the model has a kind of its own, in both
+/// formats, and Markdown says that it is a summary.
+#[test]
+fn the_export_writes_the_thinking_summary() {
+    let export = export();
+    let rows = vec![row(
+        "t1",
+        0,
+        TurnEventKind::Thinking,
+        json!({ "text": "**Reading**\n\nI check `a`." }),
+    )];
+    let pages = vec![vec![turn("t1", "m-impl", rows)]];
+    let text = render(ExportFormat::Markdown, &export, &pages);
+    assert!(
+        text.contains("Thinking (summary):\n\n```\n**Reading**\n\nI check `a`.\n```\n"),
+        "{text}"
+    );
+    let text = render(ExportFormat::Json, &export, &pages);
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        value["transcripts"][0]["turns"][0]["events"],
+        json!([{ "kind": "thinking", "text": "**Reading**\n\nI check `a`." }])
     );
 }

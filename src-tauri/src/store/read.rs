@@ -11,6 +11,8 @@ use super::rows::{
 };
 use std::collections::HashSet;
 
+use futures::TryStreamExt;
+
 use super::supervisor::{TurnEventRow, TurnRow};
 use super::{Store, StoreError, StoreResult};
 use crate::model::{
@@ -754,14 +756,15 @@ pub enum TurnCursor {
     At(TurnId),
 }
 
-/// #459 (section 7): one turn of [`Store::turns_from`], with its rows.
+/// #459 (section 7): one turn of [`Store::turns_from`], with its rows. `E`:
+/// what [`Store::turns_map`] makes of each row.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TurnPage {
+pub struct TurnPage<E = TurnEventRow> {
     pub turn: TurnRow,
     /// `true` when this turn is the first turn of its session row.
     pub session_start: bool,
     /// In `idx` order.
-    pub events: Vec<TurnEventRow>,
+    pub events: Vec<E>,
 }
 
 /// The columns of a turn row, in the order of `turn_from_row`.
@@ -834,6 +837,26 @@ impl Store {
         from_idx: u32,
         to_idx: Option<u32>,
     ) -> StoreResult<Vec<TurnPage>> {
+        self.turns_map(member, cursor, limit, from_idx, to_idx, |row| row)
+            .await
+    }
+
+    /// #490: [`Store::turns_from`] with `map` on each row as it comes from
+    /// the database. A caller that needs only a part of the large rows thus
+    /// holds one whole row at a time, not the whole page.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::turns_from`].
+    pub async fn turns_map<E>(
+        &self,
+        member: &MemberId,
+        cursor: &TurnCursor,
+        limit: u32,
+        from_idx: u32,
+        to_idx: Option<u32>,
+        map: impl Fn(TurnEventRow) -> E,
+    ) -> StoreResult<Vec<TurnPage<E>>> {
         let mut tx = self.reader.begin().await?;
         let not_found =
             |turn: &TurnId| StoreError::NotFound(format!("turn {turn} of member {member}"));
@@ -911,16 +934,16 @@ impl Store {
         for turn in turns {
             let session_start = before.as_deref() != Some(turn.session.0.as_str());
             before = Some(turn.session.0.clone());
-            let rows = sqlx::query(TURN_ROWS)
+            let mut events = Vec::new();
+            let mut rows = sqlx::query(TURN_ROWS)
                 .bind(turn.id.as_str())
                 .bind(i64::from(from_idx))
                 .bind(to_idx.map(i64::from))
-                .fetch_all(&mut *tx)
-                .await?;
-            let events = rows
-                .iter()
-                .map(super::supervisor::turn_event_from_row)
-                .collect::<StoreResult<Vec<_>>>()?;
+                .fetch(&mut *tx);
+            while let Some(row) = rows.try_next().await? {
+                events.push(map(super::supervisor::turn_event_from_row(&row)?));
+            }
+            drop(rows);
             pages.push(TurnPage {
                 session_start,
                 turn,

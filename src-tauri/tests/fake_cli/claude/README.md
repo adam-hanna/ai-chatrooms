@@ -55,6 +55,7 @@ The lines of the scenarios `login_turn`, `failed_turn`, `unknown_session` and `c
 | `bus_pending`, `bus_pending_forever` | The bus server is `pending` for two replies, or for each reply. |
 | `isolation` | A second MCP server is in the `mcp_status` reply. |
 | `exit_on_start`, `exit_on_init`, `login_on_init` | The process exits at its start or at `initialize`, with a stderr line. |
+| `old_cli`, `old_value` | #490: with `--thinking-display`: the error of the option parser (an unknown option, or a value that is not allowed) on stderr, and exit code 1. With no such option: `normal`. |
 | `unknown_session`, `unknown_session_late` | With `--resume`: the reply of an unknown session ID, at the start or at `initialize`. |
 | `hang_turn`, `ignore_term` | A turn that starts and never ends. `ignore_term` also ignores `SIGTERM`. |
 | `silent_turn` | A turn that prints no line at all. |

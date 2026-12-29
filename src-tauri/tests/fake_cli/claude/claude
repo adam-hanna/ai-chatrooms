@@ -96,6 +96,7 @@ allowed=""
 card=""
 snapshot=""
 prompt_tool=""
+thinking=""
 strict=0
 print=0
 verbose=0
@@ -114,6 +115,7 @@ for arg in "$@"; do
         --append-system-prompt-file) card="$arg" ;;
         --system-prompt-snapshot) snapshot="$arg" ;;
         --permission-prompt-tool) prompt_tool="$arg" ;;
+        --thinking-display) thinking="$arg" ;;
     esac
     # A variadic flag takes each value up to the next flag.
     case "$prev2" in
@@ -197,6 +199,25 @@ fi
 # ---------------------------------------------------------------------------
 # Behaviour at the start
 # ---------------------------------------------------------------------------
+
+# #490: a CLI that does not know the option, or not its value: the text and the
+# exit code of the option parser of the CLI (docs/drivers.md, "The thinking
+# summary (#490)").
+if [ -n "$session" ]; then
+    case "$scenario $thinking" in
+        "old_cli summarized")
+            printf "error: unknown option '--thinking-display'\n" >&2
+            exit 1
+            ;;
+        "old_value summarized")
+            printf "error: option '--thinking-display <display>' argument 'summarized' is invalid.\n" >&2
+            exit 1
+            ;;
+        "old_cli "|"old_value ") scenario=normal ;;
+        *" summarized") ;;
+        *) fail "--thinking-display is not summarized" ;;
+    esac
+fi
 
 case "$scenario" in
     ignore_term|init_unreadable_hold) trap '' TERM ;;

@@ -3042,7 +3042,16 @@ async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
         .unwrap()
         .to_owned();
     let (live_head, live_tail) = live.split_at(3);
+    let think = |text: String| FakeStep::Thinking {
+        text,
+        new_part: false,
+    };
     let steps = vec![
+        // #490: the thinking summary, with the tokens cut in parts.
+        think(format!("I see {head}")),
+        think(middle.to_owned()),
+        think(format!("{end}, live {live_head}")),
+        think(live_tail.to_owned()),
         FakeStep::Text(format!("my url is {head}")),
         FakeStep::Text(middle.to_owned()),
         FakeStep::Text(format!("{end} ok, live {live_head}")),
@@ -3065,7 +3074,7 @@ async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
     h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
     let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
     let rows = h.store.supervisor().turn_events(&turn_id).await.unwrap();
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows.len(), 4, "{rows:?}");
     let text: String = rows
         .iter()
         .map(|row| row.payload.to_string())
@@ -3075,9 +3084,13 @@ async fn the_transcript_rows_and_the_activity_hold_no_member_token() {
     assert!(!text.contains(&live), "{text}");
     assert_eq!(
         rows[0].payload["text"],
+        "I see http://127.0.0.1:4100/mcp/<token>, live <token>"
+    );
+    assert_eq!(
+        rows[1].payload["text"],
         format!("my url is http://127.0.0.1:4100/mcp/<token> ok, live <token>. {normal}")
     );
-    assert_eq!(text.matches("/mcp/<token>").count(), 5, "{text}");
+    assert_eq!(text.matches("/mcp/<token>").count(), 6, "{text}");
     assert!(text.contains("site-packages/mcp/server/x.py"), "{text}");
     let activity: String = h
         .sink
@@ -3320,6 +3333,146 @@ async fn the_transcript_writes_the_text_of_a_subagent_and_a_plan() {
             .filter(|event| event.kind == ActivityKind::Plan)
             .count(),
         1
+    );
+    h.finish().await;
+}
+
+/// #490 (`docs/design-agent-view.md`, section 4.6): the thinking summary is
+/// joined into a `thinking` row and the activity `Thinking`. The order of the
+/// rows is the order of the stream, a blank line is between two parts, a
+/// summary with no text gives no row, and the thinking at the end of the turn
+/// is not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_transcript_writes_the_thinking_summary_in_the_order_of_the_stream() {
+    let think = |text: &str, new_part: bool| FakeStep::Thinking {
+        text: text.into(),
+        new_part,
+    };
+    let steps = vec![
+        think("I ", true),
+        think("read", false),
+        think("**Next**", true),
+        FakeStep::Text("Hel".into()),
+        FakeStep::Text("lo".into()),
+        // A part that ends with a blank line gets no second one.
+        think("a\n\n", true),
+        think("b", true),
+        FakeStep::Tool {
+            tool: "members".into(),
+            args: json!({}),
+        },
+        // No visible text: no row.
+        think(" \n", true),
+        FakeStep::Text("done".into()),
+        FakeStep::SubagentText {
+            parent: "toolu_task".into(),
+            text: "sub".into(),
+        },
+        think("last", true),
+        FakeStep::End(StopReason::Completed),
+    ];
+    let h = Harness::start(config_for("a", script(vec![turn(steps)]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
+    let rows = h.store.supervisor().turn_events(&turn_id).await.unwrap();
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(index, row)| usize::try_from(row.idx).unwrap() == index)
+    );
+    let got: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.kind.as_str(),
+                row.payload["text"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("thinking", "I read\n\n**Next**"),
+            ("text", "Hello"),
+            ("thinking", "a\n\nb"),
+            ("tool_call", ""),
+            ("tool_result", ""),
+            ("text", "done"),
+            ("text", "sub"),
+            ("thinking", "last"),
+        ]
+    );
+    assert_eq!(rows[0].payload, json!({"text": "I read\n\n**Next**"}));
+    // The live text: each kind in its own activity, in the same order, with
+    // the text of the rows.
+    let mut live: Vec<(ActivityKind, String)> = Vec::new();
+    for event in h.sink.activity(a) {
+        if event.turn_id.as_ref() != Some(&turn_id) {
+            continue;
+        }
+        let text = event.text.unwrap_or_default();
+        match live.last_mut() {
+            Some((kind, joined)) if *kind == event.kind => joined.push_str(&text),
+            _ => live.push((event.kind, text)),
+        }
+    }
+    let text = |kind: ActivityKind, text: &str| (kind, text.to_owned());
+    assert_eq!(
+        live,
+        [
+            text(ActivityKind::TurnStarted, ""),
+            text(ActivityKind::Thinking, "I read\n\n**Next**"),
+            text(ActivityKind::Text, "Hello"),
+            text(ActivityKind::Thinking, "a\n\nb"),
+            text(ActivityKind::ToolCall, ""),
+            text(ActivityKind::ToolResult, ""),
+            text(ActivityKind::Thinking, " \n"),
+            text(ActivityKind::Text, "done"),
+            text(ActivityKind::Thinking, "last"),
+            text(ActivityKind::TurnCompleted, ""),
+        ]
+    );
+    // The user only: no message of the room holds it.
+    let log = h.store.messages(&room.id, None, 100, None).await.unwrap();
+    assert!(
+        log.iter().all(|message| !message.body.contains("I read")),
+        "{log:?}"
+    );
+    h.finish().await;
+}
+
+/// #490: a turn that ends with a stop keeps the thinking before it. The test
+/// `a_thinking_delta_with_no_turn_gives_no_effect` of the machine has the
+/// thinking after the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_thinking_before_a_stop_is_stored() {
+    let h = Harness::start(config_for(
+        "a",
+        script(vec![turn(vec![
+            FakeStep::Thinking {
+                text: "before".into(),
+                new_part: true,
+            },
+            FakeStep::End(StopReason::Interrupted),
+        ])]),
+    ))
+    .await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    let turn_id = h.delivery(&room.id, seq, a).await.turn_id.unwrap();
+    let rows = h.store.supervisor().turn_events(&turn_id).await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.kind, row.payload.clone()))
+            .collect::<Vec<_>>(),
+        [(TurnEventKind::Thinking, json!({"text": "before"}))]
     );
     h.finish().await;
 }

@@ -217,6 +217,14 @@ fn initialize_reply(count: usize) -> String {
 fn shapes() -> Vec<Shape> {
     let text_head = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":""#;
     let text_tail = r#""}},"parent_tool_use_id":null}"#;
+    let thinking_head = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""#;
+    // #490: a result over the 256 KiB of a stored result.
+    let large_result = |bytes: usize| {
+        format!(
+            r#"{{"type":"tool_result","tool_use_id":"r","content":"{}"}}"#,
+            "z".repeat(bytes)
+        )
+    };
     let ids: Vec<String> = (0..2040)
         .map(|index| {
             format!(
@@ -258,6 +266,13 @@ fn shapes() -> Vec<Shape> {
             padded(text_head, "xxxxxxx\\n", "", text_tail),
             61.0,
             29.0,
+        ),
+        // #490: a thinking delta is kept whole too, as a text delta.
+        shape(
+            "thinking",
+            padded(thinking_head, "x", "", text_tail),
+            33.0,
+            32.5,
         ),
         // Tool inputs: each is cut at the budget of 1 MiB.
         shape(
@@ -402,8 +417,26 @@ fn shapes() -> Vec<Shape> {
             2.4,
             0.45,
         ),
-        // Tool results: the texts are cut to their summaries (#459, issue 5
-        // (a): 16 KiB each).
+        // #490: a tool result text is cut to 256 KiB. The parse keeps 288 KiB
+        // of each one, and the kept bytes of a line are never more than the
+        // line: results of up to 256 KiB stay whole ("tool results with long
+        // texts").
+        shape(
+            "one tool result of 32 MiB",
+            format!("{USER_HEAD}{}]}}}}", large_result(MAX_LINE_BYTES - 200)),
+            0.7,
+            0.3,
+        ),
+        shape(
+            "62 tool results of 512 KiB",
+            format!(
+                "{USER_HEAD}{}]}}}}",
+                vec![large_result(MIB / 2); 62].join(",")
+            ),
+            18.5,
+            16.0,
+        ),
+        // Tool results of 16 KiB each: whole.
         shape(
             "tool results with long texts",
             format!(
@@ -438,7 +471,7 @@ fn shapes() -> Vec<Shape> {
             "one tool result, many long parts",
             format!("{USER_HEAD}{big_parts}]}}}}"),
             23.5,
-            0.1,
+            0.3,
         ),
         shape(
             "result text with escapes",
