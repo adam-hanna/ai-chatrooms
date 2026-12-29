@@ -972,7 +972,7 @@ export const ACTIVITY_TEXT_SOURCE: Record<ActivityKind, "agent" | "core" | "none
   error: "core",
   plan: "none",
   // #490: the thinking summary of the vendor. The members panel does not show it.
-  thinking: "agent",
+  thinking: "none",
 };
 
 /** The text of an activity event, as the UI keeps it. */

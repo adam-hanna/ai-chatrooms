@@ -52,6 +52,7 @@ import {
   readRoomEvents,
   readTranscript,
   readTurn,
+  readTurnRow,
   removeMember,
   restartMember,
   retryMember,
@@ -268,6 +269,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await getAgent("m1");
   await readTurn("m1", "t1", null);
   await readTurn("m1", "t1", 4);
+  await readTurnRow("m1", "t1", 2);
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -331,6 +333,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "get_agent", args: { memberId: "m1" } },
     { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: null } },
     { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: 4 } },
+    { cmd: "read_turn_row", args: { memberId: "m1", turnId: "t1", idx: 2 } },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(
