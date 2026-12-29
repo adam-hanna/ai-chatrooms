@@ -225,10 +225,11 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 | `set_provider_settings` | `providers://changed`, Data (`providers`) | When it turns a key on |
 | `set_repo_trust` | Data (`repo_trust`) | When it sets "trusted" |
 | `set_room_defaults` | Data (`room_defaults`) | No |
+| `set_room_full_auto` | `room://changed` | When it turns the switch on. It carries the value that the form loaded (`expected`, section 11.2; #500, `docs/design-m3.md`, section 19.3) |
 | `set_room_state` | `room://changed` | No |
 | `start_fresh` | `member://changed` | No (the dialog of today) |
 | `stop_turn` | `member://changed` | No |
-| `update_room` | `room://changed` | No. When #500 puts its switch here: when it turns the switch on |
+| `update_room` | `room://changed` | No. The switch of #500 has its own command, `set_room_full_auto` |
 
 The issue that writes the table checks the column "Tells" against the code of each command, and corrects this table in its PR where it is wrong.
 
@@ -261,7 +262,7 @@ The issue that writes the table checks the column "Tells" against the code of ea
 | `list_folders` | Allowed, a read (section 15) |
 | The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. The design of #485 names the commands; the test of section 5.1 forces the entries in the PR that merges second (updater issue U1 or issue 0.2 here) |
 | The wide rule of #499 | No new command is expected: the choice is a part of the answer in `answer_approval` (section 16.2) |
-| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The issue #500 chooses the command |
+| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The command is `set_room_full_auto` (#500, `docs/design-m3.md`, section 19.3) |
 
 No command answers a pairing question (section 8.2).
 

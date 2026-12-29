@@ -50,4 +50,10 @@ moderatorTurns: number,
  * The counted delivery turns of the room (`rooms.turns_used`, the M2
  * counter of the turn budget).
  */
-turnsUsed: number, };
+turnsUsed: number, 
+/**
+ * Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+ * auto for every agent" is on. `room://changed` carries it to the list
+ * of rooms.
+ */
+fullAuto: boolean, };

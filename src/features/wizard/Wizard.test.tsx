@@ -21,6 +21,7 @@ import { MODERATOR_MODEL_HINT } from "../agentForm/moderatorStart";
 import { ROOM_PROMPT_LIMIT_BYTES } from "../agentForm/promptSize";
 import { MODERATOR_ABOUT, rolePreset } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
+import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
@@ -92,6 +93,7 @@ const CHAIR: NewModerator = {
 };
 
 const TEMPLATE_SPEC: NewRoom = {
+  fullAuto: false,
   name: "Parser",
   brief: "Write a parser.",
   repoPath: "/repo",
@@ -369,6 +371,7 @@ describe("a new room from scratch", () => {
       baseBranch: "develop",
       settings: DEFAULT_ROOM_SETTINGS,
       moderator: START_MODERATOR,
+      fullAuto: false,
       agents: [
         {
           name: "impl",
@@ -1767,5 +1770,106 @@ describe("the defaults for new agents and rooms", () => {
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
     expect(text("Depth cap").value).toBe("5");
     expect(text("Waiting messages for each agent").value).toBe("9");
+  });
+});
+
+// #500: the room switch "Full auto for every agent" (docs/design-m3.md, section 19.7).
+describe("the room switch Full auto for every agent", () => {
+  function switchBox(): HTMLInputElement {
+    return screen.getByRole("checkbox", { name: "Full auto for every agent" });
+  }
+
+  test("Start asks one confirmation that names the agents, then sends the switch", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    await addAgent("impl", { preset: "ask" });
+    fireEvent.click(switchBox());
+    // The row of the agent and the warning say Full auto at once.
+    expect(row("impl").textContent).toContain("Full auto");
+    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+    expect(warning.textContent).toContain("Full auto for every agent is on");
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    const box = dialog("Turn on Full auto for every agent?");
+    expect(
+      within(box)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["impl"]);
+    expect(box.textContent).toContain(FULL_AUTO_WARNING);
+    await settle(() =>
+      fireEvent.click(within(box).getByRole("button", { name: "Turn on Full auto" })),
+    );
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    const spec = lastSpec(onCreate);
+    expect(spec.fullAuto).toBe(true);
+    // The agent keeps its own preset: off gives it back.
+    expect(spec.agents[0]?.permissionPreset).toBe("ask");
+  });
+
+  test("Cancel of the confirmation creates no room and keeps the form", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    await addAgent("impl");
+    fireEvent.click(switchBox());
+    await start();
+    await settle(() =>
+      fireEvent.click(
+        within(dialog("Turn on Full auto for every agent?")).getByRole("button", {
+          name: "Cancel",
+        }),
+      ),
+    );
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(switchBox().checked).toBe(true);
+  });
+
+  test("with the switch off, Start asks nothing and sends off", async () => {
+    const { onCreate } = renderWizard();
+    await settle();
+    await fillRoom();
+    await addAgent("impl");
+    await start();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(lastSpec(onCreate).fullAuto).toBe(false);
+  });
+
+  test("Save as template keeps the switch and asks no confirmation", async () => {
+    const { api } = renderWizard();
+    await settle();
+    await fillRoom();
+    await addAgent("impl");
+    fireEvent.click(switchBox());
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
+    await settle(() =>
+      fireEvent.click(within(dialog("Save as template")).getByRole("button", { name: "Save" })),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect((api.saveTemplate.mock.calls.at(-1)?.[1] as NewRoom | undefined)?.fullAuto).toBe(true);
+  });
+
+  test("a template with the switch on asks the confirmation at Start", async () => {
+    const api = makeApi({
+      getTemplate: () =>
+        Promise.resolve({ ...TEMPLATE, spec: { ...TEMPLATE_SPEC, fullAuto: true } }),
+    });
+    const { onCreate } = renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    expect(switchBox().checked).toBe(true);
+    await start();
+    expect(onCreate).not.toHaveBeenCalled();
+    const box = dialog("Turn on Full auto for every agent?");
+    expect(
+      within(box)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["lead", "impl"]);
+    await settle(() =>
+      fireEvent.click(within(box).getByRole("button", { name: "Turn on Full auto" })),
+    );
+    expect(lastSpec(onCreate).fullAuto).toBe(true);
   });
 });

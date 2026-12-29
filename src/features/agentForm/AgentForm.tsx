@@ -17,6 +17,7 @@ import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { BUILT_IN_DEFAULTS, THRESHOLD_MAX, THRESHOLD_MIN } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import { FULL_AUTO_EDIT_NOTE, FULL_AUTO_NEW_AGENT_NOTE } from "../roomSettings/FullAutoSwitch";
 import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS, policyFor } from "./context";
 import { type AdoptDraft, ExistingSession, NO_ADOPT, type SessionsApi } from "./ExistingSession";
 import {
@@ -153,6 +154,13 @@ export type AgentFormProps = {
   startValues?: "open" | "change" | undefined;
   /** One more hint under the Model field (the moderator dialog). */
   modelHint?: string | undefined;
+  /**
+   * #500: the room switch "Full auto for every agent" of the room is on. The
+   * preset field then says that the agent runs on Full auto: Add agent says
+   * that the new agent also does, and Edit says that the switch overrides the
+   * preset of the agent. The field keeps the own preset of the agent.
+   */
+  roomFullAuto?: boolean | undefined;
 };
 
 /** The line of the moderator dialog in place of the preset (design-m5 15.2). */
@@ -557,8 +565,12 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
   // change the worktree.
   const worktreeLocked = editing || adopting || ((repo === null || !repo.isGit) && !value.worktree);
   const policy = value.contextPolicy ?? policyFor(value.isModerator, defaults);
+  const roomFullAuto = props.roomFullAuto === true;
+  // With the room switch on, a change of the own preset changes nothing now.
   const presetRestart =
-    editing && (startPreset === "full_auto") !== (value.permissionPreset === "full_auto");
+    editing &&
+    !roomFullAuto &&
+    (startPreset === "full_auto") !== (value.permissionPreset === "full_auto");
   const nextTurn = editing ? <p className="hint">Applies at the next turn.</p> : null;
 
   const providerField = (
@@ -961,6 +973,12 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               </select>
               {value.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
             </div>
+            {roomFullAuto && (
+              <p className="agent-form-room-full-auto" data-testid="room-full-auto-note">
+                <PresetWarningBadge warning="room" />{" "}
+                {editing ? FULL_AUTO_EDIT_NOTE : FULL_AUTO_NEW_AGENT_NOTE}
+              </p>
+            )}
             <div className="hint" id={`${id}-preset-hint`}>
               {presetHelp.map((line) => (
                 <p key={line}>{line}</p>

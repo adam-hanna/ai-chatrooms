@@ -370,6 +370,31 @@ describe("the safety badge", () => {
     expect(allBadges(card("ask"))).toHaveLength(0);
   });
 
+  // #500: the room switch "Full auto for every agent" (docs/design-m3.md, section 19).
+  test("with the room switch on, is on each agent but not on the moderator", () => {
+    renderPanel({
+      room: { ...ROOM_PROPS.room, fullAuto: true },
+      members: [
+        HUMAN,
+        member("ask", { permissionPreset: "ask" }),
+        member("mod", { permissionPreset: "ask", isModerator: true, role: "moderator" }),
+      ],
+    });
+    expect(badges(card("ask"), FULL_AUTO_NAME)).toHaveLength(1);
+    expect(allBadges(card("mod"))).toHaveLength(0);
+    const note = screen.getByText("This room is on Full auto.").closest("p");
+    expect(note?.textContent).toContain("The moderator stays on Ask.");
+  });
+
+  test("with the room switch off again, each agent shows its own preset", () => {
+    renderPanel({
+      room: { ...ROOM_PROPS.room, fullAuto: false },
+      members: [HUMAN, member("ask", { permissionPreset: "ask" })],
+    });
+    expect(allBadges(card("ask"))).toHaveLength(0);
+    expect(screen.queryByText("This room is on Full auto.")).toBeNull();
+  });
+
   test.each([
     ["no preset on an agent", member("impl", { permissionPreset: null })],
     ["a preset from a newer core", member("impl", { permissionPreset: fromNewerCore("bypass") })],

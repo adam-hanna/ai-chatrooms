@@ -15,6 +15,7 @@ export const ROOM_ID = "room-1";
 
 export function summary(change: Partial<RoomSummary> = {}): RoomSummary {
   return {
+    fullAuto: false,
     id: ROOM_ID,
     name: "Review loop",
     brief: "Fix the parser.",

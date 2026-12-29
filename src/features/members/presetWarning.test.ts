@@ -2,7 +2,13 @@ import { describe, expect, test } from "vitest";
 import type { MemberKind } from "../../bindings/MemberKind";
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { member } from "../../state/testing";
-import { type PresetWarning, presetWarning, roomWarnings } from "./presetWarning";
+import {
+  effectivePreset,
+  memberWarning,
+  type PresetWarning,
+  presetWarning,
+  roomWarnings,
+} from "./presetWarning";
 
 /** A value that the type cannot hold: the core is newer than the UI. */
 function fromNewerCore<T>(value: unknown): T {
@@ -63,17 +69,49 @@ describe("presetWarning fails closed", () => {
 
 describe("roomWarnings", () => {
   test("gives each warning of the members that are not removed, one time, in a fixed order", () => {
-    expect(roomWarnings([])).toEqual([]);
-    expect(roomWarnings([member("a", { permissionPreset: "ask" })])).toEqual([]);
-    expect(roomWarnings([member("a"), member("b")])).toEqual(["full_auto"]);
+    expect(roomWarnings([], false)).toEqual([]);
+    expect(roomWarnings([member("a", { permissionPreset: "ask" })], false)).toEqual([]);
+    expect(roomWarnings([member("a"), member("b")], false)).toEqual(["full_auto"]);
     expect(
-      roomWarnings([member("a", { permissionPreset: null }), member("b"), member("c")]),
+      roomWarnings([member("a", { permissionPreset: null }), member("b"), member("c")], false),
     ).toEqual(["full_auto", "unknown"]);
-    expect(roomWarnings([member("a", { removed: true }), member("b", { kind: "human" })])).toEqual(
-      [],
-    );
     expect(
-      roomWarnings([member("a", { kind: fromNewerCore("robot"), permissionPreset: null })]),
+      roomWarnings([member("a", { removed: true }), member("b", { kind: "human" })], false),
+    ).toEqual([]);
+    expect(
+      roomWarnings([member("a", { kind: fromNewerCore("robot"), permissionPreset: null })], false),
     ).toEqual(["unknown"]);
+  });
+});
+
+// #500: the room switch "Full auto for every agent" (docs/design-m3.md, section 19).
+describe("the room switch", () => {
+  test("gives Full auto to each agent, but not to the moderator or the human", () => {
+    const agent = member("a", { permissionPreset: "ask" });
+    const moderator = member("m", { permissionPreset: "ask", isModerator: true });
+    const human = member("h", { kind: "human", permissionPreset: null });
+    expect(effectivePreset(agent, true)).toBe("full_auto");
+    expect(effectivePreset(agent, false)).toBe("ask");
+    expect(effectivePreset(moderator, true)).toBe("ask");
+    expect(effectivePreset(human, true)).toBeNull();
+    expect(memberWarning(agent, true)).toBe("full_auto");
+    expect(memberWarning(agent, false)).toBeNull();
+    expect(memberWarning(moderator, true)).toBeNull();
+    expect(memberWarning(human, true)).toBeNull();
+  });
+
+  test("off gives each agent its own preset again", () => {
+    const agents = [
+      member("a", { permissionPreset: "ask" }),
+      member("b", { permissionPreset: "edit_worktree" }),
+    ];
+    expect(roomWarnings(agents, true)).toEqual(["full_auto"]);
+    expect(roomWarnings(agents, false)).toEqual([]);
+  });
+
+  test("a moderator alone gives no warning with the switch on", () => {
+    expect(
+      roomWarnings([member("m", { permissionPreset: "ask", isModerator: true })], true),
+    ).toEqual([]);
   });
 });

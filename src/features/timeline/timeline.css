@@ -328,7 +328,8 @@
 .timeline-event-close_proposed,
 .timeline-event-compaction_failed,
 .timeline-event-restart_failed,
-.timeline-event-full_auto_notice {
+.timeline-event-full_auto_notice,
+.timeline-event-full_auto_switched {
   border-inline-start-color: var(--color-warning-border);
   color: var(--color-text);
 }

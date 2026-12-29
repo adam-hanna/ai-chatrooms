@@ -622,6 +622,7 @@ mod tests {
 
     fn room() -> RoomSummary {
         RoomSummary {
+            full_auto: false,
             id: RoomId::from("r"),
             name: "n".into(),
             brief: String::new(),

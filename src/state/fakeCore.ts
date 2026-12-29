@@ -93,6 +93,7 @@ type Calls = {
   markRoomRead: [roomId: string, seq: number];
   setRoomState: [roomId: string, action: RoomAction];
   updateRoom: [roomId: string, patch: RoomPatch];
+  setRoomFullAuto: [roomId: string, on: boolean, expected: boolean];
   addMember: [roomId: string, member: NewMember];
   removeMember: [memberId: string];
   setModerator: [roomId: string, moderator: NewModerator];
@@ -152,6 +153,7 @@ type Results = {
   markRoomRead: undefined;
   setRoomState: RoomSummary;
   updateRoom: RoomSummary;
+  setRoomFullAuto: RoomSummary;
   addMember: MemberView;
   removeMember: undefined;
   setModerator: MemberView;
@@ -238,6 +240,7 @@ export class FakeCore {
     markRoomRead: [],
     setRoomState: [],
     updateRoom: [],
+    setRoomFullAuto: [],
     addMember: [],
     removeMember: [],
     setModerator: [],
@@ -307,6 +310,7 @@ export class FakeCore {
     markRoomRead: (roomId, seq) => this.call("markRoomRead", roomId, seq),
     setRoomState: (roomId, action) => this.call("setRoomState", roomId, action),
     updateRoom: (roomId, patch) => this.call("updateRoom", roomId, patch),
+    setRoomFullAuto: (roomId, on, expected) => this.call("setRoomFullAuto", roomId, on, expected),
     addMember: (roomId, member) => this.call("addMember", roomId, member),
     removeMember: (memberId) => this.call("removeMember", memberId),
     setModerator: (roomId, moderator) => this.call("setModerator", roomId, moderator),

@@ -31,7 +31,7 @@ macro_rules! room_columns {
     () => {
         "id, name, brief, repo_path, state, next_seq, created_at, base_branch, settings_json, \
          pause_reason, quiet, read_seq, turns_used, roster_rev, brief_rev, close_proposal_seq, \
-         moderator_turns"
+         moderator_turns, full_auto"
     };
 }
 
@@ -309,6 +309,7 @@ pub(super) fn room_from_row(row: &SqliteRow) -> StoreResult<Room> {
         brief_rev: get_u32(row, "brief_rev")?,
         close_proposal: get_opt_i64(row, "close_proposal_seq")?,
         moderator_turns: get_u32(row, "moderator_turns")?,
+        full_auto: get::<bool>(row, "full_auto")?,
     })
 }
 

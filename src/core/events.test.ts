@@ -7,6 +7,7 @@ import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
 import { type CoreEvent, EVENTS, onCoreEvent, onMemberChanged, onRoomChanged } from "./events";
 
 const ROOM: RoomSummary = {
+  fullAuto: false,
   id: "r1",
   name: "billing",
   brief: "",

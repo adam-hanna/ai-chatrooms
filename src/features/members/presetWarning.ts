@@ -7,9 +7,15 @@
 // version does not know each give the warning "unknown", which the UI shows
 // as prominently as Full auto.
 //
-// It is the one rule of the app. The member cards use `presetWarning`. The
-// room header and the note of the members panel use `roomWarnings`, which
-// calls it for each member. The badge is `PresetWarningBadge`.
+// It is the one rule of the app. The member cards and the timeline use
+// `memberWarning`. The room header and the note of the members panel use
+// `roomWarnings`, which calls it for each member. The badge is
+// `PresetWarningBadge`.
+//
+// #500: the room switch "Full auto for every agent" puts each agent that is
+// not the moderator on Full auto, and the row of the agent keeps its own
+// preset. `effectivePreset` gives the preset that a member runs with. It has
+// the rule of `Member::effective_preset` in the core.
 
 import type { MemberKind } from "../../bindings/MemberKind";
 import type { MemberView } from "../../bindings/MemberView";
@@ -33,14 +39,43 @@ const WARNING_ORDER = [
  * The warnings of the members of a room that are not removed, each one time,
  * in a fixed order. Both can show. An empty list: no warning.
  */
-export function roomWarnings(members: readonly MemberView[]): NonNullable<PresetWarning>[] {
+export function roomWarnings(
+  members: readonly MemberView[],
+  roomFullAuto: boolean,
+): NonNullable<PresetWarning>[] {
   const found = new Set<PresetWarning>();
   for (const member of members) {
     if (!isRemoved(member)) {
-      found.add(presetWarning(member.permissionPreset, member.kind));
+      found.add(memberWarning(member, roomFullAuto));
     }
   }
   return WARNING_ORDER.filter((warning) => found.has(warning));
+}
+
+/** The member fields that decide its preset. */
+type PresetFacts = Pick<MemberView, "permissionPreset" | "kind" | "isModerator">;
+
+/**
+ * The preset that a member runs with (#500). The moderator always runs on Ask
+ * (PRD 6.4). Another agent runs on Full auto while the room switch is on, else
+ * on its own preset. A member that the app does not run keeps its own value.
+ */
+export function effectivePreset(
+  member: PresetFacts,
+  roomFullAuto: boolean,
+): PermissionPreset | null {
+  if (member.kind !== "agent") {
+    return member.permissionPreset;
+  }
+  if (member.isModerator) {
+    return "ask";
+  }
+  return roomFullAuto ? "full_auto" : member.permissionPreset;
+}
+
+/** The warning of a member that is not removed, with the room switch (#500). */
+export function memberWarning(member: PresetFacts, roomFullAuto: boolean): PresetWarning {
+  return presetWarning(effectivePreset(member, roomFullAuto), member.kind);
 }
 
 /**

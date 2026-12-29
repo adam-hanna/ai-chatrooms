@@ -121,6 +121,7 @@ impl Harness {
     /// `lead`. The events and signals of the create are forgotten.
     async fn room(&self) -> Room {
         let spec = NewRoom {
+            full_auto: false,
             name: "billing".into(),
             brief: "the first brief".into(),
             repo_path: self.repo(),

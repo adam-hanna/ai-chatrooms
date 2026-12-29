@@ -324,6 +324,7 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
   return {
     setRoomState: (action) => actions.setRoomState(roomId, action),
     updateRoom: (patch) => actions.updateRoom(roomId, patch),
+    setRoomFullAuto: (on, expected) => actions.setRoomFullAuto(roomId, on, expected),
     decide: (seq, decision) => actions.decideMessage(roomId, seq, decision),
     continueMessage: (seq) => actions.continueMessage(roomId, seq),
     answerClose: (accept) => actions.answerClose(roomId, accept),

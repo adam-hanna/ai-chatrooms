@@ -125,7 +125,7 @@ export function MembersPanel(
   const { members, providers, activity, onRetry, room } = props;
   const headingId = useId();
   const { announcements, retry } = useStateAnnouncements(members, onRetry);
-  const warnings = new Set(roomWarnings(members));
+  const warnings = new Set(roomWarnings(members, room.fullAuto));
   const { reads, refresh } = useWorktreeStatus(members, props.worktreeStatus);
   const [open, setOpen] = useState<"none" | "add" | "template">("none");
   // The dialog of one member: Edit, or Replace of the moderator.
@@ -259,6 +259,7 @@ export function MembersPanel(
             providers={providers}
             repo={props.repo}
             roomHasModerator={room.hasModerator}
+            roomFullAuto={room.fullAuto}
             listModels={props.listModels}
             defaults={props.defaults}
             rules={props.rules}
@@ -292,6 +293,12 @@ export function MembersPanel(
         )}
         {(warnings.has("full_auto") || warnings.has("unknown")) && (
           <div className="members-warning-note">
+            {room.fullAuto && (
+              <p>
+                <strong>This room is on Full auto.</strong> Each agent runs on Full auto, also an
+                agent that you add. The moderator stays on Ask.
+              </p>
+            )}
             {warnings.has("full_auto") && (
               <p>
                 <strong>Full auto:</strong> {FULL_AUTO_WARNING}
@@ -319,6 +326,7 @@ export function MembersPanel(
                   provider={providers.find((status) => status.id === member.provider)}
                   activity={activity[member.id]}
                   onRetry={retry}
+                  roomFullAuto={room.fullAuto}
                   // The moderator has its own turn limit (design-m5 6.2, 16).
                   turnLimit={
                     member.isModerator
@@ -385,6 +393,8 @@ function MemberRow(
     provider: ProviderStatus | undefined;
     activity: MemberActivity | undefined;
     onRetry: (memberId: string) => Promise<boolean>;
+    /** The room switch "Full auto for every agent" (#500). */
+    roomFullAuto: boolean;
     turnLimit: number | null;
     worktree: WorktreeRead | undefined;
     roomClosed: boolean;
@@ -416,6 +426,7 @@ function MemberRow(
           provider={props.provider}
           activity={props.activity}
           onRetry={props.onRetry}
+          roomFullAuto={props.roomFullAuto}
           turnLimit={props.turnLimit}
           worktree={props.worktree}
           roomClosed={props.roomClosed}

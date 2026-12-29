@@ -351,6 +351,15 @@ impl Hub {
                 let result = self.update_room(&room, patch).await;
                 self.answer("update_room", reply, result);
             }
+            HubCommand::SetRoomFullAuto {
+                room,
+                on,
+                expected,
+                reply,
+            } => {
+                let result = self.set_room_full_auto(&room, on, expected).await;
+                self.answer("set_room_full_auto", reply, result);
+            }
             HubCommand::SetRoomState {
                 room,
                 action,
@@ -767,6 +776,10 @@ impl Hub {
         validate_create_room(&spec, &existing)?;
 
         let room = Room {
+            // Issue #500 (`docs/design-m3.md`, section 19.7): the switch of
+            // the wizard or of the template. The rows of the agents keep the
+            // preset of their form.
+            full_auto: spec.full_auto,
             id: RoomId::new_v7(),
             name: spec.name,
             brief: spec.brief,
@@ -1810,6 +1823,7 @@ mod tests {
 
         fn spec(&self, name: &str, agents: &[&str]) -> NewRoom {
             NewRoom {
+                full_auto: false,
                 name: name.to_owned(),
                 brief: format!("the brief of {name}"),
                 repo_path: self.repo(),

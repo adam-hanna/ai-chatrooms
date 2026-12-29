@@ -314,8 +314,8 @@ impl HubWriter {
         sqlx::query(
             "INSERT INTO rooms (id, name, brief, repo_path, state, settings_json, next_seq, \
                created_at, base_branch, pause_reason, quiet, read_seq, turns_used, roster_rev, \
-               brief_rev, close_proposal_seq, moderator_turns) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               brief_rev, close_proposal_seq, moderator_turns, full_auto) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room.id.as_str())
         .bind(&room.name)
@@ -334,6 +334,7 @@ impl HubWriter {
         .bind(i64::from(room.brief_rev))
         .bind(room.close_proposal)
         .bind(i64::from(room.moderator_turns))
+        .bind(room.full_auto)
         .execute(&mut *tx)
         .await
         .map_err(|error| {
@@ -660,6 +661,26 @@ impl HubWriter {
         ))
         .bind(brief)
         .bind(settings)
+        .bind(room.as_str())
+        .fetch_optional(&self.writer)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
+        rows::room_from_row(&row)
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.3): writes the room
+    /// switch "Full auto for every agent". The hub compares the stored value
+    /// before it calls this. Returns the room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn set_room_full_auto(&mut self, room: &RoomId, on: bool) -> StoreResult<Room> {
+        let row = sqlx::query(concat!(
+            "UPDATE rooms SET full_auto = ? WHERE id = ? RETURNING ",
+            room_columns!()
+        ))
+        .bind(on)
         .bind(room.as_str())
         .fetch_optional(&self.writer)
         .await?
@@ -2796,6 +2817,7 @@ pub(super) mod testing {
 
     pub(in crate::store) fn room(name: &str) -> Room {
         Room {
+            full_auto: false,
             id: RoomId::new_v7(),
             name: name.to_owned(),
             brief: format!("the brief of {name}"),

@@ -170,6 +170,7 @@ async fn room(
     agents: &[(&str, &str)],
 ) -> (Room, HashMap<String, MemberId>) {
     let spec = NewRoom {
+        full_auto: false,
         name: format!("room-{}", MemberId::new_v7()),
         brief: String::new(),
         repo_path: repo.to_string_lossy().into_owned(),

@@ -126,6 +126,65 @@ impl Hub {
         Ok((summary, after))
     }
 
+    /// `SetRoomFullAuto` (issue #500; `docs/design-m3.md`, section 19.3):
+    /// the room switch "Full auto for every agent". Allowed in `running` and
+    /// `paused`, as `UpdateRoom`.
+    ///
+    /// The hub compares `expected` with the stored value first: when they
+    /// differ, it writes nothing and gives [`HubError::Changed`]. A value
+    /// equal to the stored value is no change. After the commit: the room
+    /// event `FullAutoSwitched`, `RoomChanged`, then `member_edited` for each
+    /// active agent that is not the moderator. The actor of each agent reads
+    /// the room and the member row again, and the new effective preset
+    /// applies as an Edit of the preset (section 10.1): at the next step to
+    /// `idle`, so a running turn and a request that waits in the tray keep
+    /// the preset of their start.
+    pub(super) async fn set_room_full_auto(
+        &mut self,
+        room: &RoomId,
+        on: bool,
+        expected: bool,
+    ) -> Result<(RoomSummary, After), HubError> {
+        let row = self.room_row(room).await?;
+        if !matches!(row.state, RoomState::Running | RoomState::Paused) {
+            return Err(HubError::InvalidRoomState { state: row.state });
+        }
+        if row.full_auto != expected {
+            return Err(HubError::Changed);
+        }
+        let members = self.store.members(room).await?;
+        let needs_human = self.store.needs_human_count(room).await?;
+        if row.full_auto == on {
+            let summary = self.summary(&row, &members, needs_human).await;
+            return Ok((summary, After::default()));
+        }
+
+        let updated = self.writer.set_room_full_auto(room, on).await?;
+        tracing::info!(room = %room, on, "the hub changed the room switch Full auto");
+
+        // After the commit: no step that can fail the command.
+        let agents: Vec<MemberId> = members
+            .iter()
+            .filter(|member| is_active_agent(member) && !member.is_moderator)
+            .map(|member| member.id.clone())
+            .collect();
+        let mut after = After::default();
+        let kind = RoomEventKind::FullAutoSwitched {
+            on,
+            members: agents.clone(),
+        };
+        self.logged_room_event(room, kind, &mut after).await;
+        let summary = self.summary(&updated, &members, needs_human).await;
+        let summary = self.changed(summary, &mut after).await;
+        // The events first, then the signals, then the answer (as
+        // `EditMember`).
+        self.apply(after);
+        for agent in agents {
+            self.link.member_edited(agent);
+        }
+        Ok((summary, After::default()))
+    }
+
     /// `SetRoomState`: the table of `docs/design-m2.md`, section 5.6.
     ///
     /// | Action | From | Signals |

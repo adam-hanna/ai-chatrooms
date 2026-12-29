@@ -139,6 +139,8 @@ export type CoreApi = {
   markRoomRead(roomId: string, seq: number): Promise<void>;
   setRoomState(roomId: string, action: RoomAction): Promise<RoomSummary>;
   updateRoom(roomId: string, patch: RoomPatch): Promise<RoomSummary>;
+  /** #500: the room switch "Full auto for every agent". */
+  setRoomFullAuto(roomId: string, on: boolean, expected: boolean): Promise<RoomSummary>;
   addMember(roomId: string, member: NewMember): Promise<MemberView>;
   removeMember(memberId: string): Promise<void>;
   /** M5 (docs/design-m5.md, sections 9.1 and 13.4). */
@@ -230,6 +232,12 @@ export type CoreActions = {
   // change its target. The core sends the changes as events.
   setRoomState(roomId: string, action: RoomAction): Promise<void>;
   updateRoom(roomId: string, patch: RoomPatch): Promise<void>;
+  /**
+   * #500: turns the room switch "Full auto for every agent" on or off.
+   * `expected` is the value that the form loaded. Rejects with a `CoreError`
+   * of the kind `conflict` when the core has another value.
+   */
+  setRoomFullAuto(roomId: string, on: boolean, expected: boolean): Promise<void>;
   decideMessage(roomId: string, seq: number, decision: DecisionDraft): Promise<void>;
   continueMessage(roomId: string, seq: number): Promise<void>;
   answerClose(roomId: string, accept: boolean): Promise<void>;
@@ -1333,6 +1341,7 @@ export function createCoreController(
     wizardApi,
     setRoomState: (roomId, action) => act(() => api.setRoomState(roomId, action)),
     updateRoom: (roomId, patch) => act(() => api.updateRoom(roomId, patch)),
+    setRoomFullAuto: (roomId, on, expected) => act(() => api.setRoomFullAuto(roomId, on, expected)),
     decideMessage: (roomId, seq, decision) => act(() => api.decideMessage(roomId, seq, decision)),
     continueMessage: (roomId, seq) => act(() => api.continueMessage(roomId, seq)),
     answerClose: (roomId, accept) => act(() => api.answerClose(roomId, accept)),

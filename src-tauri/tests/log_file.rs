@@ -435,6 +435,7 @@ async fn one_turn_logged(rust_log: &str) -> String {
     let snapshot = core
         .hub()
         .create_room(NewRoom {
+            full_auto: false,
             name: "room".into(),
             brief: String::new(),
             repo_path: repo.to_string_lossy().into_owned(),

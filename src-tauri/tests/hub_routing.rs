@@ -145,6 +145,7 @@ impl Harness {
     /// is marked as the moderator.
     fn spec(&self, name: &str, agents: &[&str], settings: RoomSettings) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: name.to_owned(),
             brief: String::new(),
             repo_path: repo(self.dir.path()),

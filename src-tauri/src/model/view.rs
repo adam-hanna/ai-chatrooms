@@ -83,6 +83,11 @@ pub struct RoomSummary {
     /// counter of the turn budget).
     #[serde(default)]
     pub turns_used: u32,
+    /// Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+    /// auto for every agent" is on. `room://changed` carries it to the list
+    /// of rooms.
+    #[serde(default)]
+    pub full_auto: bool,
 }
 
 impl RoomSummary {
@@ -113,6 +118,7 @@ impl RoomSummary {
             waiting: 0,
             moderator_turns: room.moderator_turns,
             turns_used: room.turns_used,
+            full_auto: room.full_auto,
         }
     }
 
@@ -351,6 +357,11 @@ pub struct NewRoom {
     /// only in a template of an earlier version.
     #[serde(default)]
     pub moderator: Option<NewModerator>,
+    /// Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+    /// auto for every agent". A template holds it. Absent in the JSON of an
+    /// earlier version: off.
+    #[serde(default)]
+    pub full_auto: bool,
 }
 
 impl NewRoom {
@@ -972,6 +983,7 @@ mod tests {
     #[test]
     fn room_summary_gives_the_last_seq() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -999,13 +1011,15 @@ mod tests {
                     "settings": serde_json::to_value(RoomSettings::default()).unwrap(),
                     "pauseReason": null, "quiet": false, "needsRouting": 3,
                     "readSeq": 0, "closeProposal": null, "hasModerator": false,
-                    "needsApproval": 0, "waiting": 0, "moderatorTurns": 0, "turnsUsed": 0 })
+                    "needsApproval": 0, "waiting": 0, "moderatorTurns": 0, "turnsUsed": 0,
+                    "fullAuto": false })
         );
     }
 
     #[test]
     fn room_summary_counts_the_active_agents_that_need_an_approval() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -1053,6 +1067,7 @@ mod tests {
     #[test]
     fn room_summary_has_a_moderator_only_when_one_is_active() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -1201,6 +1216,7 @@ mod tests {
 
     fn new_room(agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "n".into(),
             brief: "b".into(),
             repo_path: "/repo".into(),
@@ -1277,6 +1293,20 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(spec.moderator, None);
+        // Issue #500: a template of an earlier version has the switch off.
+        assert!(!spec.full_auto);
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.8): a template holds the
+    /// switch as `fullAuto`, and the JSON goes back to the same spec.
+    #[test]
+    fn a_spec_holds_the_room_switch() {
+        let mut spec = new_room(vec![new_agent("one", false)], None);
+        spec.full_auto = true;
+        let value = serde_json::to_value(&spec).unwrap();
+        assert_eq!(value["fullAuto"], json!(true));
+        let back: NewRoom = serde_json::from_value(value).unwrap();
+        assert_eq!(back, spec);
     }
 
     #[test]
@@ -1355,6 +1385,7 @@ mod tests {
     #[test]
     fn room_summary_copies_the_m5_counts_of_the_room() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),

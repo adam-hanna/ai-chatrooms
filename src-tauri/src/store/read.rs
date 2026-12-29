@@ -2623,6 +2623,7 @@ mod tests {
             .unwrap();
         let id = alpha.id.clone();
         let spec = NewRoom {
+            full_auto: false,
             name: "t".to_owned(),
             brief: String::new(),
             repo_path: "/work/repo".to_owned(),

@@ -67,6 +67,7 @@ command_list! {
     set_provider_settings,
     set_repo_trust,
     set_room_defaults,
+    set_room_full_auto,
     set_room_state,
     start_fresh,
     stop_turn,

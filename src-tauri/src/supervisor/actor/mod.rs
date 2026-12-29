@@ -939,7 +939,7 @@ pub(crate) async fn run_actor(
                 }
             }
             Ok(Some(mut loaded)) => {
-                loaded.member = launch_row(loaded.member);
+                loaded.member = launch_row(loaded.member, loaded.room.full_auto);
                 break loaded;
             }
             Ok(None) => {
@@ -1345,21 +1345,25 @@ impl Actor {
                 let rules = approval::rules(&self.ctx.store, &self.member).await;
                 self.ready.push_back(Input::RulesChanged(rules));
             }
-            MemberCommand::Edited => match self.ctx.store.member(&self.member.id).await {
-                // The next launch uses the new row (section 10.1).
-                Ok(Some(row)) => {
-                    let row = launch_row(row);
-                    let settings = row.agent_settings();
-                    self.member = row;
-                    self.ready.push_back(Input::Edited(settings));
+            // Issue #500: an Edit of the member and a change of the room
+            // switch both come as `Edited`. The actor reads both again.
+            MemberCommand::Edited => {
+                match read_launch_row(&self.ctx.store, &self.member.id, &self.member.room_id).await
+                {
+                    // The next launch uses the new row (section 10.1).
+                    Ok(Some(row)) => {
+                        let settings = row.agent_settings();
+                        self.member = row;
+                        self.ready.push_back(Input::Edited(settings));
+                    }
+                    Ok(None) => {
+                        tracing::debug!(member = %self.id(), "an edit of a member that is gone")
+                    }
+                    Err(error) => {
+                        tracing::warn!(member = %self.id(), %error, "cannot read the edited member; the edit applies at the next start");
+                    }
                 }
-                Ok(None) => {
-                    tracing::debug!(member = %self.id(), "an edit of a member that is gone")
-                }
-                Err(error) => {
-                    tracing::warn!(member = %self.id(), %error, "cannot read the edited member; the edit applies at the next start");
-                }
-            },
+            }
             // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
             MemberCommand::Urgent => self.ready.push_back(Input::Urgent),
             MemberCommand::ReleaseKeyRoute { provider, reply } => {
@@ -2866,15 +2870,35 @@ pub(super) fn moderator_launch(member: &Member) -> bool {
     member.is_moderator
 }
 
-/// The member row as the actor keeps it. With the launch rule of the
-/// moderator, the preset is Ask, whatever the row holds (a moderator of an
-/// earlier version can have another preset): the machine, the launch and
-/// each Edit then see Ask (`docs/design-m5.md`, section 10.1).
-pub(super) fn launch_row(mut row: Member) -> Member {
-    if moderator_launch(&row) {
-        row.permission_preset = Some(PermissionPreset::Ask);
-    }
+/// The member row as the actor keeps it: its preset is the effective preset
+/// ([`Member::effective_preset`]). With the launch rule of the moderator,
+/// the preset is Ask, whatever the row holds (a moderator of an earlier
+/// version can have another preset; `docs/design-m5.md`, section 10.1).
+/// Issue #500 (`docs/design-m3.md`, section 19.2): with the room switch on
+/// (`room_full_auto`), each other agent has Full auto. The machine, the
+/// launch, each Edit and the "Always allow" rules then see the preset that
+/// the agent runs with. The stored row keeps its own preset.
+pub(super) fn launch_row(mut row: Member, room_full_auto: bool) -> Member {
+    row.permission_preset = Some(row.effective_preset(room_full_auto));
     row
+}
+
+/// The member row and the room switch, read again, as [`launch_row`] makes
+/// them. `Ok(None)`: the member or its room is gone. The hub writes the row
+/// or the switch before it signals the actor (`member_edited`), so this read
+/// sees the new values.
+pub(super) async fn read_launch_row(
+    store: &crate::store::Store,
+    member: &MemberId,
+    room: &RoomId,
+) -> Result<Option<Member>, crate::store::StoreError> {
+    let Some(row) = store.member(member).await? else {
+        return Ok(None);
+    };
+    let Some(room) = store.room(room).await? else {
+        return Ok(None);
+    };
+    Ok(Some(launch_row(row, room.full_auto)))
 }
 
 /// The empty working directory of a moderator: `<scratch dir>/moderator`,
@@ -3119,7 +3143,9 @@ impl LaunchJob {
             PermissionPreset::Ask
         } else {
             // Issue #361: a row with no preset gets "Edit in worktree",
-            // never Full auto (PRD 6.4).
+            // never Full auto (PRD 6.4). Issue #500: the row of the actor
+            // holds the effective preset, with the room switch
+            // (`launch_row`), as the machine has it.
             self.member.launch_preset()
         };
         let cfg = LaunchConfig {
@@ -3428,6 +3454,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let repo = repo.to_string_lossy().into_owned();
         let room = Room {
+            full_auto: false,
             id: crate::model::RoomId::from("room"),
             name: "room".into(),
             brief: String::new(),
@@ -3856,7 +3883,7 @@ pub(crate) mod tests {
             let mut member = actor.member.clone();
             member.is_moderator = is_moderator;
             member.permission_preset = Some(PermissionPreset::FullAuto);
-            let member = launch_row(member);
+            let member = launch_row(member, false);
             let loaded = Loaded {
                 member,
                 room: actor.room.clone(),
@@ -4109,6 +4136,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(other.join("sub")).unwrap();
         let text = |path: &std::path::Path| path.to_str().unwrap().to_owned();
         let room = Room {
+            full_auto: false,
             id: crate::model::RoomId::from("room"),
             name: "room".into(),
             brief: String::new(),
@@ -4225,7 +4253,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         actor.member.model = None;
-        actor.member = launch_row(actor.member.clone());
+        actor.member = launch_row(actor.member.clone(), false);
         session::edited_before_batch(&mut actor).await;
         let edits: Vec<_> = actor
             .ready

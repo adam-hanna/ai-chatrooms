@@ -27,6 +27,7 @@
     "needsApproval": 0,
     "waiting": 0,
     "moderatorTurns": 0,
+    "fullAuto": false,
     "turnsUsed": 0
   },
   "members": [

@@ -847,6 +847,7 @@ mod tests {
     async fn new_room(hub: &mut Hub, name: &str, repo: &str) -> RoomId {
         let (reply, answer) = tokio::sync::oneshot::channel();
         let spec = crate::model::NewRoom {
+            full_auto: false,
             name: name.into(),
             brief: String::new(),
             repo_path: repo.into(),

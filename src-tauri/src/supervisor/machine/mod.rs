@@ -8775,6 +8775,7 @@ mod tests {
             );
             let snapshot = hub
                 .create_room(NewRoom {
+                    full_auto: false,
                     name: "limit".to_owned(),
                     brief: "the brief".to_owned(),
                     repo_path: dir.path().to_str().unwrap().to_owned(),

@@ -3,7 +3,8 @@ import type { PresetWarning } from "./presetWarning";
 import "./PresetWarningBadge.css";
 
 // The one safety badge of the app (PRD 6.4, PRD 12 "Full auto is visible"),
-// and its texts. The room header, the member cards, the note of the members
+// and its texts. The kind `room` is the badge of the room switch "Full auto
+// for every agent" (#500) in the room header and in the list of rooms. The room header, the member cards, the note of the members
 // panel and the setup form all use them. `presetWarning` decides which badge
 // a member gets.
 
@@ -26,10 +27,21 @@ export const UNKNOWN_PRESET_WARNING =
 export const UNKNOWN_PRESET_NOTE =
   "The app does not know the permission preset of an agent. Treat that agent as Full auto: it can run any command without asking.";
 
+/** The text that a screen reader reads for the badge of the room switch (#500). */
+export const ROOM_FULL_AUTO_NAME =
+  "Full auto for every agent: each agent of this room runs commands without asking";
+
+/** The full warning of the room switch (#500). */
+export const ROOM_FULL_AUTO_WARNING = `Each agent of this room runs on Full auto, also an agent that you add. The moderator stays on Ask. ${FULL_AUTO_WARNING}`;
+
+/** The badges: the warning of a member, and `room` for the room switch (#500). */
+export type BadgeKind = NonNullable<PresetWarning> | "room";
+
 const BADGES = {
   full_auto: { text: "Full auto", name: FULL_AUTO_NAME, title: FULL_AUTO_WARNING },
   unknown: { text: "Safety unknown", name: UNKNOWN_PRESET_NAME, title: UNKNOWN_PRESET_WARNING },
-} satisfies Record<NonNullable<PresetWarning>, { text: string; name: string; title: string }>;
+  room: { text: "Full auto", name: ROOM_FULL_AUTO_NAME, title: ROOM_FULL_AUTO_WARNING },
+} satisfies Record<BadgeKind, { text: string; name: string; title: string }>;
 
 /**
  * The safety badge. It does not depend on hover or on colour: it has a warning
@@ -41,7 +53,7 @@ const BADGES = {
  * The component imports its own CSS, and the CSS does not depend on the
  * order of the stylesheets, so the badge has the same layout in each place.
  */
-export function PresetWarningBadge(props: { warning: NonNullable<PresetWarning> }): JSX.Element {
+export function PresetWarningBadge(props: { warning: BadgeKind }): JSX.Element {
   const badge = BADGES[props.warning];
   return (
     <span
