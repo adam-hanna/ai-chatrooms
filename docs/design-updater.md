@@ -281,9 +281,9 @@ pub struct DatabaseCopy { pub target_version: String, pub made_at: UnixMillis, p
 
 `get_data_info` keeps its name and gives the new field.
 
-Event: `update://changed` with the full `UpdateStatus`. It is a new state event `UiEvent::UpdateChanged(UpdateStatus)` and goes through the same `Arc<dyn EventSink>` as each other event of the core (`events.rs`, `Core::events()`). So a sink that wraps the sink of the app, as the `FanoutSink` of the phone design does, gets it too. The service takes a clone of that `Arc` at `core://ready`. The sink and its thread live as long as one clone lives, so the event also goes out while the core stops and after `Core::shutdown`. A lost state event gives `core://resync`, and the UI then calls `get_update_status`. At most 4 progress events in a second.
+Event: `update://changed` with the full `UpdateStatus`, sent with `AppHandle::emit` and not through `EventSink`: it must also work while the core stops. At most 4 progress events in a second.
 
-The phone can show the update state. It cannot start a download, confirm or cancel (section 7.6).
+**Only at the computer.** Each command of this table and the event are desktop only in the surface of the phone design (`docs/design-phone.md`, sections 5.1 to 5.3): `Access::DesktopOnly` for each command, `EventRule::DesktopOnly` for the event. `update://changed` stays outside `FanoutSink` (phone design 6.2), so no phone gets it. The bridge of the phone design refuses a call of such a command from a phone with `invalid` and "This action works only at the computer." (phone design 6.1). The updater code thus does not need to know where a request comes from. U1 merges before the phone issue 0.1, so 0.1 writes these entries. A later command of the updater adds its own entry, and the test of phone design 5.1 forces it.
 
 No bus tool gives an agent access to the updater.
 
@@ -470,7 +470,7 @@ After `Installing` starts, the user cannot cancel.
 
 1. Check the place again (section 6). Not good: hold off, `Idle`, with the reason.
 2. Write `update.json` with `step: "installing"`. A failure: hold off, `Idle` with the error.
-3. Run `Core::shutdown` (at most 5 s).
+3. Stop remote access with the reason "update" (`RemoteService` of the phone design, at most 500 ms; phone design 7.3 and 13.1). Each phone gets the close code `Stopping` with the reason "update" and shows "The app on the computer restarts for an update.". Then run `Core::shutdown` (at most 5 s).
 4. End the watchdog (`ProcessManager::end_watchdog`): close its pipe and wait for its exit, at most 3 s. At the end of its input the watchdog stops each recorded child that still lives (`process/watchdog.rs`, `stop_open`). Then read the process list: when a recorded child still lives, write `step: "failed"` with the error and restart in the old version.
 5. Run `UpdateSource::install` in a blocking task.
 6. Success: write `step: "installed"` and restart.
@@ -521,11 +521,12 @@ A newer version can write stored values that an earlier version does not know, a
 
 ### 7.6 Remote access
 
-A restart can bring a macOS question at the computer: a folder permission, or a keychain question when D10 is "no". While nobody answers it, a phone that uses remote access waits. So the updater never restarts the app with nobody at the computer when remote access is on:
+A restart can bring a macOS question at the computer: a folder permission, or the question for the password before the new version reads the key of remote access when the app has the ad-hoc signature (phone design 9.5). While nobody answers it, the phone cannot connect. So the updater never restarts the app with nobody at the computer when remote access is on:
 
-- The updater reads one value of the phone design: is remote access on now. The phone design names the function.
-- When remote access is on, `confirm_update(when_idle)` is refused, and the dialog has no button "Restart when they finish" (section 9.2). When remote access goes on during `Waiting`, the end of the work gives `Confirm`, not `Installing` (row 11).
-- Only a click in the window of the computer starts `Installing`. A request from a phone cannot call `start_update`, `confirm_update` or `cancel_update`. The phone design names how the core knows the origin of a request. The phone gets the event `update://changed` and can show the state.
+- The updater reads the state of `RemoteService` (phone design 4.1 and 9.1). Remote access is on when the state is `RemoteState::On` or `RemoteState::Starting`.
+- When remote access is on, `confirm_update(when_idle)` is refused, and the dialog has no button "Restart when they finish" (section 9.2). When remote access goes on during `Waiting`, the end of the work gives `Confirm`, not `Installing` (row 11). This is stricter than the phone design needs: it asks only for the text of section 9.2, which "matters most for 'Restart when they finish'".
+- Only a click in the window of the computer starts `Installing`. A phone cannot call an update command: the bridge refuses it (section 4.2).
+- The phone does not get `update://changed`. It learns of the restart from the stop of remote access with the reason "update" before the shutdown (section 7.2, step 3; phone design 7.3). Phone issue 2.1 builds the close with this reason. Issue U5 builds the call in the install.
 - `Installing` with remote access on is still possible: the person at the computer clicks "Restart now". The dialog says what the phone will see.
 
 ## 8. The database copy
@@ -580,7 +581,7 @@ Only by hand, with the steps in the README: quit the app; install the earlier ve
 
 | State | Text | Buttons |
 | --- | --- | --- |
-| Offer, `Install` | "Version 0.3.0" and the notes. On macOS also: "After the update, macOS can ask again for access to your folders." | **Update and restart**, Release page, Skip this version |
+| Offer, `Install` | "Version 0.3.0" and the notes. On macOS also: "After the update, macOS can ask again for access to your folders." When the minor version changes (for example 0.2.4 to 0.3.0) also: "Update the phone app too." (phone design 7.5) | **Update and restart**, Release page, Skip this version |
 | Offer, `DebPackage` | "Download the new package and install it with apt." | **Open release page**, Skip this version |
 | Offer, `ReadOnlyPlace` | "The app runs from a place that it cannot change. Quit it, move AI Chatrooms to the Applications folder, and start it there." | **Open release page** |
 | Offer, `NoWriteAccess` | "The app cannot change its own files in this place." The path. On macOS also: "macOS does not let the app update itself here." | **Open release page** |
@@ -588,7 +589,7 @@ Only by hand, with the steps in the README: quit the app; install the earlier ve
 | `Downloading` | "Downloading 12 of 90 MB". With no total: the count only | Cancel |
 | `Confirm`, no agent works | "The update is ready. The app restarts to install it." | **Restart now**, Later |
 | `Confirm`, agents work | "The update is ready. These agents work now:" with the room and the name of each. "If you restart now, their replies in progress are lost. The agents start this work again after the restart, and can do a part of it two times." | **Restart when they finish**, Restart now, Cancel |
-| `Confirm`, remote access on | The text of the row above or the row "no agent works", and: "Remote access is on. After the restart, macOS can ask a question here, and the phone waits until someone answers it." | **Restart now**, Later |
+| `Confirm`, remote access on | The text of the row above or the row "no agent works", and: "Remote access is on. After the restart, macOS can ask a question here, and the phone waits until someone answers it." On macOS with the ad-hoc signature (a value that the release build sets) the second sentence is: "After the restart, the phone cannot connect until somebody types the password at this computer." (phone design 22.1) | **Restart now**, Later |
 | `Waiting` | "New turns wait. The app restarts when these agents finish:" with "waits for your approval" where it is true. "Messages between agents wait for the moderator until the restart." | Restart now, Cancel |
 | `Installing` | "Installing. The app restarts by itself." The page covers the window and has no button | - |
 | `Broken` | "The update failed, and the app could not be put back. Your data is safe. The earlier app is at <path>." | Open release page |
@@ -729,8 +730,9 @@ The updater replaces the program of the user, so a fault here affects each user.
 - The hold, with the real hub and `FakeDriver`: no turn starts between "on" and "off"; a post in this time is stored; "off" wakes each member; a batch that the hub gave out just before "on" is in the answer, also before the supervisor wrote `running`; each refused path of section 7.1 is refused, and each permitted path works; the gate escalates no item during the hold, and an item whose limit passed gets a new limit at "off"; `recover` clears a stored `app_update` reason. `tests/hub_property.rs` gets the hold as a new input, and no delivery is lost.
 - The install order: `update.json`, the end of the core, the end of the watchdog, no live recorded child, `install`, the restart. Also with a turn that runs: its delivery is `pending` with no counted attempt. Also a recorded child that does not end: no install, and a restart in the old version.
 - The restart process (section 6.4): no `child_processes` row, no watchdog entry, and a startup sweep leaves a stand-in process alive.
-- Remote access (section 7.6): with remote access on, `confirm_update(when_idle)` is refused, the end of the work in `Waiting` gives `Confirm`, and an update command from a phone is refused.
-- The event: `update://changed` goes through the `EventSink` of the core, also after `Core::shutdown`.
+- Remote access (section 7.6): with remote access on, `confirm_update(when_idle)` is refused, and the end of the work in `Waiting` gives `Confirm`.
+- The event: `update://changed` goes out also after `Core::shutdown`.
+- The phone side (with a stand-in `RemoteService`): the install stops remote access with the reason "update" before `Core::shutdown`; the remote rows of section 9.2; "Update the phone app too" only at a change of the minor version. The refusal of each update command from a phone is the test of phone design 5.1.
 - `record.rs`: each row of section 7.4, a damaged file, and the wait for the lock.
 - `store/copy.rs`: no copy for a new database; a copy at a change of the version with no migration; a copy before a migration; the content and the mode; a failure leaves the database at its old version; **a failure after migration 1 of 2, then a second start: no second copy, and the first copy still opens with the migrator of the earlier version**; older copies stay until a complete start; 30 days; Delete room deletes the copy before the room.
 - The configuration: when `plugins.updater` exists, `requireSignedVersion` is true, it has no `dangerous…` key and no `allowDowngrades`, and it has one `https` endpoint. No updater permission is in `capabilities/`. `tests/architecture.rs`: only `update/source.rs` names the plugin.
@@ -865,6 +867,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - Edit only the files in "Owns". List each other file at the top of the PR description.
 - No test uses the real key, the real endpoint or the real data directory. No agent makes the real key.
 - At most three coding issues run at the same time.
+- **U1 merges before the wave 0 of the phone design** (its issues 0.1, 0.2 and 0.3). U1 and these issues edit the same glue files (`Cargo.toml`, `Cargo.lock`, `lib.rs`, `model/**`, `src/bindings/**`, `command_list.rs`, `commands.rs`, `events.rs`, `src/core/**`, `src/state/**`), so they do not run at the same time (`docs/design-phone-issues.md`). The later updater issues also edit `state.rs`, `release.yml` and the settings page: the orchestrator orders them with the phone issues.
 - The PR says "Part of #485". Only the last one closes it.
 
 | Wave | Issue | Size | Depends on | Risk |
@@ -927,7 +930,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 
 - **Goal.** Sections 5.1, 5.2, 6.4, 7.2, 7.3 and 7.4.
 - **Read first.** Sections 4 to 7; `docs/design.md`, sections 4.4 and 4.5; `instance.rs`; `lib.rs`; `process/watchdog.rs`.
-- **Build.** `UpdateService`, `record.rs`, the real `AppLife`, `end_watchdog` and the check for live recorded children, the wait for the lock, the restart of each package by the rules of 6.4, the window to the front, the flush of the log on Windows, `AICHATROOMS_UPDATE_NOW` in debug builds only.
+- **Build.** `UpdateService`, `record.rs`, the real `AppLife`, the stop of remote access with the reason "update" before `Core::shutdown` and the remote rule of section 7.6 (the phone issues 1.1 and 2.1 give `RemoteService`; until they merge, a stand-in that is always off), `end_watchdog` and the check for live recorded children, the wait for the lock, the restart of each package by the rules of 6.4, the window to the front, the flush of the log on Windows, `AICHATROOMS_UPDATE_NOW` in debug builds only.
 - **Owns.** `update/mod.rs`, `update/record.rs`, `commands/update.rs`, `lib.rs`, `state.rs`, `instance.rs`, `process/manager.rs`, `process/watchdog.rs` (`end_watchdog`), `tests/update_service.rs`.
 - **Acceptance.** The service, order, restart-process and record tests of 12.1. With the switch off, a test counts zero requests at the server of U3. A cancel works in each state that permits it. No path leaves the hold on without an install.
 - **Wave 3, size L, high risk. Live: no.** For a smaller first version, "Restart when they finish" (rows 9, 11 and 12) can be a PR of its own.
@@ -945,7 +948,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 
 - **Goal.** Section 9.
 - **Read first.** Sections 4.1, 4.2, 5.2 and 9; `docs/design-m4.md`, section 14.
-- **Build.** The sidebar line, the dialog, the group "Updates", the result line, and the page of `Installing` and `Broken`.
+- **Build.** The sidebar line, the dialog with the remote rows and "Update the phone app too", the group "Updates", the result line, and the page of `Installing` and `Broken`.
 - **Owns.** `src/features/update/**`, `src/features/settings/UpdatesGroup.tsx`, `SettingsPage.tsx` (one group), `src/features/sidebar/**` (one line), `src/App.tsx`.
 - **Acceptance.** Each row of 9.2 has a test. Keyboard and focus work as in the other dialogs. No inline style, no `window.confirm`. `pnpm bundle` passes.
 - **Wave 3, size M. Live: no.**
