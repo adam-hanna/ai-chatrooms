@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Updater Spike 485",
+  "identifier": "dev.aichatrooms.spike-updater",
+  "build": { "frontendDist": "./ui" },
+  "app": { "windows": [], "security": { "csp": "default-src 'self'", "capabilities": [] } },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns"],
+    "macOS": { "signingIdentity": "-", "minimumSystemVersion": "15.0" }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "set by run.mjs",
+      "endpoints": ["http://127.0.0.1:9/latest.json"],
+      "requireSignedVersion": true,
+      "dangerousInsecureTransportProtocol": true
+    }
+  }
+}
